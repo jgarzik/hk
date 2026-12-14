@@ -659,7 +659,7 @@ Filesystem-internal locks (ramfs children: sleeping RwSem inside the
     ↓
 Leaves taken with no task lock held (their Arc is cloned out of the
 Task first, under its alloc_lock or lock-free by the task itself):
-UtsNamespace.name (RwLock), FsStruct.seq (SeqLock),
+UtsNamespace.name (RwLock),
 FutexHashBucket.waiters (spin Mutex; wakeups through a WakeQ after
 unlocking)
     ↓
@@ -673,6 +673,9 @@ Global subsystem locks (TASKLIST, fd table `Files`)  ← NOT IRQ-safe;
     fields of its `Task` read or changed under TASKLIST; its mm, fd
     table, fs context, namespaces, name, memory policy and I/O context
     under its alloc_lock (3.1.1); under them only leaves:
+    FsStruct.seq (SeqLock leaf, taken under TASKLIST in exec's
+    `check_unsafe_fs` with no alloc_lock held, and elsewhere with no
+    task lock held);
     SigHand.siglock (its owned state: Task.sig, SignalStruct.jobctl
     and shared, and its action table); SignalStruct.rlim (IrqSpinlock leaf;
     setrlimit/prlimit64 read the old limit, decide (with the
@@ -1752,8 +1755,10 @@ taken, except `cred_guard` around `exec_update`):
   ERESTARTNOINTR): a sibling waiting for it while the holder's exec
   waits in de_thread for that sibling to die is woken by the SIGKILL.
 - `exec_update` (`sync::RwSem`): `exec_replace_image` holds it for
-  writing, inside `cred_guard`, while it installs the new mm, name and
-  dumpability under TASKLIST and the task's alloc_lock; process_vm_readv/writev (`access_mm`),
+  writing, inside `cred_guard`, while it installs the new mm, name,
+  dumpability, personality/keep_caps/pdeath_signal resets (under
+  TASKLIST and the task's alloc_lock) and publishes the staged
+  credentials (lock-free after releasing TASKLIST); process_vm_readv/writev (`access_mm`),
   the /proc mm_access paths (maps, environ; the stat fields gated by
   access), migrate_pages and move_pages (`mempolicy::mm_target`, Linux
   find_mm_struct), pidfd_getfd and kcmp hold it for reading

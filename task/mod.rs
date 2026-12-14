@@ -281,7 +281,7 @@ impl Cred {
             egid: 0,
             fsuid: 0,
             fsgid: 0,
-            cap_inheritable: CAP_FULL_SET,
+            cap_inheritable: CAP_EMPTY_SET,
             cap_permitted: CAP_FULL_SET,
             cap_effective: CAP_FULL_SET,
             cap_bset: CAP_FULL_SET,
@@ -1122,6 +1122,12 @@ pub struct TaskInner {
 
     /// Ptrace options (PTRACE_O_TRACESYSGOOD, etc.)
     ptrace_options: u32,
+
+    /// Credentials snapshotted when the tracer attached (Linux
+    /// `task->ptracer_cred`: `current_cred()` of the caller in
+    /// PTRACE_ATTACH/SEIZE and of the tracee in PTRACE_TRACEME, inherited
+    /// on fork-ptrace, cleared by `ptrace_unlink`; prevents CVE-2019-13272)
+    pub(crate) ptracer_cred: Option<Arc<Cred>>,
 }
 
 impl TaskInner {
@@ -1151,6 +1157,7 @@ impl TaskInner {
             in_children: false,
             ptrace_message: 0,
             ptrace_options: 0,
+            ptracer_cred: None,
         }
     }
 

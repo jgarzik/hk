@@ -165,14 +165,15 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
         // (Linux wait_task_zombie: EXIT_TRACE, ptrace_unlink,
         // do_notify_parent); the tracer's process gets no child times
         let z = Zombie::Detached(tid);
-        if let Some(mut v) = table.get_mut(tid) {
-            crate::task::ptrace::ptrace_unlink(&mut v);
-        }
+        let ptracer_cred = table
+            .get_mut(tid)
+            .and_then(|mut v| crate::task::ptrace::ptrace_unlink(&mut v));
         let (told, gone) = tell(table, Some(z));
         let done = Unhashed {
             thread: None,
             told,
             gone,
+            ptracer_cred,
         };
         return Some((report, done));
     }
@@ -591,13 +592,14 @@ fn exit_locked(table: &mut GlobalTaskTable, tid: Tid, status: i32) -> Option<Unh
         thread: None,
         told,
         gone,
+        ptracer_cred: None,
     })
 }
 
 /// What a TASKLIST write section that released zombies leaves for
 /// after the lock (Linux release_task's work past tasklist_lock): the
 /// thread it took out of the list, its leader's notice, the leader it
-/// autoreaped
+/// autoreaped, and any detached `ptracer_cred`
 #[derive(Default)]
 struct Unhashed {
     /// The thread and its struct pid, pinned before the release cleared
@@ -605,6 +607,7 @@ struct Unhashed {
     thread: Option<(TaskRef, Option<Arc<crate::task::pid::Pid>>)>,
     told: Option<Told>,
     gone: Option<Reaped>,
+    ptracer_cred: Option<Arc<crate::task::Cred>>,
 }
 
 impl Unhashed {
@@ -648,7 +651,12 @@ fn unhash_thread(table: &mut GlobalTaskTable, tid: Tid, z: Option<Zombie>) -> Un
     let pid = table.get(tid).and_then(|v| v.thread_pid());
     let thread = table.remove(tid).map(|t| (t, pid));
     let (told, gone) = tell(table, z);
-    Unhashed { thread, told, gone }
+    Unhashed {
+        thread,
+        told,
+        gone,
+        ptracer_cred: None,
+    }
 }
 
 /// The notice thread `tid` of process `pid` leaving the list sends:
@@ -687,11 +695,13 @@ fn detach_zombie(table: &mut GlobalTaskTable, me: &Task) -> Option<Unhashed> {
     } else {
         (None, crate::signal::notify::ignoring_children(table, me))
     };
-    if let Some(mut v) = table.get_mut(tid) {
-        crate::task::ptrace::ptrace_unlink(&mut v);
-    }
+    let ptracer_cred = table
+        .get_mut(tid)
+        .and_then(|mut v| crate::task::ptrace::ptrace_unlink(&mut v));
     if !leader {
-        return Some(unhash_thread(table, tid, z));
+        let mut u = unhash_thread(table, tid, z);
+        u.ptracer_cred = ptracer_cred;
+        return Some(u);
     }
     let (told, mut gone) = tell(table, z);
     if dead {
@@ -701,6 +711,7 @@ fn detach_zombie(table: &mut GlobalTaskTable, me: &Task) -> Option<Unhashed> {
         thread: None,
         told,
         gone,
+        ptracer_cred,
     })
 }
 

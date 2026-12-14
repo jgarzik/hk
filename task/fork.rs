@@ -601,7 +601,7 @@ fn copy_process<FA: FrameAlloc<PhysAddr = u64>>(
     // Its namespaces (a new mount namespace moves its fs context),
     // installed once it is listed; its credentials' user namespace: a
     // new one with CLONE_NEWUSER (Linux copy_creds -> create_user_ns)
-    let child_ns = crate::ns::fork_nsproxy(config.flags, child_fs.as_deref())?;
+    let child_ns = crate::ns::fork_nsproxy(config.flags, child_fs.as_ref().map(|f| f.as_fs()))?;
     if let Some(inner) = t.inner.get_mut() {
         inner.user_ns = Some(child_ns.user_ns.clone());
     }
@@ -704,14 +704,22 @@ fn copy_process<FA: FrameAlloc<PhysAddr = u64>>(
             let cur = table
                 .view(&me)
                 .filter(|v| v.task.ptrace() != 0)
-                .and_then(|v| Some((v.task.ptrace(), v.ptrace_options, task_ref(v.tracer()?))));
-            let seized = if let Some((pt, opts, tr)) = cur
+                .and_then(|v| {
+                    Some((
+                        v.task.ptrace(),
+                        v.ptrace_options,
+                        task_ref(v.tracer()?),
+                        v.ptracer_cred.clone(),
+                    ))
+                });
+            let seized = if let Some((pt, opts, tr, tr_cred)) = cur
                 && let Some(mut c) = table.view_mut(&child_task)
             {
                 let pt = pt & !(PT_SYSCALL_TRACE | PT_SINGLESTEP);
                 c.set_ptrace(pt);
                 c.ptrace_options = opts;
                 c.set_tracer(Some(&tr));
+                c.ptracer_cred = tr_cred;
                 Some(pt & PT_SEIZED != 0)
             } else {
                 None
@@ -735,7 +743,7 @@ fn copy_process<FA: FrameAlloc<PhysAddr = u64>>(
     // Its fs context (CLONE_FS: the parent's, cwd changes affect both;
     // else a copy)
     if let Some(fs) = child_fs {
-        crate::fs::fsstruct::install_fork_fs(&child_task, fs, config.flags & CLONE_FS != 0);
+        fs.install(&child_task);
     }
 
     // Handle FD table (CLONE_FILES)
