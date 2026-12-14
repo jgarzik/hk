@@ -78,7 +78,8 @@ loading); HADL itself waits for the owner's go-ahead.
   demand (syscall and flags, ioctl request, socket triple, sockopt,
   netlink family and type, mount fstype and flags, /proc, /sys and
   /dev paths, prctl and fcntl commands) under `target/`, and marks
-  each present, absent or unknown in hk.
+  each present, absent or unknown in hk. Static pre-check for
+  lookahead package sets: `tools/debian-scan.py`.
 - Miss ledger: a `compat` trace system (`trace_event=compat`, mirrored
   to the serial log) with one event, comm and pid, per refusal that
   means "not implemented": ENOSYS, an ioctl dispatcher's default arm,
