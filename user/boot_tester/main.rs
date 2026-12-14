@@ -317,6 +317,7 @@ pub fn run_all_tests() {
     isolated(b"EXEC_ARGS", exec::exec_args::run_tests);
     isolated(b"EXEC_IDENTITY", exec::exec_identity::run_tests);
     isolated(b"EXEC_RACE", exec::exec_race::run_tests);
+    isolated(b"EXEC_SETID", exec::exec_setid::run_tests);
     isolated(b"PROCFS_ACCESS", proc::procfs_access::run_tests);
     proc::proc_hidepid::run_tests();
     proc::proc_seq::run_tests();

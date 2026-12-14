@@ -7,4 +7,5 @@ pub mod exec_args;
 pub mod exec_at;
 pub mod exec_identity;
 pub mod exec_race;
+pub mod exec_setid;
 pub mod script_exec;

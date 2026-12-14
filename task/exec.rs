@@ -7,6 +7,7 @@ use crate::arch::ArchPageTable;
 use crate::fs::FileRef;
 use crate::fs::file::DenyWrite;
 use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::arch::{FrameAlloc, PageFlags, PageTable, phys_to_virt};
@@ -148,6 +149,11 @@ pub struct ExecInfo<'a> {
     pub execfn: &'a [u8],
     /// Where the program interpreter was loaded (AT_BASE; 0 without one)
     pub base: u64,
+    /// The new image's credentials (AT_UID/AT_EUID/AT_GID/AT_EGID):
+    /// the caller's, or the staged set-id creds (`exec_creds`)
+    pub cred: &'a crate::task::Cred,
+    /// A secure exec (set-id: Linux `bprm->secureexec`, AT_SECURE)
+    pub secure: bool,
 }
 
 /// Writes the initial stack image through the new page table
@@ -250,8 +256,7 @@ fn auxv(info: &ExecInfo<'_>, random: u64, execfn: u64, platform: u64) -> [(u64, 
     const AT_HWCAP2: u64 = 26;
     const AT_EXECFN: u64 = 31;
     const AT_MINSIGSTKSZ: u64 = 51;
-    let c = crate::task::current_cred();
-    let secure = secureexec(&c);
+    let c = info.cred;
     [
         (AT_HWCAP, crate::arch::elf_hwcap()),
         (AT_PAGESZ, PAGE_SIZE),
@@ -266,7 +271,7 @@ fn auxv(info: &ExecInfo<'_>, random: u64, execfn: u64, platform: u64) -> [(u64, 
         (AT_EUID, u64::from(c.euid)),
         (AT_GID, u64::from(c.gid)),
         (AT_EGID, u64::from(c.egid)),
-        (AT_SECURE, u64::from(secure)),
+        (AT_SECURE, u64::from(info.secure)),
         (AT_RANDOM, random),
         (AT_HWCAP2, crate::arch::elf_hwcap2()),
         (AT_EXECFN, execfn),
@@ -918,11 +923,158 @@ fn user_frame() -> KernelResult<u64> {
 }
 
 /// The new image runs with privileges its caller lacks (Linux
-/// bprm->secureexec, AT_SECURE): hk exec keeps the credentials (no
-/// set-id or file capabilities yet, BUGS.md), so this is effective ids
-/// differing from the real ones
+/// `bprm->secureexec`, AT_SECURE). A plain exec (no set-id creds staged
+/// by `exec_creds`) keeps the caller's credentials, so this is its
+/// effective ids differing from its real ones
 fn secureexec(c: &crate::task::Cred) -> bool {
     c.uid != c.euid || c.gid != c.egid
+}
+
+/// Creds staged for the new image: the creds its auxv and identity
+/// report, the allocation to commit at the point of no return (None
+/// when they are the caller's, unchanged), and whether the exec is
+/// secure (Linux `bprm->cred` before `commit_creds`, `bprm->secureexec`)
+struct ExecCreds {
+    cred: crate::task::Cred,
+    arc: Option<Arc<crate::task::Cred>>,
+    secure: bool,
+}
+
+/// `gid` is the cred's real group or one of its supplementary groups
+/// (Linux `in_group_p`)
+fn in_group_p(c: &crate::task::Cred, gid: crate::task::Gid) -> bool {
+    c.gid == gid || c.groups.contains(gid)
+}
+
+/// The new image's creds from the executable file (Linux
+/// `bprm_creds_from_file`: `bprm_fill_uid` for the ids, then
+/// `cap_bprm_creds_from_file` for the caps, without file capabilities
+/// yet, BUGS.md). A set-id bit on a mount without `nosuid`, with
+/// mappings for both ids in the caller's user namespace and execute
+/// permission still there under the inode lock, raises the effective
+/// (and then saved/filesystem) ids to the file's owner/group; the real
+/// ids stay. `no_new_privs` suppresses the raise, and a tracer without
+/// CAP_SYS_PTRACE downgrades it as Linux does. Unchanged creds stage
+/// nothing to commit
+fn exec_creds(file: &File) -> KernelResult<ExecCreds> {
+    const S_ISUID: u16 = 0o4000;
+    const S_ISGID: u16 = 0o2000;
+    const S_IXGRP: u16 = 0o010;
+
+    let old = crate::task::current_cred();
+    let plain = || ExecCreds {
+        cred: old.clone(),
+        arc: None,
+        secure: secureexec(&old),
+    };
+    let Some(inode) = file.get_inode() else {
+        return Ok(plain());
+    };
+    if inode.mode().perm() & (S_ISUID | S_ISGID) == 0 {
+        return Ok(plain());
+    }
+    // Linux `mnt_may_suid` and `task_no_new_privs` gate the raise
+    // before the inode is read
+    if file
+        .mnt()
+        .is_some_and(|m| m.flags() & crate::fs::mount::MNT_NOSUID != 0)
+    {
+        return Ok(plain());
+    }
+    let no_new_privs = TASKLIST
+        .read()
+        .view(&percpu::current())
+        .is_some_and(|t| t.no_new_privs());
+    if no_new_privs {
+        return Ok(plain());
+    }
+    // Mode, owner and permission as one read under `i_rwsem`
+    // (Linux `bprm_fill_uid`'s `inode_lock`): a racing chmod/chown
+    // never pairs a new owner with the old set-id bits, and an exec
+    // bit lost meanwhile gives the raise up
+    let (mode, uid, gid, may_exec) = {
+        let _lock = inode.lock_shared();
+        (
+            inode.mode(),
+            inode.uid(),
+            inode.gid(),
+            crate::fs::dac::permission(&inode, crate::fs::MAY_EXEC).is_ok(),
+        )
+    };
+    if !may_exec {
+        return Ok(plain());
+    }
+    let ns = crate::ns::current_user_ns();
+    if ns.from_kuid(uid).is_none() || ns.from_kgid(gid).is_none() {
+        return Ok(plain());
+    }
+    let perm = mode.perm();
+    let setuid = perm & S_ISUID != 0;
+    // A setgid bit without group execute is mandatory locking, not a
+    // privilege raise (Linux `bprm_fill_uid`)
+    let setgid = perm & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP;
+    if !setuid && !setgid {
+        return Ok(plain());
+    }
+    let mut new = old.clone();
+    if setuid {
+        new.euid = uid;
+    }
+    if setgid {
+        new.egid = gid;
+    }
+    let id_changed = new.euid != old.euid || !in_group_p(&old, new.egid);
+    // No file capabilities (BUGS.md): Linux `get_file_caps` clears the
+    // permitted set, and `handle_privileged_root` refills it from the
+    // bounding and inheritable sets for a root effective or real uid
+    new.cap_permitted = crate::task::CAP_EMPTY_SET;
+    let root_uid = ns.to_kuid(0);
+    let effective = root_uid.is_some_and(|root| new.euid == root);
+    if root_uid.is_some_and(|root| new.euid == root || new.uid == root) {
+        new.cap_permitted = old.cap_bset.union(&old.cap_inheritable);
+    }
+    let me = percpu::current();
+    if (id_changed || !new.cap_permitted.is_subset(&old.cap_permitted))
+        && crate::task::ptrace::is_traced(&me)
+        && !crate::task::ptrace::ptracer_capable(&me)
+    {
+        // A tracer that may not follow the privileged image: no new
+        // ids without CAP_SETUID, and never more permitted caps than
+        // the caller had (Linux `cap_bprm_creds_from_file`)
+        if !crate::task::capable(crate::task::CAP_SETUID) {
+            new.euid = new.uid;
+            new.egid = new.gid;
+        }
+        new.cap_permitted = new.cap_permitted.intersect(&old.cap_permitted);
+    }
+    new.suid = new.euid;
+    new.fsuid = new.euid;
+    new.sgid = new.egid;
+    new.fsgid = new.egid;
+    if id_changed {
+        new.cap_ambient = crate::task::CAP_EMPTY_SET;
+    }
+    new.cap_permitted = new.cap_permitted.union(&new.cap_ambient);
+    new.cap_effective = if effective {
+        new.cap_permitted
+    } else {
+        new.cap_ambient
+    };
+    let secure = id_changed
+        || new.euid != old.uid
+        || new.egid != old.gid
+        || (root_uid.is_some_and(|root| new.uid != root)
+            && (effective || !new.cap_permitted.is_subset(&new.cap_ambient)));
+    let arc = if new == old {
+        None
+    } else {
+        Some(crate::util::kalloc::try_arc(new.clone())?)
+    };
+    Ok(ExecCreds {
+        cred: new,
+        arc,
+        secure,
+    })
 }
 
 /// Name and dumpability a new image gets (Linux begin_new_exec sets
@@ -940,7 +1092,7 @@ pub struct ExecIdentity {
 /// (suid_dumpable 0) for a secure exec or an image the caller may not
 /// read (would_dump: BINPRM_FLAGS_ENFORCE_NONDUMP, so an execute-only
 /// binary cannot be read through ptrace or /proc), else dumpable
-fn exec_identity(path: &[u8], file: &File) -> ExecIdentity {
+fn exec_identity(path: &[u8], file: &File, secure: bool) -> ExecIdentity {
     use super::dumpable::{SUID_DUMP_DISABLE, SUID_DUMP_USER};
     let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
     let mut name = [0u8; 16];
@@ -949,8 +1101,7 @@ fn exec_identity(path: &[u8], file: &File) -> ExecIdentity {
     let readable = file
         .get_inode()
         .is_some_and(|i| crate::fs::dac::permission(&i, crate::fs::MAY_READ).is_ok());
-    let c = crate::task::current_cred();
-    let dumpable = if readable && !secureexec(&c) {
+    let dumpable = if readable && !secure {
         SUID_DUMP_USER
     } else {
         SUID_DUMP_DISABLE
@@ -958,7 +1109,7 @@ fn exec_identity(path: &[u8], file: &File) -> ExecIdentity {
     ExecIdentity {
         name,
         dumpable,
-        secure: secureexec(&c),
+        secure,
     }
 }
 
@@ -1169,6 +1320,13 @@ where
         apply_relocations(&elf, &image, base_addr, &new_page_table);
     }
 
+    // The new image's creds from the executable (Linux
+    // `bprm_creds_from_file` in `begin_new_exec`): staged now so the
+    // stack's auxv reports them, committed after `de_thread` below;
+    // `file` is the script's interpreter after `resolve_scripts`, as
+    // Linux computes from the final binary, never the PT_INTERP loader
+    let staged = exec_creds(&file)?;
+
     // Set up user stack with argv, envp and the auxiliary vector
     let info = ExecInfo {
         entry: elf.entry + base_addr,
@@ -1181,6 +1339,8 @@ where
         phent: elf.phent,
         phnum: elf.phnum,
         execfn: pathname,
+        cred: &staged.cred,
+        secure: staged.secure,
     };
     let args = setup_user_stack(
         &mut new_page_table,
@@ -1202,7 +1362,7 @@ where
     }
     let user_sp = args.start_stack;
 
-    let ident = exec_identity(pathname, &file);
+    let ident = exec_identity(pathname, &file, staged.secure);
 
     // The point of no return (Linux begin_new_exec sets
     // point_of_no_return before de_thread): from here a failure kills
@@ -1228,6 +1388,12 @@ where
     }
 
     // Now we need to update the current task and switch to the new address space
+
+    // The staged set-id creds (Linux `commit_creds(bprm->cred)` in
+    // `begin_new_exec`; a plain exec stages none and keeps its creds)
+    if let Some(cred) = staged.arc {
+        crate::task::commit_creds(cred);
+    }
 
     // The thread and process keyrings are not for the new image (Linux
     // prepare_exec_creds)

@@ -16,6 +16,9 @@
 //! `boot_tester2 sleep`: write a byte to fd 3, then sleep until killed.
 //! `boot_tester2 fpzero`: exit 0 if the FP/SIMD registers started in
 //! their initial state.
+//! `boot_tester2 idroot`/`idboth`/`idgroup`/`idplain`: exit 0 if the
+//! res ids, AT_SECURE and dumpability are the set-id outcome named
+//! (EXEC_SETID), else a small code for the failed group.
 //! Started with argc 0, it exits 7.
 
 #![no_std]
@@ -25,8 +28,8 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 
 use hk_syscall::{
-    sys_exit, sys_fcntl, sys_getegid, sys_geteuid, sys_getgid, sys_getpid, sys_getppid, sys_getuid,
-    sys_pause, sys_prctl, sys_readlink, sys_write,
+    sys_exit, sys_fcntl, sys_getegid, sys_geteuid, sys_getgid, sys_getpid, sys_getppid,
+    sys_getresgid, sys_getresuid, sys_getuid, sys_pause, sys_prctl, sys_readlink, sys_write,
 };
 
 /// Print a string to stdout
@@ -255,6 +258,46 @@ fn auxv_check(sp: *const u64) -> ! {
     sys_exit(0);
 }
 
+/// Value of auxv `key` on the initial stack (see `auxv_check`)
+fn auxv_value(sp: *const u64, key: u64) -> u64 {
+    let argc = unsafe { *sp } as usize;
+    let mut p = unsafe { sp.add(1 + argc + 1) };
+    while unsafe { *p } != 0 {
+        p = unsafe { p.add(1) };
+    }
+    aux(unsafe { p.add(1) }, key).unwrap_or(u64::MAX)
+}
+
+/// set-id modes: the res ids are `(ruid, euid, suid)` and
+/// `(rgid, egid, sgid)`, AT_SECURE is `secure`, and the image is
+/// dumpable exactly when it is not secure; exit 0, else 1/2/3/4 for
+/// the uid, gid, AT_SECURE or dumpability group, 5 if an id read fails
+fn id_check(sp: *const u64, want_u: [u32; 3], want_g: [u32; 3], secure: u64) -> ! {
+    const PR_GET_DUMPABLE: i32 = 3;
+    const AT_SECURE: u64 = 23;
+    let mut u = [0u32; 3];
+    let mut g = [0u32; 3];
+    let (up, gp) = (u.as_mut_ptr(), g.as_mut_ptr());
+    if sys_getresuid(up, unsafe { up.add(1) }, unsafe { up.add(2) }) != 0
+        || sys_getresgid(gp, unsafe { gp.add(1) }, unsafe { gp.add(2) }) != 0
+    {
+        sys_exit(5);
+    }
+    if u != want_u {
+        sys_exit(1);
+    }
+    if g != want_g {
+        sys_exit(2);
+    }
+    if auxv_value(sp, AT_SECURE) != secure {
+        sys_exit(3);
+    }
+    if sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != (1 - secure as i64) {
+        sys_exit(4);
+    }
+    sys_exit(0);
+}
+
 /// stack mode: exec maps only the stack pages holding the arguments
 /// (Linux setup_arg_pages): a page 64KB below the initial stack pointer
 /// (inside Linux's 128KB stack_expand) is not resident until touched;
@@ -466,6 +509,10 @@ extern "C" fn rust_start(sp: *const u64) -> ! {
         b"exe" => exe_check(),
         b"comm" => comm_check(),
         b"dumpable" => sys_exit(sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) as u64),
+        b"idroot" => id_check(sp, [1000, 0, 0], [1000, 1000, 1000], 1),
+        b"idboth" => id_check(sp, [1000, 0, 0], [1000, 1234, 1234], 1),
+        b"idgroup" => id_check(sp, [1000, 1000, 1000], [1000, 1234, 1234], 1),
+        b"idplain" => id_check(sp, [1000, 1000, 1000], [1000, 1000, 1000], 0),
         b"ids" => {
             // getpid and gettid, to fd 3 (exec from a thread: both are
             // the old leader's pid)

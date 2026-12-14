@@ -288,6 +288,22 @@ pub fn is_traced(t: &Task) -> bool {
         .is_some_and(|v| v.task.ptrace() != 0)
 }
 
+/// The tracer of `t` holds CAP_SYS_PTRACE (Linux `ptracer_capable`:
+/// no tracer restricts nothing). Exec asks it before letting a set-id
+/// image keep new ids under a tracer (Linux `cap_bprm_creds_from_file`)
+pub fn ptracer_capable(t: &Task) -> bool {
+    let table = TASKLIST.read();
+    let Some(v) = table.view(t) else {
+        return true;
+    };
+    let Some(tracer) = v.tracer() else {
+        return true;
+    };
+    table
+        .view(tracer)
+        .is_some_and(|v| v.cred().cap_effective.has(CAP_SYS_PTRACE))
+}
+
 // =============================================================================
 // PTRACE_TRACEME implementation
 // =============================================================================

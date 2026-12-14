@@ -575,7 +575,9 @@ VFS locks (detailed order):
                    lock_rename, regular file write, truncate and
                    fallocate, the
                    mountpoint during attach (Linux lock_mount); shared:
-                   path-walk lookup on a dcache miss, readdir;
+                   path-walk lookup on a dcache miss, readdir, exec's
+                   set-id creds read (inside `cred_guard`, released
+                   before the creds commit under TASKLIST);
                    parent directory -> the link/unlink/rename victim or
                    link source, two non-directories by address)
         ↓
