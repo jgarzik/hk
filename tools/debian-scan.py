@@ -100,7 +100,12 @@ def scan_rootfs(root: Path, owners: dict[str, str]) -> dict[str, set[str]]:
             except OSError:
                 continue
             rel = "/" + os.path.relpath(fpath, root_str).replace(os.sep, "/")
-            pkg = owners.get(rel, "?")
+            pkg = owners.get(rel)
+            if pkg is None and rel.startswith("/usr/"):
+                # Debian usrmerge: files live under /usr/{bin,sbin,lib*} while
+                # dpkg metadata may still record the pre-merge /bin, /sbin, /lib path.
+                pkg = owners.get(rel[4:])
+            pkg = pkg or "?"
             for match in set(PATH_RE.findall(data)):
                 cleaned = match.decode("ascii", errors="ignore").rstrip("./")
                 if cleaned:
