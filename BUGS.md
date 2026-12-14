@@ -317,16 +317,6 @@ hardware (Linux arm64 smp_init_cpus / of_get_cpu_hwid):
 - Without a usable DT, a hardcoded table of 4 CPUs (ids 0-3) is used
   instead of booting just the boot CPU.
 
-## exec ignores file capabilities
-
-**Location**: `task/exec.rs` (`exec_creds`)
-
-Linux execve applies file capabilities (security.capability) to the
-permitted set (cap_bprm_creds_from_file). hk honours the set-id bits
-but not the xattr, so a file-capability binary gets no permitted set
-from it (and a setuid-root binary with file capabilities would take
-the legacy root raise instead of only the file caps).
-
 ## CPU-time timer gaps
 
 **Location**: `time/cpu_timer.rs`, `time/posix_timer.rs`

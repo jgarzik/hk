@@ -438,6 +438,43 @@ fn cap_noroot_check() -> ! {
     sys_exit(0);
 }
 
+/// File-capability exec check: checks uid/euid, AT_SECURE=1, dumpable=0,
+/// and exact effective/permitted low capability masks
+fn fcap_check(sp: *const u64, want_euid: u32, want_eff: u32, want_perm: u32) -> ! {
+    const PR_GET_DUMPABLE: i32 = 3;
+    const AT_SECURE: u64 = 23;
+    let mut u = [0u32; 3];
+    let up = u.as_mut_ptr();
+    if sys_getresuid(up, unsafe { up.add(1) }, unsafe { up.add(2) }) != 0 {
+        sys_exit(1);
+    }
+    if u != [1000, want_euid, want_euid] {
+        sys_exit(2);
+    }
+    if auxv_value(sp, AT_SECURE) != 1 {
+        sys_exit(3);
+    }
+    if sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0 {
+        sys_exit(4);
+    }
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        sys_exit(5);
+    }
+    if data[0].effective != want_eff
+        || data[1].effective != 0
+        || data[0].permitted != want_perm
+        || data[1].permitted != 0
+    {
+        sys_exit(6);
+    }
+    sys_exit(0);
+}
+
 /// PR_CAPBSET_DROP across setuid-root exec: CAP_NET_RAW (13) stays
 /// absent from bounding, permitted and effective while CAP_SYS_ADMIN
 /// (21) is granted
@@ -689,6 +726,9 @@ extern "C" fn rust_start(sp: *const u64) -> ! {
         b"capamb" => cap_amb_check(sp),
         b"capnoroot" => cap_noroot_check(),
         b"capbsetdrop" => cap_bsetdrop_check(),
+        b"fcap_eff" => fcap_check(sp, 1000, 1 << 13, 1 << 13),
+        b"fcap_perm" => fcap_check(sp, 1000, 0, 1 << 13),
+        b"fcap_suid_mix" => fcap_check(sp, 0, 1 << 13, 1 << 13),
         b"ids" => {
             // getpid and gettid, to fd 3 (exec from a thread: both are
             // the old leader's pid)

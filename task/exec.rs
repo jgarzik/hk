@@ -978,70 +978,66 @@ fn check_unsafe_fs() -> (bool, Option<crate::fs::fsstruct::InExecGuard>) {
     }
 }
 
-/// Apply set-user-ID / set-group-ID bits from `file` to `new` (Linux
-/// `bprm_fill_uid`): checks `mnt_may_suid` and `no_new_privs`, reads
-/// mode/owner/group and rechecks `MAY_EXEC` atomically under shared
-/// `i_rwsem`, verifies user-ns mappings, and updates `euid`/`egid` and
-/// `per_clear`.
-fn bprm_fill_uid(
+/// Read set-id attributes and `security.capability` atomically from
+/// `file` under one shared `i_rwsem` hold (Linux `bprm_fill_uid` +
+/// `get_file_caps`), so a racing `chown`/`chmod`/`setxattr` can never
+/// pair old set-id bits with cleared file caps or a new owner.
+fn read_exec_privs(
     file: &File,
     no_new_privs: bool,
     ns: &crate::ns::UserNamespace,
     new: &mut crate::task::Cred,
     per_clear: &mut u32,
-) {
+) -> KernelResult<Option<crate::fs::dac::VfsFileCaps>> {
     const S_ISUID: u16 = 0o4000;
     const S_ISGID: u16 = 0o2000;
     const S_IXGRP: u16 = 0o010;
 
-    if !mnt_may_suid(file) || no_new_privs {
-        return;
+    if !mnt_may_suid(file) {
+        return Ok(None);
     }
     let Some(inode) = file.get_inode() else {
-        return;
+        return Ok(None);
     };
-    if inode.mode().perm() & (S_ISUID | S_ISGID) == 0 {
-        return;
-    }
-    // Mode, owner and permission as one read under `i_rwsem`
-    // (Linux `bprm_fill_uid`'s `inode_lock`): a racing chmod/chown
-    // never pairs a new owner with the old set-id bits, and an exec
-    // bit lost meanwhile gives the raise up
-    let (mode, uid, gid, may_exec) = {
+    let (mode, uid, gid, may_exec, fcaps) = {
         let _lock = inode.lock_shared();
-        (
-            inode.mode(),
-            inode.uid(),
-            inode.gid(),
-            crate::fs::dac::permission(&inode, crate::fs::MAY_EXEC).is_ok(),
-        )
+        let mode = inode.mode();
+        let fcaps = crate::fs::dac::read_vfs_cap(&inode, ns)?;
+        if !no_new_privs && mode.perm() & (S_ISUID | S_ISGID) != 0 {
+            (
+                mode,
+                inode.uid(),
+                inode.gid(),
+                crate::fs::dac::permission(&inode, crate::fs::MAY_EXEC).is_ok(),
+                fcaps,
+            )
+        } else {
+            (mode, 0, 0, false, fcaps)
+        }
     };
-    if !may_exec {
-        return;
+    if may_exec && ns.from_kuid(uid).is_some() && ns.from_kgid(gid).is_some() {
+        let perm = mode.perm();
+        if perm & S_ISUID != 0 {
+            *per_clear |= PER_CLEAR_ON_SETID;
+            new.euid = uid;
+        }
+        // A setgid bit without group execute is mandatory locking, not a
+        // privilege raise (Linux `bprm_fill_uid`)
+        if perm & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP {
+            *per_clear |= PER_CLEAR_ON_SETID;
+            new.egid = gid;
+        }
     }
-    if ns.from_kuid(uid).is_none() || ns.from_kgid(gid).is_none() {
-        return;
-    }
-    let perm = mode.perm();
-    if perm & S_ISUID != 0 {
-        *per_clear |= PER_CLEAR_ON_SETID;
-        new.euid = uid;
-    }
-    // A setgid bit without group execute is mandatory locking, not a
-    // privilege raise (Linux `bprm_fill_uid`)
-    if perm & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP {
-        *per_clear |= PER_CLEAR_ON_SETID;
-        new.egid = gid;
-    }
+    Ok(fcaps)
 }
 
 /// The new image's creds from the executable file (Linux
 /// `bprm_creds_from_file`: `bprm_fill_uid` for set-id bits, then
-/// `cap_bprm_creds_from_file` unconditionally on every exec). Always
-/// resets saved/fs ids to the effective ones and recomputes capability
-/// sets, even for a plain binary; downgrades any privilege gain under
-/// `no_new_privs`, `LSM_UNSAFE_SHARE` (`CLONE_FS`), or an incapable
-/// ptracer (`ptracer_cred`).
+/// `cap_bprm_creds_from_file` with file capabilities unconditionally on
+/// every exec). Always resets saved/fs ids to the effective ones and
+/// recomputes capability sets, even for a plain binary; downgrades any
+/// privilege gain under `no_new_privs`, `LSM_UNSAFE_SHARE` (`CLONE_FS`),
+/// or an incapable ptracer (`ptracer_cred`).
 fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCreds> {
     let old = crate::task::current_cred();
     let me = percpu::current();
@@ -1050,15 +1046,34 @@ fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCreds> {
 
     let mut new = old.clone();
     let mut per_clear = 0u32;
-    bprm_fill_uid(file, no_new_privs, &ns, &mut new, &mut per_clear);
+    let fcaps = read_exec_privs(file, no_new_privs, &ns, &mut new, &mut per_clear)?;
 
     // Linux `cap_bprm_creds_from_file` (runs unconditionally on every exec)
-    let has_fcap = false;
     new.cap_permitted = crate::task::CAP_EMPTY_SET;
-    let root_uid = ns.to_kuid(0);
     let mut effective = false;
-    // Linux `handle_privileged_root`: skipped when `SECBIT_NOROOT` is set
-    if old.securebits & crate::task::securebits::SECBIT_NOROOT == 0 {
+    let mut has_fcap = false;
+    if let Some(fc) = fcaps {
+        // Linux `bprm_caps_from_vfs_caps`:
+        // pP' = (X & fP) | (pI & fI); EPERM if forced fP bits are missing
+        // with the legacy effective bit set
+        effective = fc.effective;
+        has_fcap = true;
+        new.cap_permitted = old
+            .cap_bset
+            .intersect(&fc.permitted)
+            .union(&old.cap_inheritable.intersect(&fc.inheritable));
+        if (fc.permitted.0 & !new.cap_permitted.0) != 0 && effective {
+            return Err(KernelError::NotPermitted);
+        }
+    }
+
+    let root_uid = ns.to_kuid(0);
+    // Linux `handle_privileged_root`: skipped when `SECBIT_NOROOT` is
+    // set, or when a setuid-root binary run by non-root also carries
+    // file capabilities (`has_fcap && __is_suid(root_uid, new)`)
+    let suid_root_with_fcap =
+        has_fcap && root_uid.is_some_and(|root| new.uid != root && new.euid == root);
+    if old.securebits & crate::task::securebits::SECBIT_NOROOT == 0 && !suid_root_with_fcap {
         if root_uid.is_some_and(|root| new.euid == root || new.uid == root) {
             new.cap_permitted = old.cap_bset.union(&old.cap_inheritable);
         }

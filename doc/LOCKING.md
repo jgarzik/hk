@@ -572,12 +572,12 @@ VFS locks (detailed order):
     SuperBlock.s_vfs_rename_mutex (cross-directory rename only)
         ↓
     Inode.i_rwsem (sync::RwSem; exclusive: directory operations,
-                   lock_rename, regular file write, truncate and
-                   fallocate, the
+                   lock_rename, regular file write, truncate,
+                   fallocate, setxattr and removexattr, the
                    mountpoint during attach (Linux lock_mount); shared:
                    path-walk lookup on a dcache miss, readdir, exec's
-                   set-id creds read (inside `cred_guard`, released
-                   before the creds commit under TASKLIST);
+                   set-id and file-capability creds read (inside
+                   `cred_guard`, released before `exec_update`);
                    parent directory -> the link/unlink/rename victim or
                    link source, two non-directories by address)
         ↓

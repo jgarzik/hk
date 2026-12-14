@@ -585,10 +585,17 @@ fn copy_xattr_value_from_user(value_ptr: UserPtr<u8>, size: u64) -> KernelResult
     Ok(value)
 }
 
-/// Linux vfs_setxattr, write access already held: the permission
-/// check, then the file system's op
+/// Linux vfs_setxattr, write access already held: under exclusive
+/// `i_rwsem`, validate `security.capability` (header first, then
+/// CAP_SETFCAP, matching Linux `cap_convert_nscap`) or run
+/// `xattr_permission`, then call the file system's op.
 fn setxattr_inode(inode: &InodeRef, name: &[u8], value: &[u8], flags: i32) -> KernelResult<()> {
-    super::dac::xattr_permission(inode, name, super::dac::MAY_WRITE)?;
+    let _lock = inode.lock();
+    if name == super::dac::XATTR_NAME_CAPS {
+        super::dac::validate_vfs_cap_set(value)?;
+    } else {
+        super::dac::xattr_permission(inode, name, super::dac::MAY_WRITE)?;
+    }
     inode
         .i_op()
         .setxattr(inode, name, value, flags as u32)
@@ -836,8 +843,10 @@ pub fn sys_flistxattr(fd: i32, list_ptr: UserPtr<u8>, size: u64) -> KernelResult
     listxattr_inode(&inode, list_ptr, size)
 }
 
-/// Linux vfs_removexattr, write access already held
+/// Linux vfs_removexattr, write access already held: under exclusive
+/// `i_rwsem`, check permission and remove the attribute.
 fn removexattr_inode(inode: &InodeRef, name: &[u8]) -> KernelResult<()> {
+    let _lock = inode.lock();
     super::dac::xattr_permission(inode, name, super::dac::MAY_WRITE)?;
     inode.i_op().removexattr(inode, name).map_err(xattr_err)
 }
