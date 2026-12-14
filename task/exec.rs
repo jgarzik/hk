@@ -1895,12 +1895,11 @@ pub fn exec_replace_image(
     let me = current();
     let new = mm.arc().clone();
 
-    // The new mm, name, dumpability, personality, keep_caps and staged
-    // creds together (Linux `exec_mmap`, `__set_task_comm`,
-    // `set_dumpable`, `commit_creds`), under `cred_guard_mutex` and
-    // `exec_update_lock` so no reader sees the new creds with the old
-    // mm or dumpability, and `commit_creds` never touches a vfork
-    // parent's shared mm
+    // The new mm, name, dumpability, personality and staged creds
+    // together (Linux `exec_mmap`, `__set_task_comm`, `set_dumpable`,
+    // `commit_creds`), under `cred_guard_mutex` and `exec_update_lock`
+    // so no reader sees the new creds with the old mm or dumpability,
+    // and `commit_creds` never touches a vfork parent's shared mm
     let old = guard.exec_update(|| {
         let old = {
             let mut table = TASKLIST.write();
