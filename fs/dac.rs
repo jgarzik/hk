@@ -16,7 +16,7 @@ use super::inode::{Gid, Inode, InodeMode, Uid};
 use super::superblock::WriteAccess;
 use crate::task::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_EMPTY_SET, CAP_FOWNER, CAP_FSETID,
-    CAP_SYS_ADMIN, Cred,
+    CAP_FULL_SET, CAP_SETFCAP, CAP_SYS_ADMIN, Cred, KernelCap,
 };
 
 /// Permission mask: may execute / search
@@ -326,16 +326,148 @@ pub fn kill_bits(c: &Cred, inode: &Inode) -> u16 {
     kill
 }
 
-/// file_remove_privs: drop set-id bits before data changes; the caller
-/// holds i_rwsem (write, truncate), as chmod and chown do
+/// File capability xattr name (Linux `XATTR_NAME_CAPS`)
+pub const XATTR_NAME_CAPS: &[u8] = b"security.capability";
+
+const VFS_CAP_REVISION_MASK: u32 = 0xFF00_0000;
+const VFS_CAP_FLAGS_EFFECTIVE: u32 = 0x0000_0001;
+const VFS_CAP_REVISION_1: u32 = 0x0100_0000;
+const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+const VFS_CAP_REVISION_3: u32 = 0x0300_0000;
+const XATTR_CAPS_SZ_1: usize = 12;
+const XATTR_CAPS_SZ_2: usize = 20;
+const XATTR_CAPS_SZ_3: usize = 24;
+
+/// Parsed on-disk file capabilities (Linux `struct cpu_vfs_cap_data`)
+#[derive(Debug, Clone, Copy)]
+pub struct VfsFileCaps {
+    pub effective: bool,
+    pub permitted: KernelCap,
+    pub inheritable: KernelCap,
+    pub rootid: Uid,
+}
+
+fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// Validate a `setxattr("security.capability", ...)` payload and caller
+/// privilege (Linux `cap_convert_nscap`): only v2 (20 bytes) and v3
+/// (24 bytes) with no unknown flag bits are accepted (EINVAL), caller
+/// must hold `CAP_SETFCAP` (EPERM), and v3's `rootid` must map in the
+/// caller's user namespace (EINVAL).
+pub fn validate_vfs_cap_set(value: &[u8]) -> Result<(), KernelError> {
+    if value.len() < 4 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let magic = le_u32(value, 0);
+    let sans_eff = magic & !VFS_CAP_FLAGS_EFFECTIVE;
+    let is_v2 = value.len() == XATTR_CAPS_SZ_2 && sans_eff == VFS_CAP_REVISION_2;
+    let is_v3 = value.len() == XATTR_CAPS_SZ_3 && sans_eff == VFS_CAP_REVISION_3;
+    if !is_v2 && !is_v3 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if !capable(&cred(), CAP_SETFCAP) {
+        return Err(KernelError::NotPermitted);
+    }
+    if is_v3 {
+        let rootid = le_u32(value, 20);
+        if crate::ns::current_user_ns().to_kuid(rootid).is_none() {
+            return Err(KernelError::InvalidArgument);
+        }
+    }
+    Ok(())
+}
+
+/// Parse an inode's `security.capability` xattr bytes (Linux
+/// `get_vfs_caps_from_disk`): supports v1 (12 bytes), v2 (20 bytes),
+/// and v3 (24 bytes); returns `Ok(None)` if v3's `rootid` does not
+/// match the caller's user namespace root, `Err(InvalidArgument)` if
+/// malformed.
+pub fn parse_vfs_cap(
+    raw: &[u8],
+    ns: &crate::ns::UserNamespace,
+) -> Result<Option<VfsFileCaps>, KernelError> {
+    if raw.len() < 4 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let magic = le_u32(raw, 0);
+    let rev = magic & VFS_CAP_REVISION_MASK;
+    let (perm, inh, rootid) = match rev {
+        VFS_CAP_REVISION_1 if raw.len() == XATTR_CAPS_SZ_1 => {
+            (u64::from(le_u32(raw, 4)), u64::from(le_u32(raw, 8)), 0u32)
+        }
+        VFS_CAP_REVISION_2 if raw.len() == XATTR_CAPS_SZ_2 => (
+            u64::from(le_u32(raw, 4)) | (u64::from(le_u32(raw, 12)) << 32),
+            u64::from(le_u32(raw, 8)) | (u64::from(le_u32(raw, 16)) << 32),
+            0u32,
+        ),
+        VFS_CAP_REVISION_3 if raw.len() == XATTR_CAPS_SZ_3 => (
+            u64::from(le_u32(raw, 4)) | (u64::from(le_u32(raw, 12)) << 32),
+            u64::from(le_u32(raw, 8)) | (u64::from(le_u32(raw, 16)) << 32),
+            le_u32(raw, 20),
+        ),
+        _ => return Err(KernelError::InvalidArgument),
+    };
+    // Limit file caps to the filesystem's root or the v3 rootid matching
+    // the caller's user namespace root (Linux `vfsuid_root_in_currentns`)
+    if ns.to_kuid(0) != Some(rootid) {
+        return Ok(None);
+    }
+    Ok(Some(VfsFileCaps {
+        effective: magic & VFS_CAP_FLAGS_EFFECTIVE != 0,
+        permitted: KernelCap(perm).intersect(&CAP_FULL_SET),
+        inheritable: KernelCap(inh).intersect(&CAP_FULL_SET),
+        rootid,
+    }))
+}
+
+/// Read `security.capability` from `inode` (Linux `get_vfs_caps_from_disk`),
+/// returning `Ok(None)` when absent or unsupported by the filesystem.
+/// Caller holds `i_rwsem` (shared or exclusive).
+pub fn read_vfs_cap(
+    inode: &Inode,
+    ns: &crate::ns::UserNamespace,
+) -> Result<Option<VfsFileCaps>, KernelError> {
+    let mut buf = [0u8; XATTR_CAPS_SZ_3];
+    match inode.i_op().getxattr(inode, XATTR_NAME_CAPS, &mut buf) {
+        Ok(n) => parse_vfs_cap(&buf[..n], ns),
+        Err(KernelError::NoData | KernelError::OperationNotSupported) => Ok(None),
+        Err(KernelError::Range) => Err(KernelError::InvalidArgument),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove `security.capability` if present on `inode` (Linux
+/// `cap_inode_need_killpriv` + `cap_inode_killpriv`). Caller holds
+/// exclusive `i_rwsem`.
+fn kill_fcap(inode: &Inode) {
+    if inode
+        .i_op()
+        .getxattr(inode, XATTR_NAME_CAPS, &mut [])
+        .is_ok()
+    {
+        let _ = inode.i_op().removexattr(inode, XATTR_NAME_CAPS);
+    }
+}
+
+/// file_remove_privs: drop set-id bits (unless `CAP_FSETID`) and always
+/// strip `security.capability` before data changes on a regular file;
+/// the caller holds exclusive `i_rwsem` (write, truncate, fallocate).
 pub fn remove_privs(inode: &Inode) {
-    if inode.mode().perm() & (S_ISUID | S_ISGID) == 0 {
+    let mode = inode.mode();
+    if !mode.is_file() {
         return;
     }
-    let kill = kill_bits(&cred(), inode);
-    if kill != 0 {
-        inode.clear_mode_bits(kill);
+    if mode.perm() & (S_ISUID | S_ISGID) != 0 {
+        let kill = kill_bits(&cred(), inode);
+        if kill != 0 {
+            inode.clear_mode_bits(kill);
+        }
     }
+    // Linux `dentry_needs_remove_privs` -> `cap_inode_need_killpriv`:
+    // file capabilities are always cleared on write/truncate, even for root
+    kill_fcap(inode);
 }
 
 /// chmod: owner or CAP_FOWNER; S_ISGID silently dropped unless the
@@ -420,6 +552,11 @@ pub fn chown(p: &super::Path, uid: Option<Uid>, gid: Option<Gid>) -> Result<(), 
     if kill != 0 {
         inode.clear_mode_bits(kill);
     }
+    // Linux `chown_common`: ATTR_KILL_PRIV strips security.capability
+    // on non-directories even for root
+    if !mode.is_dir() {
+        kill_fcap(inode);
+    }
     // chown_common: ATTR_CTIME even when no id changes
     inode.set_times(None, None, Some(crate::time::TIMEKEEPER.current_time()));
     Ok(())
@@ -451,11 +588,13 @@ pub fn may_truncate(inode: &Inode) -> Result<(), KernelError> {
     permission(inode, MAY_WRITE)
 }
 
-/// xattr_permission: security.* and system.* are left to the file
-/// system, trusted.* needs CAP_SYS_ADMIN, user.* only exists on regular
-/// files, directories and sockets (sticky directories: owner only for
-/// writes); then plain permission. Denials that hide a name are ENODATA
-/// for reads.
+/// xattr_permission: `security.*` reads are open, writes need
+/// `CAP_SYS_ADMIN` (or `CAP_SETFCAP` for `security.capability` — for
+/// `setxattr`, `validate_vfs_cap_set` checks header validity before
+/// `CAP_SETFCAP`); `system.*` is left to the file system; `trusted.*`
+/// needs `CAP_SYS_ADMIN`; `user.*` only exists on regular files,
+/// directories and sockets (sticky directories: owner only for writes);
+/// then plain permission. Denials that hide a name are ENODATA for reads.
 pub fn xattr_permission(inode: &Inode, name: &[u8], mask: u32) -> Result<(), KernelError> {
     let c = cred();
     let hidden = if mask & MAY_WRITE != 0 {
@@ -463,7 +602,24 @@ pub fn xattr_permission(inode: &Inode, name: &[u8], mask: u32) -> Result<(), Ker
     } else {
         KernelError::NoData
     };
-    if name.starts_with(b"security.") || name.starts_with(b"system.") {
+    if name.starts_with(b"security.") {
+        if mask & MAY_WRITE == 0 {
+            return Ok(());
+        }
+        if name == XATTR_NAME_CAPS {
+            return if capable(&c, CAP_SETFCAP) {
+                Ok(())
+            } else {
+                Err(KernelError::NotPermitted)
+            };
+        }
+        return if capable(&c, CAP_SYS_ADMIN) {
+            Ok(())
+        } else {
+            Err(KernelError::NotPermitted)
+        };
+    }
+    if name.starts_with(b"system.") {
         return Ok(());
     }
     if name.starts_with(b"trusted.") {

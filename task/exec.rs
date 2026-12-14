@@ -7,6 +7,7 @@ use crate::arch::ArchPageTable;
 use crate::fs::FileRef;
 use crate::fs::file::DenyWrite;
 use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::arch::{FrameAlloc, PageFlags, PageTable, phys_to_virt};
@@ -148,6 +149,11 @@ pub struct ExecInfo<'a> {
     pub execfn: &'a [u8],
     /// Where the program interpreter was loaded (AT_BASE; 0 without one)
     pub base: u64,
+    /// The new image's credentials (AT_UID/AT_EUID/AT_GID/AT_EGID):
+    /// the caller's, or the staged set-id creds (`exec_creds`)
+    pub cred: &'a crate::task::Cred,
+    /// A secure exec (set-id: Linux `bprm->secureexec`, AT_SECURE)
+    pub secure: bool,
 }
 
 /// Writes the initial stack image through the new page table
@@ -250,8 +256,7 @@ fn auxv(info: &ExecInfo<'_>, random: u64, execfn: u64, platform: u64) -> [(u64, 
     const AT_HWCAP2: u64 = 26;
     const AT_EXECFN: u64 = 31;
     const AT_MINSIGSTKSZ: u64 = 51;
-    let c = crate::task::current_cred();
-    let secure = secureexec(&c);
+    let c = info.cred;
     [
         (AT_HWCAP, crate::arch::elf_hwcap()),
         (AT_PAGESZ, PAGE_SIZE),
@@ -266,7 +271,7 @@ fn auxv(info: &ExecInfo<'_>, random: u64, execfn: u64, platform: u64) -> [(u64, 
         (AT_EUID, u64::from(c.euid)),
         (AT_GID, u64::from(c.gid)),
         (AT_EGID, u64::from(c.egid)),
-        (AT_SECURE, u64::from(secure)),
+        (AT_SECURE, u64::from(info.secure)),
         (AT_RANDOM, random),
         (AT_HWCAP2, crate::arch::elf_hwcap2()),
         (AT_EXECFN, execfn),
@@ -294,10 +299,14 @@ struct StackSize {
 }
 
 impl StackSize {
-    fn new(argv: &ArgStrings, envp: &ArgStrings, execfn: &[u8]) -> Self {
-        // RLIMIT_STACK in whole pages (Linux rlim_cur & PAGE_MASK)
-        let rlim = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_STACK) / PAGE_SIZE;
-        let rlim = usize::try_from(rlim).unwrap_or(usize::MAX);
+    fn new(argv: &ArgStrings, envp: &ArgStrings, execfn: &[u8], secure: bool) -> Self {
+        // RLIMIT_STACK in whole pages (Linux rlim_cur & PAGE_MASK); a
+        // secure exec clamps it to _STK_LIM (Linux begin_new_exec)
+        let mut rlim_bytes = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_STACK);
+        if secure && rlim_bytes > STK_LIM {
+            rlim_bytes = STK_LIM;
+        }
+        let rlim = usize::try_from(rlim_bytes / PAGE_SIZE).unwrap_or(usize::MAX);
         // What the image holds: its strings were bounded by copy_args
         // (Linux bprm_stack_limits), plus a script's interpreter
         let strings = argv.bytes().len() + envp.bytes().len();
@@ -917,30 +926,246 @@ fn user_frame() -> KernelResult<u64> {
     crate::mm::fault::alloc_user().ok_or(KernelError::OutOfMemory)
 }
 
-/// The new image runs with privileges its caller lacks (Linux
-/// bprm->secureexec, AT_SECURE): hk exec keeps the credentials (no
-/// set-id or file capabilities yet, BUGS.md), so this is effective ids
-/// differing from the real ones
-fn secureexec(c: &crate::task::Cred) -> bool {
-    c.uid != c.euid || c.gid != c.egid
+/// Personality flags cleared on set-id or capability-gaining exec
+/// (Linux `PER_CLEAR_ON_SETID`: `READ_IMPLIES_EXEC | ADDR_NO_RANDOMIZE |
+/// ADDR_COMPAT_LAYOUT | MMAP_PAGE_ZERO`)
+const PER_CLEAR_ON_SETID: u32 = 0x0040_0000 | 0x0004_0000 | 0x0020_0000 | 0x0010_0000;
+
+/// Creds staged for the new image: the creds its auxv and identity
+/// report, the allocation to publish in `exec_replace_image` (None when
+/// they are identical to the caller's), whether the exec is secure
+/// (`bprm->secureexec`, AT_SECURE), whether effective/fs ids or
+/// permitted caps changed (`commit_creds` dumpability / pdeath_signal
+/// trigger), and personality bits to clear (`bprm->per_clear`)
+struct ExecCreds {
+    cred: crate::task::Cred,
+    arc: Option<Arc<crate::task::Cred>>,
+    secure: bool,
+    creds_raised: bool,
+    per_clear: u32,
 }
 
-/// Name and dumpability a new image gets (Linux begin_new_exec sets
-/// them after exec_mmap, under cred_guard_mutex)
+/// Mount allows set-id / file-capability elevation (Linux `mnt_may_suid`):
+/// fail-closed without a mount, refuses `MNT_NOSUID` and foreign or
+/// detached mounts outside the caller's mount namespace (`check_mnt`).
+fn mnt_may_suid(file: &File) -> bool {
+    file.mnt().is_some_and(|m| {
+        m.flags() & crate::fs::mount::MNT_NOSUID == 0 && crate::fs::mount::check_mnt(m)
+    })
+}
+
+/// Check if `current->fs` is shared with any task outside the caller's
+/// thread group (Linux `check_unsafe_exec` `LSM_UNSAFE_SHARE`). If not,
+/// sets `FsStruct.in_exec` via an RAII guard until `de_thread` completes
+/// so no racing `clone(CLONE_FS)` can attach.
+fn check_unsafe_fs() -> (bool, Option<crate::fs::fsstruct::InExecGuard>) {
+    let me = percpu::current();
+    let Some(fs) = me.fs() else {
+        return (false, None);
+    };
+    let table = TASKLIST.read();
+    let mut n_fs = 0usize;
+    for t in table.threads(me.pid) {
+        if t.task.task_lock().fs().is_some_and(|f| Arc::ptr_eq(f, &fs)) {
+            n_fs += 1;
+        }
+    }
+    // `FsStruct.seq` is a leaf under `TASKLIST` (doc/LOCKING.md); no
+    // `Task.alloc_lock` is held here
+    match fs.begin_exec(n_fs.max(1)) {
+        Some(g) => (false, Some(g)),
+        None => (true, None),
+    }
+}
+
+/// Read set-id attributes and `security.capability` atomically from
+/// `file` under one shared `i_rwsem` hold (Linux `bprm_fill_uid` +
+/// `get_file_caps`), so a racing `chown`/`chmod`/`setxattr` can never
+/// pair old set-id bits with cleared file caps or a new owner.
+fn read_exec_privs(
+    file: &File,
+    no_new_privs: bool,
+    ns: &crate::ns::UserNamespace,
+    new: &mut crate::task::Cred,
+    per_clear: &mut u32,
+) -> KernelResult<Option<crate::fs::dac::VfsFileCaps>> {
+    const S_ISUID: u16 = 0o4000;
+    const S_ISGID: u16 = 0o2000;
+    const S_IXGRP: u16 = 0o010;
+
+    if !mnt_may_suid(file) {
+        return Ok(None);
+    }
+    let Some(inode) = file.get_inode() else {
+        return Ok(None);
+    };
+    let (mode, uid, gid, may_exec, fcaps) = {
+        let _lock = inode.lock_shared();
+        let mode = inode.mode();
+        let fcaps = crate::fs::dac::read_vfs_cap(&inode, ns)?;
+        if !no_new_privs && mode.perm() & (S_ISUID | S_ISGID) != 0 {
+            (
+                mode,
+                inode.uid(),
+                inode.gid(),
+                crate::fs::dac::permission(&inode, crate::fs::MAY_EXEC).is_ok(),
+                fcaps,
+            )
+        } else {
+            (mode, 0, 0, false, fcaps)
+        }
+    };
+    if may_exec && ns.from_kuid(uid).is_some() && ns.from_kgid(gid).is_some() {
+        let perm = mode.perm();
+        if perm & S_ISUID != 0 {
+            *per_clear |= PER_CLEAR_ON_SETID;
+            new.euid = uid;
+        }
+        // A setgid bit without group execute is mandatory locking, not a
+        // privilege raise (Linux `bprm_fill_uid`)
+        if perm & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP {
+            *per_clear |= PER_CLEAR_ON_SETID;
+            new.egid = gid;
+        }
+    }
+    Ok(fcaps)
+}
+
+/// The new image's creds from the executable file (Linux
+/// `bprm_creds_from_file`: `bprm_fill_uid` for set-id bits, then
+/// `cap_bprm_creds_from_file` with file capabilities unconditionally on
+/// every exec). Always resets saved/fs ids to the effective ones and
+/// recomputes capability sets, even for a plain binary; downgrades any
+/// privilege gain under `no_new_privs`, `LSM_UNSAFE_SHARE` (`CLONE_FS`),
+/// or an incapable ptracer (`ptracer_cred`).
+fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCreds> {
+    let old = crate::task::current_cred();
+    let me = percpu::current();
+    let no_new_privs = TASKLIST.read().view(&me).is_some_and(|t| t.no_new_privs());
+    let ns = crate::ns::current_user_ns();
+
+    let mut new = old.clone();
+    let mut per_clear = 0u32;
+    let fcaps = read_exec_privs(file, no_new_privs, &ns, &mut new, &mut per_clear)?;
+
+    // Linux `cap_bprm_creds_from_file` (runs unconditionally on every exec)
+    new.cap_permitted = crate::task::CAP_EMPTY_SET;
+    let mut effective = false;
+    let mut has_fcap = false;
+    if let Some(fc) = fcaps {
+        // Linux `bprm_caps_from_vfs_caps`:
+        // pP' = (X & fP) | (pI & fI); EPERM if forced fP bits are missing
+        // with the legacy effective bit set
+        effective = fc.effective;
+        has_fcap = true;
+        new.cap_permitted = old
+            .cap_bset
+            .intersect(&fc.permitted)
+            .union(&old.cap_inheritable.intersect(&fc.inheritable));
+        if (fc.permitted.0 & !new.cap_permitted.0) != 0 && effective {
+            return Err(KernelError::NotPermitted);
+        }
+    }
+
+    let root_uid = ns.to_kuid(0);
+    // Linux `handle_privileged_root`: skipped when `SECBIT_NOROOT` is
+    // set, or when a setuid-root binary run by non-root also carries
+    // file capabilities (`has_fcap && __is_suid(root_uid, new)`)
+    let suid_root_with_fcap =
+        has_fcap && root_uid.is_some_and(|root| new.uid != root && new.euid == root);
+    if old.securebits & crate::task::securebits::SECBIT_NOROOT == 0 && !suid_root_with_fcap {
+        if root_uid.is_some_and(|root| new.euid == root || new.uid == root) {
+            new.cap_permitted = old.cap_bset.union(&old.cap_inheritable);
+        }
+        if root_uid.is_some_and(|root| new.euid == root) {
+            effective = true;
+        }
+    }
+    let cap_gained = !new.cap_permitted.is_subset(&old.cap_permitted);
+    if cap_gained {
+        per_clear |= PER_CLEAR_ON_SETID;
+    }
+
+    let id_changed = new.euid != old.euid || !crate::fs::dac::in_group(&old, new.egid);
+    if (id_changed || cap_gained)
+        && (unsafe_share || no_new_privs || !crate::task::ptrace::ptracer_capable(&me))
+    {
+        // Downgrade: no new ids without CAP_SETUID (or under
+        // no_new_privs), and never more permitted caps than the caller
+        // had (Linux `cap_bprm_creds_from_file`)
+        if !crate::task::capable(crate::task::CAP_SETUID) || no_new_privs {
+            new.euid = new.uid;
+            new.egid = new.gid;
+        }
+        new.cap_permitted = new.cap_permitted.intersect(&old.cap_permitted);
+    }
+
+    new.suid = new.euid;
+    new.fsuid = new.euid;
+    new.sgid = new.egid;
+    new.fsgid = new.egid;
+
+    if has_fcap || id_changed {
+        new.cap_ambient = crate::task::CAP_EMPTY_SET;
+    }
+    new.cap_permitted = new.cap_permitted.union(&new.cap_ambient);
+    new.cap_effective = if effective {
+        new.cap_permitted
+    } else {
+        new.cap_ambient
+    };
+    // Linux `cap_bprm_creds_from_file`: SECURE_KEEP_CAPS is always cleared on exec
+    new.securebits &= !crate::task::securebits::SECBIT_KEEP_CAPS;
+
+    let secure = id_changed
+        || new.euid != old.uid
+        || new.egid != old.gid
+        || (root_uid.is_some_and(|root| new.uid != root)
+            && (effective || !new.cap_permitted.is_subset(&new.cap_ambient)));
+    let creds_raised = old.euid != new.euid
+        || old.egid != new.egid
+        || old.fsuid != new.fsuid
+        || old.fsgid != new.fsgid
+        || !new.cap_permitted.is_subset(&old.cap_permitted);
+    let arc = if new == old {
+        None
+    } else {
+        Some(crate::util::kalloc::try_arc(new.clone())?)
+    };
+    Ok(ExecCreds {
+        cred: new,
+        arc,
+        secure,
+        creds_raised,
+        per_clear,
+    })
+}
+
+/// Name, dumpability, credentials and personality flags a new image
+/// gets (Linux `begin_new_exec` sets them after `exec_mmap`, under
+/// `cred_guard_mutex` and `exec_update_lock`)
 pub struct ExecIdentity {
     pub name: [u8; 16],
     pub dumpable: u8,
-    /// A secure exec (set-id: Linux bprm->secureexec)
+    /// A secure exec (Linux `bprm->secureexec`)
     pub secure: bool,
+    /// Effective/fs ids or permitted caps changed (`commit_creds`)
+    pub creds_raised: bool,
+    /// Personality bits cleared on set-id/cap-gaining exec
+    pub per_clear: u32,
+    /// Staged credentials to publish under `exec_update_lock`
+    pub cred: Option<Arc<crate::task::Cred>>,
 }
 
 /// The new image's identity, decided before the point of no return and
 /// applied by `exec_replace_image` with the new mm: comm is the file
 /// name's last component (at most 15 bytes); the task is non-dumpable
-/// (suid_dumpable 0) for a secure exec or an image the caller may not
-/// read (would_dump: BINPRM_FLAGS_ENFORCE_NONDUMP, so an execute-only
-/// binary cannot be read through ptrace or /proc), else dumpable
-fn exec_identity(path: &[u8], file: &File) -> ExecIdentity {
+/// (suid_dumpable 0) when unreadable (`would_dump`), when old effective
+/// ids differ from real ids (`begin_new_exec`), or when effective/fs
+/// ids or permitted caps changed (`commit_creds`). A ptracer-downgraded
+/// set-id exec whose ids stay equal to the caller's remains dumpable,
+/// matching Linux.
+fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
     use super::dumpable::{SUID_DUMP_DISABLE, SUID_DUMP_USER};
     let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
     let mut name = [0u8; 16];
@@ -949,8 +1174,9 @@ fn exec_identity(path: &[u8], file: &File) -> ExecIdentity {
     let readable = file
         .get_inode()
         .is_some_and(|i| crate::fs::dac::permission(&i, crate::fs::MAY_READ).is_ok());
-    let c = crate::task::current_cred();
-    let dumpable = if readable && !secureexec(&c) {
+    let old = crate::task::current_cred();
+    let old_ids_match = old.euid == old.uid && old.egid == old.gid;
+    let dumpable = if readable && old_ids_match && !staged.creds_raised {
         SUID_DUMP_USER
     } else {
         SUID_DUMP_DISABLE
@@ -958,7 +1184,10 @@ fn exec_identity(path: &[u8], file: &File) -> ExecIdentity {
     ExecIdentity {
         name,
         dumpable,
-        secure: secureexec(&c),
+        secure: staged.secure,
+        creds_raised: staged.creds_raised,
+        per_clear: staged.per_clear,
+        cred: staged.arc,
     }
 }
 
@@ -1064,6 +1293,9 @@ where
     // ptrace attach and mm_access never see the new mm with the old
     // dumpability or the reverse; dropped on every error return
     let guard = crate::signal::CredGuard::lock(&percpu::current())?;
+    // Linux check_unsafe_exec: detect CLONE_FS sharing outside our
+    // thread group and block racing CLONE_FS clones until de_thread
+    let (unsafe_share, in_exec) = check_unsafe_fs();
     crate::task::nproc_exec_check()?;
     let pathname = &path[..];
     let file = open(pathname)?;
@@ -1097,6 +1329,14 @@ where
         return Err(KernelError::LibBad);
     };
 
+    // The new image's creds from the executable (Linux
+    // `bprm_creds_from_file` in `begin_new_exec`): staged before stack
+    // setup so RLIMIT_STACK clamping and auxv see them, published inside
+    // `exec_replace_image` under `exec_update_lock` after `exec_mmap`;
+    // `file` is the script's interpreter after `resolve_scripts`, never
+    // the PT_INTERP loader
+    let staged = exec_creds(&file, unsafe_share)?;
+
     // PIE images load at ELF_ET_DYN_BASE (aligned to their segments),
     // ET_EXEC at their link address
     let base_addr = if elf.is_pie {
@@ -1105,7 +1345,7 @@ where
         0
     };
     // The stack VMA's bottom: the image must stay below it
-    let stack = StackSize::new(&argv, &envp, pathname);
+    let stack = StackSize::new(&argv, &envp, pathname, staged.secure);
     check_segments(&elf, base_addr, stack.bottom())?;
     let interp_base = match &interp {
         Some(ie) => interp_base(ie, &elf, base_addr)?,
@@ -1181,6 +1421,8 @@ where
         phent: elf.phent,
         phnum: elf.phnum,
         execfn: pathname,
+        cred: &staged.cred,
+        secure: staged.secure,
     };
     let args = setup_user_stack(
         &mut new_page_table,
@@ -1202,7 +1444,7 @@ where
     }
     let user_sp = args.start_stack;
 
-    let ident = exec_identity(pathname, &file);
+    let ident = exec_identity(pathname, &file, staged);
 
     // The point of no return (Linux begin_new_exec sets
     // point_of_no_return before de_thread): from here a failure kills
@@ -1218,6 +1460,8 @@ where
         exec_fatal();
         return Err(e);
     }
+    // Linux begin_new_exec: current->fs->in_exec = 0 right after de_thread
+    drop(in_exec);
     // Its io_uring requests end before the new image (Linux
     // begin_new_exec: io_uring_task_cancel)
     crate::io::io_uring::task_cancel(true);
@@ -1225,6 +1469,16 @@ where
     if let Err(e) = crate::signal::exec_signals() {
         exec_fatal();
         return Err(e);
+    }
+
+    // Clamp RLIMIT_STACK soft limit to _STK_LIM on secureexec (Linux
+    // begin_new_exec / finalize_exec)
+    if ident.secure
+        && let Some(sig) = crate::signal::get_task_signal_struct(&percpu::current())
+        && let Some(r) = sig.get_rlimit(crate::task::rlimit::RLIMIT_STACK)
+        && r.rlim_cur > STK_LIM
+    {
+        sig.set_rlimit_cur(crate::task::rlimit::RLIMIT_STACK, STK_LIM);
     }
 
     // Now we need to update the current task and switch to the new address space
@@ -1256,10 +1510,6 @@ where
         exec_fatal();
         return Err(e);
     }
-
-    // Signal vfork completion if parent is waiting
-    // Must be done before we switch address spaces since parent may be blocked
-    crate::task::fork::signal_vfork_done();
 
     // Initialize brk for the new process
     // Calculate page-aligned start_brk (end of loaded segments, rounded up)
@@ -1645,26 +1895,37 @@ pub fn exec_replace_image(
     let me = current();
     let new = mm.arc().clone();
 
-    // The new mm, name and dumpability together (Linux exec_mmap, then
-    // __set_task_comm and set_dumpable), under cred_guard_mutex and
-    // exec_update_lock
+    // The new mm, name, dumpability, personality and staged creds
+    // together (Linux `exec_mmap`, `__set_task_comm`, `set_dumpable`,
+    // `commit_creds`), under `cred_guard_mutex` and `exec_update_lock`
+    // so no reader sees the new creds with the old mm or dumpability,
+    // and `commit_creds` never touches a vfork parent's shared mm
     let old = guard.exec_update(|| {
-        let mut table = TASKLIST.write();
-        let task = table.view_mut(&me);
-        let mut task = task.expect("exec: current task not in the task table");
-        task.pgd = new.pgd();
-        new.set_dumpable(ident.dumpable);
-        // A new execution domain (Linux de_thread): SIGCHLD; a secure
-        // exec is not signalled at its parent's death (begin_new_exec)
-        task.exit_signal = crate::signal::ExitSignal::SIGCHLD;
-        if ident.secure {
-            task.pdeath_signal = None;
+        let old = {
+            let mut table = TASKLIST.write();
+            let task = table.view_mut(&me);
+            let mut task = task.expect("exec: current task not in the task table");
+            task.pgd = new.pgd();
+            new.set_dumpable(ident.dumpable);
+            // A new execution domain (Linux de_thread): SIGCHLD; clear
+            // dangerous personality flags on set-id/cap-gaining exec,
+            // and clear pdeath_signal on secure exec or cred raise
+            task.exit_signal = crate::signal::ExitSignal::SIGCHLD;
+            task.personality &= !ident.per_clear;
+            if ident.secure || ident.creds_raised {
+                task.pdeath_signal = None;
+            }
+            // The mm and name change as one under task_lock (Linux
+            // exec_mmap, __set_task_comm): a reader sees both or neither
+            let mut a = task.task.task_lock();
+            a.set_comm(ident.name);
+            a.set_mm(Some(mm))
+        };
+        if let Some(cred) = ident.cred {
+            // SAFETY: the task itself, under cred_guard and exec_update
+            unsafe { me.set_cred(cred) };
         }
-        // The mm and name change as one under task_lock (Linux
-        // exec_mmap, __set_task_comm): a reader sees both or neither
-        let mut a = task.task.task_lock();
-        a.set_comm(ident.name);
-        a.set_mm(Some(mm))
+        old
     });
 
     // The new image starts with no user GS base (Linux start_thread:
@@ -1677,6 +1938,9 @@ pub fn exec_replace_image(
     crate::mm::tlb::switch_mm(Some(&new));
     drop(new);
     drop(old);
+    // Wake a waiting vfork parent only after switching away from its mm
+    // (Linux `exec_mmap` -> `mm_release`)
+    crate::task::fork::signal_vfork_done();
     drop(guard);
 
     // Get kernel stack for syscall/interrupt return

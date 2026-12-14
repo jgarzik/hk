@@ -92,23 +92,15 @@ pub fn set_current_uid_all(uid: crate::task::Uid) -> Result<(), KernelError> {
 }
 
 /// Commit a uid change after the Linux capability fixup
-/// (cap_emulate_setxuid)
+/// (cap_task_fix_setuid / cap_emulate_setxuid)
 fn commit_uid_change(mut new_cred: crate::task::Cred) -> Result<(), KernelError> {
     let old = current_cred();
-    crate::task::cap_fix_setuid(&old, &mut new_cred, current_keep_caps());
+    crate::task::cap_fix_setuid(&old, &mut new_cred);
     // The new real uid's counters (Linux __sys_setuid et al.:
     // set_cred_ucounts before commit_creds): EAGAIN without them
     crate::task::set_cred_ucounts(&mut new_cred)?;
     crate::task::commit_creds(try_arc(new_cred)?);
     Ok(())
-}
-
-/// PR_SET_KEEPCAPS of the current task
-fn current_keep_caps() -> bool {
-    TASKLIST
-        .read()
-        .view(&current())
-        .is_some_and(|t| t.prctl.keep_caps)
 }
 
 /// Update current task's effective UID only (euid and fsuid)

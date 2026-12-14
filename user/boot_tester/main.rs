@@ -317,6 +317,8 @@ pub fn run_all_tests() {
     isolated(b"EXEC_ARGS", exec::exec_args::run_tests);
     isolated(b"EXEC_IDENTITY", exec::exec_identity::run_tests);
     isolated(b"EXEC_RACE", exec::exec_race::run_tests);
+    isolated(b"EXEC_SETID", exec::exec_setid::run_tests);
+    isolated(b"EXEC_FCAP", exec::exec_fcap::run_tests);
     isolated(b"PROCFS_ACCESS", proc::procfs_access::run_tests);
     proc::proc_hidepid::run_tests();
     proc::proc_seq::run_tests();
@@ -362,6 +364,7 @@ pub fn run_all_tests() {
     fs::xattr::run_tests();
     ipc::mqueue::run_tests();
     process::capabilities::run_tests();
+    isolated(b"CAP_PRCTL", process::cap_prctl::run_tests);
     io::eventfd::run_tests();
     io::epoll::run_tests();
     io::pollperm::run_tests();

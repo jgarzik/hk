@@ -317,20 +317,6 @@ hardware (Linux arm64 smp_init_cpus / of_get_cpu_hwid):
 - Without a usable DT, a hardcoded table of 4 CPUs (ids 0-3) is used
   instead of booting just the boot CPU.
 
-## exec ignores set-user-ID / set-group-ID bits and file capabilities
-
-**Location**: `task/exec.rs` (`do_execve`)
-
-Linux execve of a file with S_ISUID / S_ISGID (on a mount without
-nosuid, without no_new_privs or a ptracer in the way) sets the
-effective (and saved) uid / gid to the file's owner, and file
-capabilities (security.capability) raise the permitted set
-(bprm_fill_uid, cap_bprm_creds_from_file). hk exec keeps the caller's
-credentials unchanged, so set-id programs run unprivileged. The fix
-must read the file's mode, uid and gid under its `i_rwsem`
-(bprm_fill_uid's inode_lock), so a racing chown/chmod never pairs a new
-owner with the old set-id bits.
-
 ## CPU-time timer gaps
 
 **Location**: `time/cpu_timer.rs`, `time/posix_timer.rs`

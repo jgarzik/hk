@@ -1,5 +1,6 @@
 //! Process, credential and namespace tests
 
+pub mod cap_prctl;
 pub mod capabilities;
 pub mod caps_checks;
 pub mod clone3_syslog;

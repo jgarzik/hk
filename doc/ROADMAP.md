@@ -127,10 +127,8 @@ OOM kill semantics.
 
 ## 7. N — credentials and login
 
-setuid/setgid exec and file capabilities (NOSUID honored),
-PR_CAPBSET_*, ambient capabilities, securebits; interactive login on a
-pty. Tests DEB_LOGIN (agetty autologin, bash job control), DEB_SU.
-`check-debian{,-arm}` joins `make gate`.
+Interactive login on a pty. Tests DEB_LOGIN (agetty autologin, bash job
+control), DEB_SU. `check-debian{,-arm}` joins `make gate`.
 
 ## 8. M4 — DMA and MMIO
 

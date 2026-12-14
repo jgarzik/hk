@@ -66,6 +66,10 @@ struct FsStructInner {
     root: Path,
     /// File creation mask
     umask: u16,
+    /// A thread sharing this context is past `check_unsafe_exec` and
+    /// before `de_thread` (Linux `fs->in_exec`): `clone(CLONE_FS)`
+    /// refuses with EAGAIN so no outside sharer can slip in
+    in_exec: bool,
 }
 
 /// A path's mount and dentry addresses, read by RCU walks under the
@@ -120,7 +124,12 @@ impl FsStruct {
         Self {
             root_rcu: PathPtrs::new(&root),
             pwd_rcu: PathPtrs::new(&pwd),
-            seq: SeqLock::new(FsStructInner { pwd, root, umask }),
+            seq: SeqLock::new(FsStructInner {
+                pwd,
+                root,
+                umask,
+                in_exec: false,
+            }),
             users: core::sync::atomic::AtomicUsize::new(1),
         }
     }
@@ -261,6 +270,32 @@ impl FsStruct {
         };
         try_arc(Self::with(root, pwd, umask))
     }
+
+    /// Check whether any task outside the caller's thread group (which
+    /// accounts for `n_fs` users) shares this `FsStruct` (Linux
+    /// `check_unsafe_exec`). If not, mark `in_exec` under `seq` so no
+    /// racing `clone(CLONE_FS)` can attach until the returned guard is
+    /// dropped after `de_thread`. Returns `None` if externally shared
+    /// (`LSM_UNSAFE_SHARE`).
+    pub fn begin_exec(self: &Arc<Self>, n_fs: usize) -> Option<InExecGuard> {
+        let mut inner = self.seq.read_excl();
+        if self.users.load(core::sync::atomic::Ordering::SeqCst) > n_fs {
+            return None;
+        }
+        inner.in_exec = true;
+        drop(inner);
+        Some(InExecGuard(self.clone()))
+    }
+}
+
+/// Clears `FsStruct`'s `in_exec` flag when dropped (Linux
+/// `begin_new_exec` after `de_thread`, or on any exec error path)
+pub struct InExecGuard(Arc<FsStruct>);
+
+impl Drop for InExecGuard {
+    fn drop(&mut self) {
+        self.0.seq.read_excl().in_exec = false;
+    }
 }
 
 // =============================================================================
@@ -335,26 +370,60 @@ pub fn exit_task_fs(t: &Task) {
     drop(fs);
 }
 
-/// The fs context a child of the caller gets (Linux copy_fs, reading
-/// current->fs lock-free): the caller's own with CLONE_FS, else a copy
-/// (a caller without one: a new one at the root). Nothing is counted
-/// yet, so a fork that fails afterwards just drops it. ENOMEM if the
-/// copy cannot be made.
-pub fn fork_fs(share: bool) -> Result<Option<Arc<FsStruct>>, KernelError> {
-    Ok(match crate::task::percpu::current().fs() {
-        Some(fs) if share => Some(fs),
-        Some(fs) => Some(fs.copy()?),
-        None => FsStruct::new_root(),
-    })
+/// A child's fs context reserved by [`fork_fs`]. For `CLONE_FS`,
+/// `users` is incremented under `seq` after verifying `!in_exec` (Linux
+/// `copy_fs`), and decremented on drop if the fork fails before
+/// [`ForkFs::install`].
+pub struct ForkFs {
+    fs: Arc<FsStruct>,
+    shared: bool,
 }
 
-/// Give `child` its fork-time fs context, counting one more sharer
-/// for CLONE_FS (Linux fs->users++)
-pub fn install_fork_fs(child: &Task, fs: Arc<FsStruct>, shared: bool) {
-    if shared {
-        fs.users.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+impl ForkFs {
+    /// Borrow the underlying `FsStruct` (e.g. for `fork_nsproxy`)
+    pub fn as_fs(&self) -> &FsStruct {
+        &self.fs
     }
-    init_task_fs(child, fs);
+
+    /// Hand ownership of the fs context (and its `users` count) to `child`
+    pub fn install(mut self, child: &Task) {
+        self.shared = false;
+        init_task_fs(child, self.fs.clone());
+    }
+}
+
+impl Drop for ForkFs {
+    fn drop(&mut self) {
+        if self.shared {
+            self.fs
+                .users
+                .fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// The fs context a child of the caller gets (Linux `copy_fs`, reading
+/// `current->fs` lock-free): with `CLONE_FS`, checks `!in_exec` and
+/// counts one more sharer under `seq` (EAGAIN if an exec is in flight);
+/// otherwise makes an independent copy. A failed fork drops `ForkFs`,
+/// undoing the count.
+pub fn fork_fs(share: bool) -> Result<Option<ForkFs>, KernelError> {
+    match crate::task::percpu::current().fs() {
+        Some(fs) if share => {
+            let inner = fs.seq.read_excl();
+            if inner.in_exec {
+                return Err(KernelError::WouldBlock);
+            }
+            fs.users.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            drop(inner);
+            Ok(Some(ForkFs { fs, shared: true }))
+        }
+        Some(fs) => Ok(Some(ForkFs {
+            fs: fs.copy()?,
+            shared: false,
+        })),
+        None => Ok(FsStruct::new_root().map(|fs| ForkFs { fs, shared: false })),
+    }
 }
 
 #[cfg(test)]

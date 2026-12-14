@@ -288,6 +288,21 @@ pub fn is_traced(t: &Task) -> bool {
         .is_some_and(|v| v.task.ptrace() != 0)
 }
 
+/// The tracer of `t` held CAP_SYS_PTRACE when it attached (Linux
+/// `ptracer_capable`: checks `ptracer_cred` snapshotted at attach /
+/// TRACEME time rather than the tracer's live credentials, preventing
+/// CVE-2019-13272; an absent tracer adds no restrictions).
+pub fn ptracer_capable(t: &Task) -> bool {
+    let table = TASKLIST.read();
+    let Some(v) = table.view(t) else {
+        return true;
+    };
+    let Some(cred) = v.ptracer_cred.as_ref() else {
+        return true;
+    };
+    cred.cap_effective.has(CAP_SYS_PTRACE)
+}
+
 // =============================================================================
 // PTRACE_TRACEME implementation
 // =============================================================================
@@ -298,6 +313,10 @@ pub fn is_traced(t: &Task) -> bool {
 fn ptrace_traceme() -> KernelResult<i64> {
     let me = percpu::current();
 
+    // Snapshot the caller's own creds before TASKLIST (Linux
+    // `ptrace_traceme` -> `ptrace_link(current, real_parent)` ->
+    // `current_cred()`; NOT the parent's creds, preventing CVE-2019-13272)
+    let my_cred = Task::cred_arc(&me);
     let mut table = TASKLIST.write();
     let parent = {
         let task = table.view(&me).ok_or(KernelError::NoProcess)?;
@@ -312,14 +331,17 @@ fn ptrace_traceme() -> KernelResult<i64> {
             .filter(|p| !p.has_flag(crate::task::pf::EXITING))
             .map(tasklist::task_ref)
     };
+    let mut old_cred = None;
     if let Some(p) = &parent
         && let Some(mut task) = table.view_mut(&me)
     {
         // The parent becomes the tracer
         task.set_ptrace(PT_PTRACED);
         task.set_tracer(Some(&**p));
+        old_cred = task.ptracer_cred.replace(my_cred);
     }
     drop(table);
+    drop(old_cred);
     Ok(0)
 }
 
@@ -344,9 +366,10 @@ fn ptrace_attach(target_pid: Pid) -> KernelResult<i64> {
         return Err(KernelError::NotPermitted);
     }
 
-    // Entries the SIGSTOP flushes go after TASKLIST
+    // Entries the SIGSTOP flushes and any replaced cred go after TASKLIST
+    let tracer_cred = Task::cred_arc(&percpu::current());
     let mut gone = signal::SigPending::new();
-    {
+    let old_cred = {
         let mut table = TASKLIST.write();
         let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
 
@@ -359,6 +382,7 @@ fn ptrace_attach(target_pid: Pid) -> KernelResult<i64> {
         // exiting (Linux ptrace_link to current)
         target.set_ptrace(PT_PTRACED);
         target.set_tracer(Some(&*percpu::current()));
+        let old = target.ptracer_cred.replace(tracer_cred);
 
         // SIGSTOP to stop it, in the section that attached (Linux
         // ptrace_attach: send_signal_locked(SIGSTOP, SEND_SIG_PRIV)
@@ -368,7 +392,9 @@ fn ptrace_attach(target_pid: Pid) -> KernelResult<i64> {
         // A task in a group stop re-traps for its tracer (Linux
         // ptrace_attach: JOBCTL_TRAP_STOP | JOBCTL_TRAPPING)
         signal::stop::attach_stopped(&task);
-    }
+        old
+    };
+    drop(old_cred);
     drop(gone);
     wait_trapping(&task);
     Ok(0)
@@ -426,7 +452,8 @@ fn ptrace_seize(target_pid: Pid, options: u32) -> KernelResult<i64> {
         return Err(KernelError::NotPermitted);
     }
 
-    {
+    let tracer_cred = Task::cred_arc(&percpu::current());
+    let old_cred = {
         let mut table = TASKLIST.write();
         let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
 
@@ -438,10 +465,13 @@ fn ptrace_seize(target_pid: Pid, options: u32) -> KernelResult<i64> {
         // Set up tracing with SEIZED flag
         target.set_ptrace(PT_PTRACED | PT_SEIZED);
         target.set_tracer(Some(&*percpu::current()));
+        let old = target.ptracer_cred.replace(tracer_cred);
         target.ptrace_options = options;
         // A task in a group stop re-traps for its tracer
         signal::stop::attach_stopped(&task);
-    }
+        old
+    };
+    drop(old_cred);
 
     // Don't send SIGSTOP - tracee continues running
     wait_trapping(&task);
@@ -469,15 +499,18 @@ fn ptrace_detach(target_pid: Pid, signal: u32) -> KernelResult<i64> {
     // Untraced and resumed with `signal` to deliver in one TASKLIST
     // write section (Linux ptrace_detach: exit_code, then
     // __ptrace_detach's wakeup, under tasklist_lock)
-    let mut table = TASKLIST.write();
-    let mut t = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
-    {
-        let rcu = crate::sync::rcu::read_lock();
-        if let Some(g) = signal::lock_task_sighand(t.task, &rcu) {
-            signal::sig_of(t.task, &g).ptrace_code = sig.map_or(0, Signal::nr);
+    let old_cred = {
+        let mut table = TASKLIST.write();
+        let mut t = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
+        {
+            let rcu = crate::sync::rcu::read_lock();
+            if let Some(g) = signal::lock_task_sighand(t.task, &rcu) {
+                signal::sig_of(t.task, &g).ptrace_code = sig.map_or(0, Signal::nr);
+            }
         }
-    }
-    ptrace_unlink(&mut t);
+        ptrace_unlink(&mut t)
+    };
+    drop(old_cred);
     Ok(0)
 }
 
@@ -652,12 +685,13 @@ fn ptrace_listen(target_pid: Pid) -> KernelResult<i64> {
 // =============================================================================
 
 /// The tracer may read and write the tracee's memory (Linux
-/// ptrace_access_vm): its mm is dumpable, or the tracer has
-/// CAP_SYS_PTRACE. A tracee that became non-dumpable after the attach
-/// (setuid, PR_SET_DUMPABLE) keeps its memory.
-fn may_access_vm(mm: &crate::mm::MmRef) -> bool {
+/// `ptracer_access_allowed` in `ptrace_access_vm`): its mm is dumpable,
+/// or the tracer held CAP_SYS_PTRACE when it attached (`ptracer_cred`).
+/// A tracee that became non-dumpable after the attach (setuid,
+/// PR_SET_DUMPABLE) keeps its memory.
+fn may_access_vm(task: &Task, mm: &crate::mm::MmRef) -> bool {
     use crate::task::dumpable::SUID_DUMP_USER;
-    mm.dumpable() == SUID_DUMP_USER || capable(CAP_SYS_PTRACE)
+    mm.dumpable() == SUID_DUMP_USER || ptracer_capable(task)
 }
 
 /// Read a word from tracee's memory.
@@ -672,7 +706,7 @@ fn ptrace_peek_data(target_pid: Pid, addr: u64, data: u64) -> KernelResult<i64> 
     let Some(target_mm) = crate::mm::get_task_mm_users(&task) else {
         return Err(KernelError::NoProcess);
     };
-    if !may_access_vm(&target_mm) {
+    if !may_access_vm(&task, &target_mm) {
         return Err(KernelError::Io);
     }
 
@@ -701,7 +735,7 @@ fn ptrace_poke_data(target_pid: Pid, addr: u64, data: u64) -> KernelResult<i64> 
     let Some(target_mm) = crate::mm::get_task_mm_users(&task) else {
         return Err(KernelError::NoProcess);
     };
-    if !may_access_vm(&target_mm) {
+    if !may_access_vm(&task, &target_mm) {
         return Err(KernelError::Io);
     }
 
@@ -1192,13 +1226,18 @@ pub fn ptrace_signal(info: &mut crate::signal::SigInfo, sig: Signal) -> Option<S
 /// in effect is pending for it again, and a ptrace stop it is in ends,
 /// woken there (ptrace_signal_wake_up), its code left alone: a stop its
 /// tracer never waited for still delivers its signal, one it did (code
-/// 0) none, a detach's the one PTRACE_DETACH gave
-pub(crate) fn ptrace_unlink(t: &mut tasklist::TaskViewMut<'_>) {
+/// 0) none, a detach's the one PTRACE_DETACH gave. Returns the detached
+/// `ptracer_cred` to drop after TASKLIST is released.
+#[must_use]
+pub(crate) fn ptrace_unlink(
+    t: &mut tasklist::TaskViewMut<'_>,
+) -> Option<alloc::sync::Arc<crate::task::Cred>> {
     t.set_ptrace(0);
     t.set_tracer(None);
     t.ptrace_options = 0;
     t.task.clear_tif(crate::task::tif::SYSCALL_TRACE);
     signal::stop::unlink(t.task);
+    t.ptracer_cred.take()
 }
 
 /// The exiting task's tracees are detached (Linux exit_ptrace), one per
@@ -1240,9 +1279,13 @@ fn detach_live(me: &crate::task::Task) -> bool {
         let kernel = signal::SendInfo::Kernel;
         let _ = signal::send_sig_info_in(&t, SIGKILL, kernel, signal::PidType::Pid, &mut gone);
     }
-    if let Some(mut v) = table.view_mut(&t) {
-        ptrace_unlink(&mut v);
-    }
+    let old_cred = if let Some(mut v) = table.view_mut(&t) {
+        ptrace_unlink(&mut v)
+    } else {
+        None
+    };
+    drop(table);
+    drop(old_cred);
     true
 }
 

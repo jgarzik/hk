@@ -375,10 +375,12 @@ pub fn sys_getrandom(buf: UserPtr<u8>, buflen: usize, flags: u32) -> KernelResul
 // =============================================================================
 
 use crate::task::prctl_ops::{
-    PR_GET_CHILD_SUBREAPER, PR_GET_DUMPABLE, PR_GET_KEEPCAPS, PR_GET_NAME, PR_GET_NO_NEW_PRIVS,
-    PR_GET_PDEATHSIG, PR_GET_SECCOMP, PR_GET_THP_DISABLE, PR_GET_TIMERSLACK,
+    PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, PR_CAP_AMBIENT_IS_SET, PR_CAP_AMBIENT_LOWER,
+    PR_CAP_AMBIENT_RAISE, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_CHILD_SUBREAPER,
+    PR_GET_DUMPABLE, PR_GET_KEEPCAPS, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG,
+    PR_GET_SECCOMP, PR_GET_SECUREBITS, PR_GET_THP_DISABLE, PR_GET_TIMERSLACK,
     PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE, PR_SET_KEEPCAPS, PR_SET_NAME, PR_SET_NO_NEW_PRIVS,
-    PR_SET_PDEATHSIG, PR_SET_SECCOMP, PR_SET_THP_DISABLE, PR_SET_TIMERSLACK,
+    PR_SET_PDEATHSIG, PR_SET_SECCOMP, PR_SET_SECUREBITS, PR_SET_THP_DISABLE, PR_SET_TIMERSLACK,
 };
 use crate::task::prctl_ops::{PR_GET_IO_FLUSHER, PR_SET_IO_FLUSHER};
 use crate::task::prctl_ops::{PR_GET_TSC, PR_SET_TSC, PR_TSC_ENABLE, PR_TSC_SIGSEGV};
@@ -515,22 +517,9 @@ pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Ker
         // arg2 = mode, arg3 = filter (for FILTER mode)
         PR_SET_SECCOMP => crate::seccomp::prctl_set_seccomp(arg2, UserPtr::new(arg3)),
 
-        PR_SET_KEEPCAPS => {
-            // Set keep capabilities flag
-            // arg2 must be 0 or 1
-            if arg2 > 1 {
-                return Err(KernelError::InvalidArgument);
-            }
-            let mut table = TASKLIST.write();
-            let mut task = table.get_mut(tid).ok_or(KernelError::NoProcess)?;
-            task.prctl.keep_caps = arg2 != 0;
-            Ok(0)
-        }
-
-        PR_GET_KEEPCAPS => {
-            let table = TASKLIST.read();
-            let task = table.get(tid).ok_or(KernelError::NoProcess)?;
-            Ok(i64::from(task.prctl.keep_caps))
+        PR_CAPBSET_READ | PR_CAPBSET_DROP | PR_GET_SECUREBITS | PR_SET_SECUREBITS
+        | PR_GET_KEEPCAPS | PR_SET_KEEPCAPS | PR_CAP_AMBIENT => {
+            cap_prctl(option, arg2, arg3, arg4, arg5)
         }
 
         PR_SET_CHILD_SUBREAPER => {
@@ -594,6 +583,108 @@ pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Ker
         PR_SET_IO_FLUSHER | PR_GET_IO_FLUSHER => io_flusher(option, arg2, arg3 | arg4 | arg5),
 
         _ => Err(KernelError::InvalidArgument), // unsupported operation
+    }
+}
+
+/// Capability prctls (Linux `security/commoncap.c` `cap_task_prctl`):
+/// `PR_CAPBSET_READ`/`DROP`, `PR_GET`/`SET_SECUREBITS`,
+/// `PR_GET`/`SET_KEEPCAPS`, and `PR_CAP_AMBIENT`.
+fn cap_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> KernelResult<i64> {
+    use crate::task::securebits::{
+        SECBIT_KEEP_CAPS, SECBIT_KEEP_CAPS_LOCKED, SECBIT_NO_CAP_AMBIENT_RAISE, SECURE_ALL_BITS,
+        SECURE_ALL_LOCKS,
+    };
+    let old = super::current_cred();
+    let valid_cap = |c: u64| u32::try_from(c).ok().filter(|&n| super::cap_valid(n));
+
+    match option {
+        PR_CAPBSET_READ => {
+            let cap = valid_cap(arg2).ok_or(KernelError::InvalidArgument)?;
+            Ok(i64::from(old.cap_bset.has(cap)))
+        }
+        PR_CAPBSET_DROP => {
+            if !super::capable(super::CAP_SETPCAP) {
+                return Err(KernelError::NotPermitted);
+            }
+            let cap = valid_cap(arg2).ok_or(KernelError::InvalidArgument)?;
+            let mut new = old;
+            new.cap_bset.drop(cap);
+            super::commit_creds(try_arc(new)?);
+            Ok(0)
+        }
+        PR_GET_SECUREBITS => Ok(i64::from(old.securebits)),
+        PR_SET_SECUREBITS => {
+            let allowed = u64::from(SECURE_ALL_LOCKS | SECURE_ALL_BITS);
+            if arg2 & !allowed != 0 {
+                return Err(KernelError::NotPermitted);
+            }
+            let req = arg2 as u32;
+            let locked_changed =
+                (((old.securebits & SECURE_ALL_LOCKS) >> 1) & (old.securebits ^ req)) != 0;
+            let unlock_attempt = (old.securebits & SECURE_ALL_LOCKS & !req) != 0;
+            if locked_changed || unlock_attempt || !super::capable(super::CAP_SETPCAP) {
+                return Err(KernelError::NotPermitted);
+            }
+            let mut new = old;
+            new.securebits = req;
+            super::commit_creds(try_arc(new)?);
+            Ok(0)
+        }
+        PR_GET_KEEPCAPS => Ok(i64::from(old.securebits & SECBIT_KEEP_CAPS != 0)),
+        PR_SET_KEEPCAPS => {
+            if arg2 > 1 {
+                return Err(KernelError::InvalidArgument);
+            }
+            if old.securebits & SECBIT_KEEP_CAPS_LOCKED != 0 {
+                return Err(KernelError::NotPermitted);
+            }
+            let mut new = old;
+            if arg2 != 0 {
+                new.securebits |= SECBIT_KEEP_CAPS;
+            } else {
+                new.securebits &= !SECBIT_KEEP_CAPS;
+            }
+            super::commit_creds(try_arc(new)?);
+            Ok(0)
+        }
+        PR_CAP_AMBIENT => {
+            if arg2 == PR_CAP_AMBIENT_CLEAR_ALL {
+                if arg3 | arg4 | arg5 != 0 {
+                    return Err(KernelError::InvalidArgument);
+                }
+                let mut new = old;
+                new.cap_ambient = super::CAP_EMPTY_SET;
+                super::commit_creds(try_arc(new)?);
+                return Ok(0);
+            }
+            let cap = valid_cap(arg3).ok_or(KernelError::InvalidArgument)?;
+            if arg4 | arg5 != 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            match arg2 {
+                PR_CAP_AMBIENT_IS_SET => Ok(i64::from(old.cap_ambient.has(cap))),
+                PR_CAP_AMBIENT_RAISE => {
+                    if !old.cap_permitted.has(cap)
+                        || !old.cap_inheritable.has(cap)
+                        || old.securebits & SECBIT_NO_CAP_AMBIENT_RAISE != 0
+                    {
+                        return Err(KernelError::NotPermitted);
+                    }
+                    let mut new = old;
+                    new.cap_ambient.raise(cap);
+                    super::commit_creds(try_arc(new)?);
+                    Ok(0)
+                }
+                PR_CAP_AMBIENT_LOWER => {
+                    let mut new = old;
+                    new.cap_ambient.drop(cap);
+                    super::commit_creds(try_arc(new)?);
+                    Ok(0)
+                }
+                _ => Err(KernelError::InvalidArgument),
+            }
+        }
+        _ => Err(KernelError::InvalidArgument),
     }
 }
 
@@ -917,35 +1008,43 @@ pub fn sys_capset(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) ->
         *item = get_user::<CapUserData>(src.addr())?;
     }
 
-    // Combine 32-bit values into 64-bit capabilities
-    let effective = KernelCap::from_u32s(kdata[0].effective, kdata[1].effective);
-    let permitted = KernelCap::from_u32s(kdata[0].permitted, kdata[1].permitted);
-    let inheritable = KernelCap::from_u32s(kdata[0].inheritable, kdata[1].inheritable);
+    // Combine 32-bit values into 64-bit capabilities, masking invalid bits
+    // (Linux `sys_capset` / `CAP_VALID_MASK`)
+    let mask = super::CAP_FULL_SET;
+    let effective = KernelCap::from_u32s(kdata[0].effective, kdata[1].effective).intersect(&mask);
+    let permitted = KernelCap::from_u32s(kdata[0].permitted, kdata[1].permitted).intersect(&mask);
+    let inheritable =
+        KernelCap::from_u32s(kdata[0].inheritable, kdata[1].inheritable).intersect(&mask);
 
     // Get current credentials
     let old_cred = super::current_cred();
 
-    // Validate capability changes (Linux security rules from kernel/capability.c):
-    //
-    // 1. New inheritable must not add any capabilities not in old permitted
-    //    (can only inherit what we're permitted to use)
-    // 2. New permitted must not add any capabilities not in old permitted
-    //    (can't gain capabilities we don't already have)
-    // 3. New effective must be subset of new permitted
-    //    (can't use capabilities we're not permitted to use)
-    if !inheritable.is_subset(&old_cred.cap_permitted)
+    // Validate capability changes (Linux `security/commoncap.c` `cap_capset`):
+    // 1. Without CAP_SETPCAP, new pI must be subset of old pI | old pP
+    // 2. Always, new pI must be subset of old pI | old bset
+    // 3. New pP must be subset of old pP
+    // 4. New pE must be subset of new pP
+    if !super::capable(super::CAP_SETPCAP)
+        && !inheritable.is_subset(&old_cred.cap_inheritable.union(&old_cred.cap_permitted))
+    {
+        return Err(KernelError::NotPermitted);
+    }
+    if !inheritable.is_subset(&old_cred.cap_inheritable.union(&old_cred.cap_bset))
         || !permitted.is_subset(&old_cred.cap_permitted)
         || !effective.is_subset(&permitted)
     {
         return Err(KernelError::NotPermitted);
     }
 
-    // Create new credentials with updated capabilities
+    // Create new credentials with updated capabilities and preserve the
+    // ambient invariant: pA' = pA & pP' & pI'
     let mut new_cred = old_cred;
     new_cred.cap_effective = effective;
     new_cred.cap_permitted = permitted;
     new_cred.cap_inheritable = inheritable;
-    // Note: bset and ambient are not modified by capset
+    new_cred.cap_ambient = new_cred
+        .cap_ambient
+        .intersect(&permitted.intersect(&inheritable));
     super::commit_creds(try_arc(new_cred)?);
     Ok(())
 }

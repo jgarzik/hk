@@ -16,6 +16,9 @@
 //! `boot_tester2 sleep`: write a byte to fd 3, then sleep until killed.
 //! `boot_tester2 fpzero`: exit 0 if the FP/SIMD registers started in
 //! their initial state.
+//! `boot_tester2 idroot`/`idboth`/`idgroup`/`idplain`: exit 0 if the
+//! res ids, AT_SECURE and dumpability are the set-id outcome named
+//! (EXEC_SETID), else a small code for the failed group.
 //! Started with argc 0, it exits 7.
 
 #![no_std]
@@ -25,8 +28,10 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 
 use hk_syscall::{
-    sys_exit, sys_fcntl, sys_getegid, sys_geteuid, sys_getgid, sys_getpid, sys_getppid, sys_getuid,
-    sys_pause, sys_prctl, sys_readlink, sys_write,
+    _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, RLimit, sys_capget, sys_exit,
+    sys_fcntl, sys_getegid, sys_geteuid, sys_getgid, sys_getpid, sys_getppid, sys_getresgid,
+    sys_getresuid, sys_getrlimit, sys_getuid, sys_pause, sys_personality, sys_prctl, sys_readlink,
+    sys_write,
 };
 
 /// Print a string to stdout
@@ -255,6 +260,249 @@ fn auxv_check(sp: *const u64) -> ! {
     sys_exit(0);
 }
 
+/// Value of auxv `key` on the initial stack (see `auxv_check`)
+fn auxv_value(sp: *const u64, key: u64) -> u64 {
+    let argc = unsafe { *sp } as usize;
+    let mut p = unsafe { sp.add(1 + argc + 1) };
+    while unsafe { *p } != 0 {
+        p = unsafe { p.add(1) };
+    }
+    aux(unsafe { p.add(1) }, key).unwrap_or(u64::MAX)
+}
+
+/// set-id modes: check res ids, auxv (AT_UID/AT_EUID/AT_GID/AT_EGID,
+/// AT_SECURE), dumpability and capabilities; exit 0, else 1..=7 for the
+/// failed group
+fn id_check(
+    sp: *const u64,
+    want_u: [u32; 3],
+    want_g: [u32; 3],
+    secure: u64,
+    want_dumpable: i64,
+    want_caps: bool,
+) -> ! {
+    const PR_GET_DUMPABLE: i32 = 3;
+    const AT_UID: u64 = 11;
+    const AT_EUID: u64 = 12;
+    const AT_GID: u64 = 13;
+    const AT_EGID: u64 = 14;
+    const AT_SECURE: u64 = 23;
+    let mut u = [0u32; 3];
+    let mut g = [0u32; 3];
+    let (up, gp) = (u.as_mut_ptr(), g.as_mut_ptr());
+    if sys_getresuid(up, unsafe { up.add(1) }, unsafe { up.add(2) }) != 0
+        || sys_getresgid(gp, unsafe { gp.add(1) }, unsafe { gp.add(2) }) != 0
+    {
+        sys_exit(5);
+    }
+    if u != want_u {
+        sys_exit(1);
+    }
+    if g != want_g {
+        sys_exit(2);
+    }
+    if auxv_value(sp, AT_SECURE) != secure
+        || auxv_value(sp, AT_UID) != u64::from(want_u[0])
+        || auxv_value(sp, AT_EUID) != u64::from(want_u[1])
+        || auxv_value(sp, AT_GID) != u64::from(want_g[0])
+        || auxv_value(sp, AT_EGID) != u64::from(want_g[1])
+    {
+        sys_exit(3);
+    }
+    if sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != want_dumpable {
+        sys_exit(4);
+    }
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        sys_exit(6);
+    }
+    let has_eff = data[0].effective != 0 || data[1].effective != 0;
+    let has_perm = data[0].permitted != 0 || data[1].permitted != 0;
+    if has_eff != want_caps || has_perm != want_caps {
+        sys_exit(7);
+    }
+    sys_exit(0);
+}
+
+/// Setuid-root exec hardening check: personality PER_CLEAR_ON_SETID
+/// cleared, RLIMIT_STACK clamped to 8 MiB, pdeath_signal cleared,
+/// PR_GET_KEEPCAPS cleared, plus standard idroot invariants
+fn id_hardened_check(sp: *const u64) -> ! {
+    const PR_GET_PDEATHSIG: i32 = 2;
+    const PR_GET_KEEPCAPS: i32 = 7;
+    const RLIMIT_STACK: u32 = 3;
+    const STK_LIM: u64 = 8 << 20;
+    const PER_CLEAR_ON_SETID: u32 = 0x0040_0000 | 0x0004_0000 | 0x0020_0000 | 0x0010_0000;
+
+    let pers = sys_personality(0xffff_ffff);
+    if pers < 0 || (pers as u32) & PER_CLEAR_ON_SETID != 0 {
+        sys_exit(10);
+    }
+    let mut rl = RLimit::new(0, 0);
+    if sys_getrlimit(RLIMIT_STACK, &mut rl) != 0 || rl.rlim_cur > STK_LIM {
+        sys_exit(11);
+    }
+    let mut pdeath: i32 = -1;
+    if sys_prctl(PR_GET_PDEATHSIG, &mut pdeath as *mut i32 as u64, 0, 0, 0) != 0 || pdeath != 0 {
+        sys_exit(12);
+    }
+    if sys_prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 0 {
+        sys_exit(13);
+    }
+    id_check(sp, [1000, 0, 0], [1000, 1000, 1000], 1, 0, true);
+}
+
+/// Plain exec with no_new_privs as root after dropping CAP_SYS_ADMIN:
+/// must NOT regain CAP_SYS_ADMIN
+fn id_root_nnp_check() -> ! {
+    const CAP_SYS_ADMIN_BIT: u32 = 1 << 21;
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        sys_exit(6);
+    }
+    if data[0].permitted & CAP_SYS_ADMIN_BIT != 0 || data[0].effective & CAP_SYS_ADMIN_BIT != 0 {
+        sys_exit(8);
+    }
+    sys_exit(0);
+}
+
+/// Plain exec verifying PR_GET_KEEPCAPS was cleared
+fn id_keepcaps_check(sp: *const u64) -> ! {
+    const PR_GET_KEEPCAPS: i32 = 7;
+    if sys_prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 0 {
+        sys_exit(13);
+    }
+    id_check(sp, [1000, 1000, 1000], [1000, 1000, 1000], 0, 1, false);
+}
+
+/// Ambient capability exec check: non-root uid 1000 with CAP_NET_RAW
+/// (bit 13) preserved in effective, permitted, inheritable and ambient
+fn cap_amb_check(sp: *const u64) -> ! {
+    const AT_SECURE: u64 = 23;
+    const PR_CAP_AMBIENT: i32 = 47;
+    const PR_CAP_AMBIENT_IS_SET: u64 = 1;
+    const CAP_NET_RAW: u64 = 13;
+    const MASK: u32 = 1 << 13;
+    if auxv_value(sp, AT_SECURE) != 0 {
+        sys_exit(1);
+    }
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        sys_exit(2);
+    }
+    if data[0].effective != MASK
+        || data[1].effective != 0
+        || data[0].permitted != MASK
+        || data[1].permitted != 0
+        || data[0].inheritable != MASK
+        || data[1].inheritable != 0
+    {
+        sys_exit(3);
+    }
+    if sys_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_NET_RAW, 0, 0) != 1 {
+        sys_exit(4);
+    }
+    sys_exit(0);
+}
+
+/// SECBIT_NOROOT exec check: root uid/euid 0 gets empty effective and
+/// permitted sets
+fn cap_noroot_check() -> ! {
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        sys_exit(2);
+    }
+    if data[0].effective != 0
+        || data[1].effective != 0
+        || data[0].permitted != 0
+        || data[1].permitted != 0
+    {
+        sys_exit(3);
+    }
+    sys_exit(0);
+}
+
+/// File-capability exec check: checks uid/euid, AT_SECURE=1, dumpable=0,
+/// and exact effective/permitted low capability masks
+fn fcap_check(sp: *const u64, want_euid: u32, want_eff: u32, want_perm: u32) -> ! {
+    const PR_GET_DUMPABLE: i32 = 3;
+    const AT_SECURE: u64 = 23;
+    let mut u = [0u32; 3];
+    let up = u.as_mut_ptr();
+    if sys_getresuid(up, unsafe { up.add(1) }, unsafe { up.add(2) }) != 0 {
+        sys_exit(1);
+    }
+    if u != [1000, want_euid, want_euid] {
+        sys_exit(2);
+    }
+    if auxv_value(sp, AT_SECURE) != 1 {
+        sys_exit(3);
+    }
+    if sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0 {
+        sys_exit(4);
+    }
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        sys_exit(5);
+    }
+    if data[0].effective != want_eff
+        || data[1].effective != 0
+        || data[0].permitted != want_perm
+        || data[1].permitted != 0
+    {
+        sys_exit(6);
+    }
+    sys_exit(0);
+}
+
+/// PR_CAPBSET_DROP across setuid-root exec: CAP_NET_RAW (13) stays
+/// absent from bounding, permitted and effective while CAP_SYS_ADMIN
+/// (21) is granted
+fn cap_bsetdrop_check() -> ! {
+    const PR_CAPBSET_READ: i32 = 23;
+    const CAP_NET_RAW: u64 = 13;
+    const CAP_NET_RAW_BIT: u32 = 1 << 13;
+    const CAP_SYS_ADMIN_BIT: u32 = 1 << 21;
+    if sys_prctl(PR_CAPBSET_READ, CAP_NET_RAW, 0, 0, 0) != 0 {
+        sys_exit(1);
+    }
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        sys_exit(2);
+    }
+    if data[0].effective & CAP_NET_RAW_BIT != 0 || data[0].permitted & CAP_NET_RAW_BIT != 0 {
+        sys_exit(3);
+    }
+    if data[0].effective & CAP_SYS_ADMIN_BIT == 0 || data[0].permitted & CAP_SYS_ADMIN_BIT == 0 {
+        sys_exit(4);
+    }
+    sys_exit(0);
+}
+
 /// stack mode: exec maps only the stack pages holding the arguments
 /// (Linux setup_arg_pages): a page 64KB below the initial stack pointer
 /// (inside Linux's 128KB stack_expand) is not resident until touched;
@@ -466,6 +714,21 @@ extern "C" fn rust_start(sp: *const u64) -> ! {
         b"exe" => exe_check(),
         b"comm" => comm_check(),
         b"dumpable" => sys_exit(sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) as u64),
+        b"idroot" => id_check(sp, [1000, 0, 0], [1000, 1000, 1000], 1, 0, true),
+        b"idboth" => id_check(sp, [1000, 0, 0], [1000, 1234, 1234], 1, 0, true),
+        b"idgroup" => id_check(sp, [1000, 1000, 1000], [1000, 1234, 1234], 1, 0, false),
+        b"idplain" => id_check(sp, [1000, 1000, 1000], [1000, 1000, 1000], 0, 1, false),
+        b"idnonroot" => id_check(sp, [1000, 2000, 2000], [1000, 1000, 1000], 1, 0, false),
+        b"iddowngraded" => id_check(sp, [1000, 1000, 1000], [1000, 1000, 1000], 1, 1, false),
+        b"idhardened" => id_hardened_check(sp),
+        b"idrootnnp" => id_root_nnp_check(),
+        b"idkeepcaps" => id_keepcaps_check(sp),
+        b"capamb" => cap_amb_check(sp),
+        b"capnoroot" => cap_noroot_check(),
+        b"capbsetdrop" => cap_bsetdrop_check(),
+        b"fcap_eff" => fcap_check(sp, 1000, 1 << 13, 1 << 13),
+        b"fcap_perm" => fcap_check(sp, 1000, 0, 1 << 13),
+        b"fcap_suid_mix" => fcap_check(sp, 0, 1 << 13, 1 << 13),
         b"ids" => {
             // getpid and gettid, to fd 3 (exec from a thread: both are
             // the old leader's pid)

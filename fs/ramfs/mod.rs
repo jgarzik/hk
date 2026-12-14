@@ -236,10 +236,12 @@ impl Xattrs {
 
     /// The names, each NUL-terminated, into `list` (Linux
     /// simple_xattr_list): their length; with an empty `list` only the
-    /// length, ERANGE if `list` is too short
-    fn list(&self, list: &mut [u8]) -> Result<usize, KernelError> {
+    /// length, ERANGE if `list` is too short. `trusted.*` entries are
+    /// omitted unless `show_trusted` (caller holds `CAP_SYS_ADMIN`).
+    fn list(&self, list: &mut [u8], show_trusted: bool) -> Result<usize, KernelError> {
         let v = self.0.read();
-        let total: usize = v.iter().map(|x| x.name.len() + 1).sum();
+        let visible = |x: &&Xattr| show_trusted || !x.name.starts_with(b"trusted.");
+        let total: usize = v.iter().filter(visible).map(|x| x.name.len() + 1).sum();
         if list.is_empty() {
             return Ok(total);
         }
@@ -247,7 +249,7 @@ impl Xattrs {
             return Err(KernelError::Range);
         }
         let mut off = 0;
-        for x in v.iter() {
+        for x in v.iter().filter(visible) {
             list[off..off + x.name.len()].copy_from_slice(&x.name);
             off += x.name.len();
             list[off] = 0;
@@ -371,12 +373,27 @@ fn xattr_pool(inode: &Inode) -> Option<Arc<tmpfs::Acct>> {
     tmpfs::with(sb, |t| t.xattr_pool())?
 }
 
-/// The inode's file system has user.* xattrs: tmpfs does (Linux
-/// CONFIG_TMPFS_XATTR), ramfs has no xattr handlers (EOPNOTSUPP)
+/// The inode's file system has xattrs: tmpfs does (Linux
+/// CONFIG_TMPFS_XATTR: `user.*`, `security.*`, `trusted.*`), ramfs has
+/// no xattr handlers (EOPNOTSUPP)
 fn has_xattrs(inode: &Inode) -> bool {
     inode
         .superblock()
         .is_some_and(|sb| tmpfs::with(sb, |_| ()).is_some())
+}
+
+/// Namespace supported on tmpfs (Linux `shmem_xattr_handlers`):
+/// `security.*` and `trusted.*` on any inode, `user.*` on regular files
+/// and directories
+fn tmpfs_xattr_ok(inode: &Inode, name: &[u8]) -> bool {
+    if name.starts_with(b"security.") || name.starts_with(b"trusted.") {
+        return true;
+    }
+    if name.starts_with(b"user.") {
+        let mode = inode.mode();
+        return mode.is_file() || mode.is_dir();
+    }
+    false
 }
 
 /// Take one of the file system's inodes (tmpfs: ENOSPC when none is
@@ -909,17 +926,7 @@ impl InodeOps for RamfsInodeOps {
     // =========================================================================
 
     fn getxattr(&self, inode: &Inode, name: &[u8], value: &mut [u8]) -> Result<usize, KernelError> {
-        if !has_xattrs(inode) {
-            return Err(KernelError::OperationNotSupported);
-        }
-        // Validate namespace - only user.* is supported for regular files/dirs
-        if !name.starts_with(b"user.") {
-            return Err(KernelError::OperationNotSupported);
-        }
-
-        // user.* namespace only allowed on regular files and directories
-        let mode = inode.mode();
-        if !mode.is_file() && !mode.is_dir() {
+        if !has_xattrs(inode) || !tmpfs_xattr_ok(inode, name) {
             return Err(KernelError::OperationNotSupported);
         }
 
@@ -953,17 +960,7 @@ impl InodeOps for RamfsInodeOps {
         value: &[u8],
         flags: u32,
     ) -> Result<(), KernelError> {
-        if !has_xattrs(inode) {
-            return Err(KernelError::OperationNotSupported);
-        }
-        // Validate namespace - only user.* is supported for regular files/dirs
-        if !name.starts_with(b"user.") {
-            return Err(KernelError::OperationNotSupported);
-        }
-
-        // user.* namespace only allowed on regular files and directories
-        let mode = inode.mode();
-        if !mode.is_file() && !mode.is_dir() {
+        if !has_xattrs(inode) || !tmpfs_xattr_ok(inode, name) {
             return Err(KernelError::OperationNotSupported);
         }
 
@@ -1013,21 +1010,12 @@ impl InodeOps for RamfsInodeOps {
             .downcast_ref::<RamfsInodeData>()
             .ok_or(KernelError::Io)?;
 
-        ramfs_data.xattrs.list(list)
+        let show_trusted = crate::task::capable(crate::task::CAP_SYS_ADMIN);
+        ramfs_data.xattrs.list(list, show_trusted)
     }
 
     fn removexattr(&self, inode: &Inode, name: &[u8]) -> Result<(), KernelError> {
-        if !has_xattrs(inode) {
-            return Err(KernelError::OperationNotSupported);
-        }
-        // Validate namespace - only user.* is supported for regular files/dirs
-        if !name.starts_with(b"user.") {
-            return Err(KernelError::OperationNotSupported);
-        }
-
-        // user.* namespace only allowed on regular files and directories
-        let mode = inode.mode();
-        if !mode.is_file() && !mode.is_dir() {
+        if !has_xattrs(inode) || !tmpfs_xattr_ok(inode, name) {
             return Err(KernelError::OperationNotSupported);
         }
 
