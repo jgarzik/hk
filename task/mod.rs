@@ -188,6 +188,8 @@ pub struct Cred {
     pub cap_bset: KernelCap,
     /// Ambient capability set (automatically inherited by children)
     pub cap_ambient: KernelCap,
+    /// Capability securebits (Linux `cred->securebits`: `securebits::SECBIT_*`)
+    pub securebits: u32,
     /// Supplementary groups, sorted (Linux group_info)
     pub groups: GroupInfo,
     /// The real uid's counters (Linux cred->ucounts): a counted
@@ -286,6 +288,7 @@ impl Cred {
             cap_effective: CAP_FULL_SET,
             cap_bset: CAP_FULL_SET,
             cap_ambient: CAP_EMPTY_SET, // Ambient starts empty even for root
+            securebits: 0,
             groups: GroupInfo::EMPTY,
             ucounts: UcountsRef::INIT,
             rcu: CredRcu::new(),
@@ -310,6 +313,7 @@ impl Cred {
             cap_effective: CAP_EMPTY_SET,
             cap_bset: CAP_EMPTY_SET,
             cap_ambient: CAP_EMPTY_SET,
+            securebits: 0,
             groups: GroupInfo::EMPTY,
             ucounts: UcountsRef::INIT,
             rcu: CredRcu::new(),
@@ -344,6 +348,7 @@ impl Cred {
             cap_effective: caps,
             cap_bset: bset,
             cap_ambient: CAP_EMPTY_SET,
+            securebits: 0,
             groups: GroupInfo::EMPTY,
             ucounts: UcountsRef::INIT,
             rcu: CredRcu::new(),
@@ -580,10 +585,18 @@ pub mod prctl_ops {
     pub const PR_GET_SECCOMP: i32 = 21;
     /// Set seccomp mode
     pub const PR_SET_SECCOMP: i32 = 22;
+    /// Check if capability is in bounding set
+    pub const PR_CAPBSET_READ: i32 = 23;
+    /// Drop capability from bounding set
+    pub const PR_CAPBSET_DROP: i32 = 24;
     /// Get TSC (timestamp counter) mode (x86-64 only)
     pub const PR_GET_TSC: i32 = 25;
     /// Set TSC mode (x86-64 only)
     pub const PR_SET_TSC: i32 = 26;
+    /// Get capability securebits
+    pub const PR_GET_SECUREBITS: i32 = 27;
+    /// Set capability securebits
+    pub const PR_SET_SECUREBITS: i32 = 28;
     /// Set timer slack value (nanoseconds)
     pub const PR_SET_TIMERSLACK: i32 = 29;
     /// Get timer slack value (nanoseconds)
@@ -600,6 +613,16 @@ pub mod prctl_ops {
     pub const PR_SET_THP_DISABLE: i32 = 41;
     /// Get THP disable flag
     pub const PR_GET_THP_DISABLE: i32 = 42;
+    /// Manipulate ambient capability set
+    pub const PR_CAP_AMBIENT: i32 = 47;
+    /// Check if capability is in ambient set
+    pub const PR_CAP_AMBIENT_IS_SET: u64 = 1;
+    /// Raise capability in ambient set
+    pub const PR_CAP_AMBIENT_RAISE: u64 = 2;
+    /// Lower capability in ambient set
+    pub const PR_CAP_AMBIENT_LOWER: u64 = 3;
+    /// Clear all ambient capabilities
+    pub const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
     /// Mark the task an I/O flusher (PF_MEMALLOC_NOIO | PF_LOCAL_THROTTLE)
     pub const PR_SET_IO_FLUSHER: i32 = 57;
     /// Get the I/O flusher mark
@@ -609,6 +632,22 @@ pub mod prctl_ops {
     pub const PR_TSC_ENABLE: i32 = 1;
     /// TSC mode: SIGSEGV on RDTSC instruction
     pub const PR_TSC_SIGSEGV: i32 = 2;
+}
+
+/// Capability securebits (Linux `include/uapi/linux/securebits.h`)
+pub mod securebits {
+    pub const SECBIT_NOROOT: u32 = 1 << 0;
+    pub const SECBIT_NOROOT_LOCKED: u32 = 1 << 1;
+    pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
+    pub const SECBIT_NO_SETUID_FIXUP_LOCKED: u32 = 1 << 3;
+    pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
+    pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
+    pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
+    pub const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u32 = 1 << 7;
+
+    pub const SECURE_ALL_BITS: u32 =
+        SECBIT_NOROOT | SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS | SECBIT_NO_CAP_AMBIENT_RAISE;
+    pub const SECURE_ALL_LOCKS: u32 = SECURE_ALL_BITS << 1;
 }
 
 /// Dumpable flag values for PR_SET_DUMPABLE
@@ -631,9 +670,6 @@ pub struct PrctlState {
     pub no_new_privs: bool,
     /// Timer slack in nanoseconds (PR_SET_TIMERSLACK)
     pub timer_slack_ns: u64,
-    /// Keep capabilities across setuid (PR_SET_KEEPCAPS)
-    /// When set, capabilities are preserved when changing UIDs
-    pub keep_caps: bool,
     /// TSC mode: PR_TSC_ENABLE or PR_TSC_SIGSEGV (set only where the
     /// arch has PR_SET_TSC, `uapi::TSC_CTL`): whether RDTSC is allowed
     pub tsc_mode: u8,
@@ -646,7 +682,6 @@ impl Default for PrctlState {
         Self {
             no_new_privs: false,
             timer_slack_ns: 50_000, // 50 microseconds default
-            keep_caps: false,
             tsc_mode: prctl_ops::PR_TSC_ENABLE as u8, // RDTSC allowed by default
             thp_disable: false,
         }
@@ -2423,12 +2458,17 @@ pub const fn cap_valid(cap: u32) -> bool {
 ///
 /// # Returns
 /// true if the current task has the capability in its effective set
-/// Linux cap_emulate_setxuid: leaving uid 0 entirely (real, effective
-/// and saved all non-zero) clears permitted and effective capabilities
-/// (unless PR_SET_KEEPCAPS) and ambient ones; an effective uid change
-/// away from 0 clears effective capabilities, back to 0 restores them
-/// from permitted
-pub fn cap_fix_setuid(old: &Cred, new: &mut Cred, keep_caps: bool) {
+/// Linux `cap_task_fix_setuid` (`LSM_SETID_ID`/`RE`/`RES`): skipped when
+/// `SECBIT_NO_SETUID_FIXUP` is set; otherwise leaving uid 0 entirely
+/// (real, effective and saved all non-zero) clears permitted and
+/// effective capabilities (unless `SECBIT_KEEP_CAPS`) and ambient ones;
+/// an effective uid change away from 0 clears effective capabilities,
+/// back to 0 restores them from permitted
+pub fn cap_fix_setuid(old: &Cred, new: &mut Cred) {
+    if old.securebits & securebits::SECBIT_NO_SETUID_FIXUP != 0 {
+        return;
+    }
+    let keep_caps = old.securebits & securebits::SECBIT_KEEP_CAPS != 0;
     let had_root = old.uid == 0 || old.euid == 0 || old.suid == 0;
     let has_root = new.uid == 0 || new.euid == 0 || new.suid == 0;
     if had_root && !has_root {
@@ -2468,10 +2508,14 @@ pub const CAP_FS_SET: KernelCap = KernelCap(
         | 1 << CAP_LINUX_IMMUTABLE,
 );
 
-/// Linux cap_task_fix_setuid(LSM_SETID_FS): leaving fsuid 0 drops the
+/// Linux cap_task_fix_setuid(LSM_SETID_FS): skipped when
+/// `SECBIT_NO_SETUID_FIXUP` is set; otherwise leaving fsuid 0 drops the
 /// file system capabilities from the effective set, returning to fsuid 0
 /// raises them again from the permitted set
 pub fn cap_fix_setfsuid(old: &Cred, new: &mut Cred) {
+    if old.securebits & securebits::SECBIT_NO_SETUID_FIXUP != 0 {
+        return;
+    }
     if old.fsuid == 0 && new.fsuid != 0 {
         new.cap_effective = KernelCap(new.cap_effective.0 & !CAP_FS_SET.0);
     }

@@ -383,6 +383,89 @@ fn id_keepcaps_check(sp: *const u64) -> ! {
     id_check(sp, [1000, 1000, 1000], [1000, 1000, 1000], 0, 1, false);
 }
 
+/// Ambient capability exec check: non-root uid 1000 with CAP_NET_RAW
+/// (bit 13) preserved in effective, permitted, inheritable and ambient
+fn cap_amb_check(sp: *const u64) -> ! {
+    const AT_SECURE: u64 = 23;
+    const PR_CAP_AMBIENT: i32 = 47;
+    const PR_CAP_AMBIENT_IS_SET: u64 = 1;
+    const CAP_NET_RAW: u64 = 13;
+    const MASK: u32 = 1 << 13;
+    if auxv_value(sp, AT_SECURE) != 0 {
+        sys_exit(1);
+    }
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        sys_exit(2);
+    }
+    if data[0].effective != MASK
+        || data[1].effective != 0
+        || data[0].permitted != MASK
+        || data[1].permitted != 0
+        || data[0].inheritable != MASK
+        || data[1].inheritable != 0
+    {
+        sys_exit(3);
+    }
+    if sys_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, CAP_NET_RAW, 0, 0) != 1 {
+        sys_exit(4);
+    }
+    sys_exit(0);
+}
+
+/// SECBIT_NOROOT exec check: root uid/euid 0 gets empty effective and
+/// permitted sets
+fn cap_noroot_check() -> ! {
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        sys_exit(2);
+    }
+    if data[0].effective != 0
+        || data[1].effective != 0
+        || data[0].permitted != 0
+        || data[1].permitted != 0
+    {
+        sys_exit(3);
+    }
+    sys_exit(0);
+}
+
+/// PR_CAPBSET_DROP across setuid-root exec: CAP_NET_RAW (13) stays
+/// absent from bounding, permitted and effective while CAP_SYS_ADMIN
+/// (21) is granted
+fn cap_bsetdrop_check() -> ! {
+    const PR_CAPBSET_READ: i32 = 23;
+    const CAP_NET_RAW: u64 = 13;
+    const CAP_NET_RAW_BIT: u32 = 1 << 13;
+    const CAP_SYS_ADMIN_BIT: u32 = 1 << 21;
+    if sys_prctl(PR_CAPBSET_READ, CAP_NET_RAW, 0, 0, 0) != 0 {
+        sys_exit(1);
+    }
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        sys_exit(2);
+    }
+    if data[0].effective & CAP_NET_RAW_BIT != 0 || data[0].permitted & CAP_NET_RAW_BIT != 0 {
+        sys_exit(3);
+    }
+    if data[0].effective & CAP_SYS_ADMIN_BIT == 0 || data[0].permitted & CAP_SYS_ADMIN_BIT == 0 {
+        sys_exit(4);
+    }
+    sys_exit(0);
+}
+
 /// stack mode: exec maps only the stack pages holding the arguments
 /// (Linux setup_arg_pages): a page 64KB below the initial stack pointer
 /// (inside Linux's 128KB stack_expand) is not resident until touched;
@@ -603,6 +686,9 @@ extern "C" fn rust_start(sp: *const u64) -> ! {
         b"idhardened" => id_hardened_check(sp),
         b"idrootnnp" => id_root_nnp_check(),
         b"idkeepcaps" => id_keepcaps_check(sp),
+        b"capamb" => cap_amb_check(sp),
+        b"capnoroot" => cap_noroot_check(),
+        b"capbsetdrop" => cap_bsetdrop_check(),
         b"ids" => {
             // getpid and gettid, to fd 3 (exec from a thread: both are
             // the old leader's pid)

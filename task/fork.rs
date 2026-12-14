@@ -337,7 +337,6 @@ fn dup_task_struct(me: &Cur, config: &CloneConfig) -> KernelResult<TaskRef> {
         prctl: crate::task::PrctlState {
             no_new_privs: prctl.no_new_privs,     // Inherited (irreversible)
             timer_slack_ns: prctl.timer_slack_ns, // Inherited
-            keep_caps: false,                     // Reset on fork
             tsc_mode: prctl.tsc_mode,             // Inherited
             thp_disable: prctl.thp_disable,       // Inherited
         },

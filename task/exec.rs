@@ -1057,11 +1057,14 @@ fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCreds> {
     new.cap_permitted = crate::task::CAP_EMPTY_SET;
     let root_uid = ns.to_kuid(0);
     let mut effective = false;
-    if root_uid.is_some_and(|root| new.euid == root || new.uid == root) {
-        new.cap_permitted = old.cap_bset.union(&old.cap_inheritable);
-    }
-    if root_uid.is_some_and(|root| new.euid == root) {
-        effective = true;
+    // Linux `handle_privileged_root`: skipped when `SECBIT_NOROOT` is set
+    if old.securebits & crate::task::securebits::SECBIT_NOROOT == 0 {
+        if root_uid.is_some_and(|root| new.euid == root || new.uid == root) {
+            new.cap_permitted = old.cap_bset.union(&old.cap_inheritable);
+        }
+        if root_uid.is_some_and(|root| new.euid == root) {
+            effective = true;
+        }
     }
     let cap_gained = !new.cap_permitted.is_subset(&old.cap_permitted);
     if cap_gained {
@@ -1096,6 +1099,8 @@ fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCreds> {
     } else {
         new.cap_ambient
     };
+    // Linux `cap_bprm_creds_from_file`: SECURE_KEEP_CAPS is always cleared on exec
+    new.securebits &= !crate::task::securebits::SECBIT_KEEP_CAPS;
 
     let secure = id_changed
         || new.euid != old.uid
@@ -1890,11 +1895,9 @@ pub fn exec_replace_image(
             new.set_dumpable(ident.dumpable);
             // A new execution domain (Linux de_thread): SIGCHLD; clear
             // dangerous personality flags on set-id/cap-gaining exec,
-            // always clear keep_caps (Linux cap_bprm_creds_from_file),
             // and clear pdeath_signal on secure exec or cred raise
             task.exit_signal = crate::signal::ExitSignal::SIGCHLD;
             task.personality &= !ident.per_clear;
-            task.prctl.keep_caps = false;
             if ident.secure || ident.creds_raised {
                 task.pdeath_signal = None;
             }

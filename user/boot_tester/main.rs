@@ -363,6 +363,7 @@ pub fn run_all_tests() {
     fs::xattr::run_tests();
     ipc::mqueue::run_tests();
     process::capabilities::run_tests();
+    isolated(b"CAP_PRCTL", process::cap_prctl::run_tests);
     io::eventfd::run_tests();
     io::epoll::run_tests();
     io::pollperm::run_tests();
