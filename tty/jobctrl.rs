@@ -19,7 +19,7 @@
 
 use alloc::sync::Arc;
 
-use super::Tty;
+use super::{Tty, TtyRef};
 use crate::fs::File;
 use crate::fs::flags::{O_ACCMODE, O_WRONLY};
 use crate::signal::{SIGCONT, SIGHUP, SignalStruct, kill_pgrp_pid};
@@ -36,7 +36,7 @@ static CTTY_LOCK: Mutex<()> = Mutex::new(());
 /// group of one it lost to a hangup while leading its session (Linux
 /// signal->tty_old_pgrp); `SignalStruct.ctty`, a spin leaf
 pub struct Ctty {
-    tty: Option<&'static Tty>,
+    tty: Option<TtyRef>,
     old_pgrp: Option<Arc<Pid>>,
 }
 
@@ -49,13 +49,13 @@ impl Ctty {
     }
 
     /// The controlling tty
-    pub fn tty(&self) -> Option<&'static Tty> {
-        self.tty
+    pub fn tty(&self) -> Option<TtyRef> {
+        self.tty.clone()
     }
 
     /// A forked process inherits its parent's controlling tty `tty`,
     /// not the old group (Linux copy_process; tty_old_pgrp starts NULL)
-    pub fn inherit(&mut self, tty: Option<&'static Tty>) {
+    pub fn inherit(&mut self, tty: Option<TtyRef>) {
         self.tty = tty;
     }
 }
@@ -92,24 +92,25 @@ fn owns(tty: &Tty, s: &Pid) -> bool {
 }
 
 /// The caller's controlling tty (Linux get_current_tty)
-pub fn current_tty() -> Option<&'static Tty> {
-    crate::signal::with_current_signal(|s| s.ctty.lock().tty).flatten()
+pub fn current_tty() -> Option<TtyRef> {
+    crate::signal::with_current_signal(|s| s.ctty.lock().tty.clone()).flatten()
 }
 
 /// Is `tty` the caller's controlling tty (Linux current->signal->tty
 /// == tty)?
 fn is_current(tty: &Tty) -> bool {
-    current_tty().is_some_and(|t| core::ptr::eq(t, tty))
+    current_tty().is_some_and(|t| core::ptr::eq(t.as_ptr(), tty))
 }
 
 /// Take a process's controlling tty away (Linux proc_clear_tty)
 pub fn proc_clear_tty(s: &SignalStruct) {
-    s.ctty.lock().tty = None;
+    let old = s.ctty.lock().tty.take();
+    drop(old);
 }
 
 /// Make `tty` the caller's controlling tty, with the caller's session
 /// and group on it (Linux __proc_set_tty); CTTY_LOCK held
-fn proc_set_tty(tty: &'static Tty) {
+fn proc_set_tty(tty: TtyRef) {
     let table = TASKLIST.read();
     let Some((pg, s)) = pids(&table) else {
         return;
@@ -118,13 +119,12 @@ fn proc_set_tty(tty: &'static Tty) {
         let mut c = tty.ctrl.lock();
         (c.session.replace(s), c.pgrp.replace(pg))
     };
-    let old_pgrp = crate::signal::current_signal().and_then(|sig| {
+    let old_sig = crate::signal::current_signal().map(|sig| {
         let mut c = sig.ctty.lock();
-        c.tty = Some(tty);
-        c.old_pgrp.take()
+        (c.tty.replace(tty), c.old_pgrp.take())
     });
     drop(table);
-    drop((old_ctrl, old_pgrp));
+    drop((old_ctrl, old_sig));
 }
 
 /// No member of session `s` has a controlling tty any more (Linux
@@ -142,7 +142,7 @@ fn session_clear(s: &Pid) {
 /// session leader that has none, if no session has it and the open can
 /// read it (Linux tty_open_proc_set_tty). /dev/tty and /dev/console
 /// never get here (Linux noctty for them)
-pub fn open_set_tty(tty: &'static Tty, file: &File) {
+pub fn open_set_tty(tty: TtyRef, file: &File) {
     if !is_leader() || file.get_flags() & O_ACCMODE == O_WRONLY {
         return;
     }
@@ -154,10 +154,10 @@ pub fn open_set_tty(tty: &'static Tty, file: &File) {
 
 /// TIOCSCTTY (Linux tiocsctty): `steal` (arg 1) takes it from another
 /// session, with CAP_SYS_ADMIN, whose members then have none
-pub fn tiocsctty(tty: &'static Tty, file: &File, steal: bool) -> Result<(), KernelError> {
+pub fn tiocsctty(tty: TtyRef, file: &File, steal: bool) -> Result<(), KernelError> {
     use crate::task::{CAP_SYS_ADMIN, capable};
     let _g = CTTY_LOCK.lock();
-    if is_leader() && session().is_some_and(|s| owns(tty, &s)) {
+    if is_leader() && session().is_some_and(|s| owns(&tty, &s)) {
         return Ok(());
     }
     if !is_leader() || current_tty().is_some() {
@@ -224,19 +224,29 @@ pub(super) fn signal_session_leader(
             let Some(sig) = t.signal() else {
                 continue;
             };
-            let mut c = sig.ctty.lock();
-            if c.tty.is_some_and(|ct| core::ptr::eq(ct, tty)) {
-                c.tty = None;
-            }
-            let leads = t.leader()
-                && t.thread_pid_ref()
-                    .is_some_and(|p| core::ptr::eq(p, Arc::as_ptr(&s)));
-            if leads {
-                leader = true;
-                if let Some(pg) = &pgrp {
-                    gone = c.old_pgrp.replace(pg.clone());
+            let old_tty = {
+                let mut c = sig.ctty.lock();
+                let ot = if c
+                    .tty
+                    .as_ref()
+                    .is_some_and(|ct| core::ptr::eq(ct.as_ptr(), tty))
+                {
+                    c.tty.take()
+                } else {
+                    None
+                };
+                let leads = t.leader()
+                    && t.thread_pid_ref()
+                        .is_some_and(|p| core::ptr::eq(p, Arc::as_ptr(&s)));
+                if leads {
+                    leader = true;
+                    if let Some(pg) = &pgrp {
+                        gone = c.old_pgrp.replace(pg.clone());
+                    }
                 }
-            }
+                ot
+            };
+            drop(old_tty);
         }
         leader
     };

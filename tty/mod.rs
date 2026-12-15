@@ -301,6 +301,52 @@ impl TtyCtrl {
     }
 }
 
+/// Reference to either a static hardware TTY or a dynamically allocated
+/// TTY (e.g., Unix98 pty master/slave).
+#[derive(Clone)]
+pub enum TtyRef {
+    Static(&'static Tty),
+    Dyn(Arc<Tty>),
+}
+
+impl TtyRef {
+    #[inline]
+    pub fn as_ptr(&self) -> *const Tty {
+        match self {
+            Self::Static(t) => core::ptr::from_ref(*t),
+            Self::Dyn(a) => Arc::as_ptr(a),
+        }
+    }
+}
+
+impl core::ops::Deref for TtyRef {
+    type Target = Tty;
+    #[inline]
+    fn deref(&self) -> &Tty {
+        match self {
+            Self::Static(t) => t,
+            Self::Dyn(a) => a,
+        }
+    }
+}
+
+/// Reference to either a static hardware driver or a dynamic driver (pty).
+pub enum TtyDriverRef {
+    Static(&'static dyn TtyDriver),
+    Dyn(Arc<dyn TtyDriver>),
+}
+
+impl core::ops::Deref for TtyDriverRef {
+    type Target = dyn TtyDriver + 'static;
+    #[inline]
+    fn deref(&self) -> &(dyn TtyDriver + 'static) {
+        match self {
+            Self::Static(d) => *d,
+            Self::Dyn(a) => a.as_ref(),
+        }
+    }
+}
+
 /// TTY device instance
 ///
 /// Combines the driver, line discipline, and termios into a single
@@ -312,8 +358,8 @@ pub struct Tty {
     dev: DevId,
     /// Terminal settings
     pub termios: Mutex<KTermios>,
-    /// Hardware driver
-    driver: &'static dyn TtyDriver,
+    /// Hardware or virtual driver
+    driver: TtyDriverRef,
     /// N_TTY input state (sleeping: Linux termios_rwsem's role for the
     /// line discipline; input echoes and signals under it)
     ldata: crate::sync::Mutex<n_tty::NTtyData>,
@@ -379,10 +425,29 @@ pub struct Tty {
 impl Tty {
     /// Create a new TTY with the given driver (const fn for static init)
     pub const fn new(name: &'static str, dev: DevId, driver: &'static dyn TtyDriver) -> Self {
+        Self::new_inner(name, dev, TtyDriverRef::Static(driver), Termios::cooked())
+    }
+
+    /// Create a dynamically allocated TTY with a dynamic driver and initial termios
+    pub fn new_dyn(
+        name: &'static str,
+        dev: DevId,
+        driver: Arc<dyn TtyDriver>,
+        termios: Termios,
+    ) -> Self {
+        Self::new_inner(name, dev, TtyDriverRef::Dyn(driver), termios)
+    }
+
+    const fn new_inner(
+        name: &'static str,
+        dev: DevId,
+        driver: TtyDriverRef,
+        termios: Termios,
+    ) -> Self {
         Self {
             name,
             dev,
-            termios: Mutex::new(KTermios::from_termios(Termios::cooked())),
+            termios: Mutex::new(KTermios::from_termios(termios)),
             driver,
             ldata: crate::sync::Mutex::new(n_tty::NTtyData::new()),
             avail: n_tty::Avail::new(),
@@ -754,7 +819,7 @@ impl Tty {
     /// activation) fails the open, and the file's release undoes it
     /// (Linux tty_open's tty_release)
     fn opened(&self, r: Arc<Redirect>, file: &File, via: Via) -> Result<(), KernelError> {
-        let tty = r.tty;
+        let tty = r.tty.clone();
         let mut f = self.files.lock();
         if !f.list.is_empty()
             && self.exclusive()
@@ -1114,8 +1179,8 @@ pub(crate) enum Via {
 /// An open file of a tty, its private data (Linux points the file at
 /// the tty, tty_file_private): listed on the tty (`TtyFiles`) from its
 /// open to its release
-struct Redirect {
-    tty: &'static Tty,
+pub(crate) struct Redirect {
+    tty: TtyRef,
     /// Opened through /dev/console (Linux redirected_tty_write): a
     /// hangup leaves it be
     console: bool,
@@ -1129,9 +1194,9 @@ struct Redirect {
 
 impl Redirect {
     /// The tty `file` was pointed at
-    fn tty(file: &File) -> Result<&'static Tty, KernelError> {
+    pub(crate) fn tty(file: &File) -> Result<TtyRef, KernelError> {
         file.private_ref::<Redirect>()
-            .map(|r| r.tty)
+            .map(|r| r.tty.clone())
             .ok_or(KernelError::Io)
     }
 
@@ -1140,9 +1205,9 @@ impl Redirect {
     /// node, /dev/console or /dev/tty. The release of a file whose
     /// open failed before it was listed finds nothing to drop; one
     /// that failed later drops it as any release
-    fn open(file: &File, tty: &'static Tty, via: Via) -> Result<(), KernelError> {
+    pub(crate) fn open(file: &File, tty: TtyRef, via: Via) -> Result<(), KernelError> {
         let r = try_arc(Redirect {
-            tty,
+            tty: tty.clone(),
             console: via == Via::Console,
             hung: AtomicBool::new(false),
             file: AtomicPtr::new(core::ptr::null_mut()),
@@ -1151,7 +1216,7 @@ impl Redirect {
     }
 
     /// The release of a file opened by `open` (Linux tty_release)
-    fn release(file: &File) {
+    pub(crate) fn release(file: &File) {
         if let Some(r) = file.private_arc::<Redirect>() {
             r.tty.release(&r);
         }
@@ -1193,7 +1258,7 @@ impl CharDevice for TtyChar {
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
-        Redirect::open(file, self.0, Via::Node)
+        Redirect::open(file, TtyRef::Static(self.0), Via::Node)
     }
 
     fn release(&self, file: &File) {

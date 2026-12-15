@@ -35,27 +35,30 @@ impl CharDevice for TtyCharDevice {
     }
 
     fn read(&self, file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
-        CharDevice::read(Redirect::tty(file)?, file, to)
+        let tty = Redirect::tty(file)?;
+        CharDevice::read(&*tty, file, to)
     }
 
     fn write(&self, file: &File, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        CharDevice::write(Redirect::tty(file)?, file, from)
+        let tty = Redirect::tty(file)?;
+        CharDevice::write(&*tty, file, from)
     }
 
     fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-        CharDevice::ioctl(Redirect::tty(file)?, file, cmd, arg)
+        let tty = Redirect::tty(file)?;
+        CharDevice::ioctl(&*tty, file, cmd, arg)
     }
 
     fn fasync(&self, file: &File, fd: i32, on: bool) -> Option<Result<(), KernelError>> {
         match Redirect::tty(file) {
-            Ok(t) => CharDevice::fasync(t, file, fd, on),
+            Ok(t) => CharDevice::fasync(&*t, file, fd, on),
             Err(e) => Some(Err(e)),
         }
     }
 
     fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
         match Redirect::tty(file) {
-            Ok(t) => CharDevice::poll(t, file, pt),
+            Ok(t) => CharDevice::poll(&*t, file, pt),
             Err(_) => crate::io::poll::POLLERR,
         }
     }
