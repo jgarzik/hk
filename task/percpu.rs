@@ -552,6 +552,10 @@ pub struct PerCpuScheduler {
     /// those woken here (Linux rq->nr_uninterruptible: only the sum over
     /// CPUs means anything; one CPU's may be negative)
     pub nr_uninterruptible: AtomicI64,
+    /// Per-CPU tick counts for `/proc/stat` (USER_HZ = 100 Hz)
+    pub user_ticks: AtomicU64,
+    pub sys_ticks: AtomicU64,
+    pub idle_ticks: AtomicU64,
 }
 
 impl PerCpuScheduler {
@@ -567,6 +571,9 @@ impl PerCpuScheduler {
             membarrier_state: AtomicU32::new(0),
             curr_rank: AtomicU32::new(0),
             ticks: AtomicU64::new(0),
+            user_ticks: AtomicU64::new(0),
+            sys_ticks: AtomicU64::new(0),
+            idle_ticks: AtomicU64::new(0),
         }
     }
 }
@@ -1659,6 +1666,44 @@ pub fn nr_active() -> u64 {
     u64::from(nr_running_all()) + unint.max(0) as u64
 }
 
+/// Format `/proc/stat` (Linux fs/proc/stat.c show_stat)
+pub fn proc_stat() -> alloc::vec::Vec<u8> {
+    use core::fmt::Write;
+    let ncpus = crate::cpu::nr_cpu_ids();
+    let (mut tot_user, mut tot_sys, mut tot_idle, mut tot_ctxt) = (0u64, 0u64, 0u64, 0u64);
+    let mut unint: i64 = 0;
+    let mut per_cpu = alloc::string::String::new();
+    for cpu in 0..ncpus {
+        let Some(s) = PERCPU_SCHEDS.try_get(cpu) else {
+            continue;
+        };
+        let u = s.user_ticks.load(Ordering::Relaxed);
+        let k = s.sys_ticks.load(Ordering::Relaxed);
+        let id = s.idle_ticks.load(Ordering::Relaxed);
+        tot_user += u;
+        tot_sys += k;
+        tot_idle += id;
+        tot_ctxt += s.nr_switches.load(Ordering::Relaxed);
+        unint += s.nr_uninterruptible.load(Ordering::Relaxed);
+        let _ = writeln!(per_cpu, "cpu{cpu} {u} 0 {k} {id} 0 0 0 0 0 0");
+    }
+    let cycles = crate::time::TIMEKEEPER.get_read_cycles();
+    let real = crate::time::TIMEKEEPER.read(crate::time::ClockId::Realtime, cycles);
+    let mono = crate::time::TIMEKEEPER.read(crate::time::ClockId::Monotonic, cycles);
+    let btime = real.sec.saturating_sub(mono.sec).max(0) as u64;
+    let mut out = alloc::string::String::new();
+    let _ = writeln!(out, "cpu  {tot_user} 0 {tot_sys} {tot_idle} 0 0 0 0 0 0");
+    out.push_str(&per_cpu);
+    let _ = writeln!(out, "intr 0");
+    let _ = writeln!(out, "ctxt {tot_ctxt}");
+    let _ = writeln!(out, "btime {btime}");
+    let _ = writeln!(out, "processes {}", crate::task::pid::total_forks());
+    let _ = writeln!(out, "procs_running {}", nr_running_all());
+    let _ = writeln!(out, "procs_blocked {}", unint.max(0));
+    let _ = writeln!(out, "softirq 0 0 0 0 0 0 0 0 0 0 0");
+    out.into_bytes()
+}
+
 /// `cpu`'s load for balancing: its task count, one more while an rt or
 /// stop task runs there, which keeps the tasks queued behind it from
 /// running (Linux lowers such a CPU's capacity, scale_rt_capacity)
@@ -1910,7 +1955,18 @@ pub fn scheduler_tick() {
     let now = crate::time::monotonic_ns();
     // The tick's sample of the task it interrupted, user or system
     // time (Linux update_process_times -> account_process_tick)
-    crate::task::cputime::account_process_tick(&me, CurrentArch::irq_from_user());
+    let from_user = CurrentArch::irq_from_user();
+    crate::task::cputime::account_process_tick(&me, from_user);
+    if let Some(s) = this_sched() {
+        let ctr = if me.se.class() == Class::Idle {
+            &s.idle_ticks
+        } else if from_user {
+            &s.user_ticks
+        } else {
+            &s.sys_ticks
+        };
+        ctr.fetch_add(1, Ordering::Relaxed);
+    }
     let resched = match me.se.class() {
         Class::Stop => false,
         // Under the rq lock (Linux scheduler_tick -> task_tick_rt)

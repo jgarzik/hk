@@ -96,6 +96,8 @@ pub mod major {
     pub const TTYS: DevMajor = 4;
     /// TTY special devices (/dev/tty, /dev/console, /dev/ptmx)
     pub const TTYAUX: DevMajor = 5;
+    /// Unix98 pty slave devices (/dev/pts/*, majors 136..=143)
+    pub const UNIX98_PTY_SLAVE_MAJOR: DevMajor = 136;
     /// AMBA serial ports (ttyAMA*, the arm64 PL011)
     pub const AMBA: DevMajor = 204;
     /// USB serial ports (ttyUSB*)
@@ -278,6 +280,9 @@ pub fn maps_shared_anon(file: &crate::fs::File) -> bool {
 
 /// Look up a character device by ID
 pub fn get_chardev(id: DevId) -> Option<Arc<dyn CharDevice>> {
+    if (major::UNIX98_PTY_SLAVE_MAJOR..major::UNIX98_PTY_SLAVE_MAJOR + 8).contains(&id.major) {
+        return Some(crate::tty::pty::pts_chardev());
+    }
     CHARDEV_REGISTRY.read().get(id)
 }
 

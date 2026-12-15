@@ -32,6 +32,7 @@ pub mod flip;
 pub mod ioctl;
 pub mod jobctrl;
 pub mod n_tty;
+pub mod pty;
 pub mod serial_core;
 pub mod termios;
 pub mod tty_dev;
@@ -201,6 +202,11 @@ pub trait TtyDriver: Send + Sync {
         let _ = down;
     }
 
+    /// Run after the port's last close releases `Tty.files` and `Tty.port`
+    /// (used by ptys to hang up the peer or remove the devpts node without
+    /// nesting two `Tty.files` locks).
+    fn post_close(&self) {}
+
     /// The console write (Linux console->write): bytes straight to the
     /// hardware, LF as CR LF, then a wait until the transmitter is
     /// empty. A UART takes its port lock (`serial_core::UartPort`)
@@ -301,6 +307,52 @@ impl TtyCtrl {
     }
 }
 
+/// Reference to either a static hardware TTY or a dynamically allocated
+/// TTY (e.g., Unix98 pty master/slave).
+#[derive(Clone)]
+pub enum TtyRef {
+    Static(&'static Tty),
+    Dyn(Arc<Tty>),
+}
+
+impl TtyRef {
+    #[inline]
+    pub fn as_ptr(&self) -> *const Tty {
+        match self {
+            Self::Static(t) => core::ptr::from_ref(*t),
+            Self::Dyn(a) => Arc::as_ptr(a),
+        }
+    }
+}
+
+impl core::ops::Deref for TtyRef {
+    type Target = Tty;
+    #[inline]
+    fn deref(&self) -> &Tty {
+        match self {
+            Self::Static(t) => t,
+            Self::Dyn(a) => a,
+        }
+    }
+}
+
+/// Reference to either a static hardware driver or a dynamic driver (pty).
+pub enum TtyDriverRef {
+    Static(&'static dyn TtyDriver),
+    Dyn(Arc<dyn TtyDriver>),
+}
+
+impl core::ops::Deref for TtyDriverRef {
+    type Target = dyn TtyDriver + 'static;
+    #[inline]
+    fn deref(&self) -> &(dyn TtyDriver + 'static) {
+        match self {
+            Self::Static(d) => *d,
+            Self::Dyn(a) => a.as_ref(),
+        }
+    }
+}
+
 /// TTY device instance
 ///
 /// Combines the driver, line discipline, and termios into a single
@@ -312,8 +364,8 @@ pub struct Tty {
     dev: DevId,
     /// Terminal settings
     pub termios: Mutex<KTermios>,
-    /// Hardware driver
-    driver: &'static dyn TtyDriver,
+    /// Hardware or virtual driver
+    driver: TtyDriverRef,
     /// N_TTY input state (sleeping: Linux termios_rwsem's role for the
     /// line discipline; input echoes and signals under it)
     ldata: crate::sync::Mutex<n_tty::NTtyData>,
@@ -374,15 +426,127 @@ pub struct Tty {
     io_error: AtomicBool,
     /// Port state (Linux tty_port, under port->mutex)
     port: crate::sync::Mutex<TtyPort>,
+    /// Peer side of a pty closed (Linux TTY_OTHER_CLOSED)
+    other_closed: AtomicBool,
+    /// Unix98 pty end descriptor (None for hardware ttys)
+    pty: Option<Arc<pty::PtyEnd>>,
 }
 
 impl Tty {
     /// Create a new TTY with the given driver (const fn for static init)
     pub const fn new(name: &'static str, dev: DevId, driver: &'static dyn TtyDriver) -> Self {
+        Self::new_inner(
+            name,
+            dev,
+            TtyDriverRef::Static(driver),
+            Termios::cooked(),
+            None,
+            TtyPort::new(),
+        )
+    }
+
+    /// Allocate one end of a Unix98 pty pair directly on the heap, initializing
+    /// every field in place so the ~14 KiB `Tty` (including `NTtyData` and
+    /// `Flip`) never touches the kernel stack.
+    pub fn alloc_pty(
+        name: &'static str,
+        dev: DevId,
+        driver: Arc<dyn TtyDriver>,
+        termios: Termios,
+        end: Arc<pty::PtyEnd>,
+    ) -> Result<Arc<Self>, KernelError> {
+        let mut arc = crate::util::kalloc::try_arc_uninit::<Self>()?;
+        let p = Arc::get_mut(&mut arc)
+            .expect("alloc_pty: fresh Arc is unshared")
+            .as_mut_ptr();
+        let icanon = termios.c_lflag & termios::ICANON != 0;
+        let mut port = TtyPort::new();
+        port.closing_wait = u32::from(serial_core::ASYNC_CLOSING_WAIT_NONE);
+        // SAFETY: `p` is an unshared, writable allocation of `Tty`. Every field
+        // is initialized below (verified exhaustively by the destructuring check).
+        unsafe {
+            (&raw mut (*p).name).write(name);
+            (&raw mut (*p).dev).write(dev);
+            (&raw mut (*p).termios).write(Mutex::new(KTermios::from_termios(termios)));
+            (&raw mut (*p).driver).write(TtyDriverRef::Dyn(driver));
+            crate::sync::Mutex::init_at(&raw mut (*p).ldata, |d| {
+                n_tty::NTtyData::init_at(d, icanon);
+            });
+            (&raw mut (*p).avail).write(n_tty::Avail::with_icanon(icanon));
+            IrqSpinlock::init_at(&raw mut (*p).flip, |d| {
+                flip::Flip::init_at(d);
+            });
+            (&raw mut (*p).buf_lock).write(crate::sync::Mutex::new(()));
+            (&raw mut (*p).read_wait).write(WaitQueue::new());
+            (&raw mut (*p).write_wait).write(WaitQueue::new());
+            (&raw mut (*p).read_lock).write(crate::sync::Mutex::new(()));
+            (&raw mut (*p).write_lock).write(crate::sync::Mutex::new(()));
+            (&raw mut (*p).output_lock).write(crate::sync::Mutex::new(()));
+            (&raw mut (*p).ctrl).write(Mutex::new(TtyCtrl::new()));
+            (&raw mut (*p).fasync).write(FasyncList::new());
+            (&raw mut (*p).flow).write(Mutex::new(Flow {
+                stopped: false,
+                tco_stopped: false,
+            }));
+            (&raw mut (*p).throttle).write(crate::sync::Mutex::new(false));
+            (&raw mut (*p).closing).write(AtomicBool::new(false));
+            (&raw mut (*p).do_write_wakeup).write(AtomicBool::new(false));
+            (&raw mut (*p).wakeup_due).write(AtomicBool::new(false));
+            (&raw mut (*p).files).write(crate::sync::Mutex::new(TtyFiles::new()));
+            (&raw mut (*p).exclusive).write(AtomicBool::new(false));
+            (&raw mut (*p).hupping).write(AtomicBool::new(false));
+            (&raw mut (*p).io_error).write(AtomicBool::new(false));
+            (&raw mut (*p).port).write(crate::sync::Mutex::new(port));
+            (&raw mut (*p).other_closed).write(AtomicBool::new(false));
+            (&raw mut (*p).pty).write(Some(end));
+            // Compile-time check that every field of `Tty` was initialized above.
+            let _ = |t: &Self| {
+                let Self {
+                    name: _,
+                    dev: _,
+                    termios: _,
+                    driver: _,
+                    ldata: _,
+                    avail: _,
+                    flip: _,
+                    buf_lock: _,
+                    read_wait: _,
+                    write_wait: _,
+                    read_lock: _,
+                    write_lock: _,
+                    output_lock: _,
+                    ctrl: _,
+                    fasync: _,
+                    flow: _,
+                    throttle: _,
+                    closing: _,
+                    do_write_wakeup: _,
+                    wakeup_due: _,
+                    files: _,
+                    exclusive: _,
+                    hupping: _,
+                    io_error: _,
+                    port: _,
+                    other_closed: _,
+                    pty: _,
+                } = t;
+            };
+            Ok(arc.assume_init())
+        }
+    }
+
+    const fn new_inner(
+        name: &'static str,
+        dev: DevId,
+        driver: TtyDriverRef,
+        termios: Termios,
+        pty: Option<Arc<pty::PtyEnd>>,
+        port: TtyPort,
+    ) -> Self {
         Self {
             name,
             dev,
-            termios: Mutex::new(KTermios::from_termios(Termios::cooked())),
+            termios: Mutex::new(KTermios::from_termios(termios)),
             driver,
             ldata: crate::sync::Mutex::new(n_tty::NTtyData::new()),
             avail: n_tty::Avail::new(),
@@ -407,8 +571,36 @@ impl Tty {
             exclusive: AtomicBool::new(false),
             hupping: AtomicBool::new(false),
             io_error: AtomicBool::new(false),
-            port: crate::sync::Mutex::new(TtyPort::new()),
+            port: crate::sync::Mutex::new(port),
+            other_closed: AtomicBool::new(false),
+            pty,
         }
+    }
+
+    /// Unix98 pty end info, if this tty is a pty master or slave
+    pub fn pty(&self) -> Option<&Arc<pty::PtyEnd>> {
+        self.pty.as_ref()
+    }
+
+    /// True if this tty is a Unix98 pty master (never a controlling tty)
+    pub fn is_pty_master(&self) -> bool {
+        self.pty.as_ref().is_some_and(|e| e.is_master)
+    }
+
+    /// Set or clear Linux TTY_OTHER_CLOSED
+    pub fn set_other_closed(&self, on: bool) {
+        self.other_closed.store(on, Ordering::Release);
+    }
+
+    /// Peer side of a pty closed (Linux TTY_OTHER_CLOSED)
+    pub fn other_closed(&self) -> bool {
+        self.other_closed.load(Ordering::Acquire)
+    }
+
+    /// Wake both readers/pollers and writers
+    pub fn wake_all(&self) {
+        self.read_wait.wake_all();
+        self.write_wait.wake_all();
     }
 
     /// Mark the tty's I/O failing or not (Linux TTY_IO_ERROR)
@@ -666,9 +858,8 @@ impl Tty {
         self.ctrl.lock().winsize
     }
 
-    /// Set the window size; a new one signals the foreground process
-    /// group with SIGWINCH (Linux tty_do_resize)
-    pub fn resize(&self, ws: Winsize) {
+    /// Update this tty's own window size and signal its foreground pgrp
+    fn resize_local(&self, ws: Winsize) {
         let pgrp = {
             let mut c = self.ctrl.lock();
             if c.winsize == ws {
@@ -679,6 +870,16 @@ impl Tty {
         };
         if let Some(pg) = pgrp {
             crate::signal::kill_pgrp_pid(&pg, crate::signal::SIGWINCH);
+        }
+    }
+
+    /// Set the window size; a new one signals the foreground process
+    /// group with SIGWINCH (Linux tty_do_resize). For a pty, both master
+    /// and slave share the window size (with `ctrl` never nested).
+    pub fn resize(&self, ws: Winsize) {
+        self.resize_local(ws);
+        if let Some(peer) = self.pty.as_ref().and_then(|e| e.peer()) {
+            peer.resize_local(ws);
         }
     }
 
@@ -754,7 +955,7 @@ impl Tty {
     /// activation) fails the open, and the file's release undoes it
     /// (Linux tty_open's tty_release)
     fn opened(&self, r: Arc<Redirect>, file: &File, via: Via) -> Result<(), KernelError> {
-        let tty = r.tty;
+        let tty = r.tty.clone();
         let mut f = self.files.lock();
         if !f.list.is_empty()
             && self.exclusive()
@@ -808,29 +1009,41 @@ impl Tty {
     /// write wakeup, input and the controlling session go; termios
     /// stays (the driver's saved termios)
     fn release(&self, r: &Arc<Redirect>) {
-        let mut f = self.files.lock();
-        f.list.retain(|x| !Arc::ptr_eq(x, r));
-        if !r.hung.load(Ordering::Acquire) && f.port_count > 0 {
-            f.port_count -= 1;
-            if f.port_count == 0 {
-                self.close_port();
+        let mut notify_post_close = false;
+        {
+            let mut f = self.files.lock();
+            f.list.retain(|x| !Arc::ptr_eq(x, r));
+            if !r.hung.load(Ordering::Acquire) && f.port_count > 0 {
+                f.port_count -= 1;
+                if f.port_count == 0 {
+                    self.close_port();
+                    notify_post_close = true;
+                }
+            }
+            if f.list.is_empty() {
+                if !notify_post_close && f.hupped && self.pty.is_some() {
+                    // Last open of a hung-up pty (e.g. slave hung up by session-leader
+                    // exit or vhangup): still notify the peer side as Linux pty_close does.
+                    self.driver.shutdown(true);
+                    notify_post_close = true;
+                }
+                f.hupped = false;
+                self.set_io_error(false);
+                self.set_exclusive(false);
+                jobctrl::session_clear_tty(self);
+                *self.flow.lock() = Flow {
+                    stopped: false,
+                    tco_stopped: false,
+                };
+                self.do_write_wakeup.store(false, Ordering::Release);
+                self.wakeup_due.store(false, Ordering::Release);
+                *self.throttle.lock() = false;
+                self.closing.store(false, Ordering::Release);
             }
         }
-        if !f.list.is_empty() {
-            return;
+        if notify_post_close {
+            self.driver.post_close();
         }
-        f.hupped = false;
-        self.set_io_error(false);
-        self.set_exclusive(false);
-        jobctrl::session_clear_tty(self);
-        *self.flow.lock() = Flow {
-            stopped: false,
-            tco_stopped: false,
-        };
-        self.do_write_wakeup.store(false, Ordering::Release);
-        self.wakeup_due.store(false, Ordering::Release);
-        *self.throttle.lock() = false;
-        self.closing.store(false, Ordering::Release);
     }
 
     /// The port's last close (Linux tty_port_close_start,
@@ -1065,6 +1278,9 @@ impl CharDevice for Tty {
         if n_tty::poll_in(self) {
             mask |= POLLIN | POLLRDNORM;
         }
+        if self.other_closed() {
+            mask |= POLLHUP;
+        }
         mask
     }
 }
@@ -1109,13 +1325,15 @@ pub(crate) enum Via {
     Console,
     /// /dev/tty, the controlling tty (tty_open_current_tty)
     Current,
+    /// /dev/ptmx, Unix98 pty master (never becomes a controlling tty)
+    Master,
 }
 
 /// An open file of a tty, its private data (Linux points the file at
 /// the tty, tty_file_private): listed on the tty (`TtyFiles`) from its
 /// open to its release
-struct Redirect {
-    tty: &'static Tty,
+pub(crate) struct Redirect {
+    tty: TtyRef,
     /// Opened through /dev/console (Linux redirected_tty_write): a
     /// hangup leaves it be
     console: bool,
@@ -1129,9 +1347,9 @@ struct Redirect {
 
 impl Redirect {
     /// The tty `file` was pointed at
-    fn tty(file: &File) -> Result<&'static Tty, KernelError> {
+    pub(crate) fn tty(file: &File) -> Result<TtyRef, KernelError> {
         file.private_ref::<Redirect>()
-            .map(|r| r.tty)
+            .map(|r| r.tty.clone())
             .ok_or(KernelError::Io)
     }
 
@@ -1140,9 +1358,9 @@ impl Redirect {
     /// node, /dev/console or /dev/tty. The release of a file whose
     /// open failed before it was listed finds nothing to drop; one
     /// that failed later drops it as any release
-    fn open(file: &File, tty: &'static Tty, via: Via) -> Result<(), KernelError> {
+    pub(crate) fn open(file: &File, tty: TtyRef, via: Via) -> Result<(), KernelError> {
         let r = try_arc(Redirect {
-            tty,
+            tty: tty.clone(),
             console: via == Via::Console,
             hung: AtomicBool::new(false),
             file: AtomicPtr::new(core::ptr::null_mut()),
@@ -1151,7 +1369,7 @@ impl Redirect {
     }
 
     /// The release of a file opened by `open` (Linux tty_release)
-    fn release(file: &File) {
+    pub(crate) fn release(file: &File) {
         if let Some(r) = file.private_arc::<Redirect>() {
             r.tty.release(&r);
         }
@@ -1193,7 +1411,7 @@ impl CharDevice for TtyChar {
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
-        Redirect::open(file, self.0, Via::Node)
+        Redirect::open(file, TtyRef::Static(self.0), Via::Node)
     }
 
     fn release(&self, file: &File) {
@@ -1244,8 +1462,12 @@ pub fn init_tty_chardevs() {
     let console_dev = arc_nofail(console_dev::ConsoleCharDevice);
     let _ = register_chardev(DevId::new(major::TTYAUX, 1), console_dev);
 
+    // Register /dev/ptmx (major 5, minor 2) - Unix98 pty multiplexer
+    let ptmx_dev = arc_nofail(pty::PtmxCharDevice);
+    let _ = register_chardev(DevId::new(major::TTYAUX, 2), ptmx_dev);
+
     TTY_CLASS.register();
-    for (name, minor) in [("tty", 0), ("console", 1)] {
+    for (name, minor) in [("tty", 0), ("console", 1), ("ptmx", 2)] {
         let d = device_create(DeviceInfo {
             class: Some(&TTY_CLASS),
             devt: Some(DevId::new(major::TTYAUX, minor)),

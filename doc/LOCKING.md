@@ -5458,16 +5458,41 @@ Under `ldata` N_TTY queues echo in its ring and writes it to the driver
 (Linux commit_echoes, flush_echoes), and sends an ISIG signal to the
 foreground group (Linux __isig: `ctrl` for the group, then TASKLIST and
 the signal locks). No driver write and no signal path takes `ldata`.
-Order: `read_lock` → `ldata`; `buf_lock` → `ldata` → `termios`, `ctrl`,
-TASKLIST and the signal locks.
+Order: `read_lock` → `buf_lock` → `ldata` → `termios`, `ctrl`,
+TASKLIST and the signal locks (`read_lock` → `buf_lock` occurs only when
+a pty master drains its flip buffer after `other_closed` is observed in
+`n_tty::read`).
 
 Input (`tty/flip.rs`, Linux tty_buffer.c): the UART handler (IRQ
 context, under its line's `IrqDesc.lock`) drains its FIFO into `Tty.flip` (leaf), sets
 `flip::PENDING` and wakes `flip::FLIP_WAIT`; the `ttyflip` kernel thread
 takes the bytes out (`flip`, released before the line discipline runs)
-and feeds them to N_TTY, which wakes `read_wait` under `ldata`. It is the only
-consumer, so input stays in order. Order: `IrqDesc.lock` → `Tty.flip`;
-`IrqDesc.lock` → wait queue head (the wakeup).
+and feeds them to N_TTY, which wakes `read_wait` under `ldata`. Order:
+`IrqDesc.lock` → `Tty.flip`; `IrqDesc.lock` → wait queue head (the wakeup).
+
+Unix98 ptys and `devpts` (`tty/pty.rs`, `fs/devpts.rs`):
+- `tty::flip::DYN_TTYS` (`sync::Mutex<Vec<Weak<Tty>>>`, sleeping leaf): tracks
+  dynamically allocated pty `Tty` instances for `flip_thread`; locked only on
+  pty creation (`register_dyn`) and by `flip_thread` to snapshot live `Arc<Tty>`
+  references before dropping it and calling `flush_to_ldisc`. Never nested with
+  any `Tty` lock.
+- `fs::devpts::PtsFsInfo.opts` (`sync::Mutex<PtsOpts>`, sleeping leaf):
+  protects each devpts mount's mount options; released before
+  `libfs::simple_create` / `simple_recursive_removal` (`i_rwsem`) and never
+  nested with any `Tty` lock or `DYN_TTYS`. `PtsFsInfo.ida` (`Ida` leaf
+  `IrqSpinlock`) and `PtsFsInfo.count` (`AtomicU32`) live outside `opts` so
+  `PtyPair::drop` (`pty_free_index`) never takes a sleeping lock.
+- `tty::pty::PtyPair.peer_path` (`sync::Mutex<Option<Path>>`, sleeping
+  leaf): holds the slave `(mnt, dentry)` for `TIOCGPTPEER` and pins the devpts
+  mount until master `post_close`; locked briefly to store, clone, or take the
+  path, never held across open or teardown.
+- Cross-tty independence: a pty `write` pushes into the peer's `Tty.flip`
+  (`IrqSpinlock` leaf) and never calls the peer's `N_TTY` synchronously under
+  `output_lock`. `Tty::resize` drops `self.ctrl` before taking `peer.ctrl`.
+  Last-close teardown (`TtyDriver::post_close`) runs in `Tty::release` only
+  after `Tty.files` and `Tty.port` are released, so master teardown
+  (`devpts::pty_kill` + `slave.hangup`) and slave teardown (`flip::flush_now`
+  on master) never nest locks of two `Tty` instances.
 
 A process's controlling tty and old foreground group
 (`SignalStruct.ctty`, spin leaf, thread context; Linux signal->tty and

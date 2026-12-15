@@ -137,6 +137,23 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// Initialize an unlocked mutex in place at `p`, letting `init_data` build
+    /// a large `T` directly in the destination without touching the stack.
+    ///
+    /// # Safety
+    /// `p` must be valid for writes and unshared, and `init_data` must
+    /// completely initialize the `T` at the pointer it is given.
+    #[track_caller]
+    pub unsafe fn init_at(p: *mut Self, init_data: impl FnOnce(*mut T)) {
+        // SAFETY: `p` is valid for writes and unshared (caller contract).
+        // `UnsafeCell::raw_get` avoids creating any reference to uninitialized `T`.
+        unsafe {
+            (&raw mut (*p).owner).write(AtomicU64::new(0));
+            (&raw mut (*p).wait).write(spin::Mutex::new(List::new()));
+            init_data(UnsafeCell::raw_get(&raw const (*p).data));
+        }
+    }
+
     /// The data, through exclusive access (no lock needed)
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()

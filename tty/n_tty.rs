@@ -92,6 +92,37 @@ impl NTtyData {
         }
     }
 
+    /// Initialize an `NTtyData` in place at `p` without putting ~12 KiB on the
+    /// kernel stack.
+    ///
+    /// # Safety
+    /// `p` must be valid for writes and unshared.
+    pub unsafe fn init_at(p: *mut Self, icanon: bool) {
+        // Compile-time check that all fields remain zero-initializable (except `icanon`).
+        let _ = |d: &Self| {
+            let Self {
+                buf: _,
+                eol: _,
+                head: _,
+                tail: _,
+                canon_head: _,
+                echo: _,
+                echo_head: _,
+                echo_tail: _,
+                line: _,
+                line_len: _,
+                icanon: _,
+                lookahead_count: _,
+            } = d;
+        };
+        // SAFETY: all fields of `NTtyData` are integer/bool/byte arrays where
+        // all-zero is a valid initial state (`icanon` written explicitly below).
+        unsafe {
+            core::ptr::write_bytes(p, 0, 1);
+            (&raw mut (*p).icanon).write(icanon);
+        }
+    }
+
     /// Drop all input (Linux n_tty_flush_buffer)
     /// The line discipline afresh after a hangup (Linux
     /// tty_ldisc_reinit or tty_ldisc_kill then a reopen): input, the
@@ -295,11 +326,15 @@ pub struct Avail {
 
 impl Avail {
     pub const fn new() -> Self {
+        Self::with_icanon(true)
+    }
+
+    pub const fn with_icanon(icanon: bool) -> Self {
         Self {
             head: AtomicUsize::new(0),
             canon_head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
-            icanon: AtomicBool::new(true),
+            icanon: AtomicBool::new(icanon),
         }
     }
 
@@ -743,9 +778,9 @@ pub fn read(tty: &Tty, file: &File, to: &mut IovDest<'_>) -> Result<usize, Kerne
         tty.read_lock.lock_interruptible()?
     };
     // Lock-free: the condition runs with the task state set (Linux
-    // n_tty_read's input_available_p); a hangup ends the wait
+    // n_tty_read's input_available_p); a hangup or peer close ends the wait
     let hung = || super::tty_hung_up_p(file) || tty.hupping();
-    let ready = || tty.avail.ready(1) || hung();
+    let ready = || tty.avail.ready(1) || hung() || tty.other_closed();
     let mut n = 0;
     loop {
         if let Some(g) = copy_out(tty, to) {
@@ -771,6 +806,18 @@ pub fn read(tty: &Tty, file: &File, to: &mut IovDest<'_>) -> Result<usize, Kerne
         // What was there is out (a full kernel buffer went on)
         if n > 0 && n >= min {
             break;
+        }
+        // Peer side of a pty closed (Linux TTY_OTHER_CLOSED): flush any
+        // remaining flip bytes first, then return bytes read so far or EIO.
+        if tty.other_closed() {
+            if !super::flip::flip_empty(tty) {
+                super::flip::flush_now(tty);
+                continue;
+            }
+            if n > 0 {
+                break;
+            }
+            return Err(KernelError::Io);
         }
         // Hung up, or a hangup under way (Linux n_tty_read:
         // tty_hung_up_p, TTY_HUPPING)

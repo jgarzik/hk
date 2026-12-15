@@ -511,6 +511,64 @@ pub fn primary_console_name() -> Option<&'static str> {
     CONSOLE_REGISTRY.lock().primary().map(|c| c.name())
 }
 
+/// Format `/proc/consoles` (Linux fs/proc/consoles.c show_console_dev)
+pub fn proc_consoles() -> alloc::vec::Vec<u8> {
+    use core::fmt::Write;
+    let mut snap: [Option<(
+        &'static str,
+        ConsoleFlags,
+        Option<crate::fs::chardev::DevId>,
+    )>; MAX_CONSOLES] = [None; MAX_CONSOLES];
+    let mut n = 0usize;
+    {
+        let reg = CONSOLE_REGISTRY.lock();
+        for entry in &reg.consoles[..reg.count] {
+            if let Some(con) = entry.console {
+                snap[n] = Some((con.name(), entry.flags, con.tty().map(|t| t.dev())));
+                n += 1;
+            }
+        }
+    }
+    let mut out = alloc::string::String::new();
+    for item in snap[..n].iter().flatten() {
+        let (name, flags, dev) = *item;
+        let f_en = if flags.contains(ConsoleFlags::ENABLED) {
+            'E'
+        } else {
+            ' '
+        };
+        let f_cd = if flags.contains(ConsoleFlags::CONSDEV) {
+            'C'
+        } else {
+            ' '
+        };
+        let f_bt = if flags.contains(ConsoleFlags::BOOT) {
+            'B'
+        } else {
+            ' '
+        };
+        let f_pb = if flags.contains(ConsoleFlags::PRINTBUFFER) {
+            'p'
+        } else {
+            ' '
+        };
+        if let Some(d) = dev {
+            let _ = writeln!(
+                out,
+                "{:<20} -W- ({}{}{} {} a) {:4}:{}",
+                name, f_en, f_cd, f_bt, f_pb, d.major, d.minor
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{:<20} -W- ({}{}{} {} a)",
+                name, f_en, f_cd, f_bt, f_pb
+            );
+        }
+    }
+    out.into_bytes()
+}
+
 /// Check and clear the needs_flush flag
 ///
 /// This is used by printk to know when to flush the ring buffer

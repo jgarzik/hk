@@ -406,6 +406,22 @@ pub fn file_open_root(root: &Path, flags: u32) -> Result<FileRef, KernelError> {
     filp_open(OpenAt::Root(root), b"", &op)
 }
 
+/// Open a character device directly at `path`, bypassing `may_open` DAC and
+/// `MNT_NODEV` checks (Linux `dentry_open`, as called by `ptm_open_peer_file` /
+/// `TIOCGPTPEER` where holding the master fd authorizes opening the slave).
+pub fn dentry_open_chrdev(path: &Path, raw_flags: u32) -> Result<FileRef, KernelError> {
+    let flags = raw_flags & VALID_OPEN_FLAGS & !O_CLOEXEC;
+    let inode = path.dentry.get_inode().ok_or(KernelError::NotFound)?;
+    if !inode.mode().is_chrdev() {
+        return Err(KernelError::NoDeviceOrAddress);
+    }
+    let f_op: &'static dyn super::FileOps = crate::fs::chardev::get_chardev(inode.rdev)
+        .and_then(|d| d.fops())
+        .unwrap_or(&super::CHAR_FILE_OPS);
+    let file = File::new(path.dentry.clone(), Some(path.mnt.clone()), flags, f_op);
+    dentry_open(file)
+}
+
 /// O_TMPFILE (Linux do_tmpfile, vfs_tmpfile): an unnamed regular file in
 /// the directory `path`; ENOTDIR or ENOENT from the walk, EROFS, then
 /// write and search on the directory (EACCES), EOPNOTSUPP from a file

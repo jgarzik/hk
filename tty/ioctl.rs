@@ -114,6 +114,14 @@ pub const FIONBIO: u32 = 0x5421;
 pub const TIOCSBRK: u32 = 0x5427;
 /// Clear break
 pub const TIOCCBRK: u32 = 0x5428;
+/// Get pty number (_IOR('T', 0x30, unsigned int))
+pub const TIOCGPTN: u32 = 0x8004_5430;
+/// Lock/unlock pty (_IOW('T', 0x31, int))
+pub const TIOCSPTLCK: u32 = 0x4004_5431;
+/// Get pty lock state (_IOR('T', 0x39, int))
+pub const TIOCGPTLCK: u32 = 0x8004_5439;
+/// Safely open the slave end of a pty (_IO('T', 0x41))
+pub const TIOCGPTPEER: u32 = 0x5441;
 
 /// Copy `v` out to the user pointer `arg` (EFAULT if bad)
 fn put<T: IntoBytes>(arg: u64, v: T) -> Result<i64, KernelError> {
@@ -163,6 +171,10 @@ fn tty_own(cmd: u32) -> bool {
             | TIOCGPGRP
             | TIOCSPGRP
             | TIOCGSID
+            | TIOCGPTN
+            | TIOCSPTLCK
+            | TIOCGPTLCK
+            | TIOCGPTPEER
     )
 }
 
@@ -234,6 +246,9 @@ pub fn tty_ioctl(tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, Kern
         }
         TIOCGSID => put(arg, pid_i32(jobctrl::tiocgsid(tty)?)),
         TIOCSCTTY => {
+            if tty.is_pty_master() {
+                return Err(KernelError::NotPermitted);
+            }
             // The file's tty (Linux file_tty)
             jobctrl::tiocsctty(super::Redirect::tty(file)?, file, arg == 1)?;
             Ok(0)
@@ -300,6 +315,7 @@ pub fn tty_ioctl(tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, Kern
             tty.update_termios(|t| t.c_cflag = (t.c_cflag & !CLOCAL) | if on { CLOCAL } else { 0 });
             Ok(0)
         }
+        TIOCGPTN | TIOCSPTLCK | TIOCGPTLCK | TIOCGPTPEER => super::pty::ioctl(tty, file, cmd, arg),
         _ => Err(KernelError::NotTty),
     }
 }

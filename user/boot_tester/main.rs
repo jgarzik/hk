@@ -252,6 +252,7 @@ pub fn run_all_tests() {
     mount::mount_poll::run_tests();
     proc::sysfs::run_tests();
     proc::tracefs::run_tests();
+    proc::basics::run_tests();
     mount::pnode::run_tests();
     mount::detach::run_tests();
     proc::proc_dcache::run_tests();
@@ -452,6 +453,7 @@ pub fn run_all_tests() {
     mm::process_vm::run_tests();
     io::tty::run_tests();
     io::tty_mode::run_tests();
+    io::pty::run_tests();
     proc::cgroup::run_tests();
     proc::cgroup_race::run_tests();
     mm::mempolicy::run_tests();

@@ -227,6 +227,8 @@ pub fn tables() -> &'static [&'static [Ctl]] {
         crate::io::inotify::INOTIFY_CTLS,
         crate::io::aio::AIO_CTLS,
         crate::power::CAD_CTLS,
+        crate::task::pid::PID_CTLS,
+        crate::random::RANDOM_CTLS,
     ];
     TABLES
 }

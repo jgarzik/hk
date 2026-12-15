@@ -305,10 +305,10 @@ check-linux-ci: $(call nobuild,disk-image)
 check-linux-arm-ci: $(call nobuild,disk-image)
 	LINUX_RELEASE=$(CI_UBUNTU) ./tools/linux-boot-tester.sh -a aarch64 -T $(LINUX_ARM_TEST_TIMEOUT)
 
-# Debian trixie ladder (Phase 0 P; outside make gate until L5):
+# Debian trixie ladder (outside make gate until L5):
 # L0 (reference Linux + strace demand manifest), L0b (hk large-initramfs
-# size), and cached check-debian{,-arm} ladder lane.
-DEBIAN_TARGET ?= l1
+# size), and cached check-debian{,-arm} ladder lane (currently L2 DEB_RCS).
+DEBIAN_TARGET ?= l2
 check-debian-linux:
 	./tools/debian-boot.sh --kernel linux --arch x86_64 --mode l0
 

@@ -76,6 +76,17 @@ impl Termios {
         t.c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN;
         t
     }
+
+    /// Initial termios for a Unix98 pty master (Linux ptm_driver init_termios:
+    /// raw pass-through, no input/output/local processing)
+    pub const fn pty_master() -> Self {
+        let mut t = Self::new();
+        t.c_iflag = 0;
+        t.c_oflag = 0;
+        t.c_cflag = B38400 | CS8 | CREAD;
+        t.c_lflag = 0;
+        t
+    }
 }
 
 /// The kernel's termios, with the speeds (Linux struct ktermios). On

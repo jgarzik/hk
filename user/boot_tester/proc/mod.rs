@@ -1,6 +1,7 @@
 //! procfs, sysfs, sysctl and cgroup tests
 
 pub mod acct;
+pub mod basics;
 pub mod cgroup;
 pub mod cgroup_race;
 pub mod cpu_acct;

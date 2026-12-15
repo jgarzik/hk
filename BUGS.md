@@ -582,16 +582,11 @@ hub6, where Linux moves the port (uart_change_port).
 
 **Location:** `tty/`, `hw/serial.rs`, `arch/aarch64/serial.rs`.
 
-- **Line discipline input untested:** no boot test types into a tty,
-  so the N_TTY receive path (`tty/n_tty.rs`: the echo ring, inline
-  ISIG signals, canonical lines, the lock-free input check poll uses)
-  runs only on the console's real input. A pty (phase H) makes it
-  testable from the boot tester.
 - **Hangup gaps:** no carrier (DCD) loss hangs a tty up (no modem
   control). No boot test unbinds the console UART (the test output
   goes there).
 - **Missing:** TIOCSTI, sending a break (TCSBRK 0), packet mode,
-  ptys, VLNEXT/VREPRINT/VDISCARD, ECHOPRT, IUCLC/OLCUC, IMAXBEL,
+  VLNEXT/VREPRINT/VDISCARD, ECHOPRT, IUCLC/OLCUC, IMAXBEL,
   PARMRK and parity/break input handling, CRTSCTS (no modem
   control: IXOFF throttles by STOP/START only).
 - **No driver set_termios:** a termios change never reaches the
