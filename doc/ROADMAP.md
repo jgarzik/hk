@@ -20,13 +20,12 @@ Debian trixie built by mmdebstrap, sysvinit as PID 1, serial console,
 x86-64 and arm64 under QEMU (`1536M` RAM). The reference is the
 check-linux kernel. Each rung is one result the harness prints.
 `L0` (image + strace manifest), `L0b` (initramfs size), `L1` (`DEB_SH`),
-and `L2` (`DEB_RCS`) pass on both arches (`make check-debian{,-arm}` runs
-as its own cached lane, outside `make gate`, until `L5`; static lookahead
-pre-check: `tools/debian-scan.py`).
+`L2` (`DEB_RCS`), and `L3` (`DEB_LOGIN`) pass on both arches (`make
+check-debian{,-arm}` runs as its own cached lane, outside `make gate`,
+until `L5`; static lookahead pre-check: `tools/debian-scan.py`).
 
 | Rung | Name | Passes when |
 |------|------|-------------|
-| L3 | DEB_LOGIN | getty on the serial port, login, bash job control, clean `poweroff` |
 | L4 | DEB_NET | ifup with dhclient on slirp, ping, DNS, a TCP fetch |
 | L5 | DEB_TESTS | the test script matches Linux, with `su` and `apt-get install` of a package |
 | L6 | DEB_DISK | ext4 root on virtio-blk, read-only, then read-write |
@@ -37,26 +36,22 @@ joins `make gate` there.
 
 | # | Phase | Why here |
 |---|-------|----------|
-| 0 | N — login and su | L3, L5's `su` |
-| 1 | I — Debian networking | L4 |
-| 2 | DT — Debian tests | L5; check-debian joins the gate |
-| 3 | X — ext4 | L6 |
-| 4 | SD — systemd | L7 |
-| 5 | NW — network sweep close-out | bugs first among the rest |
-| 6 | Y — tty and console core | prerequisite of VT (9) |
-| 7 | J — reclaim and OOM | long Debian runs |
-| 8 | T — device topology | SCSI midlayer for AHCI, USB hubs |
-| 9 | V — virtual terminals | console, keyboard, logind/Xorg ABI |
-| 10 | M4 — DMA and MMIO | typed DMA for the real-hardware drivers |
-| 11 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
-| 12 | M3 — rest of the bus/DT cleanup | after the drivers settle |
-| 13 | M5 — split functions over 150 lines | pure moves |
-| 14 | S1 — idioms | small, wide |
-| 15 | S2 — docs | last: describes the final code |
-| 16 | E — eBPF attach points, then a JIT | the engine (`bpf/`) is specified and tested; README wishlist |
-
-Phases 0 to 1 overlap: ledger items are independent and run in
-parallel worktrees.
+| 0 | I — Debian networking | L4 |
+| 1 | DT — Debian tests | L5; check-debian joins the gate |
+| 2 | X — ext4 | L6 |
+| 3 | SD — systemd | L7 |
+| 4 | NW — network sweep close-out | bugs first among the rest |
+| 5 | Y — tty and console core | prerequisite of VT (8) |
+| 6 | J — reclaim and OOM | long Debian runs |
+| 7 | T — device topology | SCSI midlayer for AHCI, USB hubs |
+| 8 | V — virtual terminals | console, keyboard, logind/Xorg ABI |
+| 9 | M4 — DMA and MMIO | typed DMA for the real-hardware drivers |
+| 10 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
+| 11 | M3 — rest of the bus/DT cleanup | after the drivers settle |
+| 12 | M5 — split functions over 150 lines | pure moves |
+| 13 | S1 — idioms | small, wide |
+| 14 | S2 — docs | last: describes the final code |
+| 15 | E — eBPF attach points, then a JIT | the engine (`bpf/`) is specified and tested; README wishlist |
 
 Not scheduled: HADL proper (`doc/ideas/HADL-driver-architecture-research.md`:
 typed register vocabulary, Ethernet engine, chip descriptions, signed
@@ -64,27 +59,21 @@ driver packages and loader, native escape modules). Only its
 preparatory items are in the phases above (M4, D's firmware
 loading); HADL itself waits for the owner's go-ahead.
 
-## 0. N — login and su
-
-Interactive login on the serial port and on a pty, and `su` over the
-set-id and capability paths already in the tree. Tests DEB_LOGIN
-(agetty autologin, bash job control, poweroff), DEB_SU.
-
-## 1. I — Debian networking
+## 0. I — Debian networking
 
 ifupdown with dhclient (AF_PACKET and raw paths), in ledger order;
 SIOCETHTOOL where dhclient or ifup need it; Linux errnos where
 AF_INET6 is tried. Test DEB_NET (DHCP on QEMU slirp, ip addr, ping,
 TCP fetch, DNS).
 
-## 2. DT — Debian tests
+## 1. DT — Debian tests
 
 The differential script grown to the basic test set: file and process
 tools, `su`, `apt-get update` and `apt-get install` of one package
 over slirp, shutdown. `check-debian{,-arm}` joins `make gate`.
 `check-stress` runs the Debian image.
 
-## 3. X — ext4
+## 2. X — ext4
 
 Read-only first (extents, 64bit, metadata_csum, flex_bg, dir_index,
 inline data as trixie's mkfs makes them), `root=` on a virtio-blk
@@ -92,14 +81,14 @@ partition by device, UUID and PARTUUID; then the journal (replay,
 then write), orphan_file, and read-write. The block layer and buffer
 head gaps in BUGS.md that ext4 meets come with it. Test DEB_DISK.
 
-## 4. SD — systemd
+## 3. SD — systemd
 
 doc/res/hk-systemd-prep.md, re-measured with the manifest and the
 ledger on a systemd image: the new mount API (fsopen, fsconfig,
 fsmount, move_mount, open_tree, mount_setattr), autofs4, cgroup2 as
 systemd uses it, swap by unit. Test DEB_SYSTEMD.
 
-## 5. NW — network sweep close-out
+## 4. NW — network sweep close-out
 
 The rest of the network sweep, paused unstarted: classic socket
 filters on every socket (SO_ATTACH_FILTER / SO_GET_FILTER beyond
@@ -110,7 +99,7 @@ operstate/linkmode, address lifetimes, promote_secondaries,
 TCP, mq_notify SIGEV_THREAD); then an audit of the network parsers
 added by the sweep (lengths, panics, copy-outs, per-user limits).
 
-## 6. Y — tty and console core
+## 5. Y — tty and console core
 
 - TtyDriver ops (install, ioctl fall-through, resize, init_termios)
   on the serial drivers.
@@ -126,14 +115,14 @@ added by the sweep (lengths, panics, copy-outs, per-user limits).
   exit and port removal hang up already).
 - `-vga std` pinned in run-qemu.sh and linux-boot-tester.sh.
 
-## 7. J — reclaim and OOM
+## 6. J — reclaim and OOM
 
 kswapd, priority reclaim, the slab shrinker API, the OOM killer with
 oom_score_adj; shmem/tmpfs pages swap out (Linux shmem_writeout). Test: 1000 fork+exec of a dynamic binary with slab flat;
 OOM kill semantics. Moves ahead if the Debian tests show slab growth
 or an OOM.
 
-## 8. T — device topology
+## 7. T — device topology
 
 Missing intermediate subsystems, built in Linux's shape (no faked
 paths):
@@ -150,7 +139,7 @@ paths):
 - x86 ttyS0 below the ACPI PNP0501 device waits for ACPI namespace
   enumeration (D).
 
-## 9. V — virtual terminals
+## 8. V — virtual terminals
 
 Linux drivers/tty/vt equivalence:
 - P1 VT core and dummycon: tty1..63 and tty0, con_write C0 controls
@@ -174,7 +163,7 @@ Linux drivers/tty/vt equivalence:
   KIOCSOUND/KDMKTONE.
 - P9 virtio-gpu 2D (checked in check-gfx).
 
-## 10. M4 — DMA and MMIO
+## 9. M4 — DMA and MMIO
 
 The streaming DMA API kept and typed (no raw physical addresses, unmap
 on completion), `DmaAddr` with a private constructor, `DmaRing<T: Pod>`
@@ -183,7 +172,7 @@ the DMA API, ordered IoMem writes plus `_relaxed` variants, PL011/
 PL031 registers on IoMem, xHCI quirks as bitflags; releases the
 matching BUGS.md "unsafe not yet wrapped" items.
 
-## 11. D — Dell OptiPlex 3020 bring-up
+## 10. D — Dell OptiPlex 3020 bring-up
 
 In the Dell order: IOAPIC with ACPI _PRT routing, MSI and MSI-X (x86
 LAPIC messages; arm64 GICv3 ITS/GICv2m on QEMU virt), ACPI namespace
@@ -191,7 +180,7 @@ enumeration enough for PNP devices; request_firmware (Linux
 firmware_class paths); xHCI on Lynx Point; AHCI 8c02 through libata
 and SAT on the SCSI midlayer; UEFI boot; RTL8168g.
 
-## 12–15. M3, M5, S1, S2
+## 11–14. M3, M5, S1, S2
 
 - M3 aarch64 DT information in its own type, not AcpiInfo; remaining
   "(stub for now)" banners.
@@ -208,7 +197,7 @@ and SAT on the SCSI midlayer; UEFI boot; RTL8168g.
   history and speculative comments rewritten to the current state;
   `TODO(unsafe)` lines kept.
 
-## 16. E — eBPF attach points, then a JIT
+## 15. E — eBPF attach points, then a JIT
 
 hk's single BPF engine (`bpf/`: RFC 9669 interpreter over checked
 regions, iterative verifier, Linux's classic converter) runs seccomp
