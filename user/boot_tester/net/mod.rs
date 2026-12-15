@@ -5,6 +5,7 @@ pub mod ethtool;
 pub mod fasync_tap;
 pub mod fib_flush;
 pub mod fib_rules;
+pub mod genetlink;
 pub mod icmp;
 pub mod icmp_ts;
 pub mod ipopts;

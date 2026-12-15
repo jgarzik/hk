@@ -4,6 +4,7 @@
 //! `SIOCETHTOOL` ioctls (`ioctl.rs`) and `ethtool` generic netlink.
 
 pub mod ioctl;
+pub mod netlink;
 
 use crate::net::device::{NetDevice, stat};
 

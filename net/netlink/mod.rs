@@ -51,6 +51,7 @@
 //!   never taken under `NlSock.dump`.
 
 pub mod attr;
+pub mod genetlink;
 pub mod ops;
 pub mod rtnetlink;
 pub mod sock_diag;
@@ -80,6 +81,7 @@ pub const AF_NETLINK: i32 = 16;
 pub const NETLINK_ROUTE: i32 = 0;
 pub const NETLINK_SOCK_DIAG: i32 = 4;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
+pub const NETLINK_GENERIC: i32 = 16;
 pub const SOL_NETLINK: i32 = 270;
 
 /// Socket options (level SOL_NETLINK)
@@ -255,12 +257,18 @@ static UEVENT: NlProto = NlProto {
     input: Some(crate::base::uevent::uevent_net_rcv),
 };
 
+static GENL: NlProto = NlProto {
+    ngroups: 64,
+    input: Some(genetlink::rcv),
+};
+
 /// The protocol of socket(AF_NETLINK, _, `protocol`)
 fn proto(protocol: i32) -> Option<&'static NlProto> {
     match protocol {
         NETLINK_ROUTE => Some(&ROUTE),
         NETLINK_SOCK_DIAG => Some(&SOCK_DIAG),
         NETLINK_KOBJECT_UEVENT => Some(&UEVENT),
+        NETLINK_GENERIC => Some(&GENL),
         _ => None,
     }
 }
