@@ -8,8 +8,11 @@
 use crate::harness::T;
 use crate::helpers::read_file;
 use crate::proc::sysctl::write_file;
-use hk_syscall::{O_RDONLY, UtsName, Zeroable, sys_close, sys_open, sys_uname};
+use hk_syscall::{
+    O_RDONLY, UtsName, Zeroable, sys_close, sys_exit, sys_fork, sys_open, sys_uname, sys_wait4,
+};
 
+const EPERM: i64 = -1;
 const EINVAL: i64 = -22;
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -116,6 +119,109 @@ pub fn run_tests() {
         b"uname_release",
         major >= 5 && minor.is_some(),
         major as i64,
+    );
+
+    t.done();
+    test_proc_login();
+}
+
+fn test_proc_login() {
+    let mut t = T::new(b"PROC_LOGIN");
+    let mut buf = [0u8; 512];
+
+    // /proc/sys/kernel/cap_last_cap: 40 on hk and Linux 6.8
+    let n = read_file(b"/proc/sys/kernel/cap_last_cap\0", &mut buf);
+    let cap = parse_u64(&buf[..n.max(0) as usize]).unwrap_or(0);
+    t.ok(
+        b"cap_last_cap",
+        n > 0 && (37..=63).contains(&cap),
+        cap as i64,
+    );
+
+    // /proc/sys/kernel/ngroups_max: 65536 on Linux & hk
+    let n = read_file(b"/proc/sys/kernel/ngroups_max\0", &mut buf);
+    let ng = parse_u64(&buf[..n.max(0) as usize]).unwrap_or(0);
+    t.eq(b"ngroups_max", ng as i64, 65536);
+
+    // /proc/swaps: starts with Linux swap_show header
+    let n = read_file(b"/proc/swaps\0", &mut buf);
+    t.ok(
+        b"swaps_header",
+        n > 0 && buf[..n as usize].starts_with(b"Filename\t"),
+        n,
+    );
+
+    // /proc/self/loginuid & /proc/self/oom_score_adj tested in a child so
+    // PID 1's loginuid and oom_score_adj remain untouched.
+    let pid = sys_fork();
+    if pid == 0 {
+        let mut b = [0u8; 64];
+        // Initial loginuid: unset (4294967295), no trailing newline
+        let n = read_file(b"/proc/self/loginuid\0", &mut b);
+        if n <= 0 || &b[..n as usize] != b"4294967295" {
+            sys_exit(10);
+        }
+        // Invalid write -> EINVAL
+        if write_file(b"/proc/self/loginuid\0", b"notanumber") != EINVAL {
+            sys_exit(11);
+        }
+        // Writing another task's loginuid -> EPERM
+        if write_file(b"/proc/1/loginuid\0", b"1000") != EPERM {
+            sys_exit(12);
+        }
+        // Set own loginuid to 1000
+        if write_file(b"/proc/self/loginuid\0", b"1000") != 4 {
+            sys_exit(13);
+        }
+        let n = read_file(b"/proc/self/loginuid\0", &mut b);
+        if n != 4 || &b[..4] != b"1000" {
+            sys_exit(14);
+        }
+
+        // oom_score_adj: default 0\n, writable in [-1000, 1000], EINVAL outside
+        let n = read_file(b"/proc/self/oom_score_adj\0", &mut b);
+        if n <= 0 || &b[..n as usize] != b"0\n" {
+            sys_exit(20);
+        }
+        if write_file(b"/proc/self/oom_score_adj\0", b"1001\n") != EINVAL {
+            sys_exit(21);
+        }
+        if write_file(b"/proc/self/oom_score_adj\0", b"-1001\n") != EINVAL {
+            sys_exit(22);
+        }
+        if write_file(b"/proc/self/oom_score_adj\0", b"-500\n") <= 0 {
+            sys_exit(23);
+        }
+        let n = read_file(b"/proc/self/oom_score_adj\0", &mut b);
+        if n <= 0 || &b[..n as usize] != b"-500\n" {
+            sys_exit(24);
+        }
+
+        // Fork grandchild: verify both loginuid and oom_score_adj are inherited
+        let gc = sys_fork();
+        if gc == 0 {
+            let n1 = read_file(b"/proc/self/loginuid\0", &mut b);
+            if n1 != 4 || &b[..4] != b"1000" {
+                sys_exit(30);
+            }
+            let n2 = read_file(b"/proc/self/oom_score_adj\0", &mut b);
+            if n2 <= 0 || &b[..n2 as usize] != b"-500\n" {
+                sys_exit(31);
+            }
+            sys_exit(0);
+        }
+        let mut gst = 0i32;
+        if sys_wait4(gc, &mut gst, 0, 0) != gc || gst != 0 {
+            sys_exit(32);
+        }
+        sys_exit(0);
+    }
+    let mut st = 0i32;
+    let wr = sys_wait4(pid, &mut st, 0, 0);
+    t.ok(
+        b"loginuid_and_oom_adj",
+        wr == pid && st == 0,
+        (st >> 8) as i64,
     );
 
     t.done();

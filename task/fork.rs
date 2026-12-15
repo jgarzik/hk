@@ -394,6 +394,10 @@ fn dup_task_struct(me: &Cur, config: &CloneConfig) -> KernelResult<TaskRef> {
         child.set_flag(crate::task::pf::NPROC_EXCEEDED);
     }
     child.set_flag(me.flags() & crate::task::pf::IO_FLUSHER);
+    child.loginuid.store(
+        me.loginuid.load(core::sync::atomic::Ordering::Relaxed),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     Ok(child)
 }
 

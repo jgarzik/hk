@@ -58,18 +58,34 @@ pub fn total_forks() -> u64 {
     TOTAL_FORKS.load(Ordering::Relaxed)
 }
 
-/// `/proc/sys/kernel/pid_max` sysctl (Linux kernel/pid.c)
-pub static PID_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
-    path: "kernel/pid_max",
-    mode: 0o644,
-    show: || alloc::vec![i64::from(pid_max())],
-    store: |v| {
-        crate::sysctl::range(v[0], i64::from(RESERVED_PIDS + 1), i64::from(PID_MAX_LIMIT))?;
-        PID_MAX.store(v[0] as u32, Ordering::Relaxed);
-        Ok(())
+/// `/proc/sys/kernel/{pid_max,cap_last_cap,ngroups_max}` sysctls
+pub static PID_CTLS: &[crate::sysctl::Ctl] = &[
+    crate::sysctl::Ctl {
+        path: "kernel/pid_max",
+        mode: 0o644,
+        show: || alloc::vec![i64::from(pid_max())],
+        store: |v| {
+            crate::sysctl::range(v[0], i64::from(RESERVED_PIDS + 1), i64::from(PID_MAX_LIMIT))?;
+            PID_MAX.store(v[0] as u32, Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
     },
-    text: None,
-}];
+    crate::sysctl::Ctl {
+        path: "kernel/cap_last_cap",
+        mode: 0o444,
+        show: || alloc::vec![i64::from(crate::task::CAP_LAST_CAP)],
+        store: |_| Err(KernelError::PermissionDenied),
+        text: None,
+    },
+    crate::sysctl::Ctl {
+        path: "kernel/ngroups_max",
+        mode: 0o444,
+        show: || alloc::vec![crate::task::NGROUPS_MAX as i64],
+        store: |_| Err(KernelError::PermissionDenied),
+        text: None,
+    },
+];
 
 /// One namespace's number of a [`Pid`] (Linux struct upid)
 pub struct UPid {
