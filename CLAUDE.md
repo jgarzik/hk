@@ -1,10 +1,11 @@
 # CLAUDE.md
 
-hk: stable-Rust (no nightly) no_std SMP kernel, x86-64 + aarch64, Linux syscall ABI. The kernel crate is the repo root (no `src/` dirs). Code that touches a chip or device goes in `arch/` or `hw/`; generic layers stay out of `hw/`. Directories spill: split past ~40 files, never a near-empty one.
+hk: stable-Rust (no nightly) no_std SMP kernel, x86-64 + aarch64, Linux syscall ABI. The kernel crate is the repo root (no `src/` dirs). Code that touches a chip or device goes in `arch/` or `hw/`; generic layers stay out of `hw/` (keeping the seam clean for future `.ko` extraction). Architecture: `DESIGN.md`. Directories spill: split past ~40 files, never a near-empty one.
 
 ## Mission
-- Linux-compatible kernel for many-core 64-bit machines, grown in chunks toward full compatibility. Modern hardware only; targets: QEMU/virtio, Dell OptiPlex 3020.
-- Syscalls, ioctls, /proc, /sys: pragmatic subset, what modern Debian needs.
+- Fast Linux-compatible kernel for modern multi-core 64-bit machines (`x86-64`, `aarch64`). Run 100% of *useful* Linux programs, not 100% of Linux's legacy surface. Modern hardware only; targets: QEMU/virtio, Dell OptiPlex 3020.
+- Syscalls, `ioctl`s, `/proc`, `/sys`: pragmatic, workload-driven subset (what modern Debian and real programs need).
+- Micro-macrokernel, no Kconfig: keep the built-in kernel minimal (arch, core subsystems, essential virtual filesystems) and conditional compilation near zero. Target architecture puts hardware drivers in a separate subtree built unconditionally as loadable `.ko` modules (never compiled in); today drivers still live in `hw/` inside `hk-kernel`.
 - IPv6 comes later: no IPv4-only assumptions in shared net layers.
 - No users yet: redesign internals freely (no compat shims) if `doc/LOCKING.md` stays correct. Linux ABI/semantics are binding.
 
@@ -14,7 +15,7 @@ hk: stable-Rust (no nightly) no_std SMP kernel, x86-64 + aarch64, Linux syscall 
 - `check-linux*` run the same `user/boot_tester` as init on real Linux: tests must pass on BOTH; Linux defines expected behavior. Host-only branches: `host_mode()`/`skip()` in `user/boot_tester/helpers.rs`.
 
 ## Rules
-- Generic code + arch callbacks in `arch/{x86_64,aarch64}/`; no scattered `#[cfg(target_arch)]`. aarch64: modern syscalls only; numbers are per-arch.
+- Minimal `#[cfg]` (no Kconfig, no subsystem/driver feature flags): restrict `#[cfg]` to `arch/mod.rs`, `#[cfg(test)]`, and narrow debug checks (`lockdep`, `mmcheck`). Generic code calls arch callbacks in `arch/{x86_64,aarch64}/`; no scattered `#[cfg(target_arch)]`. `aarch64`: modern syscalls only; numbers are per-arch.
 - New syscall: boot test in `user/boot_tester/<subsys>/` (declared in its `mod.rs`), called from `main.rs::run_all_tests`, update `doc/SYSCALLS.md`.
 - Locking is top priority. Read `doc/LOCKING.md` first. Mimic Linux lock order/semantics (i_rwsem, mmap_lock, rename_lock, sk_lock, RTNL…); document any deviation there. IRQ-reachable state → `IrqSpinlock`; no `Mutex`/`RwLock` in IRQ context; never sleep under a spinlock. Each new/changed lock: IRQ class + order position, `doc/LOCKING.md` updated in the SAME commit. Cycles and sleep-under-spin are critical bugs.
 - Prefer per-CPU structures (state, queues, caches, counters, allocators); justify globals. Per-CPU still needs IRQ/preempt discipline and barriers for cross-CPU reads.

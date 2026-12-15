@@ -48,16 +48,17 @@ joins `make gate` there.
 | 9 | M4 — DMA and MMIO | typed DMA for the real-hardware drivers |
 | 10 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
 | 11 | M3 — rest of the bus/DT cleanup | after the drivers settle |
-| 12 | M5 — split functions over 150 lines | pure moves |
-| 13 | S1 — idioms | small, wide |
-| 14 | S2 — docs | last: describes the final code |
-| 15 | E — eBPF attach points, then a JIT | the engine (`bpf/`) is specified and tested; README wishlist |
+| 12 | K — module loader and .ko driver split | micro-macrokernel boundary (`DESIGN.md`) |
+| 13 | M5 — split functions over 150 lines | pure moves |
+| 14 | S1 — idioms | small, wide |
+| 15 | S2 — docs | last: describes the final code |
+| 16 | E — eBPF attach points, then a JIT | extends `bpf/` (verified engine already in tree) |
 
 Not scheduled: HADL proper (`doc/ideas/HADL-driver-architecture-research.md`:
-typed register vocabulary, Ethernet engine, chip descriptions, signed
-driver packages and loader, native escape modules). Only its
-preparatory items are in the phases above (M4, D's firmware
-loading); HADL itself waits for the owner's go-ahead.
+declarative DSL, `.hkd` data packages, and native escape modules). The
+active driver architecture targets unconditional `.ko` modules in a
+separate driver subtree (Phase K, `DESIGN.md`); `M4` and `D`'s firmware
+loading remain as general prerequisites.
 
 ## 0. I — Debian networking
 
@@ -180,10 +181,32 @@ enumeration enough for PNP devices; request_firmware (Linux
 firmware_class paths); xHCI on Lynx Point; AHCI 8c02 through libata
 and SAT on the SCSI midlayer; UEFI boot; RTL8168g.
 
-## 11–14. M3, M5, S1, S2
+## 11. M3 — rest of the bus/DT cleanup
 
-- M3 aarch64 DT information in its own type, not AcpiInfo; remaining
+- aarch64 DT information in its own type, not AcpiInfo; remaining
   "(stub for now)" banners.
+
+## 12. K — module loader and .ko driver split
+
+Enforce the micro-macrokernel boundary (`DESIGN.md`):
+
+- Versioned kernel/driver ABI (`#[repr(C)]` handles and ops tables; no
+  unstable Rust ABI across the boundary) covering PCI/platform registration,
+  MMIO, DMA, IRQs, and subsystem attachment (`net`, `block`, `usb`, `tty`,
+  `gfx`).
+- In-kernel `.ko` loader fronting `init_module`, `finit_module`, and
+  `delete_module`, with `/proc/modules`, `CAP_SYS_MODULE`,
+  `modules_disabled`, W^X section mapping, relocation validation, and safe
+  unload (IRQ quiescence + DMA fencing).
+- Separate top-level driver subtree building exclusively to `.ko` modules
+  (no compile-time option to build into `hk-kernel`), packaged into the
+  initramfs and `/lib/modules`.
+- Move existing hardware drivers out of `hw/` into the `.ko` subtree,
+  leaving only arch support, core subsystems, generic class cores, and
+  essential virtual filesystems in the kernel image.
+
+## 13–15. M5, S1, S2
+
 - M5 the functions over 150 lines (copy_process, sys_prctl,
   kmain, do_mmap, exec_file, sys_semctl, sys_mremap, the arm64 DT NUMA
   parser, exit_current, waitid, adjtimex) split into per-command or
@@ -197,7 +220,7 @@ and SAT on the SCSI midlayer; UEFI boot; RTL8168g.
   history and speculative comments rewritten to the current state;
   `TODO(unsafe)` lines kept.
 
-## 15. E — eBPF attach points, then a JIT
+## 16. E — eBPF attach points, then a JIT
 
 hk's single BPF engine (`bpf/`: RFC 9669 interpreter over checked
 regions, iterative verifier, Linux's classic converter) runs seccomp

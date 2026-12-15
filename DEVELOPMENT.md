@@ -303,7 +303,7 @@ hk/                      # The kernel crate (no_std, no_main) is the repo root
 ├── sync/                # Locks, wait queues, completions
 ├── util/                # Lists, cpumasks, Pod, errors, ELF parsing
 ├── signal/              # Signal handling
-├── bus/                 # Generic driver model (buses, drivers, platform)
+├── base/                # Generic driver model (buses, drivers, platform)
 ├── block/               # Block layer (blk-mq, partitions, ramdisk, SCSI disk)
 ├── hw/                  # Hardware: code that touches a chip or device
 │   ├── pci/  usb/  virtio/  acpi/
