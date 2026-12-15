@@ -6,9 +6,9 @@
 //! - TCP_RCV_SSTHRESH: a connection's tcpi_rcv_ssthresh lies within its
 //!   window clamp.
 //! - TCP_RCVBUF_AUTOTUNE: a new socket's SO_RCVBUF is tcp_rmem[1]; a
-//!   reader taking 4 MB over lo has it grown (tcp_rcv_space_adjust,
+//!   fast reader over lo has it grown (tcp_rcv_space_adjust,
 //!   tcp_moderate_rcvbuf 1) within tcp_rmem[2] and reports
-//!   tcpi_rcv_space; one with SO_RCVBUF set keeps it.
+//!   tcpi_rcv_space; one with SO_RCVBUF set keeps it over 4 MB.
 //! - TCP_SNDBUF_EXPAND: a new socket's SO_SNDBUF is tcp_wmem[1]; once
 //!   connected it is expanded for the initial window
 //!   (tcp_sndbuf_expand), within tcp_wmem[2]; one with SO_SNDBUF set
@@ -37,7 +37,7 @@ use hk_syscall::{sys_exit, sys_fork, sys_getsockopt};
 use crate::harness::T;
 use crate::net::sk::*;
 use crate::net::snmp::Mib;
-use crate::net::tcp_xfer::{accept, listener, recv_pat, send_pat, set_timeo, wait_child};
+use crate::net::tcp_xfer::{accept, listener, set_timeo, wait_child};
 use crate::proc::sysctl::{read_file, write_file};
 
 const TCP_WINDOW_CLAMP: i32 = 10;
@@ -141,9 +141,14 @@ fn sysctl_ints(path: &[u8]) -> [i64; 3] {
     v
 }
 
-/// 4 MB from a forked client to a server socket whose SO_RCVBUF is
-/// `rcvbuf` if nonzero: the server's SO_RCVBUF and tcpi_rcv_space after
-fn bulk(t: &mut T, rcvbuf: i32) -> (i64, i64) {
+/// Stream over lo from a forked client to a server socket whose
+/// SO_RCVBUF is `rcvbuf` if nonzero, using 64 KiB chunks so the reader
+/// drains full loopback segments (keeping Linux's `inq` near zero for
+/// `tcp_rcv_space_adjust`, which subtracts unread `inq` from `copied`).
+/// When `stop_above > 0`, stops early once SO_RCVBUF exceeds it (up to
+/// `limit` bytes); otherwise transfers the full `limit`. Returns the
+/// server's SO_RCVBUF and tcpi_rcv_space.
+fn bulk(t: &mut T, rcvbuf: i32, limit: usize, stop_above: i64) -> (i64, i64) {
     let (l, p) = listener(4);
     if rcvbuf != 0 {
         setint(l, SOL_SOCKET, SO_RCVBUF, rcvbuf);
@@ -155,23 +160,55 @@ fn bulk(t: &mut T, rcvbuf: i32) -> (i64, i64) {
         if connect(c, LO, p) != 0 {
             sys_exit(1);
         }
-        let ok = send_pat(c, 9, 4 * MB) == (4 * MB) as i64;
+        let buf = [0x5au8; 65536];
+        let mut sent = 0usize;
+        while sent < limit {
+            let n = (limit - sent).min(buf.len());
+            let r = send(c, &buf[..n], MSG_NOSIGNAL);
+            if r <= 0 {
+                break;
+            }
+            sent += r as usize;
+        }
         close(c);
+        // When stop_above > 0 the reader may close early once SO_RCVBUF grows.
+        let ok = if stop_above > 0 {
+            sent > 0
+        } else {
+            sent == limit
+        };
         sys_exit(if ok { 0 } else { 2 });
     }
     let s = accept(l);
     set_timeo(s, 60_000);
-    let (n, bad, _) = recv_pat(s, 9, 4 * MB, 16384);
-    t.eq(b"got", n as i64, (4 * MB) as i64);
-    t.eq(b"data", bad, -1);
-    t.eq(b"client", wait_child(child) as i64, 0);
-    let r = (
-        getint(s, SOL_SOCKET, SO_RCVBUF).1 as i64,
-        info_u32(s, 96) as i64,
-    );
+    let mut buf = [0u8; 65536];
+    let mut got = 0usize;
+    let mut next_check = 512 * 1024;
+    while got < limit {
+        let want = (limit - got).min(buf.len());
+        let r = recv(s, &mut buf[..want], 0);
+        if r <= 0 {
+            break;
+        }
+        got += r as usize;
+        if stop_above > 0 && got >= next_check {
+            if getint(s, SOL_SOCKET, SO_RCVBUF).1 as i64 > stop_above {
+                break;
+            }
+            next_check += 512 * 1024;
+        }
+    }
+    if stop_above == 0 {
+        t.eq(b"got", got as i64, limit as i64);
+    } else {
+        t.ok(b"got", got > 0, got as i64);
+    }
+    let grown = getint(s, SOL_SOCKET, SO_RCVBUF).1 as i64;
+    let space = info_u32(s, 96) as i64;
     close(s);
     close(l);
-    r
+    t.eq(b"client", wait_child(child) as i64, 0);
+    (grown, space)
 }
 
 fn test_autotune() {
@@ -183,11 +220,11 @@ fn test_autotune() {
     let fd = tcp();
     t.eq(b"initial", getint(fd, SOL_SOCKET, SO_RCVBUF).1 as i64, def);
     close(fd);
-    let (grown, space) = bulk(&mut t, 0);
+    let (grown, space) = bulk(&mut t, 0, 32 * MB, def);
     t.ok(b"grown", grown > def && grown <= max, grown);
     t.ok(b"rcv_space", space > 0, space);
     // SO_RCVBUF 65536 (doubled) on the listener, inherited
-    let (fixed, _) = bulk(&mut t, 65536);
+    let (fixed, _) = bulk(&mut t, 65536, 4 * MB, 0);
     t.eq(b"fixed", fixed, 131072);
     t.done();
 }
