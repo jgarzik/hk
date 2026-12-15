@@ -5,7 +5,7 @@ hk: stable-Rust (no nightly) no_std SMP kernel, x86-64 + aarch64, Linux syscall 
 ## Mission
 - Fast Linux-compatible kernel for modern multi-core 64-bit machines (`x86-64`, `aarch64`). Run 100% of *useful* Linux programs, not 100% of Linux's legacy surface. Modern hardware only; targets: QEMU/virtio, Dell OptiPlex 3020.
 - Syscalls, `ioctl`s, `/proc`, `/sys`: pragmatic, workload-driven subset (what modern Debian and real programs need).
-- Micro-macrokernel, no Kconfig: keep the built-in kernel minimal (arch, core subsystems, essential virtual filesystems) and conditional compilation near zero. Target architecture puts hardware drivers in a separate subtree built unconditionally as loadable `.ko` modules (never compiled in); today drivers still live in `hw/` inside `hk-kernel`.
+- Micro-macrokernel, no Kconfig: keep the built-in kernel minimal (arch, core subsystems, essential virtual filesystems) and conditional compilation near zero. Hardware drivers belong in a separate subtree built unconditionally as loadable `.ko` modules (never compiled into the kernel).
 - IPv6 comes later: no IPv4-only assumptions in shared net layers.
 - No users yet: redesign internals freely (no compat shims) if `doc/LOCKING.md` stays correct. Linux ABI/semantics are binding.
 

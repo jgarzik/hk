@@ -38,9 +38,9 @@ resident kernel from loadable hardware drivers:
 |  VFS:      vfs core + ramfs, tmpfs, devtmpfs, devpts, procfs, sysfs  |
 |  Classes:  base (device model), block (blk-mq), net, tty, io, gfx    |
 |  Arch:     x86-64 / aarch64 boot, paging, traps, IRQ, timers, early  |
-|  Loader:   module loader + versioned kernel/driver ABI (target)      |
+|  Loader:   module loader + versioned kernel/driver ABI               |
 +----------------------------------------------------------------------+
-                  Versioned Kernel/Driver ABI (target)
+                     Versioned Kernel/Driver ABI
 +----------------------------------------------------------------------+
 |            Separate Driver Subtree (Unconditionally .ko)             |
 |            No compile-time option to build into the kernel           |
@@ -49,12 +49,6 @@ resident kernel from loadable hardware drivers:
 |  USB (xHCI, hub, msc, hid)     | Graphics, input, platform drivers   |
 +----------------------------------------------------------------------+
 ```
-
-> **Current implementation state:** Today, hardware drivers under `hw/` and
-> on-disk filesystem code (`fs/vfat/`) still compile into the `hk-kernel`
-> crate, and no `.ko` loader exists yet. Moving drivers into a separate
-> `.ko`-only subtree is a scheduled roadmap milestone (see
-> `doc/ROADMAP.md`).
 
 ### Target architectures and hardware discovery
 
@@ -92,11 +86,11 @@ resident kernel image:
 - **Generic subsystem cores**: device model (`base/`), `block/` (`blk-mq`
   and partition/SCSI midlayers), `net/` (protocol stack and NAPI), `tty/`,
   `io/` (`epoll`, pipes, `io_uring`), and `gfx/` core.
-- **Module loader and driver ABI (target)**: module validation, relocation,
+- **Module loader and driver ABI**: module validation, relocation,
   lifecycle management (`init_module`, `finit_module`, `delete_module`), and
   the versioned kernel/driver ABI.
 
-### Always built as loadable `.ko` modules (target)
+### Always built as loadable `.ko` modules
 
 Hardware drivers live in a separate top-level subtree outside the core
 kernel crate and build unconditionally into loadable `.ko` modules:
@@ -121,10 +115,10 @@ This hard split serves three purposes:
 3. **Zero config matrix.** Every driver has one build mode (`.ko`) and one
    loading lifecycle.
 
-### Preparing the boundary today
+### Enforcing the boundary in tree
 
-While drivers remain in `hw/` during early bring-up, code adheres to the
-future boundary:
+While the `.ko` loader and subtree split are pending (`doc/ROADMAP.md`,
+Phase K), drivers in `hw/` adhere to the same boundary:
 
 - Hardware-touching code stays in `hw/` or `arch/`; generic protocol and
   policy layers stay out of `hw/`.

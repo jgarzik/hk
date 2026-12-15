@@ -31,13 +31,8 @@ buddy/slab/vmalloc memory management (CoW, shared memory, swap, TLB
 shootdown), VFS (`ramfs`, `tmpfs`, `devtmpfs`, `devpts`, `procfs`, `sysfs`,
 `cgroup2`, `vfat`), `blk-mq`, IPv4 networking (TCP, UDP, ICMP, `AF_UNIX`,
 `AF_PACKET`, netlink), dynamic ELF execution, `io_uring`, `seccomp`, and a
-verified BPF interpreter.
-
-**Driver separation status**: hardware drivers under `hw/` are still
-compiled into the `hk-kernel` crate while core subsystems and Debian
-userspace stabilize. The `.ko` module loader and separate driver subtree are
-planned architectural milestones, not yet implemented (see `DESIGN.md` and
-`doc/ROADMAP.md`).
+verified BPF interpreter. Drivers currently build in-tree under `hw/` while
+the `.ko` loader is scheduled in `doc/ROADMAP.md`.
 
 ## Quick start
 
