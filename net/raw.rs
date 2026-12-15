@@ -579,6 +579,50 @@ pub fn proc_net_raw(net: &NetNamespace) -> Vec<u8> {
     })
 }
 
+/// Walk RAW IPv4 sockets of `net` under RCU for `NETLINK_SOCK_DIAG`
+pub(crate) fn walk_diag(
+    net: &NetNamespace,
+    mut f: impl FnMut(crate::net::netlink::sock_diag::InetDiagEntry) -> bool,
+) {
+    use crate::net::netlink::sock_diag::InetDiagEntry;
+    let g = crate::sync::rcu::read_lock();
+    for head in RAW_TABLE.hash.iter() {
+        for s in head.iter(&g).filter(|s| s.sk.net.id == net.id) {
+            let a = s.inet.get();
+            let st = if s.connected.load(Ordering::Acquire) {
+                1
+            } else {
+                7
+            };
+            let rmem = s.rxq.rmem() as u32;
+            let entry = InetDiagEntry {
+                state: st,
+                timer: 0,
+                retrans: 0,
+                sport: s.num,
+                dport: 0,
+                saddr: a.rcv_saddr,
+                daddr: a.daddr,
+                bound_if: s.sk.bound_dev_if(),
+                expires: 0,
+                rqueue: rmem,
+                wqueue: 0,
+                uid: s.sk.cred.euid,
+                ino: s.sk.ino.load(Ordering::Relaxed) as u32,
+                rmem,
+                rcvbuf: s.sk.rcvbuf(),
+                wmem: 0,
+                sndbuf: s.sk.sndbuf(),
+                drops: s.sk.drops.load(Ordering::Relaxed),
+                proto: s.num,
+            };
+            if !f(entry) {
+                return;
+            }
+        }
+    }
+}
+
 /// Linux raw_hash_sk
 fn raw_hash_sk(s: &Arc<RawSock>) {
     slot(&s.sk.net, s.num).add_head(s.clone(), &mut RAW_TABLE.lock.lock());

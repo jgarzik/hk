@@ -1210,6 +1210,54 @@ pub fn proc_net_udp(net: &crate::net::NetNamespace) -> Vec<u8> {
     })
 }
 
+/// Walk bound UDP sockets of `net` under RCU for `NETLINK_SOCK_DIAG`
+pub(crate) fn walk_diag(
+    net: &crate::net::NetNamespace,
+    mut f: impl FnMut(crate::net::netlink::sock_diag::InetDiagEntry) -> bool,
+) {
+    use crate::net::netlink::sock_diag::InetDiagEntry;
+    let g = crate::sync::rcu::read_lock();
+    for slot in table::hash_slots().iter() {
+        for e in slot.head.iter_rcu(&g) {
+            let s = e.get();
+            if s.sk.net.id != net.id {
+                continue;
+            }
+            let a = s.inet.get();
+            let st = if s.connected.load(Ordering::Acquire) {
+                1
+            } else {
+                7
+            };
+            let rmem = s.rxq.rmem() as u32;
+            let entry = InetDiagEntry {
+                state: st,
+                timer: 0,
+                retrans: 0,
+                sport: a.sport,
+                dport: a.dport,
+                saddr: a.rcv_saddr,
+                daddr: a.daddr,
+                bound_if: s.sk.bound_dev_if(),
+                expires: 0,
+                rqueue: rmem,
+                wqueue: 0,
+                uid: s.sk.cred.euid,
+                ino: s.sk.ino.load(Ordering::Relaxed) as u32,
+                rmem,
+                rcvbuf: s.sk.rcvbuf(),
+                wmem: 0,
+                sndbuf: s.sk.sndbuf(),
+                drops: s.sk.drops.load(Ordering::Relaxed),
+                proto: 17,
+            };
+            if !f(entry) {
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

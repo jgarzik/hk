@@ -423,6 +423,7 @@ pub fn run_all_tests() {
     net::fib_rules::run_tests();
     net::netdev_ioctl::run_tests();
     net::ethtool::run_tests();
+    net::sock_diag::run_tests();
     net::netdev::run_tests();
     net::neigh::run_tests();
     net::neigh_sysctl::run_tests();

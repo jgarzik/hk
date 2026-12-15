@@ -53,6 +53,7 @@
 pub mod attr;
 pub mod ops;
 pub mod rtnetlink;
+pub mod sock_diag;
 
 use crate::util::kalloc::try_arc_cyclic;
 use alloc::boxed::Box;
@@ -77,6 +78,7 @@ use crate::util::error::KernelError;
 
 pub const AF_NETLINK: i32 = 16;
 pub const NETLINK_ROUTE: i32 = 0;
+pub const NETLINK_SOCK_DIAG: i32 = 4;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 pub const SOL_NETLINK: i32 = 270;
 
@@ -243,6 +245,11 @@ static ROUTE: NlProto = NlProto {
     input: Some(rtnetlink::rcv),
 };
 
+static SOCK_DIAG: NlProto = NlProto {
+    ngroups: 0,
+    input: Some(sock_diag::rcv),
+};
+
 static UEVENT: NlProto = NlProto {
     ngroups: 1,
     input: Some(crate::base::uevent::uevent_net_rcv),
@@ -252,6 +259,7 @@ static UEVENT: NlProto = NlProto {
 fn proto(protocol: i32) -> Option<&'static NlProto> {
     match protocol {
         NETLINK_ROUTE => Some(&ROUTE),
+        NETLINK_SOCK_DIAG => Some(&SOCK_DIAG),
         NETLINK_KOBJECT_UEVENT => Some(&UEVENT),
         _ => None,
     }
@@ -1067,6 +1075,38 @@ impl NlNet {
             .iter_ref(&g)
             .find(|s| s.is(net, protocol, portid))?;
         Some(s.get())
+    }
+}
+
+/// Walk bound AF_NETLINK sockets of `net` under RCU for `NETLINK_SOCK_DIAG`
+pub(super) fn walk_diag(net: &NetNamespace, mut f: impl FnMut(sock_diag::NlDiagEntry) -> bool) {
+    let Some(table) = NL_TABLE.hash.get() else {
+        return;
+    };
+    let g = crate::sync::rcu::read_lock();
+    for chain in table.iter() {
+        for s in chain.iter_ref(&g) {
+            if s.sk.net.id != net.id {
+                continue;
+            }
+            let (dst_portid, dst_group) = *s.dst.lock();
+            let entry = sock_diag::NlDiagEntry {
+                stype: s.sk.stype as u8,
+                protocol: s.sk.protocol as u8,
+                state: u8::from(dst_portid != 0 || dst_group != 0),
+                portid: s.portid(),
+                dst_portid,
+                dst_group,
+                ino: s.sk.ino.load(Ordering::Relaxed) as u32,
+                rmem: s.rmem.load(Ordering::Relaxed) as u32,
+                rcvbuf: s.sk.rcvbuf(),
+                sndbuf: s.sk.sndbuf(),
+                drops: s.sk.drops.load(Ordering::Relaxed),
+            };
+            if !f(entry) {
+                return;
+            }
+        }
     }
 }
 
