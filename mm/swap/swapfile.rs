@@ -398,8 +398,9 @@ impl SwapInfo {
 /// Format `/proc/swaps` (Linux mm/swapfile.c swap_show)
 pub fn proc_swaps() -> alloc::vec::Vec<u8> {
     use core::fmt::Write;
-    let root = crate::ns::current_mnt_ns().root_path();
-    let mut out = alloc::string::String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+    const KB_PER_PAGE: u64 = (PAGE_SIZE / 1024) as u64;
+    let root = crate::fs::namei::nd_root().ok();
+    let mut out = Vec::from(b"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n".as_slice());
     for t in 0..MAX_SWAPFILES as u8 {
         let Some(si) = get_device(t) else {
             continue;
@@ -407,35 +408,41 @@ pub fn proc_swaps() -> alloc::vec::Vec<u8> {
         if !si.writeok() {
             continue;
         }
-        let path_str = match (&si.swap_file, &root) {
+        let start_len = out.len();
+        match (&si.swap_file, &root) {
             (Some(p), Some(r)) => {
-                let (bytes, _) = crate::fs::dentry::d_path(p, r);
-                alloc::string::String::from_utf8(bytes)
-                    .unwrap_or_else(|_| alloc::string::String::from("<swap>"))
+                let (bytes, deleted) = crate::fs::dentry::d_path(p, r);
+                if bytes.is_empty() {
+                    out.extend_from_slice(b"<swap>");
+                } else {
+                    crate::fs::name::mangle(&mut out, &bytes, b" \t\n\\");
+                    if deleted {
+                        out.extend_from_slice(b" (deleted)");
+                    }
+                }
             }
-            _ => alloc::string::String::from("<swap>"),
-        };
-        let pad = if path_str.len() < 40 {
-            40 - path_str.len()
-        } else {
-            1
-        };
+            _ => out.extend_from_slice(b"<swap>"),
+        }
+        let path_len = out.len() - start_len;
+        let pad = if path_len < 40 { 40 - path_len } else { 1 };
         let kind = if si.bdev.is_some() {
             "partition"
         } else {
             "file\t"
         };
-        let size_kb = si.max.saturating_sub(1) * 4;
-        let used_kb = si.inuse.load(Ordering::Relaxed) * 4;
+        let size_kb = si.max.saturating_sub(1) * KB_PER_PAGE;
+        let used_kb = si.inuse.load(Ordering::Relaxed) * KB_PER_PAGE;
         let size_tab = if size_kb < 10_000_000 { "\t" } else { "" };
         let used_tab = if used_kb < 10_000_000 { "\t" } else { "" };
+        let mut tail = alloc::string::String::new();
         let _ = writeln!(
-            out,
-            "{path_str}{:pad$}{kind}\t{size_kb}\t{size_tab}{used_kb}\t{used_tab}{}",
+            tail,
+            "{:pad$}{kind}\t{size_kb}\t{size_tab}{used_kb}\t{used_tab}{}",
             "", si.priority
         );
+        out.extend_from_slice(tail.as_bytes());
     }
-    out.into_bytes()
+    out
 }
 
 /// A use of the device of swap type `t`, unless there is none or

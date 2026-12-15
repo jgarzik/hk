@@ -1726,13 +1726,25 @@ fn write_pid_rw(
     pos: u64,
 ) -> Result<usize, KernelError> {
     use core::sync::atomic::Ordering;
+    // Linux proc_loginuid_write checks self-only (EPERM) and *ppos != 0
+    // (EINVAL) before touching the user buffer.
+    if matches!(kind, PidRwKind::LoginUid) {
+        if t.tid() != crate::task::percpu::current_tid() {
+            return Err(KernelError::NotPermitted);
+        }
+        if pos != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+    }
     let mut buf = [0u8; 32];
     let len = from.len();
     if len == 0 || len > buf.len() {
         return Err(KernelError::InvalidArgument);
     }
     from.copy_from_full(&mut buf[..len])?;
-    let text = core::str::from_utf8(&buf[..len]).map_err(|_| KernelError::InvalidArgument)?;
+    let text = core::str::from_utf8(&buf[..len])
+        .map_err(|_| KernelError::InvalidArgument)?
+        .trim_end_matches('\0');
     match kind {
         PidRwKind::FailNth => {
             let text = text.strip_suffix('\n').unwrap_or(text);
@@ -1746,12 +1758,6 @@ fn write_pid_rw(
         }
         PidRwKind::LoginUid => {
             // Linux proc_loginuid_write + audit_set_loginuid_perm
-            if t.tid() != crate::task::percpu::current_tid() {
-                return Err(KernelError::NotPermitted);
-            }
-            if pos != 0 {
-                return Err(KernelError::InvalidArgument);
-            }
             let uid = text
                 .strip_suffix('\n')
                 .unwrap_or(text)
@@ -2163,9 +2169,9 @@ impl FileOps for ProcfsFileOps {
         Ok(n)
     }
 
-    /// Writes reach /proc/sys files only, at `at` or the file position
-    /// (Linux proc_sys_write: iocb->ki_pos): one store of at most
-    /// `WRITE_CHUNK` bytes
+    /// Writes reach writable `/proc/<pid>/*` files (`PidRw`) and `/proc/sys`
+    /// sysctls, at `at` or the file position (Linux proc_sys_write: iocb->ki_pos;
+    /// `PidRw` handlers match Linux fs/proc/base.c and do not advance `*ppos`).
     fn write_iter(
         &self,
         file: &File,
@@ -2179,11 +2185,7 @@ impl FileOps for ProcfsFileOps {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         if let Some((p, kind)) = pid_rw_of(&inode) {
             let pos = at.unwrap_or_else(|| file.get_pos());
-            let n = write_pid_rw(&p.task().ok_or(KernelError::NoProcess)?, kind, from, pos)?;
-            if at.is_none() {
-                file.advance_pos(n as u64);
-            }
-            return Ok(n);
+            return write_pid_rw(&p.task().ok_or(KernelError::NoProcess)?, kind, from, pos);
         }
         let ctl = sysctl_of(&inode).ok_or(KernelError::Io)?;
         crate::sysctl::call_check(&ctl, true)?;

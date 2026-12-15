@@ -52,11 +52,17 @@ def build_overlay(work: Path) -> Path:
     rc_local.chmod(0o755)
 
     ov_cpio = work / "overlay.cpio"
-    subprocess.run(
-        f"cd {ov} && find . -mindepth 1 | sort | cpio -o -H newc --quiet > {ov_cpio}",
-        shell=True,
-        check=True,
+    rel_paths = sorted(
+        f"./{p.relative_to(ov).as_posix()}" for p in ov.rglob("*")
     )
+    with open(ov_cpio, "wb") as out_fh:
+        subprocess.run(
+            ["cpio", "-o", "-H", "newc", "--quiet"],
+            cwd=ov,
+            input=("\n".join(rel_paths) + "\n").encode("utf-8"),
+            stdout=out_fh,
+            check=True,
+        )
     return ov_cpio
 
 
@@ -113,7 +119,11 @@ def build_qemu_cmd(arch: str, work: Path, combined_cpio: Path, mem: str, smp: st
             "-device",
             "virtio-net-pci,netdev=n0",
         ]
-        if os.access("/dev/kvm", os.W_OK) and os.environ.get("NO_KVM") != "1":
+        if (
+            os.uname().machine == "x86_64"
+            and os.access("/dev/kvm", os.W_OK)
+            and os.environ.get("NO_KVM") != "1"
+        ):
             cmd += ["-enable-kvm", "-cpu", "host"]
         else:
             cmd += ["-cpu", "max"]
@@ -196,8 +206,12 @@ class SerialSession:
         fd = self.proc.stdout.fileno()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if needle in self.buf:
-                return bytes(self.buf)
+            idx = self.buf.find(needle)
+            if idx != -1:
+                end = idx + len(needle)
+                matched = bytes(self.buf[:end])
+                del self.buf[:end]
+                return matched
             rem = max(0.05, min(0.5, deadline - time.monotonic()))
             r, _, _ = select.select([fd], [], [], rem)
             if r:
@@ -207,8 +221,12 @@ class SerialSession:
                 self.buf.extend(chunk)
                 self.log_fh.write(chunk)
                 self.log_fh.flush()
-                if needle in self.buf:
-                    return bytes(self.buf)
+                idx = self.buf.find(needle)
+                if idx != -1:
+                    end = idx + len(needle)
+                    matched = bytes(self.buf[:end])
+                    del self.buf[:end]
+                    return matched
         tail = self.buf[-600:].decode("utf-8", errors="replace")
         raise RuntimeError(f"timeout waiting for {label} ({needle!r}); tail:\n{tail}")
 
@@ -292,8 +310,9 @@ def run_session(arch: str, mem: str, smp: str, step_scale: float, log_path: Path
             time.sleep(0.5 * step_scale)
             sess.send(b"\x1a")  # Ctrl-Z (SIGTSTP)
             sess.wait_for(b"Stopped", 15.0 * step_scale, "Ctrl-Z Stopped")
+            sess.wait_for(b"root@hk-debian:", 15.0 * step_scale, "prompt after Ctrl-Z")
             sess.clear()
-            sess.send(b"bg && jobs && kill %1 && wait; printf 'HK_%s\\n' JOBCTL_OK\n")
+            sess.send(b"bg && jobs && kill %1 && { wait; printf 'HK_%s\\n' JOBCTL_OK; }\n")
             jc_out = sess.wait_for(b"HK_JOBCTL_OK", 15.0 * step_scale, "HK_JOBCTL_OK")
             if b"no job control" in jc_out:
                 raise RuntimeError("bash bg reported no job control")
@@ -370,9 +389,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     log_path = args.log or (TOP / f"target/debian/serial-hk-{args.arch}-login.log")
-    # TCG (aarch64 on x86_64, or NO_KVM=1) needs more generous per-step timeouts
-    is_tcg = (args.arch == "aarch64" and os.uname().machine != "aarch64") or (
-        os.environ.get("NO_KVM") == "1"
+    # TCG (cross-arch, missing /dev/kvm, or NO_KVM=1) needs more generous per-step timeouts
+    is_tcg = (
+        args.arch != os.uname().machine
+        or not os.access("/dev/kvm", os.W_OK)
+        or os.environ.get("NO_KVM") == "1"
     )
     step_scale = 2.5 if is_tcg else 1.0
 

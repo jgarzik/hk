@@ -173,29 +173,35 @@ fn test_proc_login() {
         // pam_loginuid sequence: open(O_RDWR|O_NOFOLLOW), read, lseek(0), ftruncate(0), write
         let lfd = sys_open(b"/proc/self/loginuid\0".as_ptr(), O_RDWR | O_NOFOLLOW, 0);
         if lfd < 0 {
-            sys_exit(12);
+            sys_exit(13);
         }
         let n = sys_read(lfd as u64, b.as_mut_ptr(), b.len() as u64);
         if n <= 0 || b[n as usize - 1] == b'\n' {
             sys_close(lfd as u64);
-            sys_exit(13);
+            sys_exit(14);
         }
         if sys_lseek(lfd as i32, 0, SEEK_SET) != 0 {
             sys_close(lfd as u64);
-            sys_exit(14);
+            sys_exit(15);
         }
         if sys_ftruncate(lfd as i32, 0) != 0 {
             sys_close(lfd as u64);
-            sys_exit(15);
+            sys_exit(16);
         }
         if sys_write(lfd as u64, b"1000".as_ptr(), 4) != 4 {
             sys_close(lfd as u64);
-            sys_exit(16);
+            sys_exit(17);
+        }
+        // Linux proc_loginuid_write does not advance *ppos: a second write on the
+        // same fd without lseek(0) still sees pos == 0 (CAP_AUDIT_CONTROL held).
+        if sys_write(lfd as u64, b"1000".as_ptr(), 4) != 4 {
+            sys_close(lfd as u64);
+            sys_exit(18);
         }
         sys_close(lfd as u64);
         let n = read_file(b"/proc/self/loginuid\0", &mut b);
         if n != 4 || &b[..4] != b"1000" {
-            sys_exit(17);
+            sys_exit(19);
         }
 
         // oom_score_adj: default 0\n, writable in [-1000, 1000], EINVAL outside
