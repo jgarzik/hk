@@ -98,11 +98,28 @@ impl NTtyData {
     /// # Safety
     /// `p` must be valid for writes and unshared.
     pub unsafe fn init_at(p: *mut Self, icanon: bool) {
+        // Compile-time check that all fields remain zero-initializable (except `icanon`).
+        let _ = |d: &Self| {
+            let Self {
+                buf: _,
+                eol: _,
+                head: _,
+                tail: _,
+                canon_head: _,
+                echo: _,
+                echo_head: _,
+                echo_tail: _,
+                line: _,
+                line_len: _,
+                icanon: _,
+                lookahead_count: _,
+            } = d;
+        };
         // SAFETY: all fields of `NTtyData` are integer/bool/byte arrays where
-        // all-zero is a valid initial state (`icanon` set explicitly below).
+        // all-zero is a valid initial state (`icanon` written explicitly below).
         unsafe {
             core::ptr::write_bytes(p, 0, 1);
-            (*p).icanon = icanon;
+            (&raw mut (*p).icanon).write(icanon);
         }
     }
 

@@ -146,10 +146,11 @@ impl<T> Mutex<T> {
     #[track_caller]
     pub unsafe fn init_at(p: *mut Self, init_data: impl FnOnce(*mut T)) {
         // SAFETY: `p` is valid for writes and unshared (caller contract).
+        // `UnsafeCell::raw_get` avoids creating any reference to uninitialized `T`.
         unsafe {
             (&raw mut (*p).owner).write(AtomicU64::new(0));
             (&raw mut (*p).wait).write(spin::Mutex::new(List::new()));
-            init_data((*p).data.get());
+            init_data(UnsafeCell::raw_get(&raw const (*p).data));
         }
     }
 

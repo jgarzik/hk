@@ -1009,7 +1009,7 @@ impl Tty {
     /// write wakeup, input and the controlling session go; termios
     /// stays (the driver's saved termios)
     fn release(&self, r: &Arc<Redirect>) {
-        let mut closed_port = false;
+        let mut notify_post_close = false;
         {
             let mut f = self.files.lock();
             f.list.retain(|x| !Arc::ptr_eq(x, r));
@@ -1017,10 +1017,16 @@ impl Tty {
                 f.port_count -= 1;
                 if f.port_count == 0 {
                     self.close_port();
-                    closed_port = true;
+                    notify_post_close = true;
                 }
             }
             if f.list.is_empty() {
+                if !notify_post_close && f.hupped && self.pty.is_some() {
+                    // Last open of a hung-up pty (e.g. slave hung up by session-leader
+                    // exit or vhangup): still notify the peer side as Linux pty_close does.
+                    self.driver.shutdown(true);
+                    notify_post_close = true;
+                }
                 f.hupped = false;
                 self.set_io_error(false);
                 self.set_exclusive(false);
@@ -1035,7 +1041,7 @@ impl Tty {
                 self.closing.store(false, Ordering::Release);
             }
         }
-        if closed_port {
+        if notify_post_close {
             self.driver.post_close();
         }
     }

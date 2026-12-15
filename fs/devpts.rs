@@ -22,6 +22,7 @@ use alloc::format;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::fs::KernelError;
 use crate::fs::chardev::{DevId, major};
@@ -70,15 +71,15 @@ impl Default for PtsOpts {
     }
 }
 
-struct PtsState {
-    opts: PtsOpts,
-    ida: Ida,
-    count: u32,
-}
-
 /// Per-superblock devpts state (Linux pts_fs_info)
+///
+/// `ida` (own `IrqSpinlock` leaf) and `count` (`AtomicU32`) are outside
+/// `opts` (`Mutex<PtsOpts>`) so `pty_free_index` (called from `PtyPair::drop`)
+/// never takes a sleeping lock.
 struct PtsFsInfo {
-    lock: Mutex<PtsState>,
+    opts: Mutex<PtsOpts>,
+    ida: Ida,
+    count: AtomicU32,
 }
 
 impl SuperBlockData for PtsFsInfo {}
@@ -135,42 +136,81 @@ pub fn resolve_sb(file: &File) -> Result<(MountRef, Arc<SuperBlock>), KernelErro
     Ok((path.mnt.clone(), pts_sb))
 }
 
-/// Allocate a new pty index and create `/dev/pts/<N>` in `sb` (Linux
-/// devpts_new_index + devpts_pty_new).
-pub fn pty_new(
+/// Allocate a new Unix98 pty index in `sb` (Linux `devpts_new_index`).
+/// The caller must release it via [`pty_free_index`] once both master and slave
+/// are gone.
+pub fn pty_alloc_index(sb: &Arc<SuperBlock>) -> Result<u32, KernelError> {
+    let info = sb.fs_info::<PtsFsInfo>().ok_or(KernelError::NoDevice)?;
+    let max = info.opts.lock().max;
+    // Atomically reserve a count slot below `max`
+    let mut cur = info.count.load(Ordering::Acquire);
+    loop {
+        if cur >= max {
+            return Err(KernelError::NoSpace);
+        }
+        match info
+            .count
+            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => break,
+            Err(v) => cur = v,
+        }
+    }
+    let idx = match info.ida.try_alloc() {
+        Ok(i) if i < max => i,
+        Ok(i) => {
+            info.ida.free(i);
+            info.count.fetch_sub(1, Ordering::AcqRel);
+            return Err(KernelError::NoSpace);
+        }
+        Err(e) => {
+            info.count.fetch_sub(1, Ordering::AcqRel);
+            return Err(e);
+        }
+    };
+    Ok(idx)
+}
+
+/// Free a previously allocated pty index in `sb` (Linux `devpts_kill_index`).
+/// Atomic-context safe (takes only `Ida`'s `IrqSpinlock` leaf).
+pub fn pty_free_index(sb: &Weak<SuperBlock>, idx: u32) {
+    let Some(sb) = sb.upgrade() else {
+        return;
+    };
+    with_fsi(&sb, |info| {
+        info.ida.free(idx);
+        info.count.fetch_sub(1, Ordering::AcqRel);
+    });
+}
+
+/// Device ID for Unix98 pty slave index `idx`.
+pub fn slave_dev_id(idx: u32) -> DevId {
+    DevId::new(
+        major::UNIX98_PTY_SLAVE_MAJOR + (idx >> 16) as u16,
+        (idx & 0xffff) as u16,
+    )
+}
+
+/// Create `/dev/pts/<idx>` in `sb` (Linux `devpts_pty_new`).
+pub fn pty_create_node(
     sb: &Arc<SuperBlock>,
+    idx: u32,
     pair: &Arc<PtyPair>,
     slave: &Arc<crate::tty::Tty>,
-) -> Result<(u32, DentryRef), KernelError> {
+) -> Result<DentryRef, KernelError> {
     let info = sb.fs_info::<PtsFsInfo>().ok_or(KernelError::NoDevice)?;
     let root = sb.get_root().ok_or(KernelError::NoDevice)?;
     let cred = crate::task::current_cred();
-
-    let (idx, opts) = {
-        let mut st = info.lock.lock();
-        if st.count >= st.opts.max {
-            return Err(KernelError::NoSpace);
-        }
-        let idx = st.ida.try_alloc()?;
-        if idx >= st.opts.max {
-            st.ida.free(idx);
-            return Err(KernelError::NoSpace);
-        }
-        st.count += 1;
-        (idx, st.opts)
-    };
+    let opts = *info.opts.lock();
 
     let uid = opts.uid.unwrap_or(cred.fsuid);
     let gid = opts.gid.unwrap_or(cred.fsgid);
     let mode = InodeMode::chardev(opts.mode & 0o777);
     let ino = u64::from(idx) + 3; // 1 = root, 2 = ptmx, 3+ = slaves
-    let dev = DevId::new(
-        major::UNIX98_PTY_SLAVE_MAJOR + (idx >> 16) as u16,
-        (idx & 0xffff) as u16,
-    );
+    let dev = slave_dev_id(idx);
     let name = format!("{idx}");
 
-    let created = libfs::simple_create(&root, name.as_bytes(), |dir| {
+    libfs::simple_create(&root, name.as_bytes(), |dir| {
         let now = crate::time::TIMEKEEPER.current_time();
         let inode = Inode::alloc(Inode::new_device(
             ino,
@@ -187,33 +227,16 @@ pub fn pty_new(
             _slave: slave.clone(),
         })?);
         Ok(inode)
-    });
-
-    match created {
-        Ok(dentry) => Ok((idx, dentry)),
-        Err(e) => {
-            let mut st = info.lock.lock();
-            st.count = st.count.saturating_sub(1);
-            st.ida.free(idx);
-            Err(e)
-        }
-    }
+    })
 }
 
-/// Remove `/dev/pts/<idx>` and free its index when the last master closes
-/// (Linux devpts_pty_kill + devpts_kill_index).
-pub fn pty_kill(sb: &Weak<SuperBlock>, idx: u32, dentry: Option<DentryRef>) {
+/// Remove `/dev/pts/<idx>` from the dcache when the last master closes
+/// (Linux `devpts_pty_kill`). The index itself stays reserved until
+/// [`pty_free_index`] runs on `PtyPair::drop` (after all slave fds close).
+pub fn pty_unlink(dentry: Option<DentryRef>) {
     if let Some(d) = dentry {
         libfs::simple_recursive_removal(&d, None);
     }
-    let Some(sb) = sb.upgrade() else {
-        return;
-    };
-    with_fsi(&sb, |info| {
-        let mut st = info.lock.lock();
-        st.count = st.count.saturating_sub(1);
-        st.ida.free(idx);
-    });
 }
 
 /// Parse devpts mount options (Linux devpts_parse_param)
@@ -340,10 +363,10 @@ impl SuperOps for DevptsSuperOps {
             .fs_info::<PtsFsInfo>()
             .ok_or(KernelError::InvalidArgument)?;
         let ptmxmode = {
-            let mut st = info.lock.lock();
-            let mut next = st.opts;
+            let mut cur = info.opts.lock();
+            let mut next = *cur;
             parse_opts(data, &mut next)?;
-            st.opts = next;
+            *cur = next;
             next.ptmxmode
         };
         if let Some(ptmx) = sb
@@ -357,7 +380,7 @@ impl SuperOps for DevptsSuperOps {
     }
 
     fn show_options(&self, sb: &SuperBlock, out: &mut Vec<u8>) {
-        let Some(opts) = with_fsi(sb, |info| info.lock.lock().opts) else {
+        let Some(opts) = with_fsi(sb, |info| *info.opts.lock()) else {
             return;
         };
         let mut s = alloc::string::String::new();
@@ -421,11 +444,9 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
     })?;
 
     let info = PtsFsInfo {
-        lock: Mutex::new(PtsState {
-            opts,
-            ida: Ida::new(),
-            count: 0,
-        }),
+        opts: Mutex::new(opts),
+        ida: Ida::new(),
+        count: AtomicU32::new(0),
     };
     sb.set_fs_info(crate::fs::superblock::FsInfo::new(try_arc(info)?)?);
     Ok(())

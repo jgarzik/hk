@@ -619,9 +619,9 @@ fn test_winsz_close() -> R {
         )?;
     }
 
-    // 3. Master closes -> slave gets EOF (0) and POLLHUP
+    // 3. Master closes -> slave gets EOF (0) and POLLHUP; index stays reserved until slave closes
     {
-        let (m, s, _) = open_pty_pair().map_err(|e| (b"open pty hup" as &[u8], e))?;
+        let (m, s, idx1) = open_pty_pair().map_err(|e| (b"open pty hup" as &[u8], e))?;
         sys_close(m);
         let mut pfd = PollFd {
             fd: s as i32,
@@ -631,6 +631,14 @@ fn test_winsz_close() -> R {
         let pr = sys_poll(&mut pfd, 1, 100);
         let mut b = [0u8; 8];
         let r = sys_read(s, b.as_mut_ptr(), b.len() as u64);
+
+        // Allocate another pty while hung-up slave `s` is still open: must not reuse `idx1`
+        let m2 = sys_open(b"/dev/ptmx\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        let mut idx2: u32 = u32::MAX;
+        if m2 >= 0 {
+            let _ = sys_ioctl(m2 as i32, TIOCGPTN, (&raw mut idx2) as u64);
+            sys_close(m2 as u64);
+        }
         sys_close(s);
 
         check(
@@ -639,6 +647,64 @@ fn test_winsz_close() -> R {
             pfd.revents as i64,
         )?;
         check(b"slave EOF on master close", r == 0, r)?;
+        check(
+            b"index not reused while slave open",
+            m2 >= 0 && idx2 != idx1,
+            idx2 as i64,
+        )?;
+    }
+
+    // 4. Hung-up pty slave (session-leader exit) still notifies master with EIO + POLLHUP
+    {
+        let m = sys_open(b"/dev/ptmx\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        check(b"open ptmx leader-exit", m >= 0, m)?;
+        let mut idx: u32 = 0;
+        let r = sys_ioctl(m as i32, TIOCGPTN, (&raw mut idx) as u64);
+        check(b"TIOCGPTN leader-exit", r == 0, r)?;
+        let zero: i32 = 0;
+        let r = sys_ioctl(m as i32, TIOCSPTLCK, (&raw const zero) as u64);
+        check(b"TIOCSPTLCK leader-exit", r == 0, r)?;
+
+        let pid = sys_fork();
+        check(b"fork leader-exit", pid >= 0, pid)?;
+        if pid == 0 {
+            sys_close(m as u64);
+            if sys_setsid() < 0 {
+                sys_exit(30);
+            }
+            let mut pathbuf = [0u8; 64];
+            let spath = fmt_pts_path(&mut pathbuf, b"/dev/pts/", idx);
+            let s = sys_open(spath.as_ptr(), O_RDWR, 0);
+            if s < 0 {
+                sys_exit(31);
+            }
+            // Exit while holding controlling slave open -> disassociate_ctty hangs up slave,
+            // then process exit closes the hung-up slave fd.
+            sys_exit(0);
+        }
+        let mut status: i32 = 0;
+        let wr = sys_wait4(pid, &mut status, 0, 0);
+        let mut pfd = PollFd {
+            fd: m as i32,
+            events: POLLIN,
+            revents: 0,
+        };
+        let pr = sys_poll(&mut pfd, 1, 500);
+        let mut b = [0u8; 8];
+        let rr = sys_read(m as u64, b.as_mut_ptr(), b.len() as u64);
+        sys_close(m as u64);
+
+        check(
+            b"leader exited cleanly",
+            wr == pid && status == 0,
+            status as i64,
+        )?;
+        check(
+            b"master POLLHUP after leader exit",
+            pr == 1 && (pfd.revents & POLLHUP) != 0,
+            pfd.revents as i64,
+        )?;
+        check(b"master EIO after leader exit", rr == EIO, rr)?;
     }
 
     Ok(())

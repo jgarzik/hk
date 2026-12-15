@@ -263,12 +263,13 @@ pub fn create_session(caller_pid: Pid) -> KernelResult<Pid> {
         pid
     };
     // The whole process: pid becomes sid and pgid, with no controlling
-    // tty (Linux ksys_setsid: proc_clear_tty)
+    // tty (Linux ksys_setsid: proc_clear_tty); drop displaced TtyRef outside TASKLIST
     let old = table.change_pids(caller_pid, &pid, Some(&pid));
-    if let Some(sig) = table.get(caller_pid).and_then(|l| l.signal().cloned()) {
-        crate::tty::jobctrl::proc_clear_tty(&sig);
-    }
+    let old_tty = table
+        .get(caller_pid)
+        .and_then(|l| l.signal())
+        .and_then(|s| crate::tty::jobctrl::proc_take_tty(s));
     drop(table);
-    drop(old);
+    drop((old, old_tty));
     Ok(caller_pid)
 }

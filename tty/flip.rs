@@ -47,6 +47,14 @@ impl Flip {
     /// # Safety
     /// `p` must be valid for writes and unshared.
     pub unsafe fn init_at(p: *mut Self) {
+        let _ = |f: &Self| {
+            let Self {
+                buf: _,
+                head: _,
+                len: _,
+                lookahead: _,
+            } = f;
+        };
         // SAFETY: all fields of `Flip` are integers / `[u8; FLIP_SIZE]`.
         unsafe {
             core::ptr::write_bytes(p, 0, 1);

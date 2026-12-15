@@ -5476,11 +5476,12 @@ Unix98 ptys and `devpts` (`tty/pty.rs`, `fs/devpts.rs`):
   pty creation (`register_dyn`) and by `flip_thread` to snapshot live `Arc<Tty>`
   references before dropping it and calling `flush_to_ldisc`. Never nested with
   any `Tty` lock.
-- `fs::devpts::PtsFsInfo.lock` (`sync::Mutex<PtsState>`, sleeping leaf):
-  protects each devpts mount's IDA (`Ida` leaf `IrqSpinlock` inside), mount
-  options, and active pty count. Released before `libfs::simple_create` /
-  `simple_recursive_removal` (`i_rwsem`); never nested with any `Tty` lock or
-  `DYN_TTYS`.
+- `fs::devpts::PtsFsInfo.opts` (`sync::Mutex<PtsOpts>`, sleeping leaf):
+  protects each devpts mount's mount options; released before
+  `libfs::simple_create` / `simple_recursive_removal` (`i_rwsem`) and never
+  nested with any `Tty` lock or `DYN_TTYS`. `PtsFsInfo.ida` (`Ida` leaf
+  `IrqSpinlock`) and `PtsFsInfo.count` (`AtomicU32`) live outside `opts` so
+  `PtyPair::drop` (`pty_free_index`) never takes a sleeping lock.
 - `tty::pty::PtyPair.peer_path` (`sync::Mutex<Option<Path>>`, sleeping
   leaf): holds the slave `(mnt, dentry)` for `TIOCGPTPEER` and pins the devpts
   mount until master `post_close`; locked briefly to store, clone, or take the

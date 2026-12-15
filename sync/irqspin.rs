@@ -63,9 +63,10 @@ impl<T> IrqSpinlock<T> {
     /// completely initialize the `T` at the pointer it is given.
     pub unsafe fn init_at(p: *mut Self, init_data: impl FnOnce(*mut T)) {
         // SAFETY: `p` is valid for writes and unshared (caller contract).
+        // `UnsafeCell::raw_get` avoids creating any reference to uninitialized `T`.
         unsafe {
             (&raw mut (*p).lock).write(super::qspinlock::QSpinLock::new());
-            init_data((*p).data.get());
+            init_data(UnsafeCell::raw_get(&raw const (*p).data));
         }
     }
 

@@ -415,7 +415,13 @@ pub fn alloc_pid_nr(ns: &Arc<PidNamespace>, set_tid: &[u32]) -> Result<Arc<Pid>,
     for (level, ns) in chain.into_iter().enumerate() {
         let chosen = set_tid.get(top - level).copied();
         let nr = match chosen {
-            Some(nr) => ns.map.take(nr).map(|t| t.then_some(nr)),
+            Some(nr) => {
+                if nr == 0 || nr >= pid_max().min(ns.map.max) {
+                    free_numbers(&numbers);
+                    return Err(KernelError::InvalidArgument);
+                }
+                ns.map.take(nr).map(|t| t.then_some(nr))
+            }
             None => ns.map.alloc(),
         };
         let nr = match nr {
