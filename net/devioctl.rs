@@ -7,7 +7,7 @@
 //! socket. The namespace is the socket's. User memory only via uaccess.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+use core::mem::size_of;
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
@@ -19,8 +19,9 @@ use crate::net::inet::ifaddr::{
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::NlInfo;
 use crate::net::rtnl;
-use crate::uaccess::{copy_from_user, copy_to_user};
+use crate::uaccess::{UaccessError, UserPtr, ioctl_rw, ioctl_write, strndup_user_bytes};
 use crate::util::error::KernelError;
+use crate::util::pod::{FromBytes, IntoBytes};
 
 pub const SIOCADDRT: u32 = 0x890B;
 pub const SIOCDELRT: u32 = 0x890C;
@@ -42,10 +43,6 @@ pub const SIOCGIFTXQLEN: u32 = 0x8942;
 pub const SIOCSIFTXQLEN: u32 = 0x8943;
 pub const SIOCETHTOOL: u32 = 0x8946;
 
-/// sizeof(struct ifreq)
-const IFREQ_LEN: usize = 40;
-/// sizeof(struct rtentry) (64-bit)
-const RTENTRY_LEN: usize = 120;
 const AF_INET: u16 = 2;
 
 // rtentry.rt_flags
@@ -53,72 +50,160 @@ const RTF_GATEWAY: u16 = 0x0002;
 const RTF_HOST: u16 = 0x0004;
 const RTF_REJECT: u16 = 0x0200;
 
-/// struct ifreq: name + 24-byte union
+// Linux UAPI socket/interface/route ioctl structures (64-bit LP64),
+// verified zero-padding via `pod!` and exact ABI sizes at compile time.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockAddrIn {
+    family: u16,
+    port: [u8; 2],
+    addr: [u8; 4],
+    zero: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockAddrHw {
+    family: u16,
+    mac: [u8; 6],
+    zero: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct Ifreq {
-    raw: [u8; IFREQ_LEN],
+    name: [u8; IFNAMSIZ],
+    data: [u8; 24],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Ifconf {
+    len: i32,
+    _pad: u32,
+    buf: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RtEntry {
+    rt_pad1: u64,
+    rt_dst: SockAddrIn,
+    rt_gateway: SockAddrIn,
+    rt_genmask: SockAddrIn,
+    rt_flags: u16,
+    rt_pad2: i16,
+    _align1: u32,
+    rt_pad3: u64,
+    rt_pad4: u64,
+    rt_metric: i16,
+    _align2: [u16; 3],
+    rt_dev: u64,
+    rt_mtu: u64,
+    rt_window: u64,
+    rt_irtt: u16,
+    _tail_pad: [u16; 3],
+}
+
+crate::pod!(
+    SockAddrIn { family, port, addr, zero };
+    SockAddrHw { family, mac, zero };
+    Ifreq { name, data };
+    Ifconf { len, _pad, buf };
+    RtEntry {
+        rt_pad1, rt_dst, rt_gateway, rt_genmask, rt_flags, rt_pad2, _align1,
+        rt_pad3, rt_pad4, rt_metric, _align2, rt_dev, rt_mtu, rt_window,
+        rt_irtt, _tail_pad
+    };
+);
+
+const _: () = {
+    assert!(size_of::<SockAddrIn>() == 16);
+    assert!(size_of::<SockAddrHw>() == 16);
+    assert!(size_of::<Ifreq>() == 40);
+    assert!(size_of::<Ifconf>() == 16);
+    assert!(size_of::<RtEntry>() == 120);
+};
+
+impl SockAddrIn {
+    fn ip(self) -> (u16, Ipv4Addr) {
+        (self.family, Ipv4Addr::from_be_bytes(self.addr))
+    }
 }
 
 impl Ifreq {
-    fn read(arg: u64) -> Result<Self, KernelError> {
-        let mut raw = [0u8; IFREQ_LEN];
-        copy_from_user(&mut raw, arg, IFREQ_LEN).map_err(|_| KernelError::BadAddress)?;
-        raw[IFNAMSIZ - 1] = 0;
-        Ok(Self { raw })
-    }
-
-    fn write(&self, arg: u64) -> Result<i64, KernelError> {
-        copy_to_user(arg, &self.raw).map_err(|_| KernelError::BadAddress)?;
-        Ok(0)
-    }
-
-    /// ifr_name up to the NUL
+    /// ifr_name up to the NUL (always NUL-terminated at `IFNAMSIZ - 1`)
     fn name(&self) -> &str {
-        let n = self.raw[..IFNAMSIZ]
+        let n = self.name[..IFNAMSIZ - 1]
             .iter()
             .position(|&c| c == 0)
-            .unwrap_or(IFNAMSIZ);
-        core::str::from_utf8(&self.raw[..n]).unwrap_or("")
+            .unwrap_or(IFNAMSIZ - 1);
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
     }
 
     fn set_name(&mut self, s: &str) {
-        self.raw[..IFNAMSIZ].fill(0);
+        self.name.fill(0);
         let n = s.len().min(IFNAMSIZ - 1);
-        self.raw[..n].copy_from_slice(&s.as_bytes()[..n]);
+        self.name[..n].copy_from_slice(&s.as_bytes()[..n]);
+    }
+
+    fn data_get<T: FromBytes>(&self) -> T {
+        T::read_from(&self.data).unwrap_or_else(T::zeroed)
+    }
+
+    fn data_set<T: IntoBytes>(&mut self, v: &T) {
+        let b = v.as_bytes();
+        self.data[..b.len()].copy_from_slice(b);
     }
 
     fn i32(&self) -> i32 {
-        i32::from_ne_bytes(self.raw[16..20].try_into().unwrap())
+        self.data_get::<i32>()
     }
 
     fn set_i32(&mut self, v: i32) {
-        self.raw[16..20].copy_from_slice(&v.to_ne_bytes());
+        self.data_set(&v);
     }
 
-    /// ifr_data pointer (offset 16, 64-bit)
+    /// ifr_data pointer (64-bit)
     fn data_ptr(&self) -> u64 {
-        u64::from_ne_bytes(self.raw[16..24].try_into().unwrap())
+        self.data_get::<u64>()
     }
 
     fn short(&self) -> u16 {
-        u16::from_ne_bytes([self.raw[16], self.raw[17]])
+        self.data_get::<u16>()
     }
 
     fn set_short(&mut self, v: u16) {
-        self.raw[16..18].copy_from_slice(&v.to_ne_bytes());
+        self.data_set(&v);
     }
 
     /// ifr_addr as (family, IPv4 address)
     fn sin(&self) -> (u16, Ipv4Addr) {
-        let f = u16::from_ne_bytes([self.raw[16], self.raw[17]]);
-        let a = Ipv4Addr::from_be_bytes(self.raw[20..24].try_into().unwrap());
-        (f, a)
+        self.data_get::<SockAddrIn>().ip()
     }
 
     /// Store a sockaddr_in in the union
     fn set_sin(&mut self, a: Ipv4Addr) {
-        self.raw[16..IFREQ_LEN].fill(0);
-        self.raw[16..18].copy_from_slice(&AF_INET.to_ne_bytes());
-        self.raw[20..24].copy_from_slice(&a.to_be_bytes());
+        self.data.fill(0);
+        let sa = SockAddrIn {
+            family: AF_INET,
+            port: [0; 2],
+            addr: a.to_be_bytes(),
+            zero: [0; 8],
+        };
+        self.data_set(&sa);
+    }
+
+    /// Store a hardware address (`struct sockaddr`) in the union
+    fn set_hwaddr(&mut self, dev_type: u16, mac: [u8; 6]) {
+        self.data.fill(0);
+        let sa = SockAddrHw {
+            family: dev_type,
+            mac,
+            zero: [0; 8],
+        };
+        self.data_set(&sa);
     }
 }
 
@@ -139,22 +224,18 @@ pub fn ioctl(net: &NetNamespace, inet: bool, cmd: u32, arg: u64) -> Result<i64, 
     match cmd {
         SIOCGIFCONF => ifconf(net, arg),
         SIOCETHTOOL => {
-            let ifr = Ifreq::read(arg)?;
+            let ifr = UserPtr::<Ifreq>::new(arg).read()?;
             crate::net::ethtool::ioctl::dev_ethtool(net, ifr.name(), ifr.data_ptr())
         }
         SIOCGIFNAME | SIOCGIFINDEX | SIOCGIFFLAGS | SIOCSIFFLAGS | SIOCGIFMTU | SIOCSIFMTU
         | SIOCGIFHWADDR | SIOCGIFTXQLEN | SIOCSIFTXQLEN => {
-            let mut ifr = Ifreq::read(arg)?;
-            dev_ifreq(net, cmd, &mut ifr)?;
-            ifr.write(arg)
+            ioctl_rw::<Ifreq>(arg, |ifr| dev_ifreq(net, cmd, ifr))
         }
         SIOCGIFADDR | SIOCSIFADDR | SIOCGIFBRDADDR | SIOCSIFBRDADDR | SIOCGIFNETMASK
         | SIOCSIFNETMASK
             if inet =>
         {
-            let mut ifr = Ifreq::read(arg)?;
-            devinet(net, cmd, &mut ifr)?;
-            ifr.write(arg)
+            ioctl_rw::<Ifreq>(arg, |ifr| devinet(net, cmd, ifr))
         }
         SIOCADDRT | SIOCDELRT if inet => rt_ioctl(net, cmd, arg),
         _ => Err(KernelError::NotTty),
@@ -184,11 +265,7 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
         SIOCGIFFLAGS => ifr.set_short(dev.get_flags() as u16),
         SIOCGIFMTU => ifr.set_i32(dev.mtu() as i32),
         SIOCGIFTXQLEN => ifr.set_i32(dev.txqlen() as i32),
-        SIOCGIFHWADDR => {
-            ifr.raw[16..IFREQ_LEN].fill(0);
-            ifr.raw[16..18].copy_from_slice(&dev.link().dev_type.to_ne_bytes());
-            ifr.raw[18..24].copy_from_slice(&dev.mac());
-        }
+        SIOCGIFHWADDR => ifr.set_hwaddr(dev.link().dev_type, dev.mac()),
         SIOCSIFFLAGS => {
             let r = r.as_ref().ok_or(KernelError::InvalidArgument)?;
             rtnl::dev_change_flags(r, net, &dev, u32::from(ifr.short()), NlInfo::default())?;
@@ -213,33 +290,35 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
     Ok(())
 }
 
-/// SIOCGIFCONF: one ifreq (label, sockaddr_in) per IPv4 address
+/// SIOCGIFCONF: one `struct ifreq` (label, sockaddr_in) per IPv4 address
 fn ifconf(net: &NetNamespace, arg: u64) -> Result<i64, KernelError> {
-    let mut hdr = [0u8; 16];
-    copy_from_user(&mut hdr, arg, 16).map_err(|_| KernelError::BadAddress)?;
-    let len = i32::from_ne_bytes(hdr[..4].try_into().unwrap());
-    let buf = u64::from_ne_bytes(hdr[8..16].try_into().unwrap());
-    let mut out: Vec<u8> = Vec::new();
-    for dev in net.devices() {
-        for ifa in dev.in_dev().ifa_list.snapshot() {
-            let mut r = Ifreq {
-                raw: [0; IFREQ_LEN],
-            };
-            r.set_name(ifa.label.as_str());
-            r.set_sin(ifa.local);
-            out.extend_from_slice(&r.raw);
+    ioctl_rw::<Ifconf>(arg, |ifc| {
+        let max_slots = if ifc.buf == 0 {
+            usize::MAX
+        } else {
+            ifc.len.max(0) as usize / size_of::<Ifreq>()
+        };
+        let dst = UserPtr::<Ifreq>::new(ifc.buf);
+        let mut count = 0usize;
+        for dev in net.devices() {
+            for ifa in dev.in_dev().ifa_list.snapshot() {
+                if count >= max_slots {
+                    break;
+                }
+                if !dst.is_null() {
+                    let mut r = Ifreq::zeroed();
+                    r.set_name(ifa.label.as_str());
+                    r.set_sin(ifa.local);
+                    dst.offset(count)
+                        .ok_or(KernelError::BadAddress)?
+                        .write(&r)?;
+                }
+                count += 1;
+            }
         }
-    }
-    let total = if buf == 0 {
-        out.len()
-    } else {
-        let room = (len.max(0) as usize / IFREQ_LEN) * IFREQ_LEN;
-        let n = room.min(out.len());
-        copy_to_user(buf, &out[..n]).map_err(|_| KernelError::BadAddress)?;
-        n
-    };
-    copy_to_user(arg, &(total as i32).to_ne_bytes()).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
+        ifc.len = (count * size_of::<Ifreq>()) as i32;
+        Ok(())
+    })
 }
 
 /// Classful prefix length (Linux inet_abc_len); None for class D
@@ -390,37 +469,29 @@ fn bad_mask(mask: Ipv4Addr, addr: Ipv4Addr) -> Option<u8> {
     inet_mask_len(mask)
 }
 
-/// SIOCADDRT / SIOCDELRT with struct rtentry (Linux ip_rt_ioctl)
+/// SIOCADDRT / SIOCDELRT with `struct rtentry` (Linux ip_rt_ioctl)
 fn rt_ioctl(net: &NetNamespace, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     need_admin()?;
-    let mut rt = [0u8; RTENTRY_LEN];
-    copy_from_user(&mut rt, arg, RTENTRY_LEN).map_err(|_| KernelError::BadAddress)?;
-    let r = rtnl::lock();
-    let cfg = rtentry_cfg(net, cmd, &rt)?;
-    if cmd == SIOCDELRT {
-        fib::fib_table_delete(&r, net, &cfg)?;
-    } else {
-        fib::fib_table_insert(&r, net, &cfg)?;
-    }
-    Ok(0)
-}
-
-/// sockaddr at `off` in an rtentry: (family, IPv4 address)
-fn rt_sa(rt: &[u8], off: usize) -> (u16, Ipv4Addr) {
-    (
-        u16::from_ne_bytes([rt[off], rt[off + 1]]),
-        Ipv4Addr::from_be_bytes(rt[off + 4..off + 8].try_into().unwrap()),
-    )
+    ioctl_write::<RtEntry>(arg, |rt| {
+        let r = rtnl::lock();
+        let cfg = rtentry_cfg(net, cmd, &rt)?;
+        if cmd == SIOCDELRT {
+            fib::fib_table_delete(&r, net, &cfg)?;
+        } else {
+            fib::fib_table_insert(&r, net, &cfg)?;
+        }
+        Ok(())
+    })
 }
 
 /// Linux rtentry_to_fib_config
-fn rtentry_cfg(net: &NetNamespace, cmd: u32, rt: &[u8]) -> Result<FibConfig, KernelError> {
-    let (dfam, dst) = rt_sa(rt, 8);
-    let (gfam, gw) = rt_sa(rt, 24);
-    let (mfam, mask) = rt_sa(rt, 40);
-    let flags = u16::from_ne_bytes([rt[56], rt[57]]);
-    let metric = i16::from_ne_bytes([rt[80], rt[81]]);
-    let devp = u64::from_ne_bytes(rt[88..96].try_into().unwrap());
+fn rtentry_cfg(net: &NetNamespace, cmd: u32, rt: &RtEntry) -> Result<FibConfig, KernelError> {
+    let (dfam, dst) = rt.rt_dst.ip();
+    let (gfam, gw) = rt.rt_gateway.ip();
+    let (mfam, mask) = rt.rt_genmask.ip();
+    let flags = rt.rt_flags;
+    let metric = rt.rt_metric;
+    let devp = rt.rt_dev;
     if dfam != AF_INET {
         return Err(KernelError::AddressFamilyNotSupported);
     }
@@ -450,11 +521,11 @@ fn rtentry_cfg(net: &NetNamespace, cmd: u32, rt: &[u8]) -> Result<FibConfig, Ker
     cfg.scope = RT_SCOPE_NOWHERE;
     cfg.rtype = RouteType::Unicast as u8;
     if devp != 0 {
-        let mut name = [0u8; IFNAMSIZ];
-        copy_from_user(&mut name[..IFNAMSIZ - 1], devp, IFNAMSIZ - 1)
-            .map_err(|_| KernelError::BadAddress)?;
-        let n = name.iter().position(|&c| c == 0).unwrap_or(IFNAMSIZ);
-        let label = core::str::from_utf8(&name[..n]).map_err(|_| KernelError::NoDevice)?;
+        let raw_name = strndup_user_bytes(devp, IFNAMSIZ).map_err(|e| match e {
+            UaccessError::TooLong => KernelError::NoDevice,
+            _ => KernelError::BadAddress,
+        })?;
+        let label = core::str::from_utf8(&raw_name).map_err(|_| KernelError::NoDevice)?;
         let devname = label.split(':').next().unwrap_or("");
         let dev = dev_by_name(net, devname)?;
         cfg.oif = dev.ifindex();
