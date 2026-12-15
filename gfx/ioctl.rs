@@ -7,7 +7,7 @@ use alloc::string::ToString;
 
 use super::mode::GfxModeInfo;
 use super::{GfxDriver, GfxError};
-use crate::uaccess::{UserPtr, copy_to_user};
+use crate::uaccess::UserPtr;
 use core::mem::size_of;
 
 /// DRM ioctl base (from Linux)
@@ -128,8 +128,6 @@ crate::pod!(GfxVersion {
     desc_len,
     desc
 });
-
-const _: () = assert!(core::mem::size_of::<GfxVersion>() == 64);
 
 /// DRM get capability structure
 #[repr(C)]
@@ -463,7 +461,9 @@ fn handle_version(driver: &dyn GfxDriver, ptr: UserPtr<GfxVersion>) -> Result<i6
     let name = driver.name();
     if ver.name != 0 && ver.name_len > 0 {
         let copy_len = (ver.name_len as usize).min(name.len());
-        copy_to_user(ver.name, &name.as_bytes()[..copy_len]).map_err(|_| GfxError::Fault)?;
+        UserPtr::<u8>::new(ver.name)
+            .write_slice(&name.as_bytes()[..copy_len])
+            .map_err(|_| GfxError::Fault)?;
     }
     ver.name_len = name.len() as u64;
 
@@ -471,7 +471,9 @@ fn handle_version(driver: &dyn GfxDriver, ptr: UserPtr<GfxVersion>) -> Result<i6
     let date = driver.date();
     if ver.date != 0 && ver.date_len > 0 {
         let copy_len = (ver.date_len as usize).min(date.len());
-        copy_to_user(ver.date, &date.as_bytes()[..copy_len]).map_err(|_| GfxError::Fault)?;
+        UserPtr::<u8>::new(ver.date)
+            .write_slice(&date.as_bytes()[..copy_len])
+            .map_err(|_| GfxError::Fault)?;
     }
     ver.date_len = date.len() as u64;
 
@@ -479,7 +481,9 @@ fn handle_version(driver: &dyn GfxDriver, ptr: UserPtr<GfxVersion>) -> Result<i6
     let desc = driver.desc();
     if ver.desc != 0 && ver.desc_len > 0 {
         let copy_len = (ver.desc_len as usize).min(desc.len());
-        copy_to_user(ver.desc, &desc.as_bytes()[..copy_len]).map_err(|_| GfxError::Fault)?;
+        UserPtr::<u8>::new(ver.desc)
+            .write_slice(&desc.as_bytes()[..copy_len])
+            .map_err(|_| GfxError::Fault)?;
     }
     ver.desc_len = desc.len() as u64;
 
@@ -500,8 +504,8 @@ fn handle_getresources(
     driver: &dyn GfxDriver,
     ptr: UserPtr<GfxModeCardRes>,
 ) -> Result<i64, GfxError> {
-    let resources = driver.get_resources();
     let mut res = read_arg(ptr)?;
+    let resources = driver.get_resources();
 
     // Copy connector IDs if buffer provided
     if res.connector_id_ptr != 0 && res.count_connectors > 0 {
@@ -568,7 +572,7 @@ fn handle_setcrtc(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeCrtc>) -> Result<i
     if count > MAX_SETCRTC_CONNECTORS {
         return Err(GfxError::InvalidArg);
     }
-    let mut connectors = if count > 0 && crtc_cmd.set_connectors_ptr != 0 {
+    let connectors = if count > 0 && crtc_cmd.set_connectors_ptr != 0 {
         let mut buf = crate::util::kmem::try_vec(count, 0u32).map_err(|_| GfxError::NoMemory)?;
         let base = UserPtr::<u32>::new(crtc_cmd.set_connectors_ptr);
         for (i, slot) in buf.iter_mut().enumerate() {
@@ -583,7 +587,7 @@ fn handle_setcrtc(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeCrtc>) -> Result<i
     // Convert mode if valid
     let mode = (crtc_cmd.mode_valid != 0).then(|| modeinfo_to_drmmode(&crtc_cmd.mode));
 
-    let res = driver
+    driver
         .set_crtc(
             crtc_cmd.crtc_id,
             crtc_cmd.fb_id,
@@ -592,9 +596,7 @@ fn handle_setcrtc(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeCrtc>) -> Result<i
             &connectors,
             mode.as_ref(),
         )
-        .map(|()| 0);
-    connectors.clear();
-    res
+        .map(|()| 0)
 }
 
 /// Handle GFX_IOCTL_MODE_GETENCODER

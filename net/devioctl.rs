@@ -227,15 +227,17 @@ pub fn ioctl(net: &NetNamespace, inet: bool, cmd: u32, arg: u64) -> Result<i64, 
             let ifr = UserPtr::<Ifreq>::new(arg).read()?;
             crate::net::ethtool::ioctl::dev_ethtool(net, ifr.name(), ifr.data_ptr())
         }
-        SIOCGIFNAME | SIOCGIFINDEX | SIOCGIFFLAGS | SIOCSIFFLAGS | SIOCGIFMTU | SIOCSIFMTU
-        | SIOCGIFHWADDR | SIOCGIFTXQLEN | SIOCSIFTXQLEN => {
+        SIOCGIFNAME | SIOCGIFINDEX | SIOCGIFFLAGS | SIOCGIFMTU | SIOCGIFHWADDR | SIOCGIFTXQLEN => {
             ioctl_rw::<Ifreq>(arg, |ifr| dev_ifreq(net, cmd, ifr))
         }
-        SIOCGIFADDR | SIOCSIFADDR | SIOCGIFBRDADDR | SIOCSIFBRDADDR | SIOCGIFNETMASK
-        | SIOCSIFNETMASK
-            if inet =>
-        {
+        SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFTXQLEN => {
+            ioctl_write::<Ifreq>(arg, |mut ifr| dev_ifreq(net, cmd, &mut ifr))
+        }
+        SIOCGIFADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK if inet => {
             ioctl_rw::<Ifreq>(arg, |ifr| devinet(net, cmd, ifr))
+        }
+        SIOCSIFADDR | SIOCSIFBRDADDR | SIOCSIFNETMASK if inet => {
+            ioctl_write::<Ifreq>(arg, |mut ifr| devinet(net, cmd, &mut ifr))
         }
         SIOCADDRT | SIOCDELRT if inet => rt_ioctl(net, cmd, arg),
         _ => Err(KernelError::NotTty),
@@ -292,33 +294,35 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
 
 /// SIOCGIFCONF: one `struct ifreq` (label, sockaddr_in) per IPv4 address
 fn ifconf(net: &NetNamespace, arg: u64) -> Result<i64, KernelError> {
-    ioctl_rw::<Ifconf>(arg, |ifc| {
-        let max_slots = if ifc.buf == 0 {
-            usize::MAX
-        } else {
-            ifc.len.max(0) as usize / size_of::<Ifreq>()
-        };
-        let dst = UserPtr::<Ifreq>::new(ifc.buf);
-        let mut count = 0usize;
-        for dev in net.devices() {
-            for ifa in dev.in_dev().ifa_list.snapshot() {
-                if count >= max_slots {
-                    break;
-                }
-                if !dst.is_null() {
-                    let mut r = Ifreq::zeroed();
-                    r.set_name(ifa.label.as_str());
-                    r.set_sin(ifa.local);
-                    dst.offset(count)
-                        .ok_or(KernelError::BadAddress)?
-                        .write(&r)?;
-                }
-                count += 1;
+    let ifc = UserPtr::<Ifconf>::new(arg).read()?;
+    let max_slots = if ifc.buf == 0 {
+        usize::MAX
+    } else {
+        ifc.len.max(0) as usize / size_of::<Ifreq>()
+    };
+    let dst = UserPtr::<Ifreq>::new(ifc.buf);
+    let mut count = 0usize;
+    'outer: for dev in net.devices() {
+        for ifa in dev.in_dev().ifa_list.snapshot() {
+            if count >= max_slots {
+                break 'outer;
             }
+            if !dst.is_null() {
+                let mut r = Ifreq::zeroed();
+                r.set_name(ifa.label.as_str());
+                r.set_sin(ifa.local);
+                dst.offset(count)
+                    .ok_or(KernelError::BadAddress)?
+                    .write(&r)?;
+            }
+            count += 1;
         }
-        ifc.len = (count * size_of::<Ifreq>()) as i32;
-        Ok(())
-    })
+    }
+    let total = count
+        .saturating_mul(size_of::<Ifreq>())
+        .min(i32::MAX as usize) as i32;
+    UserPtr::<i32>::new(arg).write(&total)?;
+    Ok(0)
 }
 
 /// Classful prefix length (Linux inet_abc_len); None for class D
