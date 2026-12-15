@@ -31,7 +31,7 @@ use crate::block::claim::Holder;
 use crate::block::genhd;
 use crate::fs::inode::{Inode, InodeMode, InodeRef, Timespec};
 use crate::mm::filemap::{self, Aops, PAGE_SIZE};
-use crate::uaccess::{copy_to_user, get_user, put_user};
+use crate::uaccess::{UserPtr, ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
 
 use super::buffer::{self, BufferHead};
@@ -513,21 +513,6 @@ impl crate::fs::inode::InodeOps for BdevInodeOps {
 
 static BDEV_INODE_OPS: BdevInodeOps = BdevInodeOps;
 
-fn put_int(arg: u64, v: i32) -> Result<i64, KernelError> {
-    put_user::<i32>(arg, v).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
-}
-
-fn put_u16(arg: u64, v: u16) -> Result<i64, KernelError> {
-    put_user::<u16>(arg, v).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
-}
-
-fn put_u64(arg: u64, v: u64) -> Result<i64, KernelError> {
-    put_user::<u64>(arg, v).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
-}
-
 fn need_admin() -> Result<(), KernelError> {
     if crate::task::capable(crate::task::CAP_SYS_ADMIN) {
         Ok(())
@@ -539,16 +524,18 @@ fn need_admin() -> Result<(), KernelError> {
 /// BLKROSET (Linux blkdev_roset): no driver has a set_read_only hook
 fn roset(b: &BlockDevice, arg: u64) -> Result<i64, KernelError> {
     need_admin()?;
-    let n = get_user::<i32>(arg).map_err(|_| KernelError::BadAddress)?;
-    b.set_ro(n != 0);
-    Ok(0)
+    ioctl_write::<i32>(arg, |n| {
+        b.set_ro(n != 0);
+        Ok(())
+    })
 }
 
 /// HDIO_GETGEO (Linux blkdev_getgeo): the driver's geometry, `start`
 /// the device's first sector unless the driver overrides it; ENOTTY
 /// if the driver has none
 fn getgeo(b: &BlockDevice, arg: u64) -> Result<i64, KernelError> {
-    if arg == 0 {
+    let ptr = UserPtr::new(arg);
+    if ptr.is_null() {
         return Err(KernelError::InvalidArgument);
     }
     let f = b.disk.getgeo.get().ok_or(KernelError::NotTty)?;
@@ -557,7 +544,7 @@ fn getgeo(b: &BlockDevice, arg: u64) -> Result<i64, KernelError> {
         ..HdGeometry::default()
     };
     f(&b.disk, &mut geo)?;
-    copy_to_user(arg, &geo.to_bytes()).map_err(|_| KernelError::BadAddress)?;
+    ptr.write(&geo.to_user())?;
     Ok(0)
 }
 
@@ -565,7 +552,7 @@ fn getgeo(b: &BlockDevice, arg: u64) -> Result<i64, KernelError> {
 /// queue_max_sectors, USHRT_MAX)
 fn sectget(b: &BlockDevice, arg: u64) -> Result<i64, KernelError> {
     let n = b.disk.queue.limits.max_sectors.min(u32::from(u16::MAX));
-    put_u16(arg, n as u16)
+    ioctl_read(arg, || Ok(n as u16))
 }
 
 /// BLKBSZSET (Linux blkdev_bszset): through an O_EXCL file's claim,
@@ -573,10 +560,11 @@ fn sectget(b: &BlockDevice, arg: u64) -> Result<i64, KernelError> {
 /// device: a mounted filesystem, active swap, an O_EXCL file)
 fn bszset(f: &BdevFile, arg: u64) -> Result<i64, KernelError> {
     need_admin()?;
-    if arg == 0 {
+    let ptr = UserPtr::<i32>::new(arg);
+    if ptr.is_null() {
         return Err(KernelError::InvalidArgument);
     }
-    let n = get_user::<i32>(arg).map_err(|_| KernelError::BadAddress)?;
+    let n = ptr.read()?;
     if f.excl {
         return set_blocksize(&f.bdev, f.holder(), n).map(|()| 0);
     }
@@ -595,16 +583,16 @@ fn blkdev_ioctl(f: &BdevFile, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     match cmd {
         ioc::HDIO_GETGEO => getgeo(b, arg),
         ioc::BLKROSET => roset(b, arg),
-        ioc::BLKROGET => put_int(arg, i32::from(b.ro())),
-        ioc::BLKSSZGET => put_int(arg, b.logical_block_size() as i32),
-        ioc::BLKPBSZGET => put_int(arg, b.physical_block_size() as i32),
-        ioc::BLKIOMIN => put_int(arg, b.io_min() as i32),
-        ioc::BLKIOOPT => put_int(arg, b.io_opt() as i32),
-        ioc::BLKALIGNOFF => put_int(arg, b.alignment_offset() as i32),
+        ioc::BLKROGET => ioctl_read(arg, || Ok(i32::from(b.ro()))),
+        ioc::BLKSSZGET => ioctl_read(arg, || Ok(b.logical_block_size() as i32)),
+        ioc::BLKPBSZGET => ioctl_read(arg, || Ok(b.physical_block_size() as i32)),
+        ioc::BLKIOMIN => ioctl_read(arg, || Ok(b.io_min() as i32)),
+        ioc::BLKIOOPT => ioctl_read(arg, || Ok(b.io_opt() as i32)),
+        ioc::BLKALIGNOFF => ioctl_read(arg, || Ok(b.alignment_offset() as i32)),
         ioc::BLKSECTGET => sectget(b, arg),
-        ioc::BLKBSZGET => put_int(arg, b.block_size() as i32),
-        ioc::BLKGETSIZE => put_u64(arg, b.nr_sects()),
-        ioc::BLKGETSIZE64 => put_u64(arg, b.nr_sects() << SECTOR_SHIFT),
+        ioc::BLKBSZGET => ioctl_read(arg, || Ok(b.block_size() as i32)),
+        ioc::BLKGETSIZE => ioctl_read(arg, || Ok(b.nr_sects())),
+        ioc::BLKGETSIZE64 => ioctl_read(arg, || Ok(b.nr_sects() << SECTOR_SHIFT)),
         ioc::BLKBSZSET => bszset(f, arg),
         ioc::BLKRRPART => {
             need_admin()?;

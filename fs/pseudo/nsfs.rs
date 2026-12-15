@@ -60,17 +60,34 @@ fn extensible(cmd: u32, nr: u32) -> Option<usize> {
     (ok && size >= MNT_NS_INFO_SIZE_VER0).then_some(size)
 }
 
+/// Linux `struct mnt_ns_info` (first published version, 16 bytes)
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MntNsInfo {
+    size: u32,
+    nr_mounts: u32,
+    mnt_ns_id: u64,
+}
+crate::pod!(MntNsInfo {
+    size,
+    nr_mounts,
+    mnt_ns_id
+});
+const _: () = assert!(core::mem::size_of::<MntNsInfo>() == MNT_NS_INFO_SIZE_VER0);
+
 /// Copy struct mnt_ns_info for `m` to `to`, the first `usize` bytes the
 /// caller knows of (Linux copy_ns_info_to_user): size, mounts but the
 /// root, id
 fn copy_ns_info(m: &crate::ns::MntNamespace, to: u64, usize: usize) -> Result<(), KernelError> {
+    use crate::util::pod::IntoBytes;
     let size = usize.min(MNT_NS_INFO_SIZE_VER0);
-    let nr = u32::try_from(m.nr_mounts().saturating_sub(1)).unwrap_or(u32::MAX);
-    let mut b = [0u8; MNT_NS_INFO_SIZE_VER0];
-    b[..4].copy_from_slice(&(size as u32).to_ne_bytes());
-    b[4..8].copy_from_slice(&nr.to_ne_bytes());
-    b[8..].copy_from_slice(&m.id().to_ne_bytes());
-    crate::uaccess::copy_to_user(to, &b[..size]).map_err(|_| KernelError::BadAddress)?;
+    let info = MntNsInfo {
+        size: size as u32,
+        nr_mounts: u32::try_from(m.nr_mounts().saturating_sub(1)).unwrap_or(u32::MAX),
+        mnt_ns_id: m.id(),
+    };
+    crate::uaccess::copy_to_user(to, &info.as_bytes()[..size])
+        .map_err(|_| KernelError::BadAddress)?;
     Ok(())
 }
 
@@ -180,9 +197,9 @@ impl FileOps for NsFileOps {
                 let NsRef::User(u) = &ns else {
                     return Err(KernelError::InvalidArgument);
                 };
-                let uid = crate::ns::current_user_ns().from_kuid_munged(u.owner);
-                crate::uaccess::put_user(arg, uid).map_err(|_| KernelError::BadAddress)?;
-                Ok(0)
+                crate::uaccess::ioctl_read(arg, || {
+                    Ok(crate::ns::current_user_ns().from_kuid_munged(u.owner))
+                })
             }
             NS_GET_PID_FROM_PIDNS
             | NS_GET_TGID_FROM_PIDNS
@@ -192,9 +209,7 @@ impl FileOps for NsFileOps {
                 if cmd == NS_GET_MNTNS_ID && !matches!(ns, NsRef::Mnt(_)) {
                     return Err(KernelError::InvalidArgument);
                 }
-                let id = ns.common().ns_id;
-                crate::uaccess::put_user(arg, id).map_err(|_| KernelError::BadAddress)?;
-                Ok(0)
+                crate::uaccess::ioctl_read(arg, || Ok(ns.common().ns_id))
             }
             _ => Err(KernelError::NotTty),
         }

@@ -458,29 +458,28 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KernelResult<i64> {
     // Handle generic ioctls first (work on any fd type)
     match cmd {
         FIONBIO => {
-            // Set/clear non-blocking mode
-            if arg == 0 {
-                return Err(KernelError::BadAddress);
-            }
-            let enable = UserPtr::<i32>::new(arg).read()?;
-            let current_flags = file.get_flags();
-            if enable != 0 {
-                file.set_status_flags(current_flags | crate::fs::flags::O_NONBLOCK);
-            } else {
-                file.set_status_flags(current_flags & !crate::fs::flags::O_NONBLOCK);
-            }
-            return Ok(0);
+            return crate::uaccess::ioctl_write::<i32>(arg, |enable| {
+                let current_flags = file.get_flags();
+                if enable != 0 {
+                    file.set_status_flags(current_flags | crate::fs::flags::O_NONBLOCK);
+                } else {
+                    file.set_status_flags(current_flags & !crate::fs::flags::O_NONBLOCK);
+                }
+                Ok(())
+            });
         }
         // Linux ioctl_fioasync: a change of O_ASYNC goes through
         // ->fasync, ENOTTY without one
         FIOASYNC => {
-            let on = UserPtr::<i32>::new(arg).read()? != 0;
-            let async_now = file.get_flags() & crate::fs::flags::O_ASYNC != 0;
-            if on == async_now {
-                return Ok(0);
-            }
-            file.fasync(fd, on).ok_or(KernelError::NotTty)??;
-            return Ok(0);
+            return crate::uaccess::ioctl_write::<i32>(arg, |enable| {
+                let on = enable != 0;
+                let async_now = file.get_flags() & crate::fs::flags::O_ASYNC != 0;
+                if on == async_now {
+                    return Ok(());
+                }
+                file.fasync(fd, on).ok_or(KernelError::NotTty)??;
+                Ok(())
+            });
         }
         FIOCLEX => {
             // Set close-on-exec flag

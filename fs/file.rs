@@ -1559,8 +1559,7 @@ pub const FIONREAD: u32 = 0x541B;
 /// Answer FIONREAD with `n` as the user's int (Linux put_user to an
 /// `int __user *`, truncating)
 pub fn put_fionread(arg: u64, n: i64) -> Result<i64, KernelError> {
-    crate::uaccess::put_user::<i32>(arg, n as i32).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
+    crate::uaccess::ioctl_read(arg, || Ok(n as i32))
 }
 
 /// The operations of a path-only (O_PATH) file (Linux do_dentry_open's
