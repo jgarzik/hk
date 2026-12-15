@@ -51,8 +51,8 @@ _start:
     /* text_offset: Offset from start of RAM to load image (2MB alignment) */
     .quad   0x100000    /* Load at RAM + 1MB */
 
-    /* image_size: Effective size of kernel image */
-    .quad   0           /* 0 = unknown, let bootloader figure it out */
+    /* image_size: Effective size of kernel image (including BSS) */
+    .quad   __kernel_size
 
     /* flags: Kernel flags */
     .quad   0           /* LE kernel, 4K pages, anywhere placement */
@@ -156,12 +156,20 @@ create_boot_tables:
     str     x2, [x0]
     str     x5, [x1, #8]
 
-    /* TTBR1: L0[0] -> linear L1 (L1[1] = RAM gigabyte) */
+    /* TTBR1: L0[0] -> linear L1 (L1[1..=4] = first 4GB of RAM at RAM_GB,
+     * so a DTB placed past a large initrd is readable before kmap::init) */
     adrp    x0, boot_l0
     adrp    x1, boot_lin_l1
     orr     x2, x1, #DESC_TABLE
     str     x2, [x0]
     str     x5, [x1, #8]
+    add     x5, x5, x4
+    str     x5, [x1, #16]
+    add     x5, x5, x4
+    str     x5, [x1, #24]
+    add     x5, x5, x4
+    str     x5, [x1, #32]
+    orr     x5, x4, x3                  /* restore RAM_GB block for L1_IMAGE */
 
     /* TTBR1: L0[256] -> kernel L1 (image gigabyte, device window) */
     adrp    x1, boot_k_l1

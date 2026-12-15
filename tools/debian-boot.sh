@@ -287,8 +287,10 @@ GRUB
         fi
         QEMU_ARGS+=(-serial "file:$SERIAL_LOG" -serial null "${QEMU_NET[@]}")
     else
-        HK_KERNEL="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
-        [ -f "$HK_KERNEL" ] || nice make build-arm
+        HK_ELF="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
+        HK_KERNEL="$TOP/target/aarch64-unknown-none-softfloat/release/Image"
+        [ -f "$HK_ELF" ] || nice make build-arm
+        aarch64-linux-gnu-objcopy -O binary "$HK_ELF" "$HK_KERNEL"
         QEMU_ARGS=(-nographic -m "$MEM" -smp "$SMP")
         if [ "$(uname -m)" = aarch64 ] && [ -w /dev/kvm ] && [ "${NO_KVM:-0}" != 1 ]; then
             QEMU_ARGS+=(-accel kvm -machine virt,gic-version=host -cpu host)
