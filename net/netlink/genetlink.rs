@@ -32,7 +32,6 @@ pub const GENL_CMD_CAP_DUMP: u32 = 0x04;
 // Controller commands (Linux CTRL_CMD_*)
 const CTRL_CMD_NEWFAMILY: u8 = 1;
 const CTRL_CMD_GETFAMILY: u8 = 3;
-const CTRL_CMD_GETPOLICY: u8 = 10;
 
 // Controller attributes (Linux CTRL_ATTR_*)
 const CTRL_ATTR_FAMILY_ID: u16 = 1;
@@ -105,16 +104,10 @@ pub struct GenlFamily {
     pub dispatch: GenlDispatch,
 }
 
-static CTRL_OPS: &[GenlOp] = &[
-    GenlOp {
-        cmd: CTRL_CMD_GETFAMILY,
-        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
-    },
-    GenlOp {
-        cmd: CTRL_CMD_GETPOLICY,
-        flags: GENL_CMD_CAP_DUMP,
-    },
-];
+static CTRL_OPS: &[GenlOp] = &[GenlOp {
+    cmd: CTRL_CMD_GETFAMILY,
+    flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
+}];
 
 static CTRL_MCGRPS: &[GenlMcastGroup] = &[GenlMcastGroup {
     name: "notify",
@@ -193,9 +186,10 @@ struct CtrlDump {
 
 impl DumpCb for CtrlDump {
     fn fill(&mut self, _sk: &NlSock, buf: &mut Vec<u8>) -> Result<bool, KernelError> {
+        let limit = super::rtnetlink::DUMP_SIZE.saturating_sub(NLMSG_HDRLEN + 4);
         while self.idx < FAMILIES.len() {
             let msg = build_family_msg(FAMILIES[self.idx], NLM_F_MULTI, self.seq, self.pid);
-            if !buf.is_empty() && buf.len() + msg.len() > super::rtnetlink::DUMP_SIZE {
+            if !buf.is_empty() && buf.len() + msg.len() > limit {
                 return Ok(false);
             }
             buf.extend_from_slice(&msg);
@@ -238,7 +232,6 @@ fn ctrl_dispatch(
             sk.queue(kernel_skb(reply, 0));
             Ok(false)
         }
-        CTRL_CMD_GETPOLICY => Err(KernelError::OperationNotSupported),
         _ => Err(KernelError::OperationNotSupported),
     }
 }
@@ -254,25 +247,37 @@ pub fn rcv(sk: &Arc<NlSock>, mut data: &[u8], _explicit: bool, _creds: &Creds) {
             return;
         }
         let msg = &data[..len];
-        if h.flags & NLM_F_REQUEST != 0 && h.ty >= NLMSG_MIN_TYPE {
-            let res = (|| -> Result<bool, KernelError> {
+        let res = if h.flags & NLM_F_REQUEST == 0 || h.ty < NLMSG_MIN_TYPE {
+            Ok(false)
+        } else {
+            (|| -> Result<bool, KernelError> {
                 let fam = family_by_id(h.ty).ok_or(KernelError::NotFound)?;
                 let payload = &msg[NLMSG_HDRLEN..];
                 let gh = GenlHdr::parse(payload).ok_or(KernelError::InvalidArgument)?;
-                if let Some(op) = fam.ops.iter().find(|o| o.cmd == gh.cmd)
-                    && op.flags & GENL_ADMIN_PERM != 0
-                    && !crate::task::capable(crate::task::CAP_NET_ADMIN)
-                {
-                    return Err(KernelError::NotPermitted);
+                if let Some(op) = fam.ops.iter().find(|o| o.cmd == gh.cmd) {
+                    let dump = h.flags & NLM_F_DUMP == NLM_F_DUMP;
+                    let need = if dump {
+                        GENL_CMD_CAP_DUMP
+                    } else {
+                        GENL_CMD_CAP_DO
+                    };
+                    if op.flags & need == 0 {
+                        return Err(KernelError::OperationNotSupported);
+                    }
+                    if op.flags & GENL_ADMIN_PERM != 0
+                        && !crate::task::capable(crate::task::CAP_NET_ADMIN)
+                    {
+                        return Err(KernelError::NotPermitted);
+                    }
                 }
                 (fam.dispatch)(sk, &h, gh, &payload[GENL_HDRLEN..])
-            })();
-            match res {
-                Ok(true) => {}
-                Ok(false) if h.flags & NLM_F_ACK != 0 => ack(sk, &h, msg, 0),
-                Ok(false) => {}
-                Err(e) => ack(sk, &h, msg, -e.errno()),
-            }
+            })()
+        };
+        match res {
+            Ok(true) => {}
+            Ok(false) if h.flags & NLM_F_ACK != 0 => ack(sk, &h, msg, 0),
+            Ok(false) => {}
+            Err(e) => ack(sk, &h, msg, -e.errno()),
         }
         data = &data[align(len).min(data.len())..];
     }

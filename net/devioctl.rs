@@ -202,7 +202,11 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
             if q < 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            dev.store_txqlen(q as u32);
+            let new_q = q as u32;
+            if dev.txqlen() != new_q {
+                dev.store_txqlen(new_q);
+                crate::net::netlink::rtnetlink::notify_link(net, &dev, NlInfo::default());
+            }
         }
         _ => return Err(KernelError::NotTty),
     }

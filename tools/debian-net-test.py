@@ -51,10 +51,12 @@ run_check() {
     local name=$1
     shift
     echo "[L4] $name: $*"
-    local out
-    if ! out=$("$@" 2>&1); then
+    local out rc
+    out=$("$@" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
         echo "$out"
-        fail "$name (exit $?)"
+        fail "$name (exit $rc)"
     fi
     echo "$out"
     LAST_OUT=$out
@@ -124,7 +126,7 @@ echo "$LAST_OUT" | grep -q 'Link detected: yes' || fail "ethtool_lo_no_link"
 
 # 4. Real Debian ss (NETLINK_SOCK_DIAG)
 for args in "-tuln" "-0" "-x" "-s"; do
-    run_check "ss_${args#-}" ss $args
+    run_check "ss_${args#-}" ss "$args"
     echo "$LAST_OUT" | grep -qiE 'cannot open netlink|protocol not supported|rtnetlink answers' \
         && fail "ss_${args#-}_netlink_err"
 done
@@ -410,8 +412,15 @@ def run_net_test(
 
             rc = proc.wait(timeout=5)
             text = buf.decode("utf-8", errors="replace")
-            if "KERNEL PANIC" in text:
-                raise RuntimeError("kernel panic detected in serial log")
+            for bad in (
+                "KERNEL PANIC",
+                "MIGHT_SLEEP:FAIL",
+                "MIGHT_ALLOC:FAIL",
+                "LOCKDEP:FAIL",
+                "SCHED:FAIL",
+            ):
+                if bad in text:
+                    raise RuntimeError(f"{bad} detected in serial log")
             if "HK_DEB_NET_FAIL:" in text:
                 for line in text.splitlines():
                     if "HK_DEB_NET_FAIL:" in line:

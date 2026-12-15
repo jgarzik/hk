@@ -729,7 +729,8 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   `EOPNOTSUPP`): no pause, coalesce, WOL, EEE, FEC, cable test, EEPROM, or
   register dump, and no ethtool multicast notifications.
 - `NETLINK_SOCK_DIAG`: non-dump single-socket `SOCK_DIAG_BY_FAMILY`
-  lookups return `ENOENT`; `AF_INET` bytecode filters
+  lookups are supported for `AF_INET` only (`AF_UNIX`, `AF_PACKET`, and
+  `AF_NETLINK` return `EOPNOTSUPP`); `AF_INET` bytecode filters
   (`INET_DIAG_REQ_BYTECODE`) and extended `INET_DIAG_INFO` (`tcp_info`) /
   `INET_DIAG_CONG` attributes are not emitted; `AF_INET6` returns an empty
   dump.

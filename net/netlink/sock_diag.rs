@@ -10,7 +10,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::attr::{Hdr, NLMSG_HDRLEN, NlBuf, align};
+use super::attr::{Hdr, NLMSG_HDRLEN, NlBuf, align, nlmsg_new};
 use super::rtnetlink::DUMP_SIZE;
 use super::{
     Creds, DumpCb, NLM_F_ACK, NLM_F_DUMP, NLM_F_MULTI, NLM_F_REQUEST, NLMSG_MIN_TYPE, NlSock, ack,
@@ -309,6 +309,10 @@ fn fill_packet(
             nb.msg_cancel(m);
             return Err(err);
         }
+        if let Err(err) = nb.put_u32(PACKET_DIAG_UID, e.uid) {
+            nb.msg_cancel(m);
+            return Err(err);
+        }
     }
     if show & PACKET_SHOW_MEMINFO != 0 {
         let sm = sk_meminfo(e.rmem, e.rcvbuf, e.wmem, e.sndbuf, e.drops);
@@ -316,10 +320,6 @@ fn fill_packet(
             nb.msg_cancel(m);
             return Err(err);
         }
-    }
-    if let Err(err) = nb.put_u32(PACKET_DIAG_UID, e.uid) {
-        nb.msg_cancel(m);
-        return Err(err);
     }
     nb.msg_end(m);
     Ok(())
@@ -379,7 +379,7 @@ impl DumpCb for DiagDump {
                         return true;
                     }
                     let bit = 1u32.checked_shl(u32::from(e.state)).unwrap_or(0);
-                    if states != 0 && states & bit == 0 {
+                    if states & bit == 0 {
                         return true;
                     }
                     if idx < self.skip {
@@ -408,7 +408,7 @@ impl DumpCb for DiagDump {
             DiagKind::Unix { states, show } => {
                 net.unix.walk_diag(|e| {
                     let bit = 1u32.checked_shl(u32::from(e.state)).unwrap_or(0);
-                    if states != 0 && states & bit == 0 {
+                    if states & bit == 0 {
                         return true;
                     }
                     if idx < self.skip {
@@ -487,17 +487,23 @@ fn inet_get_exact(
     let dport = u16::from_be_bytes([id[2], id[3]]);
     let saddr = Ipv4Addr::new(id[4], id[5], id[6], id[7]);
     let daddr = Ipv4Addr::new(id[20], id[21], id[22], id[23]);
+    let idiag_if = u32::from_ne_bytes([id[36], id[37], id[38], id[39]]);
+    let cookie0 = u32::from_ne_bytes([id[40], id[41], id[42], id[43]]);
+    let cookie1 = u32::from_ne_bytes([id[44], id[45], id[46], id[47]]);
+    let check_cookie = cookie0 != u32::MAX || cookie1 != u32::MAX;
 
     let mut found: Option<InetDiagEntry> = None;
     let mut check = |e: InetDiagEntry| -> bool {
         if proto == IPPROTO_RAW && raw_proto != 0 && e.proto != u16::from(raw_proto) {
             return true;
         }
-        if e.sport == sport
-            && e.dport == dport
-            && (saddr == Ipv4Addr::new(0, 0, 0, 0) || e.saddr == saddr)
-            && (daddr == Ipv4Addr::new(0, 0, 0, 0) || e.daddr == daddr)
-        {
+        if idiag_if != 0 && e.bound_if != idiag_if {
+            return true;
+        }
+        if check_cookie && (cookie0 != e.ino || cookie1 != 0) {
+            return true;
+        }
+        if e.sport == sport && e.dport == dport && e.saddr == saddr && e.daddr == daddr {
             found = Some(e);
             return false;
         }
@@ -511,7 +517,7 @@ fn inet_get_exact(
         _ => return Err(KernelError::NotFound),
     }
     let e = found.ok_or(KernelError::NotFound)?;
-    let mut buf = Vec::with_capacity(256);
+    let mut buf = nlmsg_new(256)?;
     let mut nb = NlBuf::new(&mut buf, 256);
     fill_inet(&mut nb, &e, ext, h.ty, 0, h.seq, sk.portid())?;
     sk.queue(kernel_skb(buf, 0));
@@ -552,6 +558,12 @@ fn dispatch(sk: &Arc<NlSock>, h: &Hdr, payload: &[u8]) -> Result<bool, KernelErr
         SOCK_DESTROY => {
             if payload.len() < 2 || payload[0] >= AF_MAX {
                 return Err(KernelError::InvalidArgument);
+            }
+            if !matches!(
+                payload[0],
+                AF_INET | AF_INET6 | AF_UNIX | AF_PACKET | AF_NETLINK
+            ) {
+                return Err(KernelError::NotFound);
             }
             if !crate::task::capable(crate::task::CAP_NET_ADMIN) {
                 return Err(KernelError::NotPermitted);
@@ -671,13 +683,16 @@ pub fn rcv(sk: &Arc<NlSock>, mut data: &[u8], _explicit: bool, _creds: &Creds) {
             return;
         }
         let msg = &data[..len];
-        if h.flags & NLM_F_REQUEST != 0 && h.ty >= NLMSG_MIN_TYPE {
-            match dispatch(sk, &h, &msg[NLMSG_HDRLEN..]) {
-                Ok(true) => {}
-                Ok(false) if h.flags & NLM_F_ACK != 0 => ack(sk, &h, msg, 0),
-                Ok(false) => {}
-                Err(e) => ack(sk, &h, msg, -e.errno()),
-            }
+        let res = if h.flags & NLM_F_REQUEST == 0 || h.ty < NLMSG_MIN_TYPE {
+            Ok(false)
+        } else {
+            dispatch(sk, &h, &msg[NLMSG_HDRLEN..])
+        };
+        match res {
+            Ok(true) => {}
+            Ok(false) if h.flags & NLM_F_ACK != 0 => ack(sk, &h, msg, 0),
+            Ok(false) => {}
+            Err(e) => ack(sk, &h, msg, -e.errno()),
         }
         data = &data[align(len).min(data.len())..];
     }

@@ -379,6 +379,11 @@ pub(crate) fn walk_diag(
         } else {
             s.snap.rcvq.load(Ordering::Acquire)
         };
+        let wq = if state == TcpState::Listen {
+            s.queue.lock().as_ref().map_or(0, |a| a.backlog)
+        } else {
+            sndq as u32
+        };
         let when = if v.tr == 0 {
             0
         } else {
@@ -393,9 +398,9 @@ pub(crate) fn walk_diag(
             saddr: a.rcv_saddr,
             daddr: a.daddr,
             bound_if: s.sk.bound_dev_if(),
-            expires: ticks(when) as u32,
+            expires: when.min(u64::from(u32::MAX)) as u32,
             rqueue: rxq as u32,
-            wqueue: sndq as u32,
+            wqueue: wq,
             uid: s.sk.cred.euid,
             ino: s.sk.ino.load(Ordering::Relaxed) as u32,
             rmem: rxq as u32,
@@ -424,7 +429,7 @@ pub(crate) fn walk_diag(
             saddr: t.laddr,
             daddr: t.raddr,
             bound_if: 0,
-            expires: ticks(tw.left(now)) as u32,
+            expires: tw.left(now).min(u64::from(u32::MAX)) as u32,
             rqueue: 0,
             wqueue: 0,
             uid: 0,

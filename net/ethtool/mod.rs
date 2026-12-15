@@ -47,6 +47,7 @@ pub const ETH_GSTRING_LEN: usize = 32;
 /// String set IDs (Linux `enum ethtool_stringset`)
 pub const ETH_SS_STATS: u32 = 1;
 pub const ETH_SS_FEATURES: u32 = 4;
+pub const ETH_SS_LINK_MODES: u32 = 9;
 
 /// Ring buffer sizing reported by a NIC driver (Linux `ethtool_ringparam`)
 #[derive(Clone, Copy, Debug)]
@@ -118,15 +119,27 @@ impl Default for EthtoolInfo {
     }
 }
 
-/// Standard feature names for `ETH_SS_FEATURES` (minimal subset matching Linux
-/// `netdev_features_strings`; all currently inactive on hk's software datapath)
+/// Standard feature names for `ETH_SS_FEATURES` (Linux `netdev_features_strings`;
+/// all currently inactive on hk's software datapath)
 pub const FEATURE_NAMES: &[&str] = &[
-    "tx-checksumming",
-    "rx-checksumming",
-    "scatter-gather",
-    "tcp-segmentation-offload",
-    "generic-segmentation-offload",
-    "generic-receive-offload",
+    "tx-scatter-gather",
+    "tx-checksum-ipv4",
+    "rx-checksum",
+    "tx-generic-segmentation",
+    "rx-gro",
+    "tx-tcp-segmentation",
+];
+
+/// Link mode names for indices 0..8 (`ETH_SS_LINK_MODES`, Linux `link_mode_names`)
+pub const LINK_MODE_NAMES: &[&str] = &[
+    "10baseT/Half",
+    "10baseT/Full",
+    "100baseT/Half",
+    "100baseT/Full",
+    "1000baseT/Half",
+    "1000baseT/Full",
+    "Autoneg",
+    "TP",
 ];
 
 /// Standard statistics names for `ETH_SS_STATS` when a driver exposes ethtool

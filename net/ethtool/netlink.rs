@@ -11,9 +11,10 @@ use alloc::vec::Vec;
 
 use crate::net::device::NetDevice;
 use crate::net::ethtool::{
-    ETH_SS_FEATURES, ETH_SS_STATS, FEATURE_NAMES, STAT_NAMES, XCVR_INTERNAL, link_mode, stats_count,
+    ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_STATS, FEATURE_NAMES, LINK_MODE_NAMES, STAT_NAMES,
+    XCVR_INTERNAL, link_mode, stats_count,
 };
-use crate::net::netlink::attr::{Attrs, Hdr, Msg, NLA_F_NESTED};
+use crate::net::netlink::attr::{Attrs, Hdr, Msg, NLA_F_NESTED, NLA_HDRLEN, NLMSG_HDRLEN, align};
 use crate::net::netlink::genetlink::{
     GENL_ADMIN_PERM, GENL_CMD_CAP_DO, GENL_CMD_CAP_DUMP, GENL_ID_ETHTOOL, GenlFamily, GenlHdr,
     GenlMcastGroup, GenlOp,
@@ -128,20 +129,6 @@ const ETHTOOL_A_CHANNELS_TX_COUNT: u16 = 7;
 const ETHTOOL_A_CHANNELS_OTHER_COUNT: u16 = 8;
 const ETHTOOL_A_CHANNELS_COMBINED_COUNT: u16 = 9;
 
-const ETH_SS_LINK_MODES: u32 = 9;
-
-/// Link mode names for indices 0..8 used in verbose bitsets and STRSET_GET
-const LINK_MODE_NAMES: &[&str] = &[
-    "10baseT/Half",
-    "10baseT/Full",
-    "100baseT/Half",
-    "100baseT/Full",
-    "1000baseT/Half",
-    "1000baseT/Full",
-    "Autoneg",
-    "TP",
-];
-
 static ETHTOOL_OPS: &[GenlOp] = &[
     GenlOp {
         cmd: ETHTOOL_MSG_STRSET_GET,
@@ -217,13 +204,13 @@ pub static ETHTOOL_FAMILY: GenlFamily = GenlFamily {
     dispatch,
 };
 
-struct ReqHdr {
+struct ReqHdr<'a> {
     dev_index: Option<u32>,
-    dev_name: Option<alloc::string::String>,
+    dev_name: Option<&'a str>,
     flags: u32,
 }
 
-fn parse_req_hdr(attrs: &Attrs<'_>, hdr_attr: u16) -> Result<ReqHdr, KernelError> {
+fn parse_req_hdr<'a>(attrs: &Attrs<'a>, hdr_attr: u16) -> Result<ReqHdr<'a>, KernelError> {
     let Some(raw) = attrs.get(hdr_attr) else {
         return Ok(ReqHdr {
             dev_index: None,
@@ -233,9 +220,7 @@ fn parse_req_hdr(attrs: &Attrs<'_>, hdr_attr: u16) -> Result<ReqHdr, KernelError
     };
     let h = Attrs::parse(raw, ETHTOOL_A_HEADER_MAX)?;
     let dev_index = h.u32(ETHTOOL_A_HEADER_DEV_INDEX)?;
-    let dev_name = h
-        .str(ETHTOOL_A_HEADER_DEV_NAME, 16)?
-        .map(alloc::string::String::from);
+    let dev_name = h.str(ETHTOOL_A_HEADER_DEV_NAME, 16)?;
     let flags = h.u32(ETHTOOL_A_HEADER_FLAGS)?.unwrap_or(0);
     Ok(ReqHdr {
         dev_index,
@@ -244,17 +229,46 @@ fn parse_req_hdr(attrs: &Attrs<'_>, hdr_attr: u16) -> Result<ReqHdr, KernelError
     })
 }
 
-fn resolve_dev(sk: &NlSock, rh: &ReqHdr) -> Result<Arc<NetDevice>, KernelError> {
+/// Parse optional `ETHTOOL_A_STRSET_STRINGSETS` filter into a bitmask of
+/// requested string set IDs (`None` = return all sets).
+fn parse_strset_filter(attrs: &Attrs<'_>) -> Result<Option<u64>, KernelError> {
+    let Some(mut raw) = attrs.get(ETHTOOL_A_STRSET_STRINGSETS) else {
+        return Ok(None);
+    };
+    const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
+    let mut mask = 0u64;
+    let mut any = false;
+    while raw.len() >= NLA_HDRLEN {
+        let len = u16::from_ne_bytes([raw[0], raw[1]]) as usize;
+        let ty = u16::from_ne_bytes([raw[2], raw[3]]) & NLA_TYPE_MASK;
+        if len < NLA_HDRLEN || len > raw.len() {
+            return Err(KernelError::InvalidArgument);
+        }
+        if ty == ETHTOOL_A_STRINGSETS_STRINGSET {
+            let ss = Attrs::parse(&raw[NLA_HDRLEN..len], 4)?;
+            if let Some(id) = ss.u32(ETHTOOL_A_STRINGSET_ID)? {
+                any = true;
+                if id < 64 {
+                    mask |= 1u64 << id;
+                }
+            }
+        }
+        raw = &raw[align(len).min(raw.len())..];
+    }
+    Ok(any.then_some(mask))
+}
+
+fn resolve_dev(sk: &NlSock, rh: &ReqHdr<'_>) -> Result<Arc<NetDevice>, KernelError> {
     let net = sk.net();
     if let Some(idx) = rh.dev_index {
         let dev = net.dev_get_by_index(idx).ok_or(KernelError::NoDevice)?;
-        if let Some(ref name) = rh.dev_name
-            && dev.name() != name.as_str()
+        if let Some(name) = rh.dev_name
+            && dev.name() != name
         {
             return Err(KernelError::NoDevice);
         }
         Ok(dev)
-    } else if let Some(ref name) = rh.dev_name {
+    } else if let Some(name) = rh.dev_name {
         net.get_device(name).ok_or(KernelError::NoDevice)
     } else {
         Err(KernelError::InvalidArgument)
@@ -268,12 +282,19 @@ fn put_reply_hdr(m: &mut Msg, attr_id: u16, dev: &NetDevice) {
     let _ = m.nest_end(n);
 }
 
+fn bit_in(words: &[u32], idx: u32) -> bool {
+    let w = (idx / 32) as usize;
+    let b = idx % 32;
+    words.get(w).is_some_and(|v| (*v & (1u32 << b)) != 0)
+}
+
 /// Encode an `ETHTOOL_A_BITSET_*` nested attribute (compact or verbose)
-fn put_bitset32(
+/// supporting arbitrary word counts (>32 bits).
+fn put_bitset(
     m: &mut Msg,
     attr_id: u16,
-    val: u32,
-    mask: Option<u32>,
+    vals: &[u32],
+    mask: Option<&[u32]>,
     nbits: u32,
     names: &[&str],
     compact: bool,
@@ -285,20 +306,30 @@ fn put_bitset32(
     m.u32(ETHTOOL_A_BITSET_SIZE, nbits);
     if compact {
         let nwords = (nbits as usize).div_ceil(32).max(1);
-        let mut vb = [0u8; 16];
+        let mut vb = [0u8; 32];
         let byte_len = (nwords * 4).min(vb.len());
-        vb[0..4].copy_from_slice(&val.to_ne_bytes());
+        for (i, w) in vals.iter().enumerate() {
+            let off = i * 4;
+            if off + 4 <= byte_len {
+                vb[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+            }
+        }
         m.attr(ETHTOOL_A_BITSET_VALUE, &vb[..byte_len]);
         if let Some(mk) = mask {
-            let mut mb = [0u8; 16];
-            mb[0..4].copy_from_slice(&mk.to_ne_bytes());
+            let mut mb = [0u8; 32];
+            for (i, w) in mk.iter().enumerate() {
+                let off = i * 4;
+                if off + 4 <= byte_len {
+                    mb[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+                }
+            }
             m.attr(ETHTOOL_A_BITSET_MASK, &mb[..byte_len]);
         }
     } else {
         let bits = m.nest_start(ETHTOOL_A_BITSET_BITS | NLA_F_NESTED);
-        let iter_mask = mask.unwrap_or(val);
-        for i in 0..nbits.min(32) {
-            if iter_mask & (1u32 << i) == 0 {
+        let iter_words = mask.unwrap_or(vals);
+        for i in 0..nbits {
+            if !bit_in(iter_words, i) {
                 continue;
             }
             let b = m.nest_start(ETHTOOL_A_BITSET_BITS_BIT | NLA_F_NESTED);
@@ -306,7 +337,7 @@ fn put_bitset32(
             if let Some(name) = names.get(i as usize) {
                 m.str(ETHTOOL_A_BITSET_BIT_NAME, name);
             }
-            if mask.is_some() && (val & (1u32 << i)) != 0 {
+            if mask.is_some() && bit_in(vals, i) {
                 m.attr(ETHTOOL_A_BITSET_BIT_VALUE, &[]);
             }
             let _ = m.nest_end(b);
@@ -316,18 +347,45 @@ fn put_bitset32(
     let _ = m.nest_end(nest);
 }
 
-fn fill_for_dev(
+fn put_stringset(m: &mut Msg, id: u32, names: &[&str], counts_only: bool) {
+    let ss = m.nest_start(ETHTOOL_A_STRINGSETS_STRINGSET | NLA_F_NESTED);
+    m.u32(ETHTOOL_A_STRINGSET_ID, id);
+    m.u32(ETHTOOL_A_STRINGSET_COUNT, names.len() as u32);
+    if !counts_only {
+        let sl = m.nest_start(ETHTOOL_A_STRINGSET_STRINGS | NLA_F_NESTED);
+        for (i, s) in names.iter().enumerate() {
+            let st = m.nest_start(ETHTOOL_A_STRINGS_STRING | NLA_F_NESTED);
+            m.u32(ETHTOOL_A_STRING_INDEX, i as u32);
+            m.str(ETHTOOL_A_STRING_VALUE, s);
+            let _ = m.nest_end(st);
+        }
+        let _ = m.nest_end(sl);
+    }
+    let _ = m.nest_end(ss);
+}
+
+fn want_sset(filter: Option<u64>, id: u32) -> bool {
+    filter.is_none_or(|mask| id < 64 && (mask & (1u64 << id)) != 0)
+}
+
+#[derive(Clone, Copy)]
+struct EthReq {
     cmd: u8,
+    flags: u32,
+    counts_only: bool,
+    strset_filter: Option<u64>,
+}
+
+fn fill_for_dev(
+    req: EthReq,
     dev: &NetDevice,
-    req_flags: u32,
     nl_flags: u16,
     seq: u32,
     pid: u32,
-    counts_only: bool,
 ) -> Result<Vec<u8>, KernelError> {
-    let compact = req_flags & ETHTOOL_FLAG_COMPACT_BITSETS != 0;
+    let compact = req.flags & ETHTOOL_FLAG_COMPACT_BITSETS != 0;
     let info = dev.ethtool_info();
-    let reply_cmd = match cmd {
+    let reply_cmd = match req.cmd {
         ETHTOOL_MSG_STRSET_GET => ETHTOOL_MSG_STRSET_GET_REPLY,
         ETHTOOL_MSG_LINKINFO_GET => {
             if !info.has_link_settings {
@@ -342,7 +400,12 @@ fn fill_for_dev(
             ETHTOOL_MSG_LINKMODES_GET_REPLY
         }
         ETHTOOL_MSG_LINKSTATE_GET => ETHTOOL_MSG_LINKSTATE_GET_REPLY,
-        ETHTOOL_MSG_DEBUG_GET => ETHTOOL_MSG_DEBUG_GET_REPLY,
+        ETHTOOL_MSG_DEBUG_GET => {
+            if info.driver.is_none() {
+                return Err(KernelError::OperationNotSupported);
+            }
+            ETHTOOL_MSG_DEBUG_GET_REPLY
+        }
         ETHTOOL_MSG_FEATURES_GET => ETHTOOL_MSG_FEATURES_GET_REPLY,
         ETHTOOL_MSG_RINGS_GET => {
             if info.ring.is_none() {
@@ -369,30 +432,18 @@ fn fill_for_dev(
         .to_bytes(),
     );
 
-    match cmd {
+    match req.cmd {
         ETHTOOL_MSG_STRSET_GET => {
             put_reply_hdr(&mut m, ETHTOOL_A_STRSET_HEADER, dev);
             let sets = m.nest_start(ETHTOOL_A_STRSET_STRINGSETS | NLA_F_NESTED);
-            let put_set = |m: &mut Msg, id: u32, names: &[&str]| {
-                let ss = m.nest_start(ETHTOOL_A_STRINGSETS_STRINGSET | NLA_F_NESTED);
-                m.u32(ETHTOOL_A_STRINGSET_ID, id);
-                m.u32(ETHTOOL_A_STRINGSET_COUNT, names.len() as u32);
-                if !counts_only {
-                    let sl = m.nest_start(ETHTOOL_A_STRINGSET_STRINGS | NLA_F_NESTED);
-                    for (i, s) in names.iter().enumerate() {
-                        let st = m.nest_start(ETHTOOL_A_STRINGS_STRING | NLA_F_NESTED);
-                        m.u32(ETHTOOL_A_STRING_INDEX, i as u32);
-                        m.str(ETHTOOL_A_STRING_VALUE, s);
-                        let _ = m.nest_end(st);
-                    }
-                    let _ = m.nest_end(sl);
-                }
-                let _ = m.nest_end(ss);
-            };
-            put_set(&mut m, ETH_SS_FEATURES, FEATURE_NAMES);
-            put_set(&mut m, ETH_SS_LINK_MODES, LINK_MODE_NAMES);
-            if stats_count(dev) > 0 {
-                put_set(&mut m, ETH_SS_STATS, STAT_NAMES);
+            if want_sset(req.strset_filter, ETH_SS_FEATURES) {
+                put_stringset(&mut m, ETH_SS_FEATURES, FEATURE_NAMES, req.counts_only);
+            }
+            if want_sset(req.strset_filter, ETH_SS_LINK_MODES) {
+                put_stringset(&mut m, ETH_SS_LINK_MODES, LINK_MODE_NAMES, req.counts_only);
+            }
+            if stats_count(dev) > 0 && want_sset(req.strset_filter, ETH_SS_STATS) {
+                put_stringset(&mut m, ETH_SS_STATS, STAT_NAMES, req.counts_only);
             }
             let _ = m.nest_end(sets);
         }
@@ -407,11 +458,13 @@ fn fill_for_dev(
         ETHTOOL_MSG_LINKMODES_GET => {
             put_reply_hdr(&mut m, ETHTOOL_A_LINKMODES_HEADER, dev);
             m.u8(ETHTOOL_A_LINKMODES_AUTONEG, info.autoneg);
-            put_bitset32(
+            let adv = [info.advertising];
+            let sup = [info.supported];
+            put_bitset(
                 &mut m,
                 ETHTOOL_A_LINKMODES_OURS,
-                info.advertising,
-                Some(info.supported),
+                &adv,
+                Some(&sup),
                 (link_mode::NWORDS * 32) as u32,
                 LINK_MODE_NAMES,
                 compact,
@@ -425,47 +478,60 @@ fn fill_for_dev(
         }
         ETHTOOL_MSG_DEBUG_GET => {
             put_reply_hdr(&mut m, ETHTOOL_A_DEBUG_HEADER, dev);
-            put_bitset32(&mut m, ETHTOOL_A_DEBUG_MSGMASK, 0, None, 16, &[], compact);
+            put_bitset(
+                &mut m,
+                ETHTOOL_A_DEBUG_MSGMASK,
+                &[0],
+                None,
+                16,
+                &[],
+                compact,
+            );
         }
         ETHTOOL_MSG_FEATURES_GET => {
             put_reply_hdr(&mut m, ETHTOOL_A_FEATURES_HEADER, dev);
             let nbits = FEATURE_NAMES.len() as u32;
-            let nochange = if nbits >= 32 {
-                u32::MAX
-            } else {
-                (1u32 << nbits) - 1
-            };
-            put_bitset32(
+            let nwords = FEATURE_NAMES.len().div_ceil(32).min(8);
+            let mut nochange = [0u32; 8];
+            for (blk, slot) in nochange[..nwords].iter_mut().enumerate() {
+                let rem = FEATURE_NAMES.len().saturating_sub(blk * 32);
+                *slot = if rem >= 32 {
+                    u32::MAX
+                } else {
+                    (1u32 << rem) - 1
+                };
+            }
+            put_bitset(
                 &mut m,
                 ETHTOOL_A_FEATURES_HW,
-                0,
+                &[],
                 None,
                 nbits,
                 FEATURE_NAMES,
                 compact,
             );
-            put_bitset32(
+            put_bitset(
                 &mut m,
                 ETHTOOL_A_FEATURES_WANTED,
-                0,
+                &[],
                 None,
                 nbits,
                 FEATURE_NAMES,
                 compact,
             );
-            put_bitset32(
+            put_bitset(
                 &mut m,
                 ETHTOOL_A_FEATURES_ACTIVE,
-                0,
+                &[],
                 None,
                 nbits,
                 FEATURE_NAMES,
                 compact,
             );
-            put_bitset32(
+            put_bitset(
                 &mut m,
                 ETHTOOL_A_FEATURES_NOCHANGE,
-                nochange,
+                &nochange[..nwords],
                 None,
                 nbits,
                 FEATURE_NAMES,
@@ -499,30 +565,24 @@ fn fill_for_dev(
 }
 
 struct EthDump {
-    cmd: u8,
-    req_flags: u32,
-    counts_only: bool,
-    idx: usize,
+    req: EthReq,
+    last_ifindex: u32,
     seq: u32,
     pid: u32,
 }
 
 impl DumpCb for EthDump {
     fn fill(&mut self, sk: &NlSock, buf: &mut Vec<u8>) -> Result<bool, KernelError> {
+        let limit = DUMP_SIZE.saturating_sub(NLMSG_HDRLEN + 4);
         let devs = sk.net().devices();
-        while self.idx < devs.len() {
-            let dev = &devs[self.idx];
-            match fill_for_dev(
-                self.cmd,
-                dev,
-                self.req_flags,
-                NLM_F_MULTI,
-                self.seq,
-                self.pid,
-                self.counts_only,
-            ) {
+        for dev in &devs {
+            let idx = dev.ifindex();
+            if idx <= self.last_ifindex {
+                continue;
+            }
+            match fill_for_dev(self.req, dev, NLM_F_MULTI, self.seq, self.pid) {
                 Ok(msg) => {
-                    if !buf.is_empty() && buf.len() + msg.len() > DUMP_SIZE {
+                    if !buf.is_empty() && buf.len() + msg.len() > limit {
                         return Ok(false);
                     }
                     buf.extend_from_slice(&msg);
@@ -530,7 +590,7 @@ impl DumpCb for EthDump {
                 Err(KernelError::OperationNotSupported) => {}
                 Err(e) => return Err(e),
             }
-            self.idx += 1;
+            self.last_ifindex = idx;
         }
         Ok(true)
     }
@@ -545,6 +605,17 @@ fn dispatch(
     let attrs = Attrs::parse(attr_bytes, 20)?;
     let rh = parse_req_hdr(&attrs, 1)?;
     let counts_only = gh.cmd == ETHTOOL_MSG_STRSET_GET && attrs.has(ETHTOOL_A_STRSET_COUNTS_ONLY);
+    let strset_filter = if gh.cmd == ETHTOOL_MSG_STRSET_GET {
+        parse_strset_filter(&attrs)?
+    } else {
+        None
+    };
+    let req = EthReq {
+        cmd: gh.cmd,
+        flags: rh.flags,
+        counts_only,
+        strset_filter,
+    };
 
     match gh.cmd {
         ETHTOOL_MSG_STRSET_GET
@@ -556,11 +627,12 @@ fn dispatch(
         | ETHTOOL_MSG_RINGS_GET
         | ETHTOOL_MSG_CHANNELS_GET => {
             if h.flags & NLM_F_DUMP == NLM_F_DUMP {
+                if rh.dev_index.is_some() || rh.dev_name.is_some() {
+                    return Err(KernelError::InvalidArgument);
+                }
                 let cb: Box<dyn DumpCb> = try_box(EthDump {
-                    cmd: gh.cmd,
-                    req_flags: rh.flags,
-                    counts_only,
-                    idx: 0,
+                    req,
+                    last_ifindex: 0,
                     seq: h.seq,
                     pid: sk.portid(),
                 })?;
@@ -582,27 +654,16 @@ fn dispatch(
                     (ETH_SS_FEATURES, FEATURE_NAMES),
                     (ETH_SS_LINK_MODES, LINK_MODE_NAMES),
                 ] {
-                    let ss = m.nest_start(ETHTOOL_A_STRINGSETS_STRINGSET | NLA_F_NESTED);
-                    m.u32(ETHTOOL_A_STRINGSET_ID, id);
-                    m.u32(ETHTOOL_A_STRINGSET_COUNT, names.len() as u32);
-                    if !counts_only {
-                        let sl = m.nest_start(ETHTOOL_A_STRINGSET_STRINGS | NLA_F_NESTED);
-                        for (i, s) in names.iter().enumerate() {
-                            let st = m.nest_start(ETHTOOL_A_STRINGS_STRING | NLA_F_NESTED);
-                            m.u32(ETHTOOL_A_STRING_INDEX, i as u32);
-                            m.str(ETHTOOL_A_STRING_VALUE, s);
-                            let _ = m.nest_end(st);
-                        }
-                        let _ = m.nest_end(sl);
+                    if want_sset(strset_filter, id) {
+                        put_stringset(&mut m, id, names, counts_only);
                     }
-                    let _ = m.nest_end(ss);
                 }
                 let _ = m.nest_end(sets);
                 sk.queue(kernel_skb(m.finish(), 0));
                 return Ok(false);
             }
             let dev = resolve_dev(sk, &rh)?;
-            let reply = fill_for_dev(gh.cmd, &dev, rh.flags, 0, h.seq, sk.portid(), counts_only)?;
+            let reply = fill_for_dev(req, &dev, 0, h.seq, sk.portid())?;
             sk.queue(kernel_skb(reply, 0));
             Ok(false)
         }

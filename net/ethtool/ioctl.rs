@@ -1,12 +1,10 @@
 //! `SIOCETHTOOL` ioctl dispatch (Linux net/ethtool/ioctl.c)
 
-use alloc::vec::Vec;
-
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::ethtool::{
-    ETH_GSTRING_LEN, ETH_SS_FEATURES, ETH_SS_STATS, FEATURE_NAMES, STAT_NAMES, XCVR_INTERNAL,
-    link_mode, stat_values, stats_count,
+    ETH_GSTRING_LEN, ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_STATS, FEATURE_NAMES,
+    LINK_MODE_NAMES, STAT_NAMES, XCVR_INTERNAL, link_mode, stat_values, stats_count,
 };
 use crate::net::rtnl;
 use crate::uaccess::{copy_from_user, copy_to_user};
@@ -18,7 +16,9 @@ pub const ETHTOOL_SSET: u32 = 0x0000_0002;
 pub const ETHTOOL_GDRVINFO: u32 = 0x0000_0003;
 pub const ETHTOOL_GMSGLVL: u32 = 0x0000_0007;
 pub const ETHTOOL_GLINK: u32 = 0x0000_000a;
+pub const ETHTOOL_GCOALESCE: u32 = 0x0000_000e;
 pub const ETHTOOL_GRINGPARAM: u32 = 0x0000_0010;
+pub const ETHTOOL_GPAUSEPARAM: u32 = 0x0000_0012;
 pub const ETHTOOL_GRXCSUM: u32 = 0x0000_0014;
 pub const ETHTOOL_GTXCSUM: u32 = 0x0000_0016;
 pub const ETHTOOL_GSG: u32 = 0x0000_0018;
@@ -26,15 +26,30 @@ pub const ETHTOOL_GSTRINGS: u32 = 0x0000_001b;
 pub const ETHTOOL_GSTATS: u32 = 0x0000_001d;
 pub const ETHTOOL_GTSO: u32 = 0x0000_001e;
 pub const ETHTOOL_GPERMADDR: u32 = 0x0000_0020;
+pub const ETHTOOL_GUFO: u32 = 0x0000_0021;
 pub const ETHTOOL_GGSO: u32 = 0x0000_0023;
 pub const ETHTOOL_GFLAGS: u32 = 0x0000_0025;
+pub const ETHTOOL_GPFLAGS: u32 = 0x0000_0027;
+pub const ETHTOOL_GRXFH: u32 = 0x0000_0029;
 pub const ETHTOOL_GGRO: u32 = 0x0000_002b;
+pub const ETHTOOL_GRXRINGS: u32 = 0x0000_002d;
+pub const ETHTOOL_GRXCLSRLCNT: u32 = 0x0000_002e;
+pub const ETHTOOL_GRXCLSRULE: u32 = 0x0000_002f;
+pub const ETHTOOL_GRXCLSRLALL: u32 = 0x0000_0030;
 pub const ETHTOOL_GSSET_INFO: u32 = 0x0000_0037;
+pub const ETHTOOL_GRXFHINDIR: u32 = 0x0000_0038;
 pub const ETHTOOL_GFEATURES: u32 = 0x0000_003a;
 pub const ETHTOOL_SFEATURES: u32 = 0x0000_003b;
 pub const ETHTOOL_GCHANNELS: u32 = 0x0000_003c;
+pub const ETHTOOL_GET_TS_INFO: u32 = 0x0000_0041;
+pub const ETHTOOL_GEEE: u32 = 0x0000_0044;
+pub const ETHTOOL_GRSSH: u32 = 0x0000_0046;
+pub const ETHTOOL_GTUNABLE: u32 = 0x0000_0048;
+pub const ETHTOOL_GPHYSTATS: u32 = 0x0000_004a;
 pub const ETHTOOL_GLINKSETTINGS: u32 = 0x0000_004c;
 pub const ETHTOOL_SLINKSETTINGS: u32 = 0x0000_004d;
+pub const ETHTOOL_PHY_GTUNABLE: u32 = 0x0000_004e;
+pub const ETHTOOL_GFECPARAM: u32 = 0x0000_0050;
 
 /// Commands that read device/driver state without requiring `CAP_NET_ADMIN`
 /// (Linux `dev_ethtool` permission allowlist)
@@ -45,21 +60,38 @@ fn is_unprivileged_cmd(cmd: u32) -> bool {
             | ETHTOOL_GDRVINFO
             | ETHTOOL_GMSGLVL
             | ETHTOOL_GLINK
+            | ETHTOOL_GCOALESCE
             | ETHTOOL_GRINGPARAM
+            | ETHTOOL_GPAUSEPARAM
             | ETHTOOL_GRXCSUM
             | ETHTOOL_GTXCSUM
             | ETHTOOL_GSG
+            | ETHTOOL_GSSET_INFO
             | ETHTOOL_GSTRINGS
             | ETHTOOL_GSTATS
+            | ETHTOOL_GPHYSTATS
             | ETHTOOL_GTSO
             | ETHTOOL_GPERMADDR
+            | ETHTOOL_GUFO
             | ETHTOOL_GGSO
-            | ETHTOOL_GFLAGS
             | ETHTOOL_GGRO
-            | ETHTOOL_GSSET_INFO
+            | ETHTOOL_GFLAGS
+            | ETHTOOL_GPFLAGS
+            | ETHTOOL_GRXFH
+            | ETHTOOL_GRXRINGS
+            | ETHTOOL_GRXCLSRLCNT
+            | ETHTOOL_GRXCLSRULE
+            | ETHTOOL_GRXCLSRLALL
+            | ETHTOOL_GRXFHINDIR
+            | ETHTOOL_GRSSH
             | ETHTOOL_GFEATURES
             | ETHTOOL_GCHANNELS
+            | ETHTOOL_GET_TS_INFO
+            | ETHTOOL_GEEE
+            | ETHTOOL_GTUNABLE
+            | ETHTOOL_PHY_GTUNABLE
             | ETHTOOL_GLINKSETTINGS
+            | ETHTOOL_GFECPARAM
     )
 }
 
@@ -87,16 +119,11 @@ fn write_value(useraddr: u64, cmd: u32, data: u32) -> Result<i64, KernelError> {
 pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<i64, KernelError> {
     let ethcmd = read_u32(useraddr)?;
     let unpriv = is_unprivileged_cmd(ethcmd);
+    let _rtnl = (!unpriv).then(rtnl::lock);
+    let dev = net.get_device(dev_name).ok_or(KernelError::NoDevice)?;
     if !unpriv && !crate::task::capable(crate::task::CAP_NET_ADMIN) {
         return Err(KernelError::NotPermitted);
     }
-
-    let dev = if unpriv {
-        net.get_device(dev_name).ok_or(KernelError::NoDevice)?
-    } else {
-        let _rtnl = rtnl::lock();
-        net.get_device(dev_name).ok_or(KernelError::NoDevice)?
-    };
 
     match ethcmd {
         ETHTOOL_GLINK => write_value(useraddr, ETHTOOL_GLINK, u32::from(dev.carrier_ok())),
@@ -110,8 +137,14 @@ pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<
         ETHTOOL_GSTRINGS => get_strings(&dev, useraddr),
         ETHTOOL_GSTATS => get_stats(&dev, useraddr),
         ETHTOOL_GFEATURES => get_features(&dev, useraddr),
-        ETHTOOL_GMSGLVL | ETHTOOL_GRXCSUM | ETHTOOL_GTXCSUM | ETHTOOL_GSG | ETHTOOL_GTSO
-        | ETHTOOL_GGSO | ETHTOOL_GFLAGS | ETHTOOL_GGRO => write_value(useraddr, ethcmd, 0),
+        ETHTOOL_GMSGLVL => {
+            if dev.ethtool_info().driver.is_none() {
+                return Err(KernelError::OperationNotSupported);
+            }
+            write_value(useraddr, ETHTOOL_GMSGLVL, 0)
+        }
+        ETHTOOL_GRXCSUM | ETHTOOL_GTXCSUM | ETHTOOL_GSG | ETHTOOL_GTSO | ETHTOOL_GGSO
+        | ETHTOOL_GFLAGS | ETHTOOL_GGRO => write_value(useraddr, ethcmd, 0),
         ETHTOOL_SSET | ETHTOOL_SFEATURES | ETHTOOL_SLINKSETTINGS => {
             Err(KernelError::OperationNotSupported)
         }
@@ -272,6 +305,7 @@ fn sset_count(dev: &NetDevice, sset: u32) -> Option<u32> {
             (n > 0).then_some(n as u32)
         }
         ETH_SS_FEATURES => Some(FEATURE_NAMES.len() as u32),
+        ETH_SS_LINK_MODES => Some(LINK_MODE_NAMES.len() as u32),
         _ => None,
     }
 }
@@ -281,28 +315,33 @@ fn get_sset_info(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
     let mut hdr = [0u8; 16];
     copy_from_user(&mut hdr, useraddr, 16).map_err(|_| KernelError::BadAddress)?;
     let req_mask = u64::from_ne_bytes(hdr[8..16].try_into().unwrap());
+    if req_mask == 0 {
+        return Ok(0);
+    }
 
     let mut out_mask = 0u64;
-    let mut counts = Vec::new();
+    let mut counts = [0u32; 64];
+    let mut ncounts = 0usize;
     for bit in 0..64u32 {
         if req_mask & (1u64 << bit) == 0 {
             continue;
         }
         if let Some(c) = sset_count(dev, bit) {
             out_mask |= 1u64 << bit;
-            counts.push(c);
+            counts[ncounts] = c;
+            ncounts += 1;
         }
     }
 
-    let mut out = crate::util::kmem::try_vec(16 + counts.len() * 4, 0u8)?;
+    let mut out = [0u8; 16 + 64 * 4];
     out[0..4].copy_from_slice(&ETHTOOL_GSSET_INFO.to_ne_bytes());
     // reserved [4..8]: 0
     out[8..16].copy_from_slice(&out_mask.to_ne_bytes());
-    for (i, c) in counts.iter().enumerate() {
+    for (i, &c) in counts[..ncounts].iter().enumerate() {
         let off = 16 + i * 4;
         out[off..off + 4].copy_from_slice(&c.to_ne_bytes());
     }
-    copy_to_user(useraddr, &out).map_err(|_| KernelError::BadAddress)?;
+    copy_to_user(useraddr, &out[..16 + ncounts * 4]).map_err(|_| KernelError::BadAddress)?;
     Ok(0)
 }
 
@@ -311,6 +350,7 @@ fn get_strings(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
     let mut hdr = [0u8; 12];
     copy_from_user(&mut hdr, useraddr, 12).map_err(|_| KernelError::BadAddress)?;
     let sset = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let req_len = u32::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
     let names: &[&str] = match sset {
         ETH_SS_STATS => {
             if stats_count(dev) == 0 {
@@ -319,8 +359,19 @@ fn get_strings(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
             STAT_NAMES
         }
         ETH_SS_FEATURES => FEATURE_NAMES,
-        _ => return Err(KernelError::InvalidArgument),
+        ETH_SS_LINK_MODES => LINK_MODE_NAMES,
+        _ => return Err(KernelError::OperationNotSupported),
     };
+    // Linux ethtool_get_strings: if caller passed a non-zero length that does
+    // not match the string set size, write back only the header with len = 0
+    // so we never write past a smaller userspace buffer.
+    if req_len != 0 && req_len as usize != names.len() {
+        let mut reply = [0u8; 12];
+        reply[0..4].copy_from_slice(&ETHTOOL_GSTRINGS.to_ne_bytes());
+        reply[4..8].copy_from_slice(&sset.to_ne_bytes());
+        copy_to_user(useraddr, &reply).map_err(|_| KernelError::BadAddress)?;
+        return Ok(0);
+    }
     let mut out = crate::util::kmem::try_vec(12 + names.len() * ETH_GSTRING_LEN, 0u8)?;
     out[0..4].copy_from_slice(&ETHTOOL_GSTRINGS.to_ne_bytes());
     out[4..8].copy_from_slice(&sset.to_ne_bytes());
@@ -335,9 +386,18 @@ fn get_strings(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
 
 /// `ETHTOOL_GSTATS` (`struct ethtool_stats`, 8-byte header + n_stats * u64)
 fn get_stats(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
+    let mut hdr = [0u8; 8];
+    copy_from_user(&mut hdr, useraddr, 8).map_err(|_| KernelError::BadAddress)?;
+    let req_n = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     let n = stats_count(dev);
     if n == 0 {
         return Err(KernelError::OperationNotSupported);
+    }
+    if req_n != 0 && req_n as usize != n {
+        let mut reply = [0u8; 8];
+        reply[0..4].copy_from_slice(&ETHTOOL_GSTATS.to_ne_bytes());
+        copy_to_user(useraddr, &reply).map_err(|_| KernelError::BadAddress)?;
+        return Ok(0);
     }
     let vals = stat_values(dev);
     let mut out = [0u8; 8 + 8 * 8];
@@ -362,13 +422,17 @@ fn get_features(_dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
     out[0..4].copy_from_slice(&ETHTOOL_GFEATURES.to_ne_bytes());
     out[4..8].copy_from_slice(&blocks.to_ne_bytes());
     // Feature block: available=0, requested=0, active=0, never_changed=mask
-    if copy_blocks > 0 {
-        let mask: u32 = if FEATURE_NAMES.len() >= 32 {
+    for blk in 0..copy_blocks {
+        let rem = FEATURE_NAMES.len().saturating_sub(blk * 32);
+        let mask: u32 = if rem >= 32 {
             u32::MAX
+        } else if rem == 0 {
+            0
         } else {
-            (1u32 << FEATURE_NAMES.len()) - 1
+            (1u32 << rem) - 1
         };
-        out[20..24].copy_from_slice(&mask.to_ne_bytes());
+        let off = 8 + blk * 16 + 12;
+        out[off..off + 4].copy_from_slice(&mask.to_ne_bytes());
     }
     copy_to_user(useraddr, &out).map_err(|_| KernelError::BadAddress)?;
     Ok(0)

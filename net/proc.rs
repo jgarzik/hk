@@ -111,22 +111,14 @@ fn route_seq_show(m: &mut crate::fs::proc::seq::SeqBuf, e: &crate::net::inet::fi
 }
 
 /// `/proc/net/fib_trie` (Linux net/ipv4/fib_trie.c fib_trie_seq_show):
-/// prints `Main:` and `Local:` routing tables with Linux's `|-- x.x.x.x`
-/// and `/len scope type` format under RCU.
+/// prints routing tables (`Main:`, `Local:`, or `Id <n>:`) with Linux's
+/// `|-- x.x.x.x` and `/len scope type` format under RCU.
 pub fn proc_net_fib_trie(net: &crate::net::NetNamespace) -> Vec<u8> {
     use crate::net::inet::fib::{RT_TABLE_LOCAL, RT_TABLE_MAIN, RouteType};
     use crate::net::inet::ifaddr::{
         RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
     };
     const RT_SCOPE_SITE: u8 = 200;
-    let scope_name = |s: u8| match s {
-        RT_SCOPE_UNIVERSE => "universe",
-        RT_SCOPE_SITE => "site",
-        RT_SCOPE_LINK => "link",
-        RT_SCOPE_HOST => "host",
-        RT_SCOPE_NOWHERE => "nowhere",
-        _ => "custom",
-    };
     let type_name = |t: RouteType| match t {
         RouteType::Unspec => "UNSPEC",
         RouteType::Unicast => "UNICAST",
@@ -141,22 +133,44 @@ pub fn proc_net_fib_trie(net: &crate::net::NetNamespace) -> Vec<u8> {
     };
     crate::fs::proc::seq::generate(|m| {
         let g = crate::sync::rcu::read_lock();
-        for (label, id) in [("Main:", RT_TABLE_MAIN), ("Local:", RT_TABLE_LOCAL)] {
-            let Some(t) = net.fib.get_table(&g, id) else {
-                continue;
-            };
-            let _ = writeln!(m, "{label}");
+        for t in net.fib.tables(&g) {
+            match t.id {
+                RT_TABLE_MAIN => {
+                    let _ = writeln!(m, "Main:");
+                }
+                RT_TABLE_LOCAL => {
+                    let _ = writeln!(m, "Local:");
+                }
+                id => {
+                    let _ = writeln!(m, "Id {id}:");
+                }
+            }
             let _ = writeln!(m, "  +-- 0.0.0.0/0 0 0 0");
             for e in t.entries(&g) {
                 let b = e.dst.octets();
                 let _ = writeln!(m, "     |-- {}.{}.{}.{}", b[0], b[1], b[2], b[3]);
-                let _ = write!(
-                    m,
-                    "        /{} {} {}",
-                    e.dst_len,
-                    scope_name(e.scope),
-                    type_name(e.rtype)
-                );
+                let _ = write!(m, "        /{} ", e.dst_len);
+                match e.scope {
+                    RT_SCOPE_UNIVERSE => {
+                        let _ = write!(m, "universe");
+                    }
+                    RT_SCOPE_SITE => {
+                        let _ = write!(m, "site");
+                    }
+                    RT_SCOPE_LINK => {
+                        let _ = write!(m, "link");
+                    }
+                    RT_SCOPE_HOST => {
+                        let _ = write!(m, "host");
+                    }
+                    RT_SCOPE_NOWHERE => {
+                        let _ = write!(m, "nowhere");
+                    }
+                    s => {
+                        let _ = write!(m, "scope={s}");
+                    }
+                }
+                let _ = write!(m, " {}", type_name(e.rtype));
                 if e.tos != 0 {
                     let _ = write!(m, " tos={}", e.tos);
                 }
@@ -170,13 +184,24 @@ pub fn proc_net_fib_trie(net: &crate::net::NetNamespace) -> Vec<u8> {
 pub fn proc_net_fib_triestat(net: &crate::net::NetNamespace) -> Vec<u8> {
     use crate::net::inet::fib::{RT_TABLE_LOCAL, RT_TABLE_MAIN};
     crate::fs::proc::seq::generate(|m| {
+        let _ = writeln!(
+            m,
+            "Basic info: size of leaf: 64 bytes, size of tnode: 64 bytes."
+        );
         let g = crate::sync::rcu::read_lock();
-        for (label, id) in [("Main:", RT_TABLE_MAIN), ("Local:", RT_TABLE_LOCAL)] {
-            let Some(t) = net.fib.get_table(&g, id) else {
-                continue;
-            };
+        for t in net.fib.tables(&g) {
             let leaves = t.entries(&g).count();
-            let _ = writeln!(m, "{label}");
+            match t.id {
+                RT_TABLE_MAIN => {
+                    let _ = writeln!(m, "Main:");
+                }
+                RT_TABLE_LOCAL => {
+                    let _ = writeln!(m, "Local:");
+                }
+                id => {
+                    let _ = writeln!(m, "Id {id}:");
+                }
+            }
             let _ = writeln!(m, "\tAver depth:     1.00");
             let _ = writeln!(m, "\tMax depth:      1");
             let _ = writeln!(m, "\tLeaves:         {leaves}");
