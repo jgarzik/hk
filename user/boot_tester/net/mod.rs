@@ -1,6 +1,7 @@
 //! Networking tests
 
 pub mod bpf;
+pub mod ethtool;
 pub mod fasync_tap;
 pub mod fib_flush;
 pub mod fib_rules;

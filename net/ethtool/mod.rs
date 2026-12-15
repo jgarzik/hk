@@ -1,0 +1,164 @@
+//! Ethtool core and driver metadata (Linux net/ethtool/)
+//!
+//! Provides driver/link/ring/channel/feature/stat queries shared between
+//! `SIOCETHTOOL` ioctls (`ioctl.rs`) and `ethtool` generic netlink.
+
+pub mod ioctl;
+
+use crate::net::device::{NetDevice, stat};
+
+/// Speed unknown sentinel (Linux `SPEED_UNKNOWN = -1`)
+pub const SPEED_UNKNOWN: u32 = u32::MAX;
+/// Duplex constants (Linux `DUPLEX_*`)
+pub const DUPLEX_HALF: u8 = 0x00;
+pub const DUPLEX_FULL: u8 = 0x01;
+pub const DUPLEX_UNKNOWN: u8 = 0xff;
+/// Port constants (Linux `PORT_*`)
+pub const PORT_TP: u8 = 0x00;
+pub const PORT_OTHER: u8 = 0xff;
+/// Autoneg constants (Linux `AUTONEG_*`)
+pub const AUTONEG_DISABLE: u8 = 0x00;
+pub const AUTONEG_ENABLE: u8 = 0x01;
+/// Transceiver constants (Linux `XCVR_*`)
+pub const XCVR_INTERNAL: u8 = 0x00;
+pub const XCVR_EXTERNAL: u8 = 0x01;
+pub const XCVR_DUMMY1: u8 = 0x02;
+
+/// Link mode bit indices (Linux `enum ethtool_link_mode_bit_indices`)
+pub mod link_mode {
+    pub const BIT_10BASE_T_HALF: u32 = 1 << 0;
+    pub const BIT_10BASE_T_FULL: u32 = 1 << 1;
+    pub const BIT_100BASE_T_HALF: u32 = 1 << 2;
+    pub const BIT_100BASE_T_FULL: u32 = 1 << 3;
+    pub const BIT_1000BASE_T_HALF: u32 = 1 << 4;
+    pub const BIT_1000BASE_T_FULL: u32 = 1 << 5;
+    pub const BIT_AUTONEG: u32 = 1 << 6;
+    pub const BIT_TP: u32 = 1 << 7;
+
+    /// Number of u32 words in link mode bitmaps (Linux
+    /// `__ETHTOOL_LINK_MODE_MASK_NU32`, 3 words = 96 bits)
+    pub const NWORDS: usize = 3;
+}
+
+/// String length for `ETHTOOL_GSTRINGS` / `ETHTOOL_GDRVINFO` (Linux `ETH_GSTRING_LEN`)
+pub const ETH_GSTRING_LEN: usize = 32;
+
+/// String set IDs (Linux `enum ethtool_stringset`)
+pub const ETH_SS_STATS: u32 = 1;
+pub const ETH_SS_FEATURES: u32 = 4;
+
+/// Ring buffer sizing reported by a NIC driver (Linux `ethtool_ringparam`)
+#[derive(Clone, Copy, Debug)]
+pub struct EthtoolRing {
+    pub rx_max_pending: u32,
+    pub tx_max_pending: u32,
+    pub rx_pending: u32,
+    pub tx_pending: u32,
+}
+
+/// Queue channel counts reported by a NIC driver (Linux `ethtool_channels`)
+#[derive(Clone, Copy, Debug)]
+pub struct EthtoolChannels {
+    pub max_rx: u32,
+    pub max_tx: u32,
+    pub max_other: u32,
+    pub max_combined: u32,
+    pub rx_count: u32,
+    pub tx_count: u32,
+    pub other_count: u32,
+    pub combined_count: u32,
+}
+
+/// Static + link metadata returned by `NetDeviceOps::ethtool_info`.
+///
+/// Loopback and virtual devices without `ethtool_ops` return `None` for
+/// `driver` / `link_settings` / `ring` / `channels`, matching Linux `lo`
+/// (`EOPNOTSUPP` on `ETHTOOL_GDRVINFO` and `ETHTOOL_GLINKSETTINGS`, while
+/// `ETHTOOL_GLINK` and `ETHTOOL_GPERMADDR` still succeed).
+#[derive(Clone, Copy, Debug)]
+pub struct EthtoolInfo {
+    /// Driver name (None -> `ETHTOOL_GDRVINFO` returns `EOPNOTSUPP` unless
+    /// parent device exists, matching Linux `ethtool_get_drvinfo`)
+    pub driver: Option<&'static str>,
+    /// Whether `ETHTOOL_GSET` / `ETHTOOL_GLINKSETTINGS` are supported
+    pub has_link_settings: bool,
+    /// Link speed in Mbps (`SPEED_UNKNOWN` when unknown)
+    pub speed: u32,
+    /// `DUPLEX_*`
+    pub duplex: u8,
+    /// `PORT_*`
+    pub port: u8,
+    /// `AUTONEG_*`
+    pub autoneg: u8,
+    /// Low 32 bits of supported link modes (`link_mode::BIT_*`)
+    pub supported: u32,
+    /// Low 32 bits of advertised link modes (`link_mode::BIT_*`)
+    pub advertising: u32,
+    /// Ring parameters (None -> `EOPNOTSUPP`)
+    pub ring: Option<EthtoolRing>,
+    /// Channel counts (None -> `EOPNOTSUPP`)
+    pub channels: Option<EthtoolChannels>,
+}
+
+impl Default for EthtoolInfo {
+    fn default() -> Self {
+        Self {
+            driver: None,
+            has_link_settings: false,
+            speed: SPEED_UNKNOWN,
+            duplex: DUPLEX_UNKNOWN,
+            port: PORT_OTHER,
+            autoneg: AUTONEG_DISABLE,
+            supported: 0,
+            advertising: 0,
+            ring: None,
+            channels: None,
+        }
+    }
+}
+
+/// Standard feature names for `ETH_SS_FEATURES` (minimal subset matching Linux
+/// `netdev_features_strings`; all currently inactive on hk's software datapath)
+pub const FEATURE_NAMES: &[&str] = &[
+    "tx-checksumming",
+    "rx-checksumming",
+    "scatter-gather",
+    "tcp-segmentation-offload",
+    "generic-segmentation-offload",
+    "generic-receive-offload",
+];
+
+/// Standard statistics names for `ETH_SS_STATS` when a driver exposes ethtool
+pub const STAT_NAMES: &[&str] = &[
+    "rx_packets",
+    "tx_packets",
+    "rx_bytes",
+    "tx_bytes",
+    "rx_errors",
+    "tx_errors",
+    "rx_dropped",
+    "tx_dropped",
+];
+
+/// Read the 8 standard statistics values matching [`STAT_NAMES`]
+pub fn stat_values(dev: &NetDevice) -> [u64; 8] {
+    [
+        dev.stats.get(stat::RX_PACKETS),
+        dev.stats.get(stat::TX_PACKETS),
+        dev.stats.get(stat::RX_BYTES),
+        dev.stats.get(stat::TX_BYTES),
+        dev.stats.get(stat::RX_ERRORS),
+        dev.stats.get(stat::TX_ERRORS),
+        dev.stats.get(stat::RX_DROPPED),
+        dev.stats.get(stat::TX_DROPPED),
+    ]
+}
+
+/// Number of `ETH_SS_STATS` entries for `dev` (0 for devices without driver info)
+pub fn stats_count(dev: &NetDevice) -> usize {
+    if dev.ethtool_info().driver.is_some() {
+        STAT_NAMES.len()
+    } else {
+        0
+    }
+}

@@ -652,6 +652,38 @@ impl NetDeviceOps for E1000Ops {
         self.device.mask();
         Ok(())
     }
+
+    fn ethtool_info(&self) -> crate::net::ethtool::EthtoolInfo {
+        use crate::net::ethtool::{
+            AUTONEG_ENABLE, DUPLEX_FULL, DUPLEX_UNKNOWN, EthtoolInfo, EthtoolRing, PORT_TP,
+            SPEED_UNKNOWN, link_mode,
+        };
+        let up = self.device.link_up();
+        let modes = link_mode::BIT_10BASE_T_HALF
+            | link_mode::BIT_10BASE_T_FULL
+            | link_mode::BIT_100BASE_T_HALF
+            | link_mode::BIT_100BASE_T_FULL
+            | link_mode::BIT_1000BASE_T_FULL
+            | link_mode::BIT_AUTONEG
+            | link_mode::BIT_TP;
+        EthtoolInfo {
+            driver: Some("e1000"),
+            has_link_settings: true,
+            speed: if up { 1000 } else { SPEED_UNKNOWN },
+            duplex: if up { DUPLEX_FULL } else { DUPLEX_UNKNOWN },
+            port: PORT_TP,
+            autoneg: AUTONEG_ENABLE,
+            supported: modes,
+            advertising: modes,
+            ring: Some(EthtoolRing {
+                rx_max_pending: 4096,
+                tx_max_pending: 4096,
+                rx_pending: RX_RING_SIZE as u32,
+                tx_pending: TX_RING_SIZE as u32,
+            }),
+            channels: None,
+        }
+    }
 }
 
 /// e1000 device wrapper (implements Device trait)

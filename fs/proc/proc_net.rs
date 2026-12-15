@@ -25,9 +25,11 @@ pub type NetGen = fn(&NetNamespace) -> Vec<u8>;
 
 /// The files of a /proc/<pid>/net directory (Linux: what the protocols
 /// register in net->proc_net), read-only
-const NET_FILES: [(&str, NetGen); 12] = [
+const NET_FILES: [(&str, NetGen); 14] = [
     ("arp", crate::net::arp::proc_net_arp),
     ("dev", crate::net::proc::proc_net_dev),
+    ("fib_trie", crate::net::proc::proc_net_fib_trie),
+    ("fib_triestat", crate::net::proc::proc_net_fib_triestat),
     ("icmp", crate::net::ping::proc_net_icmp),
     ("netstat", crate::net::proc::proc_net_netstat),
     ("packet", crate::net::packet::proc_net_packet),

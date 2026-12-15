@@ -119,6 +119,11 @@ pub trait NetDeviceOps: Send + Sync {
 
     /// Set multicast list
     fn set_multicast_list(&self, _addrs: &[[u8; 6]]) {}
+
+    /// Ethtool driver/link/ring metadata (Linux `ethtool_ops`)
+    fn ethtool_info(&self) -> crate::net::ethtool::EthtoolInfo {
+        crate::net::ethtool::EthtoolInfo::default()
+    }
 }
 
 /// Network device statistics, per CPU (Linux pcpu_sw_netstats summed by
@@ -508,6 +513,11 @@ impl NetDevice {
     /// Get interface name
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Ethtool metadata for this device
+    pub fn ethtool_info(&self) -> crate::net::ethtool::EthtoolInfo {
+        self.ops().map(|ops| ops.ethtool_info()).unwrap_or_default()
     }
 
     /// Get MAC address
