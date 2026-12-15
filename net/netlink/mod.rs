@@ -51,8 +51,10 @@
 //!   never taken under `NlSock.dump`.
 
 pub mod attr;
+pub mod genetlink;
 pub mod ops;
 pub mod rtnetlink;
+pub mod sock_diag;
 
 use crate::util::kalloc::try_arc_cyclic;
 use alloc::boxed::Box;
@@ -77,7 +79,9 @@ use crate::util::error::KernelError;
 
 pub const AF_NETLINK: i32 = 16;
 pub const NETLINK_ROUTE: i32 = 0;
+pub const NETLINK_SOCK_DIAG: i32 = 4;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
+pub const NETLINK_GENERIC: i32 = 16;
 pub const SOL_NETLINK: i32 = 270;
 
 /// Socket options (level SOL_NETLINK)
@@ -243,16 +247,28 @@ static ROUTE: NlProto = NlProto {
     input: Some(rtnetlink::rcv),
 };
 
+static SOCK_DIAG: NlProto = NlProto {
+    ngroups: 0,
+    input: Some(sock_diag::rcv),
+};
+
 static UEVENT: NlProto = NlProto {
     ngroups: 1,
     input: Some(crate::base::uevent::uevent_net_rcv),
+};
+
+static GENL: NlProto = NlProto {
+    ngroups: 64,
+    input: Some(genetlink::rcv),
 };
 
 /// The protocol of socket(AF_NETLINK, _, `protocol`)
 fn proto(protocol: i32) -> Option<&'static NlProto> {
     match protocol {
         NETLINK_ROUTE => Some(&ROUTE),
+        NETLINK_SOCK_DIAG => Some(&SOCK_DIAG),
         NETLINK_KOBJECT_UEVENT => Some(&UEVENT),
+        NETLINK_GENERIC => Some(&GENL),
         _ => None,
     }
 }
@@ -433,7 +449,7 @@ impl NlSock {
         } else {
             self.autobind()?;
         }
-        let mask = (1u64 << self.proto.ngroups) - 1;
+        let mask = group_mask(self.proto.ngroups);
         let g = u64::from(groups) & mask;
         // One update of the first 32 groups: a concurrent
         // ADD/DROP_MEMBERSHIP of a higher group is not lost (Linux does
@@ -1070,6 +1086,38 @@ impl NlNet {
     }
 }
 
+/// Walk bound AF_NETLINK sockets of `net` under RCU for `NETLINK_SOCK_DIAG`
+pub(super) fn walk_diag(net: &NetNamespace, mut f: impl FnMut(sock_diag::NlDiagEntry) -> bool) {
+    let Some(table) = NL_TABLE.hash.get() else {
+        return;
+    };
+    let g = crate::sync::rcu::read_lock();
+    for chain in table.iter() {
+        for s in chain.iter_ref(&g) {
+            if s.sk.net.id != net.id {
+                continue;
+            }
+            let (dst_portid, dst_group) = *s.dst.lock();
+            let entry = sock_diag::NlDiagEntry {
+                stype: s.sk.stype as u8,
+                protocol: s.sk.protocol as u8,
+                state: u8::from(dst_portid != 0 || dst_group != 0),
+                portid: s.portid(),
+                dst_portid,
+                dst_group,
+                ino: s.sk.ino.load(Ordering::Relaxed) as u32,
+                rmem: s.rmem.load(Ordering::Relaxed) as u32,
+                rcvbuf: s.sk.rcvbuf(),
+                sndbuf: s.sk.sndbuf(),
+                drops: s.sk.drops.load(Ordering::Relaxed),
+            };
+            if !f(entry) {
+                return;
+            }
+        }
+    }
+}
+
 /// socket(AF_NETLINK, type, protocol)
 pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
     if stype != SOCK_RAW && stype != SOCK_DGRAM {
@@ -1144,4 +1192,24 @@ pub fn ack(sk: &NlSock, h: &attr::Hdr, msg: &[u8], err: i32) {
     m.extend_from_slice(body);
     m.resize(len, 0);
     sk.queue(kernel_skb(m, 0));
+}
+
+/// Bitmask covering multicast groups `1..=ngroups` (`u64::MAX` for `ngroups >= 64`)
+#[inline]
+fn group_mask(ngroups: u32) -> u64 {
+    1u64.checked_shl(ngroups).map_or(u64::MAX, |v| v - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_mask;
+
+    #[test]
+    fn group_mask_handles_zero_and_64() {
+        assert_eq!(group_mask(0), 0);
+        assert_eq!(group_mask(1), 1);
+        assert_eq!(group_mask(32), u64::from(u32::MAX));
+        assert_eq!(group_mask(64), u64::MAX);
+        assert_eq!(group_mask(128), u64::MAX);
+    }
 }

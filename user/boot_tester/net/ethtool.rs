@@ -1,0 +1,257 @@
+//! SIOCETHTOOL, SIOC[GS]IFTXQLEN, and /proc/net/fib_trie (hk and Linux)
+
+use hk_syscall::{AF_INET, SOCK_DGRAM, sys_close, sys_ioctl, sys_socket};
+
+use crate::harness::T;
+use crate::helpers::{println, read_file};
+
+const SIOCGIFNAME: u64 = 0x8910;
+const SIOCGIFFLAGS: u64 = 0x8913;
+const SIOCGIFTXQLEN: u64 = 0x8942;
+const SIOCSIFTXQLEN: u64 = 0x8943;
+const SIOCETHTOOL: u64 = 0x8946;
+
+const IFF_LOOPBACK: u16 = 0x8;
+
+const ETHTOOL_GDRVINFO: u32 = 0x0000_0003;
+const ETHTOOL_GLINK: u32 = 0x0000_000a;
+const ETHTOOL_GRINGPARAM: u32 = 0x0000_0010;
+const ETHTOOL_GSTRINGS: u32 = 0x0000_001b;
+const ETHTOOL_GPERMADDR: u32 = 0x0000_0020;
+const ETHTOOL_GSSET_INFO: u32 = 0x0000_0037;
+const ETHTOOL_GFEATURES: u32 = 0x0000_003a;
+const ETHTOOL_GLINKSETTINGS: u32 = 0x0000_004c;
+
+const ETH_SS_FEATURES: u32 = 4;
+
+const ENODEV: i64 = -19;
+const EINVAL: i64 = -22;
+const EOPNOTSUPP: i64 = -95;
+
+fn ifr_with_name(name: &[u8]) -> [u8; 40] {
+    let mut ifr = [0u8; 40];
+    let n = name.len().min(15);
+    ifr[..n].copy_from_slice(&name[..n]);
+    ifr
+}
+
+fn eth_ioctl(fd: i32, name: &[u8], data: &mut [u8]) -> i64 {
+    let mut ifr = ifr_with_name(name);
+    let ptr = data.as_mut_ptr() as u64;
+    ifr[16..24].copy_from_slice(&ptr.to_ne_bytes());
+    sys_ioctl(fd, SIOCETHTOOL, ifr.as_mut_ptr() as u64)
+}
+
+fn find_ether(fd: i32) -> ([u8; 16], usize) {
+    for idx in 1..16i32 {
+        let mut ifr = [0u8; 40];
+        ifr[16..20].copy_from_slice(&idx.to_ne_bytes());
+        if sys_ioctl(fd, SIOCGIFNAME, ifr.as_mut_ptr() as u64) != 0 {
+            continue;
+        }
+        let len = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
+        let mut fl = ifr_with_name(&ifr[..len]);
+        if sys_ioctl(fd, SIOCGIFFLAGS, fl.as_mut_ptr() as u64) != 0 {
+            continue;
+        }
+        let flags = u16::from_ne_bytes([fl[16], fl[17]]);
+        if flags & IFF_LOOPBACK == 0 {
+            let mut out = [0u8; 16];
+            out[..len].copy_from_slice(&ifr[..len]);
+            return (out, len);
+        }
+    }
+    ([0; 16], 0)
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+pub fn run_tests() {
+    println(b"=== Ethtool & FIB Trie Tests ===");
+    let mut t = T::new(b"NET_ETHTOOL");
+    let fd = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+    if fd < 0 {
+        t.ok(b"socket", false, fd as i64);
+        t.done();
+        return;
+    }
+
+    // 1. Loopback: GLINK == 1, GPERMADDR size == 6, GDRVINFO & GLINKSETTINGS == EOPNOTSUPP
+    let mut val = [0u8; 8];
+    val[0..4].copy_from_slice(&ETHTOOL_GLINK.to_ne_bytes());
+    let r = eth_ioctl(fd, b"lo", &mut val);
+    let link = u32::from_ne_bytes([val[4], val[5], val[6], val[7]]);
+    t.ok(b"lo_glink", r == 0 && link == 1, r);
+
+    let mut perm = [0u8; 40];
+    perm[0..4].copy_from_slice(&ETHTOOL_GPERMADDR.to_ne_bytes());
+    perm[4..8].copy_from_slice(&32u32.to_ne_bytes());
+    let r = eth_ioctl(fd, b"lo", &mut perm);
+    let psz = u32::from_ne_bytes([perm[4], perm[5], perm[6], perm[7]]);
+    t.ok(b"lo_gpermaddr", r == 0 && psz == 6, r);
+
+    let mut drv = [0u8; 196];
+    drv[0..4].copy_from_slice(&ETHTOOL_GDRVINFO.to_ne_bytes());
+    t.eq(
+        b"lo_gdrvinfo_eopnotsupp",
+        eth_ioctl(fd, b"lo", &mut drv),
+        EOPNOTSUPP,
+    );
+
+    let mut ks = [0u8; 48];
+    ks[0..4].copy_from_slice(&ETHTOOL_GLINKSETTINGS.to_ne_bytes());
+    t.eq(
+        b"lo_glinksettings_eopnotsupp",
+        eth_ioctl(fd, b"lo", &mut ks),
+        EOPNOTSUPP,
+    );
+
+    // Nonexistent device -> ENODEV
+    val[0..4].copy_from_slice(&ETHTOOL_GLINK.to_ne_bytes());
+    t.eq(
+        b"nonexistent_enodev",
+        eth_ioctl(fd, b"no_such_nic0", &mut val),
+        ENODEV,
+    );
+
+    // Unknown command -> EOPNOTSUPP
+    let mut bad = [0u8; 8];
+    bad[0..4].copy_from_slice(&0xffff_fff0u32.to_ne_bytes());
+    t.eq(
+        b"bad_cmd_eopnotsupp",
+        eth_ioctl(fd, b"lo", &mut bad),
+        EOPNOTSUPP,
+    );
+
+    // 2. Ethernet NIC: GDRVINFO, GLINK, GLINKSETTINGS handshake + read, GRINGPARAM, GFEATURES
+    let (eth_buf, eth_len) = find_ether(fd);
+    if eth_len > 0 {
+        let eth = &eth_buf[..eth_len];
+
+        let mut drv = [0u8; 196];
+        drv[0..4].copy_from_slice(&ETHTOOL_GDRVINFO.to_ne_bytes());
+        let r = eth_ioctl(fd, eth, &mut drv);
+        t.ok(b"eth_gdrvinfo", r == 0 && drv[4] != 0, r);
+
+        let mut val = [0u8; 8];
+        val[0..4].copy_from_slice(&ETHTOOL_GLINK.to_ne_bytes());
+        let r = eth_ioctl(fd, eth, &mut val);
+        let l = u32::from_ne_bytes([val[4], val[5], val[6], val[7]]);
+        t.ok(b"eth_glink", r == 0 && l <= 1, r);
+
+        // GLINKSETTINGS two-step handshake
+        let mut ks_probe = [0u8; 48];
+        ks_probe[0..4].copy_from_slice(&ETHTOOL_GLINKSETTINGS.to_ne_bytes());
+        let r1 = eth_ioctl(fd, eth, &mut ks_probe);
+        let neg = ks_probe[15] as i8;
+        t.ok(
+            b"eth_glinksettings_probe",
+            r1 == 0 && neg < 0 && neg >= -16,
+            neg as i64,
+        );
+        if r1 == 0 && neg < 0 && neg >= -16 {
+            let nwords = (-neg) as usize;
+            let mut ks_full = [0u8; 48 + 3 * 16 * 4];
+            ks_full[0..4].copy_from_slice(&ETHTOOL_GLINKSETTINGS.to_ne_bytes());
+            ks_full[15] = nwords as u8;
+            let r2 = eth_ioctl(fd, eth, &mut ks_full[..48 + 3 * nwords * 4]);
+            t.ok(
+                b"eth_glinksettings_read",
+                r2 == 0 && ks_full[15] as usize == nwords,
+                r2,
+            );
+        }
+
+        let mut ring = [0u8; 36];
+        ring[0..4].copy_from_slice(&ETHTOOL_GRINGPARAM.to_ne_bytes());
+        let r = eth_ioctl(fd, eth, &mut ring);
+        let rx_max = u32::from_ne_bytes([ring[4], ring[5], ring[6], ring[7]]);
+        let tx_max = u32::from_ne_bytes([ring[16], ring[17], ring[18], ring[19]]);
+        t.ok(b"eth_gringparam", r == 0 && rx_max > 0 && tx_max > 0, r);
+
+        // GSSET_INFO + GSTRINGS + GFEATURES for ETH_SS_FEATURES
+        let mut sset = [0u8; 20];
+        sset[0..4].copy_from_slice(&ETHTOOL_GSSET_INFO.to_ne_bytes());
+        sset[8..16].copy_from_slice(&(1u64 << ETH_SS_FEATURES).to_ne_bytes());
+        let r = eth_ioctl(fd, eth, &mut sset);
+        let out_mask = u64::from_ne_bytes(sset[8..16].try_into().unwrap());
+        let nfeat = u32::from_ne_bytes([sset[16], sset[17], sset[18], sset[19]]);
+        t.ok(
+            b"eth_sset_features",
+            r == 0 && (out_mask & (1u64 << ETH_SS_FEATURES)) != 0 && nfeat > 0,
+            nfeat as i64,
+        );
+
+        let mut gf = [0u8; 8 + 16];
+        gf[0..4].copy_from_slice(&ETHTOOL_GFEATURES.to_ne_bytes());
+        gf[4..8].copy_from_slice(&1u32.to_ne_bytes());
+        let r = eth_ioctl(fd, eth, &mut gf);
+        let blocks = u32::from_ne_bytes([gf[4], gf[5], gf[6], gf[7]]);
+        t.ok(b"eth_gfeatures", r == 0 && blocks >= 1, r);
+
+        // GSTRINGS for ETH_SS_FEATURES (only when small enough for stack buf)
+        if nfeat > 0 && nfeat <= 128 {
+            let mut gs = [0u8; 12 + 128 * 32];
+            gs[0..4].copy_from_slice(&ETHTOOL_GSTRINGS.to_ne_bytes());
+            gs[4..8].copy_from_slice(&ETH_SS_FEATURES.to_ne_bytes());
+            gs[8..12].copy_from_slice(&nfeat.to_ne_bytes());
+            let r = eth_ioctl(fd, eth, &mut gs[..12 + (nfeat as usize) * 32]);
+            t.ok(b"eth_gstrings_features", r == 0 && gs[12] != 0, r);
+        }
+    }
+
+    // 3. SIOCGIFTXQLEN / SIOCSIFTXQLEN on lo
+    let mut ifr = ifr_with_name(b"lo");
+    let r = sys_ioctl(fd, SIOCGIFTXQLEN, ifr.as_mut_ptr() as u64);
+    let orig_q = i32::from_ne_bytes([ifr[16], ifr[17], ifr[18], ifr[19]]);
+    t.ok(b"siocgiftxqlen", r == 0 && orig_q >= 0, r);
+
+    ifr[16..20].copy_from_slice(&512i32.to_ne_bytes());
+    t.eq(
+        b"siocsiftxqlen_set",
+        sys_ioctl(fd, SIOCSIFTXQLEN, ifr.as_mut_ptr() as u64),
+        0,
+    );
+    ifr[16..20].fill(0);
+    let r = sys_ioctl(fd, SIOCGIFTXQLEN, ifr.as_mut_ptr() as u64);
+    let new_q = i32::from_ne_bytes([ifr[16], ifr[17], ifr[18], ifr[19]]);
+    t.ok(
+        b"siocgiftxqlen_verify",
+        r == 0 && new_q == 512,
+        new_q as i64,
+    );
+
+    // Negative txqlen -> EINVAL
+    ifr[16..20].copy_from_slice(&(-1i32).to_ne_bytes());
+    t.eq(
+        b"siocsiftxqlen_neg",
+        sys_ioctl(fd, SIOCSIFTXQLEN, ifr.as_mut_ptr() as u64),
+        EINVAL,
+    );
+
+    // Restore original txqlen
+    ifr[16..20].copy_from_slice(&orig_q.to_ne_bytes());
+    let _ = sys_ioctl(fd, SIOCSIFTXQLEN, ifr.as_mut_ptr() as u64);
+
+    // 4. /proc/net/fib_trie & /proc/net/fib_triestat
+    let mut buf = [0u8; 4096];
+    let n = read_file(b"/proc/net/fib_trie\0", &mut buf);
+    t.ok(
+        b"proc_net_fib_trie",
+        n > 0
+            && contains(&buf[..n as usize], b"Main:")
+            && contains(&buf[..n as usize], b"127.0.0.1"),
+        n,
+    );
+    let n = read_file(b"/proc/net/fib_triestat\0", &mut buf);
+    t.ok(
+        b"proc_net_fib_triestat",
+        n > 0 && contains(&buf[..n as usize], b"Main:"),
+        n,
+    );
+
+    sys_close(fd as u64);
+    t.done();
+}

@@ -70,6 +70,7 @@ use crate::net::socket::{
 };
 use crate::util::error::KernelError;
 
+pub(crate) use rcv::walk_diag;
 pub use rcv::{PacketTable, PktCb, proc_net_packet, tap};
 
 /// All protocols (ETH_P_ALL, host order)

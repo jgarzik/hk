@@ -356,6 +356,97 @@ pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
     })
 }
 
+/// Walk TCP listeners, connections, and TIME_WAIT sockets for `NETLINK_SOCK_DIAG`
+/// under RCU with no socket lock held (zero allocations).
+pub(crate) fn walk_diag(
+    net: &crate::net::NetNamespace,
+    mut f: impl FnMut(crate::net::netlink::sock_diag::InetDiagEntry) -> bool,
+) {
+    use crate::net::netlink::sock_diag::InetDiagEntry;
+    let now = now_ms();
+    let stop = core::cell::Cell::new(false);
+    let f = core::cell::RefCell::new(&mut f);
+    let emit_sock = |s: &super::TcpSock| {
+        if stop.get() {
+            return;
+        }
+        let a = s.inet.get();
+        let state = s.state();
+        let v = ProcView::of(&s.live, state);
+        let sndq = s.snap.sndq.load(Ordering::Acquire);
+        let rxq = if state == TcpState::Listen {
+            s.ack_backlog.load(Ordering::Relaxed) as usize
+        } else {
+            s.snap.rcvq.load(Ordering::Acquire)
+        };
+        let wq = if state == TcpState::Listen {
+            s.queue.lock().as_ref().map_or(0, |a| a.backlog)
+        } else {
+            sndq as u32
+        };
+        let when = if v.tr == 0 {
+            0
+        } else {
+            v.when.saturating_sub(now)
+        };
+        let entry = InetDiagEntry {
+            state: state.linux(),
+            timer: v.tr,
+            retrans: v.retransmits.min(u32::from(u8::MAX)) as u8,
+            sport: a.sport,
+            dport: a.dport,
+            saddr: a.rcv_saddr,
+            daddr: a.daddr,
+            bound_if: s.sk.bound_dev_if(),
+            expires: when.min(u64::from(u32::MAX)) as u32,
+            rqueue: rxq as u32,
+            wqueue: wq,
+            uid: s.sk.cred.euid,
+            ino: s.sk.ino.load(Ordering::Relaxed) as u32,
+            rmem: rxq as u32,
+            rcvbuf: s.sk.rcvbuf(),
+            wmem: sndq as u32,
+            sndbuf: s.sk.sndbuf(),
+            drops: s.sk.drops.load(Ordering::Relaxed),
+            proto: 6,
+        };
+        if !(f.borrow_mut())(entry) {
+            stop.set(true);
+        }
+    };
+    let g = crate::sync::rcu::read_lock();
+    net.tcp.walk_rcu(&g, emit_sock, emit_sock, |tw| {
+        if stop.get() {
+            return;
+        }
+        let t = &tw.tuple;
+        let entry = InetDiagEntry {
+            state: tw.substate().linux(),
+            timer: 3,
+            retrans: 0,
+            sport: t.lport,
+            dport: t.rport,
+            saddr: t.laddr,
+            daddr: t.raddr,
+            bound_if: 0,
+            expires: tw.left(now).min(u64::from(u32::MAX)) as u32,
+            rqueue: 0,
+            wqueue: 0,
+            uid: 0,
+            ino: 0,
+            rmem: 0,
+            rcvbuf: 0,
+            wmem: 0,
+            sndbuf: 0,
+            drops: 0,
+            proto: 6,
+        };
+        if !(f.borrow_mut())(entry) {
+            stop.set(true);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

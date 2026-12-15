@@ -110,6 +110,107 @@ fn route_seq_show(m: &mut crate::fs::proc::seq::SeqBuf, e: &crate::net::inet::fi
     m.pad('\n');
 }
 
+/// `/proc/net/fib_trie` (Linux net/ipv4/fib_trie.c fib_trie_seq_show):
+/// prints routing tables (`Main:`, `Local:`, or `Id <n>:`) with Linux's
+/// `|-- x.x.x.x` and `/len scope type` format under RCU.
+pub fn proc_net_fib_trie(net: &crate::net::NetNamespace) -> Vec<u8> {
+    use crate::net::inet::fib::{RT_TABLE_LOCAL, RT_TABLE_MAIN, RouteType};
+    use crate::net::inet::ifaddr::{
+        RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
+    };
+    const RT_SCOPE_SITE: u8 = 200;
+    let type_name = |t: RouteType| match t {
+        RouteType::Unspec => "UNSPEC",
+        RouteType::Unicast => "UNICAST",
+        RouteType::Local => "LOCAL",
+        RouteType::Broadcast => "BROADCAST",
+        RouteType::Anycast => "ANYCAST",
+        RouteType::Multicast => "MULTICAST",
+        RouteType::Blackhole => "BLACKHOLE",
+        RouteType::Unreachable => "UNREACHABLE",
+        RouteType::Prohibit => "PROHIBIT",
+        RouteType::Throw => "THROW",
+    };
+    crate::fs::proc::seq::generate(|m| {
+        let g = crate::sync::rcu::read_lock();
+        for t in net.fib.tables(&g) {
+            match t.id {
+                RT_TABLE_MAIN => {
+                    let _ = writeln!(m, "Main:");
+                }
+                RT_TABLE_LOCAL => {
+                    let _ = writeln!(m, "Local:");
+                }
+                id => {
+                    let _ = writeln!(m, "Id {id}:");
+                }
+            }
+            let _ = writeln!(m, "  +-- 0.0.0.0/0 0 0 0");
+            for e in t.entries(&g) {
+                let b = e.dst.octets();
+                let _ = writeln!(m, "     |-- {}.{}.{}.{}", b[0], b[1], b[2], b[3]);
+                let _ = write!(m, "        /{} ", e.dst_len);
+                match e.scope {
+                    RT_SCOPE_UNIVERSE => {
+                        let _ = write!(m, "universe");
+                    }
+                    RT_SCOPE_SITE => {
+                        let _ = write!(m, "site");
+                    }
+                    RT_SCOPE_LINK => {
+                        let _ = write!(m, "link");
+                    }
+                    RT_SCOPE_HOST => {
+                        let _ = write!(m, "host");
+                    }
+                    RT_SCOPE_NOWHERE => {
+                        let _ = write!(m, "nowhere");
+                    }
+                    s => {
+                        let _ = write!(m, "scope={s}");
+                    }
+                }
+                let _ = write!(m, " {}", type_name(e.rtype));
+                if e.tos != 0 {
+                    let _ = write!(m, " tos={}", e.tos);
+                }
+                let _ = writeln!(m);
+            }
+        }
+    })
+}
+
+/// `/proc/net/fib_triestat` (Linux net/ipv4/fib_trie.c fib_triestat_seq_show)
+pub fn proc_net_fib_triestat(net: &crate::net::NetNamespace) -> Vec<u8> {
+    use crate::net::inet::fib::{RT_TABLE_LOCAL, RT_TABLE_MAIN};
+    crate::fs::proc::seq::generate(|m| {
+        let _ = writeln!(
+            m,
+            "Basic info: size of leaf: 64 bytes, size of tnode: 64 bytes."
+        );
+        let g = crate::sync::rcu::read_lock();
+        for t in net.fib.tables(&g) {
+            let leaves = t.entries(&g).count();
+            match t.id {
+                RT_TABLE_MAIN => {
+                    let _ = writeln!(m, "Main:");
+                }
+                RT_TABLE_LOCAL => {
+                    let _ = writeln!(m, "Local:");
+                }
+                id => {
+                    let _ = writeln!(m, "Id {id}:");
+                }
+            }
+            let _ = writeln!(m, "\tAver depth:     1.00");
+            let _ = writeln!(m, "\tMax depth:      1");
+            let _ = writeln!(m, "\tLeaves:         {leaves}");
+            let _ = writeln!(m, "\tPrefixes:       {leaves}");
+            let _ = writeln!(m, "\tInternal nodes: 1");
+        }
+    })
+}
+
 // ============================================================================
 // /proc/net/snmp, /proc/net/netstat (Linux net/ipv4/proc.c)
 // ============================================================================

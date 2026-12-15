@@ -307,8 +307,8 @@ check-linux-arm-ci: $(call nobuild,disk-image)
 
 # Debian trixie ladder (outside make gate until L5):
 # L0 (reference Linux + strace demand manifest), L0b (hk large-initramfs
-# size), and cached check-debian{,-arm} ladder lane (currently L3 DEB_LOGIN).
-DEBIAN_TARGET ?= l3
+# size), and cached check-debian{,-arm} ladder lane (currently L4 DEB_NET).
+DEBIAN_TARGET ?= l4
 check-debian-linux:
 	./tools/debian-boot.sh --kernel linux --arch x86_64 --mode l0
 

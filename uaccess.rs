@@ -600,6 +600,14 @@ impl<T> UserPtr<T> {
     pub const fn cast<U>(self) -> UserPtr<U> {
         UserPtr::new(self.addr)
     }
+
+    /// Pointer immediately past this `T` header, for UAPI structs with a
+    /// trailing flexible array of `U` (e.g. `ethtool_gstrings`, `ethtool_stats`)
+    pub fn tail<U>(self) -> UaccessResult<UserPtr<U>> {
+        self.offset(1)
+            .map(UserPtr::cast)
+            .ok_or(UaccessError::Overflow)
+    }
 }
 
 impl<T: FromBytes> UserPtr<T> {
@@ -616,6 +624,53 @@ impl<T: IntoBytes> UserPtr<T> {
     pub fn write(self, v: &T) -> UaccessResult<()> {
         copy_to_user(self.addr, v.as_bytes()).map(|_| ())
     }
+
+    /// Store a contiguous slice of `T` starting at this address
+    #[track_caller]
+    pub fn write_slice(self, slice: &[T]) -> UaccessResult<()> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        copy_to_user(self.addr, crate::util::pod::slice_bytes(slice)).map(|_| ())
+    }
+}
+
+/// Typed `_IOR`-style ioctl helper: computes `T` and copies it to user space
+#[track_caller]
+#[inline]
+pub fn ioctl_read<T: IntoBytes>(
+    arg: u64,
+    f: impl FnOnce() -> Result<T, KernelError>,
+) -> Result<i64, KernelError> {
+    let val = f()?;
+    UserPtr::<T>::new(arg).write(&val)?;
+    Ok(0)
+}
+
+/// Typed `_IOW`-style ioctl helper: copies `T` from user space and invokes `f`
+#[track_caller]
+#[inline]
+pub fn ioctl_write<T: FromBytes>(
+    arg: u64,
+    f: impl FnOnce(T) -> Result<(), KernelError>,
+) -> Result<i64, KernelError> {
+    let val = UserPtr::<T>::new(arg).read()?;
+    f(val)?;
+    Ok(0)
+}
+
+/// Typed `_IOWR`-style ioctl helper: copies `T` in, mutates it, and writes back
+#[track_caller]
+#[inline]
+pub fn ioctl_rw<T: FromBytes + IntoBytes>(
+    arg: u64,
+    f: impl FnOnce(&mut T) -> Result<(), KernelError>,
+) -> Result<i64, KernelError> {
+    let ptr = UserPtr::<T>::new(arg);
+    let mut val = ptr.read()?;
+    f(&mut val)?;
+    ptr.write(&val)?;
+    Ok(0)
 }
 
 /// A user buffer of `len` bytes at `addr` (Rust-for-Linux `UserSlice`):
@@ -995,5 +1050,41 @@ mod tests {
         let m = UserMem::zeroed(8);
         let a = m.addr();
         assert!(std::thread::spawn(move || !access_ok(a, 8)).join().unwrap());
+    }
+
+    #[test]
+    fn user_ptr_and_ioctl_helpers() {
+        let m = UserMem::zeroed(16);
+        let p = UserPtr::<u32>::new(m.addr());
+        assert!(!p.is_null());
+        assert!(UserPtr::<u32>::new(0).is_null());
+        assert!(UserPtr::<u32>::new(u64::MAX).tail::<u32>().is_err());
+
+        assert_eq!(ioctl_read(m.addr(), || Ok(0x1234_5678u32)), Ok(0));
+        assert_eq!(p.read(), Ok(0x1234_5678u32));
+
+        assert_eq!(
+            ioctl_rw::<u32>(m.addr(), |v| {
+                *v += 1;
+                Ok(())
+            }),
+            Ok(0)
+        );
+        assert_eq!(p.read(), Ok(0x1234_5679u32));
+
+        let mut seen = 0u32;
+        assert_eq!(
+            ioctl_write::<u32>(m.addr(), |v| {
+                seen = v;
+                Ok(())
+            }),
+            Ok(0)
+        );
+        assert_eq!(seen, 0x1234_5679u32);
+
+        p.tail::<u32>().unwrap().write_slice(&[10, 20, 30]).unwrap();
+        assert_eq!(m.get::<u32>(4), 10);
+        assert_eq!(m.get::<u32>(8), 20);
+        assert_eq!(m.get::<u32>(12), 30);
     }
 }

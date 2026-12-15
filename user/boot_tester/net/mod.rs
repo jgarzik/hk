@@ -1,9 +1,11 @@
 //! Networking tests
 
 pub mod bpf;
+pub mod ethtool;
 pub mod fasync_tap;
 pub mod fib_flush;
 pub mod fib_rules;
+pub mod genetlink;
 pub mod icmp;
 pub mod icmp_ts;
 pub mod ipopts;
@@ -26,6 +28,7 @@ pub mod rtnl_link;
 pub mod rtnl_link_set;
 pub mod sk;
 pub mod snmp;
+pub mod sock_diag;
 pub mod sockcore;
 pub mod sockets;
 pub mod sockopts;

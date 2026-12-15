@@ -344,9 +344,9 @@ UDP and TCP segments over lo are CHECKSUM_PARTIAL
 (`SkBuff::csum_partial`), but a corked UDP datagram is too (Linux
 __ip_append_data leaves MSG_MORE sends CHECKSUM_NONE).
 The TPACKET_V3 retire timeout without tp_retire_blk_tov is always
-8 ms: hk keeps no ethtool link speed (Linux prb_calc_retire_blk_tmo
-derives it from the block size on links of 1 Gb/s and up, e.g. e1000,
-r8169). tp_rxhash (TP_FT_REQ_FILL_RXHASH) is a jhash of the flow, not
+8 ms: packet does not consult ethtool link speed (Linux
+prb_calc_retire_blk_tmo derives it from the block size on links of
+1 Gb/s and up, e.g. e1000, r8169). tp_rxhash (TP_FT_REQ_FILL_RXHASH) is a jhash of the flow, not
 Linux's siphash flow-dissector hash.
 Fanout: PACKET_FANOUT_FLAG_DEFRAG is kept but IPv4 fragments are not
 reassembled before hashing (Linux ip_check_defrag); PACKET_FANOUT_EBPF
@@ -719,6 +719,23 @@ and link mode are EOPNOTSUPP unless the request leaves them as they are
 linkwatch rfc2863_policy or IF_LINK_MODE_DORMANT). GSO/GRO limits are
 kept and reported but bound nothing (no GSO/GRO). IFLA_TARGET_NETNSID /
 IFLA_LINK_NETNSID are EINVAL (no namespace ids).
+
+## Ethtool, sock_diag and genetlink gaps
+
+**Location**: `net/ethtool/`, `net/netlink/sock_diag.rs`, `net/netlink/genetlink.rs`
+
+- `SIOCETHTOOL` and the `"ethtool"` generic netlink family are read-only
+  (`ETHTOOL_SSET`/`SFEATURES`/`SLINKSETTINGS` and genetlink `*_SET` return
+  `EOPNOTSUPP`): no pause, coalesce, WOL, EEE, FEC, cable test, EEPROM, or
+  register dump, and no ethtool multicast notifications.
+- `NETLINK_SOCK_DIAG`: non-dump single-socket `SOCK_DIAG_BY_FAMILY`
+  lookups are supported for `AF_INET` only (`AF_UNIX`, `AF_PACKET`, and
+  `AF_NETLINK` return `EOPNOTSUPP`); `AF_INET` bytecode filters
+  (`INET_DIAG_REQ_BYTECODE`) and extended `INET_DIAG_INFO` (`tcp_info`) /
+  `INET_DIAG_CONG` attributes are not emitted; `AF_INET6` returns an empty
+  dump.
+- `NETLINK_GENERIC`: static built-in family table (`nlctrl`, `ethtool`);
+  no `CTRL_CMD_GETPOLICY` or dynamic family registration yet.
 
 ## io_uring gaps
 

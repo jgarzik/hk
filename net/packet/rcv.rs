@@ -478,3 +478,31 @@ pub fn proc_net_packet(net: &crate::net::NetNamespace) -> Vec<u8> {
         }
     })
 }
+
+/// Walk AF_PACKET sockets of `net` under RCU for `NETLINK_SOCK_DIAG`
+pub(crate) fn walk_diag(
+    net: &crate::net::NetNamespace,
+    mut f: impl FnMut(crate::net::netlink::sock_diag::PacketDiagEntry) -> bool,
+) {
+    use crate::net::netlink::sock_diag::PacketDiagEntry;
+    let g = crate::sync::rcu::read_lock();
+    for s in net.packet.sklist.iter_ref(&g) {
+        let (num, ifindex) = s.bound();
+        let rmem = s.rxq.rmem() as u32;
+        let entry = PacketDiagEntry {
+            stype: s.sk.stype as u8,
+            num,
+            ifindex: ifindex.max(0) as u32,
+            ino: s.sk.ino.load(Ordering::Acquire) as u32,
+            uid: s.sk.cred.fsuid,
+            rmem,
+            rcvbuf: s.sk.rcvbuf(),
+            wmem: 0,
+            sndbuf: s.sk.sndbuf(),
+            drops: s.sk.drops.load(Ordering::Relaxed),
+        };
+        if !f(entry) {
+            return;
+        }
+    }
+}

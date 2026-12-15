@@ -38,10 +38,10 @@ MIRROR=${DEBIAN_MIRROR:-http://deb.debian.org/debian}
 CACHE_DIR=${DEBIAN_CACHE_DIR:-$HOME/.cache/hk-debian}
 KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg
 
-# Package set: ROADMAP Phase 0 (P) + iputils-ping for L4 DEB_NET.
+# Package set: ROADMAP Phase 0 (P) + iputils-ping and ethtool for L4 DEB_NET.
 # sysvinit-core provides PID 1; minbase brings apt, bash, coreutils, dpkg,
 # login, util-linux (agetty, su).
-PACKAGES="sysvinit-core,iproute2,ifupdown,isc-dhcp-client,procps,strace,iputils-ping"
+PACKAGES="sysvinit-core,iproute2,ifupdown,isc-dhcp-client,procps,strace,iputils-ping,ethtool"
 
 for tool in mmdebstrap newuidmap python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then

@@ -38,6 +38,9 @@ pub const SIOCGIFMTU: u32 = 0x8921;
 pub const SIOCSIFMTU: u32 = 0x8922;
 pub const SIOCGIFHWADDR: u32 = 0x8927;
 pub const SIOCGIFINDEX: u32 = 0x8933;
+pub const SIOCGIFTXQLEN: u32 = 0x8942;
+pub const SIOCSIFTXQLEN: u32 = 0x8943;
+pub const SIOCETHTOOL: u32 = 0x8946;
 
 /// sizeof(struct ifreq)
 const IFREQ_LEN: usize = 40;
@@ -91,6 +94,11 @@ impl Ifreq {
         self.raw[16..20].copy_from_slice(&v.to_ne_bytes());
     }
 
+    /// ifr_data pointer (offset 16, 64-bit)
+    fn data_ptr(&self) -> u64 {
+        u64::from_ne_bytes(self.raw[16..24].try_into().unwrap())
+    }
+
     fn short(&self) -> u16 {
         u16::from_ne_bytes([self.raw[16], self.raw[17]])
     }
@@ -130,8 +138,12 @@ fn dev_by_name(net: &NetNamespace, name: &str) -> Result<Arc<NetDevice>, KernelE
 pub fn ioctl(net: &NetNamespace, inet: bool, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     match cmd {
         SIOCGIFCONF => ifconf(net, arg),
+        SIOCETHTOOL => {
+            let ifr = Ifreq::read(arg)?;
+            crate::net::ethtool::ioctl::dev_ethtool(net, ifr.name(), ifr.data_ptr())
+        }
         SIOCGIFNAME | SIOCGIFINDEX | SIOCGIFFLAGS | SIOCSIFFLAGS | SIOCGIFMTU | SIOCSIFMTU
-        | SIOCGIFHWADDR => {
+        | SIOCGIFHWADDR | SIOCGIFTXQLEN | SIOCSIFTXQLEN => {
             let mut ifr = Ifreq::read(arg)?;
             dev_ifreq(net, cmd, &mut ifr)?;
             ifr.write(arg)
@@ -160,7 +172,7 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
     }
     // Changes look the device up under RTNL (Linux dev_ifsioc runs
     // under rtnl_lock): an unregistered device is never found
-    let r = if cmd == SIOCSIFFLAGS || cmd == SIOCSIFMTU {
+    let r = if matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFTXQLEN) {
         need_admin()?;
         Some(rtnl::lock())
     } else {
@@ -171,6 +183,7 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
         SIOCGIFINDEX => ifr.set_i32(dev.ifindex() as i32),
         SIOCGIFFLAGS => ifr.set_short(dev.get_flags() as u16),
         SIOCGIFMTU => ifr.set_i32(dev.mtu() as i32),
+        SIOCGIFTXQLEN => ifr.set_i32(dev.txqlen() as i32),
         SIOCGIFHWADDR => {
             ifr.raw[16..IFREQ_LEN].fill(0);
             ifr.raw[16..18].copy_from_slice(&dev.link().dev_type.to_ne_bytes());
@@ -183,6 +196,17 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
         SIOCSIFMTU => {
             let r = r.as_ref().ok_or(KernelError::InvalidArgument)?;
             rtnl::dev_set_mtu(r, net, &dev, ifr.i32(), NlInfo::default())?;
+        }
+        SIOCSIFTXQLEN => {
+            let q = ifr.i32();
+            if q < 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            let new_q = q as u32;
+            if dev.txqlen() != new_q {
+                dev.store_txqlen(new_q);
+                crate::net::netlink::rtnetlink::notify_link(net, &dev, NlInfo::default());
+            }
         }
         _ => return Err(KernelError::NotTty),
     }

@@ -115,9 +115,9 @@ def build_qemu_cmd(arch: str, work: Path, combined_cpio: Path, mem: str, smp: st
             "-serial",
             "null",
             "-netdev",
-            "user,id=n0",
+            "user,id=n0,ipv6=off",
             "-device",
-            "virtio-net-pci,netdev=n0",
+            "virtio-net-pci,disable-legacy=on,netdev=n0",
         ]
         if (
             os.uname().machine == "x86_64"
@@ -157,9 +157,9 @@ def build_qemu_cmd(arch: str, work: Path, combined_cpio: Path, mem: str, smp: st
         "-append",
         cmdline,
         "-netdev",
-        "user,id=n0",
+        "user,id=n0,ipv6=off",
         "-device",
-        "virtio-net-pci,netdev=n0",
+        "virtio-net-pci,disable-legacy=on,netdev=n0",
     ]
     if os.uname().machine == "aarch64" and os.access("/dev/kvm", os.W_OK) and os.environ.get("NO_KVM") != "1":
         cmd += ["-accel", "kvm", "-machine", "virt,gic-version=host", "-cpu", "host"]

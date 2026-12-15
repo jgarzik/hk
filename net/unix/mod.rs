@@ -516,6 +516,54 @@ impl UnixTable {
             }
         }
     }
+
+    /// Walk all live AF_UNIX sockets bucket by bucket for `NETLINK_SOCK_DIAG`
+    /// (zero allocations under bucket spinlock; never takes `UnixSock.st`).
+    pub(crate) fn walk_diag(
+        &self,
+        mut f: impl FnMut(crate::net::netlink::sock_diag::UnixDiagEntry<'_>) -> bool,
+    ) {
+        use crate::net::netlink::sock_diag::UnixDiagEntry;
+        for b in self.buckets.iter() {
+            let b = b.lock();
+            for e in b.iter().filter(|e| e.is_live()) {
+                let s = e.get();
+                let ino = s.sk.ino.load(Ordering::Acquire) as u32;
+                if ino == 0 {
+                    continue;
+                }
+                let state = s.state();
+                let addr_guard = s.addr.read();
+                let name = addr_guard.as_ref().map(|a| &a.name[SUN_PATH..]);
+                let entry = UnixDiagEntry {
+                    stype: s.sk.stype as u8,
+                    state,
+                    ino,
+                    name,
+                    rqueue: if state == LISTEN {
+                        s.rq.len() as u32
+                    } else {
+                        s.inq_len.load(Ordering::Relaxed) as u32
+                    },
+                    wqueue: if state == LISTEN {
+                        s.backlog.load(Ordering::Relaxed)
+                    } else {
+                        s.wmem.load(Ordering::Relaxed) as u32
+                    },
+                    shutdown: s.sk.shutdown(),
+                    uid: s.sk.cred.euid,
+                    rmem: s.inq_len.load(Ordering::Relaxed) as u32,
+                    rcvbuf: s.sk.rcvbuf(),
+                    wmem: s.wmem.load(Ordering::Relaxed) as u32,
+                    sndbuf: s.sk.sndbuf(),
+                    drops: s.sk.drops.load(Ordering::Relaxed),
+                };
+                if !f(entry) {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Linux unix_insert_bsd_socket

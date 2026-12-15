@@ -169,6 +169,9 @@ struct VirtioNet {
     netdev: Once<Weak<NetDevice>>,
     /// A config interrupt not yet handled by the poll
     config_pending: AtomicBool,
+    /// Virtqueue ring sizes captured at probe for lock-free ethtool queries
+    rx_ring_num: u32,
+    tx_ring_num: u32,
 }
 
 impl VirtioNet {
@@ -401,6 +404,31 @@ impl NetDeviceOps for VirtioNetOps {
         self.device.rx_cb.disable();
         Ok(())
     }
+
+    fn ethtool_info(&self) -> crate::net::ethtool::EthtoolInfo {
+        use crate::net::ethtool::{EthtoolChannels, EthtoolInfo, EthtoolRing};
+        EthtoolInfo {
+            driver: Some("virtio_net"),
+            has_link_settings: true,
+            ring: Some(EthtoolRing {
+                rx_max_pending: self.device.rx_ring_num,
+                tx_max_pending: self.device.tx_ring_num,
+                rx_pending: self.device.rx_ring_num,
+                tx_pending: self.device.tx_ring_num,
+            }),
+            channels: Some(EthtoolChannels {
+                max_rx: 0,
+                max_tx: 0,
+                max_other: 0,
+                max_combined: 1,
+                rx_count: 0,
+                tx_count: 0,
+                other_count: 0,
+                combined_count: 1,
+            }),
+            ..EthtoolInfo::default()
+        }
+    }
 }
 
 struct VirtioNetWrapper {
@@ -545,6 +573,8 @@ impl VirtioDriver for VirtioNetDriver {
         let omem = try_arc_uninit::<VirtioNetOps>()?;
         let mac = read_mac(&vdev);
         let (rx, tx) = setup_queues(&vdev)?;
+        let rx_ring_num = u32::from(rx.vq.num());
+        let tx_ring_num = u32::from(tx.vq.num());
         let rx_cb = rx.vq.cb();
         let device = arc_write(
             dmem,
@@ -557,6 +587,8 @@ impl VirtioDriver for VirtioNetDriver {
                 napi: Napi::new(NAPI_POLL_WEIGHT),
                 netdev: Once::new(),
                 config_pending: AtomicBool::new(false),
+                rx_ring_num,
+                tx_ring_num,
             },
         );
         let ops: Arc<dyn NetDeviceOps> = arc_write(
