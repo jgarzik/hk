@@ -28,14 +28,17 @@
 //! - TRACEFS_CHOWN: after a mount with uid=1000,gid=1001,mode=0750, a
 //!   chown of `trace` is judged against that owner: uid 1000 may give
 //!   it to itself, uid 1001 (group member, not the owner) is EPERM
+//! - TRACEFS_COMPAT: on hk, enabling `events/compat/enable` records
+//!   compat_cmd, compat_enoent and compat_fstype misses in `trace`
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, linux_at_least, msleep, read_file, skip};
 use crate::proc::sysfs::each_entry;
 use hk_syscall::{
     LinuxStatFs, O_DIRECT, O_DIRECTORY, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY, Stat, sys_chown,
-    sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_openat2, sys_pread64,
-    sys_setresgid, sys_setresuid, sys_stat, sys_statfs, sys_umount2, sys_wait4, sys_write,
+    sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_openat2, sys_prctl,
+    sys_pread64, sys_setresgid, sys_setresuid, sys_stat, sys_statfs, sys_umount2, sys_wait4,
+    sys_write,
 };
 
 const MP: &[u8] = b"/sys/kernel/tracing\0";
@@ -62,6 +65,7 @@ pub fn run_tests() {
         skip(b"TRACEFS_READDIR", b"host kernel without tracefs");
         skip(b"TRACEFS_OWNER", b"host kernel without tracefs");
         skip(b"TRACEFS_CHOWN", b"host kernel without tracefs");
+        skip(b"TRACEFS_COMPAT", b"hk compat trace system");
         return;
     }
     report_r(b"TRACEFS_TRACE", mounted(r));
@@ -84,6 +88,14 @@ pub fn run_tests() {
             sys_umount2(b"/tmp/tr2\0".as_ptr(), 0);
         }
         report_r(b"TRACEFS_CHOWN", r);
+        if host_mode() {
+            skip(b"TRACEFS_COMPAT", b"hk compat trace system");
+        } else {
+            let r = compat_events();
+            write_str(COMPAT, b"0");
+            truncate();
+            report_r(b"TRACEFS_COMPAT", r);
+        }
         sys_umount2(MP.as_ptr(), 0);
     }
 }
@@ -229,6 +241,7 @@ const EINVAL: i64 = -22;
 const ALL: &[u8] = b"/sys/kernel/tracing/events/enable\0";
 const SYS: &[u8] = b"/sys/kernel/tracing/events/xhci-hcd/enable\0";
 const EV: &[u8] = b"/sys/kernel/tracing/events/xhci-hcd/xhci_urb_enqueue/enable\0";
+const COMPAT: &[u8] = b"/sys/kernel/tracing/events/compat/enable\0";
 
 /// Write `data` to `path` in one write(2): its result, or the open's
 fn write_str(path: &[u8], data: &[u8]) -> i64 {
@@ -318,6 +331,38 @@ fn events() -> R {
         )?;
     }
     Ok(())
+}
+
+fn compat_events() -> R {
+    let w = write_str(COMPAT, b"1");
+    check(b"enable compat", w == 1, w)?;
+    check(b"compat reads 1", reads(COMPAT, b"1\n"), 1)?;
+    truncate();
+    let _ = sys_prctl(0x7fff_0001, 0, 0, 0, 0);
+    let _ = sys_open(b"/proc/no_such_compat_probe\0".as_ptr(), O_RDONLY, 0);
+    let _ = sys_mount(
+        b"none\0".as_ptr(),
+        b"/tmp\0".as_ptr(),
+        b"no_such_compat_fs\0".as_ptr(),
+        0,
+        0,
+    );
+    let mut buf = [0u8; 4096];
+    let n = read_file(TRACE, &mut buf);
+    check(b"read trace", n > 0, n)?;
+    let text = &buf[..n as usize];
+    let has = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
+    check(b"compat_cmd", has(b"compat_cmd: op=prctl"), n)?;
+    check(
+        b"compat_enoent",
+        has(b"compat_enoent: path=/proc/no_such_compat_probe"),
+        n,
+    )?;
+    check(
+        b"compat_fstype",
+        has(b"compat_fstype: name=no_such_compat_fs"),
+        n,
+    )
 }
 
 /// Whether directory `dir` lists `name` with d_type `ty`

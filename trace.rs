@@ -118,6 +118,15 @@ crate::percpu! {
     static RINGS: Once<Box<IrqSpinlock<Ring>>> = Once::new();
 }
 
+crate::percpu! {
+    /// Recursion guard for `tp_printk`: a tracepoint emitted inside
+    /// printk/console skips the printk mirror
+    static IN_TP_PRINTK: AtomicBool = AtomicBool::new(false);
+}
+
+/// Mirror trace events to printk (Linux `tp_printk` boot parameter)
+static TP_PRINTK: AtomicBool = AtomicBool::new(false);
+
 /// Events dropped for lack of a ring
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -214,6 +223,21 @@ fn set_clr(systems: &[&'static TraceSystem], spec: &str, on: bool) -> Result<(),
         (true, Some(e)) => Err(e),
         (true, None) => Ok(()),
     }
+}
+
+/// Whether `cmdline` enables `tp_printk` (Linux `set_tracepoint_printk`:
+/// `tp_printk` or `tp_printk=<val>` other than `=0` / `=off`; ignores
+/// `tp_printk_stop_on_boot`)
+fn parse_tp_printk(cmdline: &str) -> bool {
+    let mut on = false;
+    for w in cmdline.split_whitespace() {
+        if w == "tp_printk" {
+            on = true;
+        } else if let Some(val) = w.strip_prefix("tp_printk=") {
+            on = val != "0" && val != "off";
+        }
+    }
+    on
 }
 
 /// The `trace_event=` boot parameters' events, comma separated, every
@@ -396,6 +420,14 @@ pub fn emit(ev: &TraceEvent, args: fmt::Arguments<'_>) {
     hdr[6..14].copy_from_slice(&crate::time::monotonic_ns().to_le_bytes());
     hdr[14..30].copy_from_slice(&cur.comm());
     ring.lock().push(&hdr, &text[..tlen]);
+    if TP_PRINTK.load(Ordering::Relaxed) && !IN_TP_PRINTK.get(cpu).swap(true, Ordering::Acquire) {
+        let cb = cur.comm();
+        let cl = cb.iter().position(|&c| c == 0).unwrap_or(cb.len());
+        let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("?");
+        let msg = core::str::from_utf8(&text[..tlen]).unwrap_or("?");
+        crate::printkln!("{}-{} [{:03}] {}", comm, cur.tid(), cpu, msg);
+        IN_TP_PRINTK.get(cpu).store(false, Ordering::Release);
+    }
 }
 
 /// One record copied out of a ring
@@ -529,6 +561,7 @@ fn reset() {
 /// (the events directory); the rings now if `trace_event=` asks for
 /// events (Linux setup_trace_event expands the ring buffer)
 pub fn init() {
+    TP_PRINTK.store(parse_tp_printk(crate::cmdline::saved()), Ordering::Relaxed);
     if boot_events().next().is_some() {
         let _g = EVENT_MUTEX.lock();
         let _ = update_buffers();
@@ -538,6 +571,105 @@ pub fn init() {
         let f = arc_nofail(AllEnable);
         let _ = tracefs::create_file(b"enable", 0o640, Some(&events), f);
         EVENTS_DIR.call_once(|| events);
+    }
+}
+
+/// Compatibility miss ledger (`trace_event=compat`, mirrored to serial
+/// with `tp_printk`): one event per "not implemented" refusal so
+/// userland bring-up measures exact gaps in ledger order.
+pub mod compat {
+    use super::{TraceEvent, TraceSystem, emit};
+
+    static ENOSYS: TraceEvent = TraceEvent::new("compat_enosys");
+    static IOCTL: TraceEvent = TraceEvent::new("compat_ioctl");
+    static SOCKOPT: TraceEvent = TraceEvent::new("compat_sockopt");
+    static SOCKFAM: TraceEvent = TraceEvent::new("compat_sockfam");
+    static NETLINK: TraceEvent = TraceEvent::new("compat_netlink");
+    static FSTYPE: TraceEvent = TraceEvent::new("compat_fstype");
+    static MNTFLAG: TraceEvent = TraceEvent::new("compat_mntflag");
+    static CMD: TraceEvent = TraceEvent::new("compat_cmd");
+    static ENOENT: TraceEvent = TraceEvent::new("compat_enoent");
+
+    pub static TRACE_SYSTEM: TraceSystem = TraceSystem {
+        name: "compat",
+        events: &[
+            &ENOSYS, &IOCTL, &SOCKOPT, &SOCKFAM, &NETLINK, &FSTYPE, &MNTFLAG, &CMD, &ENOENT,
+        ],
+    };
+
+    #[inline]
+    pub fn enosys(nr: u64) {
+        if ENOSYS.enabled() {
+            emit(&ENOSYS, format_args!("nr={nr}"));
+        }
+    }
+
+    #[inline]
+    pub fn ioctl(kind: &'static str, cmd: u32, errno: i32) {
+        if IOCTL.enabled() {
+            emit(
+                &IOCTL,
+                format_args!("kind={kind} cmd=0x{cmd:x} errno={errno}"),
+            );
+        }
+    }
+
+    #[inline]
+    pub fn sockopt(set: bool, level: i32, opt: i32) {
+        if SOCKOPT.enabled() {
+            let dir = if set { "set" } else { "get" };
+            emit(&SOCKOPT, format_args!("dir={dir} level={level} opt={opt}"));
+        }
+    }
+
+    #[inline]
+    pub fn sockfam(domain: i32, stype: i32, proto: i32) {
+        if SOCKFAM.enabled() {
+            emit(
+                &SOCKFAM,
+                format_args!("family={domain} type={stype} proto={proto}"),
+            );
+        }
+    }
+
+    #[inline]
+    pub fn netlink(proto: i32, msg_type: u16) {
+        if NETLINK.enabled() {
+            emit(&NETLINK, format_args!("family={proto} type={msg_type}"));
+        }
+    }
+
+    #[inline]
+    pub fn fstype(name: &str) {
+        if FSTYPE.enabled() {
+            emit(&FSTYPE, format_args!("name={name}"));
+        }
+    }
+
+    #[inline]
+    pub fn mntflag(unknown: u64) {
+        if MNTFLAG.enabled() {
+            emit(&MNTFLAG, format_args!("flags=0x{unknown:x}"));
+        }
+    }
+
+    #[inline]
+    pub fn cmd(op: &'static str, cmd: i32) {
+        if CMD.enabled() {
+            emit(&CMD, format_args!("op={op} cmd={cmd}"));
+        }
+    }
+
+    #[inline]
+    pub fn enoent(path: &[u8]) {
+        if ENOENT.enabled()
+            && (path.starts_with(b"/proc/")
+                || path.starts_with(b"/sys/")
+                || path.starts_with(b"/dev/"))
+        {
+            let s = core::str::from_utf8(path).unwrap_or("?");
+            emit(&ENOENT, format_args!("path={s}"));
+        }
     }
 }
 
@@ -607,5 +739,17 @@ mod tests {
         assert!(matches!(parse_enable(b"0"), Ok(false)));
         assert!(parse_enable(b"2").is_err());
         assert!(parse_enable(b"x").is_err());
+    }
+
+    #[test]
+    fn tp_printk_cmdline() {
+        assert!(!parse_tp_printk("console=ttyS0"));
+        assert!(parse_tp_printk("trace_event=compat tp_printk"));
+        assert!(parse_tp_printk("tp_printk=1"));
+        assert!(!parse_tp_printk("tp_printk=0"));
+        assert!(!parse_tp_printk("tp_printk=off"));
+        assert!(!parse_tp_printk("tp_printk_stop_on_boot"));
+        assert!(!parse_tp_printk("tp_printk tp_printk=off"));
+        assert!(parse_tp_printk("tp_printk=0 tp_printk"));
     }
 }

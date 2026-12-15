@@ -285,6 +285,7 @@ pub fn sys_mount(
         return Err(KernelError::NotPermitted);
     }
     if flags & !ms::KNOWN != 0 {
+        crate::trace::compat::mntflag(flags & !ms::KNOWN);
         return Err(KernelError::InvalidArgument);
     }
     // Linux path_mount's order
@@ -330,7 +331,10 @@ fn new_mount(
     flags: u64,
     data: &[u8],
 ) -> Result<(), KernelError> {
-    let fs_type = super::superblock::find_filesystem(fstype).ok_or(KernelError::NoDevice)?;
+    let Some(fs_type) = super::superblock::find_filesystem(fstype) else {
+        crate::trace::compat::fstype(fstype);
+        return Err(KernelError::NoDevice);
+    };
     if !mp
         .dentry
         .get_inode()
@@ -504,7 +508,24 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KernelResult<i64> {
 
     // Everything else is the file's own (Linux vfs_ioctl ->
     // f_op->unlocked_ioctl): devices, sockets, ...
-    file.ops().ioctl(&file, cmd, arg)
+    let res = file.ops().ioctl(&file, cmd, arg);
+    if let Err(
+        e
+        @ (KernelError::NotTty | KernelError::OperationNotSupported | KernelError::NotImplemented),
+    ) = res
+    {
+        let kind = match file.get_inode().and_then(|i| i.mode().file_type()) {
+            Some(crate::fs::inode::FileType::CharDev) => "chr",
+            Some(crate::fs::inode::FileType::BlockDev) => "blk",
+            Some(crate::fs::inode::FileType::Socket) => "sock",
+            Some(crate::fs::inode::FileType::Fifo) => "pipe",
+            Some(crate::fs::inode::FileType::Regular) => "reg",
+            Some(crate::fs::inode::FileType::Directory) => "dir",
+            _ => "other",
+        };
+        crate::trace::compat::ioctl(kind, cmd, e.errno());
+    }
+    res
 }
 
 // =============================================================================

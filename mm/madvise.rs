@@ -30,6 +30,7 @@ type Punch = (crate::fs::FileRef, u64, u64);
 /// madvise(2): give advice about [start, start + len) (Linux do_madvise)
 pub fn sys_madvise(start: u64, len: u64, advice: i32) -> KernelResult<()> {
     if !valid(advice) {
+        crate::trace::compat::cmd("madvise", advice);
         return Err(KernelError::InvalidArgument);
     }
     let Some(end) = check_range(start, len)? else {

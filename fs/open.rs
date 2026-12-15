@@ -242,10 +242,14 @@ impl OpenAt<'_> {
 /// do_filp_open).
 fn open_target(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<(Path, bool), KernelError> {
     let links = Cell::new(0);
-    match open_target_nd(at, path, op, true, &links) {
+    let r = match open_target_nd(at, path, op, true, &links) {
         Err(KernelError::NoChild) => open_target_nd(at, path, op, false, &links),
         r => r,
+    };
+    if matches!(r, Err(KernelError::NotFound)) {
+        crate::trace::compat::enoent(path);
     }
+    r
 }
 
 /// [`open_target`], its lookup's walks starting in RCU mode if `rcu`

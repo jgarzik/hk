@@ -48,8 +48,25 @@ fn type_flags(f: i32) -> KernelResult<(bool, bool)> {
 /// socket(domain, type, protocol)
 pub fn sys_socket(domain: i32, stype: i32, protocol: i32) -> KernelResult<i32> {
     let (nb, cloexec) = type_flags(stype & !SOCK_TYPE_MASK)?;
-    let s = sock_create(domain, stype & SOCK_TYPE_MASK, protocol)?;
+    let s = create_logged(domain, stype & SOCK_TYPE_MASK, protocol)?;
     fd_install(sock_alloc_file(s, nb)?, cloexec)
+}
+
+fn create_logged(
+    domain: i32,
+    stype: i32,
+    protocol: i32,
+) -> KernelResult<Arc<dyn crate::net::socket::ProtoOps>> {
+    let r = sock_create(domain, stype, protocol);
+    if matches!(
+        r,
+        Err(KernelError::AddressFamilyNotSupported
+            | KernelError::ProtocolNotSupported
+            | KernelError::SocketTypeNotSupported)
+    ) {
+        crate::trace::compat::sockfam(domain, stype, protocol);
+    }
+    r
 }
 
 /// socketpair(domain, type, protocol, sv) (Linux __sys_socketpair):
@@ -64,7 +81,7 @@ pub fn sys_socketpair(
 ) -> KernelResult<()> {
     let (nb, cloexec) = type_flags(stype & !SOCK_TYPE_MASK)?;
     sv.write(&sv.read()?)?;
-    let create = || sock_create(domain, stype & SOCK_TYPE_MASK, protocol);
+    let create = || create_logged(domain, stype & SOCK_TYPE_MASK, protocol);
     let a = ScopeGuard::new_with_data(create()?, |s| s.release());
     let b = ScopeGuard::new_with_data(create()?, |s| s.release());
     a.socketpair(&**b)?;
@@ -179,11 +196,18 @@ pub fn sys_setsockopt(
         ptr: val.addr(),
         len: len as usize,
     };
-    match s.setsockopt(level, opt, v) {
+    let r = match s.setsockopt(level, opt, v) {
         Some(r) => r,
         None if level == SOL_SOCKET => sock_setsockopt(&*s, opt, v),
         None => Err(KernelError::NoProtocolOption),
+    };
+    if matches!(
+        r,
+        Err(KernelError::NoProtocolOption | KernelError::OperationNotSupported)
+    ) {
+        crate::trace::compat::sockopt(true, level, opt);
     }
+    r
 }
 
 /// getsockopt(fd, level, optname, optval, optlen)
@@ -203,10 +227,22 @@ pub fn sys_getsockopt(
         ptr: val.addr(),
         len: len as usize,
     };
-    let out = match s.getsockopt_in(level, opt, v) {
-        Some(r) => r?,
-        None if level == SOL_SOCKET => sock_getsockopt(&*s, opt)?,
-        None => return Err(KernelError::NoProtocolOption),
+    let res = match s.getsockopt_in(level, opt, v) {
+        Some(r) => r,
+        None if level == SOL_SOCKET => sock_getsockopt(&*s, opt),
+        None => Err(KernelError::NoProtocolOption),
+    };
+    let out = match res {
+        Ok(out) => out,
+        Err(e) => {
+            if matches!(
+                e,
+                KernelError::NoProtocolOption | KernelError::OperationNotSupported
+            ) {
+                crate::trace::compat::sockopt(false, level, opt);
+            }
+            return Err(e);
+        }
     };
     put_opt(out, val, lenp, len)
 }

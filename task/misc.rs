@@ -582,7 +582,10 @@ pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Ker
 
         PR_SET_IO_FLUSHER | PR_GET_IO_FLUSHER => io_flusher(option, arg2, arg3 | arg4 | arg5),
 
-        _ => Err(KernelError::InvalidArgument), // unsupported operation
+        _ => {
+            crate::trace::compat::cmd("prctl", option);
+            Err(KernelError::InvalidArgument) // unsupported operation
+        }
     }
 }
 

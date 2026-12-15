@@ -1075,7 +1075,10 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
     if stype != SOCK_RAW && stype != SOCK_DGRAM {
         return Err(KernelError::SocketTypeNotSupported);
     }
-    let p = proto(protocol).ok_or(KernelError::ProtocolNotSupported)?;
+    let Some(p) = proto(protocol) else {
+        crate::trace::compat::netlink(protocol, 0);
+        return Err(KernelError::ProtocolNotSupported);
+    };
     Ok(NlSock::new(p, protocol, stype)?)
 }
 

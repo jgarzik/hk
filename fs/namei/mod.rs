@@ -198,10 +198,14 @@ pub fn path_lookupat(
 /// path_lookupat: in RCU mode, again in ref mode if that is ECHILD)
 pub fn path_lookup(start: Start<'_>, path: &[u8], flags: LookupFlags) -> Result<Path, KernelError> {
     let links = Cell::new(0);
-    match Nd::new(start, flags, true, &links)?.lookup(start, path, flags) {
+    let r = match Nd::new(start, flags, true, &links)?.lookup(start, path, flags) {
         Err(ECHILD) => Nd::new(start, flags, false, &links)?.lookup(start, path, flags),
         r => r,
+    };
+    if matches!(r, Err(KernelError::NotFound)) {
+        crate::trace::compat::enoent(path);
     }
+    r
 }
 
 /// Where a walk starts (Linux path_init: nd->dfd, or a path the caller

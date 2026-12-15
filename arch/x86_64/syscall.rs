@@ -880,7 +880,10 @@ pub fn x86_64_syscall_dispatch(
         SYS_VFORK => crate::task::syscall::sys_vfork().ret() as u64,
         _ => match sys_of(num) {
             Some(s) => crate::syscall::dispatch(s, args),
-            None => crate::util::error::KernelError::NotImplemented.sysret() as u64,
+            None => {
+                crate::trace::compat::enosys(num);
+                crate::util::error::KernelError::NotImplemented.sysret() as u64
+            }
         },
     }
 }
