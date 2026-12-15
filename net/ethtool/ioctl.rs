@@ -1,5 +1,7 @@
 //! `SIOCETHTOOL` ioctl dispatch (Linux net/ethtool/ioctl.c)
 
+use core::mem::size_of;
+
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::ethtool::{
@@ -7,8 +9,9 @@ use crate::net::ethtool::{
     LINK_MODE_NAMES, STAT_NAMES, XCVR_INTERNAL, link_mode, stat_values, stats_count,
 };
 use crate::net::rtnl;
-use crate::uaccess::{copy_from_user, copy_to_user};
+use crate::uaccess::{UserPtr, ioctl_read};
 use crate::util::error::KernelError;
+use crate::util::pod::FromBytes;
 
 // Ethtool ioctl command IDs (Linux include/uapi/linux/ethtool.h)
 pub const ETHTOOL_GSET: u32 = 0x0000_0001;
@@ -50,6 +53,197 @@ pub const ETHTOOL_GLINKSETTINGS: u32 = 0x0000_004c;
 pub const ETHTOOL_SLINKSETTINGS: u32 = 0x0000_004d;
 pub const ETHTOOL_PHY_GTUNABLE: u32 = 0x0000_004e;
 pub const ETHTOOL_GFECPARAM: u32 = 0x0000_0050;
+
+// Linux UAPI ethtool structures (include/uapi/linux/ethtool.h), verified
+// zero-padding via `pod!` and exact ABI sizes at compile time.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolValue {
+    cmd: u32,
+    data: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolDrvInfo {
+    cmd: u32,
+    driver: [u8; 32],
+    version: [u8; 32],
+    fw_version: [u8; 32],
+    bus_info: [u8; 32],
+    erom_version: [u8; 32],
+    reserved2: [u8; 12],
+    n_priv_flags: u32,
+    n_stats: u32,
+    testinfo_len: u32,
+    eedump_len: u32,
+    regdump_len: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolCmd {
+    cmd: u32,
+    supported: u32,
+    advertising: u32,
+    speed: u16,
+    duplex: u8,
+    port: u8,
+    phy_address: u8,
+    transceiver: u8,
+    autoneg: u8,
+    mdio_support: u8,
+    maxtxpkt: u32,
+    maxrxpkt: u32,
+    speed_hi: u16,
+    eth_tp_mdix: u8,
+    eth_tp_mdix_ctrl: u8,
+    lp_advertising: u32,
+    reserved: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolLinkSettings {
+    cmd: u32,
+    speed: u32,
+    duplex: u8,
+    port: u8,
+    phy_address: u8,
+    autoneg: u8,
+    mdio_support: u8,
+    eth_tp_mdix: u8,
+    eth_tp_mdix_ctrl: u8,
+    link_mode_masks_nwords: i8,
+    transceiver: u8,
+    master_slave_cfg: u8,
+    master_slave_state: u8,
+    rate_matching: u8,
+    reserved: [u32; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolRingParam {
+    cmd: u32,
+    rx_max_pending: u32,
+    rx_mini_max_pending: u32,
+    rx_jumbo_max_pending: u32,
+    tx_max_pending: u32,
+    rx_pending: u32,
+    rx_mini_pending: u32,
+    rx_jumbo_pending: u32,
+    tx_pending: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolChannels {
+    cmd: u32,
+    max_rx: u32,
+    max_tx: u32,
+    max_other: u32,
+    max_combined: u32,
+    rx_count: u32,
+    tx_count: u32,
+    other_count: u32,
+    combined_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolPermAddr {
+    cmd: u32,
+    size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolSsetInfo {
+    cmd: u32,
+    reserved: u32,
+    sset_mask: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolGstrings {
+    cmd: u32,
+    string_set: u32,
+    len: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolStats {
+    cmd: u32,
+    n_stats: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolGfeatures {
+    cmd: u32,
+    size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EthtoolGetFeaturesBlock {
+    available: u32,
+    requested: u32,
+    active: u32,
+    never_changed: u32,
+}
+
+crate::pod!(
+    EthtoolValue { cmd, data };
+    EthtoolDrvInfo {
+        cmd, driver, version, fw_version, bus_info, erom_version, reserved2,
+        n_priv_flags, n_stats, testinfo_len, eedump_len, regdump_len
+    };
+    EthtoolCmd {
+        cmd, supported, advertising, speed, duplex, port, phy_address,
+        transceiver, autoneg, mdio_support, maxtxpkt, maxrxpkt, speed_hi,
+        eth_tp_mdix, eth_tp_mdix_ctrl, lp_advertising, reserved
+    };
+    EthtoolLinkSettings {
+        cmd, speed, duplex, port, phy_address, autoneg, mdio_support,
+        eth_tp_mdix, eth_tp_mdix_ctrl, link_mode_masks_nwords, transceiver,
+        master_slave_cfg, master_slave_state, rate_matching, reserved
+    };
+    EthtoolRingParam {
+        cmd, rx_max_pending, rx_mini_max_pending, rx_jumbo_max_pending,
+        tx_max_pending, rx_pending, rx_mini_pending, rx_jumbo_pending,
+        tx_pending
+    };
+    EthtoolChannels {
+        cmd, max_rx, max_tx, max_other, max_combined, rx_count, tx_count,
+        other_count, combined_count
+    };
+    EthtoolPermAddr { cmd, size };
+    EthtoolSsetInfo { cmd, reserved, sset_mask };
+    EthtoolGstrings { cmd, string_set, len };
+    EthtoolStats { cmd, n_stats };
+    EthtoolGfeatures { cmd, size };
+    EthtoolGetFeaturesBlock { available, requested, active, never_changed };
+);
+
+const _: () = {
+    assert!(size_of::<EthtoolValue>() == 8);
+    assert!(size_of::<EthtoolDrvInfo>() == 196);
+    assert!(size_of::<EthtoolCmd>() == 44);
+    assert!(size_of::<EthtoolLinkSettings>() == 48);
+    assert!(size_of::<EthtoolRingParam>() == 36);
+    assert!(size_of::<EthtoolChannels>() == 36);
+    assert!(size_of::<EthtoolPermAddr>() == 8);
+    assert!(size_of::<EthtoolSsetInfo>() == 16);
+    assert!(size_of::<EthtoolGstrings>() == 12);
+    assert!(size_of::<EthtoolStats>() == 8);
+    assert!(size_of::<EthtoolGfeatures>() == 8);
+    assert!(size_of::<EthtoolGetFeaturesBlock>() == 16);
+};
 
 /// Commands that read device/driver state without requiring `CAP_NET_ADMIN`
 /// (Linux `dev_ethtool` permission allowlist)
@@ -101,23 +295,9 @@ fn copy_cstr(dst: &mut [u8], s: &str) {
     dst[..n].copy_from_slice(&s.as_bytes()[..n]);
 }
 
-fn read_u32(addr: u64) -> Result<u32, KernelError> {
-    let mut b = [0u8; 4];
-    copy_from_user(&mut b, addr, 4).map_err(|_| KernelError::BadAddress)?;
-    Ok(u32::from_ne_bytes(b))
-}
-
-fn write_value(useraddr: u64, cmd: u32, data: u32) -> Result<i64, KernelError> {
-    let mut buf = [0u8; 8];
-    buf[0..4].copy_from_slice(&cmd.to_ne_bytes());
-    buf[4..8].copy_from_slice(&data.to_ne_bytes());
-    copy_to_user(useraddr, &buf).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
-}
-
 /// Entry point for `SIOCETHTOOL` (Linux `dev_ethtool`)
 pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<i64, KernelError> {
-    let ethcmd = read_u32(useraddr)?;
+    let ethcmd = UserPtr::<u32>::new(useraddr).read()?;
     let unpriv = is_unprivileged_cmd(ethcmd);
     let _rtnl = (!unpriv).then(rtnl::lock);
     let dev = net.get_device(dev_name).ok_or(KernelError::NoDevice)?;
@@ -126,25 +306,40 @@ pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<
     }
 
     match ethcmd {
-        ETHTOOL_GLINK => write_value(useraddr, ETHTOOL_GLINK, u32::from(dev.carrier_ok())),
-        ETHTOOL_GDRVINFO => get_drvinfo(&dev, useraddr),
-        ETHTOOL_GSET => get_settings(&dev, useraddr),
-        ETHTOOL_GLINKSETTINGS => get_link_ksettings(&dev, useraddr),
-        ETHTOOL_GRINGPARAM => get_ringparam(&dev, useraddr),
-        ETHTOOL_GCHANNELS => get_channels(&dev, useraddr),
-        ETHTOOL_GPERMADDR => get_perm_addr(&dev, useraddr),
-        ETHTOOL_GSSET_INFO => get_sset_info(&dev, useraddr),
-        ETHTOOL_GSTRINGS => get_strings(&dev, useraddr),
-        ETHTOOL_GSTATS => get_stats(&dev, useraddr),
-        ETHTOOL_GFEATURES => get_features(&dev, useraddr),
+        ETHTOOL_GLINK => ioctl_read(useraddr, || {
+            Ok(EthtoolValue {
+                cmd: ETHTOOL_GLINK,
+                data: u32::from(dev.carrier_ok()),
+            })
+        }),
+        ETHTOOL_GDRVINFO => ioctl_read(useraddr, || build_drvinfo(&dev)),
+        ETHTOOL_GSET => ioctl_read(useraddr, || build_settings(&dev)),
+        ETHTOOL_GLINKSETTINGS => get_link_ksettings(&dev, UserPtr::new(useraddr)),
+        ETHTOOL_GRINGPARAM => ioctl_read(useraddr, || build_ringparam(&dev)),
+        ETHTOOL_GCHANNELS => ioctl_read(useraddr, || build_channels(&dev)),
+        ETHTOOL_GPERMADDR => get_perm_addr(&dev, UserPtr::new(useraddr)),
+        ETHTOOL_GSSET_INFO => get_sset_info(&dev, UserPtr::new(useraddr)),
+        ETHTOOL_GSTRINGS => get_strings(&dev, UserPtr::new(useraddr)),
+        ETHTOOL_GSTATS => get_stats(&dev, UserPtr::new(useraddr)),
+        ETHTOOL_GFEATURES => get_features(&dev, UserPtr::new(useraddr)),
         ETHTOOL_GMSGLVL => {
             if dev.ethtool_info().driver.is_none() {
                 return Err(KernelError::OperationNotSupported);
             }
-            write_value(useraddr, ETHTOOL_GMSGLVL, 0)
+            ioctl_read(useraddr, || {
+                Ok(EthtoolValue {
+                    cmd: ETHTOOL_GMSGLVL,
+                    data: 0,
+                })
+            })
         }
         ETHTOOL_GRXCSUM | ETHTOOL_GTXCSUM | ETHTOOL_GSG | ETHTOOL_GTSO | ETHTOOL_GGSO
-        | ETHTOOL_GFLAGS | ETHTOOL_GGRO => write_value(useraddr, ethcmd, 0),
+        | ETHTOOL_GFLAGS | ETHTOOL_GGRO => ioctl_read(useraddr, || {
+            Ok(EthtoolValue {
+                cmd: ethcmd,
+                data: 0,
+            })
+        }),
         ETHTOOL_SSET | ETHTOOL_SFEATURES | ETHTOOL_SLINKSETTINGS => {
             Err(KernelError::OperationNotSupported)
         }
@@ -152,149 +347,125 @@ pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<
     }
 }
 
-/// `ETHTOOL_GDRVINFO` (Linux `ethtool_get_drvinfo`, 196 bytes)
-fn get_drvinfo(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
+/// `ETHTOOL_GDRVINFO` (Linux `ethtool_get_drvinfo`)
+fn build_drvinfo(dev: &NetDevice) -> Result<EthtoolDrvInfo, KernelError> {
     let info = dev.ethtool_info();
     // Linux ethtool_get_drvinfo returns EOPNOTSUPP when neither get_drvinfo
     // nor dev->dev.parent is set (e.g. loopback `lo`).
     let driver = info.driver.ok_or(KernelError::OperationNotSupported)?;
-    let parent = dev.parent.get();
-
-    let mut out = [0u8; 196];
-    out[0..4].copy_from_slice(&ETHTOOL_GDRVINFO.to_ne_bytes());
-    copy_cstr(&mut out[4..36], driver);
-    copy_cstr(&mut out[36..68], crate::ns::uts::UTS_RELEASE);
-    // fw_version [68..100]: empty
-    if let Some(p) = parent {
-        copy_cstr(&mut out[100..132], p.name());
+    let mut out = EthtoolDrvInfo::zeroed();
+    out.cmd = ETHTOOL_GDRVINFO;
+    copy_cstr(&mut out.driver, driver);
+    copy_cstr(&mut out.version, crate::ns::uts::UTS_RELEASE);
+    if let Some(p) = dev.parent.get() {
+        copy_cstr(&mut out.bus_info, p.name());
     }
-    // erom_version [132..164], reserved2 [164..176]: empty
-    // n_priv_flags [176..180]: 0
-    let n_stats = stats_count(dev) as u32;
-    out[180..184].copy_from_slice(&n_stats.to_ne_bytes());
-    // testinfo_len, eedump_len, regdump_len [184..196]: 0
-    copy_to_user(useraddr, &out).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
+    out.n_stats = stats_count(dev) as u32;
+    Ok(out)
 }
 
-/// `ETHTOOL_GSET` (legacy `struct ethtool_cmd`, 44 bytes)
-fn get_settings(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
+/// `ETHTOOL_GSET` (legacy `struct ethtool_cmd`)
+fn build_settings(dev: &NetDevice) -> Result<EthtoolCmd, KernelError> {
     let info = dev.ethtool_info();
     if !info.has_link_settings {
         return Err(KernelError::OperationNotSupported);
     }
-    let mut out = [0u8; 44];
-    out[0..4].copy_from_slice(&ETHTOOL_GSET.to_ne_bytes());
-    out[4..8].copy_from_slice(&info.supported.to_ne_bytes());
-    out[8..12].copy_from_slice(&info.advertising.to_ne_bytes());
-    out[12..14].copy_from_slice(&((info.speed & 0xffff) as u16).to_ne_bytes());
-    out[14] = info.duplex;
-    out[15] = info.port;
-    out[16] = 0; // phy_address
-    out[17] = XCVR_INTERNAL;
-    out[18] = info.autoneg;
-    out[19] = 0; // mdio_support
-    // maxtxpkt [20..24], maxrxpkt [24..28]: 0
-    out[28..30].copy_from_slice(&((info.speed >> 16) as u16).to_ne_bytes());
-    // eth_tp_mdix [30], eth_tp_mdix_ctrl [31], lp_advertising [32..36], reserved [36..44]: 0
-    copy_to_user(useraddr, &out).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
+    let mut out = EthtoolCmd::zeroed();
+    out.cmd = ETHTOOL_GSET;
+    out.supported = info.supported;
+    out.advertising = info.advertising;
+    out.speed = (info.speed & 0xffff) as u16;
+    out.duplex = info.duplex;
+    out.port = info.port;
+    out.transceiver = XCVR_INTERNAL;
+    out.autoneg = info.autoneg;
+    out.speed_hi = (info.speed >> 16) as u16;
+    Ok(out)
 }
 
-/// `ETHTOOL_GLINKSETTINGS` (Linux `ethtool_get_link_ksettings`, 48-byte base + 3*NWORDS*4)
-fn get_link_ksettings(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
+/// `ETHTOOL_GLINKSETTINGS` (Linux `ethtool_get_link_ksettings`)
+fn get_link_ksettings(
+    dev: &NetDevice,
+    ptr: UserPtr<EthtoolLinkSettings>,
+) -> Result<i64, KernelError> {
     let info = dev.ethtool_info();
     if !info.has_link_settings {
         return Err(KernelError::OperationNotSupported);
     }
-    let mut base = [0u8; 48];
-    copy_from_user(&mut base, useraddr, 48).map_err(|_| KernelError::BadAddress)?;
-    let req_nwords = base[15] as i8;
+    let req = ptr.read()?;
     let nwords = link_mode::NWORDS as i8;
 
-    if req_nwords != nwords {
-        let mut reply = [0u8; 48];
-        reply[0..4].copy_from_slice(&ETHTOOL_GLINKSETTINGS.to_ne_bytes());
-        reply[15] = (-nwords) as u8;
-        copy_to_user(useraddr, &reply).map_err(|_| KernelError::BadAddress)?;
+    if req.link_mode_masks_nwords != nwords {
+        let mut reply = EthtoolLinkSettings::zeroed();
+        reply.cmd = ETHTOOL_GLINKSETTINGS;
+        reply.link_mode_masks_nwords = -nwords;
+        ptr.write(&reply)?;
         return Ok(0);
     }
 
-    let mut reply = [0u8; 48 + 3 * link_mode::NWORDS * 4];
-    reply[0..4].copy_from_slice(&ETHTOOL_GLINKSETTINGS.to_ne_bytes());
-    reply[4..8].copy_from_slice(&info.speed.to_ne_bytes());
-    reply[8] = info.duplex;
-    reply[9] = info.port;
-    reply[10] = 0; // phy_address
-    reply[11] = info.autoneg;
-    reply[12] = 0; // mdio_support
-    reply[13] = 0; // eth_tp_mdix
-    reply[14] = 0; // eth_tp_mdix_ctrl
-    reply[15] = nwords as u8;
-    reply[16] = XCVR_INTERNAL;
-    // master_slave_cfg [17], master_slave_state [18], rate_matching [19], reserved[7] [20..48]: 0
+    let mut reply = EthtoolLinkSettings::zeroed();
+    reply.cmd = ETHTOOL_GLINKSETTINGS;
+    reply.speed = info.speed;
+    reply.duplex = info.duplex;
+    reply.port = info.port;
+    reply.autoneg = info.autoneg;
+    reply.link_mode_masks_nwords = nwords;
+    reply.transceiver = XCVR_INTERNAL;
+    ptr.write(&reply)?;
 
-    let stride = link_mode::NWORDS * 4;
-    // map_supported[0]
-    reply[48..52].copy_from_slice(&info.supported.to_ne_bytes());
-    // map_advertising[0]
-    reply[48 + stride..48 + stride + 4].copy_from_slice(&info.advertising.to_ne_bytes());
-    // map_lp_advertising: 0
-
-    copy_to_user(useraddr, &reply).map_err(|_| KernelError::BadAddress)?;
+    let mut masks = [0u32; 3 * link_mode::NWORDS];
+    masks[0] = info.supported;
+    masks[link_mode::NWORDS] = info.advertising;
+    ptr.tail::<u32>()?.write_slice(&masks)?;
     Ok(0)
 }
 
-/// `ETHTOOL_GRINGPARAM` (`struct ethtool_ringparam`, 36 bytes)
-fn get_ringparam(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
+/// `ETHTOOL_GRINGPARAM` (`struct ethtool_ringparam`)
+fn build_ringparam(dev: &NetDevice) -> Result<EthtoolRingParam, KernelError> {
     let ring = dev
         .ethtool_info()
         .ring
         .ok_or(KernelError::OperationNotSupported)?;
-    let mut out = [0u8; 36];
-    out[0..4].copy_from_slice(&ETHTOOL_GRINGPARAM.to_ne_bytes());
-    out[4..8].copy_from_slice(&ring.rx_max_pending.to_ne_bytes());
-    out[16..20].copy_from_slice(&ring.tx_max_pending.to_ne_bytes());
-    out[20..24].copy_from_slice(&ring.rx_pending.to_ne_bytes());
-    out[32..36].copy_from_slice(&ring.tx_pending.to_ne_bytes());
-    copy_to_user(useraddr, &out).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
+    let mut out = EthtoolRingParam::zeroed();
+    out.cmd = ETHTOOL_GRINGPARAM;
+    out.rx_max_pending = ring.rx_max_pending;
+    out.tx_max_pending = ring.tx_max_pending;
+    out.rx_pending = ring.rx_pending;
+    out.tx_pending = ring.tx_pending;
+    Ok(out)
 }
 
-/// `ETHTOOL_GCHANNELS` (`struct ethtool_channels`, 36 bytes)
-fn get_channels(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
+/// `ETHTOOL_GCHANNELS` (`struct ethtool_channels`)
+fn build_channels(dev: &NetDevice) -> Result<EthtoolChannels, KernelError> {
     let ch = dev
         .ethtool_info()
         .channels
         .ok_or(KernelError::OperationNotSupported)?;
-    let mut out = [0u8; 36];
-    out[0..4].copy_from_slice(&ETHTOOL_GCHANNELS.to_ne_bytes());
-    out[4..8].copy_from_slice(&ch.max_rx.to_ne_bytes());
-    out[8..12].copy_from_slice(&ch.max_tx.to_ne_bytes());
-    out[12..16].copy_from_slice(&ch.max_other.to_ne_bytes());
-    out[16..20].copy_from_slice(&ch.max_combined.to_ne_bytes());
-    out[20..24].copy_from_slice(&ch.rx_count.to_ne_bytes());
-    out[24..28].copy_from_slice(&ch.tx_count.to_ne_bytes());
-    out[28..32].copy_from_slice(&ch.other_count.to_ne_bytes());
-    out[32..36].copy_from_slice(&ch.combined_count.to_ne_bytes());
-    copy_to_user(useraddr, &out).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
+    Ok(EthtoolChannels {
+        cmd: ETHTOOL_GCHANNELS,
+        max_rx: ch.max_rx,
+        max_tx: ch.max_tx,
+        max_other: ch.max_other,
+        max_combined: ch.max_combined,
+        rx_count: ch.rx_count,
+        tx_count: ch.tx_count,
+        other_count: ch.other_count,
+        combined_count: ch.combined_count,
+    })
 }
 
-/// `ETHTOOL_GPERMADDR` (`struct ethtool_perm_addr`, 8-byte header + addr)
-fn get_perm_addr(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
-    let mut hdr = [0u8; 8];
-    copy_from_user(&mut hdr, useraddr, 8).map_err(|_| KernelError::BadAddress)?;
-    let cap = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+/// `ETHTOOL_GPERMADDR` (`struct ethtool_perm_addr` + trailing address bytes)
+fn get_perm_addr(dev: &NetDevice, ptr: UserPtr<EthtoolPermAddr>) -> Result<i64, KernelError> {
+    let req = ptr.read()?;
     let mac = dev.mac();
-    if (cap as usize) < mac.len() {
+    if (req.size as usize) < mac.len() {
         return Err(KernelError::ArgListTooLong);
     }
-    let mut out = [0u8; 14];
-    out[0..4].copy_from_slice(&ETHTOOL_GPERMADDR.to_ne_bytes());
-    out[4..8].copy_from_slice(&(mac.len() as u32).to_ne_bytes());
-    out[8..14].copy_from_slice(&mac);
-    copy_to_user(useraddr, &out).map_err(|_| KernelError::BadAddress)?;
+    ptr.write(&EthtoolPermAddr {
+        cmd: ETHTOOL_GPERMADDR,
+        size: mac.len() as u32,
+    })?;
+    ptr.tail::<u8>()?.write_slice(&mac)?;
     Ok(0)
 }
 
@@ -310,12 +481,10 @@ fn sset_count(dev: &NetDevice, sset: u32) -> Option<u32> {
     }
 }
 
-/// `ETHTOOL_GSSET_INFO` (`struct ethtool_sset_info`, 16-byte header + u32[])
-fn get_sset_info(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
-    let mut hdr = [0u8; 16];
-    copy_from_user(&mut hdr, useraddr, 16).map_err(|_| KernelError::BadAddress)?;
-    let req_mask = u64::from_ne_bytes(hdr[8..16].try_into().unwrap());
-    if req_mask == 0 {
+/// `ETHTOOL_GSSET_INFO` (`struct ethtool_sset_info` + trailing `u32[]`)
+fn get_sset_info(dev: &NetDevice, ptr: UserPtr<EthtoolSsetInfo>) -> Result<i64, KernelError> {
+    let req = ptr.read()?;
+    if req.sset_mask == 0 {
         return Ok(0);
     }
 
@@ -323,7 +492,7 @@ fn get_sset_info(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
     let mut counts = [0u32; 64];
     let mut ncounts = 0usize;
     for bit in 0..64u32 {
-        if req_mask & (1u64 << bit) == 0 {
+        if req.sset_mask & (1u64 << bit) == 0 {
             continue;
         }
         if let Some(c) = sset_count(dev, bit) {
@@ -333,25 +502,19 @@ fn get_sset_info(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
         }
     }
 
-    let mut out = [0u8; 16 + 64 * 4];
-    out[0..4].copy_from_slice(&ETHTOOL_GSSET_INFO.to_ne_bytes());
-    // reserved [4..8]: 0
-    out[8..16].copy_from_slice(&out_mask.to_ne_bytes());
-    for (i, &c) in counts[..ncounts].iter().enumerate() {
-        let off = 16 + i * 4;
-        out[off..off + 4].copy_from_slice(&c.to_ne_bytes());
-    }
-    copy_to_user(useraddr, &out[..16 + ncounts * 4]).map_err(|_| KernelError::BadAddress)?;
+    ptr.write(&EthtoolSsetInfo {
+        cmd: ETHTOOL_GSSET_INFO,
+        reserved: 0,
+        sset_mask: out_mask,
+    })?;
+    ptr.tail::<u32>()?.write_slice(&counts[..ncounts])?;
     Ok(0)
 }
 
-/// `ETHTOOL_GSTRINGS` (`struct ethtool_gstrings`, 12-byte header + N * 32B)
-fn get_strings(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
-    let mut hdr = [0u8; 12];
-    copy_from_user(&mut hdr, useraddr, 12).map_err(|_| KernelError::BadAddress)?;
-    let sset = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-    let req_len = u32::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    let names: &[&str] = match sset {
+/// `ETHTOOL_GSTRINGS` (`struct ethtool_gstrings` + trailing `N * [u8; 32]`)
+fn get_strings(dev: &NetDevice, ptr: UserPtr<EthtoolGstrings>) -> Result<i64, KernelError> {
+    let req = ptr.read()?;
+    let names: &[&str] = match req.string_set {
         ETH_SS_STATS => {
             if stats_count(dev) == 0 {
                 return Err(KernelError::OperationNotSupported);
@@ -365,63 +528,65 @@ fn get_strings(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
     // Linux ethtool_get_strings: if caller passed a non-zero length that does
     // not match the string set size, write back only the header with len = 0
     // so we never write past a smaller userspace buffer.
-    if req_len != 0 && req_len as usize != names.len() {
-        let mut reply = [0u8; 12];
-        reply[0..4].copy_from_slice(&ETHTOOL_GSTRINGS.to_ne_bytes());
-        reply[4..8].copy_from_slice(&sset.to_ne_bytes());
-        copy_to_user(useraddr, &reply).map_err(|_| KernelError::BadAddress)?;
+    if req.len != 0 && req.len as usize != names.len() {
+        ptr.write(&EthtoolGstrings {
+            cmd: ETHTOOL_GSTRINGS,
+            string_set: req.string_set,
+            len: 0,
+        })?;
         return Ok(0);
     }
-    let mut out = crate::util::kmem::try_vec(12 + names.len() * ETH_GSTRING_LEN, 0u8)?;
-    out[0..4].copy_from_slice(&ETHTOOL_GSTRINGS.to_ne_bytes());
-    out[4..8].copy_from_slice(&sset.to_ne_bytes());
-    out[8..12].copy_from_slice(&(names.len() as u32).to_ne_bytes());
+
+    ptr.write(&EthtoolGstrings {
+        cmd: ETHTOOL_GSTRINGS,
+        string_set: req.string_set,
+        len: names.len() as u32,
+    })?;
+    let tail = ptr.tail::<[u8; ETH_GSTRING_LEN]>()?;
     for (i, name) in names.iter().enumerate() {
-        let off = 12 + i * ETH_GSTRING_LEN;
-        copy_cstr(&mut out[off..off + ETH_GSTRING_LEN], name);
+        let mut slot = [0u8; ETH_GSTRING_LEN];
+        copy_cstr(&mut slot, name);
+        tail.offset(i)
+            .ok_or(KernelError::BadAddress)?
+            .write(&slot)?;
     }
-    copy_to_user(useraddr, &out).map_err(|_| KernelError::BadAddress)?;
     Ok(0)
 }
 
-/// `ETHTOOL_GSTATS` (`struct ethtool_stats`, 8-byte header + n_stats * u64)
-fn get_stats(dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
-    let mut hdr = [0u8; 8];
-    copy_from_user(&mut hdr, useraddr, 8).map_err(|_| KernelError::BadAddress)?;
-    let req_n = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+/// `ETHTOOL_GSTATS` (`struct ethtool_stats` + trailing `u64[]`)
+fn get_stats(dev: &NetDevice, ptr: UserPtr<EthtoolStats>) -> Result<i64, KernelError> {
+    let req = ptr.read()?;
     let n = stats_count(dev);
     if n == 0 {
         return Err(KernelError::OperationNotSupported);
     }
-    if req_n != 0 && req_n as usize != n {
-        let mut reply = [0u8; 8];
-        reply[0..4].copy_from_slice(&ETHTOOL_GSTATS.to_ne_bytes());
-        copy_to_user(useraddr, &reply).map_err(|_| KernelError::BadAddress)?;
+    if req.n_stats != 0 && req.n_stats as usize != n {
+        ptr.write(&EthtoolStats {
+            cmd: ETHTOOL_GSTATS,
+            n_stats: 0,
+        })?;
         return Ok(0);
     }
     let vals = stat_values(dev);
-    let mut out = [0u8; 8 + 8 * 8];
-    out[0..4].copy_from_slice(&ETHTOOL_GSTATS.to_ne_bytes());
-    out[4..8].copy_from_slice(&(n as u32).to_ne_bytes());
-    for (i, v) in vals.iter().enumerate() {
-        let off = 8 + i * 8;
-        out[off..off + 8].copy_from_slice(&v.to_ne_bytes());
-    }
-    copy_to_user(useraddr, &out).map_err(|_| KernelError::BadAddress)?;
+    ptr.write(&EthtoolStats {
+        cmd: ETHTOOL_GSTATS,
+        n_stats: n as u32,
+    })?;
+    ptr.tail::<u64>()?.write_slice(&vals[..n])?;
     Ok(0)
 }
 
-/// `ETHTOOL_GFEATURES` (`struct ethtool_gfeatures`, 8-byte header + blocks * 16B)
-fn get_features(_dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
-    let mut hdr = [0u8; 8];
-    copy_from_user(&mut hdr, useraddr, 8).map_err(|_| KernelError::BadAddress)?;
-    let req_size = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+/// `ETHTOOL_GFEATURES` (`struct ethtool_gfeatures` + trailing blocks)
+fn get_features(_dev: &NetDevice, ptr: UserPtr<EthtoolGfeatures>) -> Result<i64, KernelError> {
+    let req = ptr.read()?;
     let blocks = FEATURE_NAMES.len().div_ceil(32) as u32;
-    let copy_blocks = req_size.min(blocks) as usize;
-    let mut out = crate::util::kmem::try_vec(8 + copy_blocks * 16, 0u8)?;
-    out[0..4].copy_from_slice(&ETHTOOL_GFEATURES.to_ne_bytes());
-    out[4..8].copy_from_slice(&blocks.to_ne_bytes());
-    // Feature block: available=0, requested=0, active=0, never_changed=mask
+    let copy_blocks = req.size.min(blocks) as usize;
+
+    ptr.write(&EthtoolGfeatures {
+        cmd: ETHTOOL_GFEATURES,
+        size: blocks,
+    })?;
+    let tail = ptr.tail::<EthtoolGetFeaturesBlock>()?;
     for blk in 0..copy_blocks {
         let rem = FEATURE_NAMES.len().saturating_sub(blk * 32);
         let mask: u32 = if rem >= 32 {
@@ -431,9 +596,15 @@ fn get_features(_dev: &NetDevice, useraddr: u64) -> Result<i64, KernelError> {
         } else {
             (1u32 << rem) - 1
         };
-        let off = 8 + blk * 16 + 12;
-        out[off..off + 4].copy_from_slice(&mask.to_ne_bytes());
+        let block = EthtoolGetFeaturesBlock {
+            available: 0,
+            requested: 0,
+            active: 0,
+            never_changed: mask,
+        };
+        tail.offset(blk)
+            .ok_or(KernelError::BadAddress)?
+            .write(&block)?;
     }
-    copy_to_user(useraddr, &out).map_err(|_| KernelError::BadAddress)?;
     Ok(0)
 }
