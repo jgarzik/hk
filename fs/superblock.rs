@@ -1620,6 +1620,34 @@ pub fn find_filesystem(name: &str) -> Option<&'static FileSystemType> {
     types(&FILE_SYSTEMS.read()).find(|t| t.name == name)
 }
 
+/// Format `/proc/filesystems` (Linux fs/filesystems.c filesystems_proc_show)
+pub fn proc_filesystems() -> alloc::vec::Vec<u8> {
+    use core::fmt::Write;
+    // Snapshot under the spin RwLock without allocating, then format unlocked.
+    const MAX_FS: usize = 32;
+    let mut snap: [Option<(&'static str, u32)>; MAX_FS] = [None; MAX_FS];
+    let mut n = 0usize;
+    {
+        let list = FILE_SYSTEMS.read();
+        for t in types(&list) {
+            if n < MAX_FS {
+                snap[n] = Some((t.name, t.fs_flags));
+                n += 1;
+            }
+        }
+    }
+    let mut out = alloc::string::String::new();
+    for (name, flags) in snap[..n].iter().copied().flatten() {
+        let prefix = if flags & fs_flags::FS_REQUIRES_DEV == 0 {
+            "nodev"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "{}\t{}", prefix, name);
+    }
+    out.into_bytes()
+}
+
 /// Initialize the filesystem type registry with built-in types
 ///
 /// Should be called during VFS initialization before any mounts.

@@ -112,6 +112,9 @@ pub struct UtsNamespace {
     pub ns: super::NsCommon,
 }
 
+/// Linux-form kernel release string returned by uname(2) and /proc/version
+pub const UTS_RELEASE: &str = "6.12.0-hk";
+
 impl UtsNamespace {
     /// Create initial UTS namespace with default values
     fn new_init() -> Self {
@@ -120,7 +123,7 @@ impl UtsNamespace {
         // Set default values (like Linux's init_uts_ns)
         copy_str(&mut name.sysname, b"hk");
         copy_str(&mut name.nodename, b"localhost");
-        copy_str(&mut name.release, env!("CARGO_PKG_VERSION").as_bytes());
+        copy_str(&mut name.release, UTS_RELEASE.as_bytes());
         copy_str(&mut name.version, b"#1 SMP");
 
         copy_str(&mut name.machine, crate::arch::uapi::UTS_MACHINE);

@@ -28,6 +28,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::IrqSpinlock;
 use crate::util::error::{KernelError, KernelResult};
 
+/// Pool size in bits reported by `/proc/sys/kernel/random/poolsize`
+/// (Linux 5.18+ drivers/char/random.c POOL_BITS = 256)
+const POOL_BITS: i64 = 256;
+
+/// `/proc/sys/kernel/random/*` sysctls
+pub static RANDOM_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
+    path: "kernel/random/poolsize",
+    mode: 0o444,
+    show: || alloc::vec![POOL_BITS],
+    store: |_| Err(KernelError::PermissionDenied),
+    text: None,
+}];
+
 /// Flags for getrandom syscall
 pub const GRND_NONBLOCK: u32 = 0x0001;
 pub const GRND_RANDOM: u32 = 0x0002;

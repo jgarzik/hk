@@ -2575,8 +2575,17 @@ pub static PROCFS_SUPER_OPS: ProcfsSuperOps = ProcfsSuperOps;
 fn gen_version() -> Vec<u8> {
     use alloc::fmt::Write;
     let mut output = alloc::string::String::new();
-    let _ = writeln!(output, "hk {}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        output,
+        "hk version {} (#1 SMP)",
+        crate::ns::uts::UTS_RELEASE
+    );
     Vec::from(output.as_bytes())
+}
+
+/// /proc/modules: empty while hk has no loadable modules
+fn gen_modules() -> Vec<u8> {
+    Vec::new()
 }
 
 /// /proc/cmdline: the kernel command line (Linux cmdline_proc_show)
@@ -2979,6 +2988,15 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         file(crate::block::genhd::proc_partitions),
     )?;
     root.file(sb, "cmdline", ro, file(gen_cmdline))?;
+    root.file(
+        sb,
+        "filesystems",
+        ro,
+        file(crate::fs::superblock::proc_filesystems),
+    )?;
+    root.file(sb, "stat", ro, file(crate::task::percpu::proc_stat))?;
+    root.file(sb, "consoles", ro, file(crate::console::proc_consoles))?;
+    root.file(sb, "modules", ro, file(gen_modules))?;
 
     build_sys(sb, &mut root)?;
     build_sysvipc(sb, &mut root)?;

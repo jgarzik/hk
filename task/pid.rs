@@ -39,8 +39,37 @@ const PER_PAGE: u32 = 4096 * 8;
 /// tasks in places: ptrace and parent links until the tasklist
 /// conversion)
 pub const PID_MAX_LIMIT: u32 = 4 * 1024 * 1024;
+/// Linux PID_MAX_DEFAULT (64-bit)
+const PID_MAX_DEFAULT: u32 = 32768;
 /// After a wrap, numbers restart above these (Linux RESERVED_PIDS)
 const RESERVED_PIDS: u32 = 300;
+/// Runtime `/proc/sys/kernel/pid_max` (Linux `pid_max`, in `[RESERVED_PIDS + 1, PID_MAX_LIMIT]`)
+static PID_MAX: AtomicU32 = AtomicU32::new(PID_MAX_DEFAULT);
+/// Total tasks created since boot (Linux `total_forks`, shown in `/proc/stat`)
+static TOTAL_FORKS: AtomicU64 = AtomicU64::new(0);
+
+/// Current `kernel.pid_max`
+pub fn pid_max() -> u32 {
+    PID_MAX.load(Ordering::Relaxed)
+}
+
+/// Total forks/tasks created since boot
+pub fn total_forks() -> u64 {
+    TOTAL_FORKS.load(Ordering::Relaxed)
+}
+
+/// `/proc/sys/kernel/pid_max` sysctl (Linux kernel/pid.c)
+pub static PID_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
+    path: "kernel/pid_max",
+    mode: 0o644,
+    show: || alloc::vec![i64::from(pid_max())],
+    store: |v| {
+        crate::sysctl::range(v[0], i64::from(RESERVED_PIDS + 1), i64::from(PID_MAX_LIMIT))?;
+        PID_MAX.store(v[0] as u32, Ordering::Relaxed);
+        Ok(())
+    },
+    text: None,
+}];
 
 /// One namespace's number of a [`Pid`] (Linux struct upid)
 pub struct UPid {
@@ -309,12 +338,13 @@ impl PidMap {
     /// RESERVED_PIDS (Linux alloc_pidmap); None if every one is taken,
     /// ENOMEM
     fn alloc(&self) -> Result<Option<u32>, KernelError> {
+        let limit = pid_max().min(self.max);
         let start = self.last.load(Ordering::Relaxed);
         let mut nr = start;
-        for _ in 0..self.max {
+        for _ in 0..limit {
             nr += 1;
-            if nr >= self.max {
-                nr = RESERVED_PIDS.min(self.max - 1);
+            if nr >= limit {
+                nr = RESERVED_PIDS.min(limit - 1);
             }
             if self.take(nr)? {
                 self.last.store(nr, Ordering::Relaxed);
@@ -417,6 +447,7 @@ pub fn alloc_pid_nr(ns: &Arc<PidNamespace>, set_tid: &[u32]) -> Result<Arc<Pid>,
     // It holds its namespace active until its numbers go back (Linux
     // alloc_pid: ns_ref_active_get, put by free_pid)
     ns.active_get();
+    TOTAL_FORKS.fetch_add(1, Ordering::Relaxed);
     // Counted now: on failure the unbuilt Pid's Drop uncounts it, puts
     // that active reference and gives its numbers back (it was never
     // hashed)

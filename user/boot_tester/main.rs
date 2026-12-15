@@ -252,6 +252,7 @@ pub fn run_all_tests() {
     mount::mount_poll::run_tests();
     proc::sysfs::run_tests();
     proc::tracefs::run_tests();
+    proc::basics::run_tests();
     mount::pnode::run_tests();
     mount::detach::run_tests();
     proc::proc_dcache::run_tests();
