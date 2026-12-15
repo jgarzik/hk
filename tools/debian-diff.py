@@ -23,6 +23,7 @@ COMPAT_LINE_RE = re.compile(
     r"^(?:\[\s*\d+\.\d+\]\s*)?[^\s-]+-\d+\s+\[\d+\]\s+compat_[a-z]+:\s+"
 )
 KMSG_TS_RE = re.compile(r"^\[\s*\d+\.\d+\]\s+")
+STACK_DEPTH_RE = re.compile(r"^stack: tid \d+ used greatest stack depth:")
 
 
 def extract_block(log_path: Path) -> list[str] | None:
@@ -40,7 +41,11 @@ def extract_block(log_path: Path) -> list[str] | None:
                 found_end = True
                 break
             if inside:
-                if COMPAT_LINE_RE.match(line) or KMSG_TS_RE.match(line):
+                if (
+                    COMPAT_LINE_RE.match(line)
+                    or KMSG_TS_RE.match(line)
+                    or STACK_DEPTH_RE.match(line)
+                ):
                     continue
                 lines.append(line)
     return lines if found_end else None
