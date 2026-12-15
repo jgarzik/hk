@@ -4,7 +4,7 @@
 # Runs outside `make gate` until L5 passes, cached by input hash under
 # DEBIAN_CHECK_CACHE_DIR (default ~/.cache/hk-debian-check).
 #
-# Usage: tools/debian-check.sh <x86_64|aarch64> [--target l0|l0b|l1|l2]
+# Usage: tools/debian-check.sh <x86_64|aarch64> [--target l0|l0b|l1|l2|l3]
 # Env:   DEBIAN_NOCACHE=1  Force rerun even when cached
 #        DEBIAN_MEM        Guest RAM (default: 1536M)
 
@@ -45,6 +45,7 @@ KEY=$( (
     printf 'v1\n%s\n%s\n%s\n%s\n' "$ARCH" "$TARGET" "$ROOT_HASH" "${DEBIAN_MEM:-1536M}"
     sha256sum "$HK_KERNEL" "$TOP/tools/debian-check.sh" "$TOP/tools/debian-boot.sh" \
         "$TOP/tools/debian-size-test.sh" "$TOP/tools/debian-guest-test.sh" \
+        "$TOP/tools/debian-login-test.py" \
         "$TOP/tools/debian-diff.py" "$TOP/tools/debian-ledger.py" "$TOP/tools/debian-manifest.py"
 ) | sha256sum | cut -c1-32 )
 STAMP="$CACHE_DIR/$ARCH-$TARGET-$KEY.pass"
@@ -85,7 +86,7 @@ else
     exit 1
 fi
 
-if [ "$TARGET" = l2 ]; then
+if [ "$TARGET" = l2 ] || [ "$TARGET" = l3 ]; then
     "$TOP/tools/debian-boot.sh" --kernel hk --arch "$ARCH" --mode rcs
     LEDGER_RCS="$TOP/target/debian/ledger-$ARCH-rcs.txt"
     python3 "$TOP/tools/debian-ledger.py" \
@@ -96,6 +97,25 @@ if [ "$TARGET" = l2 ]; then
         echo "L2 DEB_RCS ($ARCH): PASS"
     else
         echo "L2 DEB_RCS ($ARCH): FAIL (ranked compat ledger: $LEDGER_RCS)" >&2
+        exit 1
+    fi
+fi
+
+if [ "$TARGET" = l3 ]; then
+    LOGIN_LOG="$TOP/target/debian/serial-hk-$ARCH-login.log"
+    LEDGER_LOGIN="$TOP/target/debian/ledger-$ARCH-login.txt"
+    if python3 "$TOP/tools/debian-login-test.py" --arch "$ARCH" --log "$LOGIN_LOG"; then
+        python3 "$TOP/tools/debian-ledger.py" \
+            "$LOGIN_LOG" \
+            --linux-enoent "$TOP/target/debian/linux-enoent-$ARCH.txt" \
+            --out "$LEDGER_LOGIN"
+        echo "L3 DEB_LOGIN ($ARCH): PASS"
+    else
+        [ -f "$LOGIN_LOG" ] && python3 "$TOP/tools/debian-ledger.py" \
+            "$LOGIN_LOG" \
+            --linux-enoent "$TOP/target/debian/linux-enoent-$ARCH.txt" \
+            --out "$LEDGER_LOGIN" || true
+        echo "L3 DEB_LOGIN ($ARCH): FAIL (ranked compat ledger: $LEDGER_LOGIN)" >&2
         exit 1
     fi
 fi
