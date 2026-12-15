@@ -7,7 +7,7 @@ use alloc::string::ToString;
 
 use super::mode::GfxModeInfo;
 use super::{GfxDriver, GfxError};
-use crate::uaccess::{copy_to_user, copy_val_from_user, copy_val_to_user};
+use crate::uaccess::{UserPtr, copy_to_user};
 use core::mem::size_of;
 
 /// DRM ioctl base (from Linux)
@@ -387,59 +387,72 @@ pub struct GfxModeDestroyDumb {
 }
 crate::pod!(GfxModeDestroyDumb { handle });
 
-/// Extract the ioctl number from a command
-fn ioctl_nr(cmd: u32) -> u8 {
-    (cmd & 0xff) as u8
-}
+/// Maximum connector IDs accepted in a single `DRM_IOCTL_MODE_SETCRTC`
+/// (bounds user-controlled allocation; Linux caps per-CRTC connectors too)
+const MAX_SETCRTC_CONNECTORS: usize = 64;
 
-/// Dispatch a DRM ioctl to the appropriate handler
+const _: () = {
+    assert!(size_of::<GfxVersion>() == 64);
+    assert!(size_of::<GfxGetCap>() == 16);
+    assert!(size_of::<GfxModeModeinfo>() == 68);
+    assert!(size_of::<GfxModeCardRes>() == 64);
+    assert!(size_of::<GfxModeCrtc>() == 104);
+    assert!(size_of::<GfxModeGetEncoder>() == 20);
+    assert!(size_of::<GfxModeGetConnector>() == 80);
+    assert!(size_of::<GfxModeFbCmd>() == 28);
+    assert!(size_of::<GfxModeCreateDumb>() == 32);
+    assert!(size_of::<GfxModeMapDumb>() == 16);
+    assert!(size_of::<GfxModeDestroyDumb>() == 4);
+};
+
+/// Dispatch a DRM ioctl to the appropriate handler.
+///
+/// Matches exact `_IOWR('d', nr, T)` command numbers so magic byte,
+/// direction, and ABI struct size are all verified before touching `arg`.
 pub fn dispatch_ioctl(driver: &dyn GfxDriver, cmd: u32, arg: u64) -> Result<i64, GfxError> {
-    let nr = ioctl_nr(cmd);
-
-    match nr {
-        0x00 => handle_version(driver, arg),
-        0x0c => handle_get_cap(driver, arg),
-        0xa0 => handle_getresources(driver, arg),
-        0xa1 => handle_getcrtc(driver, arg),
-        0xa2 => handle_setcrtc(driver, arg),
-        0xa6 => handle_getencoder(driver, arg),
-        0xa7 => handle_getconnector(driver, arg),
-        0xae => handle_addfb(driver, arg),
-        0xaf => handle_rmfb(driver, arg),
-        0xb2 => handle_create_dumb(driver, arg),
-        0xb3 => handle_map_dumb(driver, arg),
-        0xb4 => handle_destroy_dumb(driver, arg),
+    match cmd {
+        GFX_IOCTL_VERSION => handle_version(driver, UserPtr::new(arg)),
+        GFX_IOCTL_GET_CAP => handle_get_cap(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_GETRESOURCES => handle_getresources(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_GETCRTC => handle_getcrtc(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_SETCRTC => handle_setcrtc(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_GETENCODER => handle_getencoder(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_GETCONNECTOR => handle_getconnector(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_ADDFB => handle_addfb(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_RMFB => handle_rmfb(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_CREATE_DUMB => handle_create_dumb(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_MAP_DUMB => handle_map_dumb(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_DESTROY_DUMB => handle_destroy_dumb(driver, UserPtr::new(arg)),
         _ => Err(GfxError::InvalidIoctl),
     }
 }
 
 /// Copy an ioctl argument struct in from user space
-fn read_arg<T: crate::util::pod::FromBytes>(addr: u64) -> Result<T, GfxError> {
-    copy_val_from_user::<T>(addr).map_err(|_| GfxError::Fault)
+fn read_arg<T: crate::util::pod::FromBytes>(ptr: UserPtr<T>) -> Result<T, GfxError> {
+    if ptr.is_null() {
+        return Err(GfxError::InvalidArg);
+    }
+    ptr.read().map_err(|_| GfxError::Fault)
 }
 
 /// Copy an ioctl argument struct back out to user space
-fn write_arg<T: crate::util::pod::IntoBytes>(addr: u64, val: &T) -> Result<(), GfxError> {
-    copy_val_to_user::<T>(addr, val).map_err(|_| GfxError::Fault)
+fn write_arg<T: crate::util::pod::IntoBytes>(ptr: UserPtr<T>, val: &T) -> Result<(), GfxError> {
+    ptr.write(val).map_err(|_| GfxError::Fault)
 }
 
-/// Copy an object-ID array out to a user `u32 *`
+/// Copy an object-ID array out to a user `u32 *` (zero allocation)
 fn write_ids(addr: u64, ids: &[u32]) -> Result<(), GfxError> {
-    let bytes: alloc::vec::Vec<u8> = ids.iter().flat_map(|id| id.to_ne_bytes()).collect();
-    copy_to_user(addr, &bytes).map_err(|_| GfxError::Fault)?;
-    Ok(())
+    UserPtr::<u32>::new(addr)
+        .write_slice(ids)
+        .map_err(|_| GfxError::Fault)
 }
 
 /// Handle GFX_IOCTL_VERSION
-fn handle_version(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
+fn handle_version(driver: &dyn GfxDriver, ptr: UserPtr<GfxVersion>) -> Result<i64, GfxError> {
     let (major, minor, patch) = driver.version();
 
     // Read current struct to get buffer pointers
-    let mut ver: GfxVersion = read_arg(arg)?;
+    let mut ver = read_arg(ptr)?;
 
     ver.version_major = major as i32;
     ver.version_minor = minor as i32;
@@ -470,30 +483,25 @@ fn handle_version(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
     }
     ver.desc_len = desc.len() as u64;
 
-    write_arg(arg, &ver)?;
+    write_arg(ptr, &ver)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_GET_CAP
-fn handle_get_cap(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
-    let mut cap: GfxGetCap = read_arg(arg)?;
+fn handle_get_cap(driver: &dyn GfxDriver, ptr: UserPtr<GfxGetCap>) -> Result<i64, GfxError> {
+    let mut cap = read_arg(ptr)?;
     cap.value = driver.get_cap(cap.capability)?;
-    write_arg(arg, &cap)?;
+    write_arg(ptr, &cap)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_MODE_GETRESOURCES
-fn handle_getresources(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
+fn handle_getresources(
+    driver: &dyn GfxDriver,
+    ptr: UserPtr<GfxModeCardRes>,
+) -> Result<i64, GfxError> {
     let resources = driver.get_resources();
-    let mut res: GfxModeCardRes = read_arg(arg)?;
+    let mut res = read_arg(ptr)?;
 
     // Copy connector IDs if buffer provided
     if res.connector_id_ptr != 0 && res.count_connectors > 0 {
@@ -528,17 +536,13 @@ fn handle_getresources(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError
     res.min_height = resources.min_height;
     res.max_height = resources.max_height;
 
-    write_arg(arg, &res)?;
+    write_arg(ptr, &res)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_MODE_GETCRTC
-fn handle_getcrtc(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
-    let mut crtc_cmd: GfxModeCrtc = read_arg(arg)?;
+fn handle_getcrtc(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeCrtc>) -> Result<i64, GfxError> {
+    let mut crtc_cmd = read_arg(ptr)?;
     let crtc = driver.get_crtc(crtc_cmd.crtc_id)?;
 
     crtc_cmd.fb_id = crtc.fb_id;
@@ -551,32 +555,35 @@ fn handle_getcrtc(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
         crtc_cmd.mode = GfxModeModeinfo::from(mode);
     }
 
-    write_arg(arg, &crtc_cmd)?;
+    write_arg(ptr, &crtc_cmd)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_MODE_SETCRTC
-fn handle_setcrtc(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
+fn handle_setcrtc(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeCrtc>) -> Result<i64, GfxError> {
+    let crtc_cmd = read_arg(ptr)?;
+
+    // Read connector IDs (bounded + fallible allocation + checked pointer math)
+    let count = crtc_cmd.count_connectors as usize;
+    if count > MAX_SETCRTC_CONNECTORS {
         return Err(GfxError::InvalidArg);
     }
-
-    let crtc_cmd: GfxModeCrtc = read_arg(arg)?;
-
-    // Read connector IDs
-    let mut connectors = alloc::vec::Vec::new();
-    if crtc_cmd.count_connectors > 0 && crtc_cmd.set_connectors_ptr != 0 {
-        for i in 0..crtc_cmd.count_connectors {
-            connectors.push(read_arg::<u32>(
-                crtc_cmd.set_connectors_ptr + u64::from(i) * 4,
-            )?);
+    let mut connectors = if count > 0 && crtc_cmd.set_connectors_ptr != 0 {
+        let mut buf = crate::util::kmem::try_vec(count, 0u32).map_err(|_| GfxError::NoMemory)?;
+        let base = UserPtr::<u32>::new(crtc_cmd.set_connectors_ptr);
+        for (i, slot) in buf.iter_mut().enumerate() {
+            let elem = base.offset(i).ok_or(GfxError::Fault)?;
+            *slot = elem.read().map_err(|_| GfxError::Fault)?;
         }
-    }
+        buf
+    } else {
+        alloc::vec::Vec::new()
+    };
 
     // Convert mode if valid
     let mode = (crtc_cmd.mode_valid != 0).then(|| modeinfo_to_drmmode(&crtc_cmd.mode));
 
-    driver
+    let res = driver
         .set_crtc(
             crtc_cmd.crtc_id,
             crtc_cmd.fb_id,
@@ -585,16 +592,17 @@ fn handle_setcrtc(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
             &connectors,
             mode.as_ref(),
         )
-        .map(|()| 0)
+        .map(|()| 0);
+    connectors.clear();
+    res
 }
 
 /// Handle GFX_IOCTL_MODE_GETENCODER
-fn handle_getencoder(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
-    let mut enc_cmd: GfxModeGetEncoder = read_arg(arg)?;
+fn handle_getencoder(
+    driver: &dyn GfxDriver,
+    ptr: UserPtr<GfxModeGetEncoder>,
+) -> Result<i64, GfxError> {
+    let mut enc_cmd = read_arg(ptr)?;
     let encoder = driver.get_encoder(enc_cmd.encoder_id)?;
 
     enc_cmd.encoder_type = encoder.encoder_type;
@@ -602,25 +610,25 @@ fn handle_getencoder(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> 
     enc_cmd.possible_crtcs = encoder.possible_crtcs;
     enc_cmd.possible_clones = encoder.possible_clones;
 
-    write_arg(arg, &enc_cmd)?;
+    write_arg(ptr, &enc_cmd)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_MODE_GETCONNECTOR
-fn handle_getconnector(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
-    let mut conn_cmd: GfxModeGetConnector = read_arg(arg)?;
+fn handle_getconnector(
+    driver: &dyn GfxDriver,
+    ptr: UserPtr<GfxModeGetConnector>,
+) -> Result<i64, GfxError> {
+    let mut conn_cmd = read_arg(ptr)?;
     let connector = driver.get_connector(conn_cmd.connector_id)?;
 
     // Copy modes if buffer provided
     if conn_cmd.modes_ptr != 0 && conn_cmd.count_modes > 0 {
         let copy_count = (conn_cmd.count_modes as usize).min(connector.modes.len());
+        let base = UserPtr::<GfxModeModeinfo>::new(conn_cmd.modes_ptr);
         for (i, mode) in connector.modes.iter().take(copy_count).enumerate() {
             let mode_info = GfxModeModeinfo::from(mode);
-            let dst = conn_cmd.modes_ptr + (i * size_of::<GfxModeModeinfo>()) as u64;
+            let dst = base.offset(i).ok_or(GfxError::Fault)?;
             write_arg(dst, &mode_info)?;
         }
     }
@@ -642,17 +650,13 @@ fn handle_getconnector(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError
     conn_cmd.subpixel = connector.subpixel;
     conn_cmd.count_props = 0; // No properties for now
 
-    write_arg(arg, &conn_cmd)?;
+    write_arg(ptr, &conn_cmd)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_MODE_ADDFB
-fn handle_addfb(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
-    let mut fb_cmd: GfxModeFbCmd = read_arg(arg)?;
+fn handle_addfb(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeFbCmd>) -> Result<i64, GfxError> {
+    let mut fb_cmd = read_arg(ptr)?;
     let fb_id = driver.add_fb(
         fb_cmd.width,
         fb_cmd.height,
@@ -663,58 +667,48 @@ fn handle_addfb(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
     )?;
     fb_cmd.fb_id = fb_id;
 
-    write_arg(arg, &fb_cmd)?;
+    write_arg(ptr, &fb_cmd)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_MODE_RMFB
-fn handle_rmfb(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
-    let fb_id: u32 = read_arg(arg)?;
+fn handle_rmfb(driver: &dyn GfxDriver, ptr: UserPtr<u32>) -> Result<i64, GfxError> {
+    let fb_id = read_arg(ptr)?;
     driver.rm_fb(fb_id)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_MODE_CREATE_DUMB
-fn handle_create_dumb(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
-    let mut create: GfxModeCreateDumb = read_arg(arg)?;
+fn handle_create_dumb(
+    driver: &dyn GfxDriver,
+    ptr: UserPtr<GfxModeCreateDumb>,
+) -> Result<i64, GfxError> {
+    let mut create = read_arg(ptr)?;
     let dumb = driver.create_dumb(create.width, create.height, create.bpp)?;
 
     create.handle = dumb.handle;
     create.pitch = dumb.pitch;
     create.size = dumb.size;
 
-    write_arg(arg, &create)?;
+    write_arg(ptr, &create)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_MODE_MAP_DUMB
-fn handle_map_dumb(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
-    let mut map: GfxModeMapDumb = read_arg(arg)?;
+fn handle_map_dumb(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeMapDumb>) -> Result<i64, GfxError> {
+    let mut map = read_arg(ptr)?;
     map.offset = driver.map_dumb(map.handle)?;
 
-    write_arg(arg, &map)?;
+    write_arg(ptr, &map)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_MODE_DESTROY_DUMB
-fn handle_destroy_dumb(driver: &dyn GfxDriver, arg: u64) -> Result<i64, GfxError> {
-    if arg == 0 {
-        return Err(GfxError::InvalidArg);
-    }
-
-    let destroy: GfxModeDestroyDumb = read_arg(arg)?;
+fn handle_destroy_dumb(
+    driver: &dyn GfxDriver,
+    ptr: UserPtr<GfxModeDestroyDumb>,
+) -> Result<i64, GfxError> {
+    let destroy = read_arg(ptr)?;
     driver.destroy_dumb(destroy.handle)?;
     Ok(0)
 }
@@ -741,5 +735,134 @@ fn modeinfo_to_drmmode(info: &GfxModeModeinfo) -> GfxModeInfo {
         flags: info.flags,
         type_: info.type_,
         name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx::dumb::DumbBuffer;
+    use crate::gfx::mode::{GfxConnector, GfxCrtc, GfxEncoder, GfxModeResources};
+    use crate::uaccess::UserMem;
+    use crate::util::pod::IntoBytes;
+
+    struct StubDriver;
+    impl GfxDriver for StubDriver {
+        fn name(&self) -> &str {
+            "stub"
+        }
+        fn desc(&self) -> &str {
+            "stub"
+        }
+        fn version(&self) -> (u32, u32, u32) {
+            (1, 0, 0)
+        }
+        fn date(&self) -> &str {
+            "20260101"
+        }
+        fn get_cap(&self, _cap: u64) -> Result<u64, GfxError> {
+            Ok(1)
+        }
+        fn get_resources(&self) -> GfxModeResources {
+            GfxModeResources {
+                connector_ids: alloc::vec![10, 20],
+                crtc_ids: alloc::vec![30],
+                encoder_ids: alloc::vec![40],
+                fb_ids: alloc::vec![],
+                min_width: 0,
+                max_width: 1920,
+                min_height: 0,
+                max_height: 1080,
+            }
+        }
+        fn get_connector(&self, _id: u32) -> Result<GfxConnector, GfxError> {
+            Err(GfxError::NoSuchObject)
+        }
+        fn get_encoder(&self, _id: u32) -> Result<GfxEncoder, GfxError> {
+            Err(GfxError::NoSuchObject)
+        }
+        fn get_crtc(&self, _id: u32) -> Result<GfxCrtc, GfxError> {
+            Err(GfxError::NoSuchObject)
+        }
+        fn set_crtc(
+            &self,
+            _crtc_id: u32,
+            _fb_id: u32,
+            _x: u32,
+            _y: u32,
+            _connectors: &[u32],
+            _mode: Option<&GfxModeInfo>,
+        ) -> Result<(), GfxError> {
+            Ok(())
+        }
+        fn add_fb(&self, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32) -> Result<u32, GfxError> {
+            Ok(1)
+        }
+        fn rm_fb(&self, _: u32) -> Result<(), GfxError> {
+            Ok(())
+        }
+        fn create_dumb(&self, _: u32, _: u32, _: u32) -> Result<DumbBuffer, GfxError> {
+            Err(GfxError::NotSupported)
+        }
+        fn map_dumb(&self, _: u32) -> Result<u64, GfxError> {
+            Err(GfxError::NotSupported)
+        }
+        fn destroy_dumb(&self, _: u32) -> Result<(), GfxError> {
+            Ok(())
+        }
+        fn get_fb_mmap_info(&self, _: u64) -> Option<(u64, u64)> {
+            None
+        }
+    }
+
+    #[test]
+    fn dispatch_rejects_bad_magic_and_size() {
+        let d = StubDriver;
+        // Wrong magic ('T' instead of 'd') with nr=0x00 must not match VERSION
+        assert_eq!(dispatch_ioctl(&d, 0x5400, 0), Err(GfxError::InvalidIoctl));
+        assert_eq!(dispatch_ioctl(&d, 0x0000, 0), Err(GfxError::InvalidIoctl));
+        // Wrong struct size for GFX_IOCTL_VERSION
+        let bad_size = (3 << 30) | ((b'd' as u32) << 8) | (8 << 16);
+        assert_eq!(dispatch_ioctl(&d, bad_size, 0), Err(GfxError::InvalidIoctl));
+    }
+
+    #[test]
+    fn setcrtc_bounds_connectors_and_checks_pointer_overflow() {
+        let d = StubDriver;
+        // Oversized count_connectors must fail InvalidArg without allocating
+        let mut req = GfxModeCrtc {
+            count_connectors: u32::MAX,
+            set_connectors_ptr: 0x1000,
+            ..Default::default()
+        };
+        let m = UserMem::with(req.as_bytes(), 0);
+        assert_eq!(
+            dispatch_ioctl(&d, GFX_IOCTL_MODE_SETCRTC, m.addr()),
+            Err(GfxError::InvalidArg)
+        );
+
+        // Overflowing connector pointer must return Fault cleanly
+        req.count_connectors = 2;
+        req.set_connectors_ptr = u64::MAX - 2;
+        let m2 = UserMem::with(req.as_bytes(), 0);
+        assert_eq!(
+            dispatch_ioctl(&d, GFX_IOCTL_MODE_SETCRTC, m2.addr()),
+            Err(GfxError::Fault)
+        );
+
+        // Zero-alloc write_ids in GETRESOURCES round-trips connector IDs
+        let ids = UserMem::zeroed(8);
+        let res = GfxModeCardRes {
+            connector_id_ptr: ids.addr(),
+            count_connectors: 2,
+            ..Default::default()
+        };
+        let mr = UserMem::with(res.as_bytes(), 0);
+        assert_eq!(
+            dispatch_ioctl(&d, GFX_IOCTL_MODE_GETRESOURCES, mr.addr()),
+            Ok(0)
+        );
+        assert_eq!(ids.get::<u32>(0), 10);
+        assert_eq!(ids.get::<u32>(4), 20);
     }
 }
