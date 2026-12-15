@@ -112,6 +112,12 @@ pub struct UtsNamespace {
     pub ns: super::NsCommon,
 }
 
+/// Operating system name returned by uname(2) (`utsname.sysname`); Debian
+/// initscripts (e.g. `mountdevsubfs.sh` mounting `/dev/pts`) and Linux
+/// userland branch on `uname -s == Linux`. hk identifies itself in
+/// [`UTS_RELEASE`].
+pub const UTS_SYSNAME: &str = "Linux";
+
 /// Linux-form kernel release string returned by uname(2) and /proc/version
 pub const UTS_RELEASE: &str = "6.12.0-hk";
 
@@ -121,7 +127,7 @@ impl UtsNamespace {
         let mut name = NewUtsname::zeroed();
 
         // Set default values (like Linux's init_uts_ns)
-        copy_str(&mut name.sysname, b"hk");
+        copy_str(&mut name.sysname, UTS_SYSNAME.as_bytes());
         copy_str(&mut name.nodename, b"localhost");
         copy_str(&mut name.release, UTS_RELEASE.as_bytes());
         copy_str(&mut name.version, b"#1 SMP");

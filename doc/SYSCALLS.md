@@ -437,5 +437,5 @@ Misc:
 - [x] readahead
 - [x] alarm (x86-64 only, legacy)
 - [x] pause (x86-64 only, legacy)
-- [ ] getpgrp (x86-64 only, legacy)
+- [x] getpgrp (x86-64 only, legacy)
 - [ ] ustat (x86-64 only, legacy)

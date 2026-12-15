@@ -276,9 +276,8 @@ pub enum ProcfsInodeData {
         /// What a per-device directory (net/ipv4/conf/<name>) stands for
         sel: Option<crate::net::sysctl::Sel>,
     },
-    /// /proc/<pid>/fail-nth: the task's fault-injection countdown
-    /// (Linux proc_fail_nth_operations, `mm::fault_inject`)
-    FailNth { pid: ProcPid },
+    /// Writable per-process file (`/proc/<pid>/{fail-nth,loginuid,oom_score_adj}`)
+    PidRw { pid: ProcPid, kind: PidRwKind },
     /// /proc/<pid>/net: the task's network namespace (`proc_net`)
     PidNetDirectory { pid: ProcPid },
     /// A file of /proc/<pid>/net, bound to the namespace it was found
@@ -372,6 +371,7 @@ impl ProcfsInodeData {
             | Self::FdSymlink { pid, .. }
             | Self::FdinfoFile { pid, .. }
             | Self::PidFile { pid, .. }
+            | Self::PidRw { pid, .. }
             | Self::PidLink { pid, .. } => Some(pid.clone()),
             _ => None,
         }
@@ -569,6 +569,18 @@ impl InodeOps for ProcfsInodeOps {
         pid_update_inode(&inode);
         Ok(inode)
     }
+
+    /// Procfs files have no backing storage; `ftruncate`/`truncate` (and
+    /// `O_TRUNC`) succeed without altering `i_size`, matching Linux
+    /// `proc_nochmod_setattr` / `proc_setattr` / `proc_sys_setattr` ->
+    /// `setattr_copy` (relied on by `pam_loginuid.so` before writing
+    /// `/proc/self/loginuid`).
+    fn truncate(&self, inode: &InodeRef, _length: u64) -> Result<(), KernelError> {
+        if !inode.mode().is_file() {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(())
+    }
 }
 
 /// What an RCU walk reads of a procfs inode (Linux proc_inode's pid
@@ -634,7 +646,7 @@ impl ProcRcu {
             D::PidDirectory { .. } => RcuKind::PidDir,
             D::PidFdDirectory { .. } => RcuKind::FdDir,
             D::PidFdinfoDirectory { .. } => RcuKind::FdinfoDir,
-            D::PidFile { .. } => RcuKind::PidFile,
+            D::PidFile { .. } | D::PidRw { .. } => RcuKind::PidFile,
             D::FdSymlink { .. } => RcuKind::Fd,
             D::FdinfoFile { .. } => RcuKind::FdinfoFile,
             D::Sysctl { .. } | D::SysctlDir { .. } => RcuKind::Sysctl,
@@ -643,7 +655,6 @@ impl ProcRcu {
             | D::NamespaceFile { .. }
             | D::PidTaskDirectory { .. }
             | D::PidLink { .. }
-            | D::FailNth { .. }
             | D::PidNetDirectory { .. } => RcuKind::Pid,
         };
         let net = match d {
@@ -892,7 +903,7 @@ fn proc_lookup(dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
             | ProcfsInodeData::FixedLink(_)
             | ProcfsInodeData::FdinfoFile { .. }
             | ProcfsInodeData::PidFile { .. }
-            | ProcfsInodeData::FailNth { .. }
+            | ProcfsInodeData::PidRw { .. }
             | ProcfsInodeData::NetFile { .. }
             | ProcfsInodeData::Sysctl { .. } => return Err(KernelError::NotDirectory),
         })
@@ -1130,11 +1141,12 @@ fn lookup_pid_entry(dir: &Inode, p: &ProcPid, name: &str) -> Result<InodeRef, Ke
             )?;
             Ok(inode)
         }
-        "fail-nth" => {
+        name if pid_rw_file(name).is_some() => {
+            let (off, kind) = pid_rw_file(name).ok_or(KernelError::NotFound)?;
             let sb = dir.superblock().ok_or(KernelError::Io)?;
             let (uid, gid) = task_dump_owner(&t, InodeMode::regular(0o644));
             let inode = Inode::alloc(Inode::new(
-                pid_ino(pid, FAIL_NTH_INO),
+                pid_ino(pid, off),
                 InodeMode::regular(0o644),
                 uid,
                 gid,
@@ -1143,7 +1155,13 @@ fn lookup_pid_entry(dir: &Inode, p: &ProcPid, name: &str) -> Result<InodeRef, Ke
                 Some(sb),
                 &PROCFS_INODE_OPS,
             ))?;
-            set_data(&inode, ProcfsInodeData::FailNth { pid: p.clone() })?;
+            set_data(
+                &inode,
+                ProcfsInodeData::PidRw {
+                    pid: p.clone(),
+                    kind,
+                },
+            )?;
             Ok(inode)
         }
         name if pid_file(name).is_some() => {
@@ -1650,36 +1668,121 @@ fn proc_poll(file: &File) -> ProcPoll {
     .unwrap_or(ProcPoll::None)
 }
 
-/// The process of a /proc/<pid>/fail-nth inode
-fn fail_nth_of(inode: &Inode) -> Option<ProcPid> {
+/// Kind of writable `/proc/<pid>/*` file
+#[derive(Clone, Copy, Debug)]
+pub enum PidRwKind {
+    FailNth,
+    LoginUid,
+    OomScoreAdj,
+}
+
+/// Writable per-process files: name, inode offset, kind
+const PID_RW_FILES: &[(&str, u64, PidRwKind)] = &[
+    ("fail-nth", 113, PidRwKind::FailNth),
+    ("loginuid", 114, PidRwKind::LoginUid),
+    ("oom_score_adj", 115, PidRwKind::OomScoreAdj),
+];
+
+fn pid_rw_file(name: &str) -> Option<(u64, PidRwKind)> {
+    PID_RW_FILES
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|&(_, off, kind)| (off, kind))
+}
+
+/// The process and kind of a writable `/proc/<pid>/*` inode
+fn pid_rw_of(inode: &Inode) -> Option<(ProcPid, PidRwKind)> {
     with_data(inode, |d| match d {
-        ProcfsInodeData::FailNth { pid } => Some(pid.clone()),
+        ProcfsInodeData::PidRw { pid, kind } => Some((pid.clone(), *kind)),
         _ => None,
     })?
 }
 
-/// Set task `pid`'s countdown from a decimal (or 0x/0 prefixed) number
-/// (Linux proc_fail_nth_write: kstrtouint, any task the file names)
-fn write_fail_nth(t: &TaskRef, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-    let mut buf = [0u8; 24];
+/// Read content of a writable `/proc/<pid>/*` file
+fn read_pid_rw(t: &TaskRef, kind: PidRwKind) -> Vec<u8> {
+    use core::sync::atomic::Ordering;
+    match kind {
+        PidRwKind::FailNth => {
+            let n = t.fail_nth.load(Ordering::Relaxed);
+            alloc::format!("{n}\n").into_bytes()
+        }
+        PidRwKind::LoginUid => {
+            // Linux proc_loginuid_read: decimal u32 with NO trailing newline
+            let uid = t.loginuid.load(Ordering::Relaxed);
+            alloc::format!("{uid}").into_bytes()
+        }
+        PidRwKind::OomScoreAdj => {
+            let adj = crate::signal::get_task_signal_struct(t).map_or(0, |s| s.oom_score_adj());
+            alloc::format!("{adj}\n").into_bytes()
+        }
+    }
+}
+
+/// Write handler for `/proc/<pid>/{fail-nth,loginuid,oom_score_adj}`
+fn write_pid_rw(
+    t: &TaskRef,
+    kind: PidRwKind,
+    from: &mut IovSource<'_>,
+    pos: u64,
+) -> Result<usize, KernelError> {
+    use core::sync::atomic::Ordering;
+    // Linux proc_loginuid_write checks self-only (EPERM) and *ppos != 0
+    // (EINVAL) before touching the user buffer.
+    if matches!(kind, PidRwKind::LoginUid) {
+        if t.tid() != crate::task::percpu::current_tid() {
+            return Err(KernelError::NotPermitted);
+        }
+        if pos != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+    }
+    let mut buf = [0u8; 32];
     let len = from.len();
-    if len > buf.len() {
+    if len == 0 || len > buf.len() {
         return Err(KernelError::InvalidArgument);
     }
     from.copy_from_full(&mut buf[..len])?;
-    let text = core::str::from_utf8(&buf[..len]).map_err(|_| KernelError::InvalidArgument)?;
-    let text = text.strip_suffix('\n').unwrap_or(text);
-    let n = match text.strip_prefix("0x") {
-        Some(h) => u32::from_str_radix(h, 16),
-        None => text.parse::<u32>(),
+    let text = core::str::from_utf8(&buf[..len])
+        .map_err(|_| KernelError::InvalidArgument)?
+        .trim_end_matches('\0');
+    match kind {
+        PidRwKind::FailNth => {
+            let text = text.strip_suffix('\n').unwrap_or(text);
+            let n = match text.strip_prefix("0x") {
+                Some(h) => u32::from_str_radix(h, 16),
+                None => text.parse::<u32>(),
+            }
+            .map_err(|_| KernelError::InvalidArgument)?;
+            t.fail_nth.store(n, Ordering::Relaxed);
+            Ok(len)
+        }
+        PidRwKind::LoginUid => {
+            // Linux proc_loginuid_write + audit_set_loginuid_perm
+            let uid = text
+                .strip_suffix('\n')
+                .unwrap_or(text)
+                .parse::<u32>()
+                .map_err(|_| KernelError::InvalidArgument)?;
+            let cur = t.loginuid.load(Ordering::Relaxed);
+            if cur != u32::MAX && !crate::task::capable(crate::task::CAP_AUDIT_CONTROL) {
+                return Err(KernelError::NotPermitted);
+            }
+            t.loginuid.store(uid, Ordering::Relaxed);
+            Ok(len)
+        }
+        PidRwKind::OomScoreAdj => {
+            // Linux oom_score_adj_write + __set_oom_adj
+            let val = text
+                .trim()
+                .parse::<i16>()
+                .map_err(|_| KernelError::InvalidArgument)?;
+            let sig = crate::signal::get_task_signal_struct(t).ok_or(KernelError::NoProcess)?;
+            let priv_ok = crate::task::capable(crate::task::CAP_SYS_RESOURCE);
+            sig.set_oom_score_adj(val, priv_ok)?;
+            Ok(len)
+        }
     }
-    .map_err(|_| KernelError::InvalidArgument)?;
-    t.fail_nth.store(n, core::sync::atomic::Ordering::Relaxed);
-    Ok(len)
 }
-
-/// Inode offset of /proc/<pid>/fail-nth
-const FAIL_NTH_INO: u64 = 113;
 
 /// What a per-process symlink names (Linux proc_exe_link,
 /// proc_cwd_link, proc_root_link)
@@ -1735,7 +1838,9 @@ fn task_dump_owner(t: &crate::task::Task, mode: InodeMode) -> (u32, u32) {
 /// The process a per-process file belongs to
 fn pid_file_pid(inode: &Inode) -> Option<TaskRef> {
     let p = with_data(inode, |d| match d {
-        ProcfsInodeData::PidFile { pid, .. } => Some(pid.clone()),
+        ProcfsInodeData::PidFile { pid, .. } | ProcfsInodeData::PidRw { pid, .. } => {
+            Some(pid.clone())
+        }
         _ => None,
     })??;
     p.task()
@@ -1871,7 +1976,7 @@ fn proc_content(file: &File) -> Result<Vec<u8>, KernelError> {
         File(ContentGenerator),
         Fdinfo(ProcPid, i32),
         Sysctl(crate::sysctl::Entry),
-        FailNth(ProcPid),
+        PidRw(ProcPid, PidRwKind),
         Net(proc_net::NetGen),
     }
     let g = with_data(&inode, |d| -> Result<_, KernelError> {
@@ -1882,7 +1987,7 @@ fn proc_content(file: &File) -> Result<Vec<u8>, KernelError> {
             ProcfsInodeData::NamespaceFile { .. } => return Err(KernelError::InvalidArgument),
             ProcfsInodeData::FdinfoFile { pid, fd } => Gen::Fdinfo(pid.clone(), *fd),
             ProcfsInodeData::Sysctl { ctl } => Gen::Sysctl(ctl.clone()),
-            ProcfsInodeData::FailNth { pid } => Gen::FailNth(pid.clone()),
+            ProcfsInodeData::PidRw { pid, kind } => Gen::PidRw(pid.clone(), *kind),
             ProcfsInodeData::NetFile { generator, .. } => Gen::Net(*generator),
             ProcfsInodeData::FdSymlink { .. }
             | ProcfsInodeData::PidLink { .. }
@@ -1914,12 +2019,7 @@ fn proc_content(file: &File) -> Result<Vec<u8>, KernelError> {
         Gen::File(ContentGenerator::Opener(g)) => g(file),
         Gen::Fdinfo(p, fd) => gen_fdinfo_content(&task(&p)?, fd, &opts::pid_ns(&inode)),
         Gen::Sysctl(ctl) => crate::sysctl::read(&ctl)?,
-        Gen::FailNth(p) => {
-            let n = task(&p)?
-                .fail_nth
-                .load(core::sync::atomic::Ordering::Relaxed);
-            alloc::format!("{n}\n").into_bytes()
-        }
+        Gen::PidRw(p, kind) => read_pid_rw(&task(&p)?, kind),
         // The namespace the open pinned (Linux seq_file_net): every
         // open of a net file pins one or fails with ENXIO
         Gen::Net(generator) => {
@@ -2020,7 +2120,7 @@ impl FileOps for ProcfsFileOps {
             crate::sysctl::open(e)?;
         }
         // A generated file keeps its last generation (seq_file)
-        if inode.mode().is_file() && ctl.is_none() && fail_nth_of(&inode).is_none() {
+        if inode.mode().is_file() && ctl.is_none() && pid_rw_of(&inode).is_none() {
             let po = try_arc(ProcOpen {
                 mm,
                 mnt,
@@ -2069,9 +2169,9 @@ impl FileOps for ProcfsFileOps {
         Ok(n)
     }
 
-    /// Writes reach /proc/sys files only, at `at` or the file position
-    /// (Linux proc_sys_write: iocb->ki_pos): one store of at most
-    /// `WRITE_CHUNK` bytes
+    /// Writes reach writable `/proc/<pid>/*` files (`PidRw`) and `/proc/sys`
+    /// sysctls, at `at` or the file position (Linux proc_sys_write: iocb->ki_pos;
+    /// `PidRw` handlers match Linux fs/proc/base.c and do not advance `*ppos`).
     fn write_iter(
         &self,
         file: &File,
@@ -2083,8 +2183,9 @@ impl FileOps for ProcfsFileOps {
             return Err(KernelError::OperationNotSupported);
         }
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        if let Some(p) = fail_nth_of(&inode) {
-            return write_fail_nth(&p.task().ok_or(KernelError::NoProcess)?, from);
+        if let Some((p, kind)) = pid_rw_of(&inode) {
+            let pos = at.unwrap_or_else(|| file.get_pos());
+            return write_pid_rw(&p.task().ok_or(KernelError::NoProcess)?, kind, from, pos);
         }
         let ctl = sysctl_of(&inode).ok_or(KernelError::Io)?;
         crate::sysctl::call_check(&ctl, true)?;
@@ -2142,7 +2243,7 @@ impl FileOps for ProcfsFileOps {
                 | ProcfsInodeData::FixedLink(_)
                 | ProcfsInodeData::FdinfoFile { .. }
                 | ProcfsInodeData::PidFile { .. }
-                | ProcfsInodeData::FailNth { .. }
+                | ProcfsInodeData::PidRw { .. }
                 | ProcfsInodeData::NetFile { .. }
                 | ProcfsInodeData::Sysctl { .. } => return Err(KernelError::NotDirectory),
             })
@@ -2342,12 +2443,14 @@ fn readdir_emit_pid_entries(pid: Pid, ctx: &mut DirContext<'_>) -> Result<(), Ke
         return Ok(());
     }
 
-    if !ctx.emit(DirEntry {
-        ino: pid_ino(pid, FAIL_NTH_INO),
-        file_type: FileType::Regular,
-        name: Vec::from(&b"fail-nth"[..]),
-    }) {
-        return Ok(());
+    for (name, off, _) in PID_RW_FILES {
+        if !ctx.emit(DirEntry {
+            ino: pid_ino(pid, *off),
+            file_type: FileType::Regular,
+            name: Vec::from(name.as_bytes()),
+        }) {
+            return Ok(());
+        }
     }
 
     for (name, off, _) in PID_LINKS {
@@ -2997,6 +3100,7 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
     root.file(sb, "stat", ro, file(crate::task::percpu::proc_stat))?;
     root.file(sb, "consoles", ro, file(crate::console::proc_consoles))?;
     root.file(sb, "modules", ro, file(gen_modules))?;
+    root.file(sb, "swaps", ro, file(crate::mm::swap::swapfile::proc_swaps))?;
 
     build_sys(sb, &mut root)?;
     build_sysvipc(sb, &mut root)?;

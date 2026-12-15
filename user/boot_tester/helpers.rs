@@ -16,8 +16,13 @@ static FAIL_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Detect whether we run on hk or on a real Linux host (differential testing)
 pub fn init_host_mode() {
     let mut uts = UtsName::zeroed();
-    let on_hk = sys_uname(&mut uts) == 0 && starts_with(&uts.sysname, b"hk\0");
+    let on_hk = sys_uname(&mut uts) == 0 && cstr_ends_with(&uts.release, b"-hk");
     HOST_MODE.store(!on_hk, Ordering::Relaxed);
+}
+
+fn cstr_ends_with(buf: &[u8], suffix: &[u8]) -> bool {
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    len >= suffix.len() && &buf[len - suffix.len()..len] == suffix
 }
 
 /// Pseudo-filesystems are init's to mount, on both kernels

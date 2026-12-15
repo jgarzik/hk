@@ -2331,7 +2331,9 @@ pub struct Zone {
   areas run in parallel, `try_to_unuse` included. There is no
   swapon_mutex: Linux takes it to serialize enable_swap_info and
   swapoff's removal (both under `SWAP_INFO` here) with /proc/swaps'
-  walk, whose show sleeps; hk has no /proc/swaps.
+  walk, whose show sleeps; here `proc_swaps` takes a `SwapDev` percpu
+  ref (`get_device`) per slot under `SWAP_INFO` read and drops
+  `SWAP_INFO` before formatting and allocating.
 - swapon holds the mapping host's `i_rwsem` (the swap file's inode,
   or the device's bdev inode; Linux swapon's inode_lock) from the
   IS_SWAPFILE check (EBUSY, whatever path names the file) through the

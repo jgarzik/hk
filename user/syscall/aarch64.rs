@@ -588,6 +588,11 @@ pub fn sys_getpgid(pid: u64) -> i64 {
     unsafe { syscall1!(SYS_GETPGID, pid) }
 }
 
+#[inline(always)]
+pub fn sys_getpgrp() -> i64 {
+    sys_getpgid(0)
+}
+
 /// getsid(pid)
 #[inline(always)]
 pub fn sys_getsid(pid: u64) -> i64 {

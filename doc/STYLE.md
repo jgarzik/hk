@@ -1,13 +1,15 @@
 # Design and style
 
-The rules for `unsafe` are in `doc/UNSAFE.md` and the locking rules in
-`doc/LOCKING.md`. This file covers everything else.
+Architecture and project goals live in `DESIGN.md`, `unsafe` rules in
+`doc/UNSAFE.md`, and locking rules in `doc/LOCKING.md`. This file covers
+code-level design and style.
 
 ## Design
 
-- **Follow Linux.** Linux's ABI and semantics are binding. Its internal
-  design (names, lock order, data structures) is the default unless Rust
-  gives a clearly better form. Write any deviation down where the code is.
+- **Follow Linux.** Linux's ABI and semantics are binding for every
+  interface hk implements (`DESIGN.md` defines scope). Its internal design
+  (names, lock order, data structures) is the default unless Rust gives a
+  clearly better form. Write any deviation down where the code is.
 - **Errors.** Return `Result<_, KernelError>` and propagate with `?`.
   Convert to an errno only at the syscall boundary (`SysRet::ret` in
   dispatch). No raw errno numbers.
@@ -52,6 +54,11 @@ The rules for `unsafe` are in `doc/UNSAFE.md` and the locking rules in
 - **Per-CPU before global.** Prefer per-CPU state, queues, caches and
   counters. Every global needs a reason (true system-wide state, or
   measured as cheaper) and a documented lock.
+- **Keep the kernel/driver seam clean.** Generic subsystem cores (`base/`,
+  `block/`, `net/`, `tty/`, `io/`, `gfx/`) must not depend on concrete
+  drivers in `hw/`, and drivers must register through subsystem traits
+  rather than core internals. This keeps drivers ready to move into the
+  separate `.ko` subtree.
 - **Small pieces.** Keep functions small, with short Linux-style names
   (`tcp_rcv`, `fib::lookup`); the module path gives the context. Modules
   cover one subsystem piece; split a file when it mixes unrelated parts.
@@ -77,8 +84,14 @@ The rules for `unsafe` are in `doc/UNSAFE.md` and the locking rules in
   some configurations (arch, host tests) and not others, and give it a
   `reason = "..."`.
 
-## Arch split
+## Conditional compilation and arch split
 
-Generic code calls arch callbacks in `arch/{x86_64,aarch64}/`; don't
-scatter `#[cfg(target_arch)]`. Syscall numbers are per-arch; aarch64
-supports only the modern syscalls.
+Do not add Kconfig-style options or Cargo feature flags for subsystems,
+filesystems, or drivers. Restrict `#[cfg]` to three places:
+
+- Architecture dispatch in `arch/mod.rs` (never scatter `#[cfg(target_arch)]`
+  in generic code; call arch traits in `arch/{x86_64,aarch64}/`).
+- Host unit tests (`#[cfg(test)]` / `#[cfg(not(test))]`).
+- Narrow debug instrumentation (`lockdep`, `mmcheck`).
+
+Syscall numbers are per-arch; `aarch64` supports only the modern syscalls.

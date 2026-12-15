@@ -860,6 +860,9 @@ pub struct Task {
     /// that takes it to 0 fails (`mm::fault_inject`); written by the
     /// task itself through /proc/thread-self/fail-nth
     pub fail_nth: AtomicU32,
+    /// Audit login UID (Linux p->loginuid, default AUDIT_UID_UNSET = u32::MAX):
+    /// inherited across fork, read/written via /proc/<pid>/loginuid
+    pub loginuid: AtomicU32,
     /// The active block plug (`block::plug`, Linux current->plug):
     /// set, read and cleared by the task itself only
     pub plug: AtomicPtr<crate::block::plug::BlkPlug>,
@@ -1704,6 +1707,7 @@ impl Task {
             cpus_mask: crate::util::cpumask::CpuMask::from_set(cpus),
             pagefault_disabled: AtomicU32::new(0),
             fail_nth: AtomicU32::new(0),
+            loginuid: AtomicU32::new(u32::MAX),
             plug: AtomicPtr::new(core::ptr::null_mut()),
             rx_cpu: AtomicU32::new(u32::MAX),
             se: sched::SchedEntity::new(0),
@@ -1779,6 +1783,7 @@ impl Task {
             cpus_mask: crate::util::cpumask::CpuMask::new(),
             pagefault_disabled: AtomicU32::new(0),
             fail_nth: AtomicU32::new(0),
+            loginuid: AtomicU32::new(u32::MAX),
             plug: AtomicPtr::new(core::ptr::null_mut()),
             rx_cpu: AtomicU32::new(u32::MAX),
             se: sched::SchedEntity::new(0),

@@ -1355,6 +1355,7 @@ pub fn install_fork_signal(
             // One ctty lock at a time: it is a leaf
             let tty = ps.ctty.lock().tty();
             f.signal.ctty.lock().inherit(tty);
+            f.signal.inherit_oom(&ps);
         }
     }
     if table.view(child).is_some() {
@@ -2830,6 +2831,9 @@ pub struct SignalStruct {
     /// (Linux signal->tty, signal->tty_old_pgrp, under siglock): spin
     /// leaf, thread context, under TASKLIST when held
     pub ctty: Mutex<crate::tty::jobctrl::Ctty>,
+    /// Packed `(oom_score_adj: i16, oom_score_adj_min: i16)` in low/high 16 bits
+    /// (Linux signal->oom_score_adj, signal->oom_score_adj_min); lock-free atomic.
+    oom_score_adj: core::sync::atomic::AtomicU32,
 }
 
 const GROUP_EXIT: u64 = 1 << 63;
@@ -3008,7 +3012,51 @@ impl SignalStruct {
             subreaper: crate::task::TableCell::new(false),
             unkillable: AtomicBool::new(false),
             ctty: Mutex::new(crate::tty::jobctrl::Ctty::new()),
+            oom_score_adj: core::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// Current `oom_score_adj` (Linux signal->oom_score_adj, in -1000..=1000)
+    pub fn oom_score_adj(&self) -> i16 {
+        (self.oom_score_adj.load(Ordering::Acquire) & 0xffff) as u16 as i16
+    }
+
+    /// Update `oom_score_adj` (and `oom_score_adj_min` when `privileged`,
+    /// i.e. `CAP_SYS_RESOURCE`), matching Linux `__set_oom_adj`.
+    pub fn set_oom_score_adj(
+        &self,
+        val: i16,
+        privileged: bool,
+    ) -> Result<(), crate::util::error::KernelError> {
+        if !(-1000..=1000).contains(&val) {
+            return Err(crate::util::error::KernelError::InvalidArgument);
+        }
+        let mut cur = self.oom_score_adj.load(Ordering::Acquire);
+        loop {
+            let min = ((cur >> 16) & 0xffff) as u16 as i16;
+            if val < min && !privileged {
+                return Err(crate::util::error::KernelError::PermissionDenied);
+            }
+            let new_min = if privileged { val } else { min };
+            let next = u32::from(val as u16) | (u32::from(new_min as u16) << 16);
+            match self.oom_score_adj.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    /// Inherit `(oom_score_adj, oom_score_adj_min)` from parent on fork
+    pub fn inherit_oom(&self, parent: &Self) {
+        self.oom_score_adj.store(
+            parent.oom_score_adj.load(Ordering::Acquire),
+            Ordering::Release,
+        );
     }
 
     /// Its threads, under its table's siglock `g` (Linux for_each_thread
