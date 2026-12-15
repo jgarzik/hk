@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem
+.PHONY: test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -304,6 +304,28 @@ check-linux-ci: $(call nobuild,disk-image)
 
 check-linux-arm-ci: $(call nobuild,disk-image)
 	LINUX_RELEASE=$(CI_UBUNTU) ./tools/linux-boot-tester.sh -a aarch64 -T $(LINUX_ARM_TEST_TIMEOUT)
+
+# Debian trixie ladder (Phase 0 P; outside make gate until L5):
+# L0 (reference Linux + strace demand manifest), L0b (hk large-initramfs
+# size), and cached check-debian{,-arm} ladder lane.
+DEBIAN_TARGET ?= l1
+check-debian-linux:
+	./tools/debian-boot.sh --kernel linux --arch x86_64 --mode l0
+
+check-debian-linux-arm:
+	./tools/debian-boot.sh --kernel linux --arch aarch64 --mode l0
+
+check-debian-size: build user
+	./tools/debian-size-test.sh x86_64
+
+check-debian-size-arm: build-arm user-arm
+	./tools/debian-size-test.sh aarch64
+
+check-debian: build user
+	./tools/debian-check.sh x86_64 --target $(DEBIAN_TARGET)
+
+check-debian-arm: build-arm user-arm
+	./tools/debian-check.sh aarch64 --target $(DEBIAN_TARGET)
 
 info-arm: build-arm
 	@echo "ARM Kernel: $(KERNEL_ARM)"

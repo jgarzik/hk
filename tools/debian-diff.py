@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Compare normalized guest test output from reference Linux and hk serial logs.
+
+Extracts lines between `=== HK_DEB_TEST_BEGIN ===` and `=== HK_DEB_TEST_END ===`
+from both serial logs, strips CR/ANSI noise, and prints a unified diff if they
+differ.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+from pathlib import Path
+import re
+import sys
+
+BEGIN = "=== HK_DEB_TEST_BEGIN ==="
+END = "=== HK_DEB_TEST_END ==="
+
+# Kernel printk lines (e.g., from `trace_event=compat tp_printk` or Linux
+# kernel timestamps) can interleave on the serial console during guest output.
+COMPAT_LINE_RE = re.compile(
+    r"^(?:\[\s*\d+\.\d+\]\s*)?[^\s-]+-\d+\s+\[\d+\]\s+compat_[a-z]+:\s+"
+)
+KMSG_TS_RE = re.compile(r"^\[\s*\d+\.\d+\]\s+")
+
+
+def extract_block(log_path: Path) -> list[str] | None:
+    lines: list[str] = []
+    inside = False
+    found_end = False
+    with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.replace("\r", "").rstrip("\n")
+            if line == BEGIN:
+                inside = True
+                lines = []
+                continue
+            if line == END and inside:
+                found_end = True
+                break
+            if inside:
+                if COMPAT_LINE_RE.match(line) or KMSG_TS_RE.match(line):
+                    continue
+                lines.append(line)
+    return lines if found_end else None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Diff Debian guest test output (Linux vs hk).")
+    parser.add_argument("linux_log", type=Path, help="Reference Linux serial log")
+    parser.add_argument("hk_log", type=Path, help="hk serial log")
+    args = parser.parse_args(argv)
+
+    for p in (args.linux_log, args.hk_log):
+        if not p.is_file():
+            print(f"error: serial log not found: {p}", file=sys.stderr)
+            return 2
+
+    linux_out = extract_block(args.linux_log)
+    if linux_out is None:
+        print(f"debian-diff: FAIL: missing {BEGIN}..{END} in {args.linux_log}", file=sys.stderr)
+        return 1
+
+    hk_out = extract_block(args.hk_log)
+    if hk_out is None:
+        print(f"debian-diff: FAIL: missing {BEGIN}..{END} in {args.hk_log}", file=sys.stderr)
+        return 1
+
+    if linux_out == hk_out:
+        print(f"debian-diff: PASS ({len(hk_out)} lines match reference Linux)")
+        return 0
+
+    diff = list(
+        difflib.unified_diff(
+            linux_out,
+            hk_out,
+            fromfile=str(args.linux_log),
+            tofile=str(args.hk_log),
+            lineterm="",
+        )
+    )
+    print("debian-diff: FAIL (output differs from reference Linux):", file=sys.stderr)
+    for line in diff:
+        print(line, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
