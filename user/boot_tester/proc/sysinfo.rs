@@ -15,7 +15,7 @@
 //! - settimeofday() EINVAL - invalid usec
 
 use crate::harness::{T, fail_num, pass};
-use crate::helpers::{host_mode, print, print_cstr, print_num, println, starts_with};
+use crate::helpers::{print, print_cstr, print_num, println, starts_with};
 use hk_syscall::{
     Timespec, UtsName, sys_clock_gettime, sys_clock_settime, sys_sched_getaffinity,
     sys_sched_setaffinity, sys_setdomainname, sys_sethostname, sys_times, sys_uname,
@@ -71,12 +71,12 @@ fn test_uname() {
         print(b"machine: ");
         print_cstr(&uts.machine);
 
-        // Verify sysname is "hk" (on a Linux host: any nonempty sysname)
-        let is_hk = uts.sysname[0] == b'h' && uts.sysname[1] == b'k' && uts.sysname[2] == 0;
-        if is_hk || (host_mode() && uts.sysname[0] != 0) {
+        // Verify sysname is "Linux" on both hk and reference Linux
+        let is_linux = uts.sysname.starts_with(b"Linux\0");
+        if is_linux {
             pass(b"UNAME");
         } else {
-            println(b"UNAME:FAIL: sysname should be 'hk'");
+            println(b"UNAME:FAIL: sysname should be 'Linux'");
         }
     }
 }

@@ -9,7 +9,8 @@ use crate::harness::T;
 use crate::helpers::read_file;
 use crate::proc::sysctl::write_file;
 use hk_syscall::{
-    O_RDONLY, UtsName, Zeroable, sys_close, sys_exit, sys_fork, sys_open, sys_uname, sys_wait4,
+    O_NOFOLLOW, O_RDONLY, O_RDWR, SEEK_SET, UtsName, Zeroable, sys_close, sys_exit, sys_fork,
+    sys_ftruncate, sys_lseek, sys_open, sys_read, sys_uname, sys_wait4, sys_write,
 };
 
 const EPERM: i64 = -1;
@@ -169,13 +170,32 @@ fn test_proc_login() {
         if write_file(b"/proc/1/loginuid\0", b"1000") != EPERM {
             sys_exit(12);
         }
-        // Set own loginuid to 1000
-        if write_file(b"/proc/self/loginuid\0", b"1000") != 4 {
+        // pam_loginuid sequence: open(O_RDWR|O_NOFOLLOW), read, lseek(0), ftruncate(0), write
+        let lfd = sys_open(b"/proc/self/loginuid\0".as_ptr(), O_RDWR | O_NOFOLLOW, 0);
+        if lfd < 0 {
+            sys_exit(12);
+        }
+        let n = sys_read(lfd as u64, b.as_mut_ptr(), b.len() as u64);
+        if n <= 0 || b[n as usize - 1] == b'\n' {
+            sys_close(lfd as u64);
             sys_exit(13);
         }
+        if sys_lseek(lfd as i32, 0, SEEK_SET) != 0 {
+            sys_close(lfd as u64);
+            sys_exit(14);
+        }
+        if sys_ftruncate(lfd as i32, 0) != 0 {
+            sys_close(lfd as u64);
+            sys_exit(15);
+        }
+        if sys_write(lfd as u64, b"1000".as_ptr(), 4) != 4 {
+            sys_close(lfd as u64);
+            sys_exit(16);
+        }
+        sys_close(lfd as u64);
         let n = read_file(b"/proc/self/loginuid\0", &mut b);
         if n != 4 || &b[..4] != b"1000" {
-            sys_exit(14);
+            sys_exit(17);
         }
 
         // oom_score_adj: default 0\n, writable in [-1000, 1000], EINVAL outside

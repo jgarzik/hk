@@ -371,6 +371,7 @@ impl ProcfsInodeData {
             | Self::FdSymlink { pid, .. }
             | Self::FdinfoFile { pid, .. }
             | Self::PidFile { pid, .. }
+            | Self::PidRw { pid, .. }
             | Self::PidLink { pid, .. } => Some(pid.clone()),
             _ => None,
         }
@@ -568,6 +569,18 @@ impl InodeOps for ProcfsInodeOps {
         pid_update_inode(&inode);
         Ok(inode)
     }
+
+    /// Procfs files have no backing storage; `ftruncate`/`truncate` (and
+    /// `O_TRUNC`) succeed without altering `i_size`, matching Linux
+    /// `proc_nochmod_setattr` / `proc_setattr` / `proc_sys_setattr` ->
+    /// `setattr_copy` (relied on by `pam_loginuid.so` before writing
+    /// `/proc/self/loginuid`).
+    fn truncate(&self, inode: &InodeRef, _length: u64) -> Result<(), KernelError> {
+        if !inode.mode().is_file() {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(())
+    }
 }
 
 /// What an RCU walk reads of a procfs inode (Linux proc_inode's pid
@@ -633,7 +646,7 @@ impl ProcRcu {
             D::PidDirectory { .. } => RcuKind::PidDir,
             D::PidFdDirectory { .. } => RcuKind::FdDir,
             D::PidFdinfoDirectory { .. } => RcuKind::FdinfoDir,
-            D::PidFile { .. } => RcuKind::PidFile,
+            D::PidFile { .. } | D::PidRw { .. } => RcuKind::PidFile,
             D::FdSymlink { .. } => RcuKind::Fd,
             D::FdinfoFile { .. } => RcuKind::FdinfoFile,
             D::Sysctl { .. } | D::SysctlDir { .. } => RcuKind::Sysctl,
@@ -642,7 +655,6 @@ impl ProcRcu {
             | D::NamespaceFile { .. }
             | D::PidTaskDirectory { .. }
             | D::PidLink { .. }
-            | D::PidRw { .. }
             | D::PidNetDirectory { .. } => RcuKind::Pid,
         };
         let net = match d {
@@ -1820,7 +1832,9 @@ fn task_dump_owner(t: &crate::task::Task, mode: InodeMode) -> (u32, u32) {
 /// The process a per-process file belongs to
 fn pid_file_pid(inode: &Inode) -> Option<TaskRef> {
     let p = with_data(inode, |d| match d {
-        ProcfsInodeData::PidFile { pid, .. } => Some(pid.clone()),
+        ProcfsInodeData::PidFile { pid, .. } | ProcfsInodeData::PidRw { pid, .. } => {
+            Some(pid.clone())
+        }
         _ => None,
     })??;
     p.task()
