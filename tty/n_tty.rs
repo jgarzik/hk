@@ -92,6 +92,20 @@ impl NTtyData {
         }
     }
 
+    /// Initialize an `NTtyData` in place at `p` without putting ~12 KiB on the
+    /// kernel stack.
+    ///
+    /// # Safety
+    /// `p` must be valid for writes and unshared.
+    pub unsafe fn init_at(p: *mut Self, icanon: bool) {
+        // SAFETY: all fields of `NTtyData` are integer/bool/byte arrays where
+        // all-zero is a valid initial state (`icanon` set explicitly below).
+        unsafe {
+            core::ptr::write_bytes(p, 0, 1);
+            (*p).icanon = icanon;
+        }
+    }
+
     /// Drop all input (Linux n_tty_flush_buffer)
     /// The line discipline afresh after a hangup (Linux
     /// tty_ldisc_reinit or tty_ldisc_kill then a reopen): input, the
@@ -295,11 +309,15 @@ pub struct Avail {
 
 impl Avail {
     pub const fn new() -> Self {
+        Self::with_icanon(true)
+    }
+
+    pub const fn with_icanon(icanon: bool) -> Self {
         Self {
             head: AtomicUsize::new(0),
             canon_head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
-            icanon: AtomicBool::new(true),
+            icanon: AtomicBool::new(icanon),
         }
     }
 

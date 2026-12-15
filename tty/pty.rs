@@ -22,10 +22,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Once;
 
 use crate::fs::chardev::{CharDevice, DevId, major};
-use crate::fs::dentry::DentryRef;
 use crate::fs::flags::{O_ACCMODE, O_CLOEXEC, O_NOCTTY, O_NONBLOCK};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::mount::MountRef;
 use crate::fs::superblock::SuperBlock;
 use crate::fs::{File, Path};
 use crate::io::poll::PollTable;
@@ -45,9 +43,10 @@ pub struct PtyPair {
     locked: AtomicBool,
     master_closed: AtomicBool,
     sb: Weak<SuperBlock>,
-    /// Keeps the devpts mount active while the pty lives (Linux pts_mount)
-    mnt: MountRef,
-    slave_dentry: Mutex<Option<DentryRef>>,
+    /// Slave `(mnt, dentry)` path; keeps the devpts mount active while master
+    /// is open and is dropped synchronously in master `post_close` (Linux
+    /// `pts_mount` / `devpts_mntput`).
+    peer_path: Mutex<Option<Path>>,
     master: Once<Weak<Tty>>,
     slave: Once<Weak<Tty>>,
 }
@@ -179,8 +178,10 @@ impl TtyDriver for PtyDriver {
         if self.is_master {
             let idx = self.pair.index();
             let slave = self.pair.slave();
-            let dentry = self.pair.slave_dentry.lock().take();
+            let path = self.pair.peer_path.lock().take();
+            let dentry = path.as_ref().map(|p| p.dentry.clone());
             crate::fs::devpts::pty_kill(&self.pair.sb, idx, dentry);
+            drop(path);
             if let Some(s) = slave {
                 s.hangup(false);
             }
@@ -240,8 +241,7 @@ fn open_peer(_master_file: &File, pair: &Arc<PtyPair>, raw_flags: u32) -> Result
     if pair.master_closed.load(Ordering::Acquire) || pair.is_locked() {
         return Err(KernelError::Io);
     }
-    let dentry = pair.slave_dentry.lock().clone().ok_or(KernelError::Io)?;
-    let path = Path::new(pair.mnt.clone(), dentry);
+    let path = pair.peer_path.lock().clone().ok_or(KernelError::Io)?;
     let flags = raw_flags & (O_ACCMODE | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
     let cloexec = if flags & O_CLOEXEC != 0 {
         crate::task::FD_CLOEXEC
@@ -272,8 +272,7 @@ impl CharDevice for PtmxCharDevice {
             locked: AtomicBool::new(true),
             master_closed: AtomicBool::new(false),
             sb: Arc::downgrade(&sb),
-            mnt,
-            slave_dentry: Mutex::new(None),
+            peer_path: Mutex::new(None),
             master: Once::new(),
             slave: Once::new(),
         })?;
@@ -297,34 +296,36 @@ impl CharDevice for PtmxCharDevice {
             is_master: false,
         })?;
 
-        let master = try_arc(Tty::new_pty(
+        let master = Tty::alloc_pty(
             "ptm",
             DevId::new(major::TTYAUX, 2),
             m_drv,
             Termios::pty_master(),
             m_end,
-        ))?;
-        let slave = try_arc(Tty::new_pty(
+        )?;
+        let slave = Tty::alloc_pty(
             "pts",
             DevId::new(major::UNIX98_PTY_SLAVE_MAJOR, 0),
             s_drv,
             Termios::cooked(),
             s_end,
-        ))?;
+        )?;
         pair.master.call_once(|| Arc::downgrade(&master));
         pair.slave.call_once(|| Arc::downgrade(&slave));
 
         let (idx, dentry) = crate::fs::devpts::pty_new(&sb, &pair, &slave)?;
         pair.index.store(idx, Ordering::Release);
-        *pair.slave_dentry.lock() = Some(dentry);
+        *pair.peer_path.lock() = Some(Path::new(mnt, dentry));
 
         flip::register_dyn(&master);
         flip::register_dyn(&slave);
 
         if let Err(e) = Redirect::open(file, TtyRef::Dyn(master), Via::Master) {
             pair.master_closed.store(true, Ordering::Release);
-            let dentry = pair.slave_dentry.lock().take();
+            let path = pair.peer_path.lock().take();
+            let dentry = path.as_ref().map(|p| p.dentry.clone());
             crate::fs::devpts::pty_kill(&pair.sb, idx, dentry);
+            drop(path);
             return Err(e);
         }
         Ok(())

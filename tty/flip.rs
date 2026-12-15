@@ -42,6 +42,17 @@ impl Flip {
         }
     }
 
+    /// Initialize a `Flip` in place at `p` without putting 1 KiB on the stack.
+    ///
+    /// # Safety
+    /// `p` must be valid for writes and unshared.
+    pub unsafe fn init_at(p: *mut Self) {
+        // SAFETY: all fields of `Flip` are integers / `[u8; FLIP_SIZE]`.
+        unsafe {
+            core::ptr::write_bytes(p, 0, 1);
+        }
+    }
+
     fn insert(&mut self, bytes: &[u8]) {
         let _ = self.insert_partial(bytes);
     }

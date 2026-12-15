@@ -445,41 +445,94 @@ impl Tty {
         )
     }
 
-    /// Create a dynamically allocated TTY with a dynamic driver and initial termios
-    pub fn new_dyn(
-        name: &'static str,
-        dev: DevId,
-        driver: Arc<dyn TtyDriver>,
-        termios: Termios,
-    ) -> Self {
-        Self::new_inner(
-            name,
-            dev,
-            TtyDriverRef::Dyn(driver),
-            termios,
-            None,
-            TtyPort::new(),
-        )
-    }
-
-    /// Create one end of a Unix98 pty pair (no serial closing_wait drain)
-    pub fn new_pty(
+    /// Allocate one end of a Unix98 pty pair directly on the heap, initializing
+    /// every field in place so the ~14 KiB `Tty` (including `NTtyData` and
+    /// `Flip`) never touches the kernel stack.
+    pub fn alloc_pty(
         name: &'static str,
         dev: DevId,
         driver: Arc<dyn TtyDriver>,
         termios: Termios,
         end: Arc<pty::PtyEnd>,
-    ) -> Self {
+    ) -> Result<Arc<Self>, KernelError> {
+        let mut arc = crate::util::kalloc::try_arc_uninit::<Self>()?;
+        let p = Arc::get_mut(&mut arc)
+            .expect("alloc_pty: fresh Arc is unshared")
+            .as_mut_ptr();
+        let icanon = termios.c_lflag & termios::ICANON != 0;
         let mut port = TtyPort::new();
         port.closing_wait = u32::from(serial_core::ASYNC_CLOSING_WAIT_NONE);
-        Self::new_inner(
-            name,
-            dev,
-            TtyDriverRef::Dyn(driver),
-            termios,
-            Some(end),
-            port,
-        )
+        // SAFETY: `p` is an unshared, writable allocation of `Tty`. Every field
+        // is initialized below (verified exhaustively by the destructuring check).
+        unsafe {
+            (&raw mut (*p).name).write(name);
+            (&raw mut (*p).dev).write(dev);
+            (&raw mut (*p).termios).write(Mutex::new(KTermios::from_termios(termios)));
+            (&raw mut (*p).driver).write(TtyDriverRef::Dyn(driver));
+            crate::sync::Mutex::init_at(&raw mut (*p).ldata, |d| {
+                n_tty::NTtyData::init_at(d, icanon);
+            });
+            (&raw mut (*p).avail).write(n_tty::Avail::with_icanon(icanon));
+            IrqSpinlock::init_at(&raw mut (*p).flip, |d| {
+                flip::Flip::init_at(d);
+            });
+            (&raw mut (*p).buf_lock).write(crate::sync::Mutex::new(()));
+            (&raw mut (*p).read_wait).write(WaitQueue::new());
+            (&raw mut (*p).write_wait).write(WaitQueue::new());
+            (&raw mut (*p).read_lock).write(crate::sync::Mutex::new(()));
+            (&raw mut (*p).write_lock).write(crate::sync::Mutex::new(()));
+            (&raw mut (*p).output_lock).write(crate::sync::Mutex::new(()));
+            (&raw mut (*p).ctrl).write(Mutex::new(TtyCtrl::new()));
+            (&raw mut (*p).fasync).write(FasyncList::new());
+            (&raw mut (*p).flow).write(Mutex::new(Flow {
+                stopped: false,
+                tco_stopped: false,
+            }));
+            (&raw mut (*p).throttle).write(crate::sync::Mutex::new(false));
+            (&raw mut (*p).closing).write(AtomicBool::new(false));
+            (&raw mut (*p).do_write_wakeup).write(AtomicBool::new(false));
+            (&raw mut (*p).wakeup_due).write(AtomicBool::new(false));
+            (&raw mut (*p).files).write(crate::sync::Mutex::new(TtyFiles::new()));
+            (&raw mut (*p).exclusive).write(AtomicBool::new(false));
+            (&raw mut (*p).hupping).write(AtomicBool::new(false));
+            (&raw mut (*p).io_error).write(AtomicBool::new(false));
+            (&raw mut (*p).port).write(crate::sync::Mutex::new(port));
+            (&raw mut (*p).other_closed).write(AtomicBool::new(false));
+            (&raw mut (*p).pty).write(Some(end));
+            // Compile-time check that every field of `Tty` was initialized above.
+            let _ = |t: &Self| {
+                let Self {
+                    name: _,
+                    dev: _,
+                    termios: _,
+                    driver: _,
+                    ldata: _,
+                    avail: _,
+                    flip: _,
+                    buf_lock: _,
+                    read_wait: _,
+                    write_wait: _,
+                    read_lock: _,
+                    write_lock: _,
+                    output_lock: _,
+                    ctrl: _,
+                    fasync: _,
+                    flow: _,
+                    throttle: _,
+                    closing: _,
+                    do_write_wakeup: _,
+                    wakeup_due: _,
+                    files: _,
+                    exclusive: _,
+                    hupping: _,
+                    io_error: _,
+                    port: _,
+                    other_closed: _,
+                    pty: _,
+                } = t;
+            };
+            Ok(arc.assume_init())
+        }
     }
 
     const fn new_inner(

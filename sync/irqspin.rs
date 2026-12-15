@@ -55,6 +55,20 @@ impl<T> IrqSpinlock<T> {
         }
     }
 
+    /// Initialize an `IrqSpinlock<T>` in place at `p`, letting `init_data`
+    /// build a large `T` directly in the destination without touching the stack.
+    ///
+    /// # Safety
+    /// `p` must be valid for writes and unshared, and `init_data` must
+    /// completely initialize the `T` at the pointer it is given.
+    pub unsafe fn init_at(p: *mut Self, init_data: impl FnOnce(*mut T)) {
+        // SAFETY: `p` is valid for writes and unshared (caller contract).
+        unsafe {
+            (&raw mut (*p).lock).write(super::qspinlock::QSpinLock::new());
+            init_data((*p).data.get());
+        }
+    }
+
     /// The data, through exclusive access (no lock needed)
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()

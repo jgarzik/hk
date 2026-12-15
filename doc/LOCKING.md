@@ -5481,9 +5481,10 @@ Unix98 ptys and `devpts` (`tty/pty.rs`, `fs/devpts.rs`):
   options, and active pty count. Released before `libfs::simple_create` /
   `simple_recursive_removal` (`i_rwsem`); never nested with any `Tty` lock or
   `DYN_TTYS`.
-- `tty::pty::PtyPair.slave_dentry` (`sync::Mutex<Option<DentryRef>>`, sleeping
-  leaf): holds the slave dentry for `TIOCGPTPEER`; locked briefly to store,
-  clone, or take the dentry, never held across open or teardown.
+- `tty::pty::PtyPair.peer_path` (`sync::Mutex<Option<Path>>`, sleeping
+  leaf): holds the slave `(mnt, dentry)` for `TIOCGPTPEER` and pins the devpts
+  mount until master `post_close`; locked briefly to store, clone, or take the
+  path, never held across open or teardown.
 - Cross-tty independence: a pty `write` pushes into the peer's `Tty.flip`
   (`IrqSpinlock` leaf) and never calls the peer's `N_TTY` synchronously under
   `output_lock`. `Tty::resize` drops `self.ctrl` before taking `peer.ctrl`.

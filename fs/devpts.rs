@@ -108,11 +108,8 @@ fn with_fsi<R>(sb: &SuperBlock, f: impl FnOnce(&PtsFsInfo) -> R) -> Option<R> {
 
 /// Return the [`PtyPair`] bound to a devpts slave inode, if this inode is one.
 pub fn inode_pty(inode: &Inode) -> Option<Arc<PtyPair>> {
-    match inode
-        .private_rcu()?
-        .as_any()
-        .downcast_ref::<DevptsInode>()?
-    {
+    let data = inode.get_private()?;
+    match data.as_any().downcast_ref::<DevptsInode>()? {
         DevptsInode::Slave { pair, .. } => Some(pair.clone()),
         _ => None,
     }
@@ -185,7 +182,7 @@ pub fn pty_new(
             dir.superblock(),
             &DEVPTS_INODE_OPS,
         ))?;
-        inode.set_private_rcu(try_arc(DevptsInode::Slave {
+        inode.set_private(try_arc(DevptsInode::Slave {
             pair: pair.clone(),
             _slave: slave.clone(),
         })?);
@@ -403,7 +400,7 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
         Some(sb),
         &DEVPTS_INODE_OPS,
     ))?;
-    root_inode.set_private_rcu(try_arc(DevptsInode::Root)?);
+    root_inode.set_private(try_arc(DevptsInode::Root)?);
     root_inode.inc_nlink();
     let root = DentryRef::new(Dentry::new_root(root_inode, Arc::downgrade(sb)))?;
     sb.set_root(root.clone());
@@ -419,7 +416,7 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
             dir.superblock(),
             &DEVPTS_INODE_OPS,
         ))?;
-        inode.set_private_rcu(try_arc(DevptsInode::Ptmx)?);
+        inode.set_private(try_arc(DevptsInode::Ptmx)?);
         Ok(inode)
     })?;
 
