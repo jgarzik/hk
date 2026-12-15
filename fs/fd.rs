@@ -417,7 +417,10 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KernelResult<i64> {
             Ok(crate::io::pipe::pipe_of(&file)?.set_size(u64::from(arg as u32))? as i64)
         }
 
-        _ => Err(KernelError::InvalidArgument),
+        _ => {
+            crate::trace::compat::cmd("fcntl", cmd);
+            Err(KernelError::InvalidArgument)
+        }
     }
 }
 

@@ -337,6 +337,7 @@ fn rcv_msg(
     ext: &ExtAck,
 ) -> Result<Done, KernelError> {
     if h.ty > RTM_MAX {
+        crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
         return Err(KernelError::OperationNotSupported);
     }
     // All messages carry at least the family byte
@@ -353,6 +354,7 @@ fn rcv_msg(
             h.ty,
             RTM_GETLINK | RTM_GETADDR | RTM_GETROUTE | RTM_GETNEIGH | RTM_GETRULE
         ) {
+            crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
             return Err(KernelError::OperationNotSupported);
         }
         let cb = RtDump::new(sk, h, family, p);
@@ -400,9 +402,15 @@ fn rcv_msg(
                 _ => getroute(sk, h, p, ext),
             },
             AF_INET6 => Err(KernelError::AddressFamilyNotSupported),
-            _ => Err(KernelError::OperationNotSupported),
+            _ => {
+                crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
+                Err(KernelError::OperationNotSupported)
+            }
         },
-        _ => Err(KernelError::OperationNotSupported),
+        _ => {
+            crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
+            Err(KernelError::OperationNotSupported)
+        }
     }
 }
 

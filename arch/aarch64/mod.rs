@@ -700,9 +700,10 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     // Direct serial output for early boot debugging (bypasses console subsystem)
     serial::write_str("hk kernel starting... (aarch64)\r\n");
 
-    // Find DTB in memory (QEMU virt ELF boot places DTB at RAM start);
-    // the boot tables linear-map the first RAM gigabyte
-    {
+    // ELF boot (QEMU -kernel ELF) passes x0=0 and places the DTB at RAM
+    // start; Linux Image boot passes the DTB physical address in x0.
+    // Only scan when x0 did not supply a DTB.
+    if dtb_ptr == 0 {
         const DTB_MAGIC_BE: u32 = 0xd00dfeed;
         // SAFETY: the candidates are in the first RAM gigabyte, which the
         // boot tables linear-map
