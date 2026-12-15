@@ -743,9 +743,9 @@ pub fn read(tty: &Tty, file: &File, to: &mut IovDest<'_>) -> Result<usize, Kerne
         tty.read_lock.lock_interruptible()?
     };
     // Lock-free: the condition runs with the task state set (Linux
-    // n_tty_read's input_available_p); a hangup ends the wait
+    // n_tty_read's input_available_p); a hangup or peer close ends the wait
     let hung = || super::tty_hung_up_p(file) || tty.hupping();
-    let ready = || tty.avail.ready(1) || hung();
+    let ready = || tty.avail.ready(1) || hung() || tty.other_closed();
     let mut n = 0;
     loop {
         if let Some(g) = copy_out(tty, to) {
@@ -771,6 +771,18 @@ pub fn read(tty: &Tty, file: &File, to: &mut IovDest<'_>) -> Result<usize, Kerne
         // What was there is out (a full kernel buffer went on)
         if n > 0 && n >= min {
             break;
+        }
+        // Peer side of a pty closed (Linux TTY_OTHER_CLOSED): flush any
+        // remaining flip bytes first, then return bytes read so far or EIO.
+        if tty.other_closed() {
+            if !super::flip::flip_empty(tty) {
+                super::flip::flush_now(tty);
+                continue;
+            }
+            if n > 0 {
+                break;
+            }
+            return Err(KernelError::Io);
         }
         // Hung up, or a hangup under way (Linux n_tty_read:
         // tty_hung_up_p, TTY_HUPPING)

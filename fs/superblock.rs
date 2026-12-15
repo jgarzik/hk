@@ -1656,6 +1656,7 @@ pub fn init_fs_registry() {
         &super::ramfs::RAMFS_TYPE,
         &super::ramfs::tmpfs::TMPFS_TYPE,
         &super::proc::PROCFS_TYPE,
+        &super::devpts::DEVPTS_TYPE,
         &super::vfat::VFAT_TYPE,
         &crate::cgroup::cgroupfs::CGROUPFS_TYPE,
     ] {

@@ -32,6 +32,7 @@ pub mod flip;
 pub mod ioctl;
 pub mod jobctrl;
 pub mod n_tty;
+pub mod pty;
 pub mod serial_core;
 pub mod termios;
 pub mod tty_dev;
@@ -200,6 +201,11 @@ pub trait TtyDriver: Send + Sync {
     fn shutdown(&self, down: bool) {
         let _ = down;
     }
+
+    /// Run after the port's last close releases `Tty.files` and `Tty.port`
+    /// (used by ptys to hang up the peer or remove the devpts node without
+    /// nesting two `Tty.files` locks).
+    fn post_close(&self) {}
 
     /// The console write (Linux console->write): bytes straight to the
     /// hardware, LF as CR LF, then a wait until the transmitter is
@@ -420,12 +426,23 @@ pub struct Tty {
     io_error: AtomicBool,
     /// Port state (Linux tty_port, under port->mutex)
     port: crate::sync::Mutex<TtyPort>,
+    /// Peer side of a pty closed (Linux TTY_OTHER_CLOSED)
+    other_closed: AtomicBool,
+    /// Unix98 pty end descriptor (None for hardware ttys)
+    pty: Option<Arc<pty::PtyEnd>>,
 }
 
 impl Tty {
     /// Create a new TTY with the given driver (const fn for static init)
     pub const fn new(name: &'static str, dev: DevId, driver: &'static dyn TtyDriver) -> Self {
-        Self::new_inner(name, dev, TtyDriverRef::Static(driver), Termios::cooked())
+        Self::new_inner(
+            name,
+            dev,
+            TtyDriverRef::Static(driver),
+            Termios::cooked(),
+            None,
+            TtyPort::new(),
+        )
     }
 
     /// Create a dynamically allocated TTY with a dynamic driver and initial termios
@@ -435,7 +452,34 @@ impl Tty {
         driver: Arc<dyn TtyDriver>,
         termios: Termios,
     ) -> Self {
-        Self::new_inner(name, dev, TtyDriverRef::Dyn(driver), termios)
+        Self::new_inner(
+            name,
+            dev,
+            TtyDriverRef::Dyn(driver),
+            termios,
+            None,
+            TtyPort::new(),
+        )
+    }
+
+    /// Create one end of a Unix98 pty pair (no serial closing_wait drain)
+    pub fn new_pty(
+        name: &'static str,
+        dev: DevId,
+        driver: Arc<dyn TtyDriver>,
+        termios: Termios,
+        end: Arc<pty::PtyEnd>,
+    ) -> Self {
+        let mut port = TtyPort::new();
+        port.closing_wait = u32::from(serial_core::ASYNC_CLOSING_WAIT_NONE);
+        Self::new_inner(
+            name,
+            dev,
+            TtyDriverRef::Dyn(driver),
+            termios,
+            Some(end),
+            port,
+        )
     }
 
     const fn new_inner(
@@ -443,6 +487,8 @@ impl Tty {
         dev: DevId,
         driver: TtyDriverRef,
         termios: Termios,
+        pty: Option<Arc<pty::PtyEnd>>,
+        port: TtyPort,
     ) -> Self {
         Self {
             name,
@@ -472,8 +518,36 @@ impl Tty {
             exclusive: AtomicBool::new(false),
             hupping: AtomicBool::new(false),
             io_error: AtomicBool::new(false),
-            port: crate::sync::Mutex::new(TtyPort::new()),
+            port: crate::sync::Mutex::new(port),
+            other_closed: AtomicBool::new(false),
+            pty,
         }
+    }
+
+    /// Unix98 pty end info, if this tty is a pty master or slave
+    pub fn pty(&self) -> Option<&Arc<pty::PtyEnd>> {
+        self.pty.as_ref()
+    }
+
+    /// True if this tty is a Unix98 pty master (never a controlling tty)
+    pub fn is_pty_master(&self) -> bool {
+        self.pty.as_ref().is_some_and(|e| e.is_master)
+    }
+
+    /// Set or clear Linux TTY_OTHER_CLOSED
+    pub fn set_other_closed(&self, on: bool) {
+        self.other_closed.store(on, Ordering::Release);
+    }
+
+    /// Peer side of a pty closed (Linux TTY_OTHER_CLOSED)
+    pub fn other_closed(&self) -> bool {
+        self.other_closed.load(Ordering::Acquire)
+    }
+
+    /// Wake both readers/pollers and writers
+    pub fn wake_all(&self) {
+        self.read_wait.wake_all();
+        self.write_wait.wake_all();
     }
 
     /// Mark the tty's I/O failing or not (Linux TTY_IO_ERROR)
@@ -731,9 +805,8 @@ impl Tty {
         self.ctrl.lock().winsize
     }
 
-    /// Set the window size; a new one signals the foreground process
-    /// group with SIGWINCH (Linux tty_do_resize)
-    pub fn resize(&self, ws: Winsize) {
+    /// Update this tty's own window size and signal its foreground pgrp
+    fn resize_local(&self, ws: Winsize) {
         let pgrp = {
             let mut c = self.ctrl.lock();
             if c.winsize == ws {
@@ -744,6 +817,16 @@ impl Tty {
         };
         if let Some(pg) = pgrp {
             crate::signal::kill_pgrp_pid(&pg, crate::signal::SIGWINCH);
+        }
+    }
+
+    /// Set the window size; a new one signals the foreground process
+    /// group with SIGWINCH (Linux tty_do_resize). For a pty, both master
+    /// and slave share the window size (with `ctrl` never nested).
+    pub fn resize(&self, ws: Winsize) {
+        self.resize_local(ws);
+        if let Some(peer) = self.pty.as_ref().and_then(|e| e.peer()) {
+            peer.resize_local(ws);
         }
     }
 
@@ -873,29 +956,35 @@ impl Tty {
     /// write wakeup, input and the controlling session go; termios
     /// stays (the driver's saved termios)
     fn release(&self, r: &Arc<Redirect>) {
-        let mut f = self.files.lock();
-        f.list.retain(|x| !Arc::ptr_eq(x, r));
-        if !r.hung.load(Ordering::Acquire) && f.port_count > 0 {
-            f.port_count -= 1;
-            if f.port_count == 0 {
-                self.close_port();
+        let mut closed_port = false;
+        {
+            let mut f = self.files.lock();
+            f.list.retain(|x| !Arc::ptr_eq(x, r));
+            if !r.hung.load(Ordering::Acquire) && f.port_count > 0 {
+                f.port_count -= 1;
+                if f.port_count == 0 {
+                    self.close_port();
+                    closed_port = true;
+                }
+            }
+            if f.list.is_empty() {
+                f.hupped = false;
+                self.set_io_error(false);
+                self.set_exclusive(false);
+                jobctrl::session_clear_tty(self);
+                *self.flow.lock() = Flow {
+                    stopped: false,
+                    tco_stopped: false,
+                };
+                self.do_write_wakeup.store(false, Ordering::Release);
+                self.wakeup_due.store(false, Ordering::Release);
+                *self.throttle.lock() = false;
+                self.closing.store(false, Ordering::Release);
             }
         }
-        if !f.list.is_empty() {
-            return;
+        if closed_port {
+            self.driver.post_close();
         }
-        f.hupped = false;
-        self.set_io_error(false);
-        self.set_exclusive(false);
-        jobctrl::session_clear_tty(self);
-        *self.flow.lock() = Flow {
-            stopped: false,
-            tco_stopped: false,
-        };
-        self.do_write_wakeup.store(false, Ordering::Release);
-        self.wakeup_due.store(false, Ordering::Release);
-        *self.throttle.lock() = false;
-        self.closing.store(false, Ordering::Release);
     }
 
     /// The port's last close (Linux tty_port_close_start,
@@ -1130,6 +1219,9 @@ impl CharDevice for Tty {
         if n_tty::poll_in(self) {
             mask |= POLLIN | POLLRDNORM;
         }
+        if self.other_closed() {
+            mask |= POLLHUP;
+        }
         mask
     }
 }
@@ -1174,6 +1266,8 @@ pub(crate) enum Via {
     Console,
     /// /dev/tty, the controlling tty (tty_open_current_tty)
     Current,
+    /// /dev/ptmx, Unix98 pty master (never becomes a controlling tty)
+    Master,
 }
 
 /// An open file of a tty, its private data (Linux points the file at
@@ -1309,8 +1403,12 @@ pub fn init_tty_chardevs() {
     let console_dev = arc_nofail(console_dev::ConsoleCharDevice);
     let _ = register_chardev(DevId::new(major::TTYAUX, 1), console_dev);
 
+    // Register /dev/ptmx (major 5, minor 2) - Unix98 pty multiplexer
+    let ptmx_dev = arc_nofail(pty::PtmxCharDevice);
+    let _ = register_chardev(DevId::new(major::TTYAUX, 2), ptmx_dev);
+
     TTY_CLASS.register();
-    for (name, minor) in [("tty", 0), ("console", 1)] {
+    for (name, minor) in [("tty", 0), ("console", 1), ("ptmx", 2)] {
         let d = device_create(DeviceInfo {
             class: Some(&TTY_CLASS),
             devt: Some(DevId::new(major::TTYAUX, minor)),

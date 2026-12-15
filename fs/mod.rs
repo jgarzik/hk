@@ -48,6 +48,7 @@ pub mod stat;
 
 // Filesystem implementations
 pub mod debugfs;
+pub mod devpts;
 pub mod kernfs;
 pub mod nullfs;
 pub mod proc;
