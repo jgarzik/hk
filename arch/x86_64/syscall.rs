@@ -245,6 +245,8 @@ pub const SYS_MQ_GETSETATTR: u64 = 245;
 pub const SYS_SETPGID: u64 = 109;
 /// getppid()
 pub const SYS_GETPPID: u64 = 110;
+/// getpgrp() (legacy x86-64 alias for getpgid(0))
+pub const SYS_GETPGRP: u64 = 111;
 /// setsid()
 pub const SYS_SETSID: u64 = 112;
 /// getpgid(pid)
@@ -813,6 +815,7 @@ pub fn x86_64_syscall_dispatch(
             crate::fs::syscall::sys_getdents(args[0] as i32, UserPtr::new(args[1]), args[2]).ret()
                 as u64
         }
+        SYS_GETPGRP => crate::task::syscall::sys_getpgid(0).ret() as u64,
         SYS_INOTIFY_INIT => crate::io::inotify::sys_inotify_init().ret() as u64,
         SYS_IOPERM => super::process::sys_ioperm(args[0], args[1], args[2] as i32).ret() as u64,
         SYS_IOPL => super::process::sys_iopl(args[0] as u32).ret() as u64,

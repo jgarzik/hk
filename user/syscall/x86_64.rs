@@ -261,6 +261,7 @@ pub const SYS_GETEUID: u64 = 107;
 pub const SYS_GETEGID: u64 = 108;
 pub const SYS_SETPGID: u64 = 109;
 pub const SYS_GETPPID: u64 = 110;
+pub const SYS_GETPGRP: u64 = 111;
 pub const SYS_SETSID: u64 = 112;
 pub const SYS_SETREUID: u64 = 113;
 pub const SYS_SETREGID: u64 = 114;
@@ -847,6 +848,11 @@ pub fn sys_gettid() -> i64 {
 #[inline(always)]
 pub fn sys_getpgid(pid: u64) -> i64 {
     unsafe { syscall1!(SYS_GETPGID, pid) }
+}
+
+#[inline(always)]
+pub fn sys_getpgrp() -> i64 {
+    unsafe { syscall0!(SYS_GETPGRP) }
 }
 
 #[inline(always)]

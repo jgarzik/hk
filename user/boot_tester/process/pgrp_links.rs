@@ -17,9 +17,10 @@ use crate::mm::fork_mm::{join, spawn_thread};
 use crate::signal::signals::restorer_addr;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hk_syscall::{
-    SA_RESTORER, sys_close, sys_exit, sys_fork, sys_getpgid, sys_getpid, sys_getpriority,
-    sys_getsid, sys_gettid, sys_kill, sys_pipe2, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
-    sys_sched_yield, sys_setpgid, sys_setpriority, sys_setsid, sys_wait4, sys_write,
+    SA_RESTORER, sys_close, sys_exit, sys_fork, sys_getpgid, sys_getpgrp, sys_getpid,
+    sys_getpriority, sys_getsid, sys_gettid, sys_kill, sys_pipe2, sys_read, sys_rt_sigaction,
+    sys_rt_sigprocmask, sys_sched_yield, sys_setpgid, sys_setpriority, sys_setsid, sys_wait4,
+    sys_write,
 };
 
 const SIGUSR1: u32 = 10;
@@ -164,7 +165,10 @@ fn child() -> u32 {
     check(3, setsid_eperm(me));
     check(
         4,
-        sys_getsid(0) == me && sys_getsid(tid as u64) == me && sys_getpgid(tid as u64) == me,
+        sys_getsid(0) == me
+            && sys_getsid(tid as u64) == me
+            && sys_getpgid(tid as u64) == me
+            && sys_getpgrp() == me,
     );
     check(5, prio_pgrp(me, tid));
 
@@ -221,7 +225,8 @@ fn setsid_eperm(me: i64) -> bool {
     }
     let mut b = 0xffu8;
     sys_read(ready[0] as u64, &mut b, 1);
-    let moved = b == 0 && sys_setpgid(0, z as u64) == 0 && sys_getpgid(0) == z;
+    let moved =
+        b == 0 && sys_setpgid(0, z as u64) == 0 && sys_getpgid(0) == z && sys_getpgrp() == z;
     let eperm = sys_setsid();
     for fd in [hold[0], hold[1], ready[0], ready[1]] {
         sys_close(fd as u64);
