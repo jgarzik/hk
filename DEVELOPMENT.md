@@ -27,6 +27,9 @@ sudo apt install qemu-user qemu-user-binfmt libc6-dev-arm64-cross
 # library closure (readelf), the HTTP test peer of the QEMU network and
 # unpacking zstd-compressed arm64 kernels (Ubuntu 26.04 and later)
 sudo apt install curl gpgv xz-utils ubuntu-keyring python3 binutils zstd
+
+# Debian trixie rootfs builder (tools/debian-root.sh, make check-debian*)
+sudo apt install mmdebstrap uidmap debian-archive-keyring
 ```
 
 ### Rust Components
