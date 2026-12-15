@@ -449,7 +449,7 @@ impl NlSock {
         } else {
             self.autobind()?;
         }
-        let mask = (1u64 << self.proto.ngroups) - 1;
+        let mask = group_mask(self.proto.ngroups);
         let g = u64::from(groups) & mask;
         // One update of the first 32 groups: a concurrent
         // ADD/DROP_MEMBERSHIP of a higher group is not lost (Linux does
@@ -1192,4 +1192,24 @@ pub fn ack(sk: &NlSock, h: &attr::Hdr, msg: &[u8], err: i32) {
     m.extend_from_slice(body);
     m.resize(len, 0);
     sk.queue(kernel_skb(m, 0));
+}
+
+/// Bitmask covering multicast groups `1..=ngroups` (`u64::MAX` for `ngroups >= 64`)
+#[inline]
+fn group_mask(ngroups: u32) -> u64 {
+    1u64.checked_shl(ngroups).map_or(u64::MAX, |v| v - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_mask;
+
+    #[test]
+    fn group_mask_handles_zero_and_64() {
+        assert_eq!(group_mask(0), 0);
+        assert_eq!(group_mask(1), 1);
+        assert_eq!(group_mask(32), u64::from(u32::MAX));
+        assert_eq!(group_mask(64), u64::MAX);
+        assert_eq!(group_mask(128), u64::MAX);
+    }
 }
