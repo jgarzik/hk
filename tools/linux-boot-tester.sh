@@ -87,9 +87,11 @@ if [ -z "${LINUX_KERNEL:-}" ]; then
     fi
     KDIR=target/linux-kernel/$DEB_ARCH/$KVER
     LINUX_KERNEL=$KDIR/boot/vmlinuz-$KVER
+    mkdir -p "$KDIR"
+    exec 8>"$KDIR/.fetch.lock"
+    flock 8
     if [ ! -f "$LINUX_KERNEL" ]; then
         echo "Fetching Linux $KVER ($DEB_ARCH)..."
-        mkdir -p "$KDIR"
         if $USE_APT; then
             (cd "$KDIR" && apt-get download "linux-image-$KVER" >/dev/null)
         else
@@ -98,6 +100,7 @@ if [ -z "${LINUX_KERNEL:-}" ]; then
         fi
         dpkg-deb -x "$KDIR"/linux-image*.deb "$KDIR"
     fi
+    exec 8>&-
 fi
 echo "Kernel: $LINUX_KERNEL"
 

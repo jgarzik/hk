@@ -1009,6 +1009,10 @@ pub struct PipeReadFileOps;
 static PIPE_READ_FOPS: PipeReadFileOps = PipeReadFileOps;
 
 impl FileOps for PipeReadFileOps {
+    fn llseek(&self, _file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
+        Err(KernelError::IllegalSeek)
+    }
+
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
@@ -1072,6 +1076,10 @@ pub struct PipeWriteFileOps;
 static PIPE_WRITE_FOPS: PipeWriteFileOps = PipeWriteFileOps;
 
 impl FileOps for PipeWriteFileOps {
+    fn llseek(&self, _file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
+        Err(KernelError::IllegalSeek)
+    }
+
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }

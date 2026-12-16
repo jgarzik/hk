@@ -41,7 +41,7 @@ Run the `x86-64` or `aarch64` boot tests under QEMU:
 ```bash
 make check       # Build x86-64 kernel and run boot tests
 make check-arm   # Build aarch64 kernel and run boot tests
-make gate        # Run full lint, unit test, and hk/Linux boot gate
+make gate        # Run lint, unit tests, hk/Linux boot tests and Debian workloads
 make help        # List all build and test targets
 ```
 

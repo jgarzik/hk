@@ -2,6 +2,7 @@
 //! entries tools/cpio-test.sh puts in the boot archive
 //!
 //! Tests:
+//! - CPIO_DIR: a later directory entry restores ownership and sticky mode
 //! - CPIO_EMPTY: an empty file is unpacked (size 0)
 //! - CPIO_HARDLINK: two hard links are one inode (same st_ino, nlink 2)
 //!   with the body, which cpio stores with the last name
@@ -23,6 +24,12 @@ const S_IFIFO: u32 = 0o010000;
 const S_IFCHR: u32 = 0o020000;
 
 pub fn run_tests() {
+    let why: &[u8] = match stat(b"/cpio_test/tmp\0") {
+        Some(st) if st.st_mode & 0o7777 == 0o1777 && st.st_uid == 0 && st.st_gid == 0 => b"",
+        Some(_) => b"metadata",
+        None => b"missing",
+    };
+    report(b"CPIO_DIR", why);
     empty();
     hardlink();
     fifo();

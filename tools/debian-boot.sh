@@ -56,15 +56,55 @@ SMP=${QEMU_SMP:-4}
 TIMEOUT=${TIMEOUT:-$DEFAULT_TIMEOUT}
 STRACE=${DEBIAN_STRACE:-$([ "$KERNEL_KIND" = linux ] && [ "$MODE" = l0 ] && echo 1 || echo 0)}
 
+if [ "$KERNEL_KIND" = linux ]; then
+    . "$TOP/tools/fetch-deb.sh"
+    NATIVE=false
+    [ "$ARCH" = "$(uname -m)" ] && NATIVE=true
+    USE_APT=false
+    $NATIVE && [ -z "${LINUX_RELEASE:-}" ] && USE_APT=true
+
+    if [ -n "${LINUX_RELEASE:-}" ]; then
+        export UBUNTU_CODENAME=$LINUX_RELEASE
+        read -r KVER PKGVER < <(archive_kernel "$DEB_ARCH")
+    else
+        KVER=$(apt-cache depends linux-image-generic | grep -o 'linux-image-[0-9][^ ]*-generic' | head -1)
+        KVER=${KVER#linux-image-}
+        PKGVER=$(apt-cache show "linux-image-$KVER" | sed -n 's/^Version: //p' | head -1)
+    fi
+    KDIR="$TOP/target/linux-kernel/$DEB_ARCH/$KVER"
+    LINUX_KERNEL="$KDIR/boot/vmlinuz-$KVER"
+    mkdir -p "$KDIR"
+    exec 8>"$KDIR/.fetch.lock"
+    flock 8
+    if [ ! -f "$LINUX_KERNEL" ]; then
+        echo "debian-boot: fetching reference Linux $KVER ($DEB_ARCH)..." >&2
+        if $USE_APT; then
+            (cd "$KDIR" && apt-get download "linux-image-$KVER" >/dev/null)
+        else
+            fetch_deb "linux-image-unsigned-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb" "$PKGVER"
+        fi
+        dpkg-deb -x "$KDIR"/linux-image*.deb "$KDIR"
+    fi
+
+    exec 8>&-
+    if [ "$MODE" = reference ]; then
+        sha256sum "$LINUX_KERNEL"
+        exit 0
+    fi
+fi
+
 # Ensure base Debian rootfs exists (cached by input hash)
-"$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
-BASE_CPIO="$TOP/target/debian/debian-$ARCH.cpio"
-WORK="$TOP/target/debian/run-$KERNEL_KIND-$ARCH-$MODE"
-mkdir -p "$WORK"
+if [ -z "${DEBIAN_BASE_CPIO:-}" ]; then
+    "$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
+fi
+BASE_CPIO=${DEBIAN_BASE_CPIO:-$TOP/target/debian/debian-$ARCH.cpio}
+RUN_DIR=${DEBIAN_RUN_DIR:-$TOP/target/debian}
+mkdir -p "$RUN_DIR"
+WORK=$(mktemp -d "$RUN_DIR/run-$KERNEL_KIND-$ARCH-$MODE.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
 
 # Build tiny overlay cpio (/init, /etc/rc.local, /usr/local/bin/hk-deb-test)
 OVERLAY_DIR="$WORK/overlay"
-rm -rf "$OVERLAY_DIR"
 mkdir -p "$OVERLAY_DIR/etc" "$OVERLAY_DIR/usr/local/bin"
 
 cat > "$OVERLAY_DIR/init" <<'INIT'
@@ -76,6 +116,13 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
 
 case " $CMDLINE " in
+    *" hk.deb=full "*)
+        # Set the clock before DHCP leases and account checks use it.
+        epoch=$(cat /etc/hk-epoch)
+        if [ "$(date +%s)" -lt "$epoch" ]; then
+            date -s "@$epoch" >&2
+        fi
+        ;;
     *" hk.deb=sh "*)
         if [ -x /usr/local/bin/hk-deb-test ]; then
             /usr/local/bin/hk-deb-test sh
@@ -121,7 +168,7 @@ case " $CMDLINE " in
         if [ -x /usr/local/bin/hk-deb-test ]; then
             /usr/local/bin/hk-deb-test full
         fi
-        (sleep 1; /sbin/poweroff -f) >/dev/null 2>&1 &
+        (sleep 1; /sbin/poweroff) >/dev/null 2>&1 &
         ;;
 esac
 exit 0
@@ -133,8 +180,15 @@ if [ -f "$TOP/tools/debian-guest-test.sh" ]; then
     chmod 0755 "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
 fi
 
+if [ "$MODE" = full ]; then
+    # Generic arm64 Linux can start at the Unix epoch without an RTC driver.
+    # Supply a lower bound for APT's signature checks on both kernels.
+    date +%s > "$OVERLAY_DIR/etc/hk-epoch"
+    QEMU_NET_EXTRA="${QEMU_NET_EXTRA:+$QEMU_NET_EXTRA,}guestfwd=tcp:10.0.2.100:3142-cmd:python3 -I $TOP/tools/netpeer/apt.py"
+fi
+
 OVERLAY_CPIO="$WORK/overlay.cpio"
-(cd "$OVERLAY_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --quiet > "$OVERLAY_CPIO")
+(cd "$OVERLAY_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --owner=0:0 --quiet > "$OVERLAY_CPIO")
 
 COMBINED_CPIO="$WORK/initramfs.cpio"
 cat "$BASE_CPIO" "$OVERLAY_CPIO" > "$COMBINED_CPIO"
@@ -142,38 +196,11 @@ cat "$BASE_CPIO" "$OVERLAY_CPIO" > "$COMBINED_CPIO"
 . "$TOP/tools/qemu-net.sh"
 qemu_net_args "${NIC:-virtio}"
 
-SERIAL_LOG="$TOP/target/debian/serial-$KERNEL_KIND-$ARCH-$MODE.log"
+SERIAL_LOG="$RUN_DIR/serial-$KERNEL_KIND-$ARCH-$MODE.log"
 STRACE_LOG="$TOP/target/debian/strace-$ARCH.log"
 rm -f "$SERIAL_LOG"
 
 if [ "$KERNEL_KIND" = linux ]; then
-    . "$TOP/tools/fetch-deb.sh"
-    NATIVE=false
-    [ "$ARCH" = "$(uname -m)" ] && NATIVE=true
-    USE_APT=false
-    $NATIVE && [ -z "${LINUX_RELEASE:-}" ] && USE_APT=true
-
-    if [ -n "${LINUX_RELEASE:-}" ]; then
-        export UBUNTU_CODENAME=$LINUX_RELEASE
-        read -r KVER PKGVER < <(archive_kernel "$DEB_ARCH")
-    else
-        KVER=$(apt-cache depends linux-image-generic | grep -o 'linux-image-[0-9][^ ]*-generic' | head -1)
-        KVER=${KVER#linux-image-}
-        PKGVER=$(apt-cache show "linux-image-$KVER" | sed -n 's/^Version: //p' | head -1)
-    fi
-    KDIR="$TOP/target/linux-kernel/$DEB_ARCH/$KVER"
-    LINUX_KERNEL="$KDIR/boot/vmlinuz-$KVER"
-    if [ ! -f "$LINUX_KERNEL" ]; then
-        echo "debian-boot: fetching reference Linux $KVER ($DEB_ARCH)..."
-        mkdir -p "$KDIR"
-        if $USE_APT; then
-            (cd "$KDIR" && apt-get download "linux-image-$KVER" >/dev/null)
-        else
-            fetch_deb "linux-image-unsigned-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb" "$PKGVER"
-        fi
-        dpkg-deb -x "$KDIR"/linux-image*.deb "$KDIR"
-    fi
-
     # Unpack EFI zboot on arm64 if needed (Ubuntu 26.04+)
     if [ "$(dd if="$LINUX_KERNEL" bs=1 skip=4 count=4 status=none | tr -d '\0')" = zimg ]; then
         le32() { od -An -tu4 -j"$1" -N4 --endian=little "$LINUX_KERNEL" | tr -d ' '; }
@@ -229,7 +256,7 @@ if [ "$KERNEL_KIND" = linux ]; then
     )
 
     echo "debian-boot: booting Debian ($ARCH, mode=$MODE) on Linux ($KVER, mem=$MEM)..."
-    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || true
+    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || [ "$MODE" != full ]
 
     if [ "$MODE" = l0 ]; then
         ok=true
@@ -288,7 +315,7 @@ GRUB
         QEMU_ARGS+=(-serial "file:$SERIAL_LOG" -serial null "${QEMU_NET[@]}")
     else
         HK_ELF="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
-        HK_KERNEL="$TOP/target/aarch64-unknown-none-softfloat/release/Image"
+        HK_KERNEL="$WORK/Image"
         [ -f "$HK_ELF" ] || nice make build-arm
         aarch64-linux-gnu-objcopy -O binary "$HK_ELF" "$HK_KERNEL"
         QEMU_ARGS=(-nographic -m "$MEM" -smp "$SMP")
@@ -307,6 +334,6 @@ GRUB
     fi
 
     echo "debian-boot: booting Debian ($ARCH, mode=$MODE) on hk (mem=$MEM)..."
-    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || true
+    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || [ "$MODE" != full ]
     echo "debian-boot: hk serial log -> $SERIAL_LOG"
 fi

@@ -41,7 +41,7 @@ if [ "$ARCH" = x86_64 ]; then
     [ -f "$BASE_CPIO" ] || nice make user
 else
     HK_ELF="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
-    HK_KERNEL="$TOP/target/aarch64-unknown-none-softfloat/release/Image"
+    HK_KERNEL="$TOP/target/debian/Image-l0b-$ARCH"
     BASE_CPIO="$TOP/user/initramfs-aarch64.cpio"
     [ -f "$HK_ELF" ] || nice make build-arm
     [ -f "$BASE_CPIO" ] || nice make user-arm

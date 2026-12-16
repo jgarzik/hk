@@ -51,12 +51,46 @@ def extract_block(log_path: Path) -> list[str] | None:
     return lines if found_end else None
 
 
+def valid_full(path: Path, block: list[str]) -> bool:
+    text = path.read_text(errors="replace")
+    return (
+        text.count(BEGIN) == text.count(END) == 1
+        and block[:1] == ["mode=full"]
+        and block[-1:] == ["HK_DEB_TEST_OK"]
+        and all(block.count(line) == 1 for line in (
+            "file=payload-42", "mode=640", "links=ok", "wait=143", "permissions=ok",
+        ))
+        and any(re.fullmatch(r"su=[1-9][0-9]*", line) for line in block)
+        and any(re.fullmatch(r"hello=\S+", line) for line in block)
+        and not any(bad in text for bad in (
+            "KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL",
+            "HK_DEB_TEST_FAIL", "=missing", "=fail",
+        ))
+        and any(banner in text.split(END)[1] for banner in (
+            "Will now halt.", "Switching to runlevel: 0",
+        ))
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Diff Debian guest test output (Linux vs hk).")
     parser.add_argument("linux_log", type=Path, help="Reference Linux serial log")
-    parser.add_argument("hk_log", type=Path, help="hk serial log")
+    parser.add_argument("hk_log", type=Path, nargs="?", help="hk serial log")
+    parser.add_argument("--reference", action="store_true",
+                        help="validate only the full Linux stress baseline")
+    parser.add_argument("--full", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.reference:
+        if args.hk_log is not None:
+            parser.error("--reference takes only the Linux serial log")
+        block = extract_block(args.linux_log)
+        if block is None or not valid_full(args.linux_log, block):
+            print(f"debian-diff: FAIL: invalid reference {args.linux_log}", file=sys.stderr)
+            return 1
+        return 0
+    if args.hk_log is None:
+        parser.error("missing hk serial log")
     for p in (args.linux_log, args.hk_log):
         if not p.is_file():
             print(f"error: serial log not found: {p}", file=sys.stderr)
@@ -71,6 +105,12 @@ def main(argv: list[str] | None = None) -> int:
     if hk_out is None:
         print(f"debian-diff: FAIL: missing {BEGIN}..{END} in {args.hk_log}", file=sys.stderr)
         return 1
+
+    if args.full:
+        for path, block in ((args.linux_log, linux_out), (args.hk_log, hk_out)):
+            if not valid_full(path, block):
+                print(f"debian-diff: FAIL: incomplete workload or shutdown in {path}", file=sys.stderr)
+                return 1
 
     if linux_out == hk_out:
         print(f"debian-diff: PASS ({len(hk_out)} lines match reference Linux)")

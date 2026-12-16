@@ -151,26 +151,23 @@ make check-linux-arm # Same, aarch64 Linux (emulated on x86)
 make clippy         # Linting for x86-64
 make clippy-arm     # Linting for aarch64
 
-make check-stress   # Flake sweep: 10 check + 10 check-arm boots, 3 at a time
+make check-stress   # Repeat boot_tester and Debian on both architectures
 ```
 
-`make check-stress` (`tools/stress.sh`, run at the end of a phase)
-builds once, then repeats the hk boot tests: `STRESS_N` boots (10) of
-each arch in `STRESS_ARCHS` ("x86 arm"), at most `STRESS_JOBS` (3)
-at a time, each with its own serial log in `target/qemu/stress/`. It
-prints the failed boots with their `FAIL` lines and `STRESS-OK` or
-`STRESS-FAILED`; make variables pass through (`NO_KVM=1`, `LOCKDEP=1`, `OVERFLOW=1`);
-the phase-end sweep is `make check-stress OVERFLOW=1`.
+`nice make check-stress OVERFLOW=1` runs one Debian Linux reference per
+architecture, then pairs every boot_tester run with a fresh hk Debian boot.
+Use `STRESS_N` (default 10), `STRESS_JOBS` (3), and `STRESS_ARCHS`
+(`x86 arm`) to select repetitions, concurrency and architectures.
+Each pair has its own serial logs and Debian diff under `target/qemu/stress/`.
 
-`make gate` (`tools/gate.sh`) runs `fmt-check`, `clippy` and `clippy-arm`
-(`-D warnings`) and `test`, stopping at the first failure, then builds
-everything the boots need, then runs `check`, `check-arm`, `check-linux`
-and `check-linux-arm` in parallel (`NOBUILD=1`: boot what is built; on
-an arm64 host `check-linux` is aarch64, so `check-linux-arm` is skipped). It
-prints one line per boot and `GATE-OK` or `GATE-FAILED`; each step's
-output is in `target/qemu/gate/<step>.out`.
+`make gate` runs format and Clippy checks, unit tests on both architectures
+and the Debian harness tests. It builds shared inputs first, then runs the
+hk, Linux (host and CI kernels) and Debian lanes in parallel. Arm64 hosts
+omit duplicate native Linux boots. Each step logs to
+`target/qemu/gate/<step>.out`. A successful run ends with `GATE-OK`.
 
-The serial logs of all boots go to `QEMU_LOG_DIR` (default
+Debian serial logs go to `target/debian/`. Other boot logs go to
+`QEMU_LOG_DIR` (default
 `target/qemu/` of the tree), so worktrees and parallel boots never share
 a log: `serial.log` (x86-64), `serial_arm.log` (aarch64),
 `usb_serial.log` (x86-64 USB serial), `serial_linux_<arch>.log`
@@ -422,3 +419,38 @@ Or enable GDB for step-by-step debugging:
 ```bash
 ./run-qemu.sh -g
 ```
+
+## Debian differential workload
+
+`nice make gate` runs `check-debian` and `check-debian-arm` through L5 on
+every commit. Install qemu-user-binfmt for foreign-architecture rootfs
+builds. The rootfs builder clears `QEMU_CPU` so QEMU system CPU options
+do not affect user emulation. The builder needs unprivileged user namespaces and subordinate
+UID/GID ranges. Use `nice make check-debian DEBIAN_TARGET=l4` for a shorter
+diagnostic run. `DEBIAN_NOCACHE=1` rebuilds the image and bypasses cached
+verdicts. Look under `target/debian/` for serial logs and compatibility
+ledgers. `nice make test-debian` runs just the host harness tests.
+
+Run `nice tools/debian-boot.sh --kernel linux --arch x86_64 --mode full`
+and repeat with `--kernel hk` after building the kernel. Compare the logs with
+`nice python3 tools/debian-diff.py --full target/debian/serial-{linux,hk}-x86_64-full.log`.
+Use `aarch64` for the arm64 pair. Both boots must exit successfully and
+reach sysvinit runlevel 0. Run host regressions with `nice python3 tools/debian-test.py`.
+
+The full guest checks file links, permissions, process enumeration, signals
+and wait status. It switches to debuser with su and checks both access
+denial and ownership of newly written data.
+
+The slirp APT peer maps Debian package and index requests to `DEBIAN_MIRROR`
+(default `http://deb.debian.org/debian`). It allows only that archive, refuses
+redirects, and caches successful downloads for a day under
+`${DEBIAN_CACHE_DIR:-~/.cache/hk-debian}/apt`. The guest still verifies signed
+metadata and package hashes. Run `nice python3 -B tools/debian-apt-test.py`
+to exercise the peer against a temporary local HTTP server.
+
+Full mode starts with empty APT lists and archives, runs `apt-get update`,
+installs `hello` over the IPv4-only slirp network, verifies its dpkg status, and runs the binary.
+Before sysvinit starts, the guest advances its clock to at least the host
+launch time so DHCP, account checks and APT use valid dates without an RTC.
+A cold run requires access to the Debian mirror. The gate validates the
+Linux workload and shutdown before starting the hk comparison.
