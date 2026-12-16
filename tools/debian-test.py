@@ -27,6 +27,14 @@ class DiffTest(unittest.TestCase):
                 capture_output=True,
             ).returncode
 
+    def test_unknown_rung(self):
+        result = subprocess.run(
+            [TOOLS / "debian-check.sh", "x86_64", "--target", "l6"],
+            capture_output=True,
+        )
+        self.assertIn(b"unknown target", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+
     def test_full(self):
         self.assertEqual(self.compare(PASS, PASS), 0)
         self.assertEqual(self.compare(PASS, PASS.replace("1000", "1001")), 1)

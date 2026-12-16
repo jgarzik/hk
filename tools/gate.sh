@@ -6,7 +6,7 @@
 #      arm64): fail fast
 #   2. build everything the boots need, serially (shared target dirs)
 #   3. check, check-arm, check-linux, check-linux-arm and the -ci pair
-#      (CI's reference Linux) concurrently
+#      (CI's reference Linux) plus both Debian workloads concurrently
 #      (NOBUILD=1; each boot has its own serial log in $QEMU_LOG_DIR)
 # Prints one line per boot, then GATE-OK or GATE-FAILED. Output of each
 # step: $QEMU_LOG_DIR/gate/<step>.out. Make variables pass through the
@@ -48,6 +48,7 @@ serial clippy-arm clippy-arm "CLIPPY_FLAGS=-D warnings"
 serial clippy-lockdep clippy "CLIPPY_FLAGS=-D warnings" "CLIPPY_FEATURES=--features lockdep"
 serial test test
 serial test-arm test-arm
+serial test-debian test-debian
 serial build iso build-arm disk-image
 serial build-host-x86_64 -C user host ARCH=x86_64
 serial build-host-aarch64 -C user host ARCH=aarch64
@@ -57,11 +58,12 @@ serial build-host-aarch64 -C user host ARCH=aarch64
 BOOTS="check check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci"
 [ "$(uname -m)" = x86_64 ] || BOOTS="check check-arm check-linux check-linux-ci"
 
+BOOTS="$BOOTS check-debian check-debian-arm"
 echo "gate: $BOOTS (parallel, ${SECONDS}s so far)"
 for b in $BOOTS; do
     (
         t=$SECONDS
-        step "$b" "$b" NOBUILD=1
+        step "$b" "$b" NOBUILD=1 DEBIAN_TARGET=l5
         echo "$? $((SECONDS - t))" > "$OUT/$b.rc"
     ) &
 done
@@ -77,7 +79,7 @@ for b in $BOOTS; do
     if [ "$res" = FAIL ]; then
         # Where it stopped: the last serial lines and any failure lines
         log=$QEMU_LOG_DIR/serial.log
-        case $b in check-arm) log=$QEMU_LOG_DIR/serial_arm.log ;; check-linux*) log=$OUT/$b.out ;; esac
+        case $b in check-arm) log=$QEMU_LOG_DIR/serial_arm.log ;; check-linux*|check-debian*) log=$OUT/$b.out ;; esac
         grep -aE 'FAIL|panic|PANIC|abort|EXCEPTION|Busy inodes' "$log" 2>/dev/null | tail -5 | sed 's/^/    /'
         echo "    (last lines of $log)"
         tail -3 "$log" 2>/dev/null | sed 's/^/    /'

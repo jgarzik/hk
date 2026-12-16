@@ -56,6 +56,43 @@ SMP=${QEMU_SMP:-4}
 TIMEOUT=${TIMEOUT:-$DEFAULT_TIMEOUT}
 STRACE=${DEBIAN_STRACE:-$([ "$KERNEL_KIND" = linux ] && [ "$MODE" = l0 ] && echo 1 || echo 0)}
 
+if [ "$KERNEL_KIND" = linux ]; then
+    . "$TOP/tools/fetch-deb.sh"
+    NATIVE=false
+    [ "$ARCH" = "$(uname -m)" ] && NATIVE=true
+    USE_APT=false
+    $NATIVE && [ -z "${LINUX_RELEASE:-}" ] && USE_APT=true
+
+    if [ -n "${LINUX_RELEASE:-}" ]; then
+        export UBUNTU_CODENAME=$LINUX_RELEASE
+        read -r KVER PKGVER < <(archive_kernel "$DEB_ARCH")
+    else
+        KVER=$(apt-cache depends linux-image-generic | grep -o 'linux-image-[0-9][^ ]*-generic' | head -1)
+        KVER=${KVER#linux-image-}
+        PKGVER=$(apt-cache show "linux-image-$KVER" | sed -n 's/^Version: //p' | head -1)
+    fi
+    KDIR="$TOP/target/linux-kernel/$DEB_ARCH/$KVER"
+    LINUX_KERNEL="$KDIR/boot/vmlinuz-$KVER"
+    mkdir -p "$KDIR"
+    exec 8>"$KDIR/.fetch.lock"
+    flock 8
+    if [ ! -f "$LINUX_KERNEL" ]; then
+        echo "debian-boot: fetching reference Linux $KVER ($DEB_ARCH)..." >&2
+        if $USE_APT; then
+            (cd "$KDIR" && apt-get download "linux-image-$KVER" >/dev/null)
+        else
+            fetch_deb "linux-image-unsigned-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb" "$PKGVER"
+        fi
+        dpkg-deb -x "$KDIR"/linux-image*.deb "$KDIR"
+    fi
+
+    exec 8>&-
+    if [ "$MODE" = reference ]; then
+        sha256sum "$LINUX_KERNEL"
+        exit 0
+    fi
+fi
+
 # Ensure base Debian rootfs exists (cached by input hash)
 "$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
 BASE_CPIO="$TOP/target/debian/debian-$ARCH.cpio"
@@ -154,33 +191,6 @@ STRACE_LOG="$TOP/target/debian/strace-$ARCH.log"
 rm -f "$SERIAL_LOG"
 
 if [ "$KERNEL_KIND" = linux ]; then
-    . "$TOP/tools/fetch-deb.sh"
-    NATIVE=false
-    [ "$ARCH" = "$(uname -m)" ] && NATIVE=true
-    USE_APT=false
-    $NATIVE && [ -z "${LINUX_RELEASE:-}" ] && USE_APT=true
-
-    if [ -n "${LINUX_RELEASE:-}" ]; then
-        export UBUNTU_CODENAME=$LINUX_RELEASE
-        read -r KVER PKGVER < <(archive_kernel "$DEB_ARCH")
-    else
-        KVER=$(apt-cache depends linux-image-generic | grep -o 'linux-image-[0-9][^ ]*-generic' | head -1)
-        KVER=${KVER#linux-image-}
-        PKGVER=$(apt-cache show "linux-image-$KVER" | sed -n 's/^Version: //p' | head -1)
-    fi
-    KDIR="$TOP/target/linux-kernel/$DEB_ARCH/$KVER"
-    LINUX_KERNEL="$KDIR/boot/vmlinuz-$KVER"
-    if [ ! -f "$LINUX_KERNEL" ]; then
-        echo "debian-boot: fetching reference Linux $KVER ($DEB_ARCH)..."
-        mkdir -p "$KDIR"
-        if $USE_APT; then
-            (cd "$KDIR" && apt-get download "linux-image-$KVER" >/dev/null)
-        else
-            fetch_deb "linux-image-unsigned-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb" "$PKGVER"
-        fi
-        dpkg-deb -x "$KDIR"/linux-image*.deb "$KDIR"
-    fi
-
     # Unpack EFI zboot on arm64 if needed (Ubuntu 26.04+)
     if [ "$(dd if="$LINUX_KERNEL" bs=1 skip=4 count=4 status=none | tr -d '\0')" = zimg ]; then
         le32() { od -An -tu4 -j"$1" -N4 --endian=little "$LINUX_KERNEL" | tr -d ' '; }
@@ -295,7 +305,7 @@ GRUB
         QEMU_ARGS+=(-serial "file:$SERIAL_LOG" -serial null "${QEMU_NET[@]}")
     else
         HK_ELF="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
-        HK_KERNEL="$TOP/target/aarch64-unknown-none-softfloat/release/Image"
+        HK_KERNEL="$WORK/Image"
         [ -f "$HK_ELF" ] || nice make build-arm
         aarch64-linux-gnu-objcopy -O binary "$HK_ELF" "$HK_KERNEL"
         QEMU_ARGS=(-nographic -m "$MEM" -smp "$SMP")

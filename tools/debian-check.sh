@@ -1,10 +1,10 @@
 #!/bin/bash
 #
 # Debian ladder harness (`make check-debian` / `make check-debian-arm`).
-# Runs outside `make gate` until L5 passes, cached by input hash under
+# Cached by input hash under
 # DEBIAN_CHECK_CACHE_DIR (default ~/.cache/hk-debian-check).
 #
-# Usage: tools/debian-check.sh <x86_64|aarch64> [--target l0|l0b|l1|l2|l3|l4]
+# Usage: tools/debian-check.sh <x86_64|aarch64> [--target l0|l0b|l1|l2|l3|l4|l5]
 # Env:   DEBIAN_NOCACHE=1  Force rerun even when cached
 #        DEBIAN_MEM        Guest RAM (default: 1536M)
 
@@ -15,13 +15,18 @@ cd "$TOP"
 
 ARCH=${1:-$(uname -m)}
 shift || true
-TARGET=l1
+TARGET=l5
 while [ $# -gt 0 ]; do
     case "$1" in
         --target) TARGET=$2; shift 2 ;;
         *) echo "debian-check: unknown arg '$1'" >&2; exit 1 ;;
     esac
 done
+
+case "$TARGET" in
+    l0|l0b|l1|l2|l3|l4|l5) ;;
+    *) echo "debian-check: unknown target $TARGET" >&2; exit 1 ;;
+esac
 
 case "$ARCH" in
     x86_64|amd64)
@@ -39,10 +44,18 @@ esac
 
 # Ensure rootfs exists so its hash is included in the lane cache key
 "$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
-ROOT_HASH=$(cat "$TOP/target/debian/debian-$ARCH.hash")
+# Fresh images are built once per lane. All boots use that same image.
+NOCACHE=${DEBIAN_NOCACHE:-0}
+export DEBIAN_NOCACHE=0
+ROOT_HASH=$(sha256sum < "$TOP/target/debian/debian-$ARCH.cpio")
+REFERENCE=$("$TOP/tools/debian-boot.sh" --kernel linux --arch "$ARCH" --mode reference)
 CACHE_DIR=${DEBIAN_CHECK_CACHE_DIR:-$HOME/.cache/hk-debian-check}
 KEY=$( (
     printf 'v1\n%s\n%s\n%s\n%s\n' "$ARCH" "$TARGET" "$ROOT_HASH" "${DEBIAN_MEM:-1536M}"
+    echo "$(uname -m) $(test -w /dev/kvm && echo kvm || echo tcg) ${TIMEOUT:-default}"
+    echo "$REFERENCE ${NIC:-virtio} ${QEMU_SMP:-4} ${NO_KVM:-0} ${QEMU_NET_EXTRA:-}"
+    "qemu-system-$ARCH" --version
+    sha256sum "$TOP/user/initramfs-$ARCH.cpio" "$TOP/tools/qemu-net.sh" "$TOP/tools/netpeer/apt.py"
     sha256sum "$HK_KERNEL" "$TOP/tools/debian-check.sh" "$TOP/tools/debian-boot.sh" \
         "$TOP/tools/debian-size-test.sh" "$TOP/tools/debian-guest-test.sh" \
         "$TOP/tools/debian-login-test.py" "$TOP/tools/debian-net-test.py" \
@@ -50,7 +63,7 @@ KEY=$( (
         "$TOP/tools/debian-diff.py" "$TOP/tools/debian-ledger.py" "$TOP/tools/debian-manifest.py"
 ) | sha256sum | cut -c1-32 )
 STAMP="$CACHE_DIR/$ARCH-$TARGET-$KEY.pass"
-if [ -z "${CI:-}" ] && [ "${DEBIAN_NOCACHE:-0}" != 1 ] && [ -f "$STAMP" ]; then
+if [ -z "${CI:-}" ] && [ "$NOCACHE" != 1 ] && [ -f "$STAMP" ]; then
     echo "check-debian: cached PASS ($ARCH target=$TARGET $KEY)"
     exit 0
 fi
@@ -87,7 +100,7 @@ else
     exit 1
 fi
 
-if [ "$TARGET" = l2 ] || [ "$TARGET" = l3 ] || [ "$TARGET" = l4 ]; then
+if [ "$TARGET" != l1 ]; then
     "$TOP/tools/debian-boot.sh" --kernel hk --arch "$ARCH" --mode rcs
     LEDGER_RCS="$TOP/target/debian/ledger-$ARCH-rcs.txt"
     python3 "$TOP/tools/debian-ledger.py" \
@@ -102,7 +115,7 @@ if [ "$TARGET" = l2 ] || [ "$TARGET" = l3 ] || [ "$TARGET" = l4 ]; then
     fi
 fi
 
-if [ "$TARGET" = l3 ] || [ "$TARGET" = l4 ]; then
+if [[ "$TARGET" =~ ^l[345]$ ]]; then
     LOGIN_LOG="$TOP/target/debian/serial-hk-$ARCH-login.log"
     LEDGER_LOGIN="$TOP/target/debian/ledger-$ARCH-login.txt"
     if python3 "$TOP/tools/debian-login-test.py" --arch "$ARCH" --log "$LOGIN_LOG"; then
@@ -121,7 +134,7 @@ if [ "$TARGET" = l3 ] || [ "$TARGET" = l4 ]; then
     fi
 fi
 
-if [ "$TARGET" = l4 ]; then
+if [[ "$TARGET" =~ ^l[45]$ ]]; then
     NET_LOG="$TOP/target/debian/serial-hk-$ARCH-net.log"
     LEDGER_NET="$TOP/target/debian/ledger-$ARCH-net.txt"
     if python3 "$TOP/tools/debian-net-test.py" --arch "$ARCH" --log "$NET_LOG"; then
@@ -136,6 +149,26 @@ if [ "$TARGET" = l4 ]; then
             --linux-enoent "$TOP/target/debian/linux-enoent-$ARCH.txt" \
             --out "$LEDGER_NET" || true
         echo "L4 DEB_NET ($ARCH): FAIL (ranked compat ledger: $LEDGER_NET)" >&2
+        exit 1
+    fi
+fi
+
+if [ "$TARGET" = l5 ]; then
+    FULL_LOG="$TOP/target/debian/serial-hk-$ARCH-full.log"
+    LEDGER_FULL="$TOP/target/debian/ledger-$ARCH-full.txt"
+    LINUX_LOG="$TOP/target/debian/serial-linux-$ARCH-full.log"
+    if ! "$TOP/tools/debian-boot.sh" --kernel linux --arch "$ARCH" --mode full; then
+        echo "L5 DEB_TESTS ($ARCH): reference boot failed ($LINUX_LOG)" >&2
+        exit 1
+    fi
+    if "$TOP/tools/debian-boot.sh" --kernel hk --arch "$ARCH" --mode full &&
+        python3 "$TOP/tools/debian-diff.py" --full \
+            "$LINUX_LOG" "$FULL_LOG"; then
+        echo "L5 DEB_TESTS ($ARCH): PASS"
+    else
+        python3 "$TOP/tools/debian-ledger.py" "$FULL_LOG" \
+            --linux-enoent "$TOP/target/debian/linux-enoent-$ARCH.txt" --out "$LEDGER_FULL" || true
+        echo "L5 DEB_TESTS ($ARCH): FAIL ($LINUX_LOG, $FULL_LOG, $LEDGER_FULL)" >&2
         exit 1
     fi
 fi

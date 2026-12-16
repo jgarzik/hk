@@ -38,7 +38,7 @@ MIRROR=${DEBIAN_MIRROR:-http://deb.debian.org/debian}
 CACHE_DIR=${DEBIAN_CACHE_DIR:-$HOME/.cache/hk-debian}
 KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg
 
-# Package set: ROADMAP Phase 0 (P) + iputils-ping and ethtool for L4 DEB_NET.
+# Packages for the Debian workload and networking checks.
 # sysvinit-core provides PID 1; minbase brings apt, bash, coreutils, dpkg,
 # login, util-linux (agetty, su).
 PACKAGES="sysvinit-core,iproute2,ifupdown,isc-dhcp-client,procps,strace,iputils-ping,ethtool"
@@ -68,6 +68,8 @@ mkdir -p "$CACHE_DIR" "$TOP/target/debian"
 CACHED_CPIO="$CACHE_DIR/debian-$RELEASE-$DEB_ARCH-$HASH.cpio"
 OUT_CPIO="$TOP/target/debian/debian-$ARCH.cpio"
 
+exec 9>"$CACHED_CPIO.lock"
+flock 9
 if [ "${DEBIAN_NOCACHE:-0}" = 1 ] || [ ! -s "$CACHED_CPIO" ]; then
     echo "debian-root: building Debian $RELEASE ($DEB_ARCH, hash $HASH)..."
     TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/hk-debian-root.XXXXXX")

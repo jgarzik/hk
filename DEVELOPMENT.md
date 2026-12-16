@@ -162,15 +162,14 @@ prints the failed boots with their `FAIL` lines and `STRESS-OK` or
 `STRESS-FAILED`; make variables pass through (`NO_KVM=1`, `LOCKDEP=1`, `OVERFLOW=1`);
 the phase-end sweep is `make check-stress OVERFLOW=1`.
 
-`make gate` (`tools/gate.sh`) runs `fmt-check`, `clippy` and `clippy-arm`
-(`-D warnings`) and `test`, stopping at the first failure, then builds
-everything the boots need, then runs `check`, `check-arm`, `check-linux`
-and `check-linux-arm` in parallel (`NOBUILD=1`: boot what is built; on
-an arm64 host `check-linux` is aarch64, so `check-linux-arm` is skipped). It
-prints one line per boot and `GATE-OK` or `GATE-FAILED`; each step's
-output is in `target/qemu/gate/<step>.out`.
+`make gate` runs format and Clippy checks, unit tests on both architectures
+and the Debian harness tests. It builds shared inputs first, then runs the
+hk, Linux (host and CI kernels) and Debian lanes in parallel. Arm64 hosts
+omit duplicate native Linux boots. Each step logs to
+`target/qemu/gate/<step>.out`. A successful run ends with `GATE-OK`.
 
-The serial logs of all boots go to `QEMU_LOG_DIR` (default
+Debian serial logs go to `target/debian/`. Other boot logs go to
+`QEMU_LOG_DIR` (default
 `target/qemu/` of the tree), so worktrees and parallel boots never share
 a log: `serial.log` (x86-64), `serial_arm.log` (aarch64),
 `usb_serial.log` (x86-64 USB serial), `serial_linux_<arch>.log`
@@ -425,6 +424,14 @@ Or enable GDB for step-by-step debugging:
 
 ## Debian differential workload
 
+`nice make gate` runs `check-debian` and `check-debian-arm` through L5 on
+every commit. Install qemu-user-binfmt for foreign-architecture rootfs
+builds. The builder needs unprivileged user namespaces and subordinate
+UID/GID ranges. Use `nice make check-debian DEBIAN_TARGET=l4` for a shorter
+diagnostic run. `DEBIAN_NOCACHE=1` rebuilds the image and bypasses cached
+verdicts. Look under `target/debian/` for serial logs and compatibility
+ledgers. `nice make test-debian` runs just the host harness tests.
+
 Run `nice tools/debian-boot.sh --kernel linux --arch x86_64 --mode full`
 and repeat with `--kernel hk` after building the kernel. Compare the logs with
 `nice python3 tools/debian-diff.py --full target/debian/serial-{linux,hk}-x86_64-full.log`.
@@ -443,6 +450,6 @@ metadata and package hashes. Run `nice python3 -B tools/debian-apt-test.py`
 to exercise the peer against a temporary local HTTP server.
 
 Full mode starts with empty APT lists and archives, runs `apt-get update`,
-installs `hello` over slirp, verifies its dpkg status, and runs the binary.
+installs `hello` over the IPv4-only slirp network, verifies its dpkg status, and runs the binary.
 The host supplies a clock floor for guests without an RTC. A cold run
 requires access to the Debian mirror.

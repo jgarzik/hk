@@ -97,6 +97,7 @@ Dir::Etc::sourcelist "/etc/apt/hk.list";
 Dir::Etc::sourceparts "-";
 Acquire::http::Proxy "http://10.0.2.100:3142";
 Acquire::http::Pipeline-Depth "0";
+Acquire::ForceIPv4 "true";
 Acquire::Languages "none";
 Acquire::Retries "0";
 APT::Update::Error-Mode "any";

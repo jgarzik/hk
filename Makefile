@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem
+.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -63,7 +63,8 @@ help:
 	@echo "  make check-linux - Run boot tests on a real Linux kernel (native arch)"
 	@echo "  make check-linux-arm - Same, aarch64 Linux (emulated on x86 hosts)"
 	@echo "  make check-linux-ci, check-linux-arm-ci - Same, on CI's Linux (CI_UBUNTU)"
-	@echo "  make gate     - Full per-commit gate, the four boots in parallel"
+	@echo "  make check-debian, check-debian-arm - Debian through L5 (DEBIAN_TARGET=l5)"
+	@echo "  make gate     - Full per-commit gate including Debian on both architectures"
 	@echo "  make check-stress - Flake sweep: repeated check/check-arm boots"
 	@echo "                  (STRESS_N=10 per arch, STRESS_JOBS=3 at a time)"
 	@echo "  make check-bigmem - x86 boot test with 6GB RAM (RAM above 4GB)"
@@ -305,10 +306,8 @@ check-linux-ci: $(call nobuild,disk-image)
 check-linux-arm-ci: $(call nobuild,disk-image)
 	LINUX_RELEASE=$(CI_UBUNTU) ./tools/linux-boot-tester.sh -a aarch64 -T $(LINUX_ARM_TEST_TIMEOUT)
 
-# Debian trixie ladder (outside make gate until L5):
-# L0 (reference Linux + strace demand manifest), L0b (hk large-initramfs
-# size), and cached check-debian{,-arm} ladder lane (currently L4 DEB_NET).
-DEBIAN_TARGET ?= l4
+# Select a lower rung for diagnosis. The gate always runs through L5.
+DEBIAN_TARGET ?= l5
 check-debian-linux:
 	./tools/debian-boot.sh --kernel linux --arch x86_64 --mode l0
 
@@ -321,10 +320,10 @@ check-debian-size: build user
 check-debian-size-arm: build-arm user-arm
 	./tools/debian-size-test.sh aarch64
 
-check-debian: build user
+check-debian: $(call nobuild,build user)
 	./tools/debian-check.sh x86_64 --target $(DEBIAN_TARGET)
 
-check-debian-arm: build-arm user-arm
+check-debian-arm: $(call nobuild,build-arm user-arm)
 	./tools/debian-check.sh aarch64 --target $(DEBIAN_TARGET)
 
 info-arm: build-arm
@@ -363,6 +362,10 @@ fmt-check:
 # the gate
 check-bigmem:
 	@$(MAKE) check QEMU_MEM=6G
+
+test-debian:
+	python3 -B tools/debian-test.py
+	python3 -B tools/debian-apt-test.py
 
 # The full per-commit gate (tools/gate.sh)
 gate:
