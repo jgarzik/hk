@@ -1071,11 +1071,12 @@ impl File {
         // Call release on file operations to allow cleanup (e.g., decrement pipe reader/writer counts)
         let _ = self.f_op.release(self);
 
-        // The open file description is gone: its flock locks go (Linux
+        // The open file description is gone: its flock and OFD locks go (Linux
         // __fput -> locks_remove_file). POSIX locks are the closer's,
         // released at each close (fdtable `filp_close`), not here (this
         // may run in another process's context)
         super::flock::release_file_locks(self);
+        super::posix_lock::release_ofd_locks(self);
 
         // A use of the mount ended: an MNT_EXPIRE mark goes (Linux
         // __fput's mntput)

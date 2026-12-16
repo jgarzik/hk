@@ -12,7 +12,9 @@ use crate::util::error::KernelResult;
 
 use super::file::File;
 use super::io::fget;
-use super::posix_lock::{Flock, posix_getlk, posix_setlk, posix_setlkw};
+use super::posix_lock::{
+    Flock, ofd_getlk, ofd_setlk, ofd_setlkw, posix_getlk, posix_setlk, posix_setlkw,
+};
 use super::syscall::{current_fd_table, get_nofile_limit};
 use crate::task::fdtable::UnusedFd;
 
@@ -297,6 +299,10 @@ mod fcntl_cmd {
     pub const F_GETSIG: i32 = 11;
     pub const F_SETOWN_EX: i32 = 15;
     pub const F_GETOWN_EX: i32 = 16;
+    // Open file description advisory lock commands
+    pub const F_OFD_GETLK: i32 = 36;
+    pub const F_OFD_SETLK: i32 = 37;
+    pub const F_OFD_SETLKW: i32 = 38;
     pub const F_DUPFD_CLOEXEC: i32 = 1030;
     pub const F_SETPIPE_SZ: i32 = 1031;
     pub const F_GETPIPE_SZ: i32 = 1032;
@@ -391,7 +397,6 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KernelResult<i64> {
         }
 
         F_SETLK | F_SETLKW => {
-            // F_SETLKW: blocking - but we don't actually block, like flock
             let flock = UserPtr::<Flock>::new(arg).read()?;
             let range = if cmd == F_SETLK {
                 posix_setlk(&file, &flock)?
@@ -399,6 +404,26 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KernelResult<i64> {
                 posix_setlkw(&file, &flock)?
             };
             setlk_recheck(fd, &file, &flock, range);
+            Ok(0)
+        }
+
+        F_OFD_GETLK => {
+            let uflock = UserPtr::<Flock>::new(arg);
+            let mut flock = uflock.read()?;
+            ofd_getlk(&file, &mut flock)?;
+            uflock.write(&flock)?;
+            Ok(0)
+        }
+
+        F_OFD_SETLK => {
+            let flock = UserPtr::<Flock>::new(arg).read()?;
+            ofd_setlk(&file, &flock)?;
+            Ok(0)
+        }
+
+        F_OFD_SETLKW => {
+            let flock = UserPtr::<Flock>::new(arg).read()?;
+            ofd_setlkw(&file, &flock)?;
             Ok(0)
         }
 
