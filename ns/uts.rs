@@ -16,6 +16,7 @@
 
 use crate::sync::spin::RwLock;
 use crate::util::kalloc::{arc_nofail, try_arc};
+use alloc::string::String;
 use alloc::sync::Arc;
 use spin::Lazy;
 
@@ -231,3 +232,89 @@ pub fn sys_setdomainname(name: UserPtr<u8>, len: u64) -> KernelResult<()> {
     super::current_uts_ns().name.write().domainname = tmp;
     Ok(())
 }
+
+fn uts_field_str(pick: fn(&NewUtsname) -> [u8; UTS_FIELD_SIZE]) -> String {
+    let field = pick(&super::current_uts_ns().name.read());
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn store_uts_hostname(s: &str) -> Result<(), KernelError> {
+    if !crate::task::capable(crate::task::CAP_SYS_ADMIN) {
+        return Err(KernelError::NotPermitted);
+    }
+    if s.len() > __NEW_UTS_LEN {
+        return Err(KernelError::InvalidArgument);
+    }
+    let uts = super::current_uts_ns();
+    let mut name = uts.name.write();
+    copy_str(&mut name.nodename, s.as_bytes());
+    Ok(())
+}
+
+fn store_uts_domainname(s: &str) -> Result<(), KernelError> {
+    if !crate::task::capable(crate::task::CAP_SYS_ADMIN) {
+        return Err(KernelError::NotPermitted);
+    }
+    if s.len() > __NEW_UTS_LEN {
+        return Err(KernelError::InvalidArgument);
+    }
+    let uts = super::current_uts_ns();
+    let mut name = uts.name.write();
+    copy_str(&mut name.domainname, s.as_bytes());
+    Ok(())
+}
+
+/// `/proc/sys/kernel/{hostname,domainname,osrelease,ostype,version}` sysctls
+pub static UTS_CTLS: &[crate::sysctl::Ctl] = &[
+    crate::sysctl::Ctl {
+        path: "kernel/hostname",
+        mode: 0o644,
+        show: alloc::vec::Vec::new,
+        store: |_| Err(KernelError::InvalidArgument),
+        text: Some(crate::sysctl::Text {
+            show: || uts_field_str(|u| u.nodename),
+            store: store_uts_hostname,
+        }),
+    },
+    crate::sysctl::Ctl {
+        path: "kernel/domainname",
+        mode: 0o644,
+        show: alloc::vec::Vec::new,
+        store: |_| Err(KernelError::InvalidArgument),
+        text: Some(crate::sysctl::Text {
+            show: || uts_field_str(|u| u.domainname),
+            store: store_uts_domainname,
+        }),
+    },
+    crate::sysctl::Ctl {
+        path: "kernel/osrelease",
+        mode: 0o444,
+        show: alloc::vec::Vec::new,
+        store: |_| Err(KernelError::PermissionDenied),
+        text: Some(crate::sysctl::Text {
+            show: || uts_field_str(|u| u.release),
+            store: |_| Err(KernelError::PermissionDenied),
+        }),
+    },
+    crate::sysctl::Ctl {
+        path: "kernel/ostype",
+        mode: 0o444,
+        show: alloc::vec::Vec::new,
+        store: |_| Err(KernelError::PermissionDenied),
+        text: Some(crate::sysctl::Text {
+            show: || uts_field_str(|u| u.sysname),
+            store: |_| Err(KernelError::PermissionDenied),
+        }),
+    },
+    crate::sysctl::Ctl {
+        path: "kernel/version",
+        mode: 0o444,
+        show: alloc::vec::Vec::new,
+        store: |_| Err(KernelError::PermissionDenied),
+        text: Some(crate::sysctl::Text {
+            show: || uts_field_str(|u| u.version),
+            store: |_| Err(KernelError::PermissionDenied),
+        }),
+    },
+];

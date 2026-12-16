@@ -100,6 +100,35 @@ impl Filter {
     }
 }
 
+/// sizeof(struct sock_fprog) (64-bit)
+const FPROG_LEN: usize = 16;
+
+/// Parse `struct sock_fprog { u16 len; struct sock_filter *filter; }` from
+/// user space and validate/compile it into a `Filter` (Linux
+/// copy_bpf_fprog_from_user + __get_filter)
+pub fn read_fprog(v: crate::net::socket::OptIn, locked: bool) -> Result<Filter, KernelError> {
+    if v.len != FPROG_LEN {
+        return Err(KernelError::InvalidArgument);
+    }
+    let b = v.bytes(FPROG_LEN)?;
+    if locked {
+        return Err(KernelError::NotPermitted);
+    }
+    let n = u16::from_ne_bytes([b[0], b[1]]) as usize;
+    let ptr = u64::from_ne_bytes(b[8..16].try_into().unwrap());
+    if ptr == 0 || n == 0 || n > BPF_MAXINSNS {
+        return Err(KernelError::InvalidArgument);
+    }
+    let raw = crate::net::socket::OptIn { ptr, len: n * 8 }.bytes(n * 8)?;
+    let insns = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(Insn::from_bytes)
+        .collect();
+    Filter::new(insns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

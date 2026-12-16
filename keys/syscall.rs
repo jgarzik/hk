@@ -135,6 +135,7 @@ pub fn sys_keyctl(cmd: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Kerne
     let size = |r: KernelResult<usize>| r.map(|n| n as i64);
     match cmd {
         KEYCTL_GET_KEYRING_ID => serial(keyctl_get_keyring_id(arg2 as i32, arg3 != 0)),
+        KEYCTL_JOIN_SESSION_KEYRING => serial(keyctl_join_session_keyring(ptr(arg2))),
         KEYCTL_UPDATE => done(keyctl_update(arg2 as i32, ptr(arg3), arg4 as usize)),
         KEYCTL_REVOKE => done(keyctl_revoke(arg2 as i32)),
         KEYCTL_CHOWN => done(keyctl_chown(arg2 as i32, arg3 as i32, arg4 as i32)),

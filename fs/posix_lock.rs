@@ -345,10 +345,22 @@ fn lock_range(base: i64, l_start: i64, l_len: i64) -> Result<(u64, u64), KernelE
 /// If the lock described by flock would be blocked, fills in flock with
 /// information about the conflicting lock. Otherwise, sets l_type to F_UNLCK.
 pub fn posix_getlk(file: &File, flock: &mut Flock) -> Result<(), KernelError> {
+    getlk_for(file, flock, current_owner())
+}
+
+/// F_OFD_GETLK - test if an open-file-description lock would block (Linux
+/// fcntl_getlk with F_OFD_GETLK): `l_pid` must be 0 (EINVAL).
+pub fn ofd_getlk(file: &File, flock: &mut Flock) -> Result<(), KernelError> {
+    if flock.l_pid != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    getlk_for(file, flock, ofd_owner(file))
+}
+
+fn getlk_for(file: &File, flock: &mut Flock, owner: u64) -> Result<(), KernelError> {
     let inode = file.get_inode().ok_or(KernelError::BadFd)?;
     let (start, end) = resolve_range(flock, file)?;
     let lock_type = PosixLockType::from_flock(flock.l_type).ok_or(KernelError::InvalidArgument)?;
-    let owner = current_owner();
     let conflict = inode.i_flctx.with(|l| {
         let c = l.posix.find_conflict(start, end, lock_type, owner).cloned();
         (c, false)
@@ -364,7 +376,7 @@ pub fn posix_getlk(file: &File, flock: &mut Flock) -> Result<(), KernelError> {
                 (c.end - c.start) as i64
             };
             // In the caller's namespace, 0 if not visible (Linux
-            // locks_translate_pid)
+            // locks_translate_pid); OFD locks report l_pid = -1
             flock.l_pid = if (c.pid as i32) > 0 {
                 crate::task::pid::vnr(c.pid) as i32
             } else {
@@ -376,20 +388,30 @@ pub fn posix_getlk(file: &File, flock: &mut Flock) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Set (or with F_UNLCK clear) the caller's lock on [start, end) of
-/// `inode`: Err(WouldBlock) on a conflict, with its owner
+/// Check that `file`'s open mode permits `l_type` (Linux fcntl_setlk:
+/// F_RDLCK requires readable fd, F_WRLCK requires writable fd -> EBADF).
+fn check_open_mode(file: &File, l_type: i16) -> Result<(), KernelError> {
+    match l_type {
+        F_RDLCK if !file.is_readable() => Err(KernelError::BadFd),
+        F_WRLCK if !file.is_writable() => Err(KernelError::BadFd),
+        _ => Ok(()),
+    }
+}
+
+/// Set (or with F_UNLCK clear) `owner`'s lock (reported with `pid`) on
+/// [start, end) of `inode`: Err(WouldBlock) on a conflict, with its owner
 fn set(
     inode: &InodeRef,
+    owner: u64,
+    pid: u64,
     (start, end): (u64, u64),
     l_type: i16,
 ) -> Result<(), (KernelError, Option<u64>)> {
-    let owner = current_owner();
     let lock_type = if l_type == F_UNLCK {
         None
     } else {
         Some(PosixLockType::from_flock(l_type).ok_or((KernelError::InvalidArgument, None))?)
     };
-    let pid = current_pid();
     let mut spare: Vec<PosixLock> = Vec::new();
     loop {
         let r = inode.i_flctx.with(|l| {
@@ -439,9 +461,21 @@ fn set(
 /// cannot be acquired due to a conflict.
 pub fn posix_setlk(file: &File, flock: &Flock) -> Result<(u64, u64), KernelError> {
     let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    check_open_mode(file, flock.l_type)?;
     let range = resolve_range(flock, file)?;
-    set(&inode, range, flock.l_type).map_err(|(e, _)| e)?;
+    set(&inode, current_owner(), current_pid(), range, flock.l_type).map_err(|(e, _)| e)?;
     Ok(range)
+}
+
+/// F_OFD_SETLK - set/clear open-file-description lock (non-blocking)
+pub fn ofd_setlk(file: &File, flock: &Flock) -> Result<(), KernelError> {
+    if flock.l_pid != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    check_open_mode(file, flock.l_type)?;
+    let range = resolve_range(flock, file)?;
+    set(&inode, ofd_owner(file), OFD_PID, range, flock.l_type).map_err(|(e, _)| e)
 }
 
 /// Unlock the current process's locks on `file` over `[start, end)`,
@@ -449,7 +483,7 @@ pub fn posix_setlk(file: &File, flock: &Flock) -> Result<(u64, u64), KernelError
 /// the resolved file_lock: offset or size changes don't move it)
 pub fn posix_unlock(file: &File, range: (u64, u64)) {
     if let Some(inode) = file.get_inode() {
-        let _ = set(&inode, range, F_UNLCK);
+        let _ = set(&inode, current_owner(), current_pid(), range, F_UNLCK);
     }
 }
 
@@ -459,11 +493,13 @@ pub fn posix_unlock(file: &File, range: (u64, u64)) {
 /// caller; EINTR if a signal ends the wait
 pub fn posix_setlkw(file: &File, flock: &Flock) -> Result<(u64, u64), KernelError> {
     let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    check_open_mode(file, flock.l_type)?;
     let range = resolve_range(flock, file)?;
     let me = current_owner();
+    let pid = current_pid();
     loop {
         let g = inode.i_flctx.generation();
-        match set(&inode, range, flock.l_type) {
+        match set(&inode, me, pid, range, flock.l_type) {
             Ok(()) => return Ok(range),
             Err((KernelError::WouldBlock, Some(blocker))) => {
                 super::locks::block_on(me, blocker)?;
@@ -474,6 +510,39 @@ pub fn posix_setlkw(file: &File, flock: &Flock) -> Result<(u64, u64), KernelErro
             Err((e, _)) => return Err(e),
         }
     }
+}
+
+/// F_OFD_SETLKW - set/clear open-file-description lock, sleeping until
+/// available (Linux skips POSIX deadlock detection for OFD locks).
+pub fn ofd_setlkw(file: &File, flock: &Flock) -> Result<(), KernelError> {
+    if flock.l_pid != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    check_open_mode(file, flock.l_type)?;
+    let range = resolve_range(flock, file)?;
+    let owner = ofd_owner(file);
+    loop {
+        let g = inode.i_flctx.generation();
+        match set(&inode, owner, OFD_PID, range, flock.l_type) {
+            Ok(()) => return Ok(()),
+            Err((KernelError::WouldBlock, _)) => {
+                inode.i_flctx.wait_change(g)?;
+            }
+            Err((e, _)) => return Err(e),
+        }
+    }
+}
+
+/// `l_pid` stored for OFD locks (Linux reports `-1` in `F_GETLK`/`F_OFD_GETLK`)
+const OFD_PID: u64 = (-1i64) as u64;
+
+/// Lock owner identity for an open file description (Linux fl_owner = filp):
+/// tagged with bit 62 so it can never collide with `current_owner()` (which
+/// uses fd-table IDs < 2^62 or `pid | (1 << 63)`).
+#[inline]
+pub fn ofd_owner(file: &File) -> u64 {
+    core::ptr::from_ref::<File>(file) as u64 | (1 << 62)
 }
 
 /// The lock owner of the current task: its descriptor table (Linux
@@ -490,6 +559,17 @@ pub fn current_owner() -> u64 {
 /// lock `owner` holds on the inode goes (Linux locks_remove_posix with
 /// the closer's files_struct), whichever descriptor took it
 pub fn release_posix_locks_on_close(file: &File, owner: u64) {
+    if let Some(inode) = file.get_inode() {
+        inode
+            .i_flctx
+            .with(|l| ((), l.posix.remove_all_for_owner(owner)));
+    }
+}
+
+/// The open file description `file` is being destroyed (`__fput` ->
+/// `locks_remove_file`): release all OFD locks owned by `file`.
+pub fn release_ofd_locks(file: &File) {
+    let owner = ofd_owner(file);
     if let Some(inode) = file.get_inode() {
         inode
             .i_flctx

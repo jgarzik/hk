@@ -29,6 +29,7 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Lazy;
 
 use crate::task::percpu;
@@ -79,6 +80,25 @@ impl UidGidMap {
         map
     }
 
+    /// Map a contiguous range `[id, id + count)` from this namespace down to
+    /// kernel IDs (Linux `map_id_range_down`): requires a single extent covering
+    /// the entire range.
+    pub fn map_id_range_down(&self, id: u32, count: u32) -> Option<u32> {
+        if count == 0 {
+            return None;
+        }
+        let end = u64::from(id) + u64::from(count);
+        let extents = self.extents.read();
+        for ext in extents.iter() {
+            let ext_start = u64::from(ext.first);
+            let ext_end = ext_start + u64::from(ext.count);
+            if u64::from(id) >= ext_start && end <= ext_end {
+                return Some(ext.lower_first + (id - ext.first));
+            }
+        }
+        None
+    }
+
     /// Map an ID from this namespace to the parent namespace
     ///
     /// Returns None if the ID is not mapped.
@@ -126,6 +146,96 @@ impl UidGidMap {
     pub fn is_set(&self) -> bool {
         !self.extents.read().is_empty()
     }
+
+    /// Format mapping extents in Linux `/proc/<pid>/{uid,gid}_map` format
+    /// (`"%10u %10u %10u\n"` per extent), projecting `lower_first` through
+    /// `project_lower` (Linux `uid_m_show`/`gid_m_show`). Pre-reserves outside
+    /// the spin lock so no allocation occurs under `extents.read()`.
+    pub fn format_map_with(&self, project_lower: impl Fn(u32) -> u32) -> Vec<u8> {
+        let mut copy: Vec<UidGidExtent> = Vec::new();
+        loop {
+            let n = self.extents.read().len();
+            if n == 0 {
+                break;
+            }
+            if copy.capacity() < n {
+                copy.reserve(n - copy.capacity());
+            }
+            let guard = self.extents.read();
+            if guard.len() <= copy.capacity() {
+                copy.clear();
+                copy.extend_from_slice(&guard);
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        for e in copy {
+            let lower = project_lower(e.lower_first);
+            let line = alloc::format!("{:10} {:10} {:10}\n", e.first, lower, e.count);
+            out.extend_from_slice(line.as_bytes());
+        }
+        out
+    }
+}
+
+/// Maximum number of extents in a UID/GID map (Linux UID_GID_MAP_MAX_EXTENTS)
+const UID_GID_MAP_MAX_EXTENTS: usize = 340;
+
+/// Parse `/proc/<pid>/{uid,gid}_map` lines (`<first> <lower_first> <count>`)
+fn parse_id_map(text: &str) -> Result<Vec<UidGidExtent>, KernelError> {
+    let mut extents: Vec<UidGidExtent> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if extents.len() >= UID_GID_MAP_MAX_EXTENTS {
+            return Err(KernelError::InvalidArgument);
+        }
+        let mut parts = line.split_ascii_whitespace();
+        let first: u32 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or(KernelError::InvalidArgument)?;
+        let lower_first: u32 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or(KernelError::InvalidArgument)?;
+        let count: u32 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or(KernelError::InvalidArgument)?;
+        if parts.next().is_some() || count == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        // Linux rejects IDs >= INVALID_UID (u32::MAX): first + count <= u32::MAX
+        if u64::from(first) + u64::from(count) > u64::from(u32::MAX)
+            || u64::from(lower_first) + u64::from(count) > u64::from(u32::MAX)
+        {
+            return Err(KernelError::InvalidArgument);
+        }
+        // Reject overlapping inside or outside ranges
+        let f_end = u64::from(first) + u64::from(count);
+        let l_end = u64::from(lower_first) + u64::from(count);
+        for prev in &extents {
+            let pf_end = u64::from(prev.first) + u64::from(prev.count);
+            let pl_end = u64::from(prev.lower_first) + u64::from(prev.count);
+            if (u64::from(first) < pf_end && u64::from(prev.first) < f_end)
+                || (u64::from(lower_first) < pl_end && u64::from(prev.lower_first) < l_end)
+            {
+                return Err(KernelError::InvalidArgument);
+            }
+        }
+        extents.push(UidGidExtent {
+            first,
+            lower_first,
+            count,
+        });
+    }
+    if extents.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(extents)
 }
 
 /// User namespace
@@ -150,6 +260,10 @@ pub struct UserNamespace {
     /// Creator's GID in the parent namespace
     pub group: u32,
 
+    /// Whether `/proc/<pid>/setgroups` has been locked to `"deny"`
+    /// (Linux USERNS_SETGROUPS_ALLOWED inverted; irreversible once denied)
+    pub setgroups_denied: AtomicBool,
+
     /// Its inode number and nsfs dentry (Linux ns)
     pub ns: super::NsCommon,
 }
@@ -165,6 +279,7 @@ impl UserNamespace {
             parent: None,
             owner: 0,
             group: 0,
+            setgroups_denied: AtomicBool::new(false),
             ns: super::NsCommon::init(super::inum::Inum::fixed(super::inum::USER_INIT)),
         });
         // Linux user_namespaces_init: ns_tree_add(&init_user_ns)
@@ -204,6 +319,7 @@ impl UserNamespace {
             parent: Some(parent.clone()),
             owner: cred.uid,
             group: cred.gid,
+            setgroups_denied: AtomicBool::new(false),
             ns: super::NsCommon::new(inum),
         })?;
         // Linux create_user_ns: ns_tree_add once made
@@ -258,6 +374,108 @@ impl UserNamespace {
         self.from_kgid(kgid).unwrap_or(OVERFLOWGID)
     }
 
+    /// Whether `setgroups(2)` has been denied via `/proc/<pid>/setgroups`
+    pub fn setgroups_denied(&self) -> bool {
+        self.setgroups_denied.load(Ordering::Acquire)
+    }
+
+    /// Whether `setgroups(2)` is permitted in this user namespace (Linux
+    /// `userns_may_setgroups`): requires a `gid_map` and `setgroups` not denied.
+    pub fn may_setgroups(&self) -> bool {
+        self.gid_map.is_set() && !self.setgroups_denied()
+    }
+
+    /// Write `/proc/<pid>/setgroups` (`"allow"` or `"deny"`, Linux
+    /// proc_setgroups_write): `"deny"` fails with EPERM if `gid_map` is
+    /// already set; `"allow"` fails with EPERM once denied.
+    pub fn write_setgroups(&self, text: &str) -> Result<(), KernelError> {
+        let s = text.strip_suffix('\n').unwrap_or(text);
+        match s {
+            "deny" => {
+                if self.gid_map.is_set() {
+                    return Err(KernelError::NotPermitted);
+                }
+                self.setgroups_denied.store(true, Ordering::Release);
+                Ok(())
+            }
+            "allow" => {
+                if self.setgroups_denied.load(Ordering::Acquire) {
+                    return Err(KernelError::NotPermitted);
+                }
+                Ok(())
+            }
+            _ => Err(KernelError::InvalidArgument),
+        }
+    }
+
+    /// Write `/proc/<pid>/uid_map` (`is_gid == false`) or `gid_map` (`true`)
+    /// (Linux map_write + new_idmap_permitted).
+    pub fn write_id_map(&self, text: &str, is_gid: bool) -> Result<(), KernelError> {
+        let mut extents = parse_id_map(text)?;
+        let map = if is_gid { &self.gid_map } else { &self.uid_map };
+        if map.is_set() {
+            return Err(KernelError::NotPermitted);
+        }
+        let Some(ref parent) = self.parent else {
+            return Err(KernelError::NotPermitted);
+        };
+        let parent_map = if is_gid {
+            &parent.gid_map
+        } else {
+            &parent.uid_map
+        };
+        // Linux map_write: translate each extent's lower_first through parent's
+        // map to kernel global IDs; fail EPERM if any range is unmapped.
+        for ext in &mut extents {
+            let Some(klower) = parent_map.map_id_range_down(ext.lower_first, ext.count) else {
+                return Err(KernelError::NotPermitted);
+            };
+            ext.lower_first = klower;
+        }
+
+        let cred = percpu::current_cred();
+        let cap = if is_gid {
+            crate::task::CAP_SETGID
+        } else {
+            crate::task::CAP_SETUID
+        };
+        let permitted = if crate::task::capable(cap) {
+            true
+        } else if extents.len() == 1 && extents[0].count == 1 && self.owner == cred.euid {
+            if is_gid {
+                self.setgroups_denied() && extents[0].lower_first == cred.egid
+            } else {
+                extents[0].lower_first == cred.euid
+            }
+        } else {
+            false
+        };
+        if !permitted {
+            return Err(KernelError::NotPermitted);
+        }
+        map.set_mapping(extents)
+    }
+
+    /// Format `/proc/<pid>/{uid,gid}_map` from `reader`'s user namespace
+    /// (Linux `uid_m_show` / `gid_m_show`).
+    pub fn format_id_map(&self, reader: &UserNamespace, is_gid: bool) -> Vec<u8> {
+        let lower_ns: &UserNamespace = if core::ptr::eq(reader, self)
+            && let Some(ref p) = reader.parent
+        {
+            p
+        } else {
+            reader
+        };
+        let map = if is_gid { &self.gid_map } else { &self.uid_map };
+        map.format_map_with(|klower| {
+            if is_gid {
+                lower_ns.from_kgid(klower).unwrap_or(u32::MAX)
+            } else {
+                lower_ns.from_kuid(klower).unwrap_or(u32::MAX)
+            }
+        })
+    }
+
     /// Get the kernel GID from a namespace GID
     pub fn to_kgid(&self, gid: u32) -> Option<u32> {
         self.gid_map.map_id_down(gid)
@@ -286,5 +504,20 @@ mod tests {
     fn nests_33_levels() {
         assert!((0..=32).all(may_nest));
         assert!(!may_nest(33));
+    }
+
+    #[test]
+    fn nested_id_map_translation() {
+        let p = UidGidMap::default();
+        p.set_mapping(alloc::vec![UidGidExtent {
+            first: 0,
+            lower_first: 1000,
+            count: 10,
+        }])
+        .unwrap();
+        assert_eq!(p.map_id_range_down(0, 1), Some(1000));
+        assert_eq!(p.map_id_range_down(2, 5), Some(1002));
+        assert_eq!(p.map_id_range_down(9, 2), None);
+        assert_eq!(p.map_id_range_down(50, 1), None);
     }
 }

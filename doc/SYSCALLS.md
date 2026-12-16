@@ -386,6 +386,15 @@ Extended attributes:
 - [x] umount2
 - [x] pivot_root
 - [x] chroot
+- [x] open_tree (OPEN_TREE_CLONE, AT_RECURSIVE)
+- [x] move_mount (attached, detached, MOVE_MOUNT_BENEATH, MOVE_MOUNT_SET_GROUP)
+- [x] fsopen
+- [x] fsconfig (SET_FLAG/STRING/BINARY/PATH/PATH_EMPTY/FD, CMD_CREATE/CREATE_EXCL/RECONFIGURE)
+- [x] fsmount
+- [x] fspick
+- [x] mount_setattr (AT_RECURSIVE, detached/attached; no MOUNT_ATTR_IDMAP)
+- [x] statmount
+- [x] listmount (LSMT_ROOT, LISTMOUNT_REVERSE)
 
 11.2 Namespaces
 

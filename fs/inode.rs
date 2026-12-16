@@ -201,6 +201,18 @@ pub trait InodeOps: Send + Sync {
         })
     }
 
+    /// Lookup variant invoked by VFS `d_alloc_lookup` that indicates whether
+    /// the lookup is part of a path walk that will subsequently run `d_manage`
+    /// (`may_automount = true`) vs a create/unlink/rename lookup (`false`).
+    fn lookup_for_walk(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        _may_automount: bool,
+    ) -> Result<Found, KernelError> {
+        self.lookup_neg(dir, name)
+    }
+
     /// A directory that is permanently empty (Linux is_empty_dir_inode:
     /// make_empty_dir_inode's operations), so a mount on it hides
     /// nothing. Default no.

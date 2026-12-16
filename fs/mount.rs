@@ -55,6 +55,10 @@ pub const MNT_USER_SETTABLE_MASK: u32 =
 const MNT_WRITE_HOLD: u32 = 0x200;
 /// Cannot be bind-mounted (Linux T_UNBINDABLE, in `t_flags`)
 pub const T_UNBINDABLE: u32 = 0x1;
+/// Anonymous detached mount created by `fsmount(2)` or `open_tree(OPEN_TREE_CLONE)`
+/// (Linux `MNT_NS_INTERNAL`/anonymous `mnt_ns` before `move_mount(2)` attaches it).
+/// Cleared under `NAMESPACE_SEM` write when attached to a namespace.
+pub const T_DETACHED: u32 = 0x2;
 /// A copy for a less privileged user namespace keeps its atime flags
 /// (Linux MNT_LOCK_ATIME), and each lock below the flag it names, set
 /// then: a remount may not drop it (lock_mnt_tree). Set under
@@ -697,6 +701,37 @@ impl Mount {
         } else {
             self.t_flags.fetch_and(!T_UNBINDABLE, Ordering::Release);
         }
+    }
+
+    /// True if this mount is an unattached anonymous mount created by `fsmount`
+    /// or `open_tree(OPEN_TREE_CLONE)`.
+    pub fn is_detached(&self) -> bool {
+        self.t_flags.load(Ordering::Acquire) & T_DETACHED != 0
+    }
+
+    /// Mark or clear the anonymous detached mount state.
+    pub(super) fn set_detached(&self, on: bool) {
+        if on {
+            self.t_flags.fetch_or(T_DETACHED, Ordering::Release);
+        } else {
+            self.t_flags.fetch_and(!T_DETACHED, Ordering::Release);
+        }
+    }
+
+    /// True if this mount currently has any child submounts (locks `MOUNT_LOCK`
+    /// for reading; used by autofs `ASKUMOUNT`/`EXPIRE`).
+    pub fn has_any_children(&self) -> bool {
+        self.has_children(&*MOUNT_LOCK.read_excl())
+    }
+
+    /// Return the mountpoint `(name, ino)` of the first direct child submount
+    /// attached beneath this mount (used by autofs indirect expire).
+    pub fn first_child_mp(&self) -> Option<(Vec<u8>, u64)> {
+        let g = namespace_read();
+        let child = self.kids(&*g).next()?;
+        let mp = child.get_mountpoint(&*g)?;
+        let ino = mp.get_inode().map_or(1, |i| i.ino);
+        Some((mp.name().to_vec(), ino))
     }
 
     /// This mount or its superblock is read-only (Linux
@@ -2534,6 +2569,522 @@ pub fn do_move(old: &Path, mp: &Path) -> Result<(), KernelError> {
     graft(ns, t, mp)
 }
 
+/// Create a detached anonymous mount of `sb` for `fsmount(2)` (Linux
+/// `vfs_create_mount` + anonymous mount namespace before `move_mount`).
+pub fn create_detached_mount(
+    sb: SbActive,
+    mnt_flags: u32,
+    devname: super::name::FileName,
+) -> Result<MountRef, KernelError> {
+    let root = sb.get_root().ok_or(KernelError::InvalidArgument)?;
+    let mount = Mount::alloc(sb, root, mnt_flags, devname)?;
+    mount.set_detached(true);
+    Ok(mount)
+}
+
+/// Clone `src` (and its submounts if `recursive`) into a detached anonymous
+/// mount tree for `open_tree(OPEN_TREE_CLONE)` (Linux `clone_private_mount` /
+/// `do_open_tree`).
+pub fn clone_detached_tree(src: &Path, recursive: bool) -> Result<MountRef, KernelError> {
+    if mnt_ns_loop(&src.dentry) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut ns = namespace_lock();
+    if src.mnt.is_unbindable() || (!may_copy_tree(src) && !src.mnt.is_detached()) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if !recursive && has_locked_children(&ns, &src.mnt, &src.dentry) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let plan = if recursive {
+        let plan = copy_plan(&ns, &src.mnt, &src.dentry, true)?;
+        if plan[1..].iter().any(|e| mnt_ns_loop(&e.src.root)) {
+            return Err(KernelError::InvalidArgument);
+        }
+        plan
+    } else {
+        alloc::vec![CopyEnt {
+            src: src.mnt.clone(),
+            parent: 0,
+            at: src.dentry.clone(),
+        }]
+    };
+    let t = copy_tree(&mut ns, &plan, super::pnode::CL_PRIVATE);
+    t.set_detached(true);
+    Ok(t)
+}
+
+/// Lock the parent mountpoint directly beneath the topmost mount on `p` for
+/// `move_mount(..., MOVE_MOUNT_BENEATH)` (Linux `do_lock_mount` with `beneath`).
+/// Returns `(LockedMp, top_mnt)`.
+fn lock_mount_beneath(p: &Path) -> Result<(LockedMp, MountRef), KernelError> {
+    loop {
+        let (top_mnt, parent, mp_dentry) = {
+            let ml = MOUNT_LOCK.read_excl();
+            let top = where_to_mount(p, &ml);
+            if !DentryRef::ptr_eq(&top.dentry, &top.mnt.root) {
+                return Err(KernelError::InvalidArgument);
+            }
+            let Some(parent) = top.mnt.get_parent(&*ml) else {
+                return Err(KernelError::InvalidArgument);
+            };
+            let Some(mp_dentry) = top.mnt.get_mountpoint(&*ml) else {
+                return Err(KernelError::InvalidArgument);
+            };
+            (top.mnt.clone(), parent, mp_dentry)
+        };
+        let dir = mp_dentry.get_inode().ok_or(KernelError::NotFound)?;
+        let lock = dir.lock_arc();
+        let ns = namespace_lock();
+        let now = where_to_mount(p, &MOUNT_LOCK.read_excl());
+        let same = MountRef::ptr_eq(&now.mnt, &top_mnt)
+            && now
+                .mnt
+                .get_parent(&*ns)
+                .is_some_and(|cur_p| MountRef::ptr_eq(&cur_p, &parent))
+            && now
+                .mnt
+                .get_mountpoint(&*ns)
+                .is_some_and(|cur_d| DentryRef::ptr_eq(&cur_d, &mp_dentry));
+        if !same {
+            drop(now);
+            drop(ns);
+            drop(lock);
+            continue;
+        }
+        if top_mnt.flags() & MNT_LOCKED != 0 || !check_mnt(&parent) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if let Some(fs) = crate::task::percpu::current_fs()
+            && MountRef::ptr_eq(&top_mnt, &fs.get_root().mnt)
+        {
+            return Err(KernelError::InvalidArgument);
+        }
+        if dir.is_dead() || mp_dentry.cant_mount() || !parent.is_mounted() {
+            return Err(KernelError::NotFound);
+        }
+        return Ok((
+            LockedMp {
+                ns,
+                _dir: lock,
+                at: Path::new(parent, mp_dentry),
+            },
+            top_mnt,
+        ));
+    }
+}
+
+/// True if `p1` is an ancestor of (or equal to) `p2` in the mount tree (Linux `mount_is_ancestor`).
+fn mount_is_ancestor(ns: &NsTree, p1: &MountRef, p2: &MountRef) -> bool {
+    let mut cur = p2.clone();
+    loop {
+        if MountRef::ptr_eq(&cur, p1) {
+            return true;
+        }
+        let Some(parent) = cur.get_parent(ns) else {
+            return false;
+        };
+        cur = parent;
+    }
+}
+
+/// Linux `can_move_mount_beneath`: validate that `from` may be tucked beneath
+/// `top_mnt` (which is mounted on `mp = (parent, mp_dentry)`).
+fn can_move_mount_beneath(
+    ns: &NsTree,
+    from: &MountRef,
+    top_mnt: &MountRef,
+    mp: &Path,
+) -> Result<(), KernelError> {
+    if mount_is_ancestor(ns, top_mnt, from) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if super::pnode::propagation_would_overmount(ns, &mp.mnt, top_mnt, &mp.dentry) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if check_mnt(from) && super::pnode::propagation_would_overmount(ns, &mp.mnt, from, &mp.dentry) {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(())
+}
+
+/// Attach a detached mount or move an attached mount for `move_mount(2)`
+/// (Linux `do_move_mount`), supporting `MOVE_MOUNT_BENEATH`.
+pub fn do_move_mount_api(from: &Path, to: &Path, beneath: bool) -> Result<(), KernelError> {
+    if !DentryRef::ptr_eq(&from.dentry, &from.mnt.root) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let is_dir = |d: &Dentry| d.get_inode().is_some_and(|i| i.mode().is_dir());
+    if is_dir(&to.dentry) != is_dir(&from.dentry) {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    let (mut l, top_mnt) = if beneath {
+        let (locked, top) = lock_mount_beneath(to)?;
+        (locked, Some(top))
+    } else {
+        (lock_mount(to)?, None)
+    };
+    let (ns, mp): (&mut NsTree, _) = (&mut l.ns, &l.at);
+    if !check_mnt(&mp.mnt) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if let Some(ref top) = top_mnt {
+        can_move_mount_beneath(ns, &from.mnt, top, mp)?;
+    }
+
+    let shared = |m: &Mount| super::pnode::is_shared(ns, m);
+    if from.mnt.is_detached() {
+        if !check_for_nsfs_mounts(ns, &from.mnt) {
+            return Err(KernelError::TooManySymlinks);
+        }
+        if shared(&mp.mnt) && walk(&from.mnt, &*ns).any(|m| m.is_unbindable()) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if shared(&mp.mnt) {
+            may_propagate(ns, &from.mnt, mp)?;
+            super::pnode::invent_group_ids(ns, &from.mnt, true)?;
+        }
+        from.mnt.set_detached(false);
+        let res = graft(ns, from.mnt.clone(), mp);
+        if res.is_err() {
+            from.mnt.set_detached(true);
+        }
+        return res;
+    }
+
+    // Attached mount move (same rules as MS_MOVE, with optional beneath tucking).
+    let parent = from.mnt.get_parent(&*ns);
+    if !check_mnt(&from.mnt)
+        || parent.is_none()
+        || from.mnt.flags() & MNT_LOCKED != 0
+        || parent.is_some_and(|p| shared(&p))
+    {
+        return Err(KernelError::InvalidArgument);
+    }
+    if shared(&mp.mnt) && walk(&from.mnt, &*ns).any(|m| m.is_unbindable()) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if !check_for_nsfs_mounts(ns, &from.mnt) || is_path_reachable(mp, from) {
+        return Err(KernelError::TooManySymlinks);
+    }
+    if beneath && is_path_reachable(to, from) {
+        return Err(KernelError::TooManySymlinks);
+    }
+    if shared(&mp.mnt) {
+        may_propagate(ns, &from.mnt, mp)?;
+        super::pnode::invent_group_ids(ns, &from.mnt, true)?;
+    }
+    let Some(t) = detach_mnt(ns, &from.mnt) else {
+        unreachable!("move_mount: an attached mount off no parent");
+    };
+    graft(ns, t, mp)
+}
+
+/// `move_mount(..., MOVE_MOUNT_SET_GROUP)` (Linux `do_set_group`).
+pub fn do_set_group(from: &Path, to: &Path) -> Result<(), KernelError> {
+    let mut ns = namespace_lock();
+    if !DentryRef::ptr_eq(&from.dentry, &from.mnt.root)
+        || !DentryRef::ptr_eq(&to.dentry, &to.mnt.root)
+    {
+        return Err(KernelError::InvalidArgument);
+    }
+    if !check_mnt(&from.mnt) || (!check_mnt(&to.mnt) && !to.mnt.is_detached()) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if !Arc::ptr_eq(&from.mnt.sb, &to.mnt.sb) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if !super::is_subdir(&to.mnt.root, &from.mnt.root) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if has_locked_children(&ns, &from.mnt, &to.mnt.root) {
+        return Err(KernelError::InvalidArgument);
+    }
+    super::pnode::set_group(&mut ns, &from.mnt, &to.mnt)?;
+    let id = to.mnt.ns();
+    if id != 0 && id != MNT_NS_INTERNAL {
+        ns.touch(&mut MOUNT_LOCK.write(), id);
+    }
+    Ok(())
+}
+
+/// Apply `mount_setattr(2)` attribute and/or propagation changes to `path.mnt`
+/// (and its submounts if `recursive`). Works on both attached mounts in the
+/// caller's namespace and detached mounts from `fsmount`/`open_tree`.
+pub fn do_mount_setattr(
+    path: &Path,
+    set_bits: u32,
+    clr_bits: u32,
+    prop: Option<super::pnode::Prop>,
+    recursive: bool,
+) -> Result<(), KernelError> {
+    if !DentryRef::ptr_eq(&path.dentry, &path.mnt.root) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut ns = namespace_lock();
+    let attached = check_mnt(&path.mnt);
+    if !attached && !path.mnt.is_detached() {
+        return Err(KernelError::InvalidArgument);
+    }
+    // Allocate peer group IDs before mutating any flags or propagation (Linux
+    // mount_setattr_prepare / change_type) so MS_SHARED actually creates a group.
+    if prop == Some(super::pnode::Prop::Shared) {
+        super::pnode::invent_group_ids(&mut ns, &path.mnt, recursive)?;
+    }
+    let targets: Vec<MountRef> = if recursive {
+        walk(&path.mnt, &*ns).collect()
+    } else {
+        alloc::vec![path.mnt.clone()]
+    };
+
+    // Validate locked flags across all target mounts before mutating any mount.
+    let mut new_flags: Vec<(u32, u32)> = Vec::new();
+    new_flags
+        .try_reserve(targets.len())
+        .map_err(|_| KernelError::OutOfMemory)?;
+    for m in &targets {
+        let old = m.flags();
+        let next = (old & !clr_bits) | set_bits;
+        if !m.can_change_locked_flags(next) {
+            return Err(KernelError::NotPermitted);
+        }
+        new_flags.push((old, next));
+    }
+
+    // Apply flag changes; roll back on EBUSY (active writers on ro transition).
+    if set_bits != 0 || clr_bits != 0 {
+        for (idx, (m, &(_old, next))) in targets.iter().zip(new_flags.iter()).enumerate() {
+            if let Err(e) = m.set_flags(next) {
+                for j in 0..idx {
+                    let _ = targets[j].set_flags(new_flags[j].0);
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    if let Some(p) = prop {
+        for m in &targets {
+            super::pnode::change_mnt_propagation(&mut ns, m, p);
+        }
+    }
+
+    if attached {
+        let id = path.mnt.ns();
+        ns.touch(&mut MOUNT_LOCK.write(), id);
+    }
+    Ok(())
+}
+
+/// Snapshot of mount metadata gathered under `NAMESPACE_SEM` read for `statmount(2)`.
+pub struct StatMountData {
+    pub sb: SbActive,
+    pub sb_dev_major: u32,
+    pub sb_dev_minor: u32,
+    pub sb_flags: u32,
+    pub mnt_id: u64,
+    pub mnt_parent_id: u64,
+    pub mnt_id_old: u32,
+    pub mnt_parent_id_old: u32,
+    pub mnt_flags: u32,
+    pub mnt_propagation: u64,
+    pub mnt_peer_group: u64,
+    pub mnt_master: u64,
+    pub propagate_from: u64,
+    pub fs_type: &'static str,
+    pub mnt_root: Vec<u8>,
+    pub mnt_point: Vec<u8>,
+}
+
+/// Look up a visible mount by its unique 64-bit `mnt_id_unique` for `statmount(2)`.
+pub fn statmount_lookup(mnt_id_unique: u64) -> Result<StatMountData, KernelError> {
+    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let root = fs.get_root();
+    let ns_obj = crate::ns::current_mnt_ns();
+    let g = namespace_read();
+    let top = ns_obj.get_root().ok_or(KernelError::NotFound)?;
+
+    let found = walk(&top, &*g).find(|m| m.mnt_id_unique == mnt_id_unique);
+    let Some(m) = found else {
+        return Err(KernelError::NotFound);
+    };
+    let (mnt_point, reached) = super::dentry::d_path(&Path::new(m.clone(), m.root.clone()), &root);
+    if !reached {
+        return Err(KernelError::NotFound);
+    }
+
+    let (sb_dev_major, sb_dev_minor) = m.sb.dev_major_minor();
+    let (mnt_parent_id, mnt_parent_id_old) = m
+        .parent_in(&*g)
+        .map_or((m.mnt_id_unique, m.mnt_id), |p| (p.mnt_id_unique, p.mnt_id));
+    let (mnt_propagation, mnt_peer_group, mnt_master, propagate_from) =
+        super::pnode::propagation_info(&g, &m, &root);
+    let mnt_root =
+        m.sb.s_op
+            .show_path(&m.root)
+            .unwrap_or_else(|| super::dentry::dentry_path(&m.root).unwrap_or_default());
+
+    Ok(StatMountData {
+        sb: m.sb.clone(),
+        sb_dev_major,
+        sb_dev_minor,
+        sb_flags: m.sb.flags(),
+        mnt_id: m.mnt_id_unique,
+        mnt_parent_id,
+        mnt_id_old: m.mnt_id,
+        mnt_parent_id_old,
+        mnt_flags: m.flags(),
+        mnt_propagation,
+        mnt_peer_group,
+        mnt_master,
+        propagate_from,
+        fs_type: m.sb.fs_type.name,
+        mnt_root,
+        mnt_point,
+    })
+}
+
+/// List all visible mounts reachable under `parent_unique` (excluding
+/// `parent_unique` itself; when `parent_unique == u64::MAX`, `LSMT_ROOT`,
+/// includes the caller's root mount and all reachable descendants), matching
+/// Linux `do_listmount`.
+pub fn listmount_lookup(
+    parent_unique: u64,
+    last_unique: u64,
+    reverse: bool,
+    max: usize,
+) -> Result<Vec<u64>, KernelError> {
+    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let root = fs.get_root();
+    let ns_obj = crate::ns::current_mnt_ns();
+    let g = namespace_read();
+    let top = ns_obj.get_root().ok_or(KernelError::NotFound)?;
+
+    let (parent, orig) = if parent_unique == u64::MAX {
+        (root.mnt.clone(), root.clone())
+    } else {
+        let Some(m) = walk(&top, &*g).find(|m| m.mnt_id_unique == parent_unique) else {
+            return Err(KernelError::NotFound);
+        };
+        let orig = Path::new(m.clone(), m.root.clone());
+        let (_, reached) = super::dentry::d_path(&orig, &root);
+        if !reached {
+            return Err(KernelError::NotFound);
+        }
+        (m, orig)
+    };
+
+    let mut ids: Vec<u64> = walk(&parent, &*g)
+        .filter(|c| {
+            if c.mnt_id_unique == parent_unique {
+                return false;
+            }
+            let (_, reached) = super::dentry::d_path(&Path::new(c.clone(), c.root.clone()), &orig);
+            reached
+        })
+        .map(|c| c.mnt_id_unique)
+        .collect();
+
+    if reverse {
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        if last_unique != 0 {
+            ids.retain(|&id| id < last_unique);
+        }
+    } else {
+        ids.sort_unstable();
+        if last_unique != 0 {
+            ids.retain(|&id| id > last_unique);
+        }
+    }
+    if ids.len() > max {
+        ids.truncate(max);
+    }
+    Ok(ids)
+}
+
+/// Locate an `autofs` mount in the caller's mount namespace for
+/// `AUTOFS_DEV_IOCTL_OPENMOUNT` (Linux `find_autofs_mount`), even if a backing
+/// filesystem is currently mounted on top of it. Matches by `devid`
+/// (`new_encode_dev(major, minor)`) and/or mountpoint path.
+pub fn open_autofs_mount(devid: u32, path_hint: &[u8]) -> Result<Path, KernelError> {
+    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let root = fs.get_root();
+    let ns_obj = crate::ns::current_mnt_ns();
+    let g = namespace_read();
+    let top = ns_obj.get_root().ok_or(KernelError::NotFound)?;
+
+    let mut fallback: Option<MountRef> = None;
+    for m in walk(&top, &*g) {
+        if m.sb.fs_type.name != "autofs" {
+            continue;
+        }
+        let (mp, reached) = super::dentry::d_path(&Path::new(m.clone(), m.root.clone()), &root);
+        if !reached {
+            continue;
+        }
+        let (maj, min) = m.sb.dev_major_minor();
+        let m_dev = super::chardev::DevId::new(maj as u16, min as u16).to_user() as u32;
+        if devid != 0 && m_dev == devid {
+            if path_hint.is_empty() || mp.as_slice() == path_hint {
+                return Ok(Path::new(m.clone(), m.root.clone()));
+            }
+            fallback = Some(m);
+        } else if devid == 0 && !path_hint.is_empty() && mp.as_slice() == path_hint {
+            return Ok(Path::new(m.clone(), m.root.clone()));
+        }
+    }
+    if let Some(m) = fallback {
+        return Ok(Path::new(m.clone(), m.root.clone()));
+    }
+    Err(KernelError::NotFound)
+}
+
+/// Check if `path_bytes` is a mountpoint in the caller's mount namespace for
+/// `AUTOFS_DEV_IOCTL_ISMOUNTPOINT`. Returns `Ok(Some((devid, magic)))` if
+/// matched (honoring `req_type` when non-zero), or `Ok(None)` if not a
+/// mountpoint.
+pub fn is_mountpoint_at(
+    path_bytes: &[u8],
+    req_type: u32,
+) -> Result<Option<(u32, u32)>, KernelError> {
+    if path_bytes.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let fs = crate::task::percpu::current_fs().ok_or(KernelError::NotFound)?;
+    let root = fs.get_root();
+    let ns_obj = crate::ns::current_mnt_ns();
+    let found_sb: Option<(u32, SbActive)> = {
+        let g = namespace_read();
+        let top = ns_obj.get_root().ok_or(KernelError::NotFound)?;
+        let mut matched: Option<(u32, SbActive)> = None;
+        for m in walk(&top, &*g) {
+            let (mp, reached) = super::dentry::d_path(&Path::new(m.clone(), m.root.clone()), &root);
+            if !reached || mp.as_slice() != path_bytes {
+                continue;
+            }
+            if req_type != 0 {
+                let Some(t) = super::autofs::sb_autofs_type(&m.sb) else {
+                    continue;
+                };
+                if t & req_type == 0 {
+                    continue;
+                }
+            }
+            let (maj, min) = m.sb.dev_major_minor();
+            let dev = super::chardev::DevId::new(maj as u16, min as u16).to_user() as u32;
+            matched = Some((dev, m.sb.clone()));
+            // Keep scanning so the topmost matching mount at `path_bytes` wins.
+        }
+        matched
+    };
+    if let Some((dev, sb)) = found_sb {
+        let magic = sb.s_op.statfs(&sb).map_or(0, |st| st.f_type as u32);
+        return Ok(Some((dev, magic)));
+    }
+    Ok(None)
+}
+
 /// pivot_root (Linux 6.8 SYSCALL pivot_root): `new` becomes the root of
 /// the caller's namespace view and the old root (the caller's root,
 /// which must be a mount root on a parent, like `new`) moves to
@@ -2844,6 +3395,15 @@ pub fn is_local_mountpoint(d: &DentryRef) -> bool {
 
 /// Where a walk lands on `p` (Linux traverse_mounts): the root of the
 /// topmost mount stacked on it, else `p` itself
+/// Step across one mount stacked on `p` (Linux `lookup_mnt` /
+/// `follow_down_one`), returning `None` if nothing is mounted on `p`.
+pub fn follow_mount_one(p: &Path) -> Option<Path> {
+    if !p.dentry.is_mountpoint() {
+        return None;
+    }
+    lookup_mnt(p).map(|m| Path::new(m.clone(), m.root.clone()))
+}
+
 pub fn follow_mount(p: Path) -> Path {
     let mut p = p;
     while p.dentry.is_mountpoint() {

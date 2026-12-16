@@ -124,12 +124,32 @@ pub fn run_tests() {
     if on != 0 {
         return;
     }
+    proc_swaps_check();
     let base = swapfree();
     pageout_cycle(base);
     direct_reclaim();
     swapoff_swapped(path);
     swapoff_race(path);
     noio_reclaim(path);
+}
+
+/// /proc/swaps lists the live block swap partition with type "partition" and
+/// without a spurious "(deleted)" tag (regression test for d_path's `reached`
+/// bool being misread as `deleted`).
+fn proc_swaps_check() {
+    let fd = sys_open(b"/proc/swaps\0".as_ptr(), O_RDONLY, 0);
+    let mut b = [0u8; 512];
+    let n = if fd >= 0 {
+        let r = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+        sys_close(fd as u64);
+        r.max(0) as usize
+    } else {
+        0
+    };
+    let s = &b[..n];
+    let has_part = s.windows(9).any(|w| w == b"partition");
+    let has_del = s.windows(9).any(|w| w == b"(deleted)");
+    verdict(b"SWAPOUT_PROC_SWAPS", has_part && !has_del, n as i64);
 }
 
 /// Read all of `path` (NUL-terminated) through the page cache: the

@@ -36,6 +36,7 @@ pub mod libfs;
 pub mod link;
 pub mod locks;
 pub mod misc;
+pub mod mount_api;
 pub mod nav;
 pub mod open;
 pub mod pageio;
@@ -47,6 +48,7 @@ pub mod pseudo;
 pub mod stat;
 
 // Filesystem implementations
+pub mod autofs;
 pub mod debugfs;
 pub mod devpts;
 pub mod kernfs;

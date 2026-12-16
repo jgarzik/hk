@@ -37,6 +37,9 @@ pub fn nr_open() -> u64 {
     u64::from(NR_OPEN.load(Ordering::Relaxed))
 }
 
+/// `/proc/sys/fs/file-max` (Linux fs/file_table.c files_stat.max_files)
+static FILE_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1_048_576);
+
 /// /proc/sys/fs files of the descriptor table
 pub static FS_CTLS: &[crate::sysctl::Ctl] = &[
     crate::sysctl::Ctl {
@@ -53,6 +56,17 @@ pub static FS_CTLS: &[crate::sysctl::Ctl] = &[
         store: |v| {
             crate::sysctl::range(v[0], NR_OPEN_MIN, NR_OPEN_MAX)?;
             NR_OPEN.store(v[0] as u32, Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
+    },
+    crate::sysctl::Ctl {
+        path: "fs/file-max",
+        mode: 0o644,
+        show: || alloc::vec![FILE_MAX.load(Ordering::Relaxed) as i64],
+        store: |v| {
+            crate::sysctl::range(v[0], 0, i64::MAX)?;
+            FILE_MAX.store(v[0] as u64, Ordering::Relaxed);
             Ok(())
         },
         text: None,

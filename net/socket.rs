@@ -515,6 +515,8 @@ pub const SO_SNDLOWAT: i32 = 19;
 pub const SO_RCVTIMEO_OLD: i32 = 20;
 pub const SO_SNDTIMEO_OLD: i32 = 21;
 pub const SO_BINDTODEVICE: i32 = 25;
+pub const SO_ATTACH_FILTER: i32 = 26;
+pub const SO_DETACH_FILTER: i32 = 27;
 pub const SO_TIMESTAMP_OLD: i32 = 29;
 pub const SO_ACCEPTCONN: i32 = 30;
 pub const SO_SNDBUFFORCE: i32 = 32;
@@ -526,6 +528,7 @@ pub const SO_PROTOCOL: i32 = 38;
 pub const SO_DOMAIN: i32 = 39;
 pub const SO_RXQ_OVFL: i32 = 40;
 pub const SO_PEEK_OFF: i32 = 42;
+pub const SO_LOCK_FILTER: i32 = 44;
 pub const SO_COOKIE: i32 = 57;
 pub const SO_PEERGROUPS: i32 = 59;
 pub const SO_PASSPIDFD: i32 = 76;
@@ -573,14 +576,63 @@ fn prio_allowed(val: i32) -> bool {
     (0..=6).contains(&val) || cap(crate::task::CAP_NET_RAW) || cap(crate::task::CAP_NET_ADMIN)
 }
 
+/// Families whose receive path currently enforces `Sock.filter` (Phase 3 NW
+/// extends classic socket filters to TCP/UDP/raw/ping/unix).
+fn filter_supported(family: u16) -> Result<(), KernelError> {
+    if family == AF_PACKET || family == AF_NETLINK {
+        Ok(())
+    } else {
+        Err(KernelError::NoProtocolOption)
+    }
+}
+
 /// setsockopt(SOL_SOCKET)
 pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), KernelError> {
     let sk = s.sk();
     if opt == SO_BINDTODEVICE {
         return bindtodevice(sk, v);
     }
+    if opt == SO_ATTACH_FILTER {
+        filter_supported(sk.family)?;
+        let locked = sk.flag(sf::FILTER_LOCKED);
+        let f = try_arc(crate::net::filter::read_fprog(v, locked)?)?;
+        let old = {
+            let mut slot = sk.filter.write();
+            if sk.flag(sf::FILTER_LOCKED) {
+                drop(slot);
+                drop(f);
+                return Err(KernelError::NotPermitted);
+            }
+            slot.replace(f)
+        };
+        drop(old);
+        return Ok(());
+    }
+    if opt == SO_DETACH_FILTER {
+        filter_supported(sk.family)?;
+        let _ = v.int()?;
+        let old = {
+            let mut slot = sk.filter.write();
+            if sk.flag(sf::FILTER_LOCKED) {
+                return Err(KernelError::NotPermitted);
+            }
+            slot.take()
+        };
+        if old.is_none() {
+            return Err(KernelError::NotFound);
+        }
+        drop(old);
+        return Ok(());
+    }
     let val = v.int()?;
     match opt {
+        SO_LOCK_FILTER => {
+            filter_supported(sk.family)?;
+            if val == 0 && sk.flag(sf::FILTER_LOCKED) {
+                return Err(KernelError::NotPermitted);
+            }
+            sk.set_flag(sf::FILTER_LOCKED, val != 0);
+        }
         SO_DEBUG => {
             if val != 0 && !cap(crate::task::CAP_NET_ADMIN) {
                 return Err(KernelError::PermissionDenied);
@@ -742,6 +794,10 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
         // Linux sock_getsockopt: only with a set_peek_off
         SO_PEEK_OFF if s.has_set_peek_off() => int(sk.peek_off.load(Ordering::Relaxed)),
         SO_PEEK_OFF => Err(KernelError::OperationNotSupported),
+        SO_LOCK_FILTER => {
+            filter_supported(sk.family)?;
+            int(i32::from(sk.flag(sf::FILTER_LOCKED)))
+        }
         SO_COOKIE => Ok(OptOut::Bytes(
             sk.ino.load(Ordering::Acquire).to_ne_bytes().to_vec(),
         )),

@@ -58,7 +58,10 @@ pub fn total_forks() -> u64 {
     TOTAL_FORKS.load(Ordering::Relaxed)
 }
 
-/// `/proc/sys/kernel/{pid_max,cap_last_cap,ngroups_max}` sysctls
+/// `/proc/sys/kernel/threads-max` (Linux kernel/fork.c max_threads)
+static THREADS_MAX: AtomicU32 = AtomicU32::new(32_768);
+
+/// `/proc/sys/kernel/{pid_max,cap_last_cap,ngroups_max,threads-max}` sysctls
 pub static PID_CTLS: &[crate::sysctl::Ctl] = &[
     crate::sysctl::Ctl {
         path: "kernel/pid_max",
@@ -83,6 +86,17 @@ pub static PID_CTLS: &[crate::sysctl::Ctl] = &[
         mode: 0o444,
         show: || alloc::vec![crate::task::NGROUPS_MAX as i64],
         store: |_| Err(KernelError::PermissionDenied),
+        text: None,
+    },
+    crate::sysctl::Ctl {
+        path: "kernel/threads-max",
+        mode: 0o644,
+        show: || alloc::vec![i64::from(THREADS_MAX.load(Ordering::Relaxed))],
+        store: |v| {
+            crate::sysctl::range(v[0], 20, 0x3fff_ffff)?;
+            THREADS_MAX.store(v[0] as u32, Ordering::Relaxed);
+            Ok(())
+        },
         text: None,
     },
 ];

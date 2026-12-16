@@ -30,6 +30,8 @@ pub fn run_tests() {
     test_netns_global();
     test_perm_call();
     test_unregister_timeout();
+    test_kernel_uts_and_fs();
+    test_proc_pid_userns_comm();
 }
 
 /// Read a NUL-terminated path into `buf`; returns the length or -errno
@@ -496,6 +498,151 @@ fn test_perm_call() {
         }
         if sys_pwrite64(w as i32, b"6".as_ptr(), 1, 0) != EPERM {
             return 14;
+        }
+        0
+    });
+}
+
+/// /proc/sys/kernel/{hostname,domainname,osrelease,ostype,threads-max,
+/// random/boot_id} and /proc/sys/fs/file-max
+fn test_kernel_uts_and_fs() {
+    use hk_syscall::CLONE_NEWUTS;
+    in_child(b"SYSCTL_KERNEL_UTS", || {
+        let mut buf = [0u8; 128];
+        for path in [
+            b"/proc/sys/kernel/hostname\0".as_slice(),
+            b"/proc/sys/kernel/domainname\0".as_slice(),
+            b"/proc/sys/kernel/osrelease\0".as_slice(),
+            b"/proc/sys/kernel/ostype\0".as_slice(),
+            b"/proc/sys/kernel/threads-max\0".as_slice(),
+            b"/proc/sys/fs/file-max\0".as_slice(),
+        ] {
+            if read_file(path, &mut buf) <= 1 {
+                return 10;
+            }
+        }
+        if !reads(b"/proc/sys/kernel/ostype\0", b"Linux\n") {
+            return 11;
+        }
+        // boot_id: 36-char UUID + '\n', stable across reads
+        let mut b1 = [0u8; 64];
+        let mut b2 = [0u8; 64];
+        let n1 = read_file(b"/proc/sys/kernel/random/boot_id\0", &mut b1);
+        let n2 = read_file(b"/proc/sys/kernel/random/boot_id\0", &mut b2);
+        if n1 != 37 || n2 != 37 || b1[..37] != b2[..37] {
+            return 12;
+        }
+        if b1[8] != b'-' || b1[13] != b'-' || b1[18] != b'-' || b1[23] != b'-' || b1[36] != b'\n' {
+            return 13;
+        }
+        // Write domainname inside a private UTS namespace
+        if sys_unshare(CLONE_NEWUTS) != 0 {
+            return 14;
+        }
+        if write_file(b"/proc/sys/kernel/domainname\0", b"hktest.local\n") <= 0 {
+            return 15;
+        }
+        if !reads(b"/proc/sys/kernel/domainname\0", b"hktest.local\n") {
+            return 16;
+        }
+        // fs.file-max accepts values below 1024 (Linux SYSCTL_LONG_ZERO); restore after.
+        let mut orig_fmax = [0u8; 64];
+        let fn_len = read_file(b"/proc/sys/fs/file-max\0", &mut orig_fmax);
+        if fn_len <= 1 {
+            return 17;
+        }
+        if write_file(b"/proc/sys/fs/file-max\0", b"512\n") <= 0 {
+            return 18;
+        }
+        let ok_512 = reads(b"/proc/sys/fs/file-max\0", b"512\n");
+        let _ = write_file(b"/proc/sys/fs/file-max\0", &orig_fmax[..fn_len as usize]);
+        if !ok_512 {
+            return 19;
+        }
+        0
+    });
+}
+
+/// /proc/self/{comm,uid_map,gid_map,setgroups}
+fn test_proc_pid_userns_comm() {
+    use hk_syscall::CLONE_NEWUSER;
+    in_child(b"PROC_PID_USERNS_COMM", || {
+        // 1. /proc/self/comm read + write roundtrip
+        let mut buf = [0u8; 64];
+        if read_file(b"/proc/self/comm\0", &mut buf) <= 1 {
+            return 10;
+        }
+        if write_file(b"/proc/self/comm\0", b"hk_comm_test") <= 0 {
+            return 11;
+        }
+        if !reads(b"/proc/self/comm\0", b"hk_comm_test\n") {
+            return 12;
+        }
+        // 2. init_user_ns maps and setgroups
+        if read_file(b"/proc/self/uid_map\0", &mut buf) <= 0
+            || read_file(b"/proc/self/gid_map\0", &mut buf) <= 0
+            || !reads(b"/proc/self/setgroups\0", b"allow\n")
+        {
+            return 13;
+        }
+        // 3. New user namespace: deny setgroups, write uid_map + gid_map once
+        if sys_unshare(CLONE_NEWUSER) != 0 {
+            return 14;
+        }
+        if write_file(b"/proc/self/setgroups\0", b"deny\n") <= 0 {
+            return 15;
+        }
+        if !reads(b"/proc/self/setgroups\0", b"deny\n") {
+            return 16;
+        }
+        if write_file(b"/proc/self/setgroups\0", b"allow\n") != EPERM {
+            return 17;
+        }
+        if write_file(b"/proc/self/uid_map\0", b"0 0 1\n") <= 0 {
+            return 18;
+        }
+        if write_file(b"/proc/self/gid_map\0", b"0 0 1\n") <= 0 {
+            return 19;
+        }
+        // Writing uid_map a second time must fail with EPERM
+        if write_file(b"/proc/self/uid_map\0", b"0 0 1\n") != EPERM {
+            return 20;
+        }
+        if !reads(
+            b"/proc/self/uid_map\0",
+            b"         0          0          1\n",
+        ) {
+            return 21;
+        }
+        // 4. Nested user namespace: parent maps 0->1000, child maps 0->0
+        //    (parent ID 0 => kernel UID 1000), unmapped parent ID 5 fails EPERM.
+        let nested = sys_fork();
+        if nested == 0 {
+            if sys_unshare(CLONE_NEWUSER) != 0 {
+                sys_exit(30);
+            }
+            if write_file(b"/proc/self/setgroups\0", b"deny\n") <= 0 {
+                sys_exit(31);
+            }
+            // In parent ns (which mapped 0->0 only), parent ID 5 is unmapped -> EPERM.
+            if write_file(b"/proc/self/uid_map\0", b"0 5 1\n") != EPERM {
+                sys_exit(32);
+            }
+            if write_file(b"/proc/self/uid_map\0", b"0 0 1\n") <= 0 {
+                sys_exit(33);
+            }
+            if !reads(
+                b"/proc/self/uid_map\0",
+                b"         0          0          1\n",
+            ) {
+                sys_exit(34);
+            }
+            sys_exit(0);
+        }
+        let mut nst = 0;
+        sys_wait4(nested, &mut nst, 0, 0);
+        if nst != 0 {
+            return 22;
         }
         0
     });

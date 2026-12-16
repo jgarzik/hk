@@ -27,11 +27,11 @@ use crate::fs::File;
 use crate::fs::KernelError;
 use crate::fs::dac::{MAY_EXEC, permission_as};
 use crate::fs::dentry::{Dentry, DentryRef, LookupBits, d_invalidate};
-use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW};
 use crate::fs::fsstruct::FsStruct;
 use crate::fs::inode::{Inode, InodeMode, InodeRef, Link, Uid};
 use crate::fs::mount::{
-    MOUNT_LOCK, MountRef, choose_mountpoint, follow_mount, is_path_reachable, path_connected,
+    MOUNT_LOCK, MountRef, choose_mountpoint, follow_mount_one, is_path_reachable, path_connected,
 };
 use crate::fs::path_ref::Path;
 use crate::fs::syscall::PATH_MAX;
@@ -81,6 +81,12 @@ pub struct LookupFlags {
     /// way (Linux path_parentat: link_path_walk's LOOKUP_PARENT
     /// throughout, the last name not walked)
     pub parent: bool,
+    /// Do not trigger automounts on the final component (Linux AT_NO_AUTOMOUNT
+    /// / !LOOKUP_AUTOMOUNT).
+    pub no_automount: bool,
+    /// Cross overmounts on the final path component even when it is "." or "/"
+    /// (Linux `LOOKUP_MOUNTPOINT` -> `handle_lookup_down`, used by `umount2`).
+    pub mountpoint: bool,
 }
 
 impl LookupFlags {
@@ -106,6 +112,7 @@ impl LookupFlags {
     pub fn at(at: i32) -> Self {
         Self {
             follow: at & AT_SYMLINK_NOFOLLOW == 0,
+            no_automount: at & AT_NO_AUTOMOUNT != 0,
             ..Self::open()
         }
     }
@@ -307,7 +314,7 @@ pub fn lookup_one(
     let d = match lookup_dcache(parent, &dir, name, flags)? {
         Some(d) => d,
         None if dir.is_dead() => return Err(KernelError::NotFound),
-        None => d_alloc_lookup(parent, &dir, name)?,
+        None => d_alloc_lookup(parent, &dir, name, false)?,
     };
     positive(d)
 }
@@ -336,8 +343,13 @@ fn positive(d: DentryRef) -> Result<DentryRef, KernelError> {
 /// (`InodeOps::lookup_neg`: vfat, kernfs, cgroupfs; one killed at its
 /// last put, as ramfs's always_delete_dentry, is gone at once), else
 /// none (procfs: ENOENT)
-fn d_alloc_lookup(parent: &DentryRef, dir: &Inode, name: &[u8]) -> Result<DentryRef, KernelError> {
-    let found = dir.i_op().lookup_neg(dir, name)?;
+fn d_alloc_lookup(
+    parent: &DentryRef,
+    dir: &Inode,
+    name: &[u8],
+    may_automount: bool,
+) -> Result<DentryRef, KernelError> {
+    let found = dir.i_op().lookup_for_walk(dir, name, may_automount)?;
     // Stamped before it is hashed (Linux vfat_d_version_set,
     // kernfs_set_rev before d_splice_alias)
     let d = Dentry::prealloc(parent, name)?;
@@ -415,7 +427,7 @@ fn __lookup_slow(
     }
     match lookup_dcache(parent, dir, name, flags)? {
         Some(d) => Ok(d),
-        None => d_alloc_lookup(parent, dir, name),
+        None => d_alloc_lookup(parent, dir, name, true),
     }
 }
 
@@ -571,17 +583,31 @@ fn may_lookup(c: &Cred, dir: &Dentry) -> Result<InodeRef, KernelError> {
     Ok(inode)
 }
 
-/// What is mounted on `p` (Linux handle_mounts): crossed, or EXDEV for
-/// a no-xdev walk
-fn step_mounts(p: Path, f: LookupFlags) -> Result<Path, KernelError> {
-    if !f.no_xdev {
-        return Ok(follow_mount(p));
-    }
-    let q = follow_mount(p.clone());
-    if q.same(&p) {
-        Ok(q)
-    } else {
-        Err(KernelError::CrossDevice)
+/// What is mounted on `p` (Linux `handle_mounts` / `__traverse_mounts`):
+/// in each iteration, check `no_xdev`, run `d_manage` (autofs triggers /
+/// transit checks; `-EISDIR` stops traversal cleanly), then cross a single
+/// mount layer via `follow_mount_one` (`lookup_mnt`) so stacked managed
+/// dentries each run `d_manage` in order. `last` is true for the walk's
+/// final component (where `f.no_automount` suppresses automount triggers).
+fn step_mounts(mut p: Path, f: LookupFlags, last: bool) -> Result<Path, KernelError> {
+    let allow_automount = !last || !f.no_automount;
+    loop {
+        if p.dentry.is_managed()
+            && let Some(manage) = p.dentry.d_op_manage()
+        {
+            match manage(&p, allow_automount, f.no_xdev) {
+                Ok(()) => {}
+                Err(KernelError::IsDirectory) => return Ok(p),
+                Err(e) => return Err(e),
+            }
+        }
+        let Some(next) = follow_mount_one(&p) else {
+            return Ok(p);
+        };
+        if f.no_xdev {
+            return Err(KernelError::CrossDevice);
+        }
+        p = next;
     }
 }
 
@@ -967,7 +993,7 @@ impl<'a> Nd<'a> {
         // (Linux ->lookup's NULL)
         let d = match lookup_dcache(parent, dir, name, bits)? {
             Some(d) => Some(d),
-            None => match d_alloc_lookup(parent, dir, name) {
+            None => match d_alloc_lookup(parent, dir, name, !create) {
                 Err(KernelError::NotFound) => None,
                 r => Some(r?),
             },
@@ -1006,9 +1032,13 @@ impl<'a> Nd<'a> {
         }
     }
 
-    /// The end of a walk: LOOKUP_DIRECTORY's check (Linux
-    /// path_lookupat: ENOTDIR)
-    fn finish(&self, p: Path, f: LookupFlags) -> Result<Path, KernelError> {
+    /// The end of a walk (Linux `path_lookupat` after the component loop):
+    /// `LOOKUP_MOUNTPOINT` (`handle_lookup_down`) crosses overmounts even on
+    /// `.` or `/`, then `LOOKUP_DIRECTORY` checks ENOTDIR.
+    fn finish(&self, mut p: Path, f: LookupFlags) -> Result<Path, KernelError> {
+        if f.mountpoint {
+            p = step_mounts(p, f, true)?;
+        }
         if f.directory && p.get_inode().is_some_and(|n| !n.mode().is_dir()) {
             return Err(KernelError::NotDirectory);
         }
@@ -1025,7 +1055,7 @@ impl<'a> Nd<'a> {
         last: bool,
         w: &mut RefWalk<'_, '_>,
     ) -> Result<Path, KernelError> {
-        let child = step_mounts(Path::new(cur.mnt.clone(), d), w.f)?;
+        let child = step_mounts(Path::new(cur.mnt.clone(), d), w.f, last)?;
         if (!last || w.f.follow) && child.get_inode().is_some_and(|n| n.mode().is_symlink()) {
             return self.pick_link(cur, child, last, w);
         }
@@ -1070,10 +1100,10 @@ impl<'a> Nd<'a> {
             To::Step {
                 cur,
                 child,
+                last,
                 dots: true,
-                ..
             } => {
-                let p = step_mounts(Path::new(cur.mnt.clone(), child), w.f)?;
+                let p = step_mounts(Path::new(cur.mnt.clone(), child), w.f, last)?;
                 self.recheck()?;
                 p
             }
@@ -1259,7 +1289,7 @@ fn follow_dotdot(p: Path, root: &Path, f: LookupFlags) -> Result<Path, KernelErr
         if f.beneath {
             Err(KernelError::CrossDevice)
         } else {
-            step_mounts(p, f)
+            step_mounts(p, f, false)
         }
     };
     if p.same(root) {
@@ -1280,7 +1310,7 @@ fn follow_dotdot(p: Path, root: &Path, f: LookupFlags) -> Result<Path, KernelErr
     if !path_connected(&p.mnt, &parent, &crate::sync::rcu::read_lock()) {
         return Err(KernelError::NotFound);
     }
-    step_mounts(Path::new(p.mnt.clone(), parent), f)
+    step_mounts(Path::new(p.mnt.clone(), parent), f, false)
 }
 
 /// Create the entry `p` names (Linux filename_create +

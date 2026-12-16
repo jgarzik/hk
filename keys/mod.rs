@@ -215,7 +215,7 @@ pub(crate) fn remove_entry(serial: KeySerial, at: *const Key) {
 }
 
 /// The first registered live key with a serial of `from` or above
-fn next_key(from: KeySerial) -> Option<Arc<Key>> {
+pub(super) fn next_key(from: KeySerial) -> Option<Arc<Key>> {
     let db = KEY_DATABASE.read();
     db.range_from(&from)
         .find_map(|(_, e)| e.registered.then(|| e.key.upgrade()).flatten())

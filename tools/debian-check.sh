@@ -4,7 +4,7 @@
 # Cached by input hash under
 # DEBIAN_CHECK_CACHE_DIR (default ~/.cache/hk-debian-check).
 #
-# Usage: tools/debian-check.sh <x86_64|aarch64> [--target l0|l0b|l1|l2|l3|l4|l5|l6]
+# Usage: tools/debian-check.sh <x86_64|aarch64> [--target l0|l0b|l1|l2|l3|l4|l5|l6|l7]
 # Env:   DEBIAN_NOCACHE=1  Force rerun even when cached
 #        DEBIAN_MEM        Guest RAM (default: 1536M)
 
@@ -17,7 +17,7 @@ unset DEBIAN_RUN_DIR DEBIAN_BASE_CPIO
 
 ARCH=${1:-$(uname -m)}
 shift || true
-TARGET=l6
+TARGET=l7
 while [ $# -gt 0 ]; do
     case "$1" in
         --target) TARGET=$2; shift 2 ;;
@@ -26,7 +26,7 @@ while [ $# -gt 0 ]; do
 done
 
 case "$TARGET" in
-    l0|l0b|l1|l2|l3|l4|l5|l6) ;;
+    l0|l0b|l1|l2|l3|l4|l5|l6|l7) ;;
     *) echo "debian-check: unknown target $TARGET" >&2; exit 1 ;;
 esac
 
@@ -54,6 +54,11 @@ esac
 
 # Ensure rootfs exists so its hash is included in the lane cache key
 "$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
+SD_ROOT_HASH=none
+if [ "$TARGET" = l7 ]; then
+    "$TOP/tools/debian-systemd-disk.sh" "$ARCH" >/dev/null
+    SD_ROOT_HASH=$(sha256sum < "$TOP/target/debian/debian-systemd-$ARCH.cpio")
+fi
 # Fresh images are built once per lane. All boots use that same image.
 NOCACHE=${DEBIAN_NOCACHE:-0}
 export DEBIAN_NOCACHE=0
@@ -61,7 +66,7 @@ ROOT_HASH=$(sha256sum < "$TOP/target/debian/debian-$ARCH.cpio")
 REFERENCE=$("$TOP/tools/debian-boot.sh" --kernel linux --arch "$ARCH" --mode reference)
 CACHE_DIR=${DEBIAN_CHECK_CACHE_DIR:-$HOME/.cache/hk-debian-check}
 KEY=$( (
-    printf 'v1\n%s\n%s\n%s\n%s\n' "$ARCH" "$TARGET" "$ROOT_HASH" "${DEBIAN_MEM:-1536M}"
+    printf 'v1\n%s\n%s\n%s\n%s\n%s\n' "$ARCH" "$TARGET" "$ROOT_HASH" "$SD_ROOT_HASH" "${DEBIAN_MEM:-1536M}"
     echo "$(uname -m) $(test -w /dev/kvm && echo kvm || echo tcg) ${TIMEOUT:-default}"
     echo "$REFERENCE ${NIC:-virtio} ${QEMU_SMP:-4} ${NO_KVM:-0} ${QEMU_NET_EXTRA:-}"
     "qemu-system-$ARCH" --version
@@ -70,6 +75,8 @@ KEY=$( (
         "$TOP/tools/debian-disk.sh" "$TOP/tools/busybox-root.sh" \
         "$TOP/tools/debian-size-test.sh" "$TOP/tools/debian-guest-test.sh" \
         "$TOP/tools/debian-login-test.py" "$TOP/tools/debian-net-test.py" \
+        "$TOP/tools/debian-systemd-root.sh" "$TOP/tools/debian-systemd-disk.sh" \
+        "$TOP/tools/debian-systemd-test.sh" "$TOP/tools/debian-systemd-login-test.py" \
         "$TOP/tools/netpeer/http.py" \
         "$TOP/tools/debian-diff.py" "$TOP/tools/debian-ledger.py" "$TOP/tools/debian-manifest.py"
 ) | sha256sum | cut -c1-32 )
@@ -126,7 +133,7 @@ if [ "$TARGET" != l1 ]; then
     fi
 fi
 
-if [[ "$TARGET" =~ ^l[3456]$ ]]; then
+if [[ "$TARGET" =~ ^l[34567]$ ]]; then
     LOGIN_LOG="$TOP/target/debian/serial-hk-$ARCH-login.log"
     LEDGER_LOGIN="$TOP/target/debian/ledger-$ARCH-login.txt"
     if python3 "$TOP/tools/debian-login-test.py" --arch "$ARCH" --log "$LOGIN_LOG"; then
@@ -145,7 +152,7 @@ if [[ "$TARGET" =~ ^l[3456]$ ]]; then
     fi
 fi
 
-if [[ "$TARGET" =~ ^l[456]$ ]]; then
+if [[ "$TARGET" =~ ^l[4567]$ ]]; then
     NET_LOG="$TOP/target/debian/serial-hk-$ARCH-net.log"
     LEDGER_NET="$TOP/target/debian/ledger-$ARCH-net.txt"
     if python3 "$TOP/tools/debian-net-test.py" --arch "$ARCH" --log "$NET_LOG"; then
@@ -164,7 +171,7 @@ if [[ "$TARGET" =~ ^l[456]$ ]]; then
     fi
 fi
 
-if [[ "$TARGET" =~ ^l[56]$ ]]; then
+if [[ "$TARGET" =~ ^l[567]$ ]]; then
     FULL_LOG="$TOP/target/debian/serial-hk-$ARCH-full.log"
     LEDGER_FULL="$TOP/target/debian/ledger-$ARCH-full.txt"
     LINUX_LOG="$TOP/target/debian/serial-linux-$ARCH-full.log"
@@ -185,7 +192,7 @@ if [[ "$TARGET" =~ ^l[56]$ ]]; then
     fi
 fi
 
-if [ "$TARGET" = l6 ]; then
+if [[ "$TARGET" =~ ^l[67]$ ]]; then
     # L6 (DEB_DISK): ext4 root on virtio-blk via standard initramfs + switch_root:
     #   1. root=PARTUUID=... ro (Linux vs hk)
     #   2. root=/dev/vda1 ro (hk vs Linux disk-ro baseline)
@@ -228,6 +235,32 @@ if [ "$TARGET" = l6 ]; then
         echo "L6 DEB_DISK ($ARCH): FAIL ($LINUX_RW_LOG, $HK_RW_LOG, $LEDGER_DISK)" >&2
         exit 1
     fi
+fi
+
+if [ "$TARGET" = l7 ]; then
+    # L7 (DEB_SYSTEMD): Debian trixie with systemd as PID 1 on 768 MiB GPT disk
+    # (vfat ESP + swap + ext4 root), udev, dbus, systemd-networkd DHCP, autofs4
+    # automount, cgroup2, clean poweroff + host e2fsck -fn, and interactive
+    # serial-getty login test under systemd.
+    LINUX_SD_LOG="$TOP/target/debian/serial-linux-$ARCH-systemd.log"
+    HK_SD_LOG="$TOP/target/debian/serial-hk-$ARCH-systemd.log"
+    HK_SD_LOGIN_LOG="$TOP/target/debian/serial-hk-$ARCH-systemd-login.log"
+
+    if ! "$TOP/tools/debian-boot.sh" --kernel linux --arch "$ARCH" --mode systemd ||
+        ! python3 "$TOP/tools/debian-diff.py" --reference --systemd "$LINUX_SD_LOG"; then
+        echo "L7 DEB_SYSTEMD ($ARCH): reference boot failed ($LINUX_SD_LOG)" >&2
+        exit 1
+    fi
+    if ! "$TOP/tools/debian-boot.sh" --kernel hk --arch "$ARCH" --mode systemd --fsck-after ||
+        ! python3 "$TOP/tools/debian-diff.py" --systemd "$LINUX_SD_LOG" "$HK_SD_LOG"; then
+        echo "L7 DEB_SYSTEMD ($ARCH): hk systemd boot failed ($LINUX_SD_LOG, $HK_SD_LOG)" >&2
+        exit 1
+    fi
+    if ! python3 "$TOP/tools/debian-systemd-login-test.py" --arch "$ARCH" --log "$HK_SD_LOGIN_LOG"; then
+        echo "L7 DEB_SYSTEMD ($ARCH): hk systemd login failed ($HK_SD_LOGIN_LOG)" >&2
+        exit 1
+    fi
+    echo "L7 DEB_SYSTEMD ($ARCH): PASS"
 fi
 
 mkdir -p "$CACHE_DIR"

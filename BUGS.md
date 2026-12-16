@@ -1281,3 +1281,31 @@ the ACPI PM timer, which hk lacks.
 adjtimex keeps and reports the NTP frequency (ADJ_FREQUENCY) and the
 tick, but neither changes how fast the clock runs (Linux
 ntp_update_frequency).
+
+## Phase 2 (SD — systemd) neighbouring gaps
+
+Non-fatal gaps observed during Debian L7 (`DEB_SYSTEMD`) bring-up that
+systemd degrades around cleanly:
+
+- **`MOUNT_ATTR_IDMAP` (`fs/mount_api.rs`)**: `mount_setattr` rejects
+  `MOUNT_ATTR_IDMAP` (`EOPNOTSUPP` in `attr_set`, `EINVAL` in `attr_clr`);
+  ID-mapped mounts (`userns_fd` UID/GID translation in VFS) are not
+  implemented.
+- **`cgroupfs` extended attributes and `cgroup.threads` (`cgroup/cgroupfs.rs`)**:
+  systemd attempts `setxattr("trusted.invocation_id", ...)` and
+  `user.*` xattrs on cgroup2 directories (`EOPNOTSUPP`) and probes
+  `cgroup.threads` / `cgroup.type` (`ENOENT`).
+- **`prctl(PR_SET_MM)` (`task/prctl.rs`)**: `PR_SET_MM` (cmd 35) returns
+  `EINVAL`; systemd uses it only to update process titles for worker
+  helpers (`(sd-umount)`, `(sd-remount)`, `(sd-sync)`).
+- **`AF_INET6` and `NETLINK_AUDIT` (`net/`)**: `AF_INET6` is unimplemented
+  (systemd-networkd cleanly brings up IPv4 DHCP when `/proc/net/if_inet6`
+  is absent); `NETLINK_AUDIT` returns `EPROTONOSUPPORT` (systemd logs to
+  journald directly).
+- **`autofs4` idle expiry (`fs/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
+  `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
+  time-based idle-timeout expiry returns `EAGAIN` (nothing expired).
+- **Classic socket filters outside `AF_PACKET` and `AF_NETLINK` (`net/socket.rs`)**:
+  `SO_ATTACH_FILTER`, `SO_DETACH_FILTER`, and `SO_LOCK_FILTER` currently
+  return `ENOPROTOOPT` on TCP/UDP/raw/ping/unix sockets until Phase 3
+  (`NW`) wires `Sock.filter` into their receive paths.

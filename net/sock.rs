@@ -18,6 +18,7 @@
 //! or not).
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::io::fasync::{FasyncList, POLL_ERR, POLL_IN, POLL_OUT, kill_fasync};
@@ -67,6 +68,8 @@ pub mod sf {
     pub const PASSPIDFD: u32 = 1 << 16;
     /// SO_SNDBUF was set (Linux SOCK_SNDBUF_LOCK in sk_userlocks)
     pub const SNDBUF_LOCK: u32 = 1 << 17;
+    /// SO_LOCK_FILTER (Linux SOCK_FILTER_LOCKED)
+    pub const FILTER_LOCKED: u32 = 1 << 18;
 }
 
 /// sock_extended_err origins (SO_EE_ORIGIN_*)
@@ -177,6 +180,10 @@ pub struct Sock {
     /// SO_PEEK_OFF: where the next MSG_PEEK reads from, -1 when off
     /// (Linux sk_peek_off; READ_ONCE/WRITE_ONCE, no lock)
     pub peek_off: AtomicI32,
+    /// Classic BPF socket filter (Linux sk->sk_filter, SO_ATTACH_FILTER).
+    /// Spin RwLock leaf: readers clone the `Arc` and drop the guard before
+    /// executing the filter; writers drop the replaced `Arc` after unlock.
+    pub filter: crate::sync::spin::RwLock<Option<Arc<crate::net::filter::Filter>>>,
 }
 
 /// `Sock.inuse`: not counted yet, counted, counted no more (for good)
@@ -261,6 +268,7 @@ impl Sock {
             wq_flags: AtomicU32::new(0),
             inuse: AtomicU8::new(INUSE_NOT_YET),
             peek_off: AtomicI32::new(-1),
+            filter: crate::sync::spin::RwLock::new(None),
         }
     }
 

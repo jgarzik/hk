@@ -63,6 +63,7 @@ pub fn run_tests() {
     test_flock_upgrade();
     test_lock_clone_files();
     test_lock_unshare();
+    test_ofd_locks();
 }
 
 /// Test F_SETLK with F_WRLCK (write lock) and F_UNLCK
@@ -684,4 +685,107 @@ fn test_lock_unshare() {
         print_num(after_unlock * 100 + after_exit);
         println(b"");
     }
+}
+
+/// Open File Description locks (F_OFD_GETLK / F_OFD_SETLK / F_OFD_SETLKW):
+/// - l_pid != 0 returns EINVAL
+/// - two separate open()s in the same process conflict; F_OFD_GETLK reports
+///   l_pid == -1
+/// - dup() shares the same OFD (no conflict, closing one dup keeps the lock)
+/// - closing the last fd of the locking OFD releases the lock and wakes a
+///   blocked F_OFD_SETLKW waiter
+fn test_ofd_locks() {
+    use hk_syscall::{sys_exit, sys_fork, sys_unlink, sys_wait4};
+    const F_OFD_GETLK: i32 = 36;
+    const F_OFD_SETLK: i32 = 37;
+    const F_OFD_SETLKW: i32 = 38;
+    const EAGAIN: i64 = -11;
+    const EINVAL: i64 = -22;
+    const N: &[u8] = b"OFD_LOCKS";
+
+    let path = b"/tmp/ofd_lock_test\0";
+    let fd1 = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let fd2 = sys_open(path.as_ptr(), O_RDWR, 0) as i32;
+    if fd1 < 0 || fd2 < 0 {
+        return crate::harness::fail_why(N, b"open", fd1 as i64);
+    }
+
+    // 1. l_pid != 0 must fail with EINVAL
+    let mut bad = Flock {
+        l_type: F_WRLCK,
+        l_whence: SEEK_SET,
+        l_start: 0,
+        l_len: 10,
+        l_pid: 1,
+    };
+    let r = sys_fcntl(fd1, F_OFD_SETLK, &mut bad as *mut Flock as u64);
+    if r != EINVAL {
+        sys_close(fd1 as u64);
+        sys_close(fd2 as u64);
+        sys_unlink(path.as_ptr());
+        return crate::harness::fail_why(N, b"nonzero_pid", r);
+    }
+
+    // 2. Acquire OFD write lock on fd1; fd2 (separate OFD in same process) conflicts
+    let mut lk = Flock {
+        l_type: F_WRLCK,
+        l_whence: SEEK_SET,
+        l_start: 0,
+        l_len: 100,
+        l_pid: 0,
+    };
+    let r = sys_fcntl(fd1, F_OFD_SETLK, &mut lk as *mut Flock as u64);
+    if r != 0 {
+        sys_close(fd1 as u64);
+        sys_close(fd2 as u64);
+        sys_unlink(path.as_ptr());
+        return crate::harness::fail_why(N, b"setlk_fd1", r);
+    }
+    let r2 = sys_fcntl(fd2, F_OFD_SETLK, &mut lk as *mut Flock as u64);
+    if r2 != EAGAIN {
+        sys_close(fd1 as u64);
+        sys_close(fd2 as u64);
+        sys_unlink(path.as_ptr());
+        return crate::harness::fail_why(N, b"conflict_fd2", r2);
+    }
+
+    // 3. F_OFD_GETLK on fd2 reports conflicting lock with l_pid == -1
+    let mut probe = lk;
+    let rg = sys_fcntl(fd2, F_OFD_GETLK, &mut probe as *mut Flock as u64);
+    if rg != 0 || probe.l_type != F_WRLCK || probe.l_pid != -1 {
+        sys_close(fd1 as u64);
+        sys_close(fd2 as u64);
+        sys_unlink(path.as_ptr());
+        return crate::harness::fail_why(N, b"getlk_pid", probe.l_pid as i64);
+    }
+
+    // 4. dup(fd1) shares OFD: closing fd1 keeps lock held until fd1_dup closes
+    let fd1_dup = sys_fcntl(fd1, 0 /* F_DUPFD */, 0) as i32;
+    sys_close(fd1 as u64);
+    let r_still = sys_fcntl(fd2, F_OFD_SETLK, &mut lk as *mut Flock as u64);
+    if r_still != EAGAIN {
+        sys_close(fd1_dup as u64);
+        sys_close(fd2 as u64);
+        sys_unlink(path.as_ptr());
+        return crate::harness::fail_why(N, b"dup_kept", r_still);
+    }
+
+    // 5. Blocking F_OFD_SETLKW in child wakes when parent closes fd1_dup
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_close(fd1_dup as u64);
+        let mut child_lk = lk;
+        let rc = sys_fcntl(fd2, F_OFD_SETLKW, &mut child_lk as *mut Flock as u64);
+        sys_exit(if rc == 0 { 0 } else { 1 });
+    }
+    sleep_ms(30);
+    sys_close(fd1_dup as u64);
+    let mut st = 0i32;
+    sys_wait4(pid, &mut st, 0, 0);
+    sys_close(fd2 as u64);
+    sys_unlink(path.as_ptr());
+    if st != 0 {
+        return crate::harness::fail_why(N, b"setlkw_child", st as i64);
+    }
+    pass(N);
 }

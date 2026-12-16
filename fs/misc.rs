@@ -331,28 +331,7 @@ fn new_mount(
     flags: u64,
     data: &[u8],
 ) -> Result<(), KernelError> {
-    let fs_type = match super::superblock::find_filesystem(fstype) {
-        Some(ft) => ft,
-        None => {
-            // Linux fs/filesystems.c get_fs_type: try autoloading `fs-<fstype>` via modprobe.
-            if !fstype.is_empty()
-                && fstype.len() <= 64
-                && fstype
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
-                let alias = alloc::format!("fs-{fstype}");
-                let _ = crate::module::request_module(&alias);
-            }
-            match super::superblock::find_filesystem(fstype) {
-                Some(ft) => ft,
-                None => {
-                    crate::trace::compat::fstype(fstype);
-                    return Err(KernelError::NoDevice);
-                }
-            }
-        }
-    };
+    let fs_type = super::mount_api::find_or_load_filesystem(fstype)?;
     if !mp
         .dentry
         .get_inode()
@@ -374,6 +353,7 @@ fn new_mount(
         sb_flags,
         source,
         data,
+        fd_file: None,
     };
     // s_umount released before the mount is made (Linux
     // do_new_mount_fc)
@@ -422,8 +402,12 @@ pub fn sys_umount2(target_ptr: UserPtr<u8>, flags: i32) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let target = crate::fs::namei::getname(target_ptr, false)?;
+    // Linux ksys_umount passes LOOKUP_MOUNTPOINT (plus LOOKUP_FOLLOW unless
+    // UMOUNT_NOFOLLOW) and never triggers automounts on the target.
     let lf = LookupFlags {
         follow: flags & UMOUNT_NOFOLLOW == 0,
+        no_automount: true,
+        mountpoint: true,
         ..LookupFlags::open()
     };
     let target = crate::fs::namei::path_lookup(crate::fs::namei::Start::Cwd, &target, lf)?;

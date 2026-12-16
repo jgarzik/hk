@@ -47,6 +47,8 @@ pub fn run_tests() {
     report_r(b"MOVE_MOUNT", move_mount());
     report_r(b"LAZY_UMOUNT", lazy_umount());
     report_r(b"PIVOT_ROOT_REAL", pivot_real());
+    report_r(b"PIVOT_ROOT_DOT_DOT", pivot_dot_dot());
+    report_r(b"STATX_MOUNT_ROOT", statx_mount_root());
     report_r(b"RAMFS_MOUNT_MODE", ramfs_mode());
     report_r(b"UMOUNT_BUSY_CWD", busy_cwd());
     report_r(b"UMOUNT_EXPIRE_BUSY", expire_busy());
@@ -732,6 +734,109 @@ fn pivot_child() -> i32 {
         return 8;
     }
     0
+}
+
+/// Linux/systemd pivot_root(".", ".") + umount2(".", MNT_DETACH) +
+/// mount(NULL, "/", NULL, MS_REC|MS_SHARED, NULL): verifies LOOKUP_MOUNTPOINT
+/// crosses the stacked old-root overmount at "." so umount2 detaches the old
+/// root rather than the new root.
+fn pivot_dot_dot() -> R {
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(pivot_dot_dot_child() as u64);
+    }
+    let mut ws = 0i32;
+    sys_wait4(pid, &mut ws, 0, 0);
+    check(b"child", ws == 0, (ws >> 8) as i64)
+}
+
+fn pivot_dot_dot_child() -> i32 {
+    const MS_REC: u64 = 1 << 14;
+    const MS_SHARED: u64 = 1 << 20;
+    if sys_unshare(CLONE_NEWNS) != 0 {
+        return 1;
+    }
+    sys_mkdir(b"/tmp/pdd\0".as_ptr(), 0o755);
+    if ramfs(b"/tmp/pdd\0") != 0 || sys_chdir(b"/tmp/pdd\0".as_ptr()) != 0 {
+        return 2;
+    }
+    if mv(b".\0", b"/\0") != 0 || sys_chroot(b".\0".as_ptr()) != 0 {
+        return 3;
+    }
+    sys_mkdir(b"/new\0".as_ptr(), 0o755);
+    if ramfs(b"/new\0") != 0 {
+        return 4;
+    }
+    touch(b"/new/pdd_marker\0");
+    if sys_chdir(b"/new\0".as_ptr()) != 0 {
+        return 5;
+    }
+    if sys_pivot_root(b".\0".as_ptr(), b".\0".as_ptr()) != 0 {
+        return 6;
+    }
+    if sys_umount2(b".\0".as_ptr(), 2 /* MNT_DETACH */) != 0 {
+        return 7;
+    }
+    // New root "/" must still be mounted (old root was detached, not new root)
+    if sys_mount(
+        core::ptr::null(),
+        b"/\0".as_ptr(),
+        core::ptr::null(),
+        MS_REC | MS_SHARED,
+        0,
+    ) != 0
+    {
+        return 8;
+    }
+    if dev(b"/pdd_marker\0").is_err() {
+        return 9;
+    }
+    0
+}
+
+/// statx(2) reports STATX_ATTR_MOUNT_ROOT in stx_attributes_mask and sets it
+/// in stx_attributes only on mount roots (Linux vfs_statx).
+fn statx_mount_root() -> R {
+    use hk_syscall::{AT_FDCWD, Statx, sys_statx};
+    const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
+    const STATX_BASIC_STATS: u32 = 0x07ff;
+    let d = b"/tmp/stx_mr\0";
+    let sub = b"/tmp/stx_mr/sub\0";
+    sys_mkdir(d.as_ptr(), 0o755);
+    if ramfs(d) != 0 {
+        sys_rmdir(d.as_ptr());
+        return Err((b"mount", -1));
+    }
+    sys_mkdir(sub.as_ptr(), 0o755);
+    let mut s_root = Statx::default();
+    let mut s_sub = Statx::default();
+    let r1 = sys_statx(AT_FDCWD, d.as_ptr(), 0, STATX_BASIC_STATS, &mut s_root);
+    let r2 = sys_statx(AT_FDCWD, sub.as_ptr(), 0, STATX_BASIC_STATS, &mut s_sub);
+    sys_rmdir(sub.as_ptr());
+    sys_umount2(d.as_ptr(), 0);
+    sys_rmdir(d.as_ptr());
+    check(b"statx root", r1 == 0, r1)?;
+    check(b"statx sub", r2 == 0, r2)?;
+    check(
+        b"root mask",
+        s_root.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT != 0,
+        s_root.stx_attributes_mask as i64,
+    )?;
+    check(
+        b"root attr",
+        s_root.stx_attributes & STATX_ATTR_MOUNT_ROOT != 0,
+        s_root.stx_attributes as i64,
+    )?;
+    check(
+        b"sub mask",
+        s_sub.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT != 0,
+        s_sub.stx_attributes_mask as i64,
+    )?;
+    check(
+        b"sub attr clear",
+        s_sub.stx_attributes & STATX_ATTR_MOUNT_ROOT == 0,
+        s_sub.stx_attributes as i64,
+    )
 }
 
 /// ramfs takes mode= for its root (Linux ramfs_parse_param) and

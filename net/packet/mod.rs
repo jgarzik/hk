@@ -56,11 +56,8 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::sync::spin::RwLock;
-
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
-use crate::net::filter::Filter;
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC};
 use crate::net::msg::{RecvMsg, SendMsg};
 use crate::net::skb::{NET_SKB_PAD, SkBuff};
@@ -92,8 +89,6 @@ mod pf {
     pub const AUXDATA: u32 = 1 << 0;
     pub const ORIGDEV: u32 = 1 << 1;
     pub const IGNORE_OUTGOING: u32 = 1 << 2;
-    /// SO_LOCK_FILTER
-    pub const FILTER_LOCKED: u32 = 1 << 3;
     /// The hook is registered: the tap delivers to the socket (Linux
     /// PACKET_SOCK_RUNNING; changed under `bind_lock`)
     pub const RUNNING: u32 = 1 << 4;
@@ -173,7 +168,6 @@ pub struct PacketSock {
     bind_lock: crate::sync::spin::Mutex<()>,
     flags: AtomicU32,
     rxq: rcv::PktQueue,
-    filter: RwLock<Option<Arc<Filter>>>,
     /// PACKET_STATISTICS since the last read (Linux po->stats,
     /// po->tp_drops)
     packets: AtomicU32,
@@ -241,7 +235,6 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
         bind_lock: crate::sync::spin::Mutex::new(()),
         flags: AtomicU32::new(0),
         rxq: rcv::PktQueue::default(),
-        filter: RwLock::new(None),
         packets: AtomicU32::new(0),
         drops: AtomicU32::new(0),
         freeze_q_cnt: AtomicU32::new(0),

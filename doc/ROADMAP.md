@@ -16,18 +16,13 @@ subsystem is a later phase.
 
 ## The Debian ladder
 
-Debian trixie built by mmdebstrap, sysvinit as PID 1, serial console,
-x86-64 and arm64 under QEMU (`1536M` RAM). The reference is the
-check-linux kernel. The gate compares the tmpfs workload against Linux on
-both architectures. Each remaining rung is one result the harness prints.
-
-| Rung | Name | Passes when |
-|------|------|-------------|
-| L7 | DEB_SYSTEMD | systemd reaches multi-user (doc/res/hk-systemd-prep.md) |
+Debian trixie built by mmdebstrap, serial console, x86-64 and arm64 under
+QEMU (`1536M` RAM). All rungs L0 through L7 (`DEB_SH`, `DEB_RCS`,
+`DEB_LOGIN`/`DEB_SU`, `DEB_NET`, `DEB_TESTS`, `DEB_DISK`, `DEB_SYSTEMD`)
+are gated on both architectures against the reference Linux kernel.
 
 | # | Phase | Why here |
 |---|-------|----------|
-| 2 | SD — systemd | L7 |
 | 3 | NW — network sweep close-out | bugs first among the rest |
 | 4 | Y — tty and console core | prerequisite of VT (7) |
 | 5 | J — reclaim and OOM | long Debian runs |
@@ -57,12 +52,20 @@ cleanup (`s_last_orphan` + `orphan_file`), `ro <-> rw` remount, `root=`
 by device/UUID/PARTUUID via standard initramfs + `switch_root`, and
 Debian L6 (`DEB_DISK`) gated on x86-64 and arm64.
 
-## 2. SD — systemd
+## 2. SD — systemd (done)
 
-doc/res/hk-systemd-prep.md, re-measured with the manifest and the
-ledger on a systemd image: the new mount API (fsopen, fsconfig,
-fsmount, move_mount, open_tree, mount_setattr), autofs4, cgroup2 as
-systemd uses it, swap by unit. Test DEB_SYSTEMD.
+Linux new mount API (`open_tree`, `move_mount`, `fsopen`, `fsconfig`,
+`fsmount`, `fspick`, `mount_setattr`, `statmount`, `listmount`),
+`autofs4` filesystem + VFS `d_manage` hooks + `/dev/autofs`,
+`KEYCTL_JOIN_SESSION_KEYRING`, generic `Sock` cBPF filters on
+`AF_NETLINK`, open file description locks (`F_OFD_GETLK/SETLK/SETLKW`),
+UTS/boot_id/file-max/threads-max sysctls and `/proc/<pid>/{comm,uid_map,gid_map,setgroups}`,
+`LOOKUP_MOUNTPOINT` + Linux `__traverse_mounts` ordering + `STATX_ATTR_MOUNT_ROOT`,
+`BLKGETDISKSEQ`/`BLKGETZONESZ`/`BLKGETNRZONES`, `/proc/swaps` live-partition fix,
+and Debian L7 (`DEB_SYSTEMD`: full `systemd-sysv` + `udevd` + `dbus` +
+`systemd-networkd` DHCP + `vfat` ESP + swap unit + `autofs4` automount +
+`cgroup2` + interactive `serial-getty` login + clean `systemctl poweroff` +
+host `e2fsck -fn`) gated on x86-64 and arm64.
 
 ## 3. NW — network sweep close-out
 

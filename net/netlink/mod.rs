@@ -253,7 +253,9 @@ static SOCK_DIAG: NlProto = NlProto {
 };
 
 static UEVENT: NlProto = NlProto {
-    ngroups: 1,
+    // Linux __netlink_kernel_create clamps groups < 32 to 32; udev uses
+    // group 1 (kernel uevents) and group 2 (udevd userspace uevents).
+    ngroups: 32,
     input: Some(crate::base::uevent::uevent_net_rcv),
 };
 
@@ -596,12 +598,40 @@ impl NlSock {
         self.rxq.lock().push_back(skb);
     }
 
-    /// Queue a kernel message (reply, ACK, notification): dropped with
-    /// an ENOBUFS overrun when the receive buffer is full (Linux
-    /// netlink_unicast/broadcast from the kernel, MSG_DONTWAIT). Its
-    /// `Arc` is allocated GFP_ATOMIC before the queue lock (Linux has
-    /// the skb already); failing that it is dropped like an overrun.
-    pub fn queue(&self, skb: SkBuff) -> bool {
+    /// Run the socket's attached cBPF filter (Linux sk_filter_trim_cap(..., 1)
+    /// in do_one_broadcast): returns false to drop, otherwise trims `skb` to
+    /// `max(1, res)` when smaller than the message length.
+    fn run_filter(&self, skb: &mut SkBuff) -> bool {
+        let filter = self.sk.filter.read().clone();
+        let Some(f) = filter else {
+            return true;
+        };
+        let data = skb.data();
+        let res = f.run(&crate::net::filter::Ctx {
+            data,
+            frame: data,
+            mark: self.sk.mark.load(Ordering::Relaxed),
+            ..Default::default()
+        });
+        if res == 0 {
+            return false;
+        }
+        let keep = (res as usize).max(1);
+        if keep < data.len() {
+            skb.set_len(keep);
+        }
+        true
+    }
+
+    /// Queue a kernel message (reply, ACK, notification, broadcast): runs any
+    /// attached cBPF socket filter first (dropping silently without ENOBUFS),
+    /// then drops with an ENOBUFS overrun when the receive buffer is full
+    /// (Linux netlink_unicast/broadcast from the kernel, MSG_DONTWAIT). Dump
+    /// parts enqueue directly without calling `queue`.
+    pub fn queue(&self, mut skb: SkBuff) -> bool {
+        if !self.run_filter(&mut skb) {
+            return true;
+        }
         if !self.charge(skb.truesize()) {
             self.overrun();
             return false;
@@ -833,7 +863,11 @@ impl NlSock {
         }
         let peer = NlNet::get(&self.sk.net, self.sk.protocol, portid)
             .ok_or(KernelError::ConnectionRefused)?;
-        let skb = try_arc_gfp(nl_skb(data.to_vec(), cb(0)), Gfp::KERNEL)?;
+        let mut skb = nl_skb(data.to_vec(), cb(0));
+        if !peer.run_filter(&mut skb) {
+            return Ok(data.len());
+        }
+        let skb = try_arc_gfp(skb, Gfp::KERNEL)?;
         peer.deliver(skb, self.sk.snd_timeo(nonblock))?;
         Ok(data.len())
     }

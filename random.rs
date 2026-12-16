@@ -32,14 +32,58 @@ use crate::util::error::{KernelError, KernelResult};
 /// (Linux 5.18+ drivers/char/random.c POOL_BITS = 256)
 const POOL_BITS: i64 = 256;
 
+/// Per-boot random RFC 4122 v4 UUID (`/proc/sys/kernel/random/boot_id`)
+static BOOT_ID: spin::Once<[u8; 16]> = spin::Once::new();
+
+fn boot_id_str() -> alloc::string::String {
+    let b = BOOT_ID.call_once(|| {
+        let mut bytes = [0u8; 16];
+        let _ = get_random_bytes(&mut bytes, 0);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        bytes
+    });
+    alloc::format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
 /// `/proc/sys/kernel/random/*` sysctls
-pub static RANDOM_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
-    path: "kernel/random/poolsize",
-    mode: 0o444,
-    show: || alloc::vec![POOL_BITS],
-    store: |_| Err(KernelError::PermissionDenied),
-    text: None,
-}];
+pub static RANDOM_CTLS: &[crate::sysctl::Ctl] = &[
+    crate::sysctl::Ctl {
+        path: "kernel/random/poolsize",
+        mode: 0o444,
+        show: || alloc::vec![POOL_BITS],
+        store: |_| Err(KernelError::PermissionDenied),
+        text: None,
+    },
+    crate::sysctl::Ctl {
+        path: "kernel/random/boot_id",
+        mode: 0o444,
+        show: alloc::vec::Vec::new,
+        store: |_| Err(KernelError::PermissionDenied),
+        text: Some(crate::sysctl::Text {
+            show: boot_id_str,
+            store: |_| Err(KernelError::PermissionDenied),
+        }),
+    },
+];
 
 /// Flags for getrandom syscall
 pub const GRND_NONBLOCK: u32 = 0x0001;

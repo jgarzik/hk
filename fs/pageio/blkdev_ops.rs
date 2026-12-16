@@ -56,6 +56,9 @@ pub mod ioc {
     pub const BLKIOOPT: u32 = 0x1279;
     pub const BLKALIGNOFF: u32 = 0x127a;
     pub const BLKPBSZGET: u32 = 0x127b;
+    pub const BLKGETDISKSEQ: u32 = 0x8008_1280;
+    pub const BLKGETZONESZ: u32 = 0x8004_1284;
+    pub const BLKGETNRZONES: u32 = 0x8004_1285;
 }
 
 /// Block device file operations
@@ -593,6 +596,9 @@ fn blkdev_ioctl(f: &BdevFile, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         ioc::BLKBSZGET => ioctl_read(arg, || Ok(b.block_size() as i32)),
         ioc::BLKGETSIZE => ioctl_read(arg, || Ok(b.nr_sects())),
         ioc::BLKGETSIZE64 => ioctl_read(arg, || Ok(b.nr_sects() << SECTOR_SHIFT)),
+        ioc::BLKGETDISKSEQ => ioctl_read(arg, || Ok(b.disk.seq)),
+        ioc::BLKGETZONESZ => ioctl_read(arg, || Ok(0u32)),
+        ioc::BLKGETNRZONES => ioctl_read(arg, || Ok(0u32)),
         ioc::BLKBSZSET => bszset(f, arg),
         ioc::BLKRRPART => {
             need_admin()?;

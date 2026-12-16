@@ -137,6 +137,15 @@ pub enum Sys {
     Mlockall,
     Mmap,
     Mount,
+    OpenTree,
+    MoveMount,
+    Fsopen,
+    Fsconfig,
+    Fsmount,
+    Fspick,
+    MountSetattr,
+    Statmount,
+    Listmount,
     MovePages,
     Mprotect,
     MqGetsetattr,
@@ -1195,6 +1204,58 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         .ret() as u64,
         Sys::Setns => crate::ns::sys_setns(a[0] as i32, a[1] as i32).ret() as u64,
         Sys::Listns => crate::ns::listns::sys_listns(a[0], a[1], a[2], a[3] as u32).ret() as u64,
+        Sys::OpenTree => {
+            crate::fs::mount_api::sys_open_tree(a[0] as i32, UserPtr::new(a[1]), a[2] as u32).ret()
+                as u64
+        }
+        Sys::MoveMount => crate::fs::mount_api::sys_move_mount(
+            a[0] as i32,
+            UserPtr::new(a[1]),
+            a[2] as i32,
+            UserPtr::new(a[3]),
+            a[4] as u32,
+        )
+        .ret() as u64,
+        Sys::Fsopen => {
+            crate::fs::mount_api::sys_fsopen(UserPtr::new(a[0]), a[1] as u32).ret() as u64
+        }
+        Sys::Fsconfig => crate::fs::mount_api::sys_fsconfig(
+            a[0] as i32,
+            a[1] as u32,
+            UserPtr::new(a[2]),
+            UserPtr::new(a[3]),
+            a[4] as i32,
+        )
+        .ret() as u64,
+        Sys::Fsmount => {
+            crate::fs::mount_api::sys_fsmount(a[0] as i32, a[1] as u32, a[2] as u32).ret() as u64
+        }
+        Sys::Fspick => {
+            crate::fs::mount_api::sys_fspick(a[0] as i32, UserPtr::new(a[1]), a[2] as u32).ret()
+                as u64
+        }
+        Sys::MountSetattr => crate::fs::mount_api::sys_mount_setattr(
+            a[0] as i32,
+            UserPtr::new(a[1]),
+            a[2] as u32,
+            UserPtr::new(a[3]),
+            a[4] as usize,
+        )
+        .ret() as u64,
+        Sys::Statmount => crate::fs::mount_api::sys_statmount(
+            UserPtr::new(a[0]),
+            UserPtr::new(a[1]),
+            a[2] as usize,
+            a[3] as u32,
+        )
+        .ret() as u64,
+        Sys::Listmount => crate::fs::mount_api::sys_listmount(
+            UserPtr::new(a[0]),
+            UserPtr::new(a[1]),
+            a[2] as usize,
+            a[3] as u32,
+        )
+        .ret() as u64,
         Sys::Setpgid => crate::task::syscall::sys_setpgid(
             a[0] as i32,
             a[1] as i32,
