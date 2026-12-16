@@ -1,0 +1,41 @@
+"""Host-side regression tests for the Debian workload harness."""
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+PASS = """=== HK_DEB_TEST_BEGIN ===
+mode=full
+su=1000
+HK_DEB_TEST_OK
+=== HK_DEB_TEST_END ===
+Will now halt.
+"""
+
+
+class DiffTest(unittest.TestCase):
+    def compare(self, linux, hk):
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = (Path(directory) / name for name in ("linux", "hk"))
+            a.write_text(linux)
+            b.write_text(hk)
+            return subprocess.run(
+                [sys.executable, TOOLS / "debian-diff.py", "--full", a, b],
+                capture_output=True,
+            ).returncode
+
+    def test_full(self):
+        self.assertEqual(self.compare(PASS, PASS), 0)
+        self.assertEqual(self.compare(PASS, PASS.replace("1000", "1001")), 1)
+
+    def test_matching_failures(self):
+        for bad in (PASS * 2, PASS + "KERNEL PANIC", PASS.replace("OK", "FAIL"),
+                    PASS.replace("END", "bad"), PASS.replace("Will now halt.", "")):
+            with self.subTest(log=bad):
+                self.assertEqual(self.compare(bad, bad), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

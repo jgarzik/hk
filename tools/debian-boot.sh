@@ -121,7 +121,7 @@ case " $CMDLINE " in
         if [ -x /usr/local/bin/hk-deb-test ]; then
             /usr/local/bin/hk-deb-test full
         fi
-        (sleep 1; /sbin/poweroff -f) >/dev/null 2>&1 &
+        (sleep 1; /sbin/poweroff) >/dev/null 2>&1 &
         ;;
 esac
 exit 0
@@ -229,7 +229,7 @@ if [ "$KERNEL_KIND" = linux ]; then
     )
 
     echo "debian-boot: booting Debian ($ARCH, mode=$MODE) on Linux ($KVER, mem=$MEM)..."
-    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || true
+    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || [ "$MODE" != full ]
 
     if [ "$MODE" = l0 ]; then
         ok=true
@@ -307,6 +307,6 @@ GRUB
     fi
 
     echo "debian-boot: booting Debian ($ARCH, mode=$MODE) on hk (mem=$MEM)..."
-    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || true
+    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || [ "$MODE" != full ]
     echo "debian-boot: hk serial log -> $SERIAL_LOG"
 fi

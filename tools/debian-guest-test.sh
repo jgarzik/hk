@@ -43,7 +43,10 @@ OUT=/tmp/hk-deb-test.out
     echo "bash=$(/bin/bash -c 'x=7; echo $((x * 6))')"
 
     if [ "$MODE" = full ]; then
-        echo "su=$(su -s /bin/sh debuser -c 'id -u')"
+        uid=$(su -s /bin/sh debuser -c 'id -u') || exit 1
+        [ "$uid" = "$(id -u debuser)" ] && [ "$uid" != 0 ] || exit 1
+        echo "su=$uid"
+        echo HK_DEB_TEST_OK
     fi
 
     echo "=== HK_DEB_TEST_END ==="
