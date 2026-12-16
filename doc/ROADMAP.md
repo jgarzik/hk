@@ -18,24 +18,16 @@ subsystem is a later phase.
 
 Debian trixie built by mmdebstrap, sysvinit as PID 1, serial console,
 x86-64 and arm64 under QEMU (`1536M` RAM). The reference is the
-check-linux kernel. Each rung is one result the harness prints.
-`L0` (image + strace manifest), `L0b` (initramfs size), `L1` (`DEB_SH`),
-`L2` (`DEB_RCS`), `L3` (`DEB_LOGIN`), and `L4` (`DEB_NET`) pass on both
-arches (`make check-debian{,-arm}` runs as its own cached lane, outside
-`make gate`, until `L5`; static lookahead pre-check: `tools/debian-scan.py`).
+check-linux kernel. The gate compares the tmpfs workload against Linux on
+both architectures. Each remaining rung is one result the harness prints.
 
 | Rung | Name | Passes when |
 |------|------|-------------|
-| L5 | DEB_TESTS | the test script matches Linux, with `su` and `apt-get install` of a package |
 | L6 | DEB_DISK | ext4 root on virtio-blk, read-only, then read-write |
 | L7 | DEB_SYSTEMD | systemd reaches multi-user (doc/res/hk-systemd-prep.md) |
 
-The Debian target is met at L5 (tmpfs root); `check-debian{,-arm}`
-joins `make gate` there.
-
 | # | Phase | Why here |
 |---|-------|----------|
-| 0 | DT — Debian tests | L5; check-debian joins the gate |
 | 1 | X — ext4 | L6 |
 | 2 | SD — systemd | L7 |
 | 3 | NW — network sweep close-out | bugs first among the rest |
@@ -57,13 +49,6 @@ declarative DSL, `.hkd` data packages, and native escape modules). The
 active driver architecture targets unconditional `.ko` modules in a
 separate driver subtree (Phase K, `DESIGN.md`); `M4` and `D`'s firmware
 loading remain as general prerequisites.
-
-## 0. DT — Debian tests
-
-The differential script grown to the basic test set: file and process
-tools, `su`, `apt-get update` and `apt-get install` of one package
-over slirp, shutdown. `check-debian{,-arm}` joins `make gate`.
-`check-stress` runs the Debian image.
 
 ## 1. X — ext4
 

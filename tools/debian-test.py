@@ -39,6 +39,17 @@ class DiffTest(unittest.TestCase):
         self.assertEqual(self.compare(PASS, PASS), 0)
         self.assertEqual(self.compare(PASS, PASS.replace("1000", "1001")), 1)
 
+    def test_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "linux"
+            for data, rc in ((PASS, 0), (PASS.replace("OK", "FAIL"), 1)):
+                path.write_text(data)
+                result = subprocess.run(
+                    [sys.executable, TOOLS / "debian-diff.py", "--reference", path],
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, rc)
+
     def test_matching_failures(self):
         for bad in (PASS * 2, PASS.replace("hello=", "bad="), PASS + "KERNEL PANIC", PASS.replace("OK", "FAIL"),
                     PASS.replace("END", "bad"), PASS.replace("Will now halt.", "")):

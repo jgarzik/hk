@@ -65,7 +65,7 @@ help:
 	@echo "  make check-linux-ci, check-linux-arm-ci - Same, on CI's Linux (CI_UBUNTU)"
 	@echo "  make check-debian, check-debian-arm - Debian through L5 (DEBIAN_TARGET=l5)"
 	@echo "  make gate     - Full per-commit gate including Debian on both architectures"
-	@echo "  make check-stress - Flake sweep: repeated check/check-arm boots"
+	@echo "  make check-stress - Repeat hk boot tests and Debian L5 on both architectures"
 	@echo "                  (STRESS_N=10 per arch, STRESS_JOBS=3 at a time)"
 	@echo "  make check-bigmem - x86 boot test with 6GB RAM (RAM above 4GB)"
 	@echo ""

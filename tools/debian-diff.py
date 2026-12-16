@@ -71,10 +71,22 @@ def valid_full(path: Path, block: list[str]) -> bool:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Diff Debian guest test output (Linux vs hk).")
     parser.add_argument("linux_log", type=Path, help="Reference Linux serial log")
-    parser.add_argument("hk_log", type=Path, help="hk serial log")
+    parser.add_argument("hk_log", type=Path, nargs="?", help="hk serial log")
+    parser.add_argument("--reference", action="store_true",
+                        help="validate only the full Linux stress baseline")
     parser.add_argument("--full", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.reference:
+        if args.hk_log is not None:
+            parser.error("--reference takes only the Linux serial log")
+        block = extract_block(args.linux_log)
+        if block is None or not valid_full(args.linux_log, block):
+            print(f"debian-diff: FAIL: invalid reference {args.linux_log}", file=sys.stderr)
+            return 1
+        return 0
+    if args.hk_log is None:
+        parser.error("missing hk serial log")
     for p in (args.linux_log, args.hk_log):
         if not p.is_file():
             print(f"error: serial log not found: {p}", file=sys.stderr)

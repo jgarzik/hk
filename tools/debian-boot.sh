@@ -94,10 +94,14 @@ if [ "$KERNEL_KIND" = linux ]; then
 fi
 
 # Ensure base Debian rootfs exists (cached by input hash)
-"$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
-BASE_CPIO="$TOP/target/debian/debian-$ARCH.cpio"
-WORK="$TOP/target/debian/run-$KERNEL_KIND-$ARCH-$MODE"
-mkdir -p "$WORK"
+if [ -z "${DEBIAN_BASE_CPIO:-}" ]; then
+    "$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
+fi
+BASE_CPIO=${DEBIAN_BASE_CPIO:-$TOP/target/debian/debian-$ARCH.cpio}
+RUN_DIR=${DEBIAN_RUN_DIR:-$TOP/target/debian}
+mkdir -p "$RUN_DIR"
+WORK=$(mktemp -d "$RUN_DIR/run-$KERNEL_KIND-$ARCH-$MODE.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
 
 # Build tiny overlay cpio (/init, /etc/rc.local, /usr/local/bin/hk-deb-test)
 OVERLAY_DIR="$WORK/overlay"
@@ -186,7 +190,7 @@ cat "$BASE_CPIO" "$OVERLAY_CPIO" > "$COMBINED_CPIO"
 . "$TOP/tools/qemu-net.sh"
 qemu_net_args "${NIC:-virtio}"
 
-SERIAL_LOG="$TOP/target/debian/serial-$KERNEL_KIND-$ARCH-$MODE.log"
+SERIAL_LOG="$RUN_DIR/serial-$KERNEL_KIND-$ARCH-$MODE.log"
 STRACE_LOG="$TOP/target/debian/strace-$ARCH.log"
 rm -f "$SERIAL_LOG"
 

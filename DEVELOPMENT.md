@@ -151,16 +151,14 @@ make check-linux-arm # Same, aarch64 Linux (emulated on x86)
 make clippy         # Linting for x86-64
 make clippy-arm     # Linting for aarch64
 
-make check-stress   # Flake sweep: 10 check + 10 check-arm boots, 3 at a time
+make check-stress   # Repeat boot_tester and Debian on both architectures
 ```
 
-`make check-stress` (`tools/stress.sh`, run at the end of a phase)
-builds once, then repeats the hk boot tests: `STRESS_N` boots (10) of
-each arch in `STRESS_ARCHS` ("x86 arm"), at most `STRESS_JOBS` (3)
-at a time, each with its own serial log in `target/qemu/stress/`. It
-prints the failed boots with their `FAIL` lines and `STRESS-OK` or
-`STRESS-FAILED`; make variables pass through (`NO_KVM=1`, `LOCKDEP=1`, `OVERFLOW=1`);
-the phase-end sweep is `make check-stress OVERFLOW=1`.
+`nice make check-stress OVERFLOW=1` runs one Debian Linux reference per
+architecture, then pairs every boot_tester run with a fresh hk Debian boot.
+Use `STRESS_N` (default 10), `STRESS_JOBS` (3), and `STRESS_ARCHS`
+(`x86 arm`) to select repetitions, concurrency and architectures.
+Each pair has its own serial logs and Debian diff under `target/qemu/stress/`.
 
 `make gate` runs format and Clippy checks, unit tests on both architectures
 and the Debian harness tests. It builds shared inputs first, then runs the
