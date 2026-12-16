@@ -6,13 +6,14 @@
 #
 # Usage: hk-deb-test [sh|full]
 
-set -u
+set -eu
 
 MODE=${1:-sh}
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
-OUT=/tmp/hk-deb-test.out
+OUT=$(mktemp)
+trap 'rc=$?; if [ "$rc" != 0 ]; then cat "$OUT"; echo "HK_DEB_TEST_FAIL: $rc"; fi; rm -f "$OUT"' EXIT
 {
     echo "=== HK_DEB_TEST_BEGIN ==="
     echo "mode=$MODE"
@@ -46,10 +47,43 @@ OUT=/tmp/hk-deb-test.out
         uid=$(su -s /bin/sh debuser -c 'id -u') || exit 1
         [ "$uid" = "$(id -u debuser)" ] && [ "$uid" != 0 ] || exit 1
         echo "su=$uid"
+        dir=$(mktemp -d)
+        chmod 755 "$dir"
+        echo private > "$dir/file"
+        chmod 600 "$dir/file"
+        ln "$dir/file" "$dir/hard"
+        ln -s file "$dir/link"
+        [ "$(stat -c %h "$dir/file")" = 2 ]
+        [ "$(cat "$dir/link")" = private ]
+        [ "$(find "$dir" -type f | wc -l)" = 2 ]
+        echo links=ok
+
+        sleep 60 &
+        pid=$!
+        grep -q "^Pid:[[:space:]]*$pid$" "/proc/$pid/status"
+        ps -p "$pid" -o pid= | grep -qw "$pid"
+        kill -TERM "$pid"
+        status=0
+        wait "$pid" 2>/dev/null || status=$?
+        [ "$status" = 143 ]
+        echo wait=$status
+
+        mkdir "$dir/user"
+        chown debuser "$dir/user"
+        su -s /bin/sh debuser -c '
+            set -e
+            [ "$(id -un)" = debuser ]
+            [ "$(id -gn)" = debuser ]
+            if cat "$1/file" 2>/dev/null; then exit 1; fi
+            echo user > "$1/user/data"
+        ' sh "$dir"
+        [ "$(stat -c %U "$dir/user/data")" = debuser ]
+        [ "$(cat "$dir/user/data")" = user ]
+        echo permissions=ok
+        rm -rf "$dir"
         echo HK_DEB_TEST_OK
     fi
 
     echo "=== HK_DEB_TEST_END ==="
 } > "$OUT"
 cat "$OUT"
-rm -f "$OUT"

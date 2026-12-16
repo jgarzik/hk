@@ -430,3 +430,7 @@ and repeat with `--kernel hk` after building the kernel. Compare the logs with
 `nice python3 tools/debian-diff.py --full target/debian/serial-{linux,hk}-x86_64-full.log`.
 Use `aarch64` for the arm64 pair. Both boots must exit successfully and
 reach sysvinit runlevel 0. Run host regressions with `nice python3 tools/debian-test.py`.
+
+The full guest checks file links, permissions, process enumeration, signals
+and wait status. It switches to debuser with su and checks both access
+denial and ownership of newly written data.
