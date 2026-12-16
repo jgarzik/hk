@@ -8,7 +8,7 @@
 #
 # Usage:
 #   tools/debian-boot.sh --kernel linux|hk --arch x86_64|aarch64 \
-#       --mode l0|sh|rcs|full|disk-ro|disk-rw [--root <spec>] [--log <path>] [--fsck-after]
+#       --mode l0|sh|rcs|full|disk-ro|disk-rw|systemd|systemd-probe [--root <spec>] [--log <path>] [--fsck-after]
 #
 # Env:
 #   DEBIAN_MEM      Guest RAM (default: 1536M)
@@ -61,7 +61,7 @@ esac
 MEM=${DEBIAN_MEM:-1536M}
 SMP=${QEMU_SMP:-4}
 TIMEOUT=${TIMEOUT:-$DEFAULT_TIMEOUT}
-STRACE=${DEBIAN_STRACE:-$([ "$KERNEL_KIND" = linux ] && [ "$MODE" = l0 ] && echo 1 || echo 0)}
+STRACE=${DEBIAN_STRACE:-$([ "$KERNEL_KIND" = linux ] && { [ "$MODE" = l0 ] || [ "$MODE" = systemd-probe ]; } && echo 1 || echo 0)}
 
 if [ "$KERNEL_KIND" = linux ]; then
     . "$TOP/tools/fetch-deb.sh"
@@ -101,15 +101,26 @@ if [ "$KERNEL_KIND" = linux ]; then
 fi
 
 IS_DISK=0
+IS_SYSTEMD=0
 if [ "$MODE" = disk-ro ] || [ "$MODE" = disk-rw ]; then
     IS_DISK=1
+elif [ "$MODE" = systemd ] || [ "$MODE" = systemd-probe ]; then
+    IS_DISK=1
+    IS_SYSTEMD=1
 fi
 
 # Ensure base Debian rootfs exists (cached by input hash)
-if [ -z "${DEBIAN_BASE_CPIO:-}" ]; then
-    "$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
+if [ "$IS_SYSTEMD" = 1 ]; then
+    if [ -z "${DEBIAN_BASE_CPIO:-}" ]; then
+        "$TOP/tools/debian-systemd-root.sh" "$ARCH" >/dev/null
+    fi
+    BASE_CPIO=${DEBIAN_BASE_CPIO:-$TOP/target/debian/debian-systemd-$ARCH.cpio}
+else
+    if [ -z "${DEBIAN_BASE_CPIO:-}" ]; then
+        "$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
+    fi
+    BASE_CPIO=${DEBIAN_BASE_CPIO:-$TOP/target/debian/debian-$ARCH.cpio}
 fi
-BASE_CPIO=${DEBIAN_BASE_CPIO:-$TOP/target/debian/debian-$ARCH.cpio}
 RUN_DIR=${DEBIAN_RUN_DIR:-$TOP/target/debian}
 mkdir -p "$RUN_DIR"
 WORK=$(mktemp -d "$RUN_DIR/run-$KERNEL_KIND-$ARCH-$MODE.XXXXXX")
@@ -120,8 +131,13 @@ DISK_IMG_COPY=
 EXTRA_CMDLINE=
 
 if [ "$IS_DISK" = 1 ]; then
-    "$TOP/tools/debian-disk.sh" "$ARCH" >/dev/null
-    BASE_DISK="$TOP/target/debian/debian-$ARCH.img"
+    if [ "$IS_SYSTEMD" = 1 ]; then
+        "$TOP/tools/debian-systemd-disk.sh" "$ARCH" >/dev/null
+        BASE_DISK="$TOP/target/debian/debian-systemd-$ARCH.img"
+    else
+        "$TOP/tools/debian-disk.sh" "$ARCH" >/dev/null
+        BASE_DISK="$TOP/target/debian/debian-$ARCH.img"
+    fi
     if [ "$FSCK_AFTER" = 1 ]; then
         # Writable temporary copy so host e2fsck -fn can verify the ext4
         # partition after the guest shuts down cleanly.
@@ -218,8 +234,18 @@ fi
 mkdir -p /newroot
 mount -t "$ROOTFSTYPE" -o "$RO_RW" "$DEV" /newroot
 
-# Move devtmpfs into the new root (standard Linux initramfs handoff so /dev/vda1
-# and /dev/console are live before sysvinit runs checkroot.sh).
+# If initramfs carries /lib/modules/<release> (hk .ko modules or reference
+# Linux autofs4.ko), expose it inside /newroot/lib/modules on a tmpfs so
+# post-switch_root request_module/modprobe (e.g. fs-vfat, autofs4) works
+# without baking kernel-versioned .ko files into the cached disk image.
+KREL=$(uname -r)
+if [ -d "/lib/modules/$KREL" ] && [ -d /newroot/lib/modules ] && [ ! -d "/newroot/lib/modules/$KREL" ]; then
+    mount -t tmpfs -o mode=0755 tmpfs /newroot/lib/modules
+    cp -a "/lib/modules/$KREL" "/newroot/lib/modules/$KREL"
+fi
+
+# Move devtmpfs into the new root (standard Linux initramfs handoff so /dev/vda*
+# and /dev/console are live before PID 1 starts).
 mount -o move /dev /newroot/dev
 umount /sys /proc
 if [ -n "$INIT_ARG" ]; then
@@ -243,10 +269,62 @@ DISK_INIT
             "$TOP/tools/build-modules.sh" "$ARCH" >/dev/null
         fi
         cat "$MOD_CPIO" >> "$COMBINED_CPIO"
+    elif [ "$IS_SYSTEMD" = 1 ]; then
+        # Reference Ubuntu kernels build autofs4 as a module (CONFIG_AUTOFS_FS=m).
+        # Stage autofs4.ko (+ depmod index) into the initramfs so Linux's
+        # mnt-auto.automount unit exercises real autofs4 too.
+        AUTOFS_CACHE="$KDIR/autofs4.ko"
+        if [ ! -f "$AUTOFS_CACHE" ]; then
+            exec 8>"$KDIR/.fetch.lock"
+            flock 8
+            if [ ! -f "$AUTOFS_CACHE" ]; then
+                HOST_AUTOFS="/lib/modules/$KVER/kernel/fs/autofs/autofs4.ko"
+                if $NATIVE && [ -f "${HOST_AUTOFS}.zst" ]; then
+                    zstd -dcq "${HOST_AUTOFS}.zst" > "$AUTOFS_CACHE.tmp"
+                    mv "$AUTOFS_CACHE.tmp" "$AUTOFS_CACHE"
+                elif $NATIVE && [ -f "$HOST_AUTOFS" ]; then
+                    cp "$HOST_AUTOFS" "$AUTOFS_CACHE.tmp"
+                    mv "$AUTOFS_CACHE.tmp" "$AUTOFS_CACHE"
+                else
+                    echo "debian-boot: fetching linux-modules-$KVER ($DEB_ARCH) for autofs4.ko..." >&2
+                    MOD_TMP="$WORK/linux-mods"
+                    mkdir -p "$MOD_TMP"
+                    if $USE_APT; then
+                        (cd "$MOD_TMP" && apt-get download "linux-modules-$KVER" >/dev/null)
+                    else
+                        fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb" "$PKGVER"
+                    fi
+                    dpkg-deb -x "$MOD_TMP"/linux-modules*.deb "$MOD_TMP/ext"
+                    FOUND_AUTOFS=$(find "$MOD_TMP/ext" -name 'autofs4.ko*' | head -n 1)
+                    if [ -z "$FOUND_AUTOFS" ]; then
+                        echo "debian-boot: FAIL: autofs4.ko not found in linux-modules-$KVER" >&2
+                        exit 1
+                    fi
+                    case "$FOUND_AUTOFS" in
+                        *.zst) zstd -dcq "$FOUND_AUTOFS" > "$AUTOFS_CACHE.tmp" ;;
+                        *.xz)  xz -dc "$FOUND_AUTOFS" > "$AUTOFS_CACHE.tmp" ;;
+                        *)     cp "$FOUND_AUTOFS" "$AUTOFS_CACHE.tmp" ;;
+                    esac
+                    mv "$AUTOFS_CACHE.tmp" "$AUTOFS_CACHE"
+                fi
+            fi
+            exec 8>&-
+        fi
+        LMOD_STAGE="$WORK/linux-mod-stage"
+        mkdir -p "$LMOD_STAGE/lib/modules/$KVER/kernel/fs/autofs"
+        cp "$AUTOFS_CACHE" "$LMOD_STAGE/lib/modules/$KVER/kernel/fs/autofs/autofs4.ko"
+        : > "$LMOD_STAGE/lib/modules/$KVER/modules.builtin"
+        : > "$LMOD_STAGE/lib/modules/$KVER/modules.builtin.modinfo"
+        echo "kernel/fs/autofs/autofs4.ko" > "$LMOD_STAGE/lib/modules/$KVER/modules.order"
+        DEPMOD=$(command -v depmod || echo /usr/sbin/depmod)
+        "$DEPMOD" -b "$LMOD_STAGE" -a "$KVER"
+        (cd "$LMOD_STAGE" && find lib | sort | cpio -o -H newc --owner=0:0 --quiet >> "$COMBINED_CPIO")
     fi
 
     if [ -z "$ROOT_SPEC" ]; then
-        if [ "$MODE" = disk-ro ]; then
+        if [ "$IS_SYSTEMD" = 1 ]; then
+            ROOT_SPEC="PARTUUID=6b4d2e10-0000-4000-8000-000000005d03"
+        elif [ "$MODE" = disk-ro ]; then
             ROOT_SPEC="PARTUUID=6b4d2e10-0000-4000-8000-00000000de01"
         else
             ROOT_SPEC="UUID=6b4d2e10-0000-4000-8000-00000000de04"
@@ -353,7 +431,11 @@ fi
 qemu_net_args "${NIC:-virtio}"
 
 SERIAL_LOG=${LOG_OVERRIDE:-$RUN_DIR/serial-$KERNEL_KIND-$ARCH-$MODE.log}
-STRACE_LOG="$TOP/target/debian/strace-$ARCH.log"
+if [ "$IS_SYSTEMD" = 1 ]; then
+    STRACE_LOG="$TOP/target/debian/strace-systemd-$ARCH.log"
+else
+    STRACE_LOG="$TOP/target/debian/strace-$ARCH.log"
+fi
 rm -f "$SERIAL_LOG"
 
 if [ "$KERNEL_KIND" = linux ]; then
@@ -396,6 +478,9 @@ if [ "$KERNEL_KIND" = linux ]; then
     if [ "$STRACE" = 1 ]; then
         rm -f "$STRACE_LOG"
         CMDLINE="$CMDLINE hk.strace=1"
+        if [ "$IS_SYSTEMD" = 1 ]; then
+            CMDLINE="$CMDLINE init=/usr/local/sbin/hk-init-strace"
+        fi
         QEMU_ARGS+=(
             -device virtio-serial-pci
             -chardev "file,id=strace0,path=$STRACE_LOG"
@@ -414,11 +499,19 @@ if [ "$KERNEL_KIND" = linux ]; then
 
     echo "debian-boot: booting Debian ($ARCH, mode=$MODE) on Linux ($KVER, mem=$MEM)..."
     timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || {
-        if [ "$MODE" = full ] || [ "$MODE" = disk-rw ] || [ "$MODE" = disk-ro ]; then
+        if [ "$MODE" = full ] || [ "$MODE" = disk-rw ] || [ "$MODE" = disk-ro ] || [ "$MODE" = systemd ] || [ "$MODE" = systemd-probe ]; then
             echo "debian-boot: FAIL: Linux QEMU timed out or exited non-zero ($SERIAL_LOG)" >&2
             exit 1
         fi
     }
+
+    if [ "$MODE" = systemd-probe ] && [ "$STRACE" = 1 ] && [ -s "$STRACE_LOG" ]; then
+        nice python3 "$TOP/tools/debian-manifest.py" \
+            "$STRACE_LOG" \
+            --arch "$ARCH" \
+            --out "$TOP/target/debian/manifest-systemd-$ARCH.txt" \
+            --linux-enoent "$TOP/target/debian/linux-enoent-systemd-$ARCH.txt"
+    fi
 
     if [ "$MODE" = l0 ]; then
         ok=true
@@ -498,7 +591,7 @@ GRUB
 
     echo "debian-boot: booting Debian ($ARCH, mode=$MODE) on hk (mem=$MEM)..."
     timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || {
-        if [ "$MODE" = full ] || [ "$MODE" = disk-rw ] || [ "$MODE" = disk-ro ]; then
+        if [ "$MODE" = full ] || [ "$MODE" = disk-rw ] || [ "$MODE" = disk-ro ] || [ "$MODE" = systemd ]; then
             echo "debian-boot: FAIL: QEMU timed out or exited non-zero ($SERIAL_LOG)" >&2
             exit 1
         fi
@@ -506,8 +599,12 @@ GRUB
     echo "debian-boot: hk serial log -> $SERIAL_LOG"
     if [ "$FSCK_AFTER" = 1 ] && [ -n "$DISK_IMG_COPY" ]; then
         E2FSCK=$(command -v e2fsck || echo /usr/sbin/e2fsck)
-        dd if="$DISK_IMG_COPY" of="$WORK/p1.after.ext4" bs=1M skip=1 count=510 status=none
-        if "$E2FSCK" -fn "$WORK/p1.after.ext4"; then
+        if [ "$IS_SYSTEMD" = 1 ]; then
+            dd if="$DISK_IMG_COPY" of="$WORK/root.after.ext4" bs=1M skip=101 count=664 status=none
+        else
+            dd if="$DISK_IMG_COPY" of="$WORK/root.after.ext4" bs=1M skip=1 count=510 status=none
+        fi
+        if "$E2FSCK" -fn "$WORK/root.after.ext4"; then
             echo "debian-boot: e2fsck -fn PASS ($ARCH, mode=$MODE)"
         else
             echo "debian-boot: FAIL: e2fsck -fn found errors after $MODE on $ARCH" >&2
