@@ -11,13 +11,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use crate::fs::chardev::{CharDevice, DevId, register_misc_device};
-use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
+use crate::fs::dac::{MAY_WRITE, generic_permission};
+use crate::fs::dentry::{Dentry, DentryOps, DentryRef, d_path};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, FileRef, RwFlags, flags as fflags};
 use crate::fs::inode::{
-    AsAny, FileType, Inode, InodeData, InodeMode, InodeOps, InodeRef, Timespec,
+    AsAny, FileType, Found, Inode, InodeData, InodeMode, InodeOps, InodeRef, Timespec,
 };
 use crate::fs::io::{fd_install, fget};
 use crate::fs::iov_iter::{IovDest, IovSource};
@@ -30,12 +31,14 @@ use crate::fs::superblock::{
 };
 use crate::sync::Mutex;
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::percpu::{current_cred, current_pgid_vnr, current_pid, current_tid};
+use crate::task::Cred;
+use crate::task::percpu::{current_cred, current_fs, current_pgid_vnr, current_pid, current_tid};
 use crate::task::{CAP_SYS_ADMIN, capable};
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use crate::util::list::WeakList;
+use crate::util::pod::IntoBytes;
 
 /// `AUTOFS_SUPER_MAGIC` (Linux `include/uapi/linux/magic.h`).
 pub const AUTOFS_SUPER_MAGIC: u64 = 0x0187;
@@ -110,6 +113,20 @@ struct AutofsV5Packet {
     name: [u8; 256],
     _pad: u32,
 }
+crate::pod!(AutofsV5Packet {
+    proto_version,
+    ptype,
+    wait_queue_token,
+    dev,
+    ino,
+    uid,
+    gid,
+    pid,
+    tgid,
+    len,
+    name,
+    _pad
+});
 
 const _: () = assert!(core::mem::size_of::<AutofsV5Packet>() == 304);
 
@@ -145,17 +162,13 @@ struct AutofsWaiter {
 
 struct AutofsState {
     pipefd: i32,
-    oz_pgrp: u32,
     version: u32,
     sub_version: u32,
     min_proto: u32,
     max_proto: u32,
     autofs_type: u32,
     timeout_secs: u64,
-    catatonic: bool,
     next_token: u32,
-    last_uid: u32,
-    last_gid: u32,
     waiters: Vec<Arc<AutofsWaiter>>,
 }
 
@@ -166,6 +179,10 @@ pub struct AutofsSbInfo {
     /// Protects the daemon communication pipe `FileRef` (cloned before writing
     /// so no lock is held across pipe I/O).
     pipe: Mutex<Option<FileRef>>,
+    /// Daemon process group ID (atomic so `is_oz_mode()` is lock-free / RCU-safe).
+    oz_pgrp: AtomicU32,
+    /// True once transitioned to catatonic mode (atomic so `is_oz_mode()` is lock-free).
+    catatonic: AtomicBool,
     /// Wait queue for threads blocked awaiting daemon `READY`/`FAIL`.
     wq: WaitQueue,
     /// Next inode number for entries created inside an indirect autofs dir.
@@ -178,8 +195,8 @@ impl SuperBlockData for AutofsSbInfo {}
 
 impl AutofsSbInfo {
     fn is_oz_mode(&self) -> bool {
-        let st = self.state.lock();
-        st.catatonic || current_pgid_vnr() == st.oz_pgrp
+        self.catatonic.load(Ordering::Acquire)
+            || current_pgid_vnr() == self.oz_pgrp.load(Ordering::Acquire)
     }
 
     pub fn autofs_type(&self) -> u32 {
@@ -187,9 +204,9 @@ impl AutofsSbInfo {
     }
 
     fn set_catatonic(&self) {
+        self.catatonic.store(true, Ordering::Release);
         let waiters = {
             let mut st = self.state.lock();
-            st.catatonic = true;
             core::mem::take(&mut st.waiters)
         };
         *self.pipe.lock() = None;
@@ -223,14 +240,7 @@ impl AutofsSbInfo {
         let Some(pipe) = pipe else {
             return Err(KernelError::NotFound);
         };
-        // SAFETY: `AutofsV5Packet` is a `#[repr(C)]` plain-old-data struct with
-        // all padding explicitly initialized in `_pad`.
-        let bytes = unsafe {
-            core::slice::from_raw_parts(
-                core::ptr::from_ref(pkt).cast::<u8>(),
-                core::mem::size_of::<AutofsV5Packet>(),
-            )
-        };
+        let bytes = pkt.as_bytes();
         match pipe.write_at(bytes, None, RwFlags::empty(), None) {
             Ok(n) if n == bytes.len() => Ok(()),
             Ok(_) | Err(_) => {
@@ -253,11 +263,9 @@ impl AutofsSbInfo {
 
         let (waiter, should_send, version) = {
             let mut st = self.state.lock();
-            if st.catatonic {
+            if self.catatonic.load(Ordering::Acquire) {
                 return Err(KernelError::NotFound);
             }
-            st.last_uid = uid;
-            st.last_gid = gid;
             if let Some(existing) = st
                 .waiters
                 .iter()
@@ -365,6 +373,11 @@ enum AutofsInodeData {
         /// True for placeholder directories created by non-oz indirect lookups
         /// before `autofs_d_manage` wakes the daemon (avoids sleeping under `i_rwsem`).
         pending: AtomicBool,
+        /// Per-dentry requester credentials (Linux `autofs_info.{uid, gid}`),
+        /// recorded when an automount wait is triggered on this entry.
+        req_uid: AtomicU32,
+        req_gid: AtomicU32,
+        req_set: AtomicBool,
     },
     Symlink(Vec<u8>),
 }
@@ -411,13 +424,61 @@ fn new_dir_data(pending: bool) -> AutofsInodeData {
     AutofsInodeData::Dir {
         children: Mutex::new(BTreeMap::new()),
         pending: AtomicBool::new(pending),
+        req_uid: AtomicU32::new(u32::MAX),
+        req_gid: AtomicU32::new(u32::MAX),
+        req_set: AtomicBool::new(false),
     }
+}
+
+fn dir_set_requester(inode: &Inode, uid: u32, gid: u32) {
+    if let Some(p) = inode.get_private()
+        && let Some(AutofsInodeData::Dir {
+            req_uid,
+            req_gid,
+            req_set,
+            ..
+        }) = p.as_any().downcast_ref::<AutofsInodeData>()
+    {
+        req_uid.store(uid, Ordering::Relaxed);
+        req_gid.store(gid, Ordering::Relaxed);
+        req_set.store(true, Ordering::Release);
+    }
+}
+
+fn dir_get_requester(inode: &Inode) -> Option<(u32, u32)> {
+    let p = inode.get_private()?;
+    match p.as_any().downcast_ref::<AutofsInodeData>() {
+        Some(AutofsInodeData::Dir {
+            req_uid,
+            req_gid,
+            req_set,
+            ..
+        }) if req_set.load(Ordering::Acquire) => Some((
+            req_uid.load(Ordering::Relaxed),
+            req_gid.load(Ordering::Relaxed),
+        )),
+        _ => None,
+    }
+}
+
+fn is_root_inode(sb: &SuperBlock, inode: &Inode) -> bool {
+    sb.get_root().and_then(|r| r.get_inode()).is_some_and(|ri| {
+        core::ptr::eq(
+            core::ptr::from_ref::<Inode>(&ri),
+            core::ptr::from_ref(inode),
+        )
+    })
 }
 
 struct AutofsInodeOps;
 
-impl InodeOps for AutofsInodeOps {
-    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
+impl AutofsInodeOps {
+    fn lookup_impl(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        may_automount: bool,
+    ) -> Result<InodeRef, KernelError> {
         let Some(sb) = dir.superblock() else {
             return Err(KernelError::NotFound);
         };
@@ -430,10 +491,14 @@ impl InodeOps for AutofsInodeOps {
             if let Some(child) = map.get(name) {
                 return Ok(child.clone());
             }
-            // Indirect mount missing entry: allocate a pending placeholder dir
-            // without sleeping under `dir.i_rwsem`; `autofs_d_manage` performs
-            // the blocking daemon handshake after `i_rwsem` is released.
-            if sbi.autofs_type() == AUTOFS_TYPE_INDIRECT && !sbi.is_oz_mode() {
+            // Indirect mount missing entry: only root children trigger mounts
+            // (Linux IS_ROOT(dentry->d_parent)), and only on traversal lookups
+            // (not create/unlink/rename lookups which never call d_manage).
+            if may_automount
+                && sbi.autofs_type() == AUTOFS_TYPE_INDIRECT
+                && !sbi.is_oz_mode()
+                && is_root_inode(sb, dir)
+            {
                 let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
                 let cred = current_cred();
                 let now = crate::time::TIMEKEEPER.current_time();
@@ -455,6 +520,44 @@ impl InodeOps for AutofsInodeOps {
             }
             Err(KernelError::NotFound)
         })?
+    }
+}
+
+impl InodeOps for AutofsInodeOps {
+    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
+        self.lookup_impl(dir, name, false)
+    }
+
+    fn lookup_for_walk(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        may_automount: bool,
+    ) -> Result<Found, KernelError> {
+        Ok(Found {
+            inode: Some(self.lookup_impl(dir, name, may_automount)?),
+            d_time: 0,
+        })
+    }
+
+    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+        if mask & MAY_WRITE != 0
+            && let Some(sb) = inode.superblock()
+            && let Some(sbi) = sb_info(sb)
+            && !sbi.is_oz_mode()
+        {
+            return Err(KernelError::PermissionDenied);
+        }
+        generic_permission(cred, inode, mask)
+    }
+
+    fn create(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _mode: InodeMode,
+    ) -> Result<InodeRef, KernelError> {
+        Err(KernelError::PermissionDenied)
     }
 
     fn mkdir(&self, dir: &Inode, name: &[u8], mode: InodeMode) -> Result<InodeRef, KernelError> {
@@ -673,20 +776,22 @@ fn autofs_do_expire(file: &File, sbi: &AutofsSbInfo, how: u32) -> Result<(), Ker
     let Some(mnt) = file.mnt() else {
         return Err(KernelError::WouldBlock);
     };
-    if !mnt.has_any_children() {
-        return Err(KernelError::WouldBlock);
-    }
-    let ptype = if sbi.autofs_type() == AUTOFS_TYPE_INDIRECT {
-        AUTOFS_PTYPE_EXPIRE_INDIRECT
+    if sbi.autofs_type() == AUTOFS_TYPE_INDIRECT {
+        let Some((name, ino)) = mnt.first_child_mp() else {
+            return Err(KernelError::WouldBlock);
+        };
+        sbi.wait_for_daemon(&name, AUTOFS_PTYPE_EXPIRE_INDIRECT, ino)
     } else {
-        AUTOFS_PTYPE_EXPIRE_DIRECT
-    };
-    let ino = file.get_inode().map_or(1, |i| i.ino);
-    sbi.wait_for_daemon(b"", ptype, ino)
+        if !mnt.has_any_children() {
+            return Err(KernelError::WouldBlock);
+        }
+        let ino = file.get_inode().map_or(1, |i| i.ino);
+        sbi.wait_for_daemon(b"", AUTOFS_PTYPE_EXPIRE_DIRECT, ino)
+    }
 }
 
 /// VFS `d_manage` hook for autofs direct, offset, and indirect dentries.
-fn autofs_d_manage(path: &Path, allow_automount: bool) -> Result<(), KernelError> {
+fn autofs_d_manage(path: &Path, allow_automount: bool, no_xdev: bool) -> Result<(), KernelError> {
     // If a backing filesystem is already mounted on top, let VFS cross straight into it.
     let crossed = follow_mount(path.clone());
     if !crossed.same(path) {
@@ -700,22 +805,24 @@ fn autofs_d_manage(path: &Path, allow_automount: bool) -> Result<(), KernelError
         return Ok(());
     };
 
-    let is_root = sb
-        .get_root()
-        .is_some_and(|r| DentryRef::ptr_eq(&r, &path.dentry));
+    let root_d = sb.get_root();
+    let is_root = root_d
+        .as_ref()
+        .is_some_and(|r| DentryRef::ptr_eq(r, &path.dentry));
 
     if sbi.autofs_type() == AUTOFS_TYPE_INDIRECT {
-        // Indirect root directory never triggers automount; only its child entries do.
-        if is_root {
+        // Indirect root directory and non-root-child dentries are not managed
+        // transit points in Linux (fs/autofs/root.c:542): never trigger or EXDEV.
+        let parent_is_root = root_d.as_ref().is_some_and(|r| {
+            path.dentry
+                .get_parent()
+                .is_some_and(|pd| DentryRef::ptr_eq(r, &pd))
+        });
+        if is_root || !parent_is_root {
             return Err(KernelError::IsDirectory);
         }
         let inode = path.dentry.get_inode().ok_or(KernelError::NotFound)?;
-        if !dir_is_pending(&inode) {
-            return Err(KernelError::IsDirectory);
-        }
-        if sbi.is_oz_mode() {
-            return Err(KernelError::IsDirectory);
-        }
+        let pending = dir_is_pending(&inode);
         let name = path.dentry.name();
         let cleanup_pending = || {
             if let Some(parent_d) = path.dentry.get_parent()
@@ -736,6 +843,19 @@ fn autofs_d_manage(path: &Path, allow_automount: bool) -> Result<(), KernelError
             }
             let _ = crate::fs::dentry::d_drop(&path.dentry);
         };
+        // Root children of an indirect mount have DCACHE_MANAGE_TRANSIT in Linux,
+        // so __traverse_mounts returns EXDEV under LOOKUP_NO_XDEV.
+        if no_xdev {
+            if pending {
+                cleanup_pending();
+            }
+            return Err(KernelError::CrossDevice);
+        }
+        if !pending || sbi.is_oz_mode() {
+            return Err(KernelError::IsDirectory);
+        }
+        let cred = current_cred();
+        dir_set_requester(&inode, cred.uid, cred.gid);
         // Linux follow_automount(): negative (pending) indirect autofs entries
         // always invoke the daemon even under AT_NO_AUTOMOUNT (e.g. lstat),
         // because the daemon must either instantiate them or FAIL(ENOENT).
@@ -750,11 +870,22 @@ fn autofs_d_manage(path: &Path, allow_automount: bool) -> Result<(), KernelError
             }
         }
     } else {
-        // Direct / offset mount triggers on the root dentry.
-        if !is_root || sbi.is_oz_mode() || !allow_automount {
+        // Direct / offset mount triggers on the root dentry (DCACHE_MANAGE_TRANSIT).
+        if !is_root {
             return Err(KernelError::IsDirectory);
         }
-        let ino = path.dentry.get_inode().map_or(1, |i| i.ino);
+        if no_xdev {
+            return Err(KernelError::CrossDevice);
+        }
+        if sbi.is_oz_mode() || !allow_automount {
+            return Err(KernelError::IsDirectory);
+        }
+        let inode = path.dentry.get_inode();
+        let ino = inode.as_ref().map_or(1, |i| i.ino);
+        if let Some(ref ri) = inode {
+            let cred = current_cred();
+            dir_set_requester(ri, cred.uid, cred.gid);
+        }
         sbi.wait_for_daemon(b"", AUTOFS_PTYPE_MISSING_DIRECT, ino)?;
         Ok(())
     }
@@ -792,10 +923,11 @@ impl SuperOps for AutofsSuperOps {
             _ => "indirect",
         };
         let mut s = String::new();
+        let oz_pgrp = sbi.oz_pgrp.load(Ordering::Relaxed);
         let _ = write!(
             s,
             ",fd={},pgrp={},timeout={},minproto={},maxproto={},{}",
-            st.pipefd, st.oz_pgrp, st.timeout_secs, st.min_proto, st.max_proto, kind
+            st.pipefd, oz_pgrp, st.timeout_secs, st.min_proto, st.max_proto, kind
         );
         out.extend_from_slice(s.as_bytes());
     }
@@ -921,20 +1053,18 @@ fn fill_super(
     let sbi = try_arc(AutofsSbInfo {
         state: Mutex::new(AutofsState {
             pipefd,
-            oz_pgrp: opts.pgrp,
             version,
             sub_version: AUTOFS_PROTO_SUBVERSION,
             min_proto: opts.min_proto,
             max_proto: opts.max_proto,
             autofs_type: opts.autofs_type,
             timeout_secs: 300,
-            catatonic: false,
             next_token: 1,
-            last_uid: 0,
-            last_gid: 0,
             waiters: Vec::new(),
         }),
         pipe: Mutex::new(Some(pipe_file)),
+        oz_pgrp: AtomicU32::new(opts.pgrp),
+        catatonic: AtomicBool::new(false),
         wq: WaitQueue::new(),
         next_ino: AtomicU64::new(2),
         dev_user,
@@ -1101,9 +1231,9 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             {
                 let mut st = sbi.state.lock();
                 st.pipefd = new_pipefd;
-                st.catatonic = false;
-                st.oz_pgrp = current_pgid_vnr();
             }
+            sbi.oz_pgrp.store(current_pgid_vnr(), Ordering::Release);
+            sbi.catatonic.store(false, Ordering::Release);
             0
         }
         AUTOFS_DEV_IOCTL_CATATONIC => {
@@ -1128,10 +1258,12 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
         }
         AUTOFS_DEV_IOCTL_REQUESTER => {
             let f = fget(hdr.ioctlfd)?;
-            let sbi = sbi_of_file(&f)?;
-            let st = sbi.state.lock();
-            hdr.arg0 = st.last_uid;
-            hdr.arg1 = st.last_gid;
+            let _sbi = sbi_of_file(&f)?;
+            hdr.arg0 = u32::MAX;
+            hdr.arg1 = u32::MAX;
+            let (uid, gid) = lookup_requester_for_path(&f, &path_bytes)?;
+            hdr.arg0 = uid;
+            hdr.arg1 = gid;
             0
         }
         AUTOFS_DEV_IOCTL_EXPIRE => {
@@ -1163,20 +1295,58 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
     };
 
     // Write back updated 24-byte header (trailing path bytes remain unchanged).
-    // SAFETY: `AutofsDevIoctlHdr` is `Pod` (`IntoBytes`).
-    let raw = unsafe {
-        core::slice::from_raw_parts(
-            core::ptr::from_ref(&hdr).cast::<u8>(),
-            AUTOFS_DEV_IOCTL_HDR_SIZE,
-        )
-    };
-    if copy_to_user(arg, raw).is_err() {
+    if copy_to_user(arg, hdr.as_bytes()).is_err() {
         if let Some(fd) = opened_fd {
             let _ = sys_close(fd);
         }
         return Err(KernelError::BadAddress);
     }
     Ok(ret)
+}
+
+/// Resolve `req_path` within the autofs mount opened on `file` and return the
+/// per-dentry requester `(uid, gid)` recorded when that entry triggered a mount
+/// (Linux `autofs_dev_ioctl_requester`).
+fn lookup_requester_for_path(file: &File, req_path: &[u8]) -> Result<(u32, u32), KernelError> {
+    if req_path.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mnt = file.mnt().ok_or(KernelError::InvalidArgument)?;
+    let fs = current_fs().ok_or(KernelError::NotFound)?;
+    let root = fs.get_root();
+    let (mnt_path, reached) = d_path(&Path::new(mnt.clone(), mnt.root.clone()), &root);
+    if !reached {
+        return Err(KernelError::NotFound);
+    }
+    fn trim(b: &[u8]) -> &[u8] {
+        let end = b.iter().rposition(|&c| c != b'/').map_or(0, |i| i + 1);
+        if end == 0 && !b.is_empty() {
+            b"/"
+        } else {
+            &b[..end]
+        }
+    }
+    let target_path = trim(req_path);
+    let base_path = trim(&mnt_path);
+
+    let mut cur = mnt.root.get_inode().ok_or(KernelError::NotFound)?;
+    if target_path != base_path {
+        let rel = if base_path == b"/" {
+            target_path
+                .strip_prefix(b"/")
+                .ok_or(KernelError::NotFound)?
+        } else {
+            target_path
+                .strip_prefix(base_path)
+                .and_then(|rest| rest.strip_prefix(b"/"))
+                .ok_or(KernelError::NotFound)?
+        };
+        for comp in rel.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+            let next = with_dir_children(&cur, |c| c.lock().get(comp).cloned())?;
+            cur = next.ok_or(KernelError::NotFound)?;
+        }
+    }
+    dir_get_requester(&cur).ok_or(KernelError::NotFound)
 }
 
 /// Register `/dev/autofs` (major 10, minor 235) under `MISC_CLASS`.

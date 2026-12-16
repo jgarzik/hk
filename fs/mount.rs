@@ -724,6 +724,16 @@ impl Mount {
         self.has_children(&*MOUNT_LOCK.read_excl())
     }
 
+    /// Return the mountpoint `(name, ino)` of the first direct child submount
+    /// attached beneath this mount (used by autofs indirect expire).
+    pub fn first_child_mp(&self) -> Option<(Vec<u8>, u64)> {
+        let g = namespace_read();
+        let child = self.kids(&*g).next()?;
+        let mp = child.get_mountpoint(&*g)?;
+        let ino = mp.get_inode().map_or(1, |i| i.ino);
+        Some((mp.name().to_vec(), ino))
+    }
+
     /// This mount or its superblock is read-only (Linux
     /// __mnt_is_readonly)
     pub fn is_readonly(&self) -> bool {

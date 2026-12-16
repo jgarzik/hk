@@ -12,6 +12,12 @@ const AUTOFS_PTYPE_MISSING_DIRECT: i32 = 5;
 
 const AUTOFS_IOC_READY: u64 = 0x9360;
 const AUTOFS_IOC_FAIL: u64 = 0x9361;
+const AUTOFS_IOC_EXPIRE_MULTI: u64 = 0x4004_9366;
+const AUTOFS_EXP_IMMEDIATE: u32 = 1;
+const AUTOFS_PTYPE_EXPIRE_INDIRECT: i32 = 4;
+const EACCES: i32 = 13;
+const EXDEV: i32 = 18;
+const RESOLVE_NO_XDEV: u64 = 0x01;
 
 const AUTOFS_DEV_IOCTL_VERSION: u64 = 0xc018_9371;
 const AUTOFS_DEV_IOCTL_PROTOVER: u64 = 0xc018_9372;
@@ -487,13 +493,58 @@ pub fn run_tests() {
         return;
     }
 
+    // Daemon creates a multi-mount subdir (/tmp/auto_ind/sub with a submount on
+    // /tmp/auto_ind/sub/leaf so Linux v5 path_has_submounts("/tmp/auto_ind/sub")
+    // is true and stepping into /tmp/auto_ind/sub does not trigger the daemon).
+    let _ = sys_mkdir(b"/tmp/auto_ind/sub\0".as_ptr(), 0o755);
+    let _ = sys_mkdir(b"/tmp/auto_ind/sub/leaf\0".as_ptr(), 0o755);
+    let _ = sys_mount(
+        b"tmpfs\0".as_ptr(),
+        b"/tmp/auto_ind/sub/leaf\0".as_ptr(),
+        b"tmpfs\0".as_ptr(),
+        0,
+        0,
+    );
+
     let pid3 = sys_fork();
     if pid3 == 0 {
         let _ = sys_setsid();
+        // Non-oz mkdir on indirect root must return EACCES without creating a phantom dir.
+        if sys_mkdir(b"/tmp/auto_ind/no_perm\0".as_ptr(), 0o755) != -(EACCES as i64) {
+            sys_exit(26);
+        }
+        // Miss below root (/tmp/auto_ind/sub/missing) must return ENOENT without triggering daemon.
+        let mut lst = Stat::default();
+        if sys_lstat(b"/tmp/auto_ind/sub/missing\0".as_ptr(), &mut lst) != -(ENOENT as i64) {
+            sys_exit(27);
+        }
+        // RESOLVE_NO_XDEV: indirect root is not a managed transit point so
+        // walking from sub -> ".." (root) succeeds, while stepping into root
+        // child "sub" (DCACHE_MANAGE_TRANSIT) returns EXDEV on Linux.
+        let subfd = sys_open(
+            b"/tmp/auto_ind/sub\0".as_ptr(),
+            (O_RDONLY | O_DIRECTORY) as u32,
+            0,
+        );
+        if subfd < 0 {
+            sys_exit(28);
+        }
+        let mut how = [0u8; 24];
+        how[0..8].copy_from_slice(&((O_RDONLY | O_DIRECTORY) as u64).to_ne_bytes());
+        how[16..24].copy_from_slice(&RESOLVE_NO_XDEV.to_ne_bytes());
+        let xfd = sys_openat2(subfd as i32, b"..\0".as_ptr(), how.as_ptr(), how.len());
+        sys_close(subfd as u64);
+        if xfd < 0 {
+            sys_exit(28);
+        }
+        sys_close(xfd as u64);
+        if sys_openat2(dirfd as i32, b"sub\0".as_ptr(), how.as_ptr(), how.len()) != -(EXDEV as i64)
+        {
+            sys_exit(28);
+        }
         // Linux follow_automount(): lstat on a missing indirect entry wakes the
         // daemon (negative trigger dentry); when the daemon replies FAIL, lstat
         // returns ENOENT without leaving a phantom directory.
-        let mut lst = Stat::default();
         if sys_lstat(b"/tmp/auto_ind/ghost_none\0".as_ptr(), &mut lst) != -(ENOENT as i64) {
             sys_exit(29);
         }
@@ -550,15 +601,49 @@ pub fn run_tests() {
     let _ = sys_ioctl(dirfd as i32, AUTOFS_IOC_READY, pkt3.wait_queue_token as u64);
     let ec3 = wait_child(pid3);
 
+    // Clean up /tmp/auto_ind/sub/leaf before testing indirect expire on "item".
+    let _ = sys_umount2(b"/tmp/auto_ind/sub/leaf\0".as_ptr(), MNT_DETACH);
+    let _ = sys_rmdir(b"/tmp/auto_ind/sub/leaf\0".as_ptr());
+    let _ = sys_rmdir(b"/tmp/auto_ind/sub\0".as_ptr());
+
+    // 4c. Immediate expire on indirect mount must send the mounted child's name ("item").
+    let pid_exp = sys_fork();
+    if pid_exp == 0 {
+        let how: u32 = AUTOFS_EXP_IMMEDIATE;
+        let er = sys_ioctl(
+            dirfd as i32,
+            AUTOFS_IOC_EXPIRE_MULTI,
+            (&how as *const u32) as u64,
+        );
+        sys_exit(if er == 0 { 0 } else { 40 });
+    }
+    let rd_exp = read_exact(p3[0], &mut pkt_bytes);
+    let pkt_exp: AutofsV5Packet = unsafe { core::ptr::read_unaligned(pkt_bytes.as_ptr().cast()) };
+    let exp_ok = rd_exp == pkt_bytes.len() as i64
+        && pkt_exp.ptype == AUTOFS_PTYPE_EXPIRE_INDIRECT
+        && pkt_exp.len == 4
+        && &pkt_exp.name[..4] == b"item";
+    let _ = sys_umount2(b"/tmp/auto_ind/item\0".as_ptr(), MNT_DETACH);
+    let _ = sys_ioctl(
+        dirfd as i32,
+        AUTOFS_IOC_READY,
+        pkt_exp.wait_queue_token as u64,
+    );
+    let ec_exp = wait_child(pid_exp);
+
     sys_close(dirfd as u64);
     sys_close(p3[0] as u64);
-    let _ = sys_umount2(b"/tmp/auto_ind/item\0".as_ptr(), MNT_DETACH);
     let _ = sys_umount2(b"/tmp/auto_ind\0".as_ptr(), MNT_DETACH);
     let _ = sys_rmdir(b"/tmp/auto_ind\0".as_ptr());
     sys_close(devfd as u64);
 
-    if !ghost_ok || rd3 != pkt_bytes.len() as i64 || !name_ok || ec3 != 0 {
-        fail(b"AUTOFS_INDIRECT", b"indirect_trigger", ec3 as i64);
+    if !ghost_ok || rd3 != pkt_bytes.len() as i64 || !name_ok || ec3 != 0 || !exp_ok || ec_exp != 0
+    {
+        fail(
+            b"AUTOFS_INDIRECT",
+            b"indirect_trigger",
+            (ec3 as i64) * 100 + ec_exp as i64,
+        );
         return;
     }
     print(b"AUTOFS_INDIRECT:OK\n");

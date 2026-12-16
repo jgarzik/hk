@@ -314,7 +314,7 @@ pub fn lookup_one(
     let d = match lookup_dcache(parent, &dir, name, flags)? {
         Some(d) => d,
         None if dir.is_dead() => return Err(KernelError::NotFound),
-        None => d_alloc_lookup(parent, &dir, name)?,
+        None => d_alloc_lookup(parent, &dir, name, false)?,
     };
     positive(d)
 }
@@ -343,8 +343,13 @@ fn positive(d: DentryRef) -> Result<DentryRef, KernelError> {
 /// (`InodeOps::lookup_neg`: vfat, kernfs, cgroupfs; one killed at its
 /// last put, as ramfs's always_delete_dentry, is gone at once), else
 /// none (procfs: ENOENT)
-fn d_alloc_lookup(parent: &DentryRef, dir: &Inode, name: &[u8]) -> Result<DentryRef, KernelError> {
-    let found = dir.i_op().lookup_neg(dir, name)?;
+fn d_alloc_lookup(
+    parent: &DentryRef,
+    dir: &Inode,
+    name: &[u8],
+    may_automount: bool,
+) -> Result<DentryRef, KernelError> {
+    let found = dir.i_op().lookup_for_walk(dir, name, may_automount)?;
     // Stamped before it is hashed (Linux vfat_d_version_set,
     // kernfs_set_rev before d_splice_alias)
     let d = Dentry::prealloc(parent, name)?;
@@ -422,7 +427,7 @@ fn __lookup_slow(
     }
     match lookup_dcache(parent, dir, name, flags)? {
         Some(d) => Ok(d),
-        None => d_alloc_lookup(parent, dir, name),
+        None => d_alloc_lookup(parent, dir, name, true),
     }
 }
 
@@ -590,10 +595,7 @@ fn step_mounts(mut p: Path, f: LookupFlags, last: bool) -> Result<Path, KernelEr
         if p.dentry.is_managed()
             && let Some(manage) = p.dentry.d_op_manage()
         {
-            if f.no_xdev {
-                return Err(KernelError::CrossDevice);
-            }
-            match manage(&p, allow_automount) {
+            match manage(&p, allow_automount, f.no_xdev) {
                 Ok(()) => {}
                 Err(KernelError::IsDirectory) => return Ok(p),
                 Err(e) => return Err(e),
@@ -991,7 +993,7 @@ impl<'a> Nd<'a> {
         // (Linux ->lookup's NULL)
         let d = match lookup_dcache(parent, dir, name, bits)? {
             Some(d) => Some(d),
-            None => match d_alloc_lookup(parent, dir, name) {
+            None => match d_alloc_lookup(parent, dir, name, !create) {
                 Err(KernelError::NotFound) => None,
                 r => Some(r?),
             },

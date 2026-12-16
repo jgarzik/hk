@@ -193,15 +193,18 @@ pub struct DentryOps {
     pub d_prune: Option<fn(&Dentry)>,
     /// Manage transit through a mountpoint or automount trigger (Linux
     /// `d_manage` + `d_automount`). `allow_automount` is true unless this
-    /// is the final component of a lookup with `AT_NO_AUTOMOUNT`.
+    /// is the final component of a lookup with `AT_NO_AUTOMOUNT`; `no_xdev`
+    /// is true under `RESOLVE_NO_XDEV` (an automount trigger must return
+    /// `CrossDevice` instead of mounting, while non-trigger dentries return
+    /// `IsDirectory` so walks inside the same mount succeed).
     /// Returns `Ok(())` to follow mounts, `Err(KernelError::IsDirectory)`
     /// (`-EISDIR`, Linux convention) to stay on this dentry without
     /// automounting, or another error to abort lookup.
     pub d_manage: Option<ManageFn>,
 }
 
-/// [`DentryOps::d_manage`] callback type.
-pub type ManageFn = fn(&Path, bool) -> Result<(), KernelError>;
+/// [`DentryOps::d_manage`] callback type: `(path, allow_automount, no_xdev)`.
+pub type ManageFn = fn(&Path, bool, bool) -> Result<(), KernelError>;
 
 /// [`DentryOps::d_compare`]: the cached child `dentry`, named `stored`,
 /// is the one a lookup of `name` wants (Linux d_compare(dentry, len,
