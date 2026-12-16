@@ -555,6 +555,12 @@ pub const SYS_TIMES: u64 = 100;
 pub const SYS_SYSINFO: u64 = 99;
 /// getrandom(buf, buflen, flags)
 pub const SYS_GETRANDOM: u64 = 318;
+/// init_module(module_image, len, param_values)
+pub const SYS_INIT_MODULE: u64 = 175;
+/// delete_module(name, flags)
+pub const SYS_DELETE_MODULE: u64 = 176;
+/// finit_module(fd, param_values, flags)
+pub const SYS_FINIT_MODULE: u64 = 313;
 /// acct(filename) - Enable/disable process accounting
 pub const SYS_ACCT: u64 = 163;
 
@@ -967,6 +973,9 @@ pub fn sys_of(nr: u64) -> Option<Sys> {
         SYS_GETPPID => Sys::Getppid,
         SYS_GETPRIORITY => Sys::Getpriority,
         SYS_GETRANDOM => Sys::Getrandom,
+        SYS_INIT_MODULE => Sys::InitModule,
+        SYS_DELETE_MODULE => Sys::DeleteModule,
+        SYS_FINIT_MODULE => Sys::FinitModule,
         SYS_GETRESGID => Sys::Getresgid,
         SYS_GETRESUID => Sys::Getresuid,
         SYS_GETRLIMIT => Sys::Getrlimit,

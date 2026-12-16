@@ -17,6 +17,7 @@ Linux: `Documentation/arch/x86/x86_64/mm.rst`.
 | `ffffc90040000000 - ffffc9005fffffff` | 512 MB | kernel stacks, 64 KB slots (`VMSTACK_START`) |
 | `ffffea0000000000 - ...` | 1/64 of RAM | struct page array (`VMEMMAP_START`) |
 | `ffffffff80000000 - ...` | image | kernel image (`__START_KERNEL_map`, -2 GB) |
+| `ffffffffc0000000 - ffffffffc3ffffff` | 64 MB | loadable `.ko` modules (`MODULES_VADDR`) |
 
 - **Kernel image**: GRUB loads it at physical 1 MB; it is linked at
   `0xffffffff80000000 + physical` (the kernel code model). Text is
@@ -59,6 +60,7 @@ Linux: `Documentation/arch/arm64/memory.rst`.
 | `0000000000000000 - 0000ffffffffffff` | 256 TB | user space (TTBR0, `TASK_SIZE`) |
 | `ffff000000000000 - ...` | RAM | linear map of RAM (`PAGE_OFFSET` + phys) |
 | `ffff800040100000 - ...` | image | kernel image (`KIMAGE_OFFSET` + phys) |
+| `ffff800044000000 - ffff800047ffffff` | 64 MB | loadable `.ko` modules (`MODULES_VADDR`) |
 | `ffff800100000000 - ffff80013fffffff` | 1 GB | vmalloc/ioremap window |
 | `ffff800140000000 - ffff80015fffffff` | 512 MB | kernel stacks, 64 KB slots (`VMSTACK_START`) |
 | `ffff800200000000 - ffff80023fffffff` | 1 GB | device window: physical 0-1 GB as Device-nGnRnE (`io_va`) |

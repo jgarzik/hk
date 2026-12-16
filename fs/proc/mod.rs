@@ -2687,10 +2687,6 @@ fn gen_version() -> Vec<u8> {
 }
 
 /// /proc/modules: empty while hk has no loadable modules
-fn gen_modules() -> Vec<u8> {
-    Vec::new()
-}
-
 /// /proc/cmdline: the kernel command line (Linux cmdline_proc_show)
 fn gen_cmdline() -> Vec<u8> {
     let mut v = Vec::from(crate::cmdline::saved().as_bytes());
@@ -3099,7 +3095,7 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
     )?;
     root.file(sb, "stat", ro, file(crate::task::percpu::proc_stat))?;
     root.file(sb, "consoles", ro, file(crate::console::proc_consoles))?;
-    root.file(sb, "modules", ro, file(gen_modules))?;
+    root.file(sb, "modules", ro, file(crate::module::proc_modules))?;
     root.file(sb, "swaps", ro, file(crate::mm::swap::swapfile::proc_swaps))?;
 
     build_sys(sb, &mut root)?;

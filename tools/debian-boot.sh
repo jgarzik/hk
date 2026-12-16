@@ -293,7 +293,7 @@ else
         ISO_DIR="$WORK/iso"
         rm -rf "$ISO_DIR"
         mkdir -p "$ISO_DIR/boot/grub"
-        cp "$HK_KERNEL" "$ISO_DIR/boot/kernel"
+        objcopy --strip-debug "$HK_KERNEL" "$ISO_DIR/boot/kernel"
         ln "$COMBINED_CPIO" "$ISO_DIR/boot/initramfs.cpio" 2>/dev/null || cp "$COMBINED_CPIO" "$ISO_DIR/boot/initramfs.cpio"
         cat > "$ISO_DIR/boot/grub/grub.cfg" <<GRUB
 set timeout=0

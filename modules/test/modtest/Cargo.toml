@@ -1,0 +1,16 @@
+[package]
+name = "hk-modtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Test .ko module verifying kernel heap, printk, and inter-module deps"
+
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+
+[lints]
+workspace = true

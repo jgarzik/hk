@@ -1,0 +1,211 @@
+//! Virtual memory allocator for loadable kernel modules (`MODULES_VADDR`).
+//!
+//! Allocates page-aligned regions inside `arch::paging::MODULES_VADDR..+MODULES_SIZE`
+//! using the shared `mm::vmalloc::Map` bitmap, maps pages initially RW+NX for
+//! section copying and relocation, and seals each region to strict W^X before
+//! module `init()` executes (`TEXT` R+X + icache sync, `RODATA` R, `DATA` RW NX).
+//!
+//! Locking (doc/LOCKING.md 3.11 Modules):
+//! - `AREA`: spin leaf (`sync::spin::Mutex<Map>`), bitmap updates only.
+//! - `FLUSH`: sleeping `sync::Mutex<()>`, serializes lazy TLB purges.
+
+use crate::arch::paging::{MODULES_SIZE, MODULES_VADDR};
+use crate::arch::{CurrentArch, IoremapOps};
+use crate::mm::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
+use crate::mm::tlb::flush_tlb_kernel_range;
+use crate::mm::vmalloc::Map;
+use crate::sync::Mutex as SleepMutex;
+use crate::sync::spin::Mutex as SpinMutex;
+use crate::util::error::KernelError;
+
+const PAGE_SIZE: u64 = 4096;
+const PAGES: usize = (MODULES_SIZE / PAGE_SIZE) as usize;
+const WORDS: usize = PAGES / 64;
+const AREA_END: u64 = MODULES_VADDR + MODULES_SIZE;
+
+static AREA: SpinMutex<Map<WORDS>> = SpinMutex::new(Map::new());
+static FLUSH: SleepMutex<()> = SleepMutex::new(());
+
+fn page_va(p: usize) -> u64 {
+    MODULES_VADDR + p as u64 * PAGE_SIZE
+}
+
+fn va_page(va: u64) -> usize {
+    ((va - MODULES_VADDR) / PAGE_SIZE) as usize
+}
+
+fn purge_dirty() {
+    let _g = FLUSH.lock();
+    let old = {
+        let mut a = AREA.lock();
+        if a.nr_dirty() == 0 {
+            return;
+        }
+        a.begin_purge()
+    };
+    flush_tlb_kernel_range(MODULES_VADDR, AREA_END);
+    AREA.lock().end_purge(old);
+}
+
+fn take_pages(n: usize) -> Result<u64, KernelError> {
+    if let Some(p) = AREA.lock().take(n) {
+        return Ok(page_va(p));
+    }
+    purge_dirty();
+    AREA.lock()
+        .take(n)
+        .map(page_va)
+        .ok_or(KernelError::OutOfMemory)
+}
+
+/// One page-aligned, guard-page-terminated W^X region of a loaded module.
+pub struct ModRegion {
+    base: u64,
+    pages: usize,
+}
+
+impl ModRegion {
+    /// Allocate `bytes` (rounded up to 4 KiB pages, zeroed) plus a trailing
+    /// unmapped guard page, initially mapped RW+NX for ELF loading.
+    pub fn alloc_zeroed(bytes: usize) -> Result<Self, KernelError> {
+        let pages = bytes.div_ceil(PAGE_SIZE as usize);
+        if pages == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        // Reserve `pages + 1` so the trailing guard page stays unmapped.
+        let base = take_pages(pages + 1)?;
+        for i in 0..pages {
+            let Some(frame) = crate::FRAME_ALLOCATOR.alloc() else {
+                // SAFETY: unwind only the `i` pages mapped so far in this fresh region.
+                unsafe { Self::unmap_and_free(base, i, pages + 1) };
+                return Err(KernelError::OutOfMemory);
+            };
+            // SAFETY: freshly allocated RAM frame reached via the direct map.
+            unsafe {
+                core::ptr::write_bytes(
+                    crate::arch::paging::phys_to_virt(frame),
+                    0,
+                    PAGE_SIZE as usize,
+                );
+            }
+            let va = base + i as u64 * PAGE_SIZE;
+            // SAFETY: `va` is inside our freshly allocated unmapped module range
+            // and `frame` is exclusively owned by this `ModRegion`.
+            if let Err(e) = unsafe { vmap_page(va, frame) } {
+                crate::FRAME_ALLOCATOR.free_pages(frame, 0);
+                // SAFETY: unwind the `i` pages mapped before this one.
+                unsafe { Self::unmap_and_free(base, i, pages + 1) };
+                return Err(e);
+            }
+        }
+        if CurrentArch::FLUSH_NEW {
+            flush_tlb_kernel_range(base, base + pages as u64 * PAGE_SIZE);
+        }
+        Ok(Self { base, pages })
+    }
+
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    pub fn size(&self) -> usize {
+        self.pages * PAGE_SIZE as usize
+    }
+
+    /// Writable byte slice during module formation (before `seal_*`).
+    ///
+    /// # Safety
+    /// Must only be called before sealing the region read-only (`seal_ro` or
+    /// `seal_rox`), while no aliases to this region exist.
+    pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
+        let ptr = core::ptr::with_exposed_provenance_mut::<u8>(self.base as usize);
+        // SAFETY: `[base, base + size)` is mapped RW and owned exclusively by `self`.
+        unsafe { core::slice::from_raw_parts_mut(ptr, self.size()) }
+    }
+
+    /// Seal this region read-only and non-executable (`MOD_RODATA`).
+    pub fn seal_ro(&mut self) -> Result<(), KernelError> {
+        self.set_prot(CurrentArch::PROT_KERNEL_RO, false)
+    }
+
+    /// Seal this region read-only and executable (`MOD_TEXT`), syncing icache.
+    pub fn seal_rox(&mut self) -> Result<(), KernelError> {
+        self.set_prot(CurrentArch::PROT_KERNEL_ROX, true)
+    }
+
+    fn set_prot(&mut self, prot: u64, exec: bool) -> Result<(), KernelError> {
+        for i in 0..self.pages {
+            let va = self.base + i as u64 * PAGE_SIZE;
+            // SAFETY: `va` is a mapped page exclusively owned by `self`.
+            unsafe { vmap_set_prot(va, prot)? };
+        }
+        if exec {
+            let ptr = core::ptr::with_exposed_provenance::<u8>(self.base as usize);
+            CurrentArch::sync_icache(ptr, self.size());
+        }
+        flush_tlb_kernel_range(self.base, self.base + self.size() as u64);
+        Ok(())
+    }
+
+    /// Unmap `mapped` pages, flush kernel TLBs on all CPUs, free their physical
+    /// frames, and return `reserved` VA slots to the bitmap.
+    ///
+    /// # Safety
+    /// Nothing may execute or reference `[base, base + mapped * PAGE_SIZE)`.
+    unsafe fn unmap_and_free(base: u64, mapped: usize, reserved: usize) {
+        let mut frames = alloc::vec::Vec::new();
+        let _ = frames.try_reserve(mapped);
+        for i in 0..mapped {
+            let va = base + i as u64 * PAGE_SIZE;
+            // SAFETY: caller guarantees no active references to this region.
+            if let Some(pa) = unsafe { vunmap_page(va) } {
+                if frames.len() < frames.capacity() {
+                    frames.push(pa);
+                } else {
+                    // Fallback: flush now before freeing this frame.
+                    flush_tlb_kernel_range(va, va + PAGE_SIZE);
+                    crate::FRAME_ALLOCATOR.free_pages(pa, 0);
+                }
+            }
+        }
+        if mapped > 0 {
+            flush_tlb_kernel_range(base, base + mapped as u64 * PAGE_SIZE);
+        }
+        for pa in frames {
+            crate::FRAME_ALLOCATOR.free_pages(pa, 0);
+        }
+        AREA.lock().put(va_page(base), reserved);
+    }
+}
+
+impl Drop for ModRegion {
+    fn drop(&mut self) {
+        // SAFETY: `ModRegion` is only dropped after `mod->exit()` completes (or
+        // on load failure before `init()` ran), when nothing references it.
+        unsafe { Self::unmap_and_free(self.base, self.pages, self.pages + 1) };
+    }
+}
+
+/// Complete W^X memory layout of a loaded module.
+pub struct ModMemory {
+    pub text: Option<ModRegion>,
+    pub rodata: Option<ModRegion>,
+    pub data: Option<ModRegion>,
+}
+
+impl ModMemory {
+    pub fn total_size(&self) -> usize {
+        self.text.as_ref().map_or(0, ModRegion::size)
+            + self.rodata.as_ref().map_or(0, ModRegion::size)
+            + self.data.as_ref().map_or(0, ModRegion::size)
+    }
+
+    pub fn text_base(&self) -> u64 {
+        self.text
+            .as_ref()
+            .map(ModRegion::base)
+            .or_else(|| self.rodata.as_ref().map(ModRegion::base))
+            .or_else(|| self.data.as_ref().map(ModRegion::base))
+            .unwrap_or(0)
+    }
+}

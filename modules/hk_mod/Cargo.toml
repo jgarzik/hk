@@ -1,0 +1,12 @@
+[package]
+name = "hk-mod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared SDK for hk loadable .ko kernel modules"
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

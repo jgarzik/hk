@@ -203,8 +203,15 @@ qemu_extra_args() {
 
 setup_arm_config() {
     QEMU_BIN="qemu-system-aarch64"
-    KERNEL="target/aarch64-unknown-none-softfloat/release/kernel"
-    INITRAMFS="user/initramfs-aarch64.cpio"
+    KERNEL="target/aarch64-unknown-none-softfloat/release/Image"
+    if [ ! -f "$KERNEL" ]; then
+        KERNEL="target/aarch64-unknown-none-softfloat/release/kernel"
+    fi
+    if [ -f "target/modules/aarch64/initramfs.cpio" ]; then
+        INITRAMFS="target/modules/aarch64/initramfs.cpio"
+    else
+        INITRAMFS="user/initramfs-aarch64.cpio"
+    fi
     SERIAL_LOG="$QEMU_LOG_DIR/serial_arm.log"
 
     # Check if kernel exists

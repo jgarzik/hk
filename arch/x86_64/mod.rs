@@ -24,6 +24,7 @@ pub mod irq_stack;
 pub mod irqflags;
 pub mod kmap;
 pub mod lapic;
+pub mod module;
 pub mod msr;
 pub mod multiboot2;
 pub mod paging;

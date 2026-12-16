@@ -27,7 +27,7 @@ targets=()
 for a in $ARCHS; do
     case $a in
         x86) targets+=(iso) ;;
-        arm) targets+=(build-arm) ;;
+        arm) targets+=(build-arm modules-arm) ;;
         *) echo "stress: unknown arch '$a' (x86 or arm)"; exit 2 ;;
     esac
 done

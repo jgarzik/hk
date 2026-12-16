@@ -1,0 +1,803 @@
+//! ELF64 `ET_REL` parser, W^X section layout, symbol/CRC resolution, and
+//! relocation application (Linux `kernel/module/main.c`, `version.c`,
+//! `strict_rwx.c`).
+
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem::size_of;
+
+use crate::arch::{CurrentArch, ModuleArchOps, ModulePlt};
+use crate::util::error::KernelError;
+use crate::util::kmem;
+
+use super::loader::{Module, ResolvedSymbol};
+use super::mem::{ModMemory, ModRegion};
+use super::{
+    KernelSymbol, MODULE_INIT_IGNORE_MODVERSIONS, MODULE_INIT_IGNORE_VERMAGIC, ModVersionInfo,
+    ThisModule, cstr_from_array, kernel_vermagic,
+};
+
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ET_REL: u16 = 1;
+
+const SHT_SYMTAB: u32 = 2;
+const SHT_STRTAB: u32 = 3;
+const SHT_RELA: u32 = 4;
+const SHT_NOBITS: u32 = 8;
+
+const SHF_WRITE: u64 = 0x1;
+const SHF_ALLOC: u64 = 0x2;
+const SHF_EXECINSTR: u64 = 0x4;
+
+const SHN_UNDEF: u16 = 0;
+const SHN_LORESERVE: u16 = 0xff00;
+const SHN_ABS: u16 = 0xfff1;
+const SHN_COMMON: u16 = 0xfff2;
+
+const STB_WEAK: u8 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Ehdr {
+    e_ident: [u8; 16],
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Shdr {
+    sh_name: u32,
+    sh_type: u32,
+    sh_flags: u64,
+    sh_addr: u64,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_info: u32,
+    sh_addralign: u64,
+    sh_entsize: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Sym {
+    st_name: u32,
+    st_info: u8,
+    st_other: u8,
+    st_shndx: u16,
+    st_value: u64,
+    st_size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Rela {
+    r_offset: u64,
+    r_info: u64,
+    r_addend: i64,
+}
+
+fn read_struct<T: Copy>(data: &[u8], off: usize) -> Result<T, KernelError> {
+    let end = off
+        .checked_add(size_of::<T>())
+        .ok_or(KernelError::ExecFormat)?;
+    if end > data.len() {
+        return Err(KernelError::ExecFormat);
+    }
+    // SAFETY: `off..end` is verified within `data`; `T` is a plain `#[repr(C)]`
+    // integer/array struct and we use `read_unaligned`.
+    Ok(unsafe { core::ptr::read_unaligned(data.as_ptr().add(off).cast::<T>()) })
+}
+
+fn cstr_at(table: &[u8], off: u32) -> Result<&str, KernelError> {
+    let start = off as usize;
+    if start >= table.len() {
+        return Err(KernelError::ExecFormat);
+    }
+    let tail = &table[start..];
+    let len = tail
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(KernelError::ExecFormat)?;
+    core::str::from_utf8(&tail[..len]).map_err(|_| KernelError::ExecFormat)
+}
+
+fn section_bytes<'a>(data: &'a [u8], sh: &Elf64Shdr) -> Result<&'a [u8], KernelError> {
+    if sh.sh_type == SHT_NOBITS {
+        return Ok(&[]);
+    }
+    let off = usize::try_from(sh.sh_offset).map_err(|_| KernelError::ExecFormat)?;
+    let sz = usize::try_from(sh.sh_size).map_err(|_| KernelError::ExecFormat)?;
+    let end = off.checked_add(sz).ok_or(KernelError::ExecFormat)?;
+    data.get(off..end).ok_or(KernelError::ExecFormat)
+}
+
+/// Parsed `.modinfo` metadata.
+pub struct ModInfo {
+    pub name: Option<String>,
+    pub vermagic: Option<String>,
+    pub license: Option<String>,
+    pub depends: Vec<String>,
+}
+
+/// Parse NUL-separated `key=value` entries from `.modinfo` (Linux `get_modinfo`).
+pub fn parse_modinfo(sec: &[u8]) -> Result<ModInfo, KernelError> {
+    let mut info = ModInfo {
+        name: None,
+        vermagic: None,
+        license: None,
+        depends: Vec::new(),
+    };
+    let mut i = 0;
+    while i < sec.len() {
+        while i < sec.len() && sec[i] == 0 {
+            i += 1;
+        }
+        if i >= sec.len() {
+            break;
+        }
+        let end = sec[i..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(sec.len(), |p| i + p);
+        let entry = core::str::from_utf8(&sec[i..end]).map_err(|_| KernelError::ExecFormat)?;
+        if let Some((k, v)) = entry.split_once('=') {
+            match k {
+                "name" => info.name = Some(v.to_string()),
+                "vermagic" => info.vermagic = Some(v.to_string()),
+                "license" => info.license = Some(v.to_string()),
+                "depends" => {
+                    for dep in v.split(',').filter(|s| !s.is_empty()) {
+                        kmem::try_reserve(&mut info.depends, 1)?;
+                        info.depends.push(dep.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        i = end + 1;
+    }
+    Ok(info)
+}
+
+/// Check vermagic compatibility (Linux `same_magic`: if CRCs are present, the
+/// leading release token may differ; otherwise exact match).
+pub fn vermagic_matches(mod_magic: &str, kernel_magic: &str, has_crcs: bool) -> bool {
+    if has_crcs {
+        let a = mod_magic
+            .find(' ')
+            .map_or(mod_magic, |idx| &mod_magic[idx..]);
+        let b = kernel_magic
+            .find(' ')
+            .map_or(kernel_magic, |idx| &kernel_magic[idx..]);
+        a == b
+    } else {
+        mod_magic == kernel_magic
+    }
+}
+
+/// One symbol exported by a loaded module (from its `__ksymtab`).
+#[derive(Clone)]
+pub struct ExportedSym {
+    pub name: String,
+    pub namespace: String,
+    pub addr: usize,
+    pub crc: u32,
+}
+
+/// Loaded, relocated, W^X-sealed ELF image ready for `init()`.
+pub struct LoadedImage {
+    pub name: String,
+    pub mem: ModMemory,
+    pub init_fn: Option<extern "C" fn() -> i32>,
+    pub exit_fn: Option<extern "C" fn()>,
+    pub deps: Vec<Arc<Module>>,
+    pub exports: Vec<ExportedSym>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegionKind {
+    None,
+    Text,
+    Rodata,
+    Data,
+}
+
+fn classify_section(sh: &Elf64Shdr) -> Result<RegionKind, KernelError> {
+    if sh.sh_flags & SHF_ALLOC == 0 {
+        return Ok(RegionKind::None);
+    }
+    let write = sh.sh_flags & SHF_WRITE != 0;
+    let exec = sh.sh_flags & SHF_EXECINSTR != 0;
+    if write && exec {
+        // Linux `module_enforce_rwx_sections`: reject W|X sections outright.
+        return Err(KernelError::ExecFormat);
+    }
+    if exec {
+        Ok(RegionKind::Text)
+    } else if write {
+        Ok(RegionKind::Data)
+    } else {
+        Ok(RegionKind::Rodata)
+    }
+}
+
+fn align_up(v: usize, align: usize) -> Result<usize, KernelError> {
+    let a = align.max(1);
+    if !a.is_power_of_two() {
+        return Err(KernelError::ExecFormat);
+    }
+    v.checked_add(a - 1)
+        .map(|x| x & !(a - 1))
+        .ok_or(KernelError::ExecFormat)
+}
+
+/// Parsed `__versions` table mapping imported symbol name -> expected CRC32.
+struct VersionTable {
+    entries: Vec<(String, u32)>,
+}
+
+impl VersionTable {
+    fn parse(
+        vers_sec: Option<&[u8]>,
+        ext_crc: Option<&[u8]>,
+        ext_name: Option<&[u8]>,
+    ) -> Result<Self, KernelError> {
+        let mut entries = Vec::new();
+        if let (Some(crcs), Some(names)) = (ext_crc, ext_name) {
+            if !crcs.len().is_multiple_of(4) {
+                return Err(KernelError::ExecFormat);
+            }
+            let mut npos = 0usize;
+            for &[b0, b1, b2, b3] in crcs.as_chunks::<4>().0 {
+                let crc = u32::from_le_bytes([b0, b1, b2, b3]);
+                let rel_end = names[npos..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or(KernelError::ExecFormat)?;
+                let name = core::str::from_utf8(&names[npos..npos + rel_end])
+                    .map_err(|_| KernelError::ExecFormat)?;
+                kmem::try_reserve(&mut entries, 1)?;
+                entries.push((name.to_string(), crc));
+                npos += rel_end + 1;
+            }
+            return Ok(Self { entries });
+        }
+        if let Some(sec) = vers_sec {
+            let stride = size_of::<ModVersionInfo>();
+            if !sec.len().is_multiple_of(stride) {
+                return Err(KernelError::ExecFormat);
+            }
+            let count = sec.len() / stride;
+            kmem::try_reserve(&mut entries, count)?;
+            for i in 0..count {
+                let mv: ModVersionInfo = read_struct(sec, i * stride)?;
+                let name = cstr_from_array(&mv.name)?;
+                entries.push((name.to_string(), mv.crc as u32));
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn check(
+        &self,
+        sym: &str,
+        kernel_crc: u32,
+        ignore_modversions: bool,
+    ) -> Result<(), KernelError> {
+        if ignore_modversions {
+            return Ok(());
+        }
+        if kernel_crc == 0 && self.entries.is_empty() {
+            return Ok(());
+        }
+        if self.entries.is_empty() {
+            // Module omitted __versions while kernel carries CRCs.
+            return Err(KernelError::ExecFormat);
+        }
+        match self.entries.iter().find(|(n, _)| n == sym) {
+            Some((_, expected)) if *expected == kernel_crc => Ok(()),
+            Some((_, expected)) => {
+                crate::printkln!(
+                    "module: symbol '{}' CRC mismatch (module {:#010x} != kernel {:#010x})",
+                    sym,
+                    expected,
+                    kernel_crc
+                );
+                Err(KernelError::ExecFormat)
+            }
+            None => {
+                crate::printkln!("module: missing __versions entry for symbol '{}'", sym);
+                Err(KernelError::ExecFormat)
+            }
+        }
+    }
+}
+
+/// Load, validate, relocate, and seal an ELF64 `ET_REL` module image.
+///
+/// `resolve_sym` resolves external symbols against kernel `__ksymtab` and
+/// already-loaded modules.
+pub fn load_elf(
+    data: &[u8],
+    flags: u32,
+    mut resolve_sym: impl FnMut(&str) -> Option<ResolvedSymbol>,
+) -> Result<LoadedImage, KernelError> {
+    let ehdr: Elf64Ehdr = read_struct(data, 0)?;
+    if ehdr.e_ident[0..4] != ELF_MAGIC
+        || ehdr.e_ident[4] != ELFCLASS64
+        || ehdr.e_ident[5] != ELFDATA2LSB
+        || ehdr.e_type != ET_REL
+        || ehdr.e_machine != CurrentArch::ELF_MACHINE
+        || usize::from(ehdr.e_shentsize) != size_of::<Elf64Shdr>()
+        || ehdr.e_shnum == 0
+    {
+        return Err(KernelError::ExecFormat);
+    }
+
+    let shnum = usize::from(ehdr.e_shnum);
+    let shoff = usize::try_from(ehdr.e_shoff).map_err(|_| KernelError::ExecFormat)?;
+    let mut shdrs = kmem::try_vec_with(shnum, || Elf64Shdr {
+        sh_name: 0,
+        sh_type: 0,
+        sh_flags: 0,
+        sh_addr: 0,
+        sh_offset: 0,
+        sh_size: 0,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 0,
+        sh_entsize: 0,
+    })?;
+    for (i, sh) in shdrs.iter_mut().enumerate() {
+        let off = shoff
+            .checked_add(i * size_of::<Elf64Shdr>())
+            .ok_or(KernelError::ExecFormat)?;
+        *sh = read_struct(data, off)?;
+    }
+
+    let shstrndx = usize::from(ehdr.e_shstrndx);
+    if shstrndx >= shnum {
+        return Err(KernelError::ExecFormat);
+    }
+    let shstrtab = section_bytes(data, &shdrs[shstrndx])?;
+
+    // Locate key sections: .symtab, .modinfo, __versions, .gnu.linkonce.this_module, __ksymtab.
+    let mut symtab_idx = None;
+    let mut modinfo_sec = None;
+    let mut vers_sec = None;
+    let mut vers_ext_crc = None;
+    let mut vers_ext_name = None;
+    let mut this_mod_idx = None;
+    let mut ksymtab_idx = None;
+
+    for (i, sh) in shdrs.iter().enumerate() {
+        let name = cstr_at(shstrtab, sh.sh_name)?;
+        if sh.sh_type == SHT_SYMTAB {
+            symtab_idx = Some(i);
+        }
+        match name {
+            ".modinfo" => modinfo_sec = Some(section_bytes(data, sh)?),
+            "__versions" => vers_sec = Some(section_bytes(data, sh)?),
+            "__versions_ext_crc" => vers_ext_crc = Some(section_bytes(data, sh)?),
+            "__versions_ext_name" => vers_ext_name = Some(section_bytes(data, sh)?),
+            ".gnu.linkonce.this_module" => this_mod_idx = Some(i),
+            "__ksymtab" => ksymtab_idx = Some(i),
+            _ => {}
+        }
+    }
+
+    let symtab_idx = symtab_idx.ok_or(KernelError::ExecFormat)?;
+    let this_mod_idx = this_mod_idx.ok_or(KernelError::ExecFormat)?;
+    let symtab_sh = shdrs[symtab_idx];
+    let strtab_idx = symtab_sh.sh_link as usize;
+    if strtab_idx >= shnum || shdrs[strtab_idx].sh_type != SHT_STRTAB {
+        return Err(KernelError::ExecFormat);
+    }
+    let sym_bytes = section_bytes(data, &symtab_sh)?;
+    let strtab = section_bytes(data, &shdrs[strtab_idx])?;
+    if !sym_bytes.len().is_multiple_of(size_of::<Elf64Sym>()) {
+        return Err(KernelError::ExecFormat);
+    }
+    let sym_count = sym_bytes.len() / size_of::<Elf64Sym>();
+
+    let modinfo = match modinfo_sec {
+        Some(s) => parse_modinfo(s)?,
+        None => ModInfo {
+            name: None,
+            vermagic: None,
+            license: None,
+            depends: Vec::new(),
+        },
+    };
+    let versions = VersionTable::parse(vers_sec, vers_ext_crc, vers_ext_name)?;
+    let ignore_vermagic = flags & MODULE_INIT_IGNORE_VERMAGIC != 0;
+    let ignore_modversions = flags & MODULE_INIT_IGNORE_MODVERSIONS != 0;
+
+    // 1. Check vermagic (Linux `check_modinfo`).
+    let k_vermagic = kernel_vermagic();
+    if !ignore_vermagic {
+        let Some(ref m_vermagic) = modinfo.vermagic else {
+            crate::printkln!("module: missing vermagic in .modinfo");
+            return Err(KernelError::ExecFormat);
+        };
+        if !vermagic_matches(m_vermagic, &k_vermagic, !versions.is_empty()) {
+            crate::printkln!(
+                "module: vermagic '{}' disagrees with kernel '{}'",
+                m_vermagic,
+                k_vermagic
+            );
+            return Err(KernelError::ExecFormat);
+        }
+    }
+
+    // 2. Check `module_layout` sentinel CRC before trusting `ThisModule` (Linux `check_modstruct_version`).
+    if let Some(layout_sym) = resolve_sym("module_layout") {
+        versions.check("module_layout", layout_sym.crc, ignore_modversions)?;
+    }
+
+    // 3. Classify SHF_ALLOC sections (enforcing W^X) and compute region sizes.
+    let mut sec_region = kmem::try_vec(shnum, RegionKind::None)?;
+    let mut sec_offset = kmem::try_vec(shnum, 0usize)?;
+    let (mut text_sz, mut rodata_sz, mut data_sz) = (0usize, 0usize, 0usize);
+
+    for (i, sh) in shdrs.iter().enumerate() {
+        let kind = classify_section(sh)?;
+        sec_region[i] = kind;
+        let sz = usize::try_from(sh.sh_size).map_err(|_| KernelError::ExecFormat)?;
+        let align = usize::try_from(sh.sh_addralign).map_err(|_| KernelError::ExecFormat)?;
+        let cursor = match kind {
+            RegionKind::None => continue,
+            RegionKind::Text => &mut text_sz,
+            RegionKind::Rodata => &mut rodata_sz,
+            RegionKind::Data => &mut data_sz,
+        };
+        let off = align_up(*cursor, align)?;
+        sec_offset[i] = off;
+        *cursor = off.checked_add(sz).ok_or(KernelError::ExecFormat)?;
+    }
+
+    // Count upper bound of executable PLT veneers (in MOD_TEXT) and read-only
+    // GOT entries (in MOD_RODATA) needed by relocations.
+    let mut plt_cap = 0usize;
+    let mut got_cap = 0usize;
+    for sh in &shdrs {
+        if sh.sh_type != SHT_RELA {
+            continue;
+        }
+        let target = sh.sh_info as usize;
+        if target >= shnum || sec_region[target] == RegionKind::None {
+            continue;
+        }
+        let rbytes = section_bytes(data, sh)?;
+        if !rbytes.len().is_multiple_of(size_of::<Elf64Rela>()) {
+            return Err(KernelError::ExecFormat);
+        }
+        for idx in 0..(rbytes.len() / size_of::<Elf64Rela>()) {
+            let rela: Elf64Rela = read_struct(rbytes, idx * size_of::<Elf64Rela>())?;
+            let r_type = (rela.r_info & 0xffff_ffff) as u32;
+            if CurrentArch::PLT_ENTRY_SIZE != 0 && CurrentArch::needs_plt_slot(r_type) {
+                plt_cap = plt_cap.checked_add(1).ok_or(KernelError::ExecFormat)?;
+            }
+            if CurrentArch::needs_got_slot(r_type) {
+                got_cap = got_cap.checked_add(1).ok_or(KernelError::ExecFormat)?;
+            }
+        }
+    }
+
+    let plt_off = if plt_cap > 0 {
+        let off = align_up(text_sz, 8)?;
+        let plt_bytes = plt_cap
+            .checked_mul(CurrentArch::PLT_ENTRY_SIZE)
+            .ok_or(KernelError::ExecFormat)?;
+        text_sz = off.checked_add(plt_bytes).ok_or(KernelError::ExecFormat)?;
+        off
+    } else {
+        0
+    };
+
+    let got_off = if got_cap > 0 {
+        let off = align_up(rodata_sz, 8)?;
+        let got_bytes = got_cap.checked_mul(8).ok_or(KernelError::ExecFormat)?;
+        rodata_sz = off.checked_add(got_bytes).ok_or(KernelError::ExecFormat)?;
+        off
+    } else {
+        0
+    };
+
+    // 4. Allocate W^X regions (initially writable for copying & relocations).
+    let mut text_reg = if text_sz > 0 {
+        Some(ModRegion::alloc_zeroed(text_sz)?)
+    } else {
+        None
+    };
+    let mut rodata_reg = if rodata_sz > 0 {
+        Some(ModRegion::alloc_zeroed(rodata_sz)?)
+    } else {
+        None
+    };
+    let mut data_reg = if data_sz > 0 {
+        Some(ModRegion::alloc_zeroed(data_sz)?)
+    } else {
+        None
+    };
+
+    // Compute final virtual base address of each SHF_ALLOC section and copy PROGBITS.
+    let mut sec_addr = kmem::try_vec(shnum, 0u64)?;
+    for (i, sh) in shdrs.iter().enumerate() {
+        let kind = sec_region[i];
+        if kind == RegionKind::None || sh.sh_size == 0 {
+            continue;
+        }
+        let reg = match kind {
+            RegionKind::None => continue,
+            RegionKind::Text => text_reg.as_mut(),
+            RegionKind::Rodata => rodata_reg.as_mut(),
+            RegionKind::Data => data_reg.as_mut(),
+        };
+        let Some(reg) = reg else {
+            return Err(KernelError::ExecFormat);
+        };
+        let off = sec_offset[i];
+        let va = reg.base() + off as u64;
+        sec_addr[i] = va;
+        if sh.sh_type != SHT_NOBITS {
+            let src = section_bytes(data, sh)?;
+            // SAFETY: region is freshly allocated RW and exclusively owned here.
+            let dst = unsafe { reg.as_mut_slice() };
+            dst[off..off + src.len()].copy_from_slice(src);
+        }
+    }
+
+    // 5. Resolve symbol table (`simplify_symbols`), checking CRCs and tracking module deps.
+    let mut sym_vals = kmem::try_vec(sym_count, 0u64)?;
+    let mut deps: Vec<Arc<Module>> = Vec::new();
+    for (i, slot) in sym_vals.iter_mut().enumerate().skip(1) {
+        let sym: Elf64Sym = read_struct(sym_bytes, i * size_of::<Elf64Sym>())?;
+        match sym.st_shndx {
+            SHN_ABS => *slot = sym.st_value,
+            SHN_COMMON => return Err(KernelError::ExecFormat),
+            SHN_UNDEF => {
+                let name = cstr_at(strtab, sym.st_name)?;
+                if name.is_empty() {
+                    continue;
+                }
+                let bind = sym.st_info >> 4;
+                if let Some(resolved) = resolve_sym(name) {
+                    versions.check(name, resolved.crc, ignore_modversions)?;
+                    *slot = resolved.addr as u64;
+                    if let Some(owner) = resolved.owner
+                        && !deps.iter().any(|d| Arc::ptr_eq(d, &owner))
+                    {
+                        kmem::try_reserve(&mut deps, 1)?;
+                        deps.push(owner);
+                    }
+                } else if bind == STB_WEAK {
+                    *slot = 0;
+                } else {
+                    crate::printkln!("module: unknown symbol '{}'", name);
+                    return Err(KernelError::NotFound);
+                }
+            }
+            shndx if shndx < SHN_LORESERVE => {
+                let idx = usize::from(shndx);
+                if idx >= shnum {
+                    return Err(KernelError::ExecFormat);
+                }
+                if sec_addr[idx] != 0 {
+                    *slot = sec_addr[idx].wrapping_add(sym.st_value);
+                }
+            }
+            _ => return Err(KernelError::ExecFormat),
+        }
+    }
+
+    // 6. Apply all SHT_RELA relocations targeting allocated sections.
+    let plt_ptr = match text_reg.as_ref() {
+        Some(r) if plt_cap > 0 => {
+            core::ptr::with_exposed_provenance_mut::<u8>((r.base() + plt_off as u64) as usize)
+        }
+        _ => core::ptr::null_mut(),
+    };
+    let got_ptr = match rodata_reg.as_ref() {
+        Some(r) if got_cap > 0 => {
+            core::ptr::with_exposed_provenance_mut::<u8>((r.base() + got_off as u64) as usize)
+        }
+        _ => core::ptr::null_mut(),
+    };
+    // SAFETY: `plt_ptr` points to `plt_cap * PLT_ENTRY_SIZE` writable bytes inside
+    // `text_reg` and `got_ptr` points to `got_cap * 8` writable bytes inside `rodata_reg`.
+    let mut plt = unsafe { ModulePlt::new(plt_ptr, plt_cap) };
+    // SAFETY: see above.
+    let mut got = unsafe { ModulePlt::new(got_ptr, got_cap) };
+
+    for sh in &shdrs {
+        if sh.sh_type != SHT_RELA {
+            continue;
+        }
+        let target = sh.sh_info as usize;
+        if target >= shnum || sec_region[target] == RegionKind::None {
+            continue;
+        }
+        let target_base = sec_addr[target];
+        let target_len = shdrs[target].sh_size;
+        let rbytes = section_bytes(data, sh)?;
+        if !rbytes.len().is_multiple_of(size_of::<Elf64Rela>()) {
+            return Err(KernelError::ExecFormat);
+        }
+        for idx in 0..(rbytes.len() / size_of::<Elf64Rela>()) {
+            let rela: Elf64Rela = read_struct(rbytes, idx * size_of::<Elf64Rela>())?;
+            let r_sym = (rela.r_info >> 32) as usize;
+            let r_type = (rela.r_info & 0xffff_ffff) as u32;
+            if r_sym >= sym_count {
+                return Err(KernelError::ExecFormat);
+            }
+            // Bounds-check relocation offset within the target section (up to 8 bytes).
+            let end_off = rela
+                .r_offset
+                .checked_add(4)
+                .ok_or(KernelError::ExecFormat)?;
+            if rela.r_offset >= target_len || end_off > target_len.next_multiple_of(8) {
+                return Err(KernelError::ExecFormat);
+            }
+            let loc = core::ptr::with_exposed_provenance_mut::<u8>(
+                target_base.wrapping_add(rela.r_offset) as usize,
+            );
+            // SAFETY: `loc` lies inside the writable, allocated target section.
+            unsafe {
+                CurrentArch::apply_relocate_add(
+                    loc,
+                    r_type,
+                    sym_vals[r_sym],
+                    rela.r_addend,
+                    &mut plt,
+                    &mut got,
+                )?;
+            }
+        }
+    }
+
+    // 7. Read relocated `ThisModule` descriptor from `.gnu.linkonce.this_module`.
+    if sec_region[this_mod_idx] == RegionKind::None
+        || (shdrs[this_mod_idx].sh_size as usize) < size_of::<ThisModule>()
+    {
+        return Err(KernelError::ExecFormat);
+    }
+    let this_mod_ptr =
+        core::ptr::with_exposed_provenance::<ThisModule>(sec_addr[this_mod_idx] as usize);
+    // SAFETY: `.gnu.linkonce.this_module` was copied, relocated, and bounds-checked above.
+    let this_mod = unsafe { core::ptr::read_unaligned(this_mod_ptr) };
+    let name = {
+        let s = cstr_from_array(&this_mod.name)?;
+        if !s.is_empty() {
+            s.to_string()
+        } else if let Some(n) = modinfo.name {
+            n
+        } else {
+            return Err(KernelError::ExecFormat);
+        }
+    };
+
+    // 8. Extract module's own `__ksymtab` exports (after relocation!).
+    let mut exports = Vec::new();
+    if let Some(kidx) = ksymtab_idx
+        && sec_region[kidx] != RegionKind::None
+    {
+        let ksz = usize::try_from(shdrs[kidx].sh_size).map_err(|_| KernelError::ExecFormat)?;
+        let stride = size_of::<KernelSymbol>();
+        if !ksz.is_multiple_of(stride) {
+            return Err(KernelError::ExecFormat);
+        }
+        let count = ksz / stride;
+        let kbase = sec_addr[kidx];
+        kmem::try_reserve(&mut exports, count)?;
+        for i in 0..count {
+            let ptr =
+                core::ptr::with_exposed_provenance::<KernelSymbol>(kbase as usize + i * stride);
+            // SAFETY: relocated `__ksymtab` entry inside allocated module memory.
+            let ks = unsafe { core::ptr::read_unaligned(ptr) };
+            let sym_name = ks.name_str();
+            if !sym_name.is_empty() {
+                exports.push(ExportedSym {
+                    name: sym_name.to_string(),
+                    namespace: ks.namespace_str().to_string(),
+                    addr: ks.addr as usize,
+                    crc: ks.crc,
+                });
+            }
+        }
+    }
+
+    // 9. Seal strict W^X protections and sync instruction cache.
+    if let Some(ref mut r) = rodata_reg {
+        r.seal_ro()?;
+    }
+    if let Some(ref mut r) = text_reg {
+        r.seal_rox()?;
+    }
+
+    Ok(LoadedImage {
+        name,
+        mem: ModMemory {
+            text: text_reg,
+            rodata: rodata_reg,
+            data: data_reg,
+        },
+        init_fn: this_mod.init,
+        exit_fn: this_mod.exit,
+        deps,
+        exports,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modinfo_and_vermagic_parsing() {
+        let raw = b"name=ext4\0license=MIT\0vermagic=6.12.0-hk SMP x86_64\0depends=jbd2,mbcache\0";
+        let mi = parse_modinfo(raw).unwrap();
+        assert_eq!(mi.name.as_deref(), Some("ext4"));
+        assert_eq!(mi.license.as_deref(), Some("MIT"));
+        assert_eq!(mi.vermagic.as_deref(), Some("6.12.0-hk SMP x86_64"));
+        assert_eq!(mi.depends, ["jbd2", "mbcache"]);
+
+        assert!(vermagic_matches(
+            "6.12.0-hk SMP x86_64",
+            "6.12.0-hk SMP x86_64",
+            false
+        ));
+        assert!(!vermagic_matches(
+            "6.12.1-hk SMP x86_64",
+            "6.12.0-hk SMP x86_64",
+            false
+        ));
+        assert!(vermagic_matches(
+            "6.12.1-hk SMP x86_64",
+            "6.12.0-hk SMP x86_64",
+            true
+        ));
+        assert!(!vermagic_matches(
+            "6.12.0-hk SMP aarch64",
+            "6.12.0-hk SMP x86_64",
+            true
+        ));
+    }
+
+    #[test]
+    fn rwx_section_rejected() {
+        let wx = Elf64Shdr {
+            sh_name: 0,
+            sh_type: 1,
+            sh_flags: SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR,
+            sh_addr: 0,
+            sh_offset: 0,
+            sh_size: 16,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 1,
+            sh_entsize: 0,
+        };
+        assert_eq!(classify_section(&wx), Err(KernelError::ExecFormat));
+    }
+}

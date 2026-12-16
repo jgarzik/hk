@@ -718,6 +718,15 @@ AIO (3.11, io/aio/): Kioctx.ring_lock (sleeping) → mmap_lock (the
     Workqueue.inner (a poll's wakeup queues its work under the queue
     head)
 
+Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
+    serializes load_module and delete_module, always dropped before
+    invoking module init()/exit() so module code never nests inside it)
+    → MODULES (spin RwLock leaf, module list and symbol lookup),
+    Module.sysfs_dir (spin leaf), module::mem FLUSH (sleeping, across
+    MODULES_VADDR TLB purge) → module::mem AREA (spin leaf, bitmap only,
+    no mapping or flush under it), KTABLES; LOADING (sleeping mutex, tid
+    to currently-initializing module, taken outside MODULE_MUTEX)
+
 epoll, inotify, fanotify (3.11, io/): EPNESTED (sleeping) →
     Eventpoll.mtx (sleeping, the item map; held across epoll_ctl, the
     ready-list scans and their files' polls and copies to user: → the

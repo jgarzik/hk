@@ -411,6 +411,9 @@ Extended attributes:
 - [x] swapon
 - [x] swapoff
 - [x] getcpu
+- [x] init_module
+- [x] finit_module
+- [x] delete_module
 
 13. Debugging, perf, BPF
 

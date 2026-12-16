@@ -1,0 +1,18 @@
+# Build configuration for hk loadable .ko modules.
+# Matches Linux KBUILD_CFLAGS for relocatable kernel modules:
+# - x86-64: kernel code model + static relocation model (loaded into MODULES_VADDR)
+# - aarch64: static relocation model (loaded into MODULES_VADDR, PLT veneers for far calls)
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "code-model=kernel",
+    "-C", "relocation-model=static",
+    "-C", "embed-bitcode=no",
+    "-C", "llvm-args=-enable-shrink-wrap=false",
+]
+
+[target.aarch64-unknown-none-softfloat]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "embed-bitcode=no",
+]

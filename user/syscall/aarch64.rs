@@ -372,6 +372,9 @@ pub const SYS_GETRUSAGE: u64 = 165;
 pub const SYS_TIMES: u64 = 153;
 pub const SYS_SYSINFO: u64 = 179;
 pub const SYS_GETRANDOM: u64 = 278;
+pub const SYS_INIT_MODULE: u64 = 105;
+pub const SYS_DELETE_MODULE: u64 = 106;
+pub const SYS_FINIT_MODULE: u64 = 273;
 
 // File control
 pub const SYS_FCNTL: u64 = 25;
@@ -1904,6 +1907,21 @@ pub fn sys_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
 #[inline(always)]
 pub fn sys_getrandom(buf: *mut u8, buflen: usize, flags: u32) -> i64 {
     unsafe { syscall3!(SYS_GETRANDOM, buf, buflen, flags) }
+}
+
+#[inline(always)]
+pub fn sys_init_module(module_image: *const u8, len: usize, param_values: *const u8) -> i64 {
+    unsafe { syscall3!(SYS_INIT_MODULE, module_image, len, param_values) }
+}
+
+#[inline(always)]
+pub fn sys_finit_module(fd: i32, param_values: *const u8, flags: u32) -> i64 {
+    unsafe { syscall3!(SYS_FINIT_MODULE, fd, param_values, flags) }
+}
+
+#[inline(always)]
+pub fn sys_delete_module(name: *const u8, flags: u32) -> i64 {
+    unsafe { syscall2!(SYS_DELETE_MODULE, name, flags) }
 }
 
 // ============================================================================

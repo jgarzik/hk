@@ -30,7 +30,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 # Usage: make iso MACHINE=dell
 MACHINE ?=
 
-.PHONY: all build debug user iso iso-debug run run-debug test check clean info help vfat-image disk-image
+.PHONY: all build debug user modules modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
 .PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem
 
 # Default: build everything (kernel, user binaries, ISO)
@@ -79,6 +79,10 @@ help:
 
 build:
 	cargo build -p hk-kernel --target $(TARGET) --release $(KERNEL_FEATURES)
+	python3 tools/genmodcrc.py patch-kernel $(KERNEL) --symvers target/$(TARGET)/Module.symvers
+
+modules: build
+	./tools/build-modules.sh x86_64
 
 debug:
 	cargo build -p hk-kernel --target $(TARGET) $(KERNEL_FEATURES)
@@ -103,10 +107,10 @@ disk-image: $(DISK_IMAGE)
 $(DISK_IMAGE): tools/mkdisk.sh
 	@tools/mkdisk.sh $@
 
-iso: build user vfat-image
+iso: build modules user vfat-image
 	@mkdir -p target/iso/boot/grub
-	@cp $(KERNEL) target/iso/boot/kernel
-	@cp user/initramfs-x86_64.cpio target/iso/boot/initramfs.cpio
+	@objcopy --strip-debug $(KERNEL) target/iso/boot/kernel
+	@cat user/initramfs-x86_64.cpio target/modules/x86_64/modules.cpio > target/iso/boot/initramfs.cpio
 	@cp $(VFAT_IMAGE) target/iso/boot/vfat.img
 ifdef MACHINE
 	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
@@ -260,11 +264,17 @@ user-arm:
 
 build-arm: user-arm
 	cargo build -p hk-kernel --target $(TARGET_ARM) --release $(KERNEL_FEATURES)
+	python3 tools/genmodcrc.py patch-kernel $(KERNEL_ARM) --symvers target/$(TARGET_ARM)/Module.symvers
+	aarch64-linux-gnu-objcopy -O binary $(KERNEL_ARM) target/$(TARGET_ARM)/release/Image
 
-run-arm: build-arm vfat-image disk-image
+modules-arm: build-arm
+	./tools/build-modules.sh aarch64
+	@cat user/initramfs-aarch64.cpio target/modules/aarch64/modules.cpio > target/modules/aarch64/initramfs.cpio
+
+run-arm: build-arm modules-arm vfat-image disk-image
 	./run-qemu.sh --arch arm
 
-check-arm: $(call nobuild,build-arm vfat-image disk-image)
+check-arm: $(call nobuild,build-arm modules-arm vfat-image disk-image)
 	@rm -f $(SERIAL_LOG_ARM)
 	@echo "Running ARM boot test ($(BOOT_TEST_TIMEOUT) second timeout)..."
 	@./run-qemu.sh --arch arm -t -T $(BOOT_TEST_TIMEOUT)
@@ -340,23 +350,31 @@ info-arm: build-arm
 CLIPPY_FLAGS ?=
 CLIPPY_FEATURES ?=
 
-# Run clippy for x86-64 kernel (must specify target for no_std)
+# Run clippy for x86-64 kernel (and modules workspace when no kernel-only features set)
 clippy:
 	cargo clippy --target $(TARGET) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
+	@if [ -z "$(CLIPPY_FEATURES)" ]; then \
+		cargo clippy --manifest-path modules/Cargo.toml --target $(TARGET) --workspace -- $(CLIPPY_FLAGS); \
+	fi
 
-# Run clippy for aarch64 kernel
+# Run clippy for aarch64 kernel and modules workspace
 clippy-arm: user-arm
 	cargo clippy --target $(TARGET_ARM) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
+	@if [ -z "$(CLIPPY_FEATURES)" ]; then \
+		cargo clippy --manifest-path modules/Cargo.toml --target $(TARGET_ARM) --workspace -- $(CLIPPY_FLAGS); \
+	fi
 
-# Format all code (kernel crate and the user/ workspace)
+# Format all code (kernel crate, modules/ and user/ workspaces)
 fmt:
 	cargo fmt
 	cd user && cargo fmt
+	cd modules && cargo fmt
 
 # Check formatting without modifying
 fmt-check:
 	cargo fmt --check
 	cd user && cargo fmt --check
+	cd modules && cargo fmt --check
 
 # x86 boot test with RAM above 4GB (DMA addressing); by hand, not in
 # the gate

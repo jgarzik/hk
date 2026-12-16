@@ -1,0 +1,441 @@
+//! Module registry, lifecycle, dependency refcounting, `/proc/modules`, and
+//! `/sys/module/<name>/` (Linux `kernel/module/main.c`, `procfs.c`, `sysfs.c`).
+//!
+//! Locking (doc/LOCKING.md 3.11 Modules):
+//! - `MODULE_MUTEX`: sleeping `sync::Mutex<()>`, serializes `load_module`,
+//!   `delete_module`, and `/proc/modules` iteration. Always dropped before
+//!   invoking a module's `init()` or `exit()` so modules may take arbitrary
+//!   subsystem locks (such as `FS_TYPES`) without lock-order inversions.
+//! - `MODULES`: `sync::spin::RwLock<Vec<Arc<Module>>>`, leaf lock protecting
+//!   the live module list (no heap allocation while held).
+//! - `LOADING`: sleeping `sync::Mutex<Vec<(u64, Arc<Module>)>>`, maps currently
+//!   executing `init()` task tid -> `Arc<Module>` so subsystem registration
+//!   (`register_filesystem`) attaches the owning module.
+
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+
+use spin::Once;
+
+use crate::fs::kernfs::{self, KNode};
+use crate::sync::Mutex as SleepMutex;
+use crate::sync::spin::{Mutex as SpinMutex, RwLock};
+use crate::util::error::KernelError;
+use crate::util::kalloc::try_arc;
+use crate::util::kmem;
+
+use super::elf::{self, ExportedSym};
+use super::kernel_ksymtab;
+use super::mem::ModMemory;
+
+const STATE_COMING: u8 = 1;
+const STATE_LIVE: u8 = 0;
+const STATE_GOING: u8 = 2;
+
+static MODULE_MUTEX: SleepMutex<()> = SleepMutex::new(());
+static MODULES: RwLock<Vec<Arc<Module>>> = RwLock::new(Vec::new());
+static MODULES_DISABLED: AtomicBool = AtomicBool::new(false);
+static SYS_MODULE: Once<Arc<KNode>> = Once::new();
+static LOADING: SleepMutex<Vec<(u64, Arc<Module>)>> = SleepMutex::new(Vec::new());
+
+/// Initialize `/sys/module` (called from `main.rs` after `ksysfs::init()`).
+pub fn init() {
+    SYS_MODULE.call_once(|| crate::fs::kernfs::sysfs::top_dir(b"module"));
+}
+
+pub fn modules_disabled() -> bool {
+    MODULES_DISABLED.load(Ordering::Acquire)
+}
+
+pub fn set_modules_disabled() {
+    MODULES_DISABLED.store(true, Ordering::Release);
+}
+
+/// Result of resolving an exported symbol from kernel or a loaded module.
+pub struct ResolvedSymbol {
+    pub addr: usize,
+    pub crc: u32,
+    pub owner: Option<Arc<Module>>,
+}
+
+/// Look up a symbol in kernel `__ksymtab` first, then in live modules.
+pub fn find_symbol(name: &str) -> Option<ResolvedSymbol> {
+    for ks in kernel_ksymtab() {
+        if ks.name_str() == name {
+            return Some(ResolvedSymbol {
+                addr: ks.addr as usize,
+                crc: ks.crc,
+                owner: None,
+            });
+        }
+    }
+    let mods = MODULES.read();
+    for m in mods.iter() {
+        if m.state.load(Ordering::Acquire) != STATE_LIVE {
+            continue;
+        }
+        for sym in &m.exports {
+            if sym.name == name {
+                return Some(ResolvedSymbol {
+                    addr: sym.addr,
+                    crc: sym.crc,
+                    owner: Some(m.clone()),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// A loaded kernel module (Linux `struct module`).
+pub struct Module {
+    pub name: String,
+    state: AtomicU8,
+    refcnt: AtomicI32,
+    mem: ModMemory,
+    deps: Vec<Arc<Module>>,
+    exports: Vec<ExportedSym>,
+    exit_fn: Option<extern "C" fn()>,
+    sysfs_dir: SpinMutex<Option<Arc<KNode>>>,
+}
+
+impl Module {
+    fn state_str(&self) -> &'static str {
+        match self.state.load(Ordering::Acquire) {
+            STATE_COMING => "Loading",
+            STATE_GOING => "Unloading",
+            _ => "Live",
+        }
+    }
+
+    fn initstate_str(&self) -> &'static str {
+        match self.state.load(Ordering::Acquire) {
+            STATE_COMING => "coming",
+            STATE_GOING => "going",
+            _ => "live",
+        }
+    }
+
+    pub fn refcount(&self) -> i32 {
+        self.refcnt.load(Ordering::Acquire)
+    }
+
+    pub fn size(&self) -> usize {
+        self.mem.total_size()
+    }
+}
+
+/// RAII module reference held by a mounted filesystem or dependent user
+/// (Linux `try_module_get` / `module_put`).
+pub struct ModuleRef(Arc<Module>);
+
+impl ModuleRef {
+    pub fn module(&self) -> &Arc<Module> {
+        &self.0
+    }
+}
+
+impl Drop for ModuleRef {
+    fn drop(&mut self) {
+        self.0.refcnt.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Take a usage reference on a `LIVE` module; returns `None` if unloading.
+pub fn try_module_get(m: &Arc<Module>) -> Option<ModuleRef> {
+    if m.state.load(Ordering::Acquire) != STATE_LIVE {
+        return None;
+    }
+    let prev = m.refcnt.fetch_add(1, Ordering::AcqRel);
+    if prev < 0 || m.state.load(Ordering::Acquire) != STATE_LIVE {
+        m.refcnt.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    Some(ModuleRef(m.clone()))
+}
+
+/// Return the module currently executing `init()` on the current task, if any.
+pub fn current_loading_module() -> Option<Arc<Module>> {
+    let tid = crate::task::percpu::current_tid();
+    LOADING
+        .lock()
+        .iter()
+        .find(|(t, _)| *t == tid)
+        .map(|(_, m)| m.clone())
+}
+
+fn create_sysfs(m: &Arc<Module>) {
+    let Some(root) = SYS_MODULE.get() else {
+        return;
+    };
+    let Ok(dir) = root.create_dir(m.name.as_bytes(), 0o755) else {
+        return;
+    };
+    let weak: Weak<Module> = Arc::downgrade(m);
+    let w1 = weak.clone();
+    let _ = dir.create_file(
+        b"initstate",
+        0o444,
+        kernfs::show(move |o| {
+            if let Some(m) = w1.upgrade() {
+                let _ = writeln!(o, "{}", m.initstate_str());
+            }
+        }),
+    );
+    let w2 = weak.clone();
+    let _ = dir.create_file(
+        b"refcnt",
+        0o444,
+        kernfs::show(move |o| {
+            if let Some(m) = w2.upgrade() {
+                let _ = writeln!(o, "{}", m.refcount());
+            }
+        }),
+    );
+    let _ = dir.create_file(
+        b"coresize",
+        0o444,
+        kernfs::show(move |o| {
+            if let Some(m) = weak.upgrade() {
+                let _ = writeln!(o, "{}", m.size());
+            }
+        }),
+    );
+    let _ = dir.create_dir(b"holders", 0o755);
+    // Add holder symlinks on each dependency's `holders/` directory.
+    for dep in &m.deps {
+        let dep_dir = dep.sysfs_dir.lock().clone();
+        if let Some(dep_dir) = dep_dir
+            && let Some(holders) = dep_dir.find(b"holders")
+        {
+            let _ = holders.create_link(m.name.as_bytes(), &dir);
+        }
+    }
+    *m.sysfs_dir.lock() = Some(dir);
+}
+
+fn remove_sysfs(m: &Arc<Module>) {
+    for dep in &m.deps {
+        let dep_dir = dep.sysfs_dir.lock().clone();
+        if let Some(dep_dir) = dep_dir
+            && let Some(holders) = dep_dir.find(b"holders")
+        {
+            holders.remove_child(m.name.as_bytes());
+        }
+    }
+    let dir = m.sysfs_dir.lock().take();
+    if let Some(dir) = dir {
+        dir.remove();
+    }
+}
+
+/// Load a `.ko` module from `elf_bytes` (Linux `load_module`).
+pub fn load_module(elf_bytes: &[u8], _uargs: &str, flags: u32) -> Result<(), KernelError> {
+    if !crate::task::capable(crate::task::CAP_SYS_MODULE) {
+        return Err(KernelError::NotPermitted);
+    }
+    if modules_disabled() {
+        return Err(KernelError::NotPermitted);
+    }
+    if flags & !(super::MODULE_INIT_IGNORE_MODVERSIONS | super::MODULE_INIT_IGNORE_VERMAGIC) != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    let mut lock = MODULE_MUTEX.lock();
+
+    let loaded = elf::load_elf(elf_bytes, flags, find_symbol)?;
+
+    // Reject duplicate module names (Linux `add_unformed_module`: EEXIST).
+    if MODULES.read().iter().any(|m| m.name == loaded.name) {
+        return Err(KernelError::AlreadyExists);
+    }
+
+    // Hold a usage count on every dependency module.
+    let mut dep_refs = Vec::new();
+    kmem::try_reserve(&mut dep_refs, loaded.deps.len())?;
+    for dep in &loaded.deps {
+        let Some(r) = try_module_get(dep) else {
+            return Err(KernelError::Busy);
+        };
+        dep_refs.push(r);
+    }
+
+    let init_fn = loaded.init_fn;
+    let m = try_arc(Module {
+        name: loaded.name,
+        state: AtomicU8::new(STATE_COMING),
+        refcnt: AtomicI32::new(0),
+        mem: loaded.mem,
+        deps: loaded.deps,
+        exports: loaded.exports,
+        exit_fn: loaded.exit_fn,
+        sysfs_dir: SpinMutex::new(None),
+    })?;
+
+    // Publish as COMING (grow backing Vec outside the spinlock via grow_locked).
+    kmem::grow_locked(
+        || MODULES.write(),
+        |g| &mut **g,
+        |mut list| {
+            list.push(m.clone());
+        },
+    )?;
+    // Keep dependency refcnts pinned while `m` is in `MODULES`.
+    for r in dep_refs {
+        core::mem::forget(r);
+    }
+    create_sysfs(&m);
+
+    // Drop `MODULE_MUTEX` before calling `mod->init()` so module init can take
+    // subsystem locks (`FS_TYPES`, etc.) freely without lock-order inversions.
+    drop(lock);
+
+    let tid = crate::task::percpu::current_tid();
+    {
+        let mut l = LOADING.lock();
+        let _ = l.try_reserve(1);
+        l.push((tid, m.clone()));
+    }
+    let init_rc = match init_fn {
+        Some(f) => f(),
+        None => 0,
+    };
+    {
+        let mut l = LOADING.lock();
+        if let Some(pos) = l.iter().position(|(t, _)| *t == tid) {
+            l.swap_remove(pos);
+        }
+    }
+
+    lock = MODULE_MUTEX.lock();
+    if init_rc != 0 {
+        remove_sysfs(&m);
+        {
+            let mut list = MODULES.write();
+            if let Some(pos) = list.iter().position(|x| Arc::ptr_eq(x, &m)) {
+                list.remove(pos);
+            }
+        }
+        for dep in &m.deps {
+            dep.refcnt.fetch_sub(1, Ordering::AcqRel);
+        }
+        drop(lock);
+        return Err(KernelError::from_errno(init_rc.unsigned_abs() as i32)
+            .unwrap_or(KernelError::InvalidArgument));
+    }
+
+    m.state.store(STATE_LIVE, Ordering::Release);
+    drop(lock);
+    Ok(())
+}
+
+/// Unload a live module by name (Linux `delete_module(2)`).
+pub fn delete_module(name: &str, _flags: u32) -> Result<(), KernelError> {
+    if !crate::task::capable(crate::task::CAP_SYS_MODULE) {
+        return Err(KernelError::NotPermitted);
+    }
+    if modules_disabled() {
+        return Err(KernelError::NotPermitted);
+    }
+    if name.is_empty() || name.len() >= super::MODULE_NAME_LEN {
+        return Err(KernelError::NotFound);
+    }
+
+    let mut lock = MODULE_MUTEX.lock();
+    let target = {
+        let list = MODULES.read();
+        list.iter().find(|m| m.name == name).cloned()
+    };
+    let Some(m) = target else {
+        return Err(KernelError::NotFound);
+    };
+
+    if m.state.load(Ordering::Acquire) != STATE_LIVE {
+        return Err(KernelError::Busy);
+    }
+    if m.exit_fn.is_none() {
+        return Err(KernelError::Busy);
+    }
+    if m.refcnt.load(Ordering::Acquire) != 0 {
+        return Err(KernelError::WouldBlock);
+    }
+
+    // Transition LIVE -> GOING, then verify refcnt is still 0 (catches a
+    // concurrent `try_module_get` that saw LIVE right before the store).
+    m.state.store(STATE_GOING, Ordering::SeqCst);
+    if m.refcnt.load(Ordering::SeqCst) != 0 {
+        m.state.store(STATE_LIVE, Ordering::Release);
+        return Err(KernelError::WouldBlock);
+    }
+
+    let exit_fn = m.exit_fn;
+    drop(lock);
+
+    if let Some(f) = exit_fn {
+        f();
+    }
+
+    lock = MODULE_MUTEX.lock();
+    remove_sysfs(&m);
+    {
+        let mut list = MODULES.write();
+        if let Some(pos) = list.iter().position(|x| Arc::ptr_eq(x, &m)) {
+            list.remove(pos);
+        }
+    }
+    for dep in &m.deps {
+        dep.refcnt.fetch_sub(1, Ordering::AcqRel);
+    }
+    drop(lock);
+    // Dropping `m` here drops `ModMemory`, unmapping and freeing all regions.
+    Ok(())
+}
+
+/// Generate `/proc/modules` content (Linux `kernel/module/procfs.c`):
+/// `<name> <size> <refcnt> <holders|-> <Live|Loading|Unloading> 0x<addr>\n`
+pub fn proc_modules() -> Vec<u8> {
+    let _g = MODULE_MUTEX.lock();
+    let count = MODULES.read().len();
+    let mut snapshot = Vec::new();
+    if snapshot.try_reserve(count).is_err() {
+        return Vec::new();
+    }
+    {
+        let list = MODULES.read();
+        for m in list.iter() {
+            if snapshot.len() < snapshot.capacity() {
+                snapshot.push(m.clone());
+            }
+        }
+    }
+    let mut out = String::new();
+    for m in &snapshot {
+        let mut holders = String::new();
+        for other in &snapshot {
+            if other.deps.iter().any(|d| Arc::ptr_eq(d, m)) {
+                holders.push_str(&other.name);
+                holders.push(',');
+            }
+        }
+        if m.exit_fn.is_none() {
+            holders.push_str("[permanent],");
+        }
+        if holders.is_empty() {
+            holders.push('-');
+        }
+        let _ = writeln!(
+            out,
+            "{} {} {} {} {} {:#x}",
+            m.name,
+            m.size(),
+            m.refcount(),
+            holders,
+            m.state_str(),
+            m.mem.text_base(),
+        );
+    }
+    out.into_bytes()
+}

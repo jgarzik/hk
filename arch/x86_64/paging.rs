@@ -41,6 +41,11 @@ pub const PAGE_OFFSET: u64 = 0xFFFF_8880_0000_0000;
 /// Kernel image mapping base (Linux: __START_KERNEL_map, -2GB)
 pub const KERNEL_MAP: u64 = 0xFFFF_FFFF_8000_0000;
 
+/// Loadable kernel modules (Linux MODULES_VADDR, within ±2 GiB of KERNEL_MAP
+/// so `-C code-model=kernel` PC32/PLT32/32S relocations reach kernel symbols)
+pub const MODULES_VADDR: u64 = 0xFFFF_FFFF_C000_0000;
+pub const MODULES_SIZE: u64 = 64 << 20;
+
 /// vmalloc/ioremap window (Linux: VMALLOC_START)
 pub const VMALLOC_START: u64 = 0xFFFF_C900_0000_0000;
 
@@ -79,6 +84,7 @@ pub fn phys_to_virt(phys: u64) -> *mut u8 {
 #[inline]
 pub fn virt_to_phys(virt: u64) -> u64 {
     if virt >= KERNEL_MAP {
+        debug_assert!(virt < MODULES_VADDR);
         virt - KERNEL_MAP
     } else {
         debug_assert!((PAGE_OFFSET..VMALLOC_START).contains(&virt));

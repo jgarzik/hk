@@ -655,6 +655,10 @@ pub trait HaltOps {
 pub trait IoremapOps {
     /// A kernel RAM page: writable, never executable (Linux PAGE_KERNEL)
     const PROT_KERNEL: u64;
+    /// A kernel RAM page: read-only, never executable (Linux PAGE_KERNEL_RO)
+    const PROT_KERNEL_RO: u64;
+    /// A kernel RAM page: read-only, executable (Linux PAGE_KERNEL_ROX)
+    const PROT_KERNEL_ROX: u64;
     /// A device page (x86 uncached, arm64 Device-nGnRE)
     const PROT_DEVICE: u64;
     /// A new ioremap mapping is flushed from every CPU before use
@@ -672,6 +676,9 @@ pub trait IoremapOps {
     fn mk_pte(pa: u64, prot: u64) -> u64;
     /// Make a changed last-level entry visible to the table walker
     fn sync_pte(_e: &core::sync::atomic::AtomicU64) {}
+    /// Flush data/instruction caches for freshly written executable kernel code
+    /// (Linux `flush_icache_range`: no-op on x86-64, D-clean + I-inval on arm64)
+    fn sync_icache(_va: *const u8, _len: usize) {}
     /// A permanent device mapping of [phys, phys + size), if the arch
     /// has one (arm64's device window)
     fn io_window(_phys: u64, _size: u64) -> Option<u64> {
@@ -681,6 +688,101 @@ pub trait IoremapOps {
     fn in_io_window(_va: u64) -> bool {
         false
     }
+}
+
+/// Architecture-specific PLT veneer allocator for out-of-range module branches
+/// (unused on x86-64; emits 16-byte `ldr x16, #8; br x16; .quad target` stubs
+/// on aarch64 when a `CALL26`/`JUMP26` target exceeds ±128 MiB).
+#[allow(
+    dead_code,
+    reason = "fields and get_or_emit are used on aarch64 for PLT veneers"
+)]
+pub struct ModulePlt {
+    base: *mut u8,
+    used: usize,
+    cap: usize,
+    entries: Vec<(u64, u64)>,
+}
+
+impl ModulePlt {
+    /// Create a PLT emitter over a writable buffer inside the module's text
+    /// region capable of holding `cap` entries of `entry_size` bytes each.
+    ///
+    /// # Safety
+    /// `base` must point to at least `cap * entry_size` writable bytes that
+    /// will remain mapped and executable for the lifetime of the module.
+    pub unsafe fn new(base: *mut u8, cap: usize) -> Self {
+        Self {
+            base,
+            used: 0,
+            cap,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Look up an already-emitted veneer for `target`, or allocate a new slot
+    /// of `entry_size` bytes and call `emit` to write it.
+    #[allow(
+        dead_code,
+        reason = "called on aarch64 for out-of-range branch veneers"
+    )]
+    pub fn get_or_emit(
+        &mut self,
+        target: u64,
+        entry_size: usize,
+        emit: impl FnOnce(*mut u8, u64),
+    ) -> Option<u64> {
+        if let Some(&(_, addr)) = self.entries.iter().find(|&&(t, _)| t == target) {
+            return Some(addr);
+        }
+        if self.used >= self.cap {
+            return None;
+        }
+        let offset = self.used * entry_size;
+        // SAFETY: `self.base` has room for `self.cap * entry_size` bytes (caller
+        // contract of `ModulePlt::new`), and `self.used < self.cap`.
+        let slot = unsafe { self.base.add(offset) };
+        emit(slot, target);
+        let addr = slot as u64;
+        self.used += 1;
+        if self.entries.try_reserve(1).is_ok() {
+            self.entries.push((target, addr));
+        }
+        Some(addr)
+    }
+}
+
+/// Architecture-specific ELF64 `ET_REL` module relocation support (Linux
+/// `arch/{x86,arm64}/kernel/module.c`).
+pub trait ModuleArchOps {
+    /// Expected ELF `e_machine` (`EM_X86_64 = 62`, `EM_AARCH64 = 183`)
+    const ELF_MACHINE: u16;
+    /// Architecture token in `.modinfo` `vermagic` (`"x86_64"` or `"aarch64"`)
+    const ARCH_NAME: &'static str;
+    /// Byte size of one executable PLT veneer entry (0 when no veneers are needed)
+    const PLT_ENTRY_SIZE: usize;
+
+    /// Whether `r_type` may need an executable PLT veneer slot in `MOD_TEXT`.
+    fn needs_plt_slot(r_type: u32) -> bool;
+
+    /// Whether `r_type` needs an 8-byte read-only GOT slot in `MOD_RODATA`.
+    fn needs_got_slot(r_type: u32) -> bool;
+
+    /// Apply one `Elf64_Rela` relocation at writable target address `loc`
+    /// (which will execute/be read at `loc as u64`), resolving against
+    /// `sym_val` + `addend`.
+    ///
+    /// # Safety
+    /// `loc` must point to writable memory within the module's allocated
+    /// section large enough for the relocation width (up to 8 bytes).
+    unsafe fn apply_relocate_add(
+        loc: *mut u8,
+        r_type: u32,
+        sym_val: u64,
+        addend: i64,
+        plt: &mut ModulePlt,
+        got: &mut ModulePlt,
+    ) -> Result<(), crate::util::error::KernelError>;
 }
 
 /// Boot page-table primitives behind `mm::swapper`, with which each
