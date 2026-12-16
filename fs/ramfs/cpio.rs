@@ -4,6 +4,8 @@
 //! Like Linux:
 //! - every entry type: directories, regular files (empty ones too),
 //!   symlinks, and character/block devices, FIFOs and sockets
+//! - explicit directory entries restore permissions and ownership, even
+//!   when an earlier entry already created the directory
 //! - hard links: a regular file with nlink >= 2 is remembered by
 //!   (dev, ino); a later entry with the same key becomes a link to it,
 //!   and its body (GNU cpio stores it with the last name) fills the
@@ -194,7 +196,12 @@ fn do_entry(root: &DentryRef, e: &Entry<'_>, links: &mut Links) -> Result<bool, 
     let fs_err = |_| CpioError::KernelError;
     let ty = e.mode & S_IFMT;
     if ty == S_IFDIR {
-        ramfs_mkpath_with_timestamp(root, e.name, e.uid, e.gid, e.mtime).map_err(fs_err)?;
+        let d = ramfs_mkpath_with_timestamp(root, e.name, e.uid, e.gid, e.mtime).map_err(fs_err)?;
+        let inode = d.get_inode().ok_or(CpioError::KernelError)?;
+        inode.set_uid(e.uid);
+        inode.set_gid(e.gid);
+        inode.set_mode_perm((e.mode & 0o7777) as u16);
+        inode.set_mtime(e.mtime);
         return Ok(false);
     }
     let (parent_path, name): (&[u8], &[u8]) = match e.name.iter().rposition(|&c| c == b'/') {

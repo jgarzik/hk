@@ -23,6 +23,7 @@ case $1 in
 tree)
     d=$2/cpio_test
     mkdir -p "$d"
+    mkdir -p "$d/tmp"
     : > "$d/empty"
     printf 'linked\n' > "$d/link1"
     ln -f "$d/link1" "$d/link2"
@@ -46,6 +47,7 @@ def entry(name, mode, nlink=1, rdev=(0, 0), body=b"", ino=1):
     return out
 
 data = entry("cpio_test/null", 0o020666, rdev=(1, 3))
+data += entry("cpio_test/tmp", 0o041777, nlink=2, ino=78)
 data += entry("cpio_test/overlay", 0o100644, body=b"overlay\n")
 data += entry("cpio_test/hl_a", 0o100644, nlink=2, ino=77)
 data += entry("cpio_test/hl_b", 0o100644, nlink=2, ino=77, body=b"linked2\n")
