@@ -75,8 +75,8 @@ pub trait SuperOps: Send + Sync {
 
     /// The options string of a remount (Linux ->reconfigure), before
     /// the flags change; an error changes nothing. Default: ignored.
-    fn remount(&self, sb: &SuperBlock, data: &[u8]) -> Result<(), KernelError> {
-        let _ = (sb, data);
+    fn remount(&self, sb: &SuperBlock, ro: bool, data: &[u8]) -> Result<(), KernelError> {
+        let _ = (sb, ro, data);
         Ok(())
     }
 
@@ -681,7 +681,7 @@ pub fn reconfigure_super(sb: &SuperBlock, ro: bool, data: &[u8]) -> Result<(), K
         // the change ends
         sb.s_readonly_remount.store(true, Ordering::SeqCst);
     }
-    let r = sb.s_op.remount(sb, data);
+    let r = sb.s_op.remount(sb, ro, data);
     if r.is_ok() {
         sb.set_rdonly(ro);
     }

@@ -1,15 +1,21 @@
-//! ext4 directory lookup & readdir: linear blocks, HTree `dir_index`
+//! ext4 directory lookup, readdir, and mutations: linear blocks, HTree `dir_index`
 //! (`EXT4_INDEX_FL`), and inline directories (`EXT4_INLINE_DATA_FL`)
 //! (Linux `fs/ext4/namei.c`, `fs/ext4/dir.c`, `fs/ext4/hash.c`).
 
-use hk_mod::err::{EFSCORRUPTED, ENOENT, ModResult};
-use hk_mod::fs::DirCtx;
+extern crate alloc;
 
+use alloc::vec::Vec;
+
+use hk_mod::err::{EFSCORRUPTED, ENOENT, ENOMEM, ModResult};
+use hk_mod::fs::{DirCtx, Sb};
+
+use crate::balloc::write_meta_block;
 use crate::crc32c;
 use crate::extents;
-use crate::ondisk::{ft, le16, le32};
+use crate::jbd2_ffi::TxHandle;
+use crate::ondisk::{ft, iflags, le16, le32, put_le16, put_le32};
 use crate::xattr;
-use crate::{Ext4Inode, Ext4Sb};
+use crate::{Ext4Sb, InodeMeta};
 
 const DX_HASH_LEGACY: u8 = 0;
 const DX_HASH_HALF_MD4: u8 = 1;
@@ -18,7 +24,6 @@ const DX_HASH_LEGACY_UNSIGNED: u8 = 3;
 const DX_HASH_HALF_MD4_UNSIGNED: u8 = 4;
 const DX_HASH_TEA_UNSIGNED: u8 = 5;
 
-/// Decode ext4 `rec_len` (64 KiB block uses 0xffff sentinel; normal blocks <= 4096).
 #[inline]
 fn decode_rec_len(raw: u16, block_size: usize) -> usize {
     if raw == 0xffff {
@@ -28,31 +33,55 @@ fn decode_rec_len(raw: u16, block_size: usize) -> usize {
     }
 }
 
-/// Verify directory leaf block checksum tail (`ext4_dir_entry_tail`) if present.
-fn verify_dir_block(sb: &Ext4Sb, dir: &Ext4Inode, blk: &[u8]) -> ModResult<()> {
-    if !sb.disk.has_metadata_csum() {
+#[inline]
+fn encode_rec_len(len: usize) -> u16 {
+    if len >= 65536 { 0xffff } else { len as u16 }
+}
+
+/// Effective usable bytes in a directory block (reserving 12B tail when `metadata_csum`).
+#[inline]
+fn dir_block_usable(esb: &Ext4Sb) -> usize {
+    let bs = esb.block_size as usize;
+    if esb.has_metadata_csum { bs - 12 } else { bs }
+}
+
+/// Stamp `ext4_dir_entry_tail` checksum into the last 12 bytes of a linear directory block.
+fn stamp_dir_tail(esb: &Ext4Sb, dir_ino: u32, dir_gen: u32, blk: &mut [u8]) {
+    if !esb.has_metadata_csum || blk.len() < 12 {
+        return;
+    }
+    let tail = blk.len() - 12;
+    put_le32(blk, tail, 0); // det_reserved_zero1
+    put_le16(blk, tail + 4, 12); // det_rec_len
+    blk[tail + 6] = 0; // det_reserved_zero2
+    blk[tail + 7] = ft::DIR_CSUM; // det_reserved_ft
+    let seed = crc32c::inode_seed(esb.csum_seed, dir_ino, dir_gen);
+    let c = crc32c::dir_block_csum(seed, blk);
+    put_le32(blk, tail + 8, c);
+}
+
+fn verify_dir_block(esb: &Ext4Sb, dir_ino: u32, dir_gen: u32, blk: &[u8]) -> ModResult<()> {
+    if !esb.has_metadata_csum {
         return Ok(());
     }
     if blk.len() < 12 {
         return Err(EFSCORRUPTED);
     }
     let tail_off = blk.len() - 12;
-    let ino = le32(blk, tail_off);
-    let rec_len = le16(blk, tail_off + 4);
-    let name_len = blk[tail_off + 6];
-    let file_type = blk[tail_off + 7];
-    if ino == 0 && rec_len == 12 && name_len == 0 && file_type == ft::DIR_CSUM {
+    if le32(blk, tail_off) == 0
+        && le16(blk, tail_off + 4) == 12
+        && blk[tail_off + 6] == 0
+        && blk[tail_off + 7] == ft::DIR_CSUM
+    {
         let stored = le32(blk, tail_off + 8);
-        let seed = crc32c::inode_seed(sb.disk.csum_seed, dir.ino, dir.generation);
-        let calc = crc32c::dir_block_csum(seed, blk);
-        if stored != calc {
+        let seed = crc32c::inode_seed(esb.csum_seed, dir_ino, dir_gen);
+        if stored != crc32c::dir_block_csum(seed, blk) {
             return Err(EFSCORRUPTED);
         }
     }
     Ok(())
 }
 
-/// Scan a contiguous slice of `ext4_dir_entry_2` records looking for `target`.
 fn scan_entries_for(
     buf: &[u8],
     block_size: usize,
@@ -74,89 +103,104 @@ fn scan_entries_for(
         if 8 + name_len > rec_len {
             return Err(EFSCORRUPTED);
         }
-        if ino != 0 {
-            let name = &buf[off + 8..off + 8 + name_len];
-            if name == target {
-                return Ok(Some(ino));
-            }
+        if ino != 0 && &buf[off + 8..off + 8 + name_len] == target {
+            return Ok(Some(ino));
         }
         off += rec_len;
     }
     Ok(None)
 }
 
-/// Lookup `name` inside directory `dir`. Returns `Ok(Some(ino))`, `Ok(None)` if not found.
-pub fn lookup(sb: &Ext4Sb, dir: &Ext4Inode, name: &[u8]) -> ModResult<Option<u32>> {
+/// Lookup `name` inside directory `(dir_ino, dir_gen, meta)`.
+pub fn lookup(
+    esb: &Ext4Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    meta: &InodeMeta,
+    name: &[u8],
+) -> ModResult<Option<u32>> {
     if name.is_empty() || name.len() > 255 {
         return Ok(None);
     }
-    if dir.has_inline_data() {
-        return lookup_inline(sb, dir, name);
+    if meta.has_inline_data() {
+        return lookup_inline(esb, dir_ino, meta, name);
     }
-    if dir.is_indexed_dir() {
-        match lookup_htree(sb, dir, name) {
+    if meta.is_indexed_dir() {
+        match lookup_htree(esb, dir_ino, dir_gen, meta, name) {
             Ok(res) => return Ok(res),
-            // Fall back to linear scan if HTree uses an unsupported hash or isn't initialized.
             Err(e) if e == ENOENT => {}
             Err(e) => return Err(e),
         }
     }
-    lookup_linear(sb, dir, name)
+    lookup_linear(esb, dir_ino, dir_gen, meta, name)
 }
 
-fn lookup_inline(sb: &Ext4Sb, dir: &Ext4Inode, name: &[u8]) -> ModResult<Option<u32>> {
+fn lookup_inline(
+    esb: &Ext4Sb,
+    dir_ino: u32,
+    meta: &InodeMeta,
+    name: &[u8],
+) -> ModResult<Option<u32>> {
     if name == b"." {
-        return Ok(Some(dir.ino));
+        return Ok(Some(dir_ino));
     }
     if name == b".." {
-        return Ok(Some(le32(&dir.i_block, 0)));
+        return Ok(Some(le32(&meta.i_block, 0)));
     }
-    let bs = sb.disk.block_size as usize;
-    let has_ft = sb.disk.has_filetype();
-    let inline_size = (dir.size as usize).min(60);
+    let bs = esb.block_size as usize;
+    let inline_size = (meta.size as usize).min(60);
     if inline_size > 4
-        && let Some(ino) = scan_entries_for(&dir.i_block[4..inline_size], bs, has_ft, name)?
+        && let Some(ino) =
+            scan_entries_for(&meta.i_block[4..inline_size], bs, esb.has_filetype, name)?
     {
         return Ok(Some(ino));
     }
-    if let Some(extra) = xattr::find_raw_xattr(sb, dir, xattr::EXT4_XATTR_INDEX_SYSTEM, b"data")?
-        && let Some(ino) = scan_entries_for(&extra, bs, has_ft, name)?
+    if let Some(extra) =
+        xattr::find_raw_xattr_locked(esb, meta, xattr::EXT4_XATTR_INDEX_SYSTEM, b"data")?
+        && let Some(ino) = scan_entries_for(&extra, bs, esb.has_filetype, name)?
     {
         return Ok(Some(ino));
     }
     Ok(None)
 }
 
-fn lookup_linear(sb: &Ext4Sb, dir: &Ext4Inode, name: &[u8]) -> ModResult<Option<u32>> {
-    let bs = sb.disk.block_size as usize;
-    let nblocks = dir.size.div_ceil(u64::from(sb.disk.block_size));
+fn lookup_linear(
+    esb: &Ext4Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    meta: &InodeMeta,
+    name: &[u8],
+) -> ModResult<Option<u32>> {
+    let bs = esb.block_size as usize;
+    let nblocks = meta.size.div_ceil(u64::from(esb.block_size));
     let mut blk = hk_mod::try_vec(bs, 0u8)?;
     for lblk in 0..nblocks {
-        let Some(pblk) = extents::map_block_ro(sb, dir, lblk)? else {
+        let Some(pblk) = extents::map_block_ro_locked(esb, dir_ino, dir_gen, meta, lblk)? else {
             continue;
         };
-        let bh = sb.bread(pblk)?;
-        bh.read_data(0, &mut blk);
-        verify_dir_block(sb, dir, &blk)?;
-        if let Some(ino) = scan_entries_for(&blk, bs, sb.disk.has_filetype(), name)? {
+        esb.bread(pblk)?.read_data(0, &mut blk);
+        verify_dir_block(esb, dir_ino, dir_gen, &blk)?;
+        if let Some(ino) = scan_entries_for(&blk, bs, esb.has_filetype, name)? {
             return Ok(Some(ino));
         }
     }
     Ok(None)
 }
 
-/// HTree `dir_index` lookup (Linux `ext4_dx_find_entry`).
-/// Returns `Err(ENOENT)` to signal caller to fall back to linear scan when
-/// block 0 is not a valid DX root or uses an unknown hash version.
-fn lookup_htree(sb: &Ext4Sb, dir: &Ext4Inode, name: &[u8]) -> ModResult<Option<u32>> {
-    let bs = sb.disk.block_size as usize;
-    let Some(p0) = extents::map_block_ro(sb, dir, 0)? else {
+fn lookup_htree(
+    esb: &Ext4Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    meta: &InodeMeta,
+    name: &[u8],
+) -> ModResult<Option<u32>> {
+    let bs = esb.block_size as usize;
+    let Some(p0) = extents::map_block_ro_locked(esb, dir_ino, dir_gen, meta, 0)? else {
         return Err(ENOENT);
     };
     let mut blk = hk_mod::try_vec(bs, 0u8)?;
-    sb.bread(p0)?.read_data(0, &mut blk);
+    esb.bread(p0)?.read_data(0, &mut blk);
 
-    // Block 0 layout: `.` (12B at 0), `..` (12B at 12), `dx_root_info` (8B at 24).
     if bs < 40 {
         return Err(ENOENT);
     }
@@ -178,12 +222,11 @@ fn lookup_htree(sb: &Ext4Sb, dir: &Ext4Inode, name: &[u8]) -> ModResult<Option<u
     if info_len != 8 || indirect_levels > 2 {
         return Err(ENOENT);
     }
-    let Some((major_hash, _minor)) = dx_hash(hash_version, &sb.disk.hash_seed, name) else {
+    let Some((major_hash, _)) = dx_hash(hash_version, &esb.hash_seed, name) else {
         return Err(ENOENT);
     };
     let search_hash = major_hash & !1u32;
 
-    // Walk from root (entries at offset 32) down `indirect_levels` internal nodes.
     let mut entries_off = 32usize;
     let mut level = indirect_levels;
     let leaf_lblk: u32;
@@ -197,26 +240,21 @@ fn lookup_htree(sb: &Ext4Sb, dir: &Ext4Inode, name: &[u8]) -> ModResult<Option<u
         if count == 0 || count > limit || limit > max_entries {
             return Err(EFSCORRUPTED);
         }
-        // Verify DX checksum tail when `metadata_csum` is enabled (tail sits at `entries_off + limit * 8`).
-        if sb.disk.has_metadata_csum() {
+        if esb.has_metadata_csum {
             let tail_off = entries_off + limit * 8;
             if tail_off + 8 <= bs {
                 let stored = le32(&blk, tail_off + 4);
-                let seed = crc32c::inode_seed(sb.disk.csum_seed, dir.ino, dir.generation);
-                let calc = crc32c::dx_block_csum(seed, &blk, entries_off + count * 8, tail_off);
-                if stored != calc {
+                let seed = crc32c::inode_seed(esb.csum_seed, dir_ino, dir_gen);
+                if stored != crc32c::dx_block_csum(seed, &blk, entries_off + count * 8, tail_off) {
                     return Err(EFSCORRUPTED);
                 }
             }
         }
-
-        // Binary search `entries[1..count]` (entry 0 holds `[limit, count, block0]`).
         let mut lo = 1usize;
         let mut hi = count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let h = le32(&blk, entries_off + mid * 8);
-            if h <= search_hash {
+            if le32(&blk, entries_off + mid * 8) <= search_hash {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -236,15 +274,16 @@ fn lookup_htree(sb: &Ext4Sb, dir: &Ext4Inode, name: &[u8]) -> ModResult<Option<u
         }
         level -= 1;
         depth += 1;
-        let Some(pnext) = extents::map_block_ro(sb, dir, u64::from(next_lblk))? else {
+        let Some(pnext) =
+            extents::map_block_ro_locked(esb, dir_ino, dir_gen, meta, u64::from(next_lblk))?
+        else {
             return Err(EFSCORRUPTED);
         };
         frames[depth].0 = pnext;
-        sb.bread(pnext)?.read_data(0, &mut blk);
+        esb.bread(pnext)?.read_data(0, &mut blk);
         entries_off = 8;
     }
 
-    // Search leaf block and follow hash-collision continuation blocks (`hash & 1 != 0`).
     let mut cur_lblk = leaf_lblk;
     let mut visited = 0usize;
     loop {
@@ -252,27 +291,25 @@ fn lookup_htree(sb: &Ext4Sb, dir: &Ext4Inode, name: &[u8]) -> ModResult<Option<u
         if visited > 1024 {
             return Err(EFSCORRUPTED);
         }
-        let Some(pblk) = extents::map_block_ro(sb, dir, u64::from(cur_lblk))? else {
+        let Some(pblk) =
+            extents::map_block_ro_locked(esb, dir_ino, dir_gen, meta, u64::from(cur_lblk))?
+        else {
             return Err(EFSCORRUPTED);
         };
-        sb.bread(pblk)?.read_data(0, &mut blk);
-        verify_dir_block(sb, dir, &blk)?;
-        if let Some(ino) = scan_entries_for(&blk, bs, sb.disk.has_filetype(), name)? {
+        esb.bread(pblk)?.read_data(0, &mut blk);
+        verify_dir_block(esb, dir_ino, dir_gen, &blk)?;
+        if let Some(ino) = scan_entries_for(&blk, bs, esb.has_filetype, name)? {
             return Ok(Some(ino));
         }
-
-        // Check whether the next entry in the lowest DX frame has a matching continued hash.
         let (node_pblk, eoff, mut idx, count) = frames[depth];
         idx += 1;
         if idx >= count {
-            // Simple multi-level advance isn't needed unless a collision spans a full DX node;
-            // fall back to linear scan in that rare case so correctness is 100% preserved.
             if depth > 0 {
                 return Err(ENOENT);
             }
             return Ok(None);
         }
-        sb.bread(node_pblk)?.read_data(0, &mut blk);
+        esb.bread(node_pblk)?.read_data(0, &mut blk);
         let next_hash = le32(&blk, eoff + idx * 8);
         if (next_hash & 1) == 0 || (next_hash & !1) > search_hash {
             return Ok(None);
@@ -283,33 +320,38 @@ fn lookup_htree(sb: &Ext4Sb, dir: &Ext4Inode, name: &[u8]) -> ModResult<Option<u
 }
 
 /// VFS `readdir` for ext4 (supports inline, linear, and HTree directories).
-pub fn readdir(sb: &Ext4Sb, dir: &Ext4Inode, ctx: &mut DirCtx) -> ModResult<()> {
-    if dir.has_inline_data() {
-        return readdir_inline(sb, dir, ctx);
+pub fn readdir(
+    esb: &Ext4Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    meta: &InodeMeta,
+    ctx: &mut DirCtx,
+) -> ModResult<()> {
+    if meta.has_inline_data() {
+        return readdir_inline(esb, dir_ino, meta, ctx);
     }
-    let bs = sb.disk.block_size as usize;
-    let bs64 = u64::from(sb.disk.block_size);
-    let dir_size = dir.size;
-    let has_ft = sb.disk.has_filetype();
+    let bs = esb.block_size as usize;
+    let bs64 = u64::from(esb.block_size);
+    let dir_size = meta.size;
+    let has_ft = esb.has_filetype;
     let mut pos = ctx.pos();
     let mut blk = hk_mod::try_vec(bs, 0u8)?;
 
     while pos < dir_size {
         let lblk = pos / bs64;
         let blk_off = (pos % bs64) as usize;
-        let Some(pblk) = extents::map_block_ro(sb, dir, lblk)? else {
+        let Some(pblk) = extents::map_block_ro_locked(esb, dir_ino, dir_gen, meta, lblk)? else {
             pos = (lblk + 1) * bs64;
             ctx.set_pos(pos);
             continue;
         };
-        sb.bread(pblk)?.read_data(0, &mut blk);
-        if !dir.is_indexed_dir() || lblk > 0 {
-            verify_dir_block(sb, dir, &blk)?;
+        esb.bread(pblk)?.read_data(0, &mut blk);
+        if !meta.is_indexed_dir() || lblk > 0 {
+            verify_dir_block(esb, dir_ino, dir_gen, &blk)?;
         }
 
         let mut off = blk_off;
-        // Skip internal HTree index blocks (fake entry `ino == 0 && rec_len == block_size`).
-        if dir.is_indexed_dir()
+        if meta.is_indexed_dir()
             && lblk > 0
             && off == 0
             && le32(&blk, 0) == 0
@@ -355,20 +397,20 @@ pub fn readdir(sb: &Ext4Sb, dir: &Ext4Inode, ctx: &mut DirCtx) -> ModResult<()> 
     Ok(())
 }
 
-fn readdir_inline(sb: &Ext4Sb, dir: &Ext4Inode, ctx: &mut DirCtx) -> ModResult<()> {
-    let bs = sb.disk.block_size as usize;
-    let has_ft = sb.disk.has_filetype();
+fn readdir_inline(esb: &Ext4Sb, dir_ino: u32, meta: &InodeMeta, ctx: &mut DirCtx) -> ModResult<()> {
+    let bs = esb.block_size as usize;
+    let has_ft = esb.has_filetype;
     let mut pos = ctx.pos();
 
     if pos == 0 {
-        if !ctx.emit_at(0, u64::from(dir.ino), 4, b".") {
+        if !ctx.emit_at(0, u64::from(dir_ino), 4, b".") {
             return Ok(());
         }
         pos = 1;
         ctx.set_pos(pos);
     }
     if pos == 1 {
-        let parent = u64::from(le32(&dir.i_block, 0));
+        let parent = u64::from(le32(&meta.i_block, 0));
         if !ctx.emit_at(1, parent, 4, b"..") {
             return Ok(());
         }
@@ -376,20 +418,19 @@ fn readdir_inline(sb: &Ext4Sb, dir: &Ext4Inode, ctx: &mut DirCtx) -> ModResult<(
         ctx.set_pos(pos);
     }
 
-    // Entries inside `i_block[4..inline_end]` at logical pos `4..60`.
-    let inline_end = (dir.size as usize).min(60);
+    let inline_end = (meta.size as usize).min(60);
     if pos < inline_end as u64 {
         let mut off = (pos as usize).max(4);
         while off + 8 <= inline_end {
-            let ino = le32(&dir.i_block, off);
-            let rec_len = decode_rec_len(le16(&dir.i_block, off + 4), bs);
+            let ino = le32(&meta.i_block, off);
+            let rec_len = decode_rec_len(le16(&meta.i_block, off + 4), bs);
             let name_len = if has_ft {
-                usize::from(dir.i_block[off + 6])
+                usize::from(meta.i_block[off + 6])
             } else {
-                usize::from(le16(&dir.i_block, off + 6))
+                usize::from(le16(&meta.i_block, off + 6))
             };
             let ftype = if has_ft {
-                ft::to_dt(dir.i_block[off + 7])
+                ft::to_dt(meta.i_block[off + 7])
             } else {
                 0
             };
@@ -400,7 +441,7 @@ fn readdir_inline(sb: &Ext4Sb, dir: &Ext4Inode, ctx: &mut DirCtx) -> ModResult<(
                 return Err(EFSCORRUPTED);
             }
             if ino != 0 && name_len > 0 {
-                let name = &dir.i_block[off + 8..off + 8 + name_len];
+                let name = &meta.i_block[off + 8..off + 8 + name_len];
                 if !ctx.emit_at(off as u64, u64::from(ino), ftype, name) {
                     return Ok(());
                 }
@@ -413,8 +454,9 @@ fn readdir_inline(sb: &Ext4Sb, dir: &Ext4Inode, ctx: &mut DirCtx) -> ModResult<(
         ctx.set_pos(pos);
     }
 
-    // Overflow entries inside `system.data` xattr at logical pos `60..`.
-    if let Some(extra) = xattr::find_raw_xattr(sb, dir, xattr::EXT4_XATTR_INDEX_SYSTEM, b"data")? {
+    if let Some(extra) =
+        xattr::find_raw_xattr_locked(esb, meta, xattr::EXT4_XATTR_INDEX_SYSTEM, b"data")?
+    {
         let mut off = (pos.saturating_sub(60)) as usize;
         while off + 8 <= extra.len() {
             let ino = le32(&extra, off);
@@ -442,6 +484,413 @@ fn readdir_inline(sb: &Ext4Sb, dir: &Ext4Inode, ctx: &mut DirCtx) -> ModResult<(
         }
     }
     Ok(())
+}
+
+// ============================================================================
+// Read-write directory mutations
+// ============================================================================
+
+struct SavedEntry {
+    ino: u32,
+    ftype: u8,
+    name: Vec<u8>,
+}
+
+/// Write a single `ext4_dir_entry_2` at `blk[off..]`.
+fn write_entry(blk: &mut [u8], off: usize, ino: u32, rec_len: usize, ftype: u8, name: &[u8]) {
+    put_le32(blk, off, ino);
+    put_le16(blk, off + 4, encode_rec_len(rec_len));
+    blk[off + 6] = name.len() as u8;
+    blk[off + 7] = ftype;
+    blk[off + 8..off + 8 + name.len()].copy_from_slice(name);
+}
+
+/// Initialize block 0 of a brand-new directory with `.` and `..` and `metadata_csum` tail.
+pub fn init_new_dir_block(
+    esb: &Ext4Sb,
+    sb: Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    parent_ino: u32,
+    meta: &mut InodeMeta,
+    tx: Option<&TxHandle>,
+) -> ModResult<()> {
+    let (Some(pblk), _) = extents::map_block_rw(esb, sb, dir_ino, dir_gen, meta, 0, true, tx)?
+    else {
+        return Err(EFSCORRUPTED);
+    };
+    let bs = esb.block_size as usize;
+    let usable = dir_block_usable(esb);
+    let mut blk = hk_mod::try_vec(bs, 0u8)?;
+    let ft_dir = if esb.has_filetype { ft::DIR } else { 0 };
+    write_entry(&mut blk, 0, dir_ino, 12, ft_dir, b".");
+    write_entry(&mut blk, 12, parent_ino, usable - 12, ft_dir, b"..");
+    stamp_dir_tail(esb, dir_ino, dir_gen, &mut blk);
+    write_meta_block(esb, pblk, &blk, tx)?;
+    meta.size = u64::from(esb.block_size);
+    Ok(())
+}
+
+/// Collect all real directory entries (for converting inline or HTree dirs to clean linear blocks).
+fn collect_dir_entries(
+    esb: &Ext4Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    meta: &InodeMeta,
+) -> ModResult<Vec<SavedEntry>> {
+    let mut out = Vec::new();
+    let bs = esb.block_size as usize;
+    let has_ft = esb.has_filetype;
+    let ft_dir = if has_ft { ft::DIR } else { 0 };
+
+    let parse_slice = |out: &mut Vec<SavedEntry>, slice: &[u8]| -> ModResult<()> {
+        let mut off = 0usize;
+        while off + 8 <= slice.len() {
+            let ino = le32(slice, off);
+            let rec_len = decode_rec_len(le16(slice, off + 4), bs);
+            let name_len = if has_ft {
+                usize::from(slice[off + 6])
+            } else {
+                usize::from(le16(slice, off + 6))
+            };
+            let ftype = if has_ft { slice[off + 7] } else { 0 };
+            if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > slice.len() {
+                return Err(EFSCORRUPTED);
+            }
+            if 8 + name_len > rec_len {
+                return Err(EFSCORRUPTED);
+            }
+            if ino != 0 && name_len > 0 {
+                let name = &slice[off + 8..off + 8 + name_len];
+                out.try_reserve(1).map_err(|_| ENOMEM)?;
+                out.push(SavedEntry {
+                    ino,
+                    ftype,
+                    name: hk_mod::try_to_vec(name)?,
+                });
+            }
+            off += rec_len;
+        }
+        Ok(())
+    };
+
+    if meta.has_inline_data() {
+        out.try_reserve(2).map_err(|_| ENOMEM)?;
+        out.push(SavedEntry {
+            ino: dir_ino,
+            ftype: ft_dir,
+            name: hk_mod::try_to_vec(b".")?,
+        });
+        out.push(SavedEntry {
+            ino: le32(&meta.i_block, 0),
+            ftype: ft_dir,
+            name: hk_mod::try_to_vec(b"..")?,
+        });
+        let inline_end = (meta.size as usize).min(60);
+        if inline_end > 4 {
+            parse_slice(&mut out, &meta.i_block[4..inline_end])?;
+        }
+        if let Some(extra) =
+            xattr::find_raw_xattr_locked(esb, meta, xattr::EXT4_XATTR_INDEX_SYSTEM, b"data")?
+        {
+            parse_slice(&mut out, &extra)?;
+        }
+        return Ok(out);
+    }
+
+    let nblks = meta.size.div_ceil(u64::from(esb.block_size));
+    let mut blk = hk_mod::try_vec(bs, 0u8)?;
+    for lblk in 0..nblks {
+        let Some(pblk) = extents::map_block_ro_locked(esb, dir_ino, dir_gen, meta, lblk)? else {
+            continue;
+        };
+        esb.bread(pblk)?.read_data(0, &mut blk);
+        if meta.is_indexed_dir()
+            && lblk > 0
+            && le32(&blk, 0) == 0
+            && decode_rec_len(le16(&blk, 4), bs) == bs
+        {
+            continue;
+        }
+        parse_slice(&mut out, &blk)?;
+    }
+    Ok(out)
+}
+
+/// Convert an inline or HTree-indexed directory into clean linear blocks so all
+/// mutations maintain 100% `e2fsck`-valid directory blocks and checksums.
+fn ensure_linear_dir(
+    esb: &Ext4Sb,
+    sb: Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    meta: &mut InodeMeta,
+    tx: Option<&TxHandle>,
+) -> ModResult<()> {
+    if !meta.has_inline_data() && !meta.is_indexed_dir() {
+        return Ok(());
+    }
+    let entries = collect_dir_entries(esb, dir_ino, dir_gen, meta)?;
+    // Free old blocks (or strip inline data) and rebuild clean linear directory blocks.
+    if meta.has_inline_data() {
+        xattr::remove_system_data_locked(meta);
+        meta.flags &= !iflags::INLINE_DATA;
+        meta.flags |= iflags::EXTENTS;
+        extents::init_root_extent_header(&mut meta.i_block);
+    } else {
+        extents::truncate_blocks(esb, sb, dir_ino, dir_gen, meta, 0, tx)?;
+        meta.flags &= !iflags::INDEX;
+    }
+
+    let bs = esb.block_size as usize;
+    let usable = dir_block_usable(esb);
+    let mut blk = hk_mod::try_vec(bs, 0u8)?;
+    let mut lblk = 0u64;
+    let mut off = 0usize;
+    let mut prev_off: Option<usize> = None;
+
+    let flush_block = |lblk: u64,
+                       blk: &mut [u8],
+                       prev_off: Option<usize>,
+                       meta: &mut InodeMeta|
+     -> ModResult<()> {
+        if let Some(po) = prev_off {
+            put_le16(blk, po + 4, encode_rec_len(usable - po));
+        } else {
+            put_le32(blk, 0, 0);
+            put_le16(blk, 4, encode_rec_len(usable));
+        }
+        stamp_dir_tail(esb, dir_ino, dir_gen, blk);
+        let (Some(pblk), _) =
+            extents::map_block_rw(esb, sb, dir_ino, dir_gen, meta, lblk, true, tx)?
+        else {
+            return Err(EFSCORRUPTED);
+        };
+        write_meta_block(esb, pblk, blk, tx)
+    };
+
+    for e in &entries {
+        let need = (8 + e.name.len()).next_multiple_of(4);
+        if off + need > usable {
+            flush_block(lblk, &mut blk, prev_off, meta)?;
+            blk.fill(0);
+            lblk += 1;
+            off = 0;
+        }
+        write_entry(&mut blk, off, e.ino, need, e.ftype, &e.name);
+        prev_off = Some(off);
+        off += need;
+    }
+    flush_block(lblk, &mut blk, prev_off, meta)?;
+    meta.size = (lblk + 1) * u64::from(esb.block_size);
+    Ok(())
+}
+
+/// Add `(name, child_ino, ftype)` to directory `(dir_ino, dir_gen, meta)`.
+#[expect(clippy::too_many_arguments)]
+pub fn add_entry(
+    esb: &Ext4Sb,
+    sb: Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    meta: &mut InodeMeta,
+    name: &[u8],
+    child_ino: u32,
+    ftype: u8,
+    tx: Option<&TxHandle>,
+) -> ModResult<()> {
+    ensure_linear_dir(esb, sb, dir_ino, dir_gen, meta, tx)?;
+    let bs = esb.block_size as usize;
+    let usable = dir_block_usable(esb);
+    let need = (8 + name.len()).next_multiple_of(4);
+    let ft_byte = if esb.has_filetype { ftype } else { 0 };
+    let nblks = meta.size.div_ceil(u64::from(esb.block_size));
+    let mut blk = hk_mod::try_vec(bs, 0u8)?;
+
+    for lblk in 0..nblks {
+        let Some(pblk) = extents::map_block_ro_locked(esb, dir_ino, dir_gen, meta, lblk)? else {
+            continue;
+        };
+        esb.bread(pblk)?.read_data(0, &mut blk);
+        let mut off = 0usize;
+        while off + 8 <= usable {
+            let ino = le32(&blk, off);
+            let rec_len = decode_rec_len(le16(&blk, off + 4), bs);
+            if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > bs {
+                return Err(EFSCORRUPTED);
+            }
+            // Respect metadata_csum tail at `usable`.
+            let eff_len = rec_len.min(usable.saturating_sub(off));
+            if ino == 0 && eff_len >= need {
+                write_entry(&mut blk, off, child_ino, eff_len, ft_byte, name);
+                stamp_dir_tail(esb, dir_ino, dir_gen, &mut blk);
+                return write_meta_block(esb, pblk, &blk, tx);
+            }
+            if ino != 0 {
+                let name_len = usize::from(blk[off + 6]);
+                let actual = (8 + name_len).next_multiple_of(4);
+                if eff_len >= actual + need {
+                    put_le16(&mut blk, off + 4, encode_rec_len(actual));
+                    write_entry(
+                        &mut blk,
+                        off + actual,
+                        child_ino,
+                        eff_len - actual,
+                        ft_byte,
+                        name,
+                    );
+                    stamp_dir_tail(esb, dir_ino, dir_gen, &mut blk);
+                    return write_meta_block(esb, pblk, &blk, tx);
+                }
+            }
+            off += rec_len;
+        }
+    }
+
+    // No free slot: append a new directory block.
+    let new_lblk = nblks;
+    let (Some(pblk), _) =
+        extents::map_block_rw(esb, sb, dir_ino, dir_gen, meta, new_lblk, true, tx)?
+    else {
+        return Err(EFSCORRUPTED);
+    };
+    blk.fill(0);
+    write_entry(&mut blk, 0, child_ino, usable, ft_byte, name);
+    stamp_dir_tail(esb, dir_ino, dir_gen, &mut blk);
+    write_meta_block(esb, pblk, &blk, tx)?;
+    meta.size = (new_lblk + 1) * u64::from(esb.block_size);
+    Ok(())
+}
+
+/// Remove `name` from directory `(dir_ino, dir_gen, meta)`, returning its removed inode number.
+pub fn remove_entry(
+    esb: &Ext4Sb,
+    sb: Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    meta: &mut InodeMeta,
+    name: &[u8],
+    tx: Option<&TxHandle>,
+) -> ModResult<u32> {
+    ensure_linear_dir(esb, sb, dir_ino, dir_gen, meta, tx)?;
+    let bs = esb.block_size as usize;
+    let usable = dir_block_usable(esb);
+    let nblks = meta.size.div_ceil(u64::from(esb.block_size));
+    let mut blk = hk_mod::try_vec(bs, 0u8)?;
+
+    for lblk in 0..nblks {
+        let Some(pblk) = extents::map_block_ro_locked(esb, dir_ino, dir_gen, meta, lblk)? else {
+            continue;
+        };
+        esb.bread(pblk)?.read_data(0, &mut blk);
+        let mut off = 0usize;
+        let mut prev_off: Option<usize> = None;
+        while off + 8 <= usable {
+            let ino = le32(&blk, off);
+            let rec_len = decode_rec_len(le16(&blk, off + 4), bs);
+            if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > bs {
+                return Err(EFSCORRUPTED);
+            }
+            let name_len = usize::from(blk[off + 6]);
+            if ino != 0 && 8 + name_len <= rec_len && &blk[off + 8..off + 8 + name_len] == name {
+                if let Some(po) = prev_off {
+                    let prev_len = decode_rec_len(le16(&blk, po + 4), bs);
+                    put_le16(&mut blk, po + 4, encode_rec_len(prev_len + rec_len));
+                } else {
+                    put_le32(&mut blk, off, 0);
+                }
+                stamp_dir_tail(esb, dir_ino, dir_gen, &mut blk);
+                write_meta_block(esb, pblk, &blk, tx)?;
+                return Ok(ino);
+            }
+            prev_off = Some(off);
+            off += rec_len;
+        }
+    }
+    Err(ENOENT)
+}
+
+/// Update an existing directory entry `name` in place to point to `(new_ino, new_ftype)`.
+#[expect(clippy::too_many_arguments)]
+pub fn replace_entry(
+    esb: &Ext4Sb,
+    sb: Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    meta: &mut InodeMeta,
+    name: &[u8],
+    new_ino: u32,
+    new_ftype: u8,
+    tx: Option<&TxHandle>,
+) -> ModResult<u32> {
+    ensure_linear_dir(esb, sb, dir_ino, dir_gen, meta, tx)?;
+    let bs = esb.block_size as usize;
+    let usable = dir_block_usable(esb);
+    let nblks = meta.size.div_ceil(u64::from(esb.block_size));
+    let mut blk = hk_mod::try_vec(bs, 0u8)?;
+
+    for lblk in 0..nblks {
+        let Some(pblk) = extents::map_block_ro_locked(esb, dir_ino, dir_gen, meta, lblk)? else {
+            continue;
+        };
+        esb.bread(pblk)?.read_data(0, &mut blk);
+        let mut off = 0usize;
+        while off + 8 <= usable {
+            let ino = le32(&blk, off);
+            let rec_len = decode_rec_len(le16(&blk, off + 4), bs);
+            if rec_len < 8 || !rec_len.is_multiple_of(4) || off + rec_len > bs {
+                return Err(EFSCORRUPTED);
+            }
+            let name_len = usize::from(blk[off + 6]);
+            if ino != 0 && 8 + name_len <= rec_len && &blk[off + 8..off + 8 + name_len] == name {
+                put_le32(&mut blk, off, new_ino);
+                if esb.has_filetype {
+                    blk[off + 7] = new_ftype;
+                }
+                stamp_dir_tail(esb, dir_ino, dir_gen, &mut blk);
+                write_meta_block(esb, pblk, &blk, tx)?;
+                return Ok(ino);
+            }
+            off += rec_len;
+        }
+    }
+    Err(ENOENT)
+}
+
+/// Update a directory's `..` entry to `new_parent_ino` (used on cross-directory `rename`).
+pub fn update_dotdot(
+    esb: &Ext4Sb,
+    sb: Sb,
+    dir_ino: u32,
+    dir_gen: u32,
+    meta: &mut InodeMeta,
+    new_parent_ino: u32,
+    tx: Option<&TxHandle>,
+) -> ModResult<()> {
+    if meta.has_inline_data() {
+        put_le32(&mut meta.i_block, 0, new_parent_ino);
+        return Ok(());
+    }
+    let _ = replace_entry(
+        esb,
+        sb,
+        dir_ino,
+        dir_gen,
+        meta,
+        b"..",
+        new_parent_ino,
+        ft::DIR,
+        tx,
+    )?;
+    Ok(())
+}
+
+/// Return `true` if directory contains only `.` and `..`.
+pub fn is_empty(esb: &Ext4Sb, dir_ino: u32, dir_gen: u32, meta: &InodeMeta) -> ModResult<bool> {
+    let entries = collect_dir_entries(esb, dir_ino, dir_gen, meta)?;
+    Ok(entries
+        .iter()
+        .all(|e| e.name.as_slice() == b"." || e.name.as_slice() == b".."))
 }
 
 // ============================================================================
@@ -548,7 +997,6 @@ fn half_md4_transform(buf: &mut [u32; 4], inp: &[u32; 8]) {
         };
     }
 
-    // Round 1 (K = 0)
     round!(f, a, b, c, d, inp[0], 3);
     round!(f, d, a, b, c, inp[1], 7);
     round!(f, c, d, a, b, inp[2], 11);
@@ -558,7 +1006,6 @@ fn half_md4_transform(buf: &mut [u32; 4], inp: &[u32; 8]) {
     round!(f, c, d, a, b, inp[6], 11);
     round!(f, b, c, d, a, inp[7], 19);
 
-    // Round 2 (K = 0x5A827999)
     const K2: u32 = 0x5a82_7999;
     round!(g, a, b, c, d, inp[1].wrapping_add(K2), 3);
     round!(g, d, a, b, c, inp[3].wrapping_add(K2), 5);
@@ -569,7 +1016,6 @@ fn half_md4_transform(buf: &mut [u32; 4], inp: &[u32; 8]) {
     round!(g, c, d, a, b, inp[4].wrapping_add(K2), 9);
     round!(g, b, c, d, a, inp[6].wrapping_add(K2), 13);
 
-    // Round 3 (K = 0x6ED9EBA1)
     const K3: u32 = 0x6ed9_eba1;
     round!(h, a, b, c, d, inp[3].wrapping_add(K3), 3);
     round!(h, d, a, b, c, inp[7].wrapping_add(K3), 9);

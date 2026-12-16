@@ -630,13 +630,13 @@ impl SuperOps for ModuleFs {
         })
     }
 
-    fn remount(&self, sb: &SuperBlock, data: &[u8]) -> Result<(), KernelError> {
+    fn remount(&self, sb: &SuperBlock, ro: bool, data: &[u8]) -> Result<(), KernelError> {
         let Some(f) = self.ops.remount else {
             return Ok(());
         };
         errno_to_result(f(
             core::ptr::from_ref(sb).cast::<HkSb>(),
-            sb.readonly_or_remounting(),
+            ro,
             data.as_ptr(),
             data.len(),
         ))

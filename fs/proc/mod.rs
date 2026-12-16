@@ -2585,7 +2585,7 @@ pub struct ProcfsSuperOps;
 
 impl SuperOps for ProcfsSuperOps {
     /// Linux proc_reconfigure: hidepid=, gid=, subset=
-    fn remount(&self, sb: &SuperBlock, data: &[u8]) -> Result<(), KernelError> {
+    fn remount(&self, sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
         opts::with_sb(sb, |o| o.apply(data)).unwrap_or(Ok(()))
     }
 

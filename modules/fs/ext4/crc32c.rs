@@ -41,7 +41,7 @@ pub fn crc32c_zeros(mut seed: u32, n: usize) -> u32 {
 }
 
 /// Superblock checksum over `sb[0..0x3fc]` (Linux `ext4_superblock_csum`).
-pub fn superblock_csum(sb: &[u8; 1024]) -> u32 {
+pub fn superblock_csum(sb: &[u8]) -> u32 {
     crc32c(!0u32, &sb[..0x3fc])
 }
 
@@ -134,6 +134,18 @@ pub fn xattr_block_csum(csum_seed: u32, block_nr: u64, blk: &[u8]) -> u32 {
     let c = crc32c(c, &blk[..0x10]);
     let c = crc32c_zeros(c, 4);
     crc32c(c, &blk[0x14..])
+}
+
+/// Block or inode bitmap checksum (`ext4_block_bitmap_csum_set` / `ext4_inode_bitmap_csum_set`).
+pub fn bitmap_csum(csum_seed: u32, bitmap: &[u8], bits_per_group: u32) -> u32 {
+    let sz = ((bits_per_group as usize) / 8).min(bitmap.len());
+    crc32c(csum_seed, &bitmap[..sz])
+}
+
+/// Orphan file block tail checksum (`ext4_orphan_block_csum`).
+pub fn orphan_block_csum(ino_seed: u32, blk: &[u8]) -> u32 {
+    let body = blk.len().saturating_sub(4);
+    crc32c(ino_seed, &blk[..body])
 }
 
 #[cfg(test)]

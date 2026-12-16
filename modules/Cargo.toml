@@ -5,6 +5,7 @@ members = [
     "test/modtest_dep",
     "test/modtest",
     "fs/vfat",
+    "fs/jbd2",
     "fs/ext4",
 ]
 

@@ -449,7 +449,7 @@ impl SuperOps for TmpfsSuperOps {
         Some(&SHMEM_EXPORT_OPS)
     }
 
-    fn remount(&self, sb: &SuperBlock, data: &[u8]) -> Result<(), KernelError> {
+    fn remount(&self, sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
         let o = parse(data)?;
         with(sb, |t| t.reconfigure(&o)).unwrap_or(Ok(()))
     }

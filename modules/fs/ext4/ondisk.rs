@@ -1,6 +1,8 @@
 //! On-disk ext4 data structures, feature flags, and safe little-endian parsers
 //! (Linux `fs/ext4/ext4.h`).
 
+use alloc::vec::Vec;
+
 use hk_mod::abi::HkTimespec;
 use hk_mod::err::{EFSCORRUPTED, EINVAL, EIO, EOPNOTSUPP, ModResult};
 
@@ -70,6 +72,26 @@ pub mod ro_compat {
     pub const READONLY: u32 = 0x1000;
     pub const PROJECT: u32 = 0x2000;
     pub const ORPHAN_PRESENT: u32 = 0x1_0000;
+
+    /// RO-compat features safe for read-write mounting (reject unknown RO-compat bits on RW).
+    pub const SUPP_RW: u32 = SPARSE_SUPER
+        | LARGE_FILE
+        | BTREE_DIR
+        | HUGE_FILE
+        | GDT_CSUM
+        | DIR_NLINK
+        | EXTRA_ISIZE
+        | METADATA_CSUM
+        | PROJECT
+        | ORPHAN_PRESENT;
+}
+
+/// Block group descriptor flags (`bg_flags`).
+#[allow(dead_code)]
+pub mod bg_flags {
+    pub const INODE_UNINIT: u16 = 0x0001;
+    pub const BLOCK_UNINIT: u16 = 0x0002;
+    pub const INODE_ZEROED: u16 = 0x0004;
 }
 
 /// Inode flags (`i_flags`).
@@ -110,6 +132,30 @@ pub mod ft {
             _ => 0,        // DT_UNKNOWN
         }
     }
+
+    /// Convert POSIX `S_IFMT` mode bits to ext4 `EXT4_FT_*`.
+    pub fn from_mode(mode: u16) -> u8 {
+        match mode & 0xf000 {
+            0x8000 => REG_FILE,
+            0x4000 => DIR,
+            0x2000 => CHRDEV,
+            0x6000 => BLKDEV,
+            0x1000 => FIFO,
+            0xc000 => SOCK,
+            0xa000 => SYMLINK,
+            _ => UNKNOWN,
+        }
+    }
+}
+
+#[inline]
+pub fn put_le16(b: &mut [u8], off: usize, v: u16) {
+    b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+pub fn put_le32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
 #[inline]
@@ -159,6 +205,8 @@ pub struct SuperBlockDisk {
     pub feature_ro_compat: u32,
     pub uuid: [u8; 16],
     pub journal_inum: u32,
+    pub last_orphan: u32,
+    pub orphan_file_inum: u32,
     pub hash_seed: [u32; 4],
     pub def_hash_version: u8,
     pub desc_size: u16,
@@ -166,10 +214,15 @@ pub struct SuperBlockDisk {
     pub log_groups_per_flex: u8,
     pub csum_seed: u32,
     pub groups_count: u64,
+    pub raw: Vec<u8>,
 }
 
 impl SuperBlockDisk {
-    pub fn parse(raw: &[u8; 1024]) -> ModResult<Self> {
+    pub fn parse(raw: &[u8]) -> ModResult<Self> {
+        if raw.len() < 1024 {
+            return Err(EIO);
+        }
+        let raw = &raw[..1024];
         let magic = le16(raw, 0x38);
         if i64::from(magic) != EXT4_SUPER_MAGIC {
             return Err(EINVAL);
@@ -295,6 +348,8 @@ impl SuperBlockDisk {
         ];
         let def_hash_version = raw[0xfc];
         let journal_inum = le32(raw, 0xe0);
+        let last_orphan = le32(raw, 0xe8);
+        let orphan_file_inum = le32(raw, 0x28c);
         let first_meta_bg = le32(raw, 0x104);
         let log_groups_per_flex = raw[0x174];
 
@@ -321,6 +376,8 @@ impl SuperBlockDisk {
             feature_ro_compat,
             uuid,
             journal_inum,
+            last_orphan,
+            orphan_file_inum,
             hash_seed,
             def_hash_version,
             desc_size,
@@ -328,7 +385,40 @@ impl SuperBlockDisk {
             log_groups_per_flex,
             csum_seed,
             groups_count,
+            raw: hk_mod::try_to_vec(raw)?,
         })
+    }
+
+    /// Encode mutable superblock fields (`free_blocks_count`, `free_inodes_count`,
+    /// `last_orphan`, `feature_ro_compat`, `s_wtime`, `s_state`, `s_checksum`) into `self.raw`.
+    pub fn encode(&mut self, wtime: u32, clean: bool) -> &[u8] {
+        put_le32(&mut self.raw, 0x0c, self.free_blocks_count as u32);
+        if self.has_64bit() {
+            put_le32(&mut self.raw, 0x158, (self.free_blocks_count >> 32) as u32);
+        }
+        put_le32(&mut self.raw, 0x10, self.free_inodes_count);
+        put_le32(&mut self.raw, 0x30, wtime);
+        put_le16(&mut self.raw, 0x3a, if clean { 1 } else { 0 });
+        if self.has_journal() {
+            if clean {
+                self.feature_incompat &= !incompat::RECOVER;
+            } else {
+                self.feature_incompat |= incompat::RECOVER;
+            }
+            put_le32(&mut self.raw, 0x60, self.feature_incompat);
+        }
+        put_le32(&mut self.raw, 0x64, self.feature_ro_compat);
+        put_le32(&mut self.raw, 0xe8, self.last_orphan);
+        if self.has_metadata_csum() {
+            let c = crc32c::superblock_csum(&self.raw);
+            put_le32(&mut self.raw, 0x3fc, c);
+        }
+        &self.raw
+    }
+
+    #[inline]
+    pub fn has_journal(&self) -> bool {
+        self.feature_compat & compat::HAS_JOURNAL != 0 && self.journal_inum != 0
     }
 
     #[inline]
@@ -380,7 +470,7 @@ impl SuperBlockDisk {
 }
 
 /// Whether `group` carries a superblock backup (Linux `ext4_bg_has_super`).
-fn has_superblock_backup(sb: &SuperBlockDisk, group: u64) -> bool {
+pub fn has_superblock_backup(sb: &SuperBlockDisk, group: u64) -> bool {
     if group == 0 {
         return true;
     }
@@ -416,13 +506,17 @@ pub struct GroupDesc {
     pub free_inodes_count: u32,
     pub used_dirs_count: u32,
     pub flags: u16,
+    pub itable_unused: u32,
+    pub block_bitmap_csum: u32,
+    pub inode_bitmap_csum: u32,
     pub checksum: u16,
+    pub raw: [u8; 64],
 }
 
 impl GroupDesc {
     pub fn parse(sb: &SuperBlockDisk, group: u32, raw: &[u8]) -> ModResult<Self> {
         let dsz = usize::from(sb.desc_size);
-        if raw.len() < dsz || dsz < 32 {
+        if raw.len() < dsz || !(32..=64).contains(&dsz) {
             return Err(EIO);
         }
         let d = &raw[..dsz];
@@ -471,6 +565,26 @@ impl GroupDesc {
                 0
             };
         let flags = le16(d, 0x12);
+        let block_bitmap_csum = u32::from(le16(d, 0x18))
+            | if is_64 {
+                u32::from(le16(d, 0x38)) << 16
+            } else {
+                0
+            };
+        let inode_bitmap_csum = u32::from(le16(d, 0x1a))
+            | if is_64 {
+                u32::from(le16(d, 0x3a)) << 16
+            } else {
+                0
+            };
+        let itable_unused = u32::from(le16(d, 0x1c))
+            | if is_64 {
+                u32::from(le16(d, 0x32)) << 16
+            } else {
+                0
+            };
+        let mut raw_buf = [0u8; 64];
+        raw_buf[..dsz].copy_from_slice(d);
         Ok(Self {
             block_bitmap,
             inode_bitmap,
@@ -479,8 +593,39 @@ impl GroupDesc {
             free_inodes_count,
             used_dirs_count,
             flags,
+            itable_unused,
+            block_bitmap_csum,
+            inode_bitmap_csum,
             checksum: stored_csum,
+            raw: raw_buf,
         })
+    }
+
+    /// Encode mutable group descriptor fields and recompute `bg_checksum`.
+    pub fn encode(&mut self, sb: &SuperBlockDisk, group: u32) -> &[u8] {
+        let dsz = usize::from(sb.desc_size);
+        let is_64 = sb.has_64bit() && dsz >= 64;
+        put_le16(&mut self.raw, 0x0c, self.free_blocks_count as u16);
+        put_le16(&mut self.raw, 0x0e, self.free_inodes_count as u16);
+        put_le16(&mut self.raw, 0x10, self.used_dirs_count as u16);
+        put_le16(&mut self.raw, 0x12, self.flags);
+        put_le16(&mut self.raw, 0x18, self.block_bitmap_csum as u16);
+        put_le16(&mut self.raw, 0x1a, self.inode_bitmap_csum as u16);
+        put_le16(&mut self.raw, 0x1c, self.itable_unused as u16);
+        if is_64 {
+            put_le16(&mut self.raw, 0x2c, (self.free_blocks_count >> 16) as u16);
+            put_le16(&mut self.raw, 0x2e, (self.free_inodes_count >> 16) as u16);
+            put_le16(&mut self.raw, 0x30, (self.used_dirs_count >> 16) as u16);
+            put_le16(&mut self.raw, 0x32, (self.itable_unused >> 16) as u16);
+            put_le16(&mut self.raw, 0x38, (self.block_bitmap_csum >> 16) as u16);
+            put_le16(&mut self.raw, 0x3a, (self.inode_bitmap_csum >> 16) as u16);
+        }
+        if sb.has_metadata_csum() {
+            let c = crc32c::group_desc_csum(sb.csum_seed, group, &self.raw[..dsz]);
+            self.checksum = c;
+            put_le16(&mut self.raw, 0x1e, c);
+        }
+        &self.raw[..dsz]
     }
 }
 
@@ -499,9 +644,31 @@ pub struct InodeDisk {
     pub atime: HkTimespec,
     pub mtime: HkTimespec,
     pub ctime: HkTimespec,
+    pub dtime: u32,
     pub rdev: u64,
     pub extra_isize: u16,
     pub i_block: [u8; 60],
+}
+
+/// Encode ext4 extended timestamp (`ext4_encode_extra_time`).
+pub fn encode_extra_time(ts: HkTimespec) -> (u32, u32) {
+    let lo = ts.sec as u32;
+    let epoch = ((ts.sec - i64::from(lo as i32)) >> 32) & 3;
+    let nsec = (ts.nsec.clamp(0, 999_999_999) as u32) << 2;
+    (lo, (epoch as u32) | nsec)
+}
+
+/// Encode a Linux user `dev_t` into `i_block[0..8]` for CHRDEV/BLKDEV inodes.
+pub fn encode_rdev(rdev: u64, i_block: &mut [u8; 60]) {
+    let maj = (((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0x0000_0fff)) as u32;
+    let min = (((rdev >> 12) & 0xffff_ff00) | (rdev & 0x0000_00ff)) as u32;
+    i_block[..8].fill(0);
+    if maj < 256 && min < 256 {
+        put_le32(i_block, 0, (maj << 8) | min);
+    } else {
+        let enc = (min & 0xff) | ((maj & 0xfff) << 8) | ((min & 0xfff00) << 12);
+        put_le32(i_block, 4, enc);
+    }
 }
 
 /// Decode ext4 extended timestamp (`ext4_decode_extra_time`).
@@ -612,6 +779,7 @@ impl InodeDisk {
         let atime = decode_extra_time(le32(raw, 0x08), atime_extra);
         let ctime = decode_extra_time(le32(raw, 0x0c), ctime_extra);
         let mtime = decode_extra_time(le32(raw, 0x10), mtime_extra);
+        let dtime = le32(raw, 0x14);
 
         let mut i_block = [0u8; 60];
         i_block.copy_from_slice(&raw[0x28..0x64]);
@@ -636,10 +804,74 @@ impl InodeDisk {
             atime,
             mtime,
             ctime,
+            dtime,
             rdev,
             extra_isize,
             i_block,
         })
+    }
+
+    /// Encode this inode into a freshly zeroed `inode_size`-byte buffer (preserving
+    /// `ibody_xattr` after `128 + extra_isize`) and compute `i_checksum_lo`/`i_checksum_hi`.
+    pub fn encode(&self, sb: &SuperBlockDisk, ino: u32, ibody_xattr: &[u8], out: &mut [u8]) {
+        let isz = usize::from(sb.inode_size).min(out.len());
+        out[..isz].fill(0);
+        put_le16(out, 0x00, self.mode);
+        put_le16(out, 0x02, self.uid as u16);
+        put_le16(out, 0x78, (self.uid >> 16) as u16);
+        put_le16(out, 0x18, self.gid as u16);
+        put_le16(out, 0x7a, (self.gid >> 16) as u16);
+        put_le32(out, 0x04, self.size as u32);
+        if (self.mode & 0xf000) == 0x8000 {
+            put_le32(out, 0x6c, (self.size >> 32) as u32);
+        }
+        let (a_lo, a_ex) = encode_extra_time(self.atime);
+        let (c_lo, c_ex) = encode_extra_time(self.ctime);
+        let (m_lo, m_ex) = encode_extra_time(self.mtime);
+        put_le32(out, 0x08, a_lo);
+        put_le32(out, 0x0c, c_lo);
+        put_le32(out, 0x10, m_lo);
+        put_le32(out, 0x14, self.dtime);
+        put_le16(out, 0x1a, self.nlink.min(u32::from(u16::MAX)) as u16);
+        let blk_val = if self.flags & iflags::HUGE_FILE != 0 {
+            self.blocks_512 / u64::from(sb.block_size / 512)
+        } else {
+            self.blocks_512
+        };
+        put_le32(out, 0x1c, blk_val as u32);
+        put_le16(out, 0x74, (blk_val >> 32) as u16);
+        put_le32(out, 0x20, self.flags);
+        out[0x28..0x64].copy_from_slice(&self.i_block);
+        put_le32(out, 0x64, self.generation);
+        put_le32(out, 0x68, self.file_acl as u32);
+        put_le16(out, 0x76, (self.file_acl >> 32) as u16);
+
+        let ex = usize::from(self.extra_isize);
+        if isz > 128 && 128 + ex <= isz {
+            put_le16(out, 0x80, self.extra_isize);
+            if 128 + ex >= 0x88 {
+                put_le32(out, 0x84, c_ex);
+            }
+            if 128 + ex >= 0x8c {
+                put_le32(out, 0x88, m_ex);
+            }
+            if 128 + ex >= 0x90 {
+                put_le32(out, 0x8c, a_ex);
+            }
+            let xstart = 128 + ex;
+            let xlen = ibody_xattr.len().min(isz - xstart);
+            if xlen > 0 {
+                out[xstart..xstart + xlen].copy_from_slice(&ibody_xattr[..xlen]);
+            }
+        }
+
+        if sb.has_metadata_csum() {
+            let c = crc32c::inode_csum(sb.csum_seed, ino, self.generation, out, isz, ex);
+            put_le16(out, 0x7c, c as u16);
+            if isz > 128 && ex >= 4 {
+                put_le16(out, 0x82, (c >> 16) as u16);
+            }
+        }
     }
 }
 

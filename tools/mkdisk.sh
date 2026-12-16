@@ -6,7 +6,7 @@
 #   p1  32 MiB  vfat, label HKDISK, file HKDISK.TXT   (sectors 2048..)
 #   p2  64 MiB  swap (mkswap, label hkswap)
 #   p3  16 MiB  pattern: 32-bit LE word i = i * 1103515245 + 12345 (mod 2^32)
-#   p4  14 MiB  ext4 (extent,64bit,metadata_csum,flex_bg,dir_index,inline_data)
+#   p4  14 MiB  ext4 (has_journal,extent,64bit,metadata_csum,flex_bg,dir_index,inline_data)
 # The boot tests attach it read-write with snapshot=on: every run sees
 # this pristine image. Needs sfdisk (fdisk), mkfs.vfat (dosfstools),
 # mcopy (mtools), mkswap (util-linux), mkfs.ext4/debugfs (e2fsprogs), perl.
@@ -54,7 +54,7 @@ perl -e 'use integer; binmode STDOUT;
     } print $buf;' |
     dd of="$TMP" bs=1M seek=$P3 conv=notrunc status=none
 
-# p4: 14 MiB ext4 with modern Debian trixie features (extent, 64bit,
+# p4: 14 MiB ext4 with modern Debian trixie features (has_journal, extent, 64bit,
 # metadata_csum, flex_bg, dir_index, inline_data)
 mkdir -p "$TMP.ext4dir/sub/nested" "$TMP.ext4dir/htree"
 printf 'hello ext4\n' > "$TMP.ext4dir/hello.txt"
@@ -80,7 +80,8 @@ MKFS_EXT4=$(command -v mkfs.ext4 || echo /usr/sbin/mkfs.ext4)
 DEBUGFS=$(command -v debugfs || echo /usr/sbin/debugfs)
 "$MKFS_EXT4" -q -F -b 4096 -L hkext4 \
     -U 6b4d2e10-0000-4000-8000-0000000000e4 \
-    -O extent,64bit,metadata_csum,flex_bg,dir_index,inline_data \
+    -J size=4 \
+    -O has_journal,extent,64bit,metadata_csum,flex_bg,dir_index,inline_data \
     -d "$TMP.ext4dir" "$TMP.ext4" >/dev/null
 "$DEBUGFS" -w -R 'ea_set hello.txt user.hk "ext4-xattr"' "$TMP.ext4" >/dev/null 2>&1
 E2FSCK=$(command -v e2fsck || echo /usr/sbin/e2fsck)

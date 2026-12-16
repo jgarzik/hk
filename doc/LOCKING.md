@@ -732,8 +732,12 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     module/fs_dio.rs, replacing VfatAio); MODPROBE_PATH (spin leaf,
     `/proc/sys/kernel/modprobe` string in module/kmod.rs); UmhWork.args
     (spin leaf, handoff in task/umh.rs); exported module locks in
-    module/blk_exports.rs use per-class sleeping mutexes (8 classes) and
-    leaf spinlocks (8 classes) tracked individually by lockdep
+    module/blk_exports.rs use per-class sleeping mutexes (8 classes;
+    class 5: jbd2.ko `Jbd2Journal.state`, class 6: ext4.ko
+    `Ext4Sb.alloc_lock`, class 7: ext4.ko `Ext4Inode.meta_lock`, ordered
+    `i_rwsem` → `meta_lock` → `alloc_lock` → `Jbd2Journal.state` → bdev
+    buffer locks) and leaf spinlocks (8 classes) tracked individually by
+    lockdep
 
 epoll, inotify, fanotify (3.11, io/): EPNESTED (sleeping) →
     Eventpoll.mtx (sleeping, the item map; held across epoll_ctl, the
