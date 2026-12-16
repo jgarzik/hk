@@ -142,6 +142,13 @@ impl FsStruct {
         Some(Self::new(root.clone(), root))
     }
 
+    /// Create an `FsStruct` rooted at the initial mount namespace's root `/`
+    /// (used by kernel usermode helpers regardless of caller's chroot/mnt_ns).
+    pub(crate) fn new_init_root() -> Option<Arc<Self>> {
+        let root = crate::ns::init_mnt_ns().root_path()?;
+        Some(Self::new(root.clone(), root))
+    }
+
     /// The current working directory, a reference (Linux get_fs_pwd)
     pub fn get_pwd(&self) -> Path {
         self.seq.read_excl().pwd.clone()

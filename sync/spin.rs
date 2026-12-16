@@ -159,6 +159,26 @@ impl<T: ?Sized> Mutex<T> {
         }
     }
 
+    /// Acquire without a guard (paired with [`Self::unlock_raw`]).
+    #[track_caller]
+    pub(crate) fn lock_raw(&self) {
+        let id = addr(self);
+        enter(id, self.class, true);
+        self.lock.lock();
+    }
+
+    /// Release a lock acquired with [`Self::lock_raw`].
+    ///
+    /// # Safety
+    /// Must be called on the same CPU that acquired this lock with `lock_raw`,
+    /// once per acquisition, in LIFO nesting order.
+    pub(crate) unsafe fn unlock_raw(&self) {
+        let id = addr(self);
+        // SAFETY: caller holds this spinlock via `lock_raw`.
+        unsafe { self.lock.unlock() };
+        leave(id);
+    }
+
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
     }

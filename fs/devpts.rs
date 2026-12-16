@@ -358,7 +358,7 @@ impl SuperOps for DevptsSuperOps {
         })
     }
 
-    fn remount(&self, sb: &SuperBlock, data: &[u8]) -> Result<(), KernelError> {
+    fn remount(&self, sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
         let info = sb
             .fs_info::<PtsFsInfo>()
             .ok_or(KernelError::InvalidArgument)?;

@@ -445,6 +445,24 @@ pub fn get_bh(bh: &BufferHead) -> BhRef {
     BhRef(NonNull::from(bh))
 }
 
+/// Drop a raw buffer head reference previously forgotten from a `BhRef`.
+///
+/// # Safety
+/// `ptr` must have come from forgetting a live `BhRef` and must not be used after.
+pub(crate) unsafe fn brelse_raw(ptr: *mut BufferHead) {
+    // SAFETY: caller transfers ownership of the forgotten `BhRef` back to us.
+    let _ = unsafe { bh_from_raw(ptr) };
+}
+
+/// Reconstruct a `BhRef` from a raw pointer previously obtained by forgetting a `BhRef`.
+///
+/// # Safety
+/// `ptr` must be non-null and own one counted reference from a forgotten `BhRef`.
+pub(crate) unsafe fn bh_from_raw(ptr: *mut BufferHead) -> BhRef {
+    // SAFETY: caller contract.
+    BhRef(unsafe { NonNull::new_unchecked(ptr) })
+}
+
 /// Discard its dirty data and release it (Linux bforget / __bforget)
 pub fn bforget(bh: BhRef) {
     bh.clear_dirty();

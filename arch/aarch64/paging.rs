@@ -41,6 +41,11 @@ pub const PAGE_OFFSET: u64 = 0xFFFF_0000_0000_0000;
 /// Kernel image: linked at KIMAGE_OFFSET + physical (kernel.ld)
 pub const KIMAGE_OFFSET: u64 = 0xFFFF_8000_0000_0000;
 
+/// Loadable kernel modules: 64 MiB right above the kernel image (within ±128 MiB
+/// of `_text` for direct CALL26/JUMP26; PLT veneers handle anything further)
+pub const MODULES_VADDR: u64 = 0xFFFF_8000_4400_0000;
+pub const MODULES_SIZE: u64 = 64 << 20;
+
 /// vmalloc/ioremap window (1GB)
 pub const VMALLOC_START: u64 = 0xFFFF_8001_0000_0000;
 
@@ -87,7 +92,7 @@ pub fn phys_to_virt(phys: u64) -> *mut u8 {
 #[inline]
 pub fn virt_to_phys(virt: u64) -> u64 {
     if virt >= KIMAGE_OFFSET {
-        debug_assert!(virt < VMALLOC_START);
+        debug_assert!(virt < MODULES_VADDR);
         virt - KIMAGE_OFFSET
     } else {
         debug_assert!(virt >= PAGE_OFFSET);

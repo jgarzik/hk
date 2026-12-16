@@ -956,6 +956,87 @@ pub fn can_sleep() -> bool {
     current_tid() != 0 && this_sched().is_some()
 }
 
+/// Create a usermode helper task asleep (started via `try_to_wake_up`) running
+/// `f(arg)` in kernel mode before calling `do_execve` in the initial namespaces
+/// with root credentials.
+pub(crate) fn create_umh_task(
+    f: fn(Arc<dyn core::any::Any + Send + Sync>),
+    arg: Arc<dyn core::any::Any + Send + Sync>,
+    done: Arc<crate::task::umh::UmhDone>,
+) -> Result<TaskRef, KernelError> {
+    let cpu_id = crate::cpu::this_id();
+    let thread_pid = crate::task::pid::alloc_pid(&crate::ns::INIT_PID_NS)?;
+    let new_pid = crate::task::pid::NewPid::new(&thread_pid);
+    let tid = Tid::from(thread_pid.nr());
+    let pid = tid;
+
+    let cred = try_arc(Cred::root())?;
+    let sighand = try_arc(crate::signal::SigHand::new())?;
+    let files = crate::task::fdtable::try_create_empty_fd_table()?;
+    let fs = crate::fs::FsStruct::new_init_root().ok_or(KernelError::NotFound)?;
+    let stack = crate::mm::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
+    let stack_top = stack.top();
+
+    let task_inner = crate::task::TaskInner {
+        user_ns: Some(crate::ns::INIT_USER_NS.clone()),
+        exit_signal: crate::signal::ExitSignal::NONE,
+        ..crate::task::TaskInner::new(TaskState::Ready, ArchPageTable::kernel_root())
+    };
+    let task = crate::util::kalloc::try_arc_with(|| {
+        Task::new(
+            tid,
+            crate::task::TaskIds {
+                pid,
+                seccomp_mode: crate::seccomp::SECCOMP_MODE_DISABLED,
+                thread_pid: Some(thread_pid),
+            },
+            TaskKind::UserProcess,
+            stack_top,
+            cpu_id,
+            &crate::util::cpumask::CpuSet::all(),
+            cred,
+            None,
+            crate::task::TaskAlloc::named(b"kworker/umh"),
+            crate::signal::TaskSignalState::new(),
+            task_inner,
+        )
+    })?;
+
+    task.io_thread.call_once(|| (f, arg));
+    task.umh_done.call_once(|| done);
+    // SAFETY: task is not on any run queue yet.
+    unsafe {
+        *task.se.ctx() =
+            TaskContext::new_kernel_thread(umh_thread_entry as *const () as usize, stack_top);
+    }
+    task.se.stack.set(stack);
+
+    crate::fs::init_task_fs(&task, fs);
+    crate::task::fdtable::init_task_fd(&task, files);
+    crate::ns::init_task_ns(&task, crate::ns::INIT_NSPROXY.clone());
+
+    let pgrp = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0);
+    let session = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0);
+    TASKLIST.write().insert(task.clone());
+    if let Err(e) = crate::signal::init_umh_signal(&task, sighand, [pgrp, session]) {
+        TASKLIST.write().remove(tid);
+        return Err(e);
+    }
+    attach_asleep(&task);
+    new_pid.attached();
+    Ok(task)
+}
+
+/// First code a usermode helper task runs before `do_execve`.
+extern "C" fn umh_thread_entry() -> ! {
+    CurrentArch::enable_interrupts();
+    let work = current().io_thread.get().cloned();
+    if let Some((f, arg)) = work {
+        f(arg);
+    }
+    crate::task::proc::do_exit(0)
+}
+
 /// Create a user task entry for the init process
 ///
 /// Unlike kernel threads, user tasks use syscall/iret for context switching.

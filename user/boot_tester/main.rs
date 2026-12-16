@@ -359,6 +359,7 @@ pub fn run_all_tests() {
     isolated(b"DPATH_RENAME", fs::dpath_rename::run_tests);
     isolated(b"VFAT_CI_DENTRY", fs::vfat_names::run_tests);
     isolated(b"VFAT_DOTDOT", fs::vfat_disk::run_tests);
+    isolated(b"EXT4_RO_MOUNT", fs::ext4::run_tests);
     fs::tmpfs::run_tests();
     time::timerfd::run_tests();
     time::posix_timer::run_tests();
@@ -453,6 +454,7 @@ pub fn run_all_tests() {
     net::net_stress::run_tests();
     ipc::keys::run_tests();
     process::kcmp::run_tests();
+    process::modules::run_tests();
     mm::process_vm::run_tests();
     io::tty::run_tests();
     io::tty_mode::run_tests();

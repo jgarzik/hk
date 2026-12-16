@@ -1,0 +1,16 @@
+[package]
+name = "hk-modtest-dep"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Test dependency .ko exporting symbols to hk_modtest"
+
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+
+[lints]
+workspace = true

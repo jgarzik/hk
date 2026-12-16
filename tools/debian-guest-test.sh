@@ -4,13 +4,51 @@
 # reference Linux and hk. Output between HK_DEB_TEST_BEGIN and HK_DEB_TEST_END
 # is normalized and diffed by tools/debian-diff.py.
 #
-# Usage: hk-deb-test [sh|full]
+# Usage: hk-deb-test [sh|full|disk-ro|disk-rw]
 
 set -eu
 
 MODE=${1:-sh}
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
+
+# `disk-ro` runs as PID 1 directly after switch_root onto a read-only ext4 root.
+if [ "$MODE" = disk-ro ]; then
+    mount -t proc proc /proc 2>/dev/null || true
+    mount -t sysfs sysfs /sys 2>/dev/null || true
+    mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+    arch=$(uname -m)
+    idstr="$(id -u):$(id -g)"
+    if grep -qE '^/dev/vda1 / ext4 ([^ ]*,)?ro(,| )' /proc/mounts; then
+        root_mount="ext4:ro"
+    else
+        root_mount="fail"
+    fi
+    if touch /hk-ro-probe 2>/dev/null; then
+        rm -f /hk-ro-probe
+        ro_write="fail"
+    else
+        ro_write="erofs"
+    fi
+    os=$(. /etc/os-release && echo "$ID")
+    coreutils=$(dpkg-query -W -f='${Status}' coreutils)
+    blkid_uuid=$(blkid -c /dev/null -t UUID=6b4d2e10-0000-4000-8000-00000000de04 -o device)
+    blkid_partuuid=$(blkid -c /dev/null -t PARTUUID=6b4d2e10-0000-4000-8000-00000000de01 -o device)
+    printf '%s\n' \
+        "=== HK_DEB_TEST_BEGIN ===" \
+        "mode=disk-ro" \
+        "arch=$arch" \
+        "id=$idstr" \
+        "root_mount=$root_mount" \
+        "ro_write=$ro_write" \
+        "os=$os" \
+        "coreutils=$coreutils" \
+        "blkid_uuid=$blkid_uuid" \
+        "blkid_partuuid=$blkid_partuuid" \
+        "HK_DEB_DISK_RO_OK" \
+        "=== HK_DEB_TEST_END ==="
+    exec /sbin/poweroff -f
+fi
 
 OUT=$(mktemp)
 trap 'rc=$?; if [ "$rc" != 0 ]; then cat "$OUT"; echo "HK_DEB_TEST_FAIL: $rc"; fi; rm -f "$OUT"' EXIT
@@ -43,7 +81,29 @@ trap 'rc=$?; if [ "$rc" != 0 ]; then cat "$OUT"; echo "HK_DEB_TEST_FAIL: $rc"; f
     # Subshell + env + bash
     echo "bash=$(/bin/bash -c 'x=7; echo $((x * 6))')"
 
-    if [ "$MODE" = full ]; then
+    if [ "$MODE" = disk-rw ]; then
+        if grep -qE '^/dev/vda1 / ext4 ([^ ]*,)?rw(,| )' /proc/mounts; then
+            echo "root_mount=ext4:rw"
+        else
+            echo "root_mount=fail"
+            grep ' / ' /proc/mounts || true
+            exit 1
+        fi
+        # Exercise create/chmod/chown/hardlink/symlink/rename/unlink directly on ext4 root.
+        mkdir -p /var/tmp/hk-ext4-root
+        echo "ext4-disk-payload" > /var/tmp/hk-ext4-root/a
+        chmod 0640 /var/tmp/hk-ext4-root/a
+        ln /var/tmp/hk-ext4-root/a /var/tmp/hk-ext4-root/hard
+        ln -s hard /var/tmp/hk-ext4-root/sym
+        mv /var/tmp/hk-ext4-root/a /var/tmp/hk-ext4-root/b
+        [ "$(cat /var/tmp/hk-ext4-root/sym)" = "ext4-disk-payload" ]
+        [ "$(stat -c '%h:%a' /var/tmp/hk-ext4-root/b)" = "2:640" ]
+        rm -rf /var/tmp/hk-ext4-root
+        [ ! -e /var/tmp/hk-ext4-root ]
+        echo "ext4_rw=ok"
+    fi
+
+    if [ "$MODE" = full ] || [ "$MODE" = disk-rw ]; then
         uid=$(su -s /bin/sh debuser -c 'id -u') || exit 1
         [ "$uid" = "$(id -u debuser)" ] && [ "$uid" != 0 ] || exit 1
         echo "su=$uid"

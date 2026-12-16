@@ -32,9 +32,12 @@ if [ ! -x "$BB" ]; then
     dpkg-deb -x "$CACHE/busybox-static.deb" "$CACHE"
 fi
 
-mkdir -p "$ROOT/bin" "$ROOT/etc"
+mkdir -p "$ROOT/bin" "$ROOT/sbin" "$ROOT/etc"
 cp "$BB" "$ROOT/bin/busybox"
 for a in $APPLETS; do
     ln -sf busybox "$ROOT/bin/$a"
+done
+for a in modprobe insmod rmmod lsmod modinfo switch_root pivot_root mount umount; do
+    ln -sf /bin/busybox "$ROOT/sbin/$a"
 done
 cp -a "$TOP/user/rootfs/." "$ROOT/"

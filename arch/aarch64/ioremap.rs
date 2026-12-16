@@ -9,12 +9,14 @@ use crate::arch::IoremapOps;
 
 use super::Aarch64Arch;
 use super::paging::{
-    AF, AP_EL1_RW, ATTR_IDX_DEVICE, ATTR_IDX_NORMAL, IO_BASE, IO_SIZE, PXN, PageTableEntry,
-    SH_INNER, UXN, io_va,
+    AF, AP_EL1_RO, AP_EL1_RW, ATTR_IDX_DEVICE, ATTR_IDX_NORMAL, IO_BASE, IO_SIZE, PXN,
+    PageTableEntry, SH_INNER, UXN, io_va,
 };
 
 impl IoremapOps for Aarch64Arch {
     const PROT_KERNEL: u64 = AF | SH_INNER | ATTR_IDX_NORMAL | AP_EL1_RW | PXN | UXN;
+    const PROT_KERNEL_RO: u64 = AF | SH_INNER | ATTR_IDX_NORMAL | AP_EL1_RO | PXN | UXN;
+    const PROT_KERNEL_ROX: u64 = AF | SH_INNER | ATTR_IDX_NORMAL | AP_EL1_RO | UXN;
     const PROT_DEVICE: u64 = AF | SH_INNER | ATTR_IDX_DEVICE | AP_EL1_RW | PXN | UXN;
     const FLUSH_NEW: bool = true;
 
@@ -48,6 +50,10 @@ impl IoremapOps for Aarch64Arch {
         // SAFETY: a cache clean by VA of a live table entry, and a
         // barrier: no Rust-visible memory changes (nostack: no stack use)
         unsafe { asm!("dc cvau, {}", "dsb ish", in(reg) addr, options(nostack)) };
+    }
+
+    fn sync_icache(va: *const u8, len: usize) {
+        super::cache::clean_inval_pou(va, len);
     }
 
     /// The device window maps physical 0-1GB

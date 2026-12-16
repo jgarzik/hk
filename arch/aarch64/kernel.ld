@@ -40,6 +40,14 @@ SECTIONS
         *(.rodata .rodata.*)
         *(.got .got.*)
     }
+    /* Exported kernel symbol table for loadable .ko modules (Linux __ksymtab);
+     * lives inside the read-only, non-executable image range before __end_rodata
+     * and as its own ELF section so build-time DWARF CRC patching locates it. */
+    .__ksymtab ALIGN(8) : AT(ADDR(.__ksymtab) - KIMAGE_OFFSET) {
+        __start___ksymtab = .;
+        KEEP(*(__ksymtab))
+        __stop___ksymtab = .;
+    }
     . = ALIGN(4K);
     __end_rodata = .;
 

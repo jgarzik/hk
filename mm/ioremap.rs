@@ -305,6 +305,38 @@ pub(crate) unsafe fn vunmap_page(va: u64) -> Option<u64> {
     unsafe { unmap_page(va) }
 }
 
+/// Update protection bits on an already-mapped kernel page (Linux
+/// `set_memory_ro` / `set_memory_rox` / `set_memory_nx` per-page step).
+/// The caller flushes the kernel TLB (`flush_tlb_kernel_range`) and syncs
+/// icache when making code executable.
+///
+/// # Safety
+///
+/// `va` is a mapped 4 KiB page of a kernel range the caller holds alone
+/// (e.g. a loadable module region during formation), and `prot` is one of
+/// `CurrentArch::PROT_KERNEL*`.
+pub(crate) unsafe fn vmap_set_prot(va: u64, prot: u64) -> Result<(), KernelError> {
+    let mut t = swapper_phys();
+    for shift in [39, 30, 21] {
+        // SAFETY: the swapper root or a kernel table under it, never freed
+        let e = unsafe { entry(t, idx(va, shift)) }.load(Ordering::Acquire);
+        if !CurrentArch::pte_is_table(e) {
+            return Err(KernelError::InvalidArgument);
+        }
+        t = CurrentArch::pte_addr(e);
+    }
+    // SAFETY: leaf table under swapper, caller owns `va` exclusively
+    let e = unsafe { entry(t, idx(va, 12)) };
+    let old = e.load(Ordering::Acquire);
+    if !CurrentArch::pte_present(old) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let pa = CurrentArch::pte_addr(old);
+    e.store(CurrentArch::mk_pte(pa, prot), Ordering::Release);
+    CurrentArch::sync_pte(e);
+    Ok(())
+}
+
 /// The swapper's entry `idx` (mod 512) of the kernel table frame
 /// `table`
 ///

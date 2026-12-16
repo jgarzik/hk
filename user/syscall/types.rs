@@ -1403,6 +1403,9 @@ pub const CAP_IPC_LOCK: u32 = 14;
 pub const CAP_IPC_OWNER: u32 = 15;
 /// Insert/remove kernel modules
 pub const CAP_SYS_MODULE: u32 = 16;
+/// `finit_module(2)` flags
+pub const MODULE_INIT_IGNORE_MODVERSIONS: u32 = 1;
+pub const MODULE_INIT_IGNORE_VERMAGIC: u32 = 2;
 /// Allow raw I/O access
 pub const CAP_SYS_RAWIO: u32 = 17;
 /// Use chroot()

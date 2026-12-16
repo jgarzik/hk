@@ -748,6 +748,7 @@ pub fn sync_all_sbs() {
     iterate_supers(|sb| {
         if !sb.rdonly() {
             sync_inodes_sb(sb);
+            let _ = sb.s_op.sync_fs(sb, true);
         }
     });
 }

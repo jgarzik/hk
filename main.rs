@@ -62,6 +62,7 @@ pub mod ipc;
 pub mod keys;
 mod kmsg;
 pub mod mm;
+pub mod module;
 pub mod ns;
 mod power;
 mod random;
@@ -338,6 +339,7 @@ pub(crate) fn kmain() -> ! {
     fs::ramfs::devtmpfs::init();
     base::driver_init();
     ksysfs::init();
+    module::init();
     // debugfs and tracefs (Linux debugfs_init, tracefs_init: core
     // initcalls), then the trace files (tracer_init_tracefs,
     // event_trace_init: fs initcalls)

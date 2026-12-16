@@ -12,6 +12,8 @@ use super::paging::{
 
 impl IoremapOps for X86_64Arch {
     const PROT_KERNEL: u64 = PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE;
+    const PROT_KERNEL_RO: u64 = PAGE_PRESENT | PAGE_NO_EXECUTE;
+    const PROT_KERNEL_ROX: u64 = PAGE_PRESENT;
     const PROT_DEVICE: u64 =
         PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE | PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH;
     /// x86 caches no not-present entry

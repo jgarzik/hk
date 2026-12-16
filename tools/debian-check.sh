@@ -4,7 +4,7 @@
 # Cached by input hash under
 # DEBIAN_CHECK_CACHE_DIR (default ~/.cache/hk-debian-check).
 #
-# Usage: tools/debian-check.sh <x86_64|aarch64> [--target l0|l0b|l1|l2|l3|l4|l5]
+# Usage: tools/debian-check.sh <x86_64|aarch64> [--target l0|l0b|l1|l2|l3|l4|l5|l6]
 # Env:   DEBIAN_NOCACHE=1  Force rerun even when cached
 #        DEBIAN_MEM        Guest RAM (default: 1536M)
 
@@ -17,7 +17,7 @@ unset DEBIAN_RUN_DIR DEBIAN_BASE_CPIO
 
 ARCH=${1:-$(uname -m)}
 shift || true
-TARGET=l5
+TARGET=l6
 while [ $# -gt 0 ]; do
     case "$1" in
         --target) TARGET=$2; shift 2 ;;
@@ -26,7 +26,7 @@ while [ $# -gt 0 ]; do
 done
 
 case "$TARGET" in
-    l0|l0b|l1|l2|l3|l4|l5) ;;
+    l0|l0b|l1|l2|l3|l4|l5|l6) ;;
     *) echo "debian-check: unknown target $TARGET" >&2; exit 1 ;;
 esac
 
@@ -34,12 +34,20 @@ case "$ARCH" in
     x86_64|amd64)
         ARCH=x86_64
         HK_KERNEL="$TOP/target/x86_64-unknown-none/release/kernel"
+        MOD_CPIO="$TOP/target/modules/x86_64/modules.cpio"
         [ -f "$HK_KERNEL" ] || nice make build
+        if [ ! -f "$MOD_CPIO" ] || [ "$HK_KERNEL" -nt "$MOD_CPIO" ]; then
+            nice make modules
+        fi
         ;;
     aarch64|arm64)
         ARCH=aarch64
         HK_KERNEL="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
+        MOD_CPIO="$TOP/target/modules/aarch64/modules.cpio"
         [ -f "$HK_KERNEL" ] || nice make build-arm
+        if [ ! -f "$MOD_CPIO" ] || [ "$HK_KERNEL" -nt "$MOD_CPIO" ]; then
+            nice make modules-arm
+        fi
         ;;
     *) echo "debian-check: unsupported arch '$ARCH'" >&2; exit 1 ;;
 esac
@@ -57,8 +65,9 @@ KEY=$( (
     echo "$(uname -m) $(test -w /dev/kvm && echo kvm || echo tcg) ${TIMEOUT:-default}"
     echo "$REFERENCE ${NIC:-virtio} ${QEMU_SMP:-4} ${NO_KVM:-0} ${QEMU_NET_EXTRA:-}"
     "qemu-system-$ARCH" --version
-    sha256sum "$TOP/user/initramfs-$ARCH.cpio" "$TOP/tools/qemu-net.sh" "$TOP/tools/netpeer/apt.py"
+    sha256sum "$TOP/user/initramfs-$ARCH.cpio" "$MOD_CPIO" "$TOP/tools/qemu-net.sh" "$TOP/tools/netpeer/apt.py"
     sha256sum "$HK_KERNEL" "$TOP/tools/debian-check.sh" "$TOP/tools/debian-boot.sh" \
+        "$TOP/tools/debian-disk.sh" "$TOP/tools/busybox-root.sh" \
         "$TOP/tools/debian-size-test.sh" "$TOP/tools/debian-guest-test.sh" \
         "$TOP/tools/debian-login-test.py" "$TOP/tools/debian-net-test.py" \
         "$TOP/tools/netpeer/http.py" \
@@ -117,7 +126,7 @@ if [ "$TARGET" != l1 ]; then
     fi
 fi
 
-if [[ "$TARGET" =~ ^l[345]$ ]]; then
+if [[ "$TARGET" =~ ^l[3456]$ ]]; then
     LOGIN_LOG="$TOP/target/debian/serial-hk-$ARCH-login.log"
     LEDGER_LOGIN="$TOP/target/debian/ledger-$ARCH-login.txt"
     if python3 "$TOP/tools/debian-login-test.py" --arch "$ARCH" --log "$LOGIN_LOG"; then
@@ -136,7 +145,7 @@ if [[ "$TARGET" =~ ^l[345]$ ]]; then
     fi
 fi
 
-if [[ "$TARGET" =~ ^l[45]$ ]]; then
+if [[ "$TARGET" =~ ^l[456]$ ]]; then
     NET_LOG="$TOP/target/debian/serial-hk-$ARCH-net.log"
     LEDGER_NET="$TOP/target/debian/ledger-$ARCH-net.txt"
     if python3 "$TOP/tools/debian-net-test.py" --arch "$ARCH" --log "$NET_LOG"; then
@@ -155,7 +164,7 @@ if [[ "$TARGET" =~ ^l[45]$ ]]; then
     fi
 fi
 
-if [ "$TARGET" = l5 ]; then
+if [[ "$TARGET" =~ ^l[56]$ ]]; then
     FULL_LOG="$TOP/target/debian/serial-hk-$ARCH-full.log"
     LEDGER_FULL="$TOP/target/debian/ledger-$ARCH-full.txt"
     LINUX_LOG="$TOP/target/debian/serial-linux-$ARCH-full.log"
@@ -172,6 +181,51 @@ if [ "$TARGET" = l5 ]; then
         python3 "$TOP/tools/debian-ledger.py" "$FULL_LOG" \
             --linux-enoent "$TOP/target/debian/linux-enoent-$ARCH.txt" --out "$LEDGER_FULL" || true
         echo "L5 DEB_TESTS ($ARCH): FAIL ($LINUX_LOG, $FULL_LOG, $LEDGER_FULL)" >&2
+        exit 1
+    fi
+fi
+
+if [ "$TARGET" = l6 ]; then
+    # L6 (DEB_DISK): ext4 root on virtio-blk via standard initramfs + switch_root:
+    #   1. root=PARTUUID=... ro (Linux vs hk)
+    #   2. root=/dev/vda1 ro (hk vs Linux disk-ro baseline)
+    #   3. root=UUID=... ro -> sysvinit checkroot.sh remount,rw -> full Debian +
+    #      apt-get install hello on ext4 -> clean poweroff -> host e2fsck -fn
+    LINUX_RO_LOG="$TOP/target/debian/serial-linux-$ARCH-disk-ro.log"
+    HK_RO_LOG="$TOP/target/debian/serial-hk-$ARCH-disk-ro.log"
+    HK_DEV_LOG="$TOP/target/debian/serial-hk-$ARCH-disk-dev.log"
+    LINUX_RW_LOG="$TOP/target/debian/serial-linux-$ARCH-disk-rw.log"
+    HK_RW_LOG="$TOP/target/debian/serial-hk-$ARCH-disk-rw.log"
+    LEDGER_DISK="$TOP/target/debian/ledger-$ARCH-disk.txt"
+
+    if ! "$TOP/tools/debian-boot.sh" --kernel linux --arch "$ARCH" --mode disk-ro ||
+        ! python3 "$TOP/tools/debian-diff.py" --reference --disk-ro "$LINUX_RO_LOG"; then
+        echo "L6 DEB_DISK ($ARCH): reference disk-ro failed ($LINUX_RO_LOG)" >&2
+        exit 1
+    fi
+    if ! "$TOP/tools/debian-boot.sh" --kernel hk --arch "$ARCH" --mode disk-ro ||
+        ! python3 "$TOP/tools/debian-diff.py" --disk-ro "$LINUX_RO_LOG" "$HK_RO_LOG"; then
+        echo "L6 DEB_DISK ($ARCH): hk disk-ro (PARTUUID) failed ($HK_RO_LOG)" >&2
+        exit 1
+    fi
+    if ! "$TOP/tools/debian-boot.sh" --kernel hk --arch "$ARCH" --mode disk-ro \
+            --root /dev/vda1 --log "$HK_DEV_LOG" ||
+        ! python3 "$TOP/tools/debian-diff.py" --disk-ro "$LINUX_RO_LOG" "$HK_DEV_LOG"; then
+        echo "L6 DEB_DISK ($ARCH): hk disk-ro (/dev/vda1) failed ($HK_DEV_LOG)" >&2
+        exit 1
+    fi
+    if ! "$TOP/tools/debian-boot.sh" --kernel linux --arch "$ARCH" --mode disk-rw ||
+        ! python3 "$TOP/tools/debian-diff.py" --reference --disk-rw "$LINUX_RW_LOG"; then
+        echo "L6 DEB_DISK ($ARCH): reference disk-rw failed ($LINUX_RW_LOG)" >&2
+        exit 1
+    fi
+    if "$TOP/tools/debian-boot.sh" --kernel hk --arch "$ARCH" --mode disk-rw --fsck-after &&
+        python3 "$TOP/tools/debian-diff.py" --disk-rw "$LINUX_RW_LOG" "$HK_RW_LOG"; then
+        echo "L6 DEB_DISK ($ARCH): PASS"
+    else
+        python3 "$TOP/tools/debian-ledger.py" "$HK_RW_LOG" \
+            --linux-enoent "$TOP/target/debian/linux-enoent-$ARCH.txt" --out "$LEDGER_DISK" || true
+        echo "L6 DEB_DISK ($ARCH): FAIL ($LINUX_RW_LOG, $HK_RW_LOG, $LEDGER_DISK)" >&2
         exit 1
     fi
 fi

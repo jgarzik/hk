@@ -384,6 +384,9 @@ pub const SYS_SETNS: u64 = 308;
 pub const SYS_LISTNS: u64 = 470;
 pub const SYS_GETCPU: u64 = 309;
 pub const SYS_GETRANDOM: u64 = 318;
+pub const SYS_INIT_MODULE: u64 = 175;
+pub const SYS_DELETE_MODULE: u64 = 176;
+pub const SYS_FINIT_MODULE: u64 = 313;
 pub const SYS_MEMBARRIER: u64 = 324;
 pub const SYS_MLOCK2: u64 = 325;
 pub const SYS_SENDFILE: u64 = 40;
@@ -566,6 +569,21 @@ pub fn sys_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
 #[inline(always)]
 pub fn sys_getrandom(buf: *mut u8, buflen: usize, flags: u32) -> i64 {
     unsafe { syscall3!(SYS_GETRANDOM, buf, buflen, flags) }
+}
+
+#[inline(always)]
+pub fn sys_init_module(module_image: *const u8, len: usize, param_values: *const u8) -> i64 {
+    unsafe { syscall3!(SYS_INIT_MODULE, module_image, len, param_values) }
+}
+
+#[inline(always)]
+pub fn sys_finit_module(fd: i32, param_values: *const u8, flags: u32) -> i64 {
+    unsafe { syscall3!(SYS_FINIT_MODULE, fd, param_values, flags) }
+}
+
+#[inline(always)]
+pub fn sys_delete_module(name: *const u8, flags: u32) -> i64 {
+    unsafe { syscall2!(SYS_DELETE_MODULE, name, flags) }
 }
 
 // --- File/Directory Operations ---

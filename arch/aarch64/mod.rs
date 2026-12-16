@@ -20,6 +20,7 @@ pub mod irq;
 pub mod irq_stack;
 pub mod irqflags;
 pub mod kmap;
+pub mod module;
 pub mod paging;
 pub mod pci_irq;
 pub mod percpu;

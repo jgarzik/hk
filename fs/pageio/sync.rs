@@ -83,10 +83,12 @@ pub fn sync_filesystem(sb: &crate::fs::superblock::SuperBlock) -> KernelResult<(
         return Ok(());
     }
     writeback_inodes_sb(sb);
+    sb.s_op.sync_fs(sb, false)?;
     if let Some(b) = sb.bdev() {
         sync_blockdev(b)?;
     }
     sync_inodes_sb(sb);
+    sb.s_op.sync_fs(sb, true)?;
     match sb.bdev() {
         Some(b) => sync_blockdev(b),
         None => Ok(()),

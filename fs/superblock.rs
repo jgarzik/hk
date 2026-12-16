@@ -63,8 +63,8 @@ pub trait SuperOps: Send + Sync {
     /// (Linux ->put_super, from generic_shutdown_super)
     fn put_super(&self, _sb: &SuperBlock) {}
 
-    /// Sync filesystem to backing store (no-op for in-memory fs)
-    fn sync_fs(&self) -> Result<(), KernelError> {
+    /// Flush filesystem metadata/journal (Linux ->sync_fs)
+    fn sync_fs(&self, _sb: &SuperBlock, _wait: bool) -> Result<(), KernelError> {
         Ok(())
     }
 
@@ -75,8 +75,8 @@ pub trait SuperOps: Send + Sync {
 
     /// The options string of a remount (Linux ->reconfigure), before
     /// the flags change; an error changes nothing. Default: ignored.
-    fn remount(&self, sb: &SuperBlock, data: &[u8]) -> Result<(), KernelError> {
-        let _ = (sb, data);
+    fn remount(&self, sb: &SuperBlock, ro: bool, data: &[u8]) -> Result<(), KernelError> {
+        let _ = (sb, ro, data);
         Ok(())
     }
 
@@ -681,7 +681,7 @@ pub fn reconfigure_super(sb: &SuperBlock, ro: bool, data: &[u8]) -> Result<(), K
         // the change ends
         sb.s_readonly_remount.store(true, Ordering::SeqCst);
     }
-    let r = sb.s_op.remount(sb, data);
+    let r = sb.s_op.remount(sb, ro, data);
     if r.is_ok() {
         sb.set_rdonly(ro);
     }
@@ -1615,6 +1615,29 @@ pub fn register_filesystem(fs_type: &'static FileSystemType) -> Result<(), Kerne
     Ok(())
 }
 
+/// Unregister a filesystem type (Linux unregister_filesystem): removes it from
+/// `FILE_SYSTEMS`; returns EINVAL if not registered.
+pub fn unregister_filesystem(fs_type: &'static FileSystemType) -> Result<(), KernelError> {
+    let mut l = FILE_SYSTEMS.write();
+    if l.head.is_some_and(|h| core::ptr::eq(h, fs_type)) {
+        l.head = *fs_type.next.access(&l);
+        *fs_type.next.access_mut(&mut l) = None;
+        return Ok(());
+    }
+    let mut cur = l.head;
+    while let Some(c) = cur {
+        let next = *c.next.access(&l);
+        if next.is_some_and(|n| core::ptr::eq(n, fs_type)) {
+            let after = *fs_type.next.access(&l);
+            *c.next.access_mut(&mut l) = after;
+            *fs_type.next.access_mut(&mut l) = None;
+            return Ok(());
+        }
+        cur = next;
+    }
+    Err(KernelError::InvalidArgument)
+}
+
 /// Find a filesystem type by name (Linux get_fs_type)
 pub fn find_filesystem(name: &str) -> Option<&'static FileSystemType> {
     types(&FILE_SYSTEMS.read()).find(|t| t.name == name)
@@ -1657,7 +1680,6 @@ pub fn init_fs_registry() {
         &super::ramfs::tmpfs::TMPFS_TYPE,
         &super::proc::PROCFS_TYPE,
         &super::devpts::DEVPTS_TYPE,
-        &super::vfat::VFAT_TYPE,
         &crate::cgroup::cgroupfs::CGROUPFS_TYPE,
     ] {
         register_filesystem(t).expect("built-in fs type");

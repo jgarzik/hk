@@ -361,7 +361,7 @@ impl SuperOps for TracefsSops {
     /// Linux tracefs_parse_param + tracefs_apply_options(remount): uid=,
     /// gid=, mode= (octal) set the root's, only those given; any other
     /// option is EINVAL (vfs_parse_fs_param: "Unknown parameter")
-    fn remount(&self, sb: &SuperBlock, data: &[u8]) -> Result<(), KernelError> {
+    fn remount(&self, sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
         let o = parse_opts(data)?;
         // tracefs_reconfigure: the superblock's options are the new ones,
         // all of them (structure copy), then those given applied
@@ -514,7 +514,7 @@ fn mount(
     fc: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<crate::fs::superblock::SbLocked, KernelError> {
     let sb = crate::fs::superblock::get_tree_single(fc, &TRACEFS_SOPS, fill_super)?;
-    sb.s_op.remount(&sb, fc.data)?;
+    sb.s_op.remount(&sb, sb.rdonly(), fc.data)?;
     Ok(sb)
 }
 

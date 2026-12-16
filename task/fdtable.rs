@@ -489,3 +489,8 @@ pub fn fork_task_fd(share: bool) -> Result<Arc<Files>, KernelError> {
 pub fn create_empty_fd_table() -> Arc<Files> {
     arc_nofail(Files::empty().expect("no memory for init's descriptor table"))
 }
+
+/// Fallible empty descriptor table for kernel usermode helpers.
+pub(crate) fn try_create_empty_fd_table() -> KernelResult<Arc<Files>> {
+    crate::util::kalloc::try_arc(Files::empty()?)
+}

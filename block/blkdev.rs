@@ -988,6 +988,10 @@ pub struct BlockDevice {
     nr_sects: u64,
     pub dev: DevId,
     pub name: String,
+    /// Partition UUID (GPT GUID `%pUl` or MBR `{sig:08x}-{partno:02x}`), if any.
+    pub part_uuid: Option<String>,
+    /// GPT partition volume name (`PARTNAME`), if any.
+    pub part_volname: Option<String>,
     /// Open files (Linux bd_openers): changed only under the disk's
     /// `open_mutex`, an atomic because it lives here, as in Linux
     openers: AtomicU32,
@@ -1018,6 +1022,19 @@ impl BlockDevice {
         nr_sects: u64,
         name: String,
     ) -> Result<Self, KernelError> {
+        Self::new_with_meta(disk, partno, start, nr_sects, name, None, None)
+    }
+
+    /// Construct a `BlockDevice` with optional GPT/MBR partition metadata.
+    pub fn new_with_meta(
+        disk: Arc<Disk>,
+        partno: u16,
+        start: u64,
+        nr_sects: u64,
+        name: String,
+        part_uuid: Option<String>,
+        part_volname: Option<String>,
+    ) -> Result<Self, KernelError> {
         let dev = DevId::new(disk.major, disk.first_minor + partno);
         let bd_inode = crate::fs::pageio::blkdev_ops::bdev_inode(dev, nr_sects << SECTOR_SHIFT)?;
         Ok(Self {
@@ -1027,6 +1044,8 @@ impl BlockDevice {
             nr_sects,
             dev,
             name,
+            part_uuid,
+            part_volname,
             openers: AtomicU32::new(0),
             dead: AtomicBool::new(false),
             read_only: AtomicBool::new(false),

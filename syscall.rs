@@ -80,6 +80,9 @@ pub enum Sys {
     Getppid,
     Getpriority,
     Getrandom,
+    InitModule,
+    FinitModule,
+    DeleteModule,
     Getresgid,
     Getresuid,
     Getrlimit,
@@ -559,6 +562,19 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         Sys::Getrandom => {
             crate::task::syscall::sys_getrandom(UserPtr::new(a[0]), a[1] as usize, a[2] as u32)
                 .ret() as u64
+        }
+        Sys::InitModule => crate::module::syscall::sys_init_module(
+            UserPtr::new(a[0]),
+            a[1] as usize,
+            UserPtr::new(a[2]),
+        )
+        .ret() as u64,
+        Sys::FinitModule => {
+            crate::module::syscall::sys_finit_module(a[0] as i32, UserPtr::new(a[1]), a[2] as u32)
+                .ret() as u64
+        }
+        Sys::DeleteModule => {
+            crate::module::syscall::sys_delete_module(UserPtr::new(a[0]), a[1] as u32).ret() as u64
         }
         Sys::Getresgid => crate::task::syscall::sys_getresgid(
             UserPtr::new(a[0]),

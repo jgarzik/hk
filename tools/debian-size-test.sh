@@ -118,7 +118,7 @@ CMDLINE="console=$CONSOLE rdinit=/init"
 if [ "$ARCH" = x86_64 ]; then
     ISO_DIR="$WORK/iso"
     mkdir -p "$ISO_DIR/boot/grub"
-    cp "$HK_KERNEL" "$ISO_DIR/boot/kernel"
+    objcopy --strip-debug "$HK_KERNEL" "$ISO_DIR/boot/kernel"
     ln "$COMBINED" "$ISO_DIR/boot/initramfs.cpio" 2>/dev/null || cp "$COMBINED" "$ISO_DIR/boot/initramfs.cpio"
     cat > "$ISO_DIR/boot/grub/grub.cfg" <<GRUB
 set timeout=0

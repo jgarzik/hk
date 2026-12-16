@@ -408,7 +408,7 @@ impl SuperOps for DebugfsSops {
 
     /// Linux debugfs_reconfigure: the superblock's options are the new
     /// ones (structure copy), then those given applied
-    fn remount(&self, sb: &SuperBlock, data: &[u8]) -> Result<(), KernelError> {
+    fn remount(&self, sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
         let o = parse_opts(data)?;
         let new = (
             o.uid.unwrap_or(0),
@@ -476,7 +476,7 @@ fn mount(
     fc: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<crate::fs::superblock::SbLocked, KernelError> {
     let sb = crate::fs::superblock::get_tree_single(fc, &DEBUGFS_SOPS, fill_super)?;
-    sb.s_op.remount(&sb, fc.data)?;
+    sb.s_op.remount(&sb, sb.rdonly(), fc.data)?;
     Ok(sb)
 }
 
