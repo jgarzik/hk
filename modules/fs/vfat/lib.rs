@@ -13,38 +13,140 @@
 //! - File Allocation Table (FAT) for cluster chains
 //! - 32-byte directory entries with optional long filename entries
 
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(test, allow(dead_code))]
+
+extern crate alloc;
+
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
-use crate::block::BlockDevice;
-use crate::fs::pageio::buffer::{self, BhRef, MappingMetadataBhs};
-use crate::mm::filemap::{self, PAGE_SIZE};
-use crate::util::pod::{FromBytes, IntoBytes};
-
-use super::dentry::Dentry;
-use super::file::{DirContext, DirEntry as VfsDirEntry, File, FileOps, RwFlags};
-use super::icache;
-use super::inode::{
-    AsAny, FileType, Inode, InodeData, InodeMode, InodeOps, InodeRef, TimeUpdate, Timespec,
+use hk_mod::abi::{
+    DT_DIR, DT_REG, FALLOC_FL_KEEP_SIZE, FS_REQUIRES_DEV, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS,
+    HK_TIME_ATIME, HkBh, HkDentry, HkDentryOps, HkDirCtx, HkFile, HkFound, HkFsOps, HkInode,
+    HkInodeAttr, HkSb, HkStatFs, HkTimespec as Timespec, LOOKUP_CREATE, LOOKUP_RCU,
+    LOOKUP_RENAME_TARGET, PAGE_SIZE, S_IFDIR, S_IFREG,
 };
-use super::iov_iter::{IovDest, IovSource};
-use super::superblock::{
-    FileSystemType, MSDOS_SUPER_MAGIC, StatFs, SuperBlock, SuperBlockData, SuperOps, fs_flags,
+use hk_mod::blk::{Bdev, Bh, MapBh};
+use hk_mod::err::{
+    EBADF, ECHILD, EEXIST, EFBIG, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC,
+    ENOTBLK, ENOTDIR, ENOTEMPTY, EOPNOTSUPP, ModResult,
 };
-use crate::util::error::KernelError;
-use crate::util::kalloc::try_arc;
+use hk_mod::fs::{Dentry, DirCtx, File, FsHandle, Inode, OwnedInode, Sb, name_hash_nocase};
+use hk_mod::sync::{SleepMutex, SpinLock};
+use hk_mod::{define_module, try_box};
 
 mod aops;
 mod cache;
-mod direct;
 mod fatent;
 mod fattime;
 
-use aops::VFAT_FILE_AOPS;
 use fatent::{FAT_ENT_EOF, fat_alloc_clusters, fat_free_clusters};
+
+const TIMESPEC_ZERO: Timespec = Timespec { sec: 0, nsec: 0 };
+const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
+
+/// Fallible growing vector helper (mirrors kernel `KVec`).
+struct KVec<T>(Vec<T>);
+
+impl<T> KVec<T> {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn try_push(&mut self, v: T) -> ModResult<()> {
+        self.0.try_reserve(1).map_err(|_| ENOMEM)?;
+        self.0.push(v);
+        Ok(())
+    }
+
+    fn into_vec(self) -> Vec<T> {
+        self.0
+    }
+}
+
+/// Read a packed little-endian POD struct from a byte slice.
+fn pod_read<T: Copy>(src: &[u8]) -> Option<T> {
+    if src.len() < core::mem::size_of::<T>() {
+        return None;
+    }
+    // SAFETY: `T` is a packed POD struct of integers/byte arrays and `src` has sufficient bytes.
+    Some(unsafe { core::ptr::read_unaligned(src.as_ptr().cast::<T>()) })
+}
+
+/// View a packed POD struct as its raw bytes.
+fn pod_as_bytes<T: Copy>(v: &T) -> &[u8] {
+    // SAFETY: `T` is `#[repr(C, packed)]` with no padding bytes.
+    unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::from_ref(v).cast::<u8>(),
+            core::mem::size_of::<T>(),
+        )
+    }
+}
+
+/// Parse an octal permission mask (e.g. `022`, `0755`).
+fn parse_octal(s: &[u8]) -> Option<u16> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut acc: u16 = 0;
+    for &b in s {
+        if !(b'0'..=b'7').contains(&b) {
+            return None;
+        }
+        acc = acc.checked_mul(8)?.checked_add(u16::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+/// Parse a signed 32-bit integer in base 0 (decimal, `0x` hex, or leading-`0` octal).
+fn parse_i32_base0(s: &[u8]) -> Option<i32> {
+    let text = core::str::from_utf8(s).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    let (neg, rest) = if let Some(r) = text.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = text.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, text)
+    };
+    let (radix, digits) =
+        if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16, r)
+        } else if rest.len() > 1 && rest.starts_with('0') {
+            (8, &rest[1..])
+        } else {
+            (10, rest)
+        };
+    let mag = i64::from_str_radix(digits, radix).ok()?;
+    let signed = if neg { -mag } else { mag };
+    i32::try_from(signed).ok()
+}
+
+fn mark_inode_dirty(inode: Inode) {
+    inode.mark_dirty();
+}
+
+fn mark_inode_dirty_sync(inode: Inode) {
+    inode.mark_dirty_sync();
+}
+
+fn set_inode_metadata_writeback(inode: Inode) {
+    inode.set_metadata_writeback();
+}
+
+fn sync_inode_metadata(inode: Inode, wait: bool) -> ModResult<()> {
+    inode.sync_metadata(wait)
+}
+
+fn write_inode_now(inode: Inode, wait: bool) -> ModResult<()> {
+    inode.write_now(wait)
+}
 
 // ============================================================================
 // VFAT file writes and truncation (Linux fs/fat/file.c)
@@ -53,46 +155,25 @@ use fatent::{FAT_ENT_EOF, fat_alloc_clusters, fat_free_clusters};
 /// Zeros to copy into a buffer (Linux memset)
 static ZEROS: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 
-/// Write to a vfat file (Linux generic_file_write_iter's
-/// generic_perform_write): page by page through fat_write_begin and
-/// fat_write_end, which allocate the clusters, zero a gap past the old
-/// end and raise the size. The VFS holds i_rwsem.
-fn vfat_write(inode: &InodeRef, from: &mut IovSource<'_>, pos: u64) -> Result<usize, KernelError> {
-    if from.is_empty() {
-        return Ok(0);
-    }
-    if pos + from.len() as u64 > u64::from(u32::MAX) {
-        return Err(KernelError::FileTooLarge);
-    }
-    let n = filemap::write_iter(inode, from, pos)?;
-    crate::mm::writeback::balance_dirty_pages(inode);
-    Ok(n)
-}
-
-/// Grow the file to `size` (Linux fat_cont_expand): zeroed through the
-/// page cache from mmu_private (generic_cont_expand_simple), the times
-/// and the inode dirty; on an IS_SYNC inode the new range, the
-/// metadata buffers and the inode written at once
-fn fat_cont_expand(inode: &Inode, size: u64) -> Result<(), KernelError> {
-    let start = inode.get_size();
-    buffer::generic_cont_expand_simple(inode, size)?;
+/// Grow the file to `size` (Linux fat_cont_expand)
+fn fat_cont_expand(inode: Inode, size: u64) -> ModResult<()> {
+    let start = inode.size();
+    inode.cont_expand(size)?;
     fat_truncate_time(inode, None, false, true);
-    super::pageio::fs_writeback::mark_inode_dirty(inode);
+    mark_inode_dirty(inode);
     if !inode.is_sync() {
         return Ok(());
     }
-    // Opencode syncing since we don't have a file open to use standard
-    // fsync path (Linux)
-    let r = filemap::write_and_wait_range(inode, start, size - 1);
-    let r2 = with_mmb(inode, buffer::mmb_sync).and_then(|r| r);
-    let r3 = super::pageio::fs_writeback::write_inode_now(inode, true);
+    let r = inode.filemap_write_and_wait_range(start, size - 1);
+    let r2 = inode.mmb_sync();
+    let r3 = write_inode_now(inode, true);
     r.and(r2).and(r3)
 }
 
 /// Free the clusters past byte `offset` (Linux fat_truncate_blocks),
 /// mmu_private lowered to it first: a write into the hole a grown
 /// file left zeroes it again
-fn fat_truncate_blocks(inode: &Inode, offset: u64) -> Result<(), KernelError> {
+fn fat_truncate_blocks(inode: Inode, offset: u64) -> ModResult<()> {
     let sb_data = msdos_sb_of(inode);
     with_vi(inode, |v| {
         v.mmu_private.fetch_min(offset, Ordering::Relaxed)
@@ -105,7 +186,7 @@ fn fat_truncate_blocks(inode: &Inode, offset: u64) -> Result<(), KernelError> {
 /// fat_free_eofblocks): those past mmu_private's cluster go, and the
 /// entry is written with the new chain (a file of no bytes gets no
 /// first cluster again)
-fn fat_free_eofblocks(inode: &Inode) {
+fn fat_free_eofblocks(inode: Inode) {
     let cs = cluster_size(inode);
     let (Ok(d), Ok(mmu)) = (get_inode_data(inode), mmu_private(inode)) else {
         return;
@@ -115,10 +196,8 @@ fn fat_free_eofblocks(inode: &Inode) {
         return;
     }
     let _ = fat_truncate_blocks(inode, mmu);
-    if super::pageio::fs_writeback::sync_inode_metadata(inode, fatent::inode_needs_sync(inode))
-        .is_err()
-    {
-        crate::printkln!(
+    if sync_inode_metadata(inode, fatent::inode_needs_sync(inode)).is_err() {
+        hk_mod::printkln!(
             "FAT-fs: Failed to update on disk inode for unused fallocated blocks, inode could be corrupted. Please run fsck"
         );
     }
@@ -126,7 +205,7 @@ fn fat_free_eofblocks(inode: &Inode) {
 
 /// Point `inode` at the chain at `start` (Linux MSDOS_I(inode)->i_start
 /// and i_logstart)
-fn set_start(inode: &Inode, start: u32) -> Result<(), KernelError> {
+fn set_start(inode: Inode, start: u32) -> ModResult<()> {
     with_vi(inode, |v| {
         v.d.lock().start_cluster = start;
         // After the data: a walk that sees the new id sees the new chain
@@ -141,27 +220,27 @@ fn set_start(inode: &Inode, start: u32) -> Result<(), KernelError> {
 /// dirsync mount, IS_DIRSYNC, its first cluster put back if that
 /// fails), then a new end written past the kept clusters, then the
 /// rest of the chain freed
-fn fat_free(sb_data: &VfatSbData, inode: &Inode, skip: usize) -> Result<(), KernelError> {
+fn fat_free(sb_data: &VfatSbData, inode: Inode, skip: usize) -> ModResult<()> {
     let i_start = get_inode_data(inode)?.start_cluster;
     if i_start == 0 {
         return Ok(());
     }
     cache::inval(inode)?;
-    let wait = inode.superblock().is_some_and(|sb| sb.dirsync());
+    let wait = inode.sb().dirsync();
     let mut free_start = i_start;
     // First, we write the new file size (Linux)
     if skip == 0 {
         set_start(inode, 0)?;
     }
     fat_truncate_time(inode, None, false, true);
-    super::pageio::fs_writeback::mark_inode_dirty(inode);
-    if wait && let Err(e) = super::pageio::fs_writeback::sync_inode_metadata(inode, true) {
+    mark_inode_dirty(inode);
+    if wait && let Err(e) = sync_inode_metadata(inode, true) {
         set_start(inode, i_start)?;
         return Err(e);
     }
     // Write a new EOF, and get the remaining cluster chain for freeing
     if skip > 0 {
-        let want = u32::try_from(skip - 1).map_err(|_| KernelError::Io)?;
+        let want = u32::try_from(skip - 1).map_err(|_| EIO)?;
         let Some((f, dclus)) = cache::get_cluster(sb_data, inode, want)? else {
             return Ok(());
         };
@@ -174,11 +253,11 @@ fn fat_free(sb_data: &VfatSbData, inode: &Inode, skip: usize) -> Result<(), Kern
             return Ok(());
         }
         if next == fatent::FAT_ENT_FREE {
-            crate::printkln!(
+            hk_mod::printkln!(
                 "FAT-fs: fat_free: invalid cluster chain (i_pos {})",
                 get_inode_data(inode)?.i_pos
             );
-            return Err(KernelError::Io);
+            return Err(EIO);
         }
         fatent::fat_ent_write(sb_data, inode, &fe, FAT_ENT_EOF, wait)?;
         fe.brelse();
@@ -193,7 +272,7 @@ fn fat_free(sb_data: &VfatSbData, inode: &Inode, skip: usize) -> Result<(), Kern
 }
 
 /// The file has `n` clusters left after a cut (Linux fat_free: i_blocks)
-fn set_clusters(inode: &Inode, n: u32) -> Result<(), KernelError> {
+fn set_clusters(inode: Inode, n: u32) -> ModResult<()> {
     with_vi(inode, |v| {
         let mut d = v.d.lock();
         d.clusters = d.clusters.min(n);
@@ -269,35 +348,11 @@ pub struct VfatBootSector {
 // On-disk structures are little-endian, as hk's CPUs are: their bytes
 // are the in-memory layout (packed)
 const _: () = assert!(cfg!(target_endian = "little"));
-crate::pod!(VfatBootSector {
-    jump_boot,
-    oem_name,
-    bytes_per_sector,
-    sectors_per_cluster,
-    reserved_sector_count,
-    num_fats,
-    root_entry_count,
-    total_sectors_16,
-    media_type,
-    fat_size_16,
-    sectors_per_track,
-    num_heads,
-    hidden_sectors,
-    total_sectors_32,
-    fat_size_32,
-    ext_flags,
-    fs_version,
-    root_cluster,
-    fs_info,
-    backup_boot_sector,
-    reserved,
-    drive_number,
-    reserved1,
-    boot_signature,
-    volume_id,
-    volume_label,
-    fs_type
-});
+impl VfatBootSector {
+    fn read_from(src: &[u8]) -> Option<Self> {
+        pod_read(src)
+    }
+}
 
 /// VFAT Directory Entry (32 bytes)
 #[repr(C, packed)]
@@ -330,21 +385,11 @@ pub struct VfatDirEntry {
     /// File size in bytes
     pub file_size: u32,
 }
-crate::pod!(VfatDirEntry {
-    name,
-    ext,
-    attr,
-    nt_reserved,
-    create_time_tenth,
-    create_time,
-    create_date,
-    access_date,
-    first_cluster_hi,
-    write_time,
-    write_date,
-    first_cluster_lo,
-    file_size
-});
+impl VfatDirEntry {
+    fn read_from(src: &[u8]) -> Option<Self> {
+        pod_read(src)
+    }
+}
 
 /// VFAT Long Filename Entry (32 bytes)
 #[repr(C, packed)]
@@ -367,16 +412,15 @@ pub struct VfatLfnEntry {
     /// Name characters 12-13 (UCS-2)
     pub name3: [u16; 2],
 }
-crate::pod!(VfatLfnEntry {
-    order,
-    name1,
-    attr,
-    entry_type,
-    checksum,
-    name2,
-    first_cluster,
-    name3
-});
+impl VfatLfnEntry {
+    fn read_from(src: &[u8]) -> Option<Self> {
+        pod_read(src)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        pod_as_bytes(self)
+    }
+}
 
 /// Directory entry attributes
 pub mod attr {
@@ -409,11 +453,10 @@ const KANJI_MARKER: u8 = 0x05;
 // VFAT Filesystem State
 // ============================================================================
 
-/// VFAT superblock data (Linux msdos_sb_info, the superblock's
-/// s_fs_info: `msdos_sb`)
+/// VFAT superblock data (Linux msdos_sb_info)
 pub struct VfatSbData {
     /// Underlying block device
-    pub bdev: Arc<BlockDevice>,
+    pub bdev: Bdev,
     /// Bytes per sector (usually 512)
     pub bytes_per_sector: u32,
     /// Sectors per cluster
@@ -428,95 +471,64 @@ pub struct VfatSbData {
     pub data_start_sector: u64,
     /// Root directory cluster
     pub root_cluster: u32,
-    /// One past the last data cluster (Linux msdos_sb_info.max_cluster):
-    /// data clusters are 2..max_cluster
+    /// One past the last data cluster (data clusters are 2..max_cluster)
     pub max_cluster: u32,
     /// Cluster size in bytes
     pub cluster_size: u32,
     /// Mount options
     pub opts: VfatOpts,
-    /// Serializes FAT allocation and freeing and the free count (Linux
-    /// sbi->fat_lock, lock_fat): sleeping, under the inodes' i_rwsem,
-    /// above the device's I/O; shared by every copy of this data
-    pub fat: Arc<crate::sync::Mutex<FatState>>,
-    /// Every inode's entry location (`VfatInodeData.i_pos`) changes
-    /// under it (Linux sbi->inode_hash_lock: an attach, a detach), and
-    /// an entry is patched in its pinned buffer under it once its i_pos
-    /// is rechecked (write_inode, rename's `write_entry`): a spin leaf
-    pub ipos: Arc<crate::sync::spin::Mutex<()>>,
-    /// The FAT's own inode (Linux sbi->fat_inode): its metadata list
-    /// holds the dirty FAT blocks fsync writes; never hashed or dirtied.
-    /// Put by put_super (or a failed fill) before the data goes
+    /// Serializes FAT allocation and freeing and the free count (lockdep class 0)
+    pub fat: SleepMutex<FatState>,
+    /// Protects inode `i_pos` changes and in-place entry patches (lockdep class 2)
+    pub ipos: SpinLock<()>,
+    /// The FAT's own inode holding dirty FAT metadata buffers
     pub fat_inode: FatInode,
 }
 
-impl SuperBlockData for VfatSbData {}
-
-/// [`VfatSbData::fat_inode`]: one reference, set once by the fill and
-/// put by `fat_put_data` while the data is still there, as Linux
-/// fat_put_super's iput before the free (its eviction reaches the data);
-/// borrowed with no lock between
-pub struct FatInode(core::sync::atomic::AtomicPtr<Inode>);
+/// [`VfatSbData::fat_inode`]: one owned kernel inode reference, set once by fill_super
+/// and put by `fat_put_data` while `VfatSbData` is still live.
+pub struct FatInode(AtomicPtr<HkInode>);
 
 impl FatInode {
     const fn new() -> Self {
-        Self(core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()))
+        Self(AtomicPtr::new(core::ptr::null_mut()))
     }
 
-    /// Hold `i`, once, before the superblock is born
-    fn set(&self, i: InodeRef) {
-        let old = self.0.swap(
-            InodeRef::into_raw(i).cast_mut(),
-            core::sync::atomic::Ordering::Release,
-        );
+    fn set(&self, i: OwnedInode) {
+        let old = self.0.swap(i.into_raw(), Ordering::Release);
         debug_assert!(old.is_null(), "vfat: FAT inode set twice");
     }
 
-    /// The inode
-    pub fn get(&self) -> &Inode {
-        let p = self.0.load(core::sync::atomic::Ordering::Acquire);
-        // SAFETY: null or the reference `set` stored, which `put` alone
-        // gives up, once no operation of the filesystem runs (its
-        // contract): live for the borrow of `self`
-        unsafe { p.as_ref() }.expect("vfat: no FAT inode")
+    pub fn get(&self) -> Inode {
+        let p = self.0.load(Ordering::Acquire);
+        assert!(!p.is_null(), "vfat: no FAT inode");
+        // SAFETY: `p` is the owned inode stored by `set`, valid until `put` during unmount.
+        unsafe { Inode::from_raw(p) }
     }
 
-    /// Put the inode (Linux iput(sbi->fat_inode))
-    ///
     /// # Safety
-    /// No borrow from [`FatInode::get`] lives or is taken after: the
-    /// filesystem's put_super or failed fill, s_umount held for writing
-    /// and every other inode evicted.
+    /// No borrow from `get` lives or is taken after: called from `put_super` or failed fill.
     unsafe fn put(&self) {
-        let p = self
-            .0
-            .swap(core::ptr::null_mut(), core::sync::atomic::Ordering::AcqRel);
+        let p = self.0.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !p.is_null() {
-            // SAFETY: the reference `set` stored, taken out once
-            drop(unsafe { InodeRef::from_raw(p) });
+            // SAFETY: takes back the single owned reference stored by `set`.
+            drop(unsafe { OwnedInode::from_raw(p) });
         }
     }
 }
 
 impl Drop for FatInode {
     fn drop(&mut self) {
-        // SAFETY: `&mut self`: no borrow of it lives
+        // SAFETY: `&mut self`: no borrow of it lives.
         unsafe { self.put() };
     }
 }
 
-/// Release `sb`'s VFAT data (Linux fat_put_super, a failed fill's
-/// out_fail): the FAT's inode put first, evicted while the data is
-/// there, then the data a grace period on, unless an inode is busy
-/// (`kill_fs_info_rcu`)
-fn fat_put_data(sb: &SuperBlock) {
-    // SAFETY: put_super or the failed fill, the release's caller: the
-    // data set, s_umount held for writing
+fn fat_put_data(sb: Sb) {
+    // SAFETY: `put_super` or failed fill with `VfatSbData` installed.
     let d = unsafe { msdos_sb(sb) };
-    // SAFETY: as above; every other inode evicted, so no operation of
-    // the filesystem runs
+    // SAFETY: every other inode is evicted before `put_super`.
     unsafe { d.fat_inode.put() };
-    sb.kill_fs_info_rcu();
 }
 
 /// What the FAT lock guards beyond the FAT itself
@@ -597,45 +609,36 @@ pub struct VfatOpts {
 }
 
 impl VfatOpts {
-    /// Files and directories are all-permissive minus their mask (Linux
-    /// fat_make_mode)
-    fn file_mode(&self) -> InodeMode {
-        InodeMode::regular(0o777 & !self.fmask)
+    fn file_mode(&self) -> u16 {
+        S_IFREG | (0o777 & !self.fmask)
     }
 
-    fn dir_mode(&self) -> InodeMode {
-        InodeMode::directory(0o777 & !self.dmask)
+    fn dir_mode(&self) -> u16 {
+        S_IFDIR | (0o777 & !self.dmask)
     }
 
-    /// The entries' offset from UTC in seconds (Linux fat_tz_offset)
     fn tz(&self) -> i64 {
         fattime::tz_offset(self.tz_set, self.time_offset)
     }
 
-    /// Parse the mount data (Linux fat_parse_param): uid/gid default to
-    /// the mounter's fs ids, the masks to its umask, the charset to
-    /// iso8859-1 (Ubuntu's FAT_DEFAULT_IOCHARSET, FAT_DEFAULT_UTF8
-    /// off); options that only tune what hk does not do are accepted,
-    /// an unknown one is EINVAL
-    fn parse(opts: &[u8]) -> Result<Self, KernelError> {
-        let c = crate::fs::dac::cred();
-        let umask = crate::task::percpu::current_fs().map_or(0o022, |f| f.get_umask());
+    fn parse(opts: &[u8]) -> Result<Self, i32> {
+        let umask = hk_mod::sync::current_umask();
         let mut o = Self {
-            uid: c.fsuid,
-            gid: c.fsgid,
+            uid: hk_mod::sync::current_fsuid(),
+            gid: hk_mod::sync::current_fsgid(),
             fmask: umask,
             dmask: umask,
             cs: Charset::Latin1,
             tz_set: false,
             time_offset: 0,
         };
-        let bad = KernelError::InvalidArgument;
+        let bad = EINVAL;
         let num = |v: &[u8]| {
             core::str::from_utf8(v)
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
         };
-        let oct = |v: &[u8]| super::ramfs::parse_octal(v).map(|m| m & 0o777);
+        let oct = |v: &[u8]| parse_octal(v).map(|m| m & 0o777);
         let mut utf8 = false;
         for kv in opts.split(|&b| b == b',').filter(|kv| !kv.is_empty()) {
             let (k, v) = match kv.iter().position(|&b| b == b'=') {
@@ -662,13 +665,9 @@ impl VfatOpts {
                 b"quiet" | b"showexec" | b"debug" | b"sys_immutable" | b"flush" | b"usefree"
                 | b"nocase" | b"discard" | b"dos1xfloppy" | b"rodir" | b"nonumtail"
                 | b"uni_xlate" | b"allow_utime" | b"errors" | b"check" | b"nfs" => {}
-                // Linux fat_parse_param: tz= takes only UTC
                 b"tz" if v == b"UTC" => (o.tz_set, o.time_offset) = (true, 0),
-                // Minutes, within a day either way (Linux fsparam_s32:
-                // kstrtoint base 0)
                 b"time_offset" => {
-                    let n = crate::util::kstrtox::kstrtoint(v, 0)
-                        .ok()
+                    let n = parse_i32_base0(v)
                         .filter(|n| (-24 * 60..=24 * 60).contains(n))
                         .ok_or(bad)?;
                     (o.tz_set, o.time_offset) = (true, n);
@@ -683,254 +682,141 @@ impl VfatOpts {
     }
 }
 
-/// The mount's options for an inode of it
-fn opts_of(i: &Inode) -> VfatOpts {
+fn opts_of(i: Inode) -> VfatOpts {
     msdos_sb_of(i).opts
 }
 
-/// A name the user gave, read by the mount's charset (`err` if it does
-/// not decode), trailing dots dropped (Linux vfat_striptail_len)
-fn user_name(dir: &Inode, name: &[u8], err: KernelError) -> Result<String, KernelError> {
+fn user_name(dir: Inode, name: &[u8], err: i32) -> Result<String, i32> {
     let cs = opts_of(dir).cs;
     let s = cs.to_text(name).ok_or(err)?;
     Ok(String::from(s.trim_end_matches('.')))
 }
 
-/// `name` without its trailing dots (Linux vfat_striptail_len)
 fn striptail(name: &[u8]) -> &[u8] {
     let n = name.iter().rposition(|&c| c != b'.').map_or(0, |i| i + 1);
     &name[..n]
 }
 
-/// Hash of a name, case folded, trailing dots dropped (Linux
-/// vfat_hashi; hk folds ASCII, as its lookups match)
-fn vfat_hashi(_: &crate::fs::Dentry, name: &[u8]) -> u64 {
-    crate::fs::name::name_hash_nocase(striptail(name))
+extern "C" fn vfat_d_hash(_parent: *const HkDentry, name: *const u8, len: usize) -> u64 {
+    // SAFETY: kernel passes valid name slice.
+    let slice = unsafe { core::slice::from_raw_parts(name, len) };
+    name_hash_nocase(striptail(slice))
 }
 
-/// Two names match without case or trailing dots (Linux vfat_cmpi)
-fn vfat_cmpi(_: &crate::fs::Dentry, stored: &[u8], name: &[u8]) -> bool {
-    striptail(stored).eq_ignore_ascii_case(striptail(name))
+extern "C" fn vfat_d_compare(
+    _d: *const HkDentry,
+    stored: *const u8,
+    stored_len: usize,
+    name: *const u8,
+    name_len: usize,
+) -> bool {
+    // SAFETY: kernel passes valid slices.
+    let a = unsafe { core::slice::from_raw_parts(stored, stored_len) };
+    // SAFETY: kernel passes valid slices.
+    let b = unsafe { core::slice::from_raw_parts(name, name_len) };
+    striptail(a).eq_ignore_ascii_case(striptail(b))
 }
 
-/// vfat's dentry operations (Linux vfat_ci_dentry_ops)
-static VFAT_CI_DENTRY_OPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps {
-    d_hash: Some(vfat_hashi),
-    d_compare: Some(vfat_cmpi),
-    d_revalidate: Some(vfat_revalidate_ci),
-    ..crate::fs::dentry::DentryOps::NONE
-};
-
-/// Linux vfat_revalidate_ci: ECHILD in an RCU walk (every vfat name is
-/// asked again in ref mode); a positive dentry stays; a negative one
-/// is dropped for a lookup with no flags or one that creates (so a new
-/// entry takes the spelling the caller gave: LOOKUP_CREATE,
-/// LOOKUP_RENAME_TARGET), else kept while its directory's version is
-/// the one its lookup saw (vfat_revalidate_shortname, `d_time`: Linux
-/// d_fsdata)
-fn vfat_revalidate_ci(
-    dir: &Inode,
-    d: &crate::fs::dentry::Dentry,
-    inode: Option<&Inode>,
-    flags: crate::fs::dentry::LookupBits,
-) -> Result<bool, KernelError> {
-    use crate::fs::dentry::LookupBits;
-    if flags.contains(LookupBits::RCU) {
-        return Err(KernelError::NoChild);
+extern "C" fn vfat_d_revalidate(
+    dir: *const HkInode,
+    d: *const HkDentry,
+    inode: *const HkInode,
+    flags: u32,
+) -> i32 {
+    if flags & LOOKUP_RCU != 0 {
+        return ECHILD;
     }
-    if inode.is_some() {
-        return Ok(true);
+    if !inode.is_null() {
+        return 1;
     }
-    if flags.is_empty() || flags.intersects(LookupBits::CREATE | LookupBits::RENAME_TARGET) {
-        return Ok(false);
+    if flags == 0 || flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET) != 0 {
+        return 0;
     }
-    Ok(dir.iversion() == d.d_time())
+    // SAFETY: kernel passes valid `dir` and `d`.
+    let dir = unsafe { Inode::from_raw(dir) };
+    // SAFETY: kernel passes valid `d`.
+    let d = unsafe { Dentry::from_raw(d) };
+    i32::from(dir.iversion() == d.d_time())
 }
 
-/// A name for a new entry (Linux vfat_create_shortname /
-/// vfat_valid_longname): EINVAL for nothing left or a character FAT
-/// forbids, ENAMETOOLONG past 255 UTF-16 units
-fn new_name(dir: &Inode, name: &[u8]) -> Result<String, KernelError> {
-    let s = user_name(dir, name, KernelError::InvalidArgument)?;
+fn new_name(dir: Inode, name: &[u8]) -> Result<String, i32> {
+    let s = user_name(dir, name, EINVAL)?;
     if s.is_empty()
         || s.chars()
             .any(|c| (c as u32) < 0x20 || "*?<>|\":/\\".contains(c))
     {
-        return Err(KernelError::InvalidArgument);
+        return Err(EINVAL);
     }
     if s.encode_utf16().count() > 255 {
-        return Err(KernelError::NameTooLong);
+        return Err(ENAMETOOLONG);
     }
     Ok(s)
 }
 
-impl AsAny for VfatSbData {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-/// VFAT inode data (Linux msdos_inode_info): copied in and out of
-/// `VfatInode`
+/// VFAT inode data copied in and out of `VfatInode`.
 #[derive(Clone, Copy)]
 pub struct VfatInodeData {
-    /// Starting cluster number (0 for root with fixed location)
     pub start_cluster: u32,
-    /// File size in bytes (0 for directories)
     pub file_size: u32,
-    /// Is this a directory?
     pub is_dir: bool,
-    /// Parent directory's cluster (for directory entry updates)
     pub parent_cluster: u32,
-    /// Short name for directory entry lookup (8+3 format)
     pub short_name: [u8; 11],
-    /// Clusters the file has (Linux i_blocks in clusters): the size's
-    /// when read from disk, then counted as clusters are added and freed
     pub clusters: u32,
-    /// Creation time (Linux i_crtime), written back with the entry
     pub crtime: Timespec,
-    /// Disk offset of its short entry, 0 for none: the root, or an
-    /// entry gone (Linux i_pos, under `VfatSbData.ipos`)
     pub i_pos: u64,
 }
 
-/// A vfat inode's `Inode.private`: its data, changed in place (a
-/// cluster allocated or freed, a rename) so those paths allocate
-/// nothing; a leaf lock, held only to copy the data
+/// A vfat inode's private data attached via `Sb::new_inode`.
 pub struct VfatInode {
-    d: crate::sync::spin::Mutex<VfatInodeData>,
-    /// Bytes from the start whose blocks are allocated and initialized
-    /// (Linux mmu_private): the size when read from disk, raised by
-    /// fat_get_block as it allocates and by cont_write_begin's zeroing,
-    /// lowered by a truncate; a direct write past it goes through the
-    /// cache. Changed only under i_rwsem (the atomic gives the shared
-    /// inode a place to change it), read by the write paths under it.
-    mmu_private: AtomicU64,
-    /// Cluster chain positions (Linux cache_lru_lock): a leaf, held
-    /// only to look a run up or add one, never with `d`
-    cache: crate::sync::spin::Mutex<cache::FatCache>,
+    /// Lockdep class 0 leaf spinlock for inode metadata.
+    pub d: SpinLock<VfatInodeData>,
+    pub mmu_private: AtomicU64,
+    /// Lockdep class 1 leaf spinlock for cluster cache.
+    pub cache: SpinLock<cache::FatCache>,
 }
 
-impl InodeData for VfatInode {}
-
-/// A vfat inode's data freed with its memory, a grace period after its
-/// teardown (`Inode::private_rcu`; Linux msdos_inode_info, freed by RCU)
-pub struct VfatInodeRcu {
-    /// The device's buffers its fsync writes (Linux i_metadata_bhs): a
-    /// directory's changed blocks, the FAT inode's FAT blocks
-    pub i_metadata_bhs: MappingMetadataBhs,
-}
-
-impl InodeData for VfatInodeRcu {}
-
-impl AsAny for VfatInodeRcu {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-impl Drop for VfatInodeRcu {
-    fn drop(&mut self) {
-        // SAFETY: dropped only by the inode's i_callback (the one
-        // reference, never cloned), a grace period after its eviction
-        // emptied the list (`evict_inode`: mmb_invalidate), with no
-        // buffer added since
-        unsafe { self.i_metadata_bhs.rcu_passed() };
-    }
-}
-
-/// Run `f` on `inode`'s metadata list (Linux MSDOS_I(inode)->i_metadata_bhs)
-fn with_mmb<R>(inode: &Inode, f: impl FnOnce(&MappingMetadataBhs) -> R) -> Result<R, KernelError> {
-    let r = inode
-        .private_rcu()
-        .and_then(|p| p.as_any().downcast_ref::<VfatInodeRcu>())
-        .ok_or(KernelError::Io)?;
-    Ok(f(&r.i_metadata_bhs))
-}
-
-impl AsAny for VfatInode {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-/// `inode`'s private data, its RCU data set too (Linux fat_alloc_inode:
-/// mmb_init on its i_data)
-fn new_private(inode: &Inode, d: VfatInodeData) -> Result<Arc<VfatInode>, KernelError> {
-    inode.set_private_rcu(try_arc(VfatInodeRcu {
-        // SAFETY: the list goes in `inode`'s RCU data, dropped by
-        // `i_callback` just before the inode's memory (`i_data`'s) is
-        // freed, a grace period after the eviction emptied the list
-        // (`evict_inode`), with no buffer added since
-        i_metadata_bhs: unsafe { MappingMetadataBhs::new(inode.i_mapping()) },
-    })?);
-    try_arc(VfatInode {
-        d: crate::sync::spin::Mutex::new(d),
+fn new_vfat_inode_box(d: VfatInodeData) -> ModResult<alloc::boxed::Box<VfatInode>> {
+    try_box(VfatInode {
+        d: SpinLock::try_new(d, 0)?,
         mmu_private: AtomicU64::new(u64::from(d.file_size)),
-        cache: cache::new_cache(d.start_cluster),
+        cache: cache::new_cache(d.start_cluster)?,
     })
 }
 
-/// Run `f` on `inode`'s `VfatInode`
-fn with_vi<R>(inode: &Inode, f: impl FnOnce(&VfatInode) -> R) -> Result<R, KernelError> {
-    let private = inode.get_private().ok_or(KernelError::Io)?;
-    let v = private
-        .as_any()
-        .downcast_ref::<VfatInode>()
-        .ok_or(KernelError::Io)?;
+fn with_vi<R>(inode: Inode, f: impl FnOnce(&VfatInode) -> R) -> Result<R, i32> {
+    // SAFETY: every vfat inode stores `Box<VfatInode>` as its private data.
+    let v = unsafe { inode.data_ref::<VfatInode>() }.ok_or(EIO)?;
     Ok(f(v))
 }
 
-// ============================================================================
-// VFAT Helpers
-// ============================================================================
-
-/// A vfat inode's superblock (Linux inode->i_sb): every one has its
-fn i_sb(inode: &Inode) -> &Arc<SuperBlock> {
-    inode
-        .superblock()
-        .expect("vfat: an inode with no superblock")
+fn i_sb(inode: Inode) -> Sb {
+    inode.sb()
 }
 
-/// `sb`'s VFAT data (Linux MSDOS_SB(sb)), borrowed
-///
 /// # Safety
-/// As [`SuperBlock::fs_info_ref`] (vfat releases the data only by
-/// `kill_fs_info_rcu`): the
-/// caller holds an active reference to `sb`, or works for a live
-/// inode of it, or is its put_super.
-unsafe fn msdos_sb(sb: &SuperBlock) -> &VfatSbData {
-    // SAFETY: the caller's contract
-    unsafe { sb.fs_info_ref::<VfatSbData>() }.expect("vfat: a superblock with no data")
+/// Caller holds an active reference to `sb`, a live inode of `sb`, or `put_super`.
+unsafe fn msdos_sb<'a>(sb: Sb) -> &'a VfatSbData {
+    // SAFETY: caller contract; every vfat superblock attaches `Box<VfatSbData>`.
+    unsafe { sb.data_ref::<VfatSbData>() }.expect("vfat: a superblock with no data")
 }
 
-/// The VFAT data of `inode`'s filesystem (Linux
-/// MSDOS_SB(inode->i_sb)): borrowed with the inode
-fn msdos_sb_of(inode: &Inode) -> &VfatSbData {
-    // SAFETY: `inode` is live (or being evicted) for the borrow and was
-    // not poisoned when it was taken (`i_sb` panics on one): the
-    // shutdown evicts every inode before put_super, and nothing puts one
-    // during it (every inode reference is held under a mount, an active
-    // reference or s_umount: LOCKING.md, Inode cache), so put_super's
-    // release runs only with no inode live or mid-eviction (`evict`
-    // panics on one that overlaps it); with one left on s_inodes it
-    // keeps the data with the superblock's memory, which `inode` keeps
-    // (`kill_fs_info_rcu`), and the shutdown poisons it
+fn msdos_sb_of<'a>(inode: Inode) -> &'a VfatSbData {
+    // SAFETY: `inode` is live (or being evicted), keeping its superblock data alive.
     unsafe { msdos_sb(i_sb(inode)) }
 }
 
 /// The cluster size of `inode`'s filesystem
-fn cluster_size(inode: &Inode) -> u32 {
+fn cluster_size(inode: Inode) -> u32 {
     msdos_sb_of(inode).cluster_size
 }
 
 /// A copy of `inode`'s VFAT data
-fn get_inode_data(inode: &Inode) -> Result<VfatInodeData, KernelError> {
+fn get_inode_data(inode: Inode) -> Result<VfatInodeData, i32> {
     with_vi(inode, |v| *v.d.lock())
 }
 
 /// The file's mmu_private (`VfatInode.mmu_private`), read under i_rwsem
-fn mmu_private(inode: &Inode) -> Result<u64, KernelError> {
+fn mmu_private(inode: Inode) -> Result<u64, i32> {
     with_vi(inode, |v| v.mmu_private.load(Ordering::Relaxed))
 }
 
@@ -963,7 +849,7 @@ struct Chain<F> {
     left: u64,
 }
 
-impl<F: FnMut(u32) -> Result<u32, KernelError>> Chain<F> {
+impl<F: FnMut(u32) -> Result<u32, i32>> Chain<F> {
     fn with(fat: F, max_cluster: u32, cluster_size: u32, start: u32) -> Self {
         Self {
             fat,
@@ -976,10 +862,7 @@ impl<F: FnMut(u32) -> Result<u32, KernelError>> Chain<F> {
 }
 
 /// The chain at `start` of `sb_data`'s FAT
-fn fat_chain(
-    sb_data: &VfatSbData,
-    start: u32,
-) -> Chain<impl FnMut(u32) -> Result<u32, KernelError> + '_> {
+fn fat_chain(sb_data: &VfatSbData, start: u32) -> Chain<impl FnMut(u32) -> Result<u32, i32> + '_> {
     let mut fe = fatent::FatEnt::new();
     Chain::with(
         move |c| fatent::fat_ent_read(sb_data, &mut fe, c),
@@ -989,8 +872,8 @@ fn fat_chain(
     )
 }
 
-impl<F: FnMut(u32) -> Result<u32, KernelError>> Iterator for Chain<F> {
-    type Item = Result<u32, KernelError>;
+impl<F: FnMut(u32) -> Result<u32, i32>> Iterator for Chain<F> {
+    type Item = Result<u32, i32>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(p) = self.prev.take() {
@@ -1005,7 +888,7 @@ impl<F: FnMut(u32) -> Result<u32, KernelError>> Iterator for Chain<F> {
         let c = self.next.take()?;
         // A free (0), reserved, bad or out-of-range entry is corruption
         if !(2..self.max_cluster).contains(&c) || self.left == 0 {
-            return Some(Err(KernelError::Io));
+            return Some(Err(EIO));
         }
         self.left -= 1;
         self.prev = Some(c);
@@ -1015,10 +898,10 @@ impl<F: FnMut(u32) -> Result<u32, KernelError>> Iterator for Chain<F> {
 
 /// The clusters of the chain at `start_cluster` (0: none), a corrupt
 /// chain EIO as `Chain` finds it; the vector grows fallibly
-fn read_cluster_chain(sb_data: &VfatSbData, start_cluster: u32) -> Result<Vec<u32>, KernelError> {
+fn read_cluster_chain(sb_data: &VfatSbData, start_cluster: u32) -> Result<Vec<u32>, i32> {
     let mut chain = Vec::new();
     for c in fat_chain(sb_data, start_cluster) {
-        chain.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+        chain.try_reserve(1).map_err(|_| ENOMEM)?;
         chain.push(c?);
     }
     Ok(chain)
@@ -1037,22 +920,21 @@ fn read_cluster_chain(sb_data: &VfatSbData, start_cluster: u32) -> Result<Vec<u3
 /// (bforget).
 fn fat_zeroed_cluster(
     sb_data: &VfatSbData,
-    dir: &Inode,
+    dir: Inode,
     blknr: u64,
     nr_used: u64,
     mut bhs: fatent::Bhs,
-) -> Result<(), KernelError> {
+) -> ModResult<()> {
     let bs = sb_data.bytes_per_sector as usize;
-    let dirsync = dir.superblock().is_some_and(|sb| sb.dirsync());
+    let dirsync = dir.sb().dirsync();
     let last_blknr = blknr + u64::from(sb_data.sectors_per_cluster);
     let r = (|| {
         for b in blknr + nr_used..last_blknr {
-            let bh = buffer::bdev_getblk(&sb_data.bdev, b, bs)?;
-            // Avoid race with userspace read via bdev (Linux)
-            buffer::lock_buffer(&bh);
+            let bh = sb_data.bdev.getblk(b, sb_data.bytes_per_sector)?;
+            bh.lock();
             bh.write_data(0, &ZEROS[..bs]);
             bh.set_uptodate();
-            buffer::unlock_buffer(&bh);
+            bh.unlock();
             mmb_dirty(dir, &bh);
             bhs.push(bh);
             if bhs.is_full() {
@@ -1117,7 +999,7 @@ impl EntryTimes {
     }
 
     /// An inode's (Linux __fat_write_inode: mtime, atime, i_crtime)
-    fn of_inode(off: i64, inode: &Inode, crtime: Timespec) -> Self {
+    fn of_inode(off: i64, inode: Inode, crtime: Timespec) -> Self {
         let (time, date, _) = fattime::unix2fat(off, inode.mtime());
         let (_, adate, _) = fattime::unix2fat(off, inode.atime());
         let (ctime, cdate, cs) = fattime::unix2fat(off, crtime);
@@ -1144,41 +1026,32 @@ impl EntryTimes {
 
 /// Linux fat_fill_inode's times: mtime and ctime from the entry's time
 /// and date, atime from its access date; the creation time, returned
-fn fill_times(inode: &Inode, off: i64, t: &EntryTimes) -> Timespec {
+fn fill_times(inode: Inode, off: i64, t: &EntryTimes) -> Timespec {
     let m = fattime::fat2unix(off, t.time, t.date, 0);
-    inode.set_mtime(m);
-    inode.set_ctime(m);
-    inode.set_atime(fattime::fat2unix(off, 0, t.adate, 0));
+    let a = fattime::fat2unix(off, 0, t.adate, 0);
+    inode.set_times_raw(Some(a), Some(m), Some(m));
     fattime::fat2unix(off, t.ctime, t.cdate, t.cs)
 }
 
-/// The root (it has no entry; Linux MSDOS_ROOT_INO)
-fn is_root(inode: &Inode) -> bool {
+fn is_root(inode: Inode) -> bool {
     get_inode_data(inode).is_ok_and(|d| d.parent_cluster == 0)
 }
 
-/// Linux fat_truncate_time: atime to the day, mtime to 2 s and ctime
-/// with it, from `now` (else the current time); the root's stay 0
-fn fat_truncate_time(inode: &Inode, now: Option<Timespec>, atime: bool, cmtime: bool) {
+fn fat_truncate_time(inode: Inode, now: Option<Timespec>, atime: bool, cmtime: bool) {
     if is_root(inode) {
         return;
     }
     let off = opts_of(inode).tz();
-    let now = now.unwrap_or_else(|| crate::time::TIMEKEEPER.current_time());
-    if atime {
-        inode.set_atime(fattime::trunc_atime(off, now));
-    }
-    if cmtime {
-        let m = fattime::trunc_2secs(now);
-        inode.set_mtime(m);
-        inode.set_ctime(m);
-    }
+    let now = now.unwrap_or_else(hk_mod::sync::current_time);
+    let a = atime.then(|| fattime::trunc_atime(off, now));
+    let m = cmtime.then(|| fattime::trunc_2secs(now));
+    inode.set_times_raw(a, m, m);
 }
 
 /// The entry's fields `inode` writes (Linux __fat_write_inode: size,
 /// first cluster, times; not the name, so a deleted entry stays deleted)
 /// into the raw entry at `at` in `bh`, under `ipos`
-fn put_inode_entry(bh: &BhRef, at: usize, inode: &Inode, d: &VfatInodeData, sb_data: &VfatSbData) {
+fn put_inode_entry(bh: &Bh, at: usize, inode: Inode, d: &VfatInodeData, sb_data: &VfatSbData) {
     let mut b = [0u8; 32];
     bh.read_data(at, &mut b);
     let ((start, size), times) = inode_entry(inode, d, sb_data);
@@ -1196,9 +1069,9 @@ fn put_inode_entry(bh: &BhRef, at: usize, inode: &Inode, d: &VfatInodeData, sb_d
 /// I_METADATA_WRITEBACK for a data-integrity write to wait for
 /// (`fat_sync_inode_metadata`). The root has no entry but is marked all
 /// the same; an inode with no entry left (unlinked) is neither.
-fn fat_write_inode(inode: &Inode) -> Result<(), KernelError> {
+fn fat_write_inode(inode: Inode) -> ModResult<()> {
     if is_root(inode) {
-        super::pageio::fs_writeback::set_inode_metadata_writeback(inode);
+        set_inode_metadata_writeback(inode);
         return Ok(());
     }
     let sb_data = msdos_sb_of(inode);
@@ -1208,11 +1081,11 @@ fn fat_write_inode(inode: &Inode) -> Result<(), KernelError> {
             return Ok(());
         }
         let Ok((bh, at)) = entry_bh(sb_data, i_pos) else {
-            crate::printkln!(
+            hk_mod::printkln!(
                 "FAT-fs: unable to read inode block for updating (i_pos {})",
                 i_pos
             );
-            return Err(KernelError::Io);
+            return Err(EIO);
         };
         {
             let _l = sb_data.ipos.lock();
@@ -1222,38 +1095,33 @@ fn fat_write_inode(inode: &Inode) -> Result<(), KernelError> {
             }
             put_inode_entry(&bh, at, inode, &d, sb_data);
         }
-        buffer::mark_buffer_dirty(&bh);
+        bh.mark_dirty();
         drop(bh);
-        super::pageio::fs_writeback::set_inode_metadata_writeback(inode);
+        set_inode_metadata_writeback(inode);
         return Ok(());
     }
 }
 
-/// Linux fat_sync_inode_metadata (->sync_inode_metadata): the entry's
-/// block, if cached and uptodate, written and waited for
-/// (sync_dirty_buffer; EIO if it failed), then the inode's other
-/// metadata blocks (mmb_sync of its i_metadata_bhs). The root has no
-/// entry.
-fn fat_sync_inode_metadata(inode: &Inode) -> Result<(), KernelError> {
+fn fat_sync_inode_metadata(inode: Inode) -> ModResult<()> {
     if !is_root(inode) {
         let sb_data = msdos_sb_of(inode);
         let i_pos = get_inode_data(inode)?.i_pos;
         if i_pos != 0 {
             let bs = u64::from(sb_data.bytes_per_sector);
-            let bh = buffer::find_get_block_nonatomic(&sb_data.bdev, i_pos / bs, bs as usize);
-            // The dirty check is sync_dirty_buffer's, against I/O in
-            // flight (Linux)
+            let bh = sb_data
+                .bdev
+                .find_get_block_nonatomic(i_pos / bs, sb_data.bytes_per_sector);
             if let Some(bh) = bh
                 && bh.uptodate()
             {
-                let _ = buffer::sync_dirty_buffer(&bh);
+                let _ = bh.sync_dirty();
                 if bh.write_io_error() {
-                    return Err(KernelError::Io);
+                    return Err(EIO);
                 }
             }
         }
     }
-    with_mmb(inode, buffer::mmb_sync)?
+    inode.mmb_sync()
 }
 
 /// Parsed directory entry with long name support
@@ -1401,7 +1269,7 @@ struct Slot<'a> {
     /// Its bytes as read
     b: &'a [u8; 32],
     /// The block's buffer, pinned while `f` runs
-    bh: &'a BhRef,
+    bh: &'a Bh,
 }
 
 /// Start reading a directory cluster at its first block `phys` unless
@@ -1411,25 +1279,19 @@ fn fat_dir_readahead(sb_data: &VfatSbData, phys: u64) {
     if spc == 1 {
         return;
     }
-    let bs = sb_data.bytes_per_sector as usize;
-    let bh = buffer::find_get_block(&sb_data.bdev, phys, bs);
+    let bs = sb_data.bytes_per_sector;
+    let bh = sb_data.bdev.find_get_block(phys, bs);
     if bh.as_ref().is_none_or(|b| !b.uptodate()) {
         for sec in 0..spc {
-            buffer::breadahead(&sb_data.bdev, phys + sec, bs);
+            sb_data.bdev.breadahead(phys + sec, bs);
         }
     }
 }
 
-/// Linux fat__get_entry's report of a directory block skipped, rate
-/// limited (fat_msg_ratelimit)
 fn dir_bread_failed(phys: u64) {
-    use crate::util::ratelimit::{
-        DEFAULT_RATELIMIT_BURST, DEFAULT_RATELIMIT_INTERVAL, RatelimitState,
-    };
-    static RS: RatelimitState =
-        RatelimitState::new(DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
-    if RS.ratelimit("fat__get_entry") {
-        crate::printkln!("FAT-fs: Directory bread(block {}) failed", phys);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) < 10 {
+        hk_mod::printkln!("FAT-fs: Directory bread(block {}) failed", phys);
     }
 }
 
@@ -1441,8 +1303,8 @@ fn dir_bread_failed(phys: u64) {
 fn dir_walk<B>(
     sb_data: &VfatSbData,
     start: u32,
-    mut f: impl FnMut(&Slot<'_>) -> Result<ControlFlow<B>, KernelError>,
-) -> Result<Option<B>, KernelError> {
+    mut f: impl FnMut(&Slot<'_>) -> Result<ControlFlow<B>, i32>,
+) -> Result<Option<B>, i32> {
     if start == 0 {
         return Ok(None);
     }
@@ -1459,9 +1321,9 @@ fn dir_walk<B>(
             // Linux fat__get_entry: skip a block that failed I/O; no
             // memory is an error (Linux's sb_bread cannot fail for it,
             // __GFP_NOFAIL)
-            let bh = match buffer::bread(&sb_data.bdev, phys, bs) {
+            let bh = match sb_data.bdev.bread(phys, sb_data.bytes_per_sector) {
                 Ok(bh) => bh,
-                Err(KernelError::Io) => {
+                Err(EIO) => {
                     dir_bread_failed(phys);
                     continue;
                 }
@@ -1487,7 +1349,7 @@ fn dir_walk<B>(
 
 /// Directory short entries in the directory at `cluster`, "." and ".."
 /// included (Linux fat_subdirs: its i_nlink)
-fn fat_subdirs(sb_data: &VfatSbData, cluster: u32) -> Result<u32, KernelError> {
+fn fat_subdirs(sb_data: &VfatSbData, cluster: u32) -> Result<u32, i32> {
     let mut n = 0;
     dir_walk(sb_data, cluster, |s| {
         match s.b[0] {
@@ -1539,8 +1401,8 @@ const MAX_SLOTS: usize = MAX_LFN_SLOTS + 1;
 fn read_directory_entries(
     sb_data: &VfatSbData,
     start_cluster: u32,
-) -> Result<Vec<ParsedDirEntry>, KernelError> {
-    let mut entries = crate::util::kmem::KVec::new();
+) -> Result<Vec<ParsedDirEntry>, i32> {
+    let mut entries = KVec::new();
     let mut lfn = Lfn::default();
     // Long-name slots gathered since the last other one
     let mut run = 0;
@@ -1707,9 +1569,13 @@ fn create_lfn_entries(name: &str, short_name: &[u8; 11]) -> Vec<VfatLfnEntry> {
 
         let mut entry = VfatLfnEntry {
             order,
+            name1: [0; 5],
             attr: attr::LONG_NAME,
+            entry_type: 0,
             checksum,
-            ..FromBytes::zeroed()
+            name2: [0; 6],
+            first_cluster: 0,
+            name3: [0; 2],
         };
 
         // The name fields (packed: assigned by value)
@@ -1743,25 +1609,15 @@ fn is_free(b0: u8) -> bool {
     b0 == END_MARKER || b0 == DELETED_MARKER
 }
 
-/// Mark `bh` dirty on `inode`'s metadata list (Linux
-/// mmb_mark_buffer_dirty(bh, &MSDOS_I(inode)->i_metadata_bhs))
-fn mmb_dirty(inode: &Inode, bh: &BhRef) {
-    let r = with_mmb(inode, |m| {
-        // SAFETY: the list is in the inode's RCU data, an `Arc` that
-        // never moves, dropped a grace period after the inode's eviction
-        // emptied it (`VfatInodeRcu`)
-        unsafe { buffer::mmb_mark_buffer_dirty(bh, m) }
-    });
-    if r.is_err() {
-        buffer::mark_buffer_dirty(bh);
+pub(crate) fn mmb_dirty(inode: Inode, bh: &Bh) {
+    if inode.mmb_dirty(bh).is_err() {
+        bh.mark_dirty();
     }
 }
 
-/// The buffer of the device block holding disk offset `off`, read, and
-/// `off`'s offset in it (Linux sb_bread of an entry's block)
-fn entry_bh(sb_data: &VfatSbData, off: u64) -> Result<(BhRef, usize), KernelError> {
+fn entry_bh(sb_data: &VfatSbData, off: u64) -> Result<(Bh, usize), i32> {
     let bs = u64::from(sb_data.bytes_per_sector);
-    let bh = buffer::bread(&sb_data.bdev, off / bs, bs as usize)?;
+    let bh = sb_data.bdev.bread(off / bs, sb_data.bytes_per_sector)?;
     Ok((bh, (off % bs) as usize))
 }
 
@@ -1774,10 +1630,10 @@ fn entry_bh(sb_data: &VfatSbData, off: u64) -> Result<(BhRef, usize), KernelErro
 /// BUGS, vfat gaps).
 fn fat_chain_add(
     sb_data: &VfatSbData,
-    inode: &Inode,
+    inode: Inode,
     new_dclus: u32,
     nr_cluster: u32,
-) -> Result<(), KernelError> {
+) -> ModResult<()> {
     let mut new_fclus = 0;
     match cache::last_cluster(sb_data, inode)? {
         Some((fclus, last)) => {
@@ -1787,10 +1643,10 @@ fn fat_chain_add(
         }
         None => {
             set_start(inode, new_dclus)?;
-            super::pageio::fs_writeback::mark_inode_dirty(inode);
+            mark_inode_dirty(inode);
             // generic_write_sync syncs a regular file later (Linux)
-            if inode.mode().is_dir() && inode.superblock().is_some_and(|sb| sb.dirsync()) {
-                super::pageio::fs_writeback::sync_inode_metadata(inode, true)?;
+            if inode.is_dir() && inode.sb().dirsync() {
+                sync_inode_metadata(inode, true)?;
             }
         }
     }
@@ -1803,7 +1659,7 @@ fn fat_chain_add(
         (!d.is_dir).then_some(had)
     })?;
     if let Some(had) = had.filter(|&h| h != new_fclus) {
-        crate::printkln!("FAT-fs: clusters badly computed ({new_fclus} != {had})");
+        hk_mod::printkln!("FAT-fs: clusters badly computed ({new_fclus} != {had})");
         cache::inval(inode)?;
     }
     Ok(())
@@ -1817,9 +1673,9 @@ fn fat_chain_add(
 /// many, and the slots' disk offsets.
 fn fat_add_new_entries(
     sb_data: &VfatSbData,
-    dir: &Inode,
+    dir: Inode,
     slots: &[[u8; 32]],
-) -> Result<(u32, u32, Vec<u64>), KernelError> {
+) -> Result<(u32, u32, Vec<u64>), i32> {
     let bs = sb_data.bytes_per_sector as usize;
     let cs = sb_data.cluster_size as usize;
     let spc = u64::from(sb_data.sectors_per_cluster);
@@ -1827,8 +1683,7 @@ fn fat_add_new_entries(
     let nr_cluster = size.div_ceil(cs);
     assert!(nr_cluster <= 2);
     let mut offs: Vec<u64> = Vec::new();
-    offs.try_reserve(slots.len())
-        .map_err(|_| KernelError::OutOfMemory)?;
+    offs.try_reserve(slots.len()).map_err(|_| ENOMEM)?;
     let mut bhs = fatent::Bhs::new();
     let mut cluster = [0u32; 2];
     fat_alloc_clusters(sb_data, dir, &mut cluster[..nr_cluster])?;
@@ -1840,7 +1695,7 @@ fn fat_add_new_entries(
     'fill: for &c in &cluster[..nr_cluster] {
         start_blknr = cluster_to_offset(sb_data, c) / bs as u64;
         for blknr in start_blknr..start_blknr + spc {
-            let bh = match buffer::bdev_getblk(&sb_data.bdev, blknr, bs) {
+            let bh = match sb_data.bdev.getblk(blknr, sb_data.bytes_per_sector) {
                 Ok(bh) => bh,
                 Err(e) => {
                     bhs.forget();
@@ -1849,14 +1704,13 @@ fn fat_add_new_entries(
                 }
             };
             copy = size.min(bs);
-            // Avoid race with userspace read via bdev (Linux)
-            buffer::lock_buffer(&bh);
+            bh.lock();
             for k in 0..copy / 32 {
                 bh.write_data(k * 32, &slots[next + k]);
                 offs.push(blknr * bs as u64 + k as u64 * 32);
             }
             bh.set_uptodate();
-            buffer::unlock_buffer(&bh);
+            bh.unlock();
             mmb_dirty(dir, &bh);
             next += copy / 32;
             size -= copy;
@@ -1887,18 +1741,17 @@ fn fat_add_new_entries(
 /// clusters (`fat_add_new_entries`), linked to the directory after.
 /// A failure takes back the slots written. The slots' disk offsets.
 fn fat_add_entries(
-    sb: &SuperBlock,
+    sb: Sb,
     sb_data: &VfatSbData,
-    dir: &Inode,
+    dir: Inode,
     slots: &[[u8; 32]],
-) -> Result<Vec<u64>, KernelError> {
+) -> Result<Vec<u64>, i32> {
     let nr_slots = slots.len();
     let dirsync = sb.dirsync();
     let bs = u64::from(sb_data.bytes_per_sector);
     let start = get_inode_data(dir)?.start_cluster;
     let mut run: Vec<u64> = Vec::new();
-    run.try_reserve(MAX_SLOTS)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    run.try_reserve(MAX_SLOTS).map_err(|_| ENOMEM)?;
     // 32 * MAX_SLOTS bytes span three 512-byte blocks at most (Linux
     // bhs[3])
     let mut bhs = fatent::Bhs::new();
@@ -1907,7 +1760,7 @@ fn fat_add_entries(
     let found = dir_walk(sb_data, start, |s| {
         // Check the maximum size of directory
         if (s.idx + 1) * 32 >= FAT_MAX_DIR_SIZE {
-            return Err(KernelError::NoSpace);
+            return Err(ENOSPC);
         }
         if is_free(s.b[0]) {
             if s.b[0] == END_MARKER {
@@ -1921,7 +1774,7 @@ fn fat_add_entries(
         } else {
             // "allocated dir entry found after end-of-directory marker"
             if saw_eod {
-                return Err(KernelError::Io);
+                return Err(EIO);
             }
             run.clear();
             bhs.clear();
@@ -1930,7 +1783,7 @@ fn fat_add_entries(
     })?;
     if found.is_none() && start == 0 {
         // "Corrupted directory"
-        return Err(KernelError::Io);
+        return Err(EIO);
     }
     let free_slots = run.len();
     let rest = nr_slots - free_slots;
@@ -1961,7 +1814,7 @@ fn fat_add_entries(
             fill(long_bhs..bhs.len());
             mmb_dirty(dir, short_bh);
             if dirsync {
-                err = buffer::sync_dirty_buffer(short_bh);
+                err = short_bh.sync_dirty();
             }
         }
         bhs.clear();
@@ -1984,8 +1837,7 @@ fn fat_add_entries(
             });
         match added {
             Ok(offs) => {
-                run.try_reserve(offs.len())
-                    .map_err(|_| KernelError::OutOfMemory)?;
+                run.try_reserve(offs.len()).map_err(|_| ENOMEM)?;
                 run.extend(offs);
             }
             Err(e) => {
@@ -2013,16 +1865,11 @@ fn entry_set_extent(b: &mut [u8; 32], start: u32, size: u32) {
 /// its long-name ones first (Linux fat_remove_entries walks back from
 /// the short entry): in the short entry's cluster, below it, unless
 /// they begin in an earlier one
-fn entry_slots(
-    sb_data: &VfatSbData,
-    parent: u32,
-    e: &ParsedDirEntry,
-) -> Result<Vec<u64>, KernelError> {
+fn entry_slots(sb_data: &VfatSbData, parent: u32, e: &ParsedDirEntry) -> Result<Vec<u64>, i32> {
     let n = u64::from(e.nr_slots.max(1));
     let first = e.slot + 1 - n;
     let mut offs = Vec::new();
-    offs.try_reserve(n as usize)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    offs.try_reserve(n as usize).map_err(|_| ENOMEM)?;
     let per = u64::from(sb_data.cluster_size) / 32;
     if first / per == e.slot / per {
         offs.extend((0..n).rev().map(|k| e.i_pos - k * 32));
@@ -2034,7 +1881,7 @@ fn entry_slots(
         let c = usize::try_from(idx / per)
             .ok()
             .and_then(|i| chain.get(i))
-            .ok_or(KernelError::Io)?;
+            .ok_or(EIO)?;
         offs.push(cluster_to_offset(sb_data, *c) + idx % per * 32);
     }
     Ok(offs)
@@ -2044,12 +1891,7 @@ fn entry_slots(
 /// a block at a time (Linux __fat_remove_entries): each block dirty on
 /// `dir`'s metadata list, synced on a dirsync mount; stops at the first
 /// error
-fn fat_remove_slots(
-    sb: &SuperBlock,
-    sb_data: &VfatSbData,
-    dir: &Inode,
-    offs: &[u64],
-) -> Result<(), KernelError> {
+fn fat_remove_slots(sb: Sb, sb_data: &VfatSbData, dir: Inode, offs: &[u64]) -> ModResult<()> {
     let bs = u64::from(sb_data.bytes_per_sector);
     let mut rest = offs;
     while let Some(&first) = rest.first() {
@@ -2060,7 +1902,7 @@ fn fat_remove_slots(
         }
         mmb_dirty(dir, &bh);
         if sb.dirsync() {
-            buffer::sync_dirty_buffer(&bh)?;
+            bh.sync_dirty()?;
         }
         rest = &rest[n..];
     }
@@ -2068,20 +1910,10 @@ fn fat_remove_slots(
 }
 
 /// Remove an entry of `dir` whose slots are at `offs` (Linux
-/// fat_remove_entries): first the short entry and the long-name slots
-/// before it in its block, so the entry is gone (synced on a dirsync
-/// mount, an error returned before anything else changes); the
-/// directory's version; then the long-name slots in earlier blocks (a
-/// failure there only reported); then the directory's end of change,
-/// atime too (`dir_update`)
-fn fat_remove_entries(
-    dir: &Inode,
-    sb: &SuperBlock,
-    sb_data: &VfatSbData,
-    offs: &[u64],
-) -> Result<(), KernelError> {
+/// fat_remove_entries)
+fn fat_remove_entries(dir: Inode, sb: Sb, sb_data: &VfatSbData, offs: &[u64]) -> ModResult<()> {
     let bs = u64::from(sb_data.bytes_per_sector);
-    let short = *offs.last().ok_or(KernelError::Io)?;
+    let short = *offs.last().ok_or(EIO)?;
     let k = offs.len()
         - offs
             .iter()
@@ -2094,12 +1926,12 @@ fn fat_remove_entries(
     }
     mmb_dirty(dir, &bh);
     if sb.dirsync() {
-        buffer::sync_dirty_buffer(&bh)?;
+        bh.sync_dirty()?;
     }
     drop(bh);
     dir.inc_iversion();
     if k > 0 && fat_remove_slots(sb, sb_data, dir, &offs[..k]).is_err() {
-        crate::printkln!("FAT-fs: Couldn't remove the long name slots");
+        hk_mod::printkln!("FAT-fs: Couldn't remove the long name slots");
     }
     dir_update(dir, sb, None, true);
     Ok(())
@@ -2117,19 +1949,18 @@ fn fat_remove_entries(
 /// again on failure
 fn fat_alloc_new_dir(
     sb_data: &VfatSbData,
-    dir: &Inode,
+    dir: Inode,
     parent_cluster: u32,
     et: &EntryTimes,
-) -> Result<u32, KernelError> {
+) -> Result<u32, i32> {
     let bs = sb_data.bytes_per_sector as usize;
     let mut c = [0u32];
     fat_alloc_clusters(sb_data, dir, &mut c)?;
     let c = c[0];
     let blknr = cluster_to_offset(sb_data, c) / bs as u64;
     let fill = || {
-        let bh = buffer::bdev_getblk(&sb_data.bdev, blknr, bs)?;
-        // Avoid race with userspace read via bdev (Linux)
-        buffer::lock_buffer(&bh);
+        let bh = sb_data.bdev.getblk(blknr, sb_data.bytes_per_sector)?;
+        bh.lock();
         let up = logstart(sb_data, parent_cluster);
         for (i, (name, start)) in [(b".          ", c), (b"..         ", up)]
             .into_iter()
@@ -2144,7 +1975,7 @@ fn fat_alloc_new_dir(
         }
         bh.write_data(64, &ZEROS[..bs - 64]);
         bh.set_uptodate();
-        buffer::unlock_buffer(&bh);
+        bh.unlock();
         mmb_dirty(dir, &bh);
         let mut bhs = fatent::Bhs::new();
         bhs.push(bh);
@@ -2158,604 +1989,500 @@ fn fat_alloc_new_dir(
 }
 
 /// VFAT inode operations
-pub struct VfatInodeOps;
-
-impl InodeOps for VfatInodeOps {
-    /// Linux vfat_lookup: a missing name is a negative dentry stamped
-    /// with the directory's version (vfat_d_version_set, under the
-    /// directory's i_rwsem: no entry changes meanwhile)
-    fn lookup_neg(&self, dir: &Inode, name: &[u8]) -> Result<super::inode::Found, KernelError> {
-        let version = dir.iversion();
-        match self.lookup(dir, name) {
-            Ok(i) => Ok(super::inode::Found {
-                inode: Some(i),
-                d_time: 0,
-            }),
-            Err(KernelError::NotFound) => Ok(super::inode::Found {
-                inode: None,
-                d_time: version,
-            }),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
-        let name = &user_name(dir, name, KernelError::NotFound)?;
-        let sb = i_sb(dir);
-        let sb_data = msdos_sb_of(dir);
-        let inode_data = get_inode_data(dir)?;
-
-        if !inode_data.is_dir {
-            return Err(KernelError::NotDirectory);
-        }
-
-        // Read directory entries
-        let entries = read_directory_entries(sb_data, inode_data.start_cluster)?;
-
-        // Find matching entry (case-insensitive for FAT)
-        for entry in entries {
-            if entry.name.eq_ignore_ascii_case(name) {
-                return vfat_iget((sb, sb_data), &entry, inode_data.start_cluster);
-            }
-        }
-
-        Err(KernelError::NotFound)
-    }
-
-    /// Shared mappings map the page cache (Linux fat_file_mmap)
-    fn maps_cache(&self) -> bool {
-        true
-    }
-
-    /// Linux fat_update_time: the times truncated to FAT's
-    /// (fat_truncate_time), the inode marked dirty for times only
-    /// (__mark_inode_dirty(inode_time_dirty_flag): I_DIRTY_SYNC, there
-    /// being no lazytime; fdatasync skips it); nothing for the root
-    fn update_time(&self, inode: &Inode, what: TimeUpdate, _now: Timespec) {
-        if is_root(inode) {
-            return;
-        }
-        let atime = what == TimeUpdate::Atime;
-        fat_truncate_time(inode, None, atime, !atime);
-        super::pageio::fs_writeback::mark_inode_dirty_sync(inode);
-    }
-
-    /// Linux fat_setattr's end: atime to the day, mtime to 2 s with
-    /// ctime the same; a ctime alone is dropped (ctime and mtime share
-    /// the entry's field); then mark_inode_dirty
-    fn setattr(
-        &self,
-        inode: &Inode,
-        atime: Option<Timespec>,
-        mtime: Option<Timespec>,
-        _ctime: Option<Timespec>,
-    ) {
-        if let Some(t) = atime {
-            fat_truncate_time(inode, Some(t), true, false);
-        }
-        if let Some(t) = mtime {
-            fat_truncate_time(inode, Some(t), false, true);
-        }
-        super::pageio::fs_writeback::mark_inode_dirty(inode);
-    }
-
-    /// The preferred I/O size is the cluster size (Linux fat_getattr)
-    fn getattr(&self, inode: &Inode) -> super::inode::InodeAttr {
-        let mut a = super::inode::generic_fillattr(inode);
-        let cs = cluster_size(inode);
-        a.blksize = cs;
-        // A file's blocks are its clusters (Linux i_blocks)
-        if a.mode.is_file()
-            && let Ok(d) = get_inode_data(inode)
-        {
-            a.blocks = u64::from(d.clusters) * u64::from(cs) / 512;
-        }
-        a
-    }
-
-    /// Linux fat_evict_inode: an unlinked file's clusters are freed with
-    /// its inode, at once (fat_truncate_blocks(inode, 0); the last
-    /// reference goes where sleeping is allowed, as Linux iput); a linked
-    /// one's metadata buffers are written first (mmb_sync) and its
-    /// fallocated clusters past mmu_private freed (fat_free_eofblocks);
-    /// then its list is emptied (mmb_invalidate)
-    fn evict_inode(&self, inode: &Inode) {
-        if inode.get_nlink() == 0 {
-            if let Ok(d) = get_inode_data(inode)
-                && d.start_cluster != 0
-            {
-                let _ = fat_free_clusters(msdos_sb_of(inode), inode, d.start_cluster);
-            }
-        } else {
-            let _ = with_mmb(inode, buffer::mmb_sync);
-            fat_free_eofblocks(inode);
-        }
-        let _ = with_mmb(inode, buffer::mmb_invalidate);
-    }
-
-    fn create(&self, dir: &Inode, name: &[u8], mode: InodeMode) -> Result<InodeRef, KernelError> {
-        let name = &new_name(dir, name)?;
-        let _ = mode; // FAT doesn't support Unix permissions
-        let sb = i_sb(dir);
-        let sb_data = msdos_sb_of(dir);
-        let dir_inode_data = get_inode_data(dir)?;
-
-        if !dir_inode_data.is_dir {
-            return Err(KernelError::NotDirectory);
-        }
-
-        // Check if file already exists
-        let entries = read_directory_entries(sb_data, dir_inode_data.start_cluster)?;
-        for entry in &entries {
-            if entry.name.eq_ignore_ascii_case(name) {
-                return Err(KernelError::AlreadyExists);
-            }
-        }
-
-        // Create the file (no cluster allocation for empty file)
-        let start_cluster = 0u32;
-        let file_size = 0u32;
-        let parent_cluster = dir_inode_data.start_cluster;
-
-        // Linux vfat_create: the entry's times all now (vfat_add_entry)
-        let ts = crate::time::TIMEKEEPER.current_time();
-        let et = EntryTimes::at(sb_data.opts.tz(), ts);
-        let e = NewEntry {
-            name,
-            attr: attr::ARCHIVE,
-            extent: (start_cluster, file_size),
-            ts,
-        };
-        let (short_name, offs) = vfat_add_entry(dir, sb, sb_data, &entries, &e)?;
-        let i_pos = *offs.last().ok_or(KernelError::Io)?;
-        // Linux vfat_create: inode_inc_iversion(dir) right after
-        // vfat_add_entry, before anything that can fail: a negative
-        // dentry of the name is stale from here on
-        dir.inc_iversion();
-
-        // Create and return the new inode
-        let ino = sb.alloc_ino();
-        let inode = Inode::alloc(Inode::new(
-            ino,
-            sb_data.opts.file_mode(),
-            sb_data.opts.uid,
-            sb_data.opts.gid,
-            0, // Empty file
-            Timespec::ZERO,
-            Some(sb),
-            &VFAT_INODE_OPS,
-        ))?;
-        inode.i_mapping().set_aops(&VFAT_FILE_AOPS, Some(&inode));
-        inode.inc_iversion();
-
-        let crtime = fill_times(&inode, sb_data.opts.tz(), &et);
-        inode.set_private(new_private(
-            &inode,
-            VfatInodeData {
-                start_cluster,
-                file_size,
-                is_dir: false,
-                parent_cluster,
-                short_name,
-                clusters: 0,
-                crtime,
-                i_pos,
-            },
-        )?);
-        icache::insert_inode_hash(&inode, ikey(parent_cluster, &short_name));
-        Ok(inode)
-    }
-
-    fn mkdir(&self, dir: &Inode, name: &[u8], mode: InodeMode) -> Result<InodeRef, KernelError> {
-        let name = &new_name(dir, name)?;
-        let _ = mode; // FAT doesn't support Unix permissions
-        let sb = i_sb(dir);
-        let sb_data = msdos_sb_of(dir);
-        let dir_inode_data = get_inode_data(dir)?;
-
-        if !dir_inode_data.is_dir {
-            return Err(KernelError::NotDirectory);
-        }
-
-        // Check if directory already exists
-        let entries = read_directory_entries(sb_data, dir_inode_data.start_cluster)?;
-        for entry in &entries {
-            if entry.name.eq_ignore_ascii_case(name) {
-                return Err(KernelError::AlreadyExists);
-            }
-        }
-
-        // Linux vfat_mkdir: the new entries' times all now
-        let ts = crate::time::TIMEKEEPER.current_time();
-        let et = EntryTimes::at(sb_data.opts.tz(), ts);
-        let parent_cluster = dir_inode_data.start_cluster;
-        let new_cluster = fat_alloc_new_dir(sb_data, dir, parent_cluster, &et)?;
-        let e = NewEntry {
-            name,
-            attr: attr::DIRECTORY,
-            // Directories have size 0 in FAT
-            extent: (new_cluster, 0),
-            ts,
-        };
-        let (short_name, offs) = match vfat_add_entry(dir, sb, sb_data, &entries, &e) {
-            Ok(m) => m,
-            Err(e) => {
-                // Linux vfat_mkdir: out_free
-                let _ = fat_free_clusters(sb_data, dir, new_cluster);
-                return Err(e);
-            }
-        };
-        let i_pos = *offs.last().ok_or(KernelError::Io)?;
-        // Linux vfat_mkdir: inode_inc_iversion(dir) right after
-        // vfat_add_entry, before anything that can fail
-        dir.inc_iversion();
-        dir.inc_nlink();
-
-        // Create and return the new inode
-        let ino = sb.alloc_ino();
-        let inode = Inode::alloc(Inode::new(
-            ino,
-            sb_data.opts.dir_mode(),
-            sb_data.opts.uid,
-            sb_data.opts.gid,
-            0,
-            Timespec::ZERO,
-            Some(sb),
-            &VFAT_INODE_OPS,
-        ))?;
-        inode.i_mapping().set_aops(&VFAT_FILE_AOPS, Some(&inode));
-        inode.inc_iversion();
-        // Linux vfat_mkdir: set_nlink(inode, 2)
-        inode.nlink.store(2, core::sync::atomic::Ordering::Relaxed);
-
-        let crtime = fill_times(&inode, sb_data.opts.tz(), &et);
-        inode.set_private(new_private(
-            &inode,
-            VfatInodeData {
-                start_cluster: new_cluster,
-                file_size: 0,
-                is_dir: true,
-                parent_cluster,
-                short_name,
-                clusters: 0,
-                crtime,
-                i_pos,
-            },
-        )?);
-        icache::insert_inode_hash(&inode, ikey(parent_cluster, &short_name));
-        Ok(inode)
-    }
-
-    fn unlink(&self, dir: &Inode, name: &[u8], d: &Dentry) -> Result<(), KernelError> {
-        let name = &user_name(dir, name, KernelError::NotFound)?;
-        let sb = i_sb(dir);
-        let sb_data = msdos_sb_of(dir);
-        let dir_inode_data = get_inode_data(dir)?;
-
-        if !dir_inode_data.is_dir {
-            return Err(KernelError::NotDirectory);
-        }
-
-        // Find the entry to ensure it exists and is a file
-        let entries = read_directory_entries(sb_data, dir_inode_data.start_cluster)?;
-        let entry = entries
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(name))
-            .ok_or(KernelError::NotFound)?;
-
-        if entry.is_dir() {
-            return Err(KernelError::IsDirectory);
-        }
-
-        // Delete the directory entry; its clusters go now, or with the
-        // last reference to its inode (Linux vfat_unlink:
-        // fat_remove_entries, then fat_detach; fat_evict_inode)
-        unlink_entry(dir, sb, sb_data, dir_inode_data.start_cluster, entry)?;
-        // vfat_unlink: the victim's atime, mtime and ctime now, in
-        // memory only
-        if let Some(i) = d.get_inode() {
-            fat_truncate_time(&i, None, true, true);
-        }
-        // The dentry the VFS makes negative next is valid at this
-        // version (Linux vfat_d_version_set(dentry,
-        // inode_query_iversion(dir)))
-        d.set_d_time(dir.iversion());
-        Ok(())
-    }
-
-    fn rmdir(&self, dir: &Inode, name: &[u8], d: &Dentry) -> Result<(), KernelError> {
-        let name = &user_name(dir, name, KernelError::NotFound)?;
-        let sb = i_sb(dir);
-        let sb_data = msdos_sb_of(dir);
-        let dir_inode_data = get_inode_data(dir)?;
-
-        if !dir_inode_data.is_dir {
-            return Err(KernelError::NotDirectory);
-        }
-
-        // Find the entry to ensure it exists and is a directory
-        let entries = read_directory_entries(sb_data, dir_inode_data.start_cluster)?;
-        let entry = entries
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(name))
-            .ok_or(KernelError::NotFound)?;
-
-        if !entry.is_dir() {
-            return Err(KernelError::NotDirectory);
-        }
-
-        // Check if directory is empty (only . and .. allowed)
-        let child_entries = read_directory_entries(sb_data, entry.start_cluster)?;
-        for child in &child_entries {
-            if child.name != "." && child.name != ".." {
-                return Err(KernelError::DirectoryNotEmpty);
-            }
-        }
-
-        // Delete the directory entry (clusters as for unlink)
-        unlink_entry(dir, sb, sb_data, dir_inode_data.start_cluster, entry)?;
-        // Linux vfat_rmdir: the parent loses the ".." link
-        if dir.get_nlink() >= 3 {
-            dir.dec_nlink();
-        } else {
-            crate::printkln!(
-                "FAT-fs: parent dir link count too low ({})",
-                dir.get_nlink()
-            );
-        }
-        // vfat_rmdir: the victim's atime, mtime and ctime now, in
-        // memory only
-        if let Some(i) = d.get_inode() {
-            fat_truncate_time(&i, None, true, true);
-        }
-        // The dentry the VFS makes negative next is valid at this
-        // version (Linux vfat_d_version_set(dentry,
-        // inode_query_iversion(dir)))
-        d.set_d_time(dir.iversion());
-        Ok(())
-    }
-
-    /// Linux fat_setattr(ATTR_SIZE): direct I/O in flight waited for
-    /// (inode_dio_wait); growing is fat_cont_expand; otherwise the rest
-    /// of the new last block is zeroed (fat_block_truncate_page), the
-    /// pages past the end dropped (truncate_setsize, mappings included)
-    /// and then the clusters past it freed, fallocated ones too
-    /// (fat_truncate_blocks). The VFS holds i_rwsem.
-    fn truncate(&self, inode: &InodeRef, length: u64) -> Result<(), KernelError> {
-        let d = get_inode_data(inode)?;
-        if d.is_dir {
-            return Err(KernelError::IsDirectory);
-        }
-        if length > u64::from(u32::MAX) {
-            return Err(KernelError::FileTooLarge);
-        }
-        // Direct I/O in flight (a read past its lock) is done before the
-        // size or the chain changes (Linux fat_setattr)
-        inode.inode_dio_wait();
-        let old = inode.get_size();
-        if length > old {
-            return fat_cont_expand(inode, length);
-        }
-        aops::fat_block_truncate_page(inode, length)?;
-        filemap::truncate_setsize(inode, length);
-        fat_truncate_blocks(inode, length)?;
-        with_vi(inode, |v| v.d.lock().file_size = length as u32)?;
-        // Linux fat_setattr: mark_inode_dirty
-        super::pageio::fs_writeback::mark_inode_dirty(inode);
-        Ok(())
-    }
-
-    /// As Linux fat_fallocate: KEEP_SIZE allocates the clusters up to the
-    /// end that the file lacks (fat_add_cluster, not zeroed: past
-    /// mmu_private), plain mode is an expanding truncate
-    /// (fat_cont_expand); nothing else
-    fn fallocate(
-        &self,
-        inode: &InodeRef,
-        mode: i32,
-        offset: u64,
-        len: u64,
-    ) -> Result<(), KernelError> {
-        use super::misc::falloc_mode::FALLOC_FL_KEEP_SIZE;
-        if mode & !FALLOC_FL_KEEP_SIZE != 0 || !inode.mode().is_file() {
-            return Err(KernelError::OperationNotSupported);
-        }
-        let end = offset + len;
-        if end > u64::from(u32::MAX) {
-            return Err(KernelError::FileTooLarge);
-        }
-        if mode & FALLOC_FL_KEEP_SIZE != 0 {
-            let sbi = msdos_sb_of(inode);
-            let cs = u64::from(sbi.cluster_size);
-            let ondisksize = u64::from(get_inode_data(inode)?.clusters) * cs;
-            for _ in 0..end.saturating_sub(ondisksize).div_ceil(cs) {
-                aops::fat_add_cluster(sbi, inode)?;
-            }
-            return Ok(());
-        }
-        if end <= inode.get_size() {
-            return Ok(());
-        }
-        // This is just an expanding truncate (Linux)
-        fat_cont_expand(inode, end)
-    }
-
-    fn rename(
-        &self,
-        old_dir: &Inode,
-        old_name: &[u8],
-        new_dir: &InodeRef,
-        new_name: &[u8],
-        flags: u32,
-    ) -> Result<(), KernelError> {
-        let old_name = &user_name(old_dir, old_name, KernelError::NotFound)?;
-        let new_name = &self::new_name(new_dir, new_name)?;
-        // The VFS has checked RENAME_NOREPLACE; RENAME_EXCHANGE (Linux
-        // vfat_rename_exchange) is not supported yet, whiteouts never
-        if flags & !super::link::RENAME_NOREPLACE != 0 {
-            return Err(KernelError::InvalidArgument);
-        }
-
-        let sb = i_sb(old_dir);
-        let sb_data = msdos_sb_of(old_dir);
-        let (od, nd) = (get_inode_data(old_dir)?, get_inode_data(new_dir)?);
-        let (op, np) = (od.start_cluster, nd.start_cluster);
-
-        // Linux vfat_rename: ts = current_time(old_dir)
-        let ts = crate::time::TIMEKEEPER.current_time();
-        // vfat_find(old_dir): the source's entry
-        let old_entries = read_directory_entries(sb_data, op)?;
-        let old_entry = old_entries
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(old_name))
-            .ok_or(KernelError::NotFound)?
-            .clone();
-        // The moved object's inode (Linux d_inode(old_dentry): the VFS
-        // holds it, so this finds it cached)
-        let old_inode = vfat_iget((sb, sb_data), &old_entry, op)?;
-        let old_ipos = old_entry.i_pos;
-        // A directory moved to another one: its ".." entry
-        // (vfat_get_dotdot_de)
-        let is_dir = old_entry.is_dir();
-        let dotdot = if op != np && is_dir {
-            Some(fat_get_dotdot_entry(sb_data, old_entry.start_cluster)?)
-        } else {
-            None
-        };
-
-        // The target's slot is reused (fat_detach of its inode), else a
-        // new entry is added (vfat_add_entry, no cluster yet)
-        let new_entries = read_directory_entries(sb_data, np)?;
-        let existing = new_entries
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(new_name));
-        let mut new_inode = None;
-        // The slots an added entry took
-        let mut added = Vec::new();
-        let (new_short, new_ipos) = match existing {
-            Some(t) => {
-                // A file over a directory or the reverse never gets here:
-                // the VFS refused it (may_delete: EISDIR / ENOTDIR)
-                if is_dir {
-                    dir_empty(sb_data, t.start_cluster)?;
-                }
-                new_inode = cached(sb, np, &t.short_name);
-                // Linux fat_detach(new_inode), before the slot is reused
-                if let Some(i) = &new_inode {
-                    fat_detach(i, sb_data);
-                }
-                (t.short_name, t.i_pos)
-            }
-            None => {
-                let a = if is_dir {
-                    attr::DIRECTORY
-                } else {
-                    attr::ARCHIVE
-                };
-                let e = NewEntry {
-                    name: new_name,
-                    attr: a,
-                    extent: (0, 0),
-                    ts,
-                };
-                let made = vfat_add_entry(new_dir, sb, sb_data, &new_entries, &e)?;
-                added = made.1;
-                (made.0, *added.last().ok_or(KernelError::Io)?)
-            }
-        };
-        new_dir.inc_iversion();
-
-        // fat_detach + fat_attach: the moved object's inode at the new
-        // entry, then written there (vfat_sync_ipos)
-        // From here every failure is undone (Linux error_inode)
-        let unwind = Unwind {
-            sb,
-            sb_data,
-            dir: new_dir,
-            new_dir: np,
-            added: &added,
-            old: (&old_inode, op, old_entry.short_name, old_ipos),
-            target: existing.map(|t| (&new_inode, t)),
-            new_ipos,
-        };
-        // The inode's own extent and times (Linux __fat_write_inode
-        // after fat_attach)
-        let sync_ipos = || {
-            attach(&old_inode, sb_data, np, new_short, new_ipos)?;
-            let (ext, times) = inode_entry(&old_inode, &get_inode_data(&old_inode)?, sb_data);
-            write_entry(sb_data, new_ipos, old_entry.attr, ext, &times)?;
-            // vfat_sync_ipos: mark_inode_dirty, on a dirsync mount
-            // sync_inode_metadata at once
-            super::pageio::fs_writeback::mark_inode_dirty(&old_inode);
-            if sb.dirsync() {
-                super::pageio::fs_writeback::sync_inode_metadata(&old_inode, true)?;
-            }
-            Ok(())
-        };
-        if let Err(e) = sync_ipos() {
-            unwind.inode(None);
-            return Err(e);
-        }
-        if let Some(off) = dotdot {
-            // vfat_update_dotdot_de: the parent is new_dir now, synced
-            // at once on a dirsync mount
-            if let Err(e) = vfat_update_dotdot_de(sb, sb_data, np, &old_inode, off) {
-                unwind.dotdot(dotdot, op);
-                return Err(e);
-            }
-            old_dir.dec_nlink();
-            if existing.is_none() {
-                new_dir.inc_nlink();
-            }
-        }
-        // fat_remove_entries(old_dir), then vfat_update_dir_metadata
-        let removed = entry_slots(sb_data, op, &old_entry)
-            .and_then(|offs| fat_remove_entries(old_dir, sb, sb_data, &offs));
-        if let Err(e) = removed {
-            unwind.dotdot(dotdot, op);
-            return Err(e);
-        }
-        vfat_update_dir_metadata(old_dir, sb, ts);
-
-        // The replaced object loses its name (drop_nlink): its clusters
-        // go with its inode, or now if none is cached
-        if let Some(t) = existing {
-            match &new_inode {
-                Some(i) => i.nlink.store(0, core::sync::atomic::Ordering::Release),
-                None if t.start_cluster != 0 => {
-                    fat_free_clusters(sb_data, new_dir, t.start_cluster)?
-                }
-                None => {}
-            }
-        }
-        Ok(())
+fn vfat_lookup_neg(dir: Inode, name: &[u8]) -> Result<HkFound, i32> {
+    let version = dir.iversion();
+    match vfat_lookup(dir, name) {
+        Ok(i) => Ok(HkFound {
+            inode: i.into_raw(),
+            d_time: 0,
+        }),
+        Err(ENOENT) => Ok(HkFound {
+            inode: core::ptr::null_mut(),
+            d_time: version,
+        }),
+        Err(e) => Err(e),
     }
 }
 
-/// Point `inode` at the entry `short` of the directory at `parent`
-/// (Linux fat_detach + fat_attach): its data and its inode-cache key
+fn vfat_lookup(dir: Inode, name: &[u8]) -> Result<OwnedInode, i32> {
+    let name = &user_name(dir, name, ENOENT)?;
+    let sb = i_sb(dir);
+    let sb_data = msdos_sb_of(dir);
+    let inode_data = get_inode_data(dir)?;
+
+    if !inode_data.is_dir {
+        return Err(ENOTDIR);
+    }
+
+    let entries = read_directory_entries(sb_data, inode_data.start_cluster)?;
+    for entry in entries {
+        if entry.name.eq_ignore_ascii_case(name) {
+            return vfat_iget((sb, sb_data), &entry, inode_data.start_cluster);
+        }
+    }
+    Err(ENOENT)
+}
+
+fn vfat_update_time(inode: Inode, what: u32, _now: Timespec) {
+    if is_root(inode) {
+        return;
+    }
+    let atime = what == HK_TIME_ATIME;
+    fat_truncate_time(inode, None, atime, !atime);
+    mark_inode_dirty_sync(inode);
+}
+
+fn vfat_setattr(
+    inode: Inode,
+    atime: Option<Timespec>,
+    mtime: Option<Timespec>,
+    _ctime: Option<Timespec>,
+) {
+    if let Some(t) = atime {
+        fat_truncate_time(inode, Some(t), true, false);
+    }
+    if let Some(t) = mtime {
+        fat_truncate_time(inode, Some(t), false, true);
+    }
+    mark_inode_dirty(inode);
+}
+
+fn vfat_getattr(inode: Inode) -> HkInodeAttr {
+    let cs = cluster_size(inode);
+    let mut out = HkInodeAttr {
+        valid_mask: HK_ATTR_BLKSIZE,
+        _pad: 0,
+        blocks: 0,
+        blksize: cs,
+        _pad2: 0,
+    };
+    if inode.is_file()
+        && let Ok(d) = get_inode_data(inode)
+    {
+        out.blocks = u64::from(d.clusters) * u64::from(cs) / 512;
+        out.valid_mask |= HK_ATTR_BLOCKS;
+    }
+    out
+}
+
+fn vfat_evict_inode(inode: Inode) {
+    if inode.nlink() == 0 {
+        if let Ok(d) = get_inode_data(inode)
+            && d.start_cluster != 0
+        {
+            let _ = fat_free_clusters(msdos_sb_of(inode), inode, d.start_cluster);
+        }
+    } else {
+        let _ = inode.mmb_sync();
+        fat_free_eofblocks(inode);
+    }
+    inode.mmb_invalidate();
+}
+
+fn vfat_create(dir: Inode, name: &[u8], _mode: u16) -> Result<OwnedInode, i32> {
+    let name = &new_name(dir, name)?;
+    let sb = i_sb(dir);
+    let sb_data = msdos_sb_of(dir);
+    let dir_inode_data = get_inode_data(dir)?;
+
+    if !dir_inode_data.is_dir {
+        return Err(ENOTDIR);
+    }
+
+    let entries = read_directory_entries(sb_data, dir_inode_data.start_cluster)?;
+    for entry in &entries {
+        if entry.name.eq_ignore_ascii_case(name) {
+            return Err(EEXIST);
+        }
+    }
+
+    let start_cluster = 0u32;
+    let file_size = 0u32;
+    let parent_cluster = dir_inode_data.start_cluster;
+
+    let ts = hk_mod::sync::current_time();
+    let et = EntryTimes::at(sb_data.opts.tz(), ts);
+    let e = NewEntry {
+        name,
+        attr: attr::ARCHIVE,
+        extent: (start_cluster, file_size),
+        ts,
+    };
+    let (short_name, offs) = vfat_add_entry(dir, sb, sb_data, &entries, &e)?;
+    let i_pos = *offs.last().ok_or(EIO)?;
+    // Linux vfat_create: inode_inc_iversion(dir) right after
+    // vfat_add_entry, before anything that can fail: a negative
+    // dentry of the name is stale from here on
+    dir.inc_iversion();
+
+    let ino = sb.alloc_ino();
+    let crtime = fattime::fat2unix(sb_data.opts.tz(), et.ctime, et.cdate, et.cs);
+    let vi = new_vfat_inode_box(VfatInodeData {
+        start_cluster,
+        file_size,
+        is_dir: false,
+        parent_cluster,
+        short_name,
+        clusters: 0,
+        crtime,
+        i_pos,
+    })?;
+    let inode = sb.new_inode(
+        ino,
+        sb_data.opts.file_mode(),
+        sb_data.opts.uid,
+        sb_data.opts.gid,
+        0,
+        0,
+        0,
+        TIMESPEC_ZERO,
+        Some(vi),
+        true,
+        true,
+    )?;
+    let i = inode.as_inode();
+    i.inc_iversion();
+    let _ = fill_times(i, sb_data.opts.tz(), &et);
+    i.icache_insert(ikey(parent_cluster, &short_name));
+    Ok(inode)
+}
+
+fn vfat_mkdir(dir: Inode, name: &[u8], _mode: u16) -> Result<OwnedInode, i32> {
+    let name = &new_name(dir, name)?;
+    let sb = i_sb(dir);
+    let sb_data = msdos_sb_of(dir);
+    let dir_inode_data = get_inode_data(dir)?;
+
+    if !dir_inode_data.is_dir {
+        return Err(ENOTDIR);
+    }
+
+    let entries = read_directory_entries(sb_data, dir_inode_data.start_cluster)?;
+    for entry in &entries {
+        if entry.name.eq_ignore_ascii_case(name) {
+            return Err(EEXIST);
+        }
+    }
+
+    let ts = hk_mod::sync::current_time();
+    let et = EntryTimes::at(sb_data.opts.tz(), ts);
+    let parent_cluster = dir_inode_data.start_cluster;
+    let new_cluster = fat_alloc_new_dir(sb_data, dir, parent_cluster, &et)?;
+    let e = NewEntry {
+        name,
+        attr: attr::DIRECTORY,
+        extent: (new_cluster, 0),
+        ts,
+    };
+    let (short_name, offs) = match vfat_add_entry(dir, sb, sb_data, &entries, &e) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fat_free_clusters(sb_data, dir, new_cluster);
+            return Err(e);
+        }
+    };
+    let i_pos = *offs.last().ok_or(EIO)?;
+    dir.inc_iversion();
+    dir.inc_nlink();
+
+    let ino = sb.alloc_ino();
+    let crtime = fattime::fat2unix(sb_data.opts.tz(), et.ctime, et.cdate, et.cs);
+    let vi = new_vfat_inode_box(VfatInodeData {
+        start_cluster: new_cluster,
+        file_size: 0,
+        is_dir: true,
+        parent_cluster,
+        short_name,
+        clusters: 0,
+        crtime,
+        i_pos,
+    })?;
+    let inode = sb.new_inode(
+        ino,
+        sb_data.opts.dir_mode(),
+        sb_data.opts.uid,
+        sb_data.opts.gid,
+        0,
+        0,
+        0,
+        TIMESPEC_ZERO,
+        Some(vi),
+        true,
+        true,
+    )?;
+    let i = inode.as_inode();
+    i.inc_iversion();
+    i.set_nlink(2);
+    let _ = fill_times(i, sb_data.opts.tz(), &et);
+    i.icache_insert(ikey(parent_cluster, &short_name));
+    Ok(inode)
+}
+
+fn vfat_unlink(dir: Inode, name: &[u8], d: Dentry) -> ModResult<()> {
+    let name = &user_name(dir, name, ENOENT)?;
+    let sb = i_sb(dir);
+    let sb_data = msdos_sb_of(dir);
+    let dir_inode_data = get_inode_data(dir)?;
+
+    if !dir_inode_data.is_dir {
+        return Err(ENOTDIR);
+    }
+
+    let entries = read_directory_entries(sb_data, dir_inode_data.start_cluster)?;
+    let entry = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .ok_or(ENOENT)?;
+
+    if entry.is_dir() {
+        return Err(EISDIR);
+    }
+
+    unlink_entry(dir, sb, sb_data, dir_inode_data.start_cluster, entry)?;
+    if let Some(i) = d.inode() {
+        fat_truncate_time(i.as_inode(), None, true, true);
+    }
+    d.set_d_time(dir.iversion());
+    Ok(())
+}
+
+fn vfat_rmdir(dir: Inode, name: &[u8], d: Dentry) -> ModResult<()> {
+    let name = &user_name(dir, name, ENOENT)?;
+    let sb = i_sb(dir);
+    let sb_data = msdos_sb_of(dir);
+    let dir_inode_data = get_inode_data(dir)?;
+
+    if !dir_inode_data.is_dir {
+        return Err(ENOTDIR);
+    }
+
+    let entries = read_directory_entries(sb_data, dir_inode_data.start_cluster)?;
+    let entry = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .ok_or(ENOENT)?;
+
+    if !entry.is_dir() {
+        return Err(ENOTDIR);
+    }
+
+    let child_entries = read_directory_entries(sb_data, entry.start_cluster)?;
+    for child in &child_entries {
+        if child.name != "." && child.name != ".." {
+            return Err(ENOTEMPTY);
+        }
+    }
+
+    unlink_entry(dir, sb, sb_data, dir_inode_data.start_cluster, entry)?;
+    if dir.nlink() >= 3 {
+        dir.dec_nlink();
+    } else {
+        hk_mod::printkln!("FAT-fs: parent dir link count too low ({})", dir.nlink());
+    }
+    if let Some(i) = d.inode() {
+        fat_truncate_time(i.as_inode(), None, true, true);
+    }
+    d.set_d_time(dir.iversion());
+    Ok(())
+}
+
+fn vfat_truncate(inode: Inode, length: u64) -> ModResult<()> {
+    let d = get_inode_data(inode)?;
+    if d.is_dir {
+        return Err(EISDIR);
+    }
+    if length > u64::from(u32::MAX) {
+        return Err(EFBIG);
+    }
+    inode.dio_wait();
+    let old = inode.size();
+    if length > old {
+        return fat_cont_expand(inode, length);
+    }
+    aops::fat_block_truncate_page(inode, length)?;
+    inode.truncate_setsize(length);
+    fat_truncate_blocks(inode, length)?;
+    with_vi(inode, |v| v.d.lock().file_size = length as u32)?;
+    mark_inode_dirty(inode);
+    Ok(())
+}
+
+fn vfat_fallocate(inode: Inode, mode: i32, offset: u64, len: u64) -> ModResult<()> {
+    if mode & !FALLOC_FL_KEEP_SIZE != 0 || !inode.is_file() {
+        return Err(EOPNOTSUPP);
+    }
+    let end = offset + len;
+    if end > u64::from(u32::MAX) {
+        return Err(EFBIG);
+    }
+    if mode & FALLOC_FL_KEEP_SIZE != 0 {
+        let sbi = msdos_sb_of(inode);
+        let cs = u64::from(sbi.cluster_size);
+        let ondisksize = u64::from(get_inode_data(inode)?.clusters) * cs;
+        for _ in 0..end.saturating_sub(ondisksize).div_ceil(cs) {
+            aops::fat_add_cluster(sbi, inode)?;
+        }
+        return Ok(());
+    }
+    if end <= inode.size() {
+        return Ok(());
+    }
+    fat_cont_expand(inode, end)
+}
+
+fn vfat_rename(
+    old_dir: Inode,
+    old_name: &[u8],
+    new_dir: Inode,
+    new_name: &[u8],
+    flags: u32,
+) -> ModResult<()> {
+    let old_name = &user_name(old_dir, old_name, ENOENT)?;
+    let new_name = &self::new_name(new_dir, new_name)?;
+    if flags & !hk_mod::abi::RENAME_NOREPLACE != 0 {
+        return Err(EINVAL);
+    }
+
+    let sb = i_sb(old_dir);
+    let sb_data = msdos_sb_of(old_dir);
+    let (od, nd) = (get_inode_data(old_dir)?, get_inode_data(new_dir)?);
+    let (op, np) = (od.start_cluster, nd.start_cluster);
+
+    // Linux vfat_rename: ts = current_time(old_dir)
+    let ts = hk_mod::sync::current_time();
+    // vfat_find(old_dir): the source's entry
+    let old_entries = read_directory_entries(sb_data, op)?;
+    let old_entry = old_entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(old_name))
+        .ok_or(ENOENT)?
+        .clone();
+    // The moved object's inode (Linux d_inode(old_dentry): the VFS
+    // holds it, so this finds it cached)
+    let old_inode = vfat_iget((sb, sb_data), &old_entry, op)?;
+    let old_ipos = old_entry.i_pos;
+    // A directory moved to another one: its ".." entry
+    // (vfat_get_dotdot_de)
+    let is_dir = old_entry.is_dir();
+    let dotdot = if op != np && is_dir {
+        Some(fat_get_dotdot_entry(sb_data, old_entry.start_cluster)?)
+    } else {
+        None
+    };
+
+    // The target's slot is reused (fat_detach of its inode), else a
+    // new entry is added (vfat_add_entry, no cluster yet)
+    let new_entries = read_directory_entries(sb_data, np)?;
+    let existing = new_entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(new_name));
+    let mut new_inode = None;
+    // The slots an added entry took
+    let mut added = Vec::new();
+    let (new_short, new_ipos) = match existing {
+        Some(t) => {
+            // A file over a directory or the reverse never gets here:
+            // the VFS refused it (may_delete: EISDIR / ENOTDIR)
+            if is_dir {
+                dir_empty(sb_data, t.start_cluster)?;
+            }
+            new_inode = cached(sb, np, &t.short_name);
+            if let Some(i) = &new_inode {
+                fat_detach(i.as_inode(), sb_data);
+            }
+            (t.short_name, t.i_pos)
+        }
+        None => {
+            let a = if is_dir {
+                attr::DIRECTORY
+            } else {
+                attr::ARCHIVE
+            };
+            let e = NewEntry {
+                name: new_name,
+                attr: a,
+                extent: (0, 0),
+                ts,
+            };
+            let made = vfat_add_entry(new_dir, sb, sb_data, &new_entries, &e)?;
+            added = made.1;
+            (made.0, *added.last().ok_or(EIO)?)
+        }
+    };
+    new_dir.inc_iversion();
+
+    let old_i = old_inode.as_inode();
+    let unwind = Unwind {
+        sb,
+        sb_data,
+        dir: new_dir,
+        new_dir: np,
+        added: &added,
+        old: (old_i, op, old_entry.short_name, old_ipos),
+        target: existing.map(|t| (&new_inode, t)),
+        new_ipos,
+    };
+    let sync_ipos = || {
+        attach(old_i, sb_data, np, new_short, new_ipos)?;
+        let (ext, times) = inode_entry(old_i, &get_inode_data(old_i)?, sb_data);
+        write_entry(sb_data, new_ipos, old_entry.attr, ext, &times)?;
+        mark_inode_dirty(old_i);
+        if sb.dirsync() {
+            sync_inode_metadata(old_i, true)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = sync_ipos() {
+        unwind.inode(None);
+        return Err(e);
+    }
+    if let Some(off) = dotdot {
+        if let Err(e) = vfat_update_dotdot_de(sb, sb_data, np, old_i, off) {
+            unwind.dotdot(dotdot, op);
+            return Err(e);
+        }
+        old_dir.dec_nlink();
+        if existing.is_none() {
+            new_dir.inc_nlink();
+        }
+    }
+    // fat_remove_entries(old_dir), then vfat_update_dir_metadata
+    let removed = entry_slots(sb_data, op, &old_entry)
+        .and_then(|offs| fat_remove_entries(old_dir, sb, sb_data, &offs));
+    if let Err(e) = removed {
+        unwind.dotdot(dotdot, op);
+        return Err(e);
+    }
+    vfat_update_dir_metadata(old_dir, sb, ts);
+
+    if let Some(t) = existing {
+        match &new_inode {
+            Some(i) => i.as_inode().set_nlink(0),
+            None if t.start_cluster != 0 => fat_free_clusters(sb_data, new_dir, t.start_cluster)?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 fn attach(
-    inode: &InodeRef,
+    inode: Inode,
     sb_data: &VfatSbData,
     parent: u32,
     short: [u8; 11],
     i_pos: u64,
-) -> Result<(), KernelError> {
+) -> ModResult<()> {
     let l = sb_data.ipos.lock();
     with_vi(inode, |v| {
         let mut d = v.d.lock();
         (d.parent_cluster, d.short_name, d.i_pos) = (parent, short, i_pos);
     })?;
     drop(l);
-    icache::rehash(inode, ikey(parent, &short));
+    inode.icache_rehash(ikey(parent, &short));
     Ok(())
 }
 
-/// Linux fat_detach: the inode has no entry any more (i_pos 0, so no
-/// write_inode touches the slot it had, which may be reused, and no
-/// lookup finds it: `is_obj`); it stays hashed until its eviction, as
-/// Linux keeps it in the VFS hash
-fn fat_detach(inode: &InodeRef, sb_data: &VfatSbData) {
+fn fat_detach(inode: Inode, sb_data: &VfatSbData) {
     let l = sb_data.ipos.lock();
     let _ = with_vi(inode, |v| v.d.lock().i_pos = 0);
     drop(l);
@@ -2763,10 +2490,10 @@ fn fat_detach(inode: &InodeRef, sb_data: &VfatSbData) {
 
 /// ENOTEMPTY unless the directory at `cluster` holds only "." and ".."
 /// (Linux fat_dir_empty)
-fn dir_empty(sb_data: &VfatSbData, cluster: u32) -> Result<(), KernelError> {
+fn dir_empty(sb_data: &VfatSbData, cluster: u32) -> ModResult<()> {
     let entries = read_directory_entries(sb_data, cluster)?;
     if entries.iter().any(|c| c.name != "." && c.name != "..") {
-        return Err(KernelError::DirectoryNotEmpty);
+        return Err(ENOTEMPTY);
     }
     Ok(())
 }
@@ -2774,7 +2501,7 @@ fn dir_empty(sb_data: &VfatSbData, cluster: u32) -> Result<(), KernelError> {
 /// The disk offset of the ".." entry of the directory at `cluster`
 /// (Linux fat_get_dotdot_entry: the short entries walked to it;
 /// vfat_get_dotdot_de: EIO if it is not there)
-fn fat_get_dotdot_entry(sb_data: &VfatSbData, cluster: u32) -> Result<u64, KernelError> {
+fn fat_get_dotdot_entry(sb_data: &VfatSbData, cluster: u32) -> Result<u64, i32> {
     let found = dir_walk(sb_data, cluster, |s| {
         Ok(match s.b[0] {
             END_MARKER => ControlFlow::Break(None),
@@ -2786,7 +2513,7 @@ fn fat_get_dotdot_entry(sb_data: &VfatSbData, cluster: u32) -> Result<u64, Kerne
             _ => ControlFlow::Continue(()),
         })
     })?;
-    found.flatten().ok_or(KernelError::Io)
+    found.flatten().ok_or(EIO)
 }
 
 /// A directory's first cluster as its subdirectories' ".." holds it
@@ -2804,12 +2531,12 @@ fn logstart(sb_data: &VfatSbData, cluster: u32) -> u32 {
 /// fat_set_start in the pinned buffer, dirty on `inode`'s metadata
 /// list, synced on a dirsync mount)
 fn vfat_update_dotdot_de(
-    sb: &SuperBlock,
+    sb: Sb,
     sb_data: &VfatSbData,
     parent: u32,
-    inode: &Inode,
+    inode: Inode,
     off: u64,
-) -> Result<(), KernelError> {
+) -> ModResult<()> {
     let (bh, at) = entry_bh(sb_data, off)?;
     let mut b = [0u8; 32];
     bh.read_data(at, &mut b);
@@ -2818,21 +2545,18 @@ fn vfat_update_dotdot_de(
     bh.write_data(at + 26, &b[26..28]);
     mmb_dirty(inode, &bh);
     if sb.dirsync() {
-        buffer::sync_dirty_buffer(&bh)?;
+        bh.sync_dirty()?;
     }
     Ok(())
 }
 
-/// Write an object's attributes, first cluster and size and times into
-/// its entry at disk offset `off`, as __fat_write_inode does, in the
-/// entry's pinned buffer (marked dirty after), under `ipos`
 fn write_entry(
     sb_data: &VfatSbData,
     off: u64,
     attr: u8,
     (start, size): (u32, u32),
     times: &EntryTimes,
-) -> Result<(), KernelError> {
+) -> ModResult<()> {
     let (bh, at) = entry_bh(sb_data, off)?;
     {
         let _l = sb_data.ipos.lock();
@@ -2841,43 +2565,30 @@ fn write_entry(
         b[11] = attr;
         entry_set_extent(&mut b, start, size);
         times.put(&mut b);
-        // Not the name: a deleted entry stays deleted
         bh.write_data(at + 11, &b[11..]);
     }
-    buffer::mark_buffer_dirty(&bh);
+    bh.mark_dirty();
     Ok(())
 }
 
-/// What `inode`'s entry holds of it, `d` its data (Linux
-/// __fat_write_inode): its first cluster and size (0 for a directory),
-/// and its times
-fn inode_entry(inode: &Inode, d: &VfatInodeData, sb_data: &VfatSbData) -> ((u32, u32), EntryTimes) {
-    let size = if d.is_dir { 0 } else { inode.get_size() as u32 };
+fn inode_entry(inode: Inode, d: &VfatInodeData, sb_data: &VfatSbData) -> ((u32, u32), EntryTimes) {
+    let size = if d.is_dir { 0 } else { inode.size() as u32 };
     let times = EntryTimes::of_inode(sb_data.opts.tz(), inode, d.crtime);
     ((d.start_cluster, size), times)
 }
 
-/// What a failed rename puts back (Linux vfat_rename's error_dotdot and
-/// error_inode)
 struct Unwind<'a> {
-    sb: &'a SuperBlock,
+    sb: Sb,
     sb_data: &'a VfatSbData,
-    /// The target directory, at `new_dir`
-    dir: &'a Inode,
+    dir: Inode,
     new_dir: u32,
-    /// The slots of the entry rename added (none if it reused one)
     added: &'a [u64],
-    /// The moved object's inode, its old directory, entry and i_pos
-    old: (&'a InodeRef, u32, [u8; 11], u64),
-    /// The replaced object: its inode and entry
-    target: Option<(&'a Option<InodeRef>, &'a ParsedDirEntry)>,
-    /// The new entry's i_pos (the replaced object's slot)
+    old: (Inode, u32, [u8; 11], u64),
+    target: Option<(&'a Option<OwnedInode>, &'a ParsedDirEntry)>,
     new_ipos: u64,
 }
 
 impl Unwind<'_> {
-    /// error_dotdot: the data cluster may be shared now (serious
-    /// corruption): ".." back to the old parent, then as `inode`
     fn dotdot(&self, dotdot: Option<u64>, old_parent: u32) {
         let mut failed = false;
         if let Some(off) = dotdot {
@@ -2887,11 +2598,6 @@ impl Unwind<'_> {
         self.inode(Some(failed));
     }
 
-    /// error_inode: the moved inode back at its old entry; the replaced
-    /// one back at its own (its entry rewritten after a corruption), or
-    /// the added entry removed. `corrupt`: after error_dotdot, with
-    /// whether a step failed so far; a failure then is reported
-    /// (fat_fs_error)
     fn inode(&self, corrupt: Option<bool>) {
         let (old_inode, op, old_short, old_ipos) = self.old;
         let _ = attach(old_inode, self.sb_data, op, old_short, old_ipos);
@@ -2900,6 +2606,7 @@ impl Unwind<'_> {
             Some((ni, t)) => {
                 let mut ent = ((t.start_cluster, t.file_size), t.times);
                 if let Some(i) = ni {
+                    let i = i.as_inode();
                     let _ = attach(i, self.sb_data, self.new_dir, t.short_name, self.new_ipos);
                     if let Ok(d) = get_inode_data(i) {
                         ent = inode_entry(i, &d, self.sb_data);
@@ -2911,29 +2618,26 @@ impl Unwind<'_> {
                 }
             }
             None => {
-                // Linux fat_remove_entries(new_dir)
                 let r = fat_remove_entries(self.dir, self.sb, self.sb_data, self.added);
                 failed |= corrupt.is_some() && r.is_err();
             }
         }
         if corrupt.is_some() && failed {
-            crate::printkln!("FAT-fs: vfat_rename: Filesystem corrupted");
+            hk_mod::printkln!("FAT-fs: vfat_rename: Filesystem corrupted");
         }
     }
 }
-
-pub static VFAT_INODE_OPS: VfatInodeOps = VfatInodeOps;
 
 /// The end of a change to directory `dir` (Linux vfat_add_entry's,
 /// fat_remove_entries', vfat_update_dir_metadata's): its mtime and
 /// ctime `ts` (else now) and with `atime` its atime, the inode marked
 /// dirty, and on a dirsync mount synced at once (sync_inode_metadata
 /// with wait, its error ignored as Linux's (void))
-fn dir_update(dir: &Inode, sb: &SuperBlock, ts: Option<Timespec>, atime: bool) {
+fn dir_update(dir: Inode, sb: Sb, ts: Option<Timespec>, atime: bool) {
     fat_truncate_time(dir, ts, atime, true);
-    super::pageio::fs_writeback::mark_inode_dirty(dir);
+    mark_inode_dirty(dir);
     if sb.dirsync() {
-        let _ = super::pageio::fs_writeback::sync_inode_metadata(dir, true);
+        let _ = sync_inode_metadata(dir, true);
     }
 }
 
@@ -2945,15 +2649,13 @@ fn vfat_build_slots(
     sb_data: &VfatSbData,
     existing: &[ParsedDirEntry],
     e: &NewEntry<'_>,
-) -> Result<([u8; 11], Vec<[u8; 32]>), KernelError> {
+) -> Result<([u8; 11], Vec<[u8; 32]>), i32> {
     let name = e.name;
     // Existing short names, to avoid collisions
     let mut shorts: Vec<[u8; 11]> = Vec::new();
-    shorts
-        .try_reserve(existing.len())
-        .map_err(|_| KernelError::OutOfMemory)?;
+    shorts.try_reserve(existing.len()).map_err(|_| ENOMEM)?;
     shorts.extend(existing.iter().map(|e| e.short_name));
-    let short_name = generate_short_name(name, &shorts).ok_or(KernelError::InvalidArgument)?;
+    let short_name = generate_short_name(name, &shorts).ok_or(EINVAL)?;
     // Long-name entries unless the name is exactly its 8.3 form
     let needs_lfn = {
         let (base, ext) = short_name.split_at(8);
@@ -2967,9 +2669,7 @@ fn vfat_build_slots(
         Vec::new()
     };
     let mut slots: Vec<[u8; 32]> = Vec::new();
-    slots
-        .try_reserve(lfn.len() + 1)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    slots.try_reserve(lfn.len() + 1).map_err(|_| ENOMEM)?;
     // The entries' on-disk bytes: packed, little-endian, their layout
     for l in &lfn {
         let mut b = [0u8; 32];
@@ -2990,12 +2690,12 @@ fn vfat_build_slots(
 /// directory's end of change at `e`'s time. The short name and the
 /// slots' disk offsets, the short entry's (its i_pos) last.
 fn vfat_add_entry(
-    dir: &Inode,
-    sb: &SuperBlock,
+    dir: Inode,
+    sb: Sb,
     sb_data: &VfatSbData,
     existing: &[ParsedDirEntry],
     e: &NewEntry<'_>,
-) -> Result<([u8; 11], Vec<u64>), KernelError> {
+) -> Result<([u8; 11], Vec<u64>), i32> {
     let (short, slots) = vfat_build_slots(sb_data, existing, e)?;
     let offs = fat_add_entries(sb, sb_data, dir, &slots)?;
     dir_update(dir, sb, Some(e.ts), false);
@@ -3004,7 +2704,7 @@ fn vfat_add_entry(
 
 /// Linux vfat_update_dir_metadata: a rename's source directory, its
 /// version, then its end of change at `ts`
-fn vfat_update_dir_metadata(dir: &Inode, sb: &SuperBlock, ts: Timespec) {
+fn vfat_update_dir_metadata(dir: Inode, sb: Sb, ts: Timespec) {
     dir.inc_iversion();
     dir_update(dir, sb, Some(ts), false);
 }
@@ -3024,54 +2724,44 @@ fn ikey(parent: u32, short: &[u8; 11]) -> u64 {
 /// hash, which fat_detach takes an unlinked or replaced one out of; its
 /// VFS hash entry stays until its eviction). Runs under the inode
 /// cache's bucket lock (takes only `Inode.private`)
-fn is_obj(inode: &Inode, parent: u32, short: &[u8; 11]) -> bool {
+fn is_obj(inode: Inode, parent: u32, short: &[u8; 11]) -> bool {
     get_inode_data(inode)
         .is_ok_and(|d| d.i_pos != 0 && d.parent_cluster == parent && d.short_name == *short)
 }
 
-/// The cached inode of the entry `short` in the directory at `parent`
-fn cached(sb: &Arc<SuperBlock>, parent: u32, short: &[u8; 11]) -> Option<InodeRef> {
-    icache::ilookup5(sb, ikey(parent, short), &|i| is_obj(i, parent, short))
+fn cached(sb: Sb, parent: u32, short: &[u8; 11]) -> Option<OwnedInode> {
+    sb.icache_lookup(ikey(parent, short), |i| is_obj(i, parent, short))
 }
 
-/// The one inode of a directory entry (Linux fat_build_inode: fat_iget,
-/// else a new inode hashed by its position)
 fn vfat_iget(
-    (sb, sb_data): (&Arc<SuperBlock>, &VfatSbData),
+    (sb, sb_data): (Sb, &VfatSbData),
     entry: &ParsedDirEntry,
     parent: u32,
-) -> Result<InodeRef, KernelError> {
+) -> Result<OwnedInode, i32> {
     let short = entry.short_name;
-    icache::iget5(
-        sb,
-        ikey(parent, &short),
-        &|i| is_obj(i, parent, &short),
-        || create_inode_for_entry((sb, sb_data), entry, parent),
-    )
+    let key = ikey(parent, &short);
+    if let Some(i) = sb.icache_lookup(key, |i| is_obj(i, parent, &short)) {
+        return Ok(i);
+    }
+    let cand = create_inode_for_entry((sb, sb_data), entry, parent)?;
+    sb.icache_iget5(key, |i| is_obj(i, parent, &short), cand)
 }
 
-/// Remove the entry `entry` of `dir` (at `parent`; Linux vfat_unlink:
-/// fat_remove_entries, clear_nlink, fat_detach): its cached inode
-/// becomes unlinked (nlink 0, detached: still hashed, as Linux, but
-/// never found again) and keeps its clusters until
-/// its last reference goes (`evict_inode`); with no cached inode they
-/// are freed now. An unlinked inode has no directory entry any more
-/// (Linux fat_detach): writes and truncates never update one (the slot
-/// may belong to a new file by then).
 fn unlink_entry(
-    dir: &Inode,
-    sb: &Arc<SuperBlock>,
+    dir: Inode,
+    sb: Sb,
     sb_data: &VfatSbData,
     parent: u32,
     entry: &ParsedDirEntry,
-) -> Result<(), KernelError> {
+) -> ModResult<()> {
     let inode = cached(sb, parent, &entry.short_name);
     let offs = entry_slots(sb_data, parent, entry)?;
     fat_remove_entries(dir, sb, sb_data, &offs)?;
     match inode {
         Some(i) => {
-            i.nlink.store(0, core::sync::atomic::Ordering::Release);
-            fat_detach(&i, sb_data);
+            let i = i.as_inode();
+            i.set_nlink(0);
+            fat_detach(i, sb_data);
         }
         None if entry.start_cluster != 0 => fat_free_clusters(sb_data, dir, entry.start_cluster)?,
         None => {}
@@ -3079,27 +2769,20 @@ fn unlink_entry(
     Ok(())
 }
 
-/// Create an inode for a parsed directory entry
 fn create_inode_for_entry(
-    (sb, sb_data): (&Arc<SuperBlock>, &VfatSbData),
+    (sb, sb_data): (Sb, &VfatSbData),
     entry: &ParsedDirEntry,
     parent_cluster: u32,
-) -> Result<InodeRef, KernelError> {
-    // A directory's link count is fat_subdirs (Linux fat_fill_inode),
-    // then fat_validate_dir: its "." and ".." at least, and a cluster of
-    // its own; both checked before any inode exists, so a refused one
-    // is never evicted with no link (its clusters are not its to free).
-    // A file's first cluster is checked when its chain is walked
-    // (`cache`, Linux fat_get_cluster).
+) -> Result<OwnedInode, i32> {
     let nlink = if entry.is_dir() {
         let n = fat_subdirs(sb_data, entry.start_cluster)?;
         if n < 2 {
-            crate::printkln!("FAT-fs: corrupted directory (invalid entries)");
-            return Err(KernelError::Io);
+            hk_mod::printkln!("FAT-fs: corrupted directory (invalid entries)");
+            return Err(EIO);
         }
         if entry.start_cluster == 0 || entry.start_cluster == sb_data.root_cluster {
-            crate::printkln!("FAT-fs: corrupted directory (invalid i_start)");
-            return Err(KernelError::Io);
+            hk_mod::printkln!("FAT-fs: corrupted directory (invalid i_start)");
+            return Err(EIO);
         }
         n
     } else {
@@ -3113,397 +2796,165 @@ fn create_inode_for_entry(
     };
 
     let ino = sb.alloc_ino();
-    let inode = Inode::alloc(Inode::new(
+    let crtime = fattime::fat2unix(o.tz(), entry.times.ctime, entry.times.cdate, entry.times.cs);
+    let vi = new_vfat_inode_box(VfatInodeData {
+        crtime,
+        i_pos: entry.i_pos,
+        start_cluster: entry.start_cluster,
+        file_size: entry.file_size,
+        is_dir: entry.is_dir(),
+        parent_cluster,
+        short_name: entry.short_name,
+        clusters: entry.file_size.div_ceil(sb_data.cluster_size),
+    })?;
+    let inode = sb.new_inode(
         ino,
         mode,
         o.uid,
         o.gid,
         u64::from(entry.file_size),
-        Timespec::ZERO,
-        Some(sb),
-        &VFAT_INODE_OPS,
-    ))?;
-    inode.i_mapping().set_aops(&VFAT_FILE_AOPS, Some(&inode));
-    inode.inc_iversion();
-    inode
-        .nlink
-        .store(nlink, core::sync::atomic::Ordering::Relaxed);
-
-    let crtime = fill_times(&inode, o.tz(), &entry.times);
-    inode.set_private(new_private(
-        &inode,
-        VfatInodeData {
-            crtime,
-            i_pos: entry.i_pos,
-            start_cluster: entry.start_cluster,
-            file_size: entry.file_size,
-            is_dir: entry.is_dir(),
-            parent_cluster,
-            short_name: entry.short_name,
-            // Linux fat_fill_inode: i_blocks from the size
-            clusters: entry.file_size.div_ceil(sb_data.cluster_size),
-        },
-    )?);
-
+        0,
+        0,
+        TIMESPEC_ZERO,
+        Some(vi),
+        true,
+        true,
+    )?;
+    let i = inode.as_inode();
+    i.inc_iversion();
+    i.set_nlink(nlink);
+    let _ = fill_times(i, o.tz(), &entry.times);
     Ok(inode)
 }
 
 // ============================================================================
-// VFAT File Operations
+// VFAT File & Superblock Operations + Module Registration
 // ============================================================================
 
-/// VFAT file operations
-pub struct VfatFileOps;
+fn vfat_fsync(file: File, start: u64, end: u64, datasync: bool) -> ModResult<()> {
+    file.simple_fsync_noflush(start, end, datasync)?;
+    let inode = file.inode().ok_or(EBADF)?;
+    let sb_data = msdos_sb_of(inode);
+    sb_data.fat_inode.get().mmb_sync()?;
+    sb_data.bdev.issue_flush()
+}
 
-impl FileOps for VfatFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
+fn vfat_readdir(file: File, ctx: &mut DirCtx) -> ModResult<()> {
+    let inode = file.inode().ok_or(EBADF)?;
+    let sb = i_sb(inode);
+    let sb_data = msdos_sb_of(inode);
+    let inode_data = get_inode_data(inode)?;
+
+    if !inode_data.is_dir {
+        return Err(ENOTDIR);
     }
 
-    /// No poll (Linux fat_file_operations, fat_dir_operations)
-    fn can_poll(&self, _file: &File) -> bool {
-        false
+    if !ctx.emit_at(0, inode.ino(), DT_DIR, b".") || !ctx.emit_at(1, 1, DT_DIR, b"..") {
+        return Ok(());
     }
 
-    /// Regular files (Linux fat_aops has ->direct_IO; directories keep
-    /// empty_aops)
-    fn can_odirect(&self, file: &File) -> bool {
-        file.get_inode().is_some_and(|i| i.mode().is_file())
-    }
-
-    /// Regular files (Linux do_blockdev_direct_IO with an async kiocb)
-    fn can_async_dio(&self, file: &File) -> bool {
-        self.can_odirect(file)
-    }
-
-    /// The asynchronous O_DIRECT path (`direct::submit`)
-    fn dio_submit(
-        &self,
-        file: &File,
-        io: Arc<dyn crate::block::dio::AsyncIo>,
-        pos: u64,
-        write: bool,
-        flags: RwFlags,
-    ) -> Result<Option<usize>, KernelError> {
-        direct::submit(file, io, pos, write, flags)
-    }
-
-    /// Regular files map their data (Linux generic_file_mmap);
-    /// directories have no mmap
-    fn mmap(&self, file: &File, _shared: bool) -> Result<(), KernelError> {
-        match file.get_inode() {
-            Some(i) if i.mode().is_dir() => Err(KernelError::NoDevice),
-            _ => Ok(()),
-        }
-    }
-
-    /// O_DIRECT from user memory or pinned pages straight from the disk
-    /// (`direct::read`), else from the page cache (Linux
-    /// generic_file_read_iter); no RWF_NOWAIT (EOPNOTSUPP)
-    fn read_iter(
-        &self,
-        file: &File,
-        to: &mut IovDest<'_>,
-        at: Option<u64>,
-        flags: RwFlags,
-    ) -> Result<usize, KernelError> {
-        if flags.nowait() {
-            return Err(KernelError::OperationNotSupported);
-        }
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let pos = at.unwrap_or_else(|| file.get_pos());
-        let n = if flags.contains(RwFlags::DIRECT) && to.pinnable() && inode.mode().is_file() {
-            direct::read(&inode, to, pos)?
+    let entries = read_directory_entries(sb_data, inode_data.start_cluster)?;
+    for entry in entries {
+        let file_type = if entry.is_dir() { DT_DIR } else { DT_REG };
+        let ino = if entry.start_cluster > 0 {
+            u64::from(entry.start_cluster)
         } else {
-            filemap::read_iter(&inode, to, pos)?
+            sb.alloc_ino()
         };
-        if at.is_none() {
-            file.advance_pos(n as u64);
+        let name = sb_data.opts.cs.to_bytes(&entry.name);
+        if !ctx.emit_at(entry.slot + 2, ino, file_type, &name) {
+            break;
         }
-        Ok(n)
     }
-
-    /// O_DIRECT from user memory or pinned pages straight to the disk
-    /// where it can
-    /// (`direct::write`), else `vfat_write`; no RWF_NOWAIT (EOPNOTSUPP)
-    fn write_iter(
-        &self,
-        file: &File,
-        from: &mut IovSource<'_>,
-        at: Option<u64>,
-        flags: RwFlags,
-    ) -> Result<usize, KernelError> {
-        if flags.nowait() {
-            return Err(KernelError::OperationNotSupported);
-        }
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let pos = at.unwrap_or_else(|| file.get_pos());
-        let n = if flags.contains(RwFlags::DIRECT) && from.pinnable() && !from.is_empty() {
-            direct::write(&inode, from, pos)?
-        } else {
-            vfat_write(&inode, from, pos)?
-        };
-        if at.is_none() {
-            file.advance_pos(n as u64);
-        }
-        Ok(n)
-    }
-
-    /// Linux fat_file_fsync: the range's pages and the inode's entry
-    /// unless `datasync` may skip it (simple_fsync_noflush), the FAT's
-    /// dirty blocks (mmb_sync of the FAT inode's metadata buffers), then
-    /// the disk's write cache flushed
-    fn fsync(&self, file: &File, start: u64, end: u64, datasync: bool) -> Result<(), KernelError> {
-        super::libfs::simple_fsync_noflush(file, start, end, datasync)?;
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let sb_data = msdos_sb_of(&inode);
-        with_mmb(sb_data.fat_inode.get(), crate::fs::pageio::buffer::mmb_sync)??;
-        crate::block::blkdev::blkdev_issue_flush(&sb_data.bdev)
-    }
-
-    // llseek: use default implementation from FileOps trait
-
-    fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let sb = i_sb(&inode);
-        let sb_data = msdos_sb_of(&inode);
-        let inode_data = get_inode_data(&inode)?;
-
-        if !inode_data.is_dir {
-            return Err(KernelError::NotDirectory);
-        }
-
-        // "." and ".." at positions 0 and 1, slot n at n + 2
-        let dot = |name: &[u8], ino| VfsDirEntry {
-            ino,
-            file_type: FileType::Directory,
-            name: name.to_vec(),
-        };
-        if !ctx.emit_at(0, dot(b".", inode.ino)) || !ctx.emit_at(1, dot(b"..", 1)) {
-            return Ok(());
-        }
-
-        let entries = read_directory_entries(sb_data, inode_data.start_cluster)?;
-        for entry in entries {
-            let file_type = if entry.is_dir() {
-                FileType::Directory
-            } else {
-                FileType::Regular
-            };
-
-            // Use cluster as pseudo-inode number
-            let ino = if entry.start_cluster > 0 {
-                u64::from(entry.start_cluster)
-            } else {
-                sb.alloc_ino()
-            };
-
-            let e = VfsDirEntry {
-                ino,
-                file_type,
-                name: sb_data.opts.cs.to_bytes(&entry.name),
-            };
-            if !ctx.emit_at(entry.slot + 2, e) {
-                break;
-            }
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
-pub static VFAT_FILE_OPS: VfatFileOps = VfatFileOps;
-
-// ============================================================================
-// VFAT Superblock Operations
-// ============================================================================
-
-/// VFAT superblock operations
-pub struct VfatSuperOps;
-
-impl SuperOps for VfatSuperOps {
-    /// Linux fat_write_inode
-    fn write_inode(
-        &self,
-        inode: &Inode,
-        _wbc: &super::pageio::fs_writeback::WritebackControl,
-    ) -> Result<(), KernelError> {
-        fat_write_inode(inode)
-    }
-
-    /// Linux fat_sync_inode_metadata
-    fn sync_inode_metadata(
-        &self,
-        inode: &Inode,
-        _wbc: &super::pageio::fs_writeback::WritebackControl,
-    ) -> Result<(), KernelError> {
-        fat_sync_inode_metadata(inode)
-    }
-
-    /// Linux fat_reconfigure: what is dirty is written back first
-    /// (sync_filesystem, its error ignored), before a switch to
-    /// read-only; the options are kept
-    fn remount(&self, sb: &SuperBlock, _data: &[u8]) -> Result<(), KernelError> {
-        let _ = super::pageio::sync::sync_filesystem(sb);
-        Ok(())
-    }
-
-    /// Linux fat_put_super: the FAT's inode put (iput: evicted while
-    /// the data is there), then the data released a grace period on
-    /// (call_rcu(delayed_free): `kill_fs_info_rcu`), every other inode
-    /// evicted already
-    fn put_super(&self, sb: &SuperBlock) {
-        fat_put_data(sb);
-    }
-
-    /// Linux fat_statfs: clusters as blocks, the free ones counted once
-    /// and kept; a long name of 255 characters of up to 6 bytes each
-    /// (FAT_LFN_LEN * NLS_MAX_CHARSET_SIZE)
-    fn statfs(&self, sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        // SAFETY: statfs(2) holds the mount, an active reference
-        let d = unsafe { msdos_sb(sb) };
-        // A FAT that cannot be read fails the call (Linux
-        // fat_count_free_clusters' error)
-        let free = fatent::fat_count_free_clusters(d)?;
-        Ok(StatFs {
-            f_type: MSDOS_SUPER_MAGIC,
-            f_bsize: u64::from(d.cluster_size),
-            f_blocks: u64::from(d.max_cluster - 2),
-            f_bfree: free,
-            f_bavail: free,
-            f_namelen: 255 * 6,
-            ..StatFs::default()
-        })
-    }
-
-    fn alloc_inode(
-        &self,
-        sb: &Arc<SuperBlock>,
-        mode: InodeMode,
-        i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        Inode::alloc(Inode::new(
-            sb.alloc_ino(),
-            mode,
-            0,
-            0,
-            0,
-            Timespec::ZERO,
-            Some(sb),
-            i_op,
-        ))
-    }
+fn vfat_statfs(sb: Sb) -> Result<HkStatFs, i32> {
+    // SAFETY: `statfs` holds an active reference on `sb`.
+    let d = unsafe { msdos_sb(sb) };
+    let free = fatent::fat_count_free_clusters(d)?;
+    Ok(HkStatFs {
+        f_type: MSDOS_SUPER_MAGIC,
+        f_bsize: u64::from(d.cluster_size),
+        f_blocks: u64::from(d.max_cluster - 2),
+        f_bfree: free,
+        f_bavail: free,
+        f_files: 0,
+        f_ffree: 0,
+        f_namelen: 255 * 6,
+        f_frsize: u64::from(d.cluster_size),
+    })
 }
 
-pub static VFAT_SUPER_OPS: VfatSuperOps = VfatSuperOps;
-
-// ============================================================================
-// VFAT Mount
-// ============================================================================
-
-/// A vfat mount (Linux vfat_get_tree: get_tree_bdev)
-fn vfat_get_tree(
-    fc: &crate::fs::superblock::FsContext<'_>,
-) -> Result<crate::fs::superblock::SbLocked, KernelError> {
-    crate::fs::superblock::get_tree_bdev(fc, &VFAT_SUPER_OPS, |sb| vfat_fill_super(sb, fc.data))
-}
-
-/// Read the filesystem on `sb`'s device (Linux vfat_fill_super ->
-/// fat_fill_super)
-fn vfat_fill_super(sb: &Arc<SuperBlock>, opts: &[u8]) -> Result<(), KernelError> {
-    let bdev = sb.bdev().ok_or(KernelError::NotBlockDevice)?.clone();
-    // Options first: a bad one is EINVAL before any I/O
+fn vfat_fill_super(sb: Sb, opts: &[u8]) -> ModResult<()> {
+    let bdev = sb.bdev().ok_or(ENOTBLK)?;
     let opts = VfatOpts::parse(opts)?;
-    // The device's blocks at least 512 bytes (Linux fat_fill_super:
-    // sb_min_blocksize(sb, 512))
-    if crate::block::blkdev::sb_min_blocksize(sb, 512) == 0 {
-        return Err(KernelError::InvalidArgument);
+    if sb.min_blocksize(512) == 0 {
+        return Err(EINVAL);
     }
-    // Read boot sector (Linux fat_fill_super: sb_bread(sb, 0)), its
-    // buffer released before the block size changes
     let mut boot_sector_buf = [0u8; 512];
-    buffer::sb_bread(sb, 0)?.read_data(0, &mut boot_sector_buf);
+    sb.bread(0)?.read_data(0, &mut boot_sector_buf);
 
     let boot_sector =
         VfatBootSector::read_from(&boot_sector_buf).expect("boot sector fits 512 bytes");
 
-    // Validate FAT32
-    // Check for valid bytes per sector (must be power of 2, 512-4096)
     let bytes_per_sector = boot_sector.bytes_per_sector;
     if !(512..=4096).contains(&bytes_per_sector) || !bytes_per_sector.is_power_of_two() {
-        return Err(KernelError::InvalidArgument);
+        return Err(EINVAL);
     }
-    // A FAT sector smaller than the device's block (Linux
-    // fat_fill_super: "logical sector size too small for device"): a
-    // metadata write-back of one block would cover other sectors
-    if u32::from(bytes_per_sector) < sb.s_blocksize() {
-        return Err(KernelError::Io);
+    if u32::from(bytes_per_sector) < sb.blocksize() {
+        return Err(EIO);
     }
-    // Metadata blocks of one FAT sector (Linux fat_fill_super:
-    // sb_set_blocksize(sb, logical_sector_size))
-    if u32::from(bytes_per_sector) > sb.s_blocksize()
-        && crate::block::blkdev::sb_set_blocksize(sb, u32::from(bytes_per_sector)) == 0
+    if u32::from(bytes_per_sector) > sb.blocksize()
+        && sb.set_blocksize(u32::from(bytes_per_sector)) == 0
     {
-        return Err(KernelError::Io);
+        return Err(EIO);
     }
 
-    // Check for FAT32 (fat_size_16 == 0 and fat_size_32 != 0)
     if boot_sector.fat_size_16 != 0 || boot_sector.fat_size_32 == 0 {
-        return Err(KernelError::InvalidArgument);
+        return Err(EINVAL);
     }
-
-    // Check root_entry_count is 0 (required for FAT32)
     if boot_sector.root_entry_count != 0 {
-        return Err(KernelError::InvalidArgument);
+        return Err(EINVAL);
     }
 
-    // sectors_per_cluster must be a power of two (this rejects 0, which
-    // would divide by zero in the cluster math), with a non-zero FAT
-    // count and reserved region and a valid media byte (Linux
-    // fat_fill_super)
     let spc = boot_sector.sectors_per_cluster;
     if spc == 0 || !spc.is_power_of_two() {
-        return Err(KernelError::InvalidArgument);
+        return Err(EINVAL);
     }
     if boot_sector.num_fats == 0 || boot_sector.reserved_sector_count == 0 {
-        return Err(KernelError::InvalidArgument);
+        return Err(EINVAL);
     }
     let media = boot_sector.media_type;
     if media != 0xf0 && media < 0xf8 {
-        return Err(KernelError::InvalidArgument);
+        return Err(EINVAL);
     }
 
-    // Calculate filesystem layout
     let fat_start_sector = u64::from(boot_sector.reserved_sector_count);
     let fat_sectors = u64::from(boot_sector.fat_size_32);
     let num_fats = u64::from(boot_sector.num_fats);
     let data_start_sector = fat_start_sector + (fat_sectors * num_fats);
     let cluster_size = u32::from(spc) * u32::from(bytes_per_sector);
 
-    // The data region must fit, and the FAT must hold an entry (4 bytes)
-    // for every data cluster plus the two reserved entries (Linux: the
-    // cluster count is checked against the FAT size)
     let total_sectors = if boot_sector.total_sectors_16 != 0 {
         u64::from(boot_sector.total_sectors_16)
     } else {
         u64::from(boot_sector.total_sectors_32)
     };
     if total_sectors <= data_start_sector {
-        return Err(KernelError::InvalidArgument);
+        return Err(EINVAL);
     }
     let total_clusters = (total_sectors - data_start_sector) / u64::from(spc);
     let fat_entries = fat_sectors.saturating_mul(u64::from(bytes_per_sector)) / 4;
     if total_clusters == 0 || total_clusters + 2 > fat_entries {
-        return Err(KernelError::InvalidArgument);
+        return Err(EINVAL);
     }
-    // FAT32 numbers clusters in 28 bits (Linux MAX_FAT32: "count of
-    // clusters too big")
     if total_clusters + 2 > u64::from(fatent::BAD_FAT32) {
-        return Err(KernelError::InvalidArgument);
+        return Err(EINVAL);
     }
 
-    // Create superblock data
-    let sb_data = try_arc(VfatSbData {
-        bdev: bdev.clone(),
+    let sb_data = try_box(VfatSbData {
+        bdev,
         bytes_per_sector: u32::from(bytes_per_sector),
         sectors_per_cluster: u32::from(boot_sector.sectors_per_cluster),
         fat_start_sector,
@@ -3514,131 +2965,459 @@ fn vfat_fill_super(sb: &Arc<SuperBlock>, opts: &[u8]) -> Result<(), KernelError>
         max_cluster: (total_clusters + 2) as u32,
         cluster_size,
         opts,
-        ipos: try_arc(crate::sync::spin::Mutex::new(()))?,
+        ipos: SpinLock::try_new((), 2)?,
         fat_inode: FatInode::new(),
-        fat: try_arc(crate::sync::Mutex::new(FatState {
-            free: -1,
-            prev_free: 2,
-        }))?,
+        fat: SleepMutex::try_new(
+            FatState {
+                free: -1,
+                prev_free: 2,
+            },
+            0,
+        )?,
     })?;
-    // Set before any inode is made, which reaches it from its eviction
-    // on (Linux fat_fill_super: sb->s_fs_info = sbi)
-    sb.set_fs_info(crate::fs::superblock::FsInfo::new(sb_data.clone())?);
-    // Linux fat_fill_super's out_fail: the FAT's inode put and the data
-    // freed (sb->s_fs_info = NULL), here in thread context; every inode
-    // the fill made is put already, and none was reachable but by it
-    fat_fill_inodes(sb, &sb_data).inspect_err(|_| fat_put_data(sb))
+    sb.set_data(sb_data)?;
+    // SAFETY: `sb.set_data` just installed `VfatSbData` for `sb`.
+    let sbi = unsafe { msdos_sb(sb) };
+    fat_fill_inodes(sb, sbi).inspect_err(|_| fat_put_data(sb))
 }
 
-/// The FAT's inode, then the root (Linux fat_fill_super from new_inode
-/// of sbi->fat_inode)
-fn fat_fill_inodes(sb: &Arc<SuperBlock>, sb_data: &VfatSbData) -> Result<(), KernelError> {
-    // The FAT's inode (Linux fat_fill_super: new_inode, i_pos 0)
-    let fat_inode = Inode::alloc(Inode::new(
+fn fat_fill_inodes(sb: Sb, sb_data: &VfatSbData) -> ModResult<()> {
+    let vi = new_vfat_inode_box(VfatInodeData {
+        start_cluster: 0,
+        file_size: 0,
+        is_dir: false,
+        parent_cluster: 0,
+        short_name: [b' '; 11],
+        clusters: 0,
+        crtime: TIMESPEC_ZERO,
+        i_pos: 0,
+    })?;
+    let fat_inode = sb.new_inode(
         sb.alloc_ino(),
-        InodeMode::regular(0),
+        S_IFREG,
         0,
         0,
         0,
-        Timespec::ZERO,
-        Some(sb),
-        &VFAT_INODE_OPS,
-    ))?;
-    fat_inode.set_private(new_private(
-        &fat_inode,
-        VfatInodeData {
-            start_cluster: 0,
-            file_size: 0,
-            is_dir: false,
-            parent_cluster: 0,
-            short_name: [b' '; 11],
-            clusters: 0,
-            crtime: Timespec::ZERO,
-            i_pos: 0,
-        },
-    )?);
+        0,
+        0,
+        TIMESPEC_ZERO,
+        Some(vi),
+        false,
+        true,
+    )?;
     sb_data.fat_inode.set(fat_inode);
 
-    // The root directory's chain must be sound (Linux fat_read_root ->
-    // fat_calc_dir_size walks it: EIO)
     read_cluster_chain(sb_data, sb_data.root_cluster)?;
-
-    // FAT sizes are 32-bit (Linux fat_fill_super: s_maxbytes 0xffffffff)
     sb.set_maxbytes(0xffff_ffff);
     fat_read_root(sb, sb_data, sb_data.root_cluster)
 }
 
-/// The root directory, its inode and dentry (Linux fat_fill_super from
-/// fat_read_root to d_make_root)
-fn fat_read_root(
-    sb: &Arc<SuperBlock>,
-    sb_data: &VfatSbData,
-    root_cluster: u32,
-) -> Result<(), KernelError> {
-    // Create root inode
+fn fat_read_root(sb: Sb, sb_data: &VfatSbData, root_cluster: u32) -> ModResult<()> {
     let root_ino = sb.alloc_ino();
-    let root_inode = Inode::alloc(Inode::new(
+    let n = fat_subdirs(sb_data, root_cluster)? + 2;
+    let vi = new_vfat_inode_box(VfatInodeData {
+        start_cluster: root_cluster,
+        file_size: 0,
+        is_dir: true,
+        parent_cluster: 0,
+        short_name: [b' '; 11],
+        clusters: 0,
+        crtime: TIMESPEC_ZERO,
+        i_pos: 0,
+    })?;
+    let root_inode = sb.new_inode(
         root_ino,
         sb_data.opts.dir_mode(),
         sb_data.opts.uid,
         sb_data.opts.gid,
         0,
-        Timespec::ZERO,
-        Some(sb),
-        &VFAT_INODE_OPS,
-    ))?;
-    root_inode
-        .i_mapping()
-        .set_aops(&VFAT_FILE_AOPS, Some(&root_inode));
-    // Linux fat_fill_inode: inode_inc_iversion
-    root_inode.inc_iversion();
-    // Linux fat_read_root: fat_subdirs + 2 (the root has no "." or "..")
-    let n = fat_subdirs(sb_data, root_cluster)? + 2;
-    root_inode
-        .nlink
-        .store(n, core::sync::atomic::Ordering::Relaxed);
-
-    root_inode.set_private(new_private(
-        &root_inode,
-        VfatInodeData {
-            start_cluster: root_cluster,
-            file_size: 0,
-            is_dir: true,
-            parent_cluster: 0,      // Root has no parent
-            short_name: [b' '; 11], // Root has no short name
-            clusters: 0,
-            crtime: Timespec::ZERO,
-            i_pos: 0,
-        },
-    )?);
-    // Linux fat_fill_super: insert_inode_hash(root_inode); no lookup
-    // finds it (no entry, `is_obj`), the hash makes it a writeback
-    // candidate
-    icache::insert_inode_hash(&root_inode, 0);
-
-    // Names match without case or trailing dots (Linux setup's
-    // vfat_ci_dentry_ops), before the root dentry takes them
-    sb.set_d_op(&VFAT_CI_DENTRY_OPS);
-    let root_dentry = crate::fs::DentryRef::new(Dentry::new_root(root_inode, Arc::downgrade(sb)))?;
-    sb.set_root(root_dentry);
-
-    Ok(())
+        0,
+        0,
+        TIMESPEC_ZERO,
+        Some(vi),
+        true,
+        true,
+    )?;
+    let r = root_inode.as_inode();
+    r.inc_iversion();
+    r.set_nlink(n);
+    r.icache_insert(0);
+    sb.set_root(root_inode)
 }
 
-/// VFAT filesystem type
-pub static VFAT_TYPE: FileSystemType = FileSystemType {
-    name: "vfat",
-    fs_flags: fs_flags::FS_REQUIRES_DEV,
-    mount: vfat_get_tree,
-    kill_sb: crate::fs::superblock::kill_block_super,
-    file_ops: &VFAT_FILE_OPS,
-    next: crate::fs::superblock::FsNext::new(None),
-    fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
+// --- extern "C" ABI trampolines ---
+
+extern "C" fn cb_fill_super(sb: *const HkSb, opts: *const u8, opts_len: usize) -> i32 {
+    // SAFETY: kernel passes valid `sb` and `opts..opts+opts_len`.
+    let sb = unsafe { Sb::from_raw(sb) };
+    let slice = if opts.is_null() || opts_len == 0 {
+        &[]
+    } else {
+        // SAFETY: kernel passes valid mount options slice.
+        unsafe { core::slice::from_raw_parts(opts, opts_len) }
+    };
+    match vfat_fill_super(sb, slice) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_put_super(sb: *const HkSb) {
+    // SAFETY: kernel passes valid `sb` during unmount.
+    fat_put_data(unsafe { Sb::from_raw(sb) });
+}
+
+extern "C" fn cb_statfs(sb: *const HkSb, out: *mut HkStatFs) -> i32 {
+    // SAFETY: kernel passes valid `sb` and `out`.
+    match vfat_statfs(unsafe { Sb::from_raw(sb) }) {
+        Ok(st) => {
+            // SAFETY: `out` is a valid writable `HkStatFs`.
+            unsafe { *out = st };
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_remount(sb: *const HkSb, _ro: bool, _opts: *const u8, _opts_len: usize) -> i32 {
+    // SAFETY: kernel passes valid `sb`.
+    let _ = unsafe { Sb::from_raw(sb) }.sync_filesystem();
+    0
+}
+
+extern "C" fn cb_write_inode(inode: *const HkInode, _sync: bool) -> i32 {
+    // SAFETY: kernel passes valid `inode`.
+    match fat_write_inode(unsafe { Inode::from_raw(inode) }) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_sync_inode_metadata(inode: *const HkInode, _sync: bool) -> i32 {
+    // SAFETY: kernel passes valid `inode`.
+    match fat_sync_inode_metadata(unsafe { Inode::from_raw(inode) }) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_evict_inode(inode: *const HkInode) {
+    // SAFETY: kernel passes valid `inode`.
+    vfat_evict_inode(unsafe { Inode::from_raw(inode) });
+}
+
+extern "C" fn cb_get_block(
+    inode: *const HkInode,
+    iblock: u64,
+    bh: *const HkBh,
+    create: bool,
+) -> i32 {
+    // SAFETY: kernel passes valid `inode` and `bh`.
+    let r = aops::fat_get_block(
+        unsafe { Inode::from_raw(inode) },
+        iblock,
+        unsafe { MapBh::from_raw(bh) },
+        create,
+    );
+    match r {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_get_block_bmap(inode: *const HkInode, iblock: u64, bh: *const HkBh) -> i32 {
+    // SAFETY: kernel passes valid `inode` and `bh`.
+    let r = aops::fat_get_block_bmap(unsafe { Inode::from_raw(inode) }, iblock, unsafe {
+        MapBh::from_raw(bh)
+    });
+    match r {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_mmu_private_ptr(inode: *const HkInode) -> *const AtomicU64 {
+    // SAFETY: kernel passes valid `inode`; `VfatInode` outlives the borrow.
+    let i = unsafe { Inode::from_raw(inode) };
+    // SAFETY: vfat inodes always attach `VfatInode`.
+    match unsafe { i.data_ref::<VfatInode>() } {
+        Some(v) => core::ptr::from_ref(&v.mmu_private),
+        None => core::ptr::null(),
+    }
+}
+
+extern "C" fn cb_write_failed(inode: *const HkInode, to: u64) {
+    // SAFETY: kernel passes valid `inode`.
+    aops::fat_write_failed(unsafe { Inode::from_raw(inode) }, to);
+}
+
+extern "C" fn cb_fsync(file: *const HkFile, start: u64, end: u64, datasync: bool) -> i32 {
+    // SAFETY: kernel passes valid `file`.
+    match vfat_fsync(unsafe { File::from_raw(file) }, start, end, datasync) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_lookup(
+    dir: *const HkInode,
+    name: *const u8,
+    len: usize,
+    out: *mut HkFound,
+) -> i32 {
+    // SAFETY: kernel passes valid `dir`, `name..name+len`, and `out`.
+    let dir = unsafe { Inode::from_raw(dir) };
+    // SAFETY: valid name slice.
+    let slice = unsafe { core::slice::from_raw_parts(name, len) };
+    match vfat_lookup_neg(dir, slice) {
+        Ok(found) => {
+            // SAFETY: `out` is writable.
+            unsafe { *out = found };
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_readdir(file: *const HkFile, ctx: *mut HkDirCtx) -> i32 {
+    // SAFETY: kernel passes valid `file` and `ctx`.
+    let file = unsafe { File::from_raw(file) };
+    // SAFETY: valid `ctx`.
+    let mut ctx = unsafe { DirCtx::from_raw(ctx) };
+    match vfat_readdir(file, &mut ctx) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_create(
+    dir: *const HkInode,
+    name: *const u8,
+    len: usize,
+    mode: u16,
+    err_out: *mut i32,
+) -> *mut HkInode {
+    // SAFETY: kernel passes valid `dir`, `name`, `err_out`.
+    let dir = unsafe { Inode::from_raw(dir) };
+    // SAFETY: valid name slice.
+    let slice = unsafe { core::slice::from_raw_parts(name, len) };
+    match vfat_create(dir, slice, mode) {
+        Ok(i) => i.into_raw(),
+        Err(e) => {
+            if !err_out.is_null() {
+                // SAFETY: `err_out` is writable.
+                unsafe { *err_out = e };
+            }
+            core::ptr::null_mut()
+        }
+    }
+}
+
+extern "C" fn cb_mkdir(
+    dir: *const HkInode,
+    name: *const u8,
+    len: usize,
+    mode: u16,
+    err_out: *mut i32,
+) -> *mut HkInode {
+    // SAFETY: kernel passes valid `dir`, `name`, `err_out`.
+    let dir = unsafe { Inode::from_raw(dir) };
+    // SAFETY: valid name slice.
+    let slice = unsafe { core::slice::from_raw_parts(name, len) };
+    match vfat_mkdir(dir, slice, mode) {
+        Ok(i) => i.into_raw(),
+        Err(e) => {
+            if !err_out.is_null() {
+                // SAFETY: `err_out` is writable.
+                unsafe { *err_out = e };
+            }
+            core::ptr::null_mut()
+        }
+    }
+}
+
+extern "C" fn cb_unlink(
+    dir: *const HkInode,
+    name: *const u8,
+    len: usize,
+    d: *const HkDentry,
+) -> i32 {
+    // SAFETY: kernel passes valid `dir`, `name`, `d`.
+    let dir = unsafe { Inode::from_raw(dir) };
+    // SAFETY: valid name slice.
+    let slice = unsafe { core::slice::from_raw_parts(name, len) };
+    // SAFETY: valid dentry.
+    let d = unsafe { Dentry::from_raw(d) };
+    match vfat_unlink(dir, slice, d) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_rmdir(
+    dir: *const HkInode,
+    name: *const u8,
+    len: usize,
+    d: *const HkDentry,
+) -> i32 {
+    // SAFETY: kernel passes valid `dir`, `name`, `d`.
+    let dir = unsafe { Inode::from_raw(dir) };
+    // SAFETY: valid name slice.
+    let slice = unsafe { core::slice::from_raw_parts(name, len) };
+    // SAFETY: valid dentry.
+    let d = unsafe { Dentry::from_raw(d) };
+    match vfat_rmdir(dir, slice, d) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_rename(
+    old_dir: *const HkInode,
+    old_name: *const u8,
+    old_len: usize,
+    new_dir: *const HkInode,
+    new_name: *const u8,
+    new_len: usize,
+    flags: u32,
+) -> i32 {
+    // SAFETY: kernel passes valid directories and name slices.
+    let old_dir = unsafe { Inode::from_raw(old_dir) };
+    // SAFETY: valid name slice.
+    let old_slice = unsafe { core::slice::from_raw_parts(old_name, old_len) };
+    // SAFETY: valid dir.
+    let new_dir = unsafe { Inode::from_raw(new_dir) };
+    // SAFETY: valid name slice.
+    let new_slice = unsafe { core::slice::from_raw_parts(new_name, new_len) };
+    match vfat_rename(old_dir, old_slice, new_dir, new_slice, flags) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_truncate(inode: *const HkInode, len: u64) -> i32 {
+    // SAFETY: kernel passes valid `inode`.
+    match vfat_truncate(unsafe { Inode::from_raw(inode) }, len) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_fallocate(inode: *const HkInode, mode: i32, offset: u64, len: u64) -> i32 {
+    // SAFETY: kernel passes valid `inode`.
+    match vfat_fallocate(unsafe { Inode::from_raw(inode) }, mode, offset, len) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+extern "C" fn cb_update_time(inode: *const HkInode, what: u32, now: Timespec) {
+    // SAFETY: kernel passes valid `inode`.
+    vfat_update_time(unsafe { Inode::from_raw(inode) }, what, now);
+}
+
+extern "C" fn cb_setattr(
+    inode: *const HkInode,
+    has_a: bool,
+    a: Timespec,
+    has_m: bool,
+    m: Timespec,
+    has_c: bool,
+    c: Timespec,
+) {
+    // SAFETY: kernel passes valid `inode`.
+    vfat_setattr(
+        unsafe { Inode::from_raw(inode) },
+        has_a.then_some(a),
+        has_m.then_some(m),
+        has_c.then_some(c),
+    );
+}
+
+extern "C" fn cb_getattr(inode: *const HkInode, out: *mut HkInodeAttr) {
+    // SAFETY: kernel passes valid `inode` and `out`.
+    let attr = vfat_getattr(unsafe { Inode::from_raw(inode) });
+    // SAFETY: `out` is writable.
+    unsafe { *out = attr };
+}
+
+static VFAT_OPS: HkFsOps = {
+    let mut o = HkFsOps::new(
+        c"vfat".as_ptr().cast::<u8>(),
+        FS_REQUIRES_DEV,
+        cb_fill_super,
+    );
+    o.maps_cache = 1;
+    o.use_cont_write = 1;
+    o.can_odirect = 1;
+    o.max_file_size = u32::MAX as u64;
+    o.put_super = Some(cb_put_super);
+    o.statfs = Some(cb_statfs);
+    o.remount = Some(cb_remount);
+    o.write_inode = Some(cb_write_inode);
+    o.sync_inode_metadata = Some(cb_sync_inode_metadata);
+    o.evict_inode = Some(cb_evict_inode);
+    o.get_block = Some(cb_get_block);
+    o.get_block_bmap = Some(cb_get_block_bmap);
+    o.mmu_private_ptr = Some(cb_mmu_private_ptr);
+    o.write_failed = Some(cb_write_failed);
+    o.fsync = Some(cb_fsync);
+    o.lookup = Some(cb_lookup);
+    o.readdir = Some(cb_readdir);
+    o.create = Some(cb_create);
+    o.mkdir = Some(cb_mkdir);
+    o.unlink = Some(cb_unlink);
+    o.rmdir = Some(cb_rmdir);
+    o.rename = Some(cb_rename);
+    o.truncate = Some(cb_truncate);
+    o.fallocate = Some(cb_fallocate);
+    o.update_time = Some(cb_update_time);
+    o.setattr = Some(cb_setattr);
+    o.getattr = Some(cb_getattr);
+    o.d_ops = HkDentryOps {
+        d_hash: Some(vfat_d_hash),
+        d_compare: Some(vfat_d_compare),
+        d_revalidate: Some(vfat_d_revalidate),
+    };
+    o
 };
+
+static FS_HANDLE: AtomicPtr<hk_mod::abi::HkFsHandle> = AtomicPtr::new(core::ptr::null_mut());
+
+extern "C" fn vfat_init() -> i32 {
+    match FsHandle::register(&VFAT_OPS) {
+        Ok(h) => {
+            let raw = core::mem::ManuallyDrop::new(h);
+            // SAFETY: store the registered handle pointer atomically for `vfat_exit`.
+            let ptr: *mut hk_mod::abi::HkFsHandle = unsafe { core::mem::transmute_copy(&*raw) };
+            FS_HANDLE.store(ptr, Ordering::Release);
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+extern "C" fn vfat_exit() {
+    let ptr = FS_HANDLE.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    if !ptr.is_null() {
+        // SAFETY: `ptr` came from `hk_register_fs` in `vfat_init`.
+        let _ = unsafe { hk_mod::abi::hk_unregister_fs(ptr) };
+    }
+}
+
+define_module! {
+    name: "vfat",
+    license: "MIT",
+    description: "Loadable FAT32/VFAT filesystem module",
+    alias: "fs-vfat",
+    init: vfat_init,
+    exit: Some(vfat_exit),
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     /// The clusters a chain walk yields over the FAT `fat` (index =
     /// cluster), then whether it ended in EIO

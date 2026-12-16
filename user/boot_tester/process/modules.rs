@@ -4,7 +4,7 @@
 
 use hk_syscall::{
     O_RDONLY, sys_close, sys_delete_module, sys_exit, sys_finit_module, sys_fork, sys_init_module,
-    sys_open, sys_setuid, sys_wait4,
+    sys_mkdir, sys_mount, sys_open, sys_rmdir, sys_setuid, sys_umount2, sys_wait4,
 };
 
 use crate::harness::{R, check, report_r};
@@ -19,6 +19,7 @@ const EEXIST: i64 = 17;
 
 const DEP_PATH: &[u8] = b"/lib/modules/6.12.0-hk/kernel/test/hk_modtest_dep.ko\0";
 const MOD_PATH: &[u8] = b"/lib/modules/6.12.0-hk/kernel/test/hk_modtest.ko\0";
+const VFAT_PATH: &[u8] = b"/lib/modules/6.12.0-hk/kernel/fs/fat/vfat.ko\0";
 
 fn finit_path(path: &[u8], flags: u32) -> i64 {
     let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
@@ -167,6 +168,48 @@ fn test_hk_ko_lifecycle() -> R {
     check(
         b"proc_clean_after_unload",
         n >= 0 && find_subslice(&buf[..n as usize], b"hk_modtest").is_none(),
+        n,
+    )?;
+
+    // 8. Verify loadable vfat.ko pins refcount while mounted, refuses unload with
+    //    EAGAIN, then unloads cleanly once unmounted and reloads for later tests.
+    let n = read_file(b"/proc/modules\0", &mut buf);
+    check(
+        b"vfat_in_proc_modules",
+        n > 0 && find_subslice(&buf[..n as usize], b"vfat ").is_some(),
+        n,
+    )?;
+    let mnt = b"/tmp/mod_vfat_pin\0";
+    let _ = sys_mkdir(mnt.as_ptr(), 0o755);
+    // Try /dev/vda1 (FAT32 disk partition) or /dev/sda (USB vfat) if present.
+    let mut mounted = false;
+    for dev in [&b"/dev/vda1\0"[..], &b"/dev/sda\0"[..]] {
+        if sys_mount(dev.as_ptr(), mnt.as_ptr(), b"vfat\0".as_ptr(), 0, 0) == 0 {
+            mounted = true;
+            break;
+        }
+    }
+    if mounted {
+        let r = sys_delete_module(b"vfat\0".as_ptr(), 0);
+        check(b"vfat_busy_while_mounted", r == -EAGAIN, r)?;
+        let r = sys_umount2(mnt.as_ptr(), 0);
+        check(b"vfat_umount", r == 0, r)?;
+    }
+    let _ = sys_rmdir(mnt.as_ptr());
+    let r = sys_delete_module(b"vfat\0".as_ptr(), 0);
+    check(b"vfat_unload", r == 0, r)?;
+    let n = read_file(b"/proc/filesystems\0", &mut buf);
+    check(
+        b"vfat_gone_from_filesystems",
+        n > 0 && find_subslice(&buf[..n as usize], b"\tvfat\n").is_none(),
+        n,
+    )?;
+    let r = finit_path(VFAT_PATH, 0);
+    check(b"vfat_reload", r == 0, r)?;
+    let n = read_file(b"/proc/filesystems\0", &mut buf);
+    check(
+        b"vfat_back_in_filesystems",
+        n > 0 && find_subslice(&buf[..n as usize], b"\tvfat\n").is_some(),
         n,
     )?;
     Ok(())

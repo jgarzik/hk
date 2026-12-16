@@ -729,7 +729,7 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     MOD_FS_LIST (spin leaf, registered module filesystems),
     ModuleSbData.data (spin leaf, module s_fs_info pointer),
     ModAio.st (IrqSpinlock leaf, async O_DIRECT completion state in
-    module/fs_dio.rs); exported module locks in
+    module/fs_dio.rs, replacing VfatAio); exported module locks in
     module/blk_exports.rs use per-class sleeping mutexes (8 classes) and
     leaf spinlocks (8 classes) tracked individually by lockdep
 
@@ -2691,7 +2691,7 @@ its mount sets to the FAT sector size (`sb_set_blocksize`), and the
 device's writepage writes only dirty buffers: a device-cache page may
 also hold file-data clusters, which the file's own cache writes. A
 vfat file's pages hold buffers of the same block size, mapped by
-fat_get_block (`fs/vfat/aops.rs`) under the file page's lock. (A new
+fat_get_block (`modules/fs/vfat/aops.rs`) under the file page's lock. (A new
 directory cluster is zeroed in its buffers, Linux fat_zeroed_cluster;
 a file block get_block maps new has its device-cache alias cleaned,
 Linux clean_bdev_bh_alias: file page lock -> device page lock ->
@@ -3146,7 +3146,7 @@ put under a spin lock or in an interrupt handler, so a lookup under a
 spin lock compares a dentry's inode without taking one (unix
 `find_bsd`, Linux d_backing_inode), and an asynchronous direct I/O,
 which may end in an interrupt handler, borrows the inode of the file
-its request holds (vfat `VfatAio`, Linux struct dio's inode).
+its request holds (module `ModAio` in `module/fs_dio.rs`, Linux struct dio's inode).
 
 **Inode free** (`fs/inode.rs` `destroy_inode`, `i_callback`; Linux
 evict -> destroy_inode -> call_rcu(&inode->i_rcu, i_callback)): the
@@ -3189,7 +3189,7 @@ reclaim and drop_caches walks and the inotify shutdown
 take each inode's reference under it (`Inode::igrab`) and work with it
 released, dropping the previous reference unlocked.
 
-**vfat FAT lock** (`fs/vfat/fatent.rs`, Linux fs/fat/fatent.c):
+**vfat FAT lock** (`modules/fs/vfat/fatent.rs`, Linux fs/fat/fatent.c):
 `VfatSbData.fat` (sleeping `sync::Mutex`, Linux sbi->fat_lock /
 lock_fat), one per filesystem, thread context only, serializes a
 free cluster's search and claim (`fat_alloc_clusters`), freeing a
@@ -3217,7 +3217,7 @@ fat_ent_write) changes only its own inode's chain, which that inode's
 pinned buffer, so writers of other entries of the block never clobber
 it.
 
-**vfat entry location lock** (`fs/vfat/mod.rs`, Linux
+**vfat entry location lock** (`modules/fs/vfat/lib.rs`, Linux
 sbi->inode_hash_lock over i_pos): `VfatSbData.ipos` (spin `Mutex<()>`
 leaf but for `Inode.private` and `VfatInode.d` taken to copy an
 inode's data), one per filesystem, thread context only. Every inode's
@@ -3238,7 +3238,7 @@ Order: `i_rwsem` -> page and buffer locks (the bread) -> `ipos` ->
 `Inode.private` -> `VfatInode.d`; nothing sleeps under it; never with
 `VfatSbData.fat`.
 
-**vfat superblock data** (`fs/vfat/mod.rs`, Linux msdos_sb_info in
+**vfat superblock data** (`modules/fs/vfat/lib.rs`, Linux msdos_sb_info in
 s_fs_info): `VfatSbData` is the superblock's `s_fs_info` (Superblock
 lists below), set by the fill before it makes any inode and released
 by put_super (`fat_put_data`, Linux fat_put_super: iput of the FAT's
@@ -3255,7 +3255,7 @@ statfs does through its mount's active reference. `VfatSbData.fat_inode`
 to put_super, borrowed with no lock taken: the FAT's blocks are put on
 its metadata list.
 
-**vfat directory blocks** (`fs/vfat/mod.rs`, Linux fs/fat/dir.c): a
+**vfat directory blocks** (`modules/fs/vfat/lib.rs`, Linux fs/fat/dir.c): a
 directory is walked block by block in the device's buffers
 (`dir_walk`, Linux fat_get_entry: bread, each cluster read ahead) and
 its slots changed in them, under its `i_rwsem` (a rename's: both
@@ -3272,7 +3272,7 @@ dirsync change writes and waits for exactly the buffers it changed
 (sync_dirty_buffer, fat_sync_bhs: buffer lock, no other lock held),
 where Linux does.
 
-**vfat chain cache** (`fs/vfat/cache.rs`, Linux fs/fat/cache.c):
+**vfat chain cache** (`modules/fs/vfat/cache.rs`, Linux fs/fat/cache.c):
 `VfatInode.cache` (spin Mutex, Linux cache_lru_lock), a leaf in
 thread context only, never held with `VfatInode.d` and never across
 the FAT reads. It holds the cached runs, their id (Linux
@@ -5812,7 +5812,7 @@ Rules:
   the writeback's own order) and, for a write, dropped before and
   after (`filemap::invalidate_pages2`: page lock -> i_mmap read -> PTE
   lock to unmap, then i_pages; Linux invalidate_inode_pages2_range).
-- **vfat direct I/O (`fs/vfat/direct.rs`, Linux fat_direct_IO over
+- **Module direct I/O (`module/fs_dio.rs`, Linux fat_direct_IO over
   __blockdev_direct_IO with DIO_LOCKING):** the same bios and
   `DioWait` (`dio::direct_io_map`, through the disk extents
   fat_get_block maps, Linux get_more_blocks),

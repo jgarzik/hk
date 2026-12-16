@@ -6,7 +6,7 @@
 //! hundredths. The mount's offset from UTC is tz=UTC / time_offset=,
 //! else the kernel's timezone (Linux sys_tz, which hk keeps at 0).
 
-use crate::time::Timespec;
+use hk_mod::abi::HkTimespec as Timespec;
 
 const SECS_PER_MIN: i64 = 60;
 const SECS_PER_HOUR: i64 = 60 * 60;
@@ -59,7 +59,7 @@ pub fn fat2unix(off: i64, time: u16, date: u16, cs: u8) -> Timespec {
     if cs != 0 {
         Timespec {
             sec: second + i64::from(cs / 100),
-            nsec: u32::from(cs % 100) * 10_000_000,
+            nsec: i64::from(cs % 100) * 10_000_000,
         }
     } else {
         Timespec {
@@ -118,7 +118,7 @@ pub fn unix2fat(off: i64, ts: Timespec) -> (u16, u16, u8) {
     }
     let time = (hour << 11 | min << 5 | sec >> 1) as u16;
     let date = ((year - 80) << 9 | (mon + 1) << 5 | mday) as u16;
-    let cs = ((ts.sec & 1) * 100 + i64::from(ts.nsec) / 10_000_000) as u8;
+    let cs = ((ts.sec & 1) * 100 + ts.nsec / 10_000_000) as u8;
     (time, date, cs)
 }
 
@@ -145,29 +145,23 @@ pub fn trunc_atime(off: i64, ts: Timespec) -> Timespec {
 mod tests {
     use super::*;
 
-    fn ts(sec: i64, nsec: u32) -> Timespec {
+    fn ts(sec: i64, nsec: i64) -> Timespec {
         Timespec { sec, nsec }
     }
 
-    /// Round trips at 2 s granularity, the clamps, leap days, the
-    /// hundredths and the offset (Linux fat_test's cases in spirit)
     #[test]
     fn conversions() {
-        // 1980-01-01 00:00:00 UTC
         assert_eq!(unix2fat(0, ts(315_532_800, 0)), (0, (1 << 5) | 1, 0));
         assert_eq!(fat2unix(0, 0, (1 << 5) | 1, 0).sec, 315_532_800);
-        // 2017-09-14 18:28:21 (an odd second: 2 s field, 100 cs)
         let t = ts(1_505_413_701, 500_000_000);
         let (time, date, cs) = unix2fat(0, t);
         assert_eq!(cs, 150);
         assert_eq!(fat2unix(0, time, date, 0).sec, 1_505_413_700);
         assert_eq!(fat2unix(0, time, date, cs), t);
-        // 2000-02-29 and 2004-03-01 (leap years)
         for s in [951_782_400, 1_078_099_200] {
             let (time, date, _) = unix2fat(0, ts(s, 0));
             assert_eq!(fat2unix(0, time, date, 0).sec, s);
         }
-        // Before 1980 and past 2107 clamp
         assert_eq!(unix2fat(0, ts(0, 0)), (0, (1 << 5) | 1, 0));
         let far = unix2fat(0, ts(5_000_000_000, 0));
         assert_eq!(
@@ -178,12 +172,10 @@ mod tests {
                 199
             )
         );
-        // time_offset=60: local is an hour ahead of UTC
         let off = tz_offset(true, 60);
         let (time, date, _) = unix2fat(off, ts(1_500_000_000, 0));
         assert_eq!(fat2unix(0, time, date, 0).sec, 1_500_003_600);
         assert_eq!(fat2unix(off, time, date, 0).sec, 1_500_000_000);
-        // A day boundary, local
         assert_eq!(trunc_atime(0, ts(1_600_000_123, 5)).sec, 1_599_955_200);
         assert_eq!(trunc_2secs(ts(1_500_000_001, 7)), ts(1_500_000_000, 0));
     }

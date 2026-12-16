@@ -54,7 +54,6 @@ pub mod nullfs;
 pub mod proc;
 pub mod ramfs;
 pub mod tracefs;
-pub mod vfat;
 
 // Re-exports for convenience
 pub use crate::util::error::KernelError;
@@ -82,7 +81,6 @@ pub use superblock::{
     FileSystemType, LinuxStatFs, MSDOS_SUPER_MAGIC, PROC_SUPER_MAGIC, RAMFS_MAGIC, StatFs,
     SuperBlock, SuperOps, find_filesystem, init_fs_registry, register_filesystem,
 };
-pub use vfat::{VFAT_FILE_OPS, VFAT_TYPE};
 
 use alloc::sync::Arc;
 

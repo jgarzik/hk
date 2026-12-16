@@ -65,6 +65,7 @@ cargo build --manifest-path "$TOP/modules/Cargo.toml" --release --target "$RUST_
 MODULES=(
     "hk-modtest-dep:hk_modtest_dep:hk_modtest_dep:test"
     "hk-modtest:hk_modtest:hk_modtest:test"
+    "hk-mod-vfat:hk_mod_vfat:vfat:fs/fat"
 )
 
 for spec in "${MODULES[@]}"; do

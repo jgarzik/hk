@@ -4,6 +4,7 @@ members = [
     "hk_mod",
     "test/modtest_dep",
     "test/modtest",
+    "fs/vfat",
 ]
 
 [workspace.package]
