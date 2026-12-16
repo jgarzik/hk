@@ -956,8 +956,11 @@ pub struct Task {
     fs: OwnCell<Option<Arc<FsStruct>>>,
     /// Namespace proxy (shared based on CLONE_NEW* flags)
     nsproxy: OwnCell<Option<Arc<NsProxy>>>,
-    /// Name (Linux comm: PR_SET_NAME, exec), NUL-terminated
-    comm: OwnCell<[u8; 16]>,
+    /// Name (Linux comm: PR_SET_NAME, exec, /proc/<pid>/comm), NUL-terminated.
+    /// Stored as two atomic words so any thread in the thread group can update
+    /// under `task_lock` while lock-free readers (`current().comm()`, tracepoints)
+    /// remain race-free.
+    comm: [AtomicU64; 2],
     /// NUMA memory policy (set_mempolicy; inherited by fork)
     mempolicy: OwnCell<crate::mm::mempolicy::TaskMempolicy>,
     /// I/O context (shared when CLONE_IO); also set by others
@@ -1590,8 +1593,7 @@ impl TaskLock<'_> {
 
     /// Its name (Linux get_task_comm)
     pub fn comm(&self) -> [u8; 16] {
-        // SAFETY: as above
-        unsafe { *self.task.comm.get() }
+        self.task.load_comm()
     }
 
     /// Its memory policy
@@ -1660,13 +1662,10 @@ impl TaskLock<'_> {
         unsafe { self.task.mempolicy.replace(p) };
     }
 
-    /// Rename the task (Linux __set_task_comm)
-    ///
-    /// Panics as [`TaskLock::set_mm`]
+    /// Rename the task (Linux __set_task_comm): safe from any thread holding
+    /// `task_lock` (e.g. same-thread-group `/proc/<pid>/comm` writes).
     pub fn set_comm(&mut self, comm: [u8; 16]) {
-        self.owner_check();
-        // SAFETY: as above
-        unsafe { self.task.comm.replace(comm) };
+        self.task.store_comm(comm);
     }
 }
 
@@ -1739,7 +1738,7 @@ impl Task {
             files: OwnCell::new(None),
             fs: OwnCell::new(None),
             nsproxy: OwnCell::new(None),
-            comm: OwnCell::new(alloc.comm),
+            comm: Self::comm_words(alloc.comm),
             mempolicy: OwnCell::new(alloc.mempolicy),
             io_context: OwnCell::new(None),
             utime: AtomicU64::new(0),
@@ -1816,7 +1815,7 @@ impl Task {
             files: OwnCell::new(None),
             fs: OwnCell::new(None),
             nsproxy: OwnCell::new(None),
-            comm: OwnCell::new(*b"swapper\0\0\0\0\0\0\0\0\0"),
+            comm: Self::comm_words(*b"swapper\0\0\0\0\0\0\0\0\0"),
             mempolicy: OwnCell::new(crate::mm::mempolicy::TaskMempolicy::new()),
             io_context: OwnCell::new(None),
             utime: AtomicU64::new(0),
@@ -2141,13 +2140,35 @@ impl Task {
         unsafe { self.nsproxy.get() }
     }
 
+    const fn comm_words(c: [u8; 16]) -> [AtomicU64; 2] {
+        let lo = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let hi = u64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+        [AtomicU64::new(lo), AtomicU64::new(hi)]
+    }
+
+    fn load_comm(&self) -> [u8; 16] {
+        let lo = self.comm[0].load(Ordering::Relaxed).to_ne_bytes();
+        let hi = self.comm[1].load(Ordering::Relaxed).to_ne_bytes();
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&lo);
+        out[8..].copy_from_slice(&hi);
+        out
+    }
+
+    fn store_comm(&self, c: [u8; 16]) {
+        let lo = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let hi = u64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+        self.comm[0].store(lo, Ordering::Relaxed);
+        self.comm[1].store(hi, Ordering::Relaxed);
+    }
+
     /// The name, lock-free
     ///
     /// # Safety
-    /// As [`Task::files`].
+    /// Retained as `unsafe` for signature compatibility with peer lock-free
+    /// accessors; reads atomic words and is race-free.
     pub unsafe fn comm(&self) -> [u8; 16] {
-        // SAFETY: see above
-        unsafe { *self.comm.get() }
+        self.load_comm()
     }
 
     /// Linux PF_* flags

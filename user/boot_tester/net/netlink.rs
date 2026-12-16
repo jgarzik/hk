@@ -1671,6 +1671,14 @@ fn test_uevent_bpf() {
         return fail_why(N, b"trunc_len", g3 as i64);
     }
 
+    // SO_DETACH_FILTER with optlen < 4 must return EINVAL (Linux sk_setsockopt)
+    let bad_det = sys_setsockopt(rx, SOL_SOCKET, SO_DETACH_FILTER, core::ptr::null(), 0) as i32;
+    if bad_det != EINVAL {
+        sys_close(rx as u64);
+        sys_close(tx as u64);
+        return fail_why(N, b"detach_optlen0", bad_det as i64);
+    }
+
     // Detach filter: full message now arrives
     let zero = 0i32;
     let r = sys_setsockopt(

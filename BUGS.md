@@ -1305,3 +1305,7 @@ systemd degrades around cleanly:
 - **`autofs4` idle expiry (`fs/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
   `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
   time-based idle-timeout expiry returns `EAGAIN` (nothing expired).
+- **Classic socket filters outside `AF_PACKET` and `AF_NETLINK` (`net/socket.rs`)**:
+  `SO_ATTACH_FILTER`, `SO_DETACH_FILTER`, and `SO_LOCK_FILTER` currently
+  return `ENOPROTOOPT` on TCP/UDP/raw/ping/unix sockets until Phase 3
+  (`NW`) wires `Sock.filter` into their receive paths.

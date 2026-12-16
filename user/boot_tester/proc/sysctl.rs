@@ -545,6 +545,20 @@ fn test_kernel_uts_and_fs() {
         if !reads(b"/proc/sys/kernel/domainname\0", b"hktest.local\n") {
             return 16;
         }
+        // fs.file-max accepts values below 1024 (Linux SYSCTL_LONG_ZERO); restore after.
+        let mut orig_fmax = [0u8; 64];
+        let fn_len = read_file(b"/proc/sys/fs/file-max\0", &mut orig_fmax);
+        if fn_len <= 1 {
+            return 17;
+        }
+        if write_file(b"/proc/sys/fs/file-max\0", b"512\n") <= 0 {
+            return 18;
+        }
+        let ok_512 = reads(b"/proc/sys/fs/file-max\0", b"512\n");
+        let _ = write_file(b"/proc/sys/fs/file-max\0", &orig_fmax[..fn_len as usize]);
+        if !ok_512 {
+            return 19;
+        }
         0
     });
 }
@@ -599,6 +613,36 @@ fn test_proc_pid_userns_comm() {
             b"         0          0          1\n",
         ) {
             return 21;
+        }
+        // 4. Nested user namespace: parent maps 0->1000, child maps 0->0
+        //    (parent ID 0 => kernel UID 1000), unmapped parent ID 5 fails EPERM.
+        let nested = sys_fork();
+        if nested == 0 {
+            if sys_unshare(CLONE_NEWUSER) != 0 {
+                sys_exit(30);
+            }
+            if write_file(b"/proc/self/setgroups\0", b"deny\n") <= 0 {
+                sys_exit(31);
+            }
+            // In parent ns (which mapped 0->0 only), parent ID 5 is unmapped -> EPERM.
+            if write_file(b"/proc/self/uid_map\0", b"0 5 1\n") != EPERM {
+                sys_exit(32);
+            }
+            if write_file(b"/proc/self/uid_map\0", b"0 0 1\n") <= 0 {
+                sys_exit(33);
+            }
+            if !reads(
+                b"/proc/self/uid_map\0",
+                b"         0          0          1\n",
+            ) {
+                sys_exit(34);
+            }
+            sys_exit(0);
+        }
+        let mut nst = 0;
+        sys_wait4(nested, &mut nst, 0, 0);
+        if nst != 0 {
+            return 22;
         }
         0
     });

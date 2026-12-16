@@ -623,21 +623,15 @@ impl NlSock {
         true
     }
 
-    /// Filter then queue a broadcast message (Linux do_one_broadcast): a
-    /// filter drop discards the message silently without triggering ENOBUFS.
-    fn queue_filtered(&self, mut skb: SkBuff) -> bool {
+    /// Queue a kernel message (reply, ACK, notification, broadcast): runs any
+    /// attached cBPF socket filter first (dropping silently without ENOBUFS),
+    /// then drops with an ENOBUFS overrun when the receive buffer is full
+    /// (Linux netlink_unicast/broadcast from the kernel, MSG_DONTWAIT). Dump
+    /// parts enqueue directly without calling `queue`.
+    pub fn queue(&self, mut skb: SkBuff) -> bool {
         if !self.run_filter(&mut skb) {
             return true;
         }
-        self.queue(skb)
-    }
-
-    /// Queue a kernel message (reply, ACK, notification): dropped with
-    /// an ENOBUFS overrun when the receive buffer is full (Linux
-    /// netlink_unicast/broadcast from the kernel, MSG_DONTWAIT). Its
-    /// `Arc` is allocated GFP_ATOMIC before the queue lock (Linux has
-    /// the skb already); failing that it is dropped like an overrun.
-    pub fn queue(&self, skb: SkBuff) -> bool {
         if !self.charge(skb.truesize()) {
             self.overrun();
             return false;
@@ -946,7 +940,7 @@ pub fn notify(net: &NetNamespace, protocol: i32, skb: SkBuff, portid: u32, repor
     };
     match copy {
         Some(c) => {
-            peer.queue_filtered(c);
+            peer.queue(c);
         }
         None => peer.overrun(),
     }
@@ -1012,13 +1006,13 @@ fn deliver<'a>(
         }
         match skb.clone_gfp(gfp) {
             Some(c) => {
-                s.queue_filtered(c);
+                s.queue(c);
             }
             None => s.overrun(),
         }
     }
     if let Some(s) = first {
-        s.queue_filtered(skb);
+        s.queue(skb);
     }
 }
 

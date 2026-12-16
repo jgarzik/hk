@@ -80,6 +80,25 @@ impl UidGidMap {
         map
     }
 
+    /// Map a contiguous range `[id, id + count)` from this namespace down to
+    /// kernel IDs (Linux `map_id_range_down`): requires a single extent covering
+    /// the entire range.
+    pub fn map_id_range_down(&self, id: u32, count: u32) -> Option<u32> {
+        if count == 0 {
+            return None;
+        }
+        let end = u64::from(id) + u64::from(count);
+        let extents = self.extents.read();
+        for ext in extents.iter() {
+            let ext_start = u64::from(ext.first);
+            let ext_end = ext_start + u64::from(ext.count);
+            if u64::from(id) >= ext_start && end <= ext_end {
+                return Some(ext.lower_first + (id - ext.first));
+            }
+        }
+        None
+    }
+
     /// Map an ID from this namespace to the parent namespace
     ///
     /// Returns None if the ID is not mapped.
@@ -129,9 +148,10 @@ impl UidGidMap {
     }
 
     /// Format mapping extents in Linux `/proc/<pid>/{uid,gid}_map` format
-    /// (`"%10u %10u %10u\n"` per extent). Pre-reserves outside the spin lock
-    /// so no allocation occurs under `extents.read()`.
-    pub fn format_map(&self) -> Vec<u8> {
+    /// (`"%10u %10u %10u\n"` per extent), projecting `lower_first` through
+    /// `project_lower` (Linux `uid_m_show`/`gid_m_show`). Pre-reserves outside
+    /// the spin lock so no allocation occurs under `extents.read()`.
+    pub fn format_map_with(&self, project_lower: impl Fn(u32) -> u32) -> Vec<u8> {
         let mut copy: Vec<UidGidExtent> = Vec::new();
         loop {
             let n = self.extents.read().len();
@@ -150,7 +170,8 @@ impl UidGidMap {
         }
         let mut out = Vec::new();
         for e in copy {
-            let line = alloc::format!("{:10} {:10} {:10}\n", e.first, e.lower_first, e.count);
+            let lower = project_lower(e.lower_first);
+            let line = alloc::format!("{:10} {:10} {:10}\n", e.first, lower, e.count);
             out.extend_from_slice(line.as_bytes());
         }
         out
@@ -390,11 +411,28 @@ impl UserNamespace {
     /// Write `/proc/<pid>/uid_map` (`is_gid == false`) or `gid_map` (`true`)
     /// (Linux map_write + new_idmap_permitted).
     pub fn write_id_map(&self, text: &str, is_gid: bool) -> Result<(), KernelError> {
-        let extents = parse_id_map(text)?;
+        let mut extents = parse_id_map(text)?;
         let map = if is_gid { &self.gid_map } else { &self.uid_map };
         if map.is_set() {
             return Err(KernelError::NotPermitted);
         }
+        let Some(ref parent) = self.parent else {
+            return Err(KernelError::NotPermitted);
+        };
+        let parent_map = if is_gid {
+            &parent.gid_map
+        } else {
+            &parent.uid_map
+        };
+        // Linux map_write: translate each extent's lower_first through parent's
+        // map to kernel global IDs; fail EPERM if any range is unmapped.
+        for ext in &mut extents {
+            let Some(klower) = parent_map.map_id_range_down(ext.lower_first, ext.count) else {
+                return Err(KernelError::NotPermitted);
+            };
+            ext.lower_first = klower;
+        }
+
         let cred = percpu::current_cred();
         let cap = if is_gid {
             crate::task::CAP_SETGID
@@ -403,7 +441,7 @@ impl UserNamespace {
         };
         let permitted = if crate::task::capable(cap) {
             true
-        } else if extents.len() == 1 && extents[0].count == 1 {
+        } else if extents.len() == 1 && extents[0].count == 1 && self.owner == cred.euid {
             if is_gid {
                 self.setgroups_denied() && extents[0].lower_first == cred.egid
             } else {
@@ -416,6 +454,26 @@ impl UserNamespace {
             return Err(KernelError::NotPermitted);
         }
         map.set_mapping(extents)
+    }
+
+    /// Format `/proc/<pid>/{uid,gid}_map` from `reader`'s user namespace
+    /// (Linux `uid_m_show` / `gid_m_show`).
+    pub fn format_id_map(&self, reader: &UserNamespace, is_gid: bool) -> Vec<u8> {
+        let lower_ns: &UserNamespace = if core::ptr::eq(reader, self)
+            && let Some(ref p) = reader.parent
+        {
+            p
+        } else {
+            reader
+        };
+        let map = if is_gid { &self.gid_map } else { &self.uid_map };
+        map.format_map_with(|klower| {
+            if is_gid {
+                lower_ns.from_kgid(klower).unwrap_or(u32::MAX)
+            } else {
+                lower_ns.from_kuid(klower).unwrap_or(u32::MAX)
+            }
+        })
     }
 
     /// Get the kernel GID from a namespace GID
@@ -446,5 +504,20 @@ mod tests {
     fn nests_33_levels() {
         assert!((0..=32).all(may_nest));
         assert!(!may_nest(33));
+    }
+
+    #[test]
+    fn nested_id_map_translation() {
+        let p = UidGidMap::default();
+        p.set_mapping(alloc::vec![UidGidExtent {
+            first: 0,
+            lower_first: 1000,
+            count: 10,
+        }])
+        .unwrap();
+        assert_eq!(p.map_id_range_down(0, 1), Some(1000));
+        assert_eq!(p.map_id_range_down(2, 5), Some(1002));
+        assert_eq!(p.map_id_range_down(9, 2), None);
+        assert_eq!(p.map_id_range_down(50, 1), None);
     }
 }

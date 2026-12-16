@@ -1731,8 +1731,8 @@ fn read_pid_rw(t: &TaskRef, kind: PidRwKind) -> Vec<u8> {
             out.push(b'\n');
             out
         }
-        PidRwKind::UidMap => task_user_ns(t).uid_map.format_map(),
-        PidRwKind::GidMap => task_user_ns(t).gid_map.format_map(),
+        PidRwKind::UidMap => task_user_ns(t).format_id_map(&crate::ns::current_user_ns(), false),
+        PidRwKind::GidMap => task_user_ns(t).format_id_map(&crate::ns::current_user_ns(), true),
         PidRwKind::Setgroups => {
             if task_user_ns(t).setgroups_denied() {
                 b"deny\n".to_vec()
@@ -1781,9 +1781,8 @@ fn write_pid_rw(
         if len == 0 {
             return Ok(0);
         }
-        // Linux comm_write: only same-task/same-thread-group may write;
-        // hk's Task.comm is OwnCell so restrict to the owning task itself.
-        if t.tid() != crate::task::percpu::current_tid() {
+        // Linux comm_write: any thread in the same thread group may write.
+        if t.pid != crate::task::percpu::current_pid() {
             return Err(KernelError::InvalidArgument);
         }
         // Linux comm_write copies up to TASK_COMM_LEN - 1 (15) bytes without

@@ -65,7 +65,7 @@ pub static FS_CTLS: &[crate::sysctl::Ctl] = &[
         mode: 0o644,
         show: || alloc::vec![FILE_MAX.load(Ordering::Relaxed) as i64],
         store: |v| {
-            crate::sysctl::range(v[0], 1024, i64::MAX)?;
+            crate::sysctl::range(v[0], 0, i64::MAX)?;
             FILE_MAX.store(v[0] as u64, Ordering::Relaxed);
             Ok(())
         },
