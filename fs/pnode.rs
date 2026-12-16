@@ -1198,10 +1198,7 @@ pub fn propagation_info(ns: &NsTree, m: &Mount, root: &Path) -> (u64, u64, u64, 
         prop |= MS_SLAVE;
         let master_g = links(ns, l.master).group_id;
         master_id = u64::from(master_g);
-        let dom = get_dominating_id(ns, m, root);
-        if dom != 0 && dom != master_g {
-            dom_id = u64::from(dom);
-        }
+        dom_id = u64::from(get_dominating_id(ns, m, root));
     }
     if m.is_unbindable() {
         prop |= MS_UNBINDABLE;
@@ -1210,6 +1207,32 @@ pub fn propagation_info(ns: &NsTree, m: &Mount, root: &Path) -> (u64, u64, u64, 
         prop = MS_PRIVATE;
     }
     (prop, peer_group, master_id, dom_id)
+}
+
+/// Linux `propagation_would_overmount(from, to, mp)`: true when `from` is
+/// shared, `to.root == mp`, and `from` is a peer of `to` or any ancestor
+/// master of `to`. Under `NAMESPACE_SEM`.
+pub fn propagation_would_overmount(
+    ns: &NsTree,
+    from: &Mount,
+    to: &Mount,
+    mp: &super::dentry::DentryRef,
+) -> bool {
+    if !is_shared(ns, from) {
+        return false;
+    }
+    if !super::dentry::DentryRef::ptr_eq(&to.root, mp) {
+        return false;
+    }
+    let from_ptr = core::ptr::from_ref(from);
+    let mut cur = core::ptr::from_ref(to);
+    while !cur.is_null() {
+        if peers(ns, from_ptr, cur) {
+            return true;
+        }
+        cur = links(ns, cur).master;
+    }
+    false
 }
 
 /// Copy sharing group from `from` to `to` (`MOVE_MOUNT_SET_GROUP`, Linux

@@ -30,10 +30,12 @@ const MOUNT_ATTR_NOEXEC: u64 = 0x08;
 
 const STATMOUNT_SB_BASIC: u64 = 0x01;
 const STATMOUNT_MNT_BASIC: u64 = 0x02;
+const STATMOUNT_PROPAGATE_FROM: u64 = 0x04;
 const STATMOUNT_MNT_ROOT: u64 = 0x08;
 const STATMOUNT_MNT_POINT: u64 = 0x10;
 const STATMOUNT_FS_TYPE: u64 = 0x20;
 const LSMT_ROOT: u64 = u64::MAX;
+const MS_SHARED: u64 = 1 << 20;
 
 const EINVAL: i64 = -22;
 const EROFS: i64 = -30;
@@ -399,10 +401,40 @@ pub fn run_tests() {
     }
     print(b"MOUNT_API_OPEN_TREE:OK\n");
 
-    // 4. mount_setattr probe (-1, NULL, 0, NULL, 0) + attached toggle
+    // 4. mount_setattr probe (-1, NULL, 0, NULL, 0), no-op short-circuit,
+    // non-root EINVAL, attached ro toggle, and MS_SHARED group allocation.
     let probe = sys_mount_setattr(-1, core::ptr::null(), 0, core::ptr::null(), 0);
     if probe != EINVAL {
         fail(b"MOUNT_API_SETATTR", b"probe_einval", probe);
+        return;
+    }
+    let noop = MountAttr::default();
+    let r_noop = sys_mount_setattr(
+        -1,
+        b"/nonexistent_noop_path\0".as_ptr(),
+        0,
+        (&noop as *const MountAttr).cast::<u8>(),
+        core::mem::size_of::<MountAttr>(),
+    );
+    if r_noop != 0 {
+        fail(b"MOUNT_API_SETATTR", b"noop_shortcircuit", r_noop);
+        return;
+    }
+    let _ = sys_mkdir(b"/tmp/mapi_a/not_a_mnt\0".as_ptr(), 0o755);
+    let set_ro = MountAttr {
+        attr_set: MOUNT_ATTR_RDONLY,
+        ..MountAttr::default()
+    };
+    let r_sub = sys_mount_setattr(
+        AT_FDCWD,
+        b"/tmp/mapi_a/not_a_mnt\0".as_ptr(),
+        0,
+        (&set_ro as *const MountAttr).cast::<u8>(),
+        core::mem::size_of::<MountAttr>(),
+    );
+    let _ = sys_rmdir(b"/tmp/mapi_a/not_a_mnt\0".as_ptr());
+    if r_sub != EINVAL {
+        fail(b"MOUNT_API_SETATTR", b"nonroot_einval", r_sub);
         return;
     }
     let clr_ro = MountAttr {
@@ -422,6 +454,21 @@ pub fn run_tests() {
     }
     if write_file(b"/tmp/mapi_b/now_rw\0", b"ok") != 2 {
         fail(b"MOUNT_API_SETATTR", b"write_after_clr_ro", -1);
+        return;
+    }
+    let make_shared = MountAttr {
+        propagation: MS_SHARED,
+        ..MountAttr::default()
+    };
+    let r_sh = sys_mount_setattr(
+        AT_FDCWD,
+        b"/tmp/mapi_a\0".as_ptr(),
+        0,
+        (&make_shared as *const MountAttr).cast::<u8>(),
+        core::mem::size_of::<MountAttr>(),
+    );
+    if r_sh != 0 {
+        fail(b"MOUNT_API_SETATTR", b"make_shared", r_sh);
         return;
     }
     print(b"MOUNT_API_SETATTR:OK\n");
@@ -489,6 +536,7 @@ pub fn run_tests() {
             mnt_id: id,
             param: STATMOUNT_SB_BASIC
                 | STATMOUNT_MNT_BASIC
+                | STATMOUNT_PROPAGATE_FROM
                 | STATMOUNT_MNT_ROOT
                 | STATMOUNT_MNT_POINT
                 | STATMOUNT_FS_TYPE,
@@ -508,8 +556,18 @@ pub fn run_tests() {
         let ft = cstr_at(&sm.str_buf, sm.fs_type);
         if mp == b"/tmp/mapi_a" {
             let want_attrs = MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC;
-            if ft != b"tmpfs" || (sm.mnt_attr & want_attrs) != want_attrs || sm.mnt_id != id {
-                fail(b"MOUNT_API_STAT_LIST", b"mapi_a_attrs", sm.mnt_attr as i64);
+            if ft != b"tmpfs"
+                || (sm.mnt_attr & want_attrs) != want_attrs
+                || sm.mnt_id != id
+                || (sm.mnt_propagation & MS_SHARED) == 0
+                || sm.mnt_peer_group == 0
+                || (sm.mask & STATMOUNT_PROPAGATE_FROM) == 0
+            {
+                fail(
+                    b"MOUNT_API_STAT_LIST",
+                    b"mapi_a_attrs",
+                    sm.mnt_propagation as i64,
+                );
                 return;
             }
             found_a = true;
@@ -633,6 +691,38 @@ pub fn run_tests() {
         fail(b"MOUNT_API_BENEATH", b"umount_top", u);
         return;
     }
+    // Reject mounting beneath "/" (caller's root mount) and mounting beneath self.
+    let bad_root_fd = match create_tmpfs_mnt(b"hk-bad-root\0", 0) {
+        Ok(fd) => fd,
+        Err(e) => {
+            fail(b"MOUNT_API_BENEATH", b"create_bad_root", e);
+            return;
+        }
+    };
+    let r_root = sys_move_mount(
+        bad_root_fd,
+        b"\0".as_ptr(),
+        AT_FDCWD,
+        b"/\0".as_ptr(),
+        MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_BENEATH,
+    );
+    sys_close(bad_root_fd as u64);
+    if r_root != EINVAL {
+        fail(b"MOUNT_API_BENEATH", b"beneath_root_einval", r_root);
+        return;
+    }
+    let r_self = sys_move_mount(
+        AT_FDCWD,
+        b"/tmp/mapi_a/sub\0".as_ptr(),
+        AT_FDCWD,
+        b"/tmp/mapi_a/sub\0".as_ptr(),
+        MOVE_MOUNT_BENEATH,
+    );
+    if r_self != EINVAL {
+        fail(b"MOUNT_API_BENEATH", b"beneath_self_einval", r_self);
+        return;
+    }
+
     let n = read_file(b"/tmp/mapi_a/sub/under\0", &mut rbuf);
     if n != 7 || &rbuf[..7] != b"beneath" {
         fail(b"MOUNT_API_BENEATH", b"read_beneath", n);

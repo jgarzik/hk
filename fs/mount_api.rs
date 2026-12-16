@@ -37,6 +37,7 @@ use crate::uaccess::{
 };
 use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
+use crate::util::pod::IntoBytes;
 
 // ============================================================================
 // Linux UAPI constants & structures (include/uapi/linux/mount.h)
@@ -336,6 +337,11 @@ fn map_uaccess_str(e: UaccessError) -> KernelError {
 }
 
 fn append_option(opts: &mut Vec<u8>, key: &[u8], val: Option<&[u8]>) -> Result<(), KernelError> {
+    // Reject delimiters that would silently split one fsconfig parameter into
+    // multiple comma-separated mount(2) options.
+    if key.iter().any(|&b| b == b',' || b == b'=') || val.is_some_and(|v| v.contains(&b',')) {
+        return Err(KernelError::InvalidArgument);
+    }
     let extra = usize::from(!opts.is_empty()) + key.len() + val.map_or(0, |v| 1 + v.len());
     if opts.len() + extra > MAX_MOUNT_DATA {
         return Err(KernelError::InvalidArgument);
@@ -793,6 +799,9 @@ pub fn sys_fsconfig(
             if !key_ptr.is_null() || !val_ptr.is_null() || aux != 0 {
                 return Err(KernelError::InvalidArgument);
             }
+            if !capable(CAP_SYS_ADMIN) {
+                return Err(KernelError::NotPermitted);
+            }
             let mut st = fc.state.lock();
             if st.phase != FcPhase::Create {
                 return Err(KernelError::Busy);
@@ -826,6 +835,9 @@ pub fn sys_fsconfig(
             if !key_ptr.is_null() || !val_ptr.is_null() || aux != 0 {
                 return Err(KernelError::InvalidArgument);
             }
+            if !capable(CAP_SYS_ADMIN) {
+                return Err(KernelError::NotPermitted);
+            }
             let mut st = fc.state.lock();
             if st.phase != FcPhase::Reconfigure {
                 return Err(KernelError::Busy);
@@ -838,7 +850,10 @@ pub fn sys_fsconfig(
             };
             {
                 let _s = mnt.sb.s_umount.write();
-                reconfigure_super(&mnt.sb, target_ro, &st.options)?;
+                if let Err(e) = reconfigure_super(&mnt.sb, target_ro, &st.options) {
+                    st.phase = FcPhase::Failed;
+                    return Err(e);
+                }
                 if st.sb_flags_mask & (SB_SYNCHRONOUS | SB_DIRSYNC) != 0 {
                     let cur = mnt.sb.flags() & (SB_SYNCHRONOUS | SB_DIRSYNC);
                     let mask = st.sb_flags_mask & (SB_SYNCHRONOUS | SB_DIRSYNC);
@@ -986,6 +1001,11 @@ pub fn sys_mount_setattr(
     let (set_bits, clr_bits) = parse_mount_setattr_bits(attr.attr_set, attr.attr_clr)?;
     let prop = parse_propagation(attr.propagation)?;
 
+    // Linux wants_mount_setattr(): empty attr struct is a no-op before lookup.
+    if attr.attr_set == 0 && attr.attr_clr == 0 && attr.propagation == 0 {
+        return Ok(0);
+    }
+
     if !capable(CAP_SYS_ADMIN) {
         return Err(KernelError::NotPermitted);
     }
@@ -1066,7 +1086,7 @@ pub fn sys_statmount(
         got_mask |= STATMOUNT_MNT_BASIC;
     }
 
-    if req_mask & STATMOUNT_PROPAGATE_FROM != 0 && data.propagate_from != 0 {
+    if req_mask & STATMOUNT_PROPAGATE_FROM != 0 {
         out.propagate_from = data.propagate_from;
         got_mask |= STATMOUNT_PROPAGATE_FROM;
     }
@@ -1101,11 +1121,8 @@ pub fn sys_statmount(
     } else if bufsize > 0 {
         // Linux copy_statmount_to_user: partial header copy when no strings were
         // requested (e.g. querying `size` and `mask` with a small buffer).
-        // SAFETY: `UserStatMount` is Pod (`IntoBytes`), so reading its byte
-        // representation for `copy_to_user` is sound.
-        let raw =
-            unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&out).cast::<u8>(), bufsize) };
-        copy_to_user(buf_ptr.addr(), raw).map_err(|_| KernelError::BadAddress)?;
+        copy_to_user(buf_ptr.addr(), &out.as_bytes()[..bufsize])
+            .map_err(|_| KernelError::BadAddress)?;
     }
     Ok(0)
 }

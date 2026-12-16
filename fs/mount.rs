@@ -2606,7 +2606,8 @@ pub fn clone_detached_tree(src: &Path, recursive: bool) -> Result<MountRef, Kern
 
 /// Lock the parent mountpoint directly beneath the topmost mount on `p` for
 /// `move_mount(..., MOVE_MOUNT_BENEATH)` (Linux `do_lock_mount` with `beneath`).
-fn lock_mount_beneath(p: &Path) -> Result<LockedMp, KernelError> {
+/// Returns `(LockedMp, top_mnt)`.
+fn lock_mount_beneath(p: &Path) -> Result<(LockedMp, MountRef), KernelError> {
     loop {
         let (top_mnt, parent, mp_dentry) = {
             let ml = MOUNT_LOCK.read_excl();
@@ -2644,15 +2645,57 @@ fn lock_mount_beneath(p: &Path) -> Result<LockedMp, KernelError> {
         if top_mnt.flags() & MNT_LOCKED != 0 || !check_mnt(&parent) {
             return Err(KernelError::InvalidArgument);
         }
+        if let Some(fs) = crate::task::percpu::current_fs()
+            && MountRef::ptr_eq(&top_mnt, &fs.get_root().mnt)
+        {
+            return Err(KernelError::InvalidArgument);
+        }
         if dir.is_dead() || mp_dentry.cant_mount() || !parent.is_mounted() {
             return Err(KernelError::NotFound);
         }
-        return Ok(LockedMp {
-            ns,
-            _dir: lock,
-            at: Path::new(parent, mp_dentry),
-        });
+        return Ok((
+            LockedMp {
+                ns,
+                _dir: lock,
+                at: Path::new(parent, mp_dentry),
+            },
+            top_mnt,
+        ));
     }
+}
+
+/// True if `p1` is an ancestor of (or equal to) `p2` in the mount tree (Linux `mount_is_ancestor`).
+fn mount_is_ancestor(ns: &NsTree, p1: &MountRef, p2: &MountRef) -> bool {
+    let mut cur = p2.clone();
+    loop {
+        if MountRef::ptr_eq(&cur, p1) {
+            return true;
+        }
+        let Some(parent) = cur.get_parent(ns) else {
+            return false;
+        };
+        cur = parent;
+    }
+}
+
+/// Linux `can_move_mount_beneath`: validate that `from` may be tucked beneath
+/// `top_mnt` (which is mounted on `mp = (parent, mp_dentry)`).
+fn can_move_mount_beneath(
+    ns: &NsTree,
+    from: &MountRef,
+    top_mnt: &MountRef,
+    mp: &Path,
+) -> Result<(), KernelError> {
+    if mount_is_ancestor(ns, top_mnt, from) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if super::pnode::propagation_would_overmount(ns, &mp.mnt, top_mnt, &mp.dentry) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if check_mnt(from) && super::pnode::propagation_would_overmount(ns, &mp.mnt, from, &mp.dentry) {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(())
 }
 
 /// Attach a detached mount or move an attached mount for `move_mount(2)`
@@ -2666,14 +2709,18 @@ pub fn do_move_mount_api(from: &Path, to: &Path, beneath: bool) -> Result<(), Ke
         return Err(KernelError::InvalidArgument);
     }
 
-    let mut l = if beneath {
-        lock_mount_beneath(to)?
+    let (mut l, top_mnt) = if beneath {
+        let (locked, top) = lock_mount_beneath(to)?;
+        (locked, Some(top))
     } else {
-        lock_mount(to)?
+        (lock_mount(to)?, None)
     };
     let (ns, mp): (&mut NsTree, _) = (&mut l.ns, &l.at);
     if !check_mnt(&mp.mnt) {
         return Err(KernelError::InvalidArgument);
+    }
+    if let Some(ref top) = top_mnt {
+        can_move_mount_beneath(ns, &from.mnt, top, mp)?;
     }
 
     let shared = |m: &Mount| super::pnode::is_shared(ns, m);
@@ -2762,10 +2809,18 @@ pub fn do_mount_setattr(
     prop: Option<super::pnode::Prop>,
     recursive: bool,
 ) -> Result<(), KernelError> {
+    if !DentryRef::ptr_eq(&path.dentry, &path.mnt.root) {
+        return Err(KernelError::InvalidArgument);
+    }
     let mut ns = namespace_lock();
     let attached = check_mnt(&path.mnt);
     if !attached && !path.mnt.is_detached() {
         return Err(KernelError::InvalidArgument);
+    }
+    // Allocate peer group IDs before mutating any flags or propagation (Linux
+    // mount_setattr_prepare / change_type) so MS_SHARED actually creates a group.
+    if prop == Some(super::pnode::Prop::Shared) {
+        super::pnode::invent_group_ids(&mut ns, &path.mnt, recursive)?;
     }
     let targets: Vec<MountRef> = if recursive {
         walk(&path.mnt, &*ns).collect()
