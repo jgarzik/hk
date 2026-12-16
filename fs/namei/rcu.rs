@@ -940,7 +940,7 @@ impl Nd<'_> {
         // handle_mounts: what is mounted on it crossed in RCU mode, else
         // try_to_unlazy_next and traverse_mounts in ref mode
         let (mut mnt, mut d, mut seq, mut inode) = (cur.mnt, child, seq, inode);
-        if child.is_mountpoint() {
+        if child.is_mountpoint() || child.is_managed() {
             let Some((m, r, s)) = self.follow_mount_rcu(rc.g, mnt, child, seq, f) else {
                 let (at, c) = self.try_to_unlazy_next(rc, cur, child, seq, f.cached, puts)?;
                 return Ok(Step::Lazy(To::Step {
@@ -1042,7 +1042,7 @@ impl Nd<'_> {
         mut seq: u32,
         f: LookupFlags,
     ) -> Option<(&'g Mount, &'g Dentry, u32)> {
-        if f.no_xdev {
+        if f.no_xdev || d.is_managed() {
             return None;
         }
         while d.is_mountpoint() {
@@ -1056,6 +1056,9 @@ impl Nd<'_> {
             mnt = m;
             d = m.root_rcu(g);
             seq = d.d_seq_begin();
+            if d.is_managed() {
+                return None;
+            }
         }
         Some((mnt, d, seq))
     }

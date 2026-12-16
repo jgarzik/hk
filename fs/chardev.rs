@@ -96,6 +96,8 @@ pub mod major {
     pub const TTYS: DevMajor = 4;
     /// TTY special devices (/dev/tty, /dev/console, /dev/ptmx)
     pub const TTYAUX: DevMajor = 5;
+    /// Miscellaneous character devices (/dev/autofs, etc., Linux MISC_MAJOR)
+    pub const MISC: DevMajor = 10;
     /// Unix98 pty slave devices (/dev/pts/*, majors 136..=143)
     pub const UNIX98_PTY_SLAVE_MAJOR: DevMajor = 136;
     /// AMBA serial ports (ttyAMA*, the arm64 PL011)
@@ -489,6 +491,39 @@ fn mem_devnode(d: &Device) -> Option<DevNode> {
     })
 }
 
+/// The misc class (Linux drivers/char/misc.c misc_class)
+pub static MISC_CLASS: Class = Class::new("misc", Some(misc_devnode));
+
+fn misc_devnode(d: &Device) -> Option<DevNode> {
+    let minor = d.devt?.minor;
+    let mode = match minor {
+        // /dev/autofs (Linux AUTOFS_MINOR = 235)
+        235 => 0o600,
+        _ => 0o660,
+    };
+    Some(DevNode {
+        name: d.name().into(),
+        mode,
+    })
+}
+
+/// Register a miscellaneous character device (major 10, Linux `misc_register`),
+/// creating both `/dev/<name>` and `/sys/class/misc/<name>`.
+pub fn register_misc_device(
+    name: &str,
+    minor: DevMinor,
+    dev: Arc<dyn CharDevice>,
+) -> Result<(), KernelError> {
+    let devt = DevId::new(major::MISC, minor);
+    register_chardev(devt, dev)?;
+    let _ = device_create(DeviceInfo {
+        class: Some(&MISC_CLASS),
+        devt: Some(devt),
+        ..DeviceInfo::named(name)
+    });
+    Ok(())
+}
+
 /// Register the mem character devices (Linux chr_dev_init): the
 /// drivers, the class and its devices
 pub fn register_builtin_chardevs() {
@@ -518,4 +553,6 @@ pub fn register_builtin_chardevs() {
             ..DeviceInfo::named(name)
         });
     }
+    MISC_CLASS.register();
+    crate::fs::autofs::init_autofs_dev();
 }

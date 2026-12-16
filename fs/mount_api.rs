@@ -601,6 +601,7 @@ pub fn sys_fspick(dfd: i32, path_ptr: UserPtr<u8>, flags: u32) -> KernelResult<i
     let name = getname(path_ptr, empty_ok)?;
     let lf = LookupFlags {
         follow: flags & FSPICK_SYMLINK_NOFOLLOW == 0,
+        no_automount: flags & FSPICK_NO_AUTOMOUNT != 0,
         ..LookupFlags::open()
     };
     let p = filename_lookup(dfd, &name, lf)?;
@@ -900,6 +901,7 @@ pub fn sys_open_tree(dfd: i32, filename_ptr: UserPtr<u8>, flags: u32) -> KernelR
     let name = getname(filename_ptr, empty_ok)?;
     let lf = LookupFlags {
         follow: flags & (fflags::AT_SYMLINK_NOFOLLOW as u32) == 0,
+        no_automount: flags & (fflags::AT_NO_AUTOMOUNT as u32) != 0,
         ..LookupFlags::open()
     };
     let p = filename_lookup(dfd, &name, lf)?;
@@ -938,16 +940,14 @@ pub fn sys_move_mount(
 
     let from_lf = LookupFlags {
         follow: flags & MOVE_MOUNT_F_SYMLINKS != 0,
+        no_automount: flags & MOVE_MOUNT_F_AUTOMOUNTS == 0,
         ..LookupFlags::open()
     };
     let to_lf = LookupFlags {
         follow: flags & MOVE_MOUNT_T_SYMLINKS != 0,
+        no_automount: flags & MOVE_MOUNT_T_AUTOMOUNTS == 0,
         ..LookupFlags::open()
     };
-    let _ = (
-        flags & MOVE_MOUNT_F_AUTOMOUNTS,
-        flags & MOVE_MOUNT_T_AUTOMOUNTS,
-    );
 
     let from_path = filename_lookup(from_dfd, &from_name, from_lf)?;
     let to_path = filename_lookup(to_dfd, &to_name, to_lf)?;
@@ -989,6 +989,7 @@ pub fn sys_mount_setattr(
     let name = getname_maybe_null(path_ptr, at_flags)?;
     let lf = LookupFlags {
         follow: flags & (fflags::AT_SYMLINK_NOFOLLOW as u32) == 0,
+        no_automount: flags & (fflags::AT_NO_AUTOMOUNT as u32) != 0,
         ..LookupFlags::open()
     };
     let p = filename_lookup(dfd, &name, lf)?;

@@ -87,7 +87,8 @@ fn stat_path(
         return Err(KernelError::InvalidArgument);
     }
     let path = getname_maybe_null(path_ptr, flags)?;
-    let p = filename_lookup(dirfd, &path, LookupFlags::at(flags))?;
+    // Linux vfs_fstatat: stat/lstat/newfstatat never trigger automounts on the final component.
+    let p = filename_lookup(dirfd, &path, LookupFlags::at(flags | AT_NO_AUTOMOUNT))?;
     let inode = p.get_inode().ok_or(KernelError::NotFound)?;
     Ok(statbuf.write(&fill_stat(&inode)?)?)
 }

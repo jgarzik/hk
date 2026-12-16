@@ -361,6 +361,7 @@ pub fn run_all_tests() {
     isolated(b"VFAT_DOTDOT", fs::vfat_disk::run_tests);
     isolated(b"EXT4_RO_MOUNT", fs::ext4::run_tests);
     isolated(b"MOUNT_API_FSOPEN", fs::mount_api::run_tests);
+    isolated(b"AUTOFS_DEV", fs::autofs::run_tests);
     fs::tmpfs::run_tests();
     time::timerfd::run_tests();
     time::posix_timer::run_tests();

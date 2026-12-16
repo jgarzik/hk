@@ -1680,6 +1680,7 @@ pub fn init_fs_registry() {
         &super::ramfs::tmpfs::TMPFS_TYPE,
         &super::proc::PROCFS_TYPE,
         &super::devpts::DEVPTS_TYPE,
+        &super::autofs::AUTOFS_TYPE,
         &crate::cgroup::cgroupfs::CGROUPFS_TYPE,
     ] {
         register_filesystem(t).expect("built-in fs type");

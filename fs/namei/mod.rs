@@ -27,7 +27,7 @@ use crate::fs::File;
 use crate::fs::KernelError;
 use crate::fs::dac::{MAY_EXEC, permission_as};
 use crate::fs::dentry::{Dentry, DentryRef, LookupBits, d_invalidate};
-use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW};
 use crate::fs::fsstruct::FsStruct;
 use crate::fs::inode::{Inode, InodeMode, InodeRef, Link, Uid};
 use crate::fs::mount::{
@@ -81,6 +81,9 @@ pub struct LookupFlags {
     /// way (Linux path_parentat: link_path_walk's LOOKUP_PARENT
     /// throughout, the last name not walked)
     pub parent: bool,
+    /// Do not trigger automounts on the final component (Linux AT_NO_AUTOMOUNT
+    /// / !LOOKUP_AUTOMOUNT).
+    pub no_automount: bool,
 }
 
 impl LookupFlags {
@@ -106,6 +109,7 @@ impl LookupFlags {
     pub fn at(at: i32) -> Self {
         Self {
             follow: at & AT_SYMLINK_NOFOLLOW == 0,
+            no_automount: at & AT_NO_AUTOMOUNT != 0,
             ..Self::open()
         }
     }
@@ -571,17 +575,30 @@ fn may_lookup(c: &Cred, dir: &Dentry) -> Result<InodeRef, KernelError> {
     Ok(inode)
 }
 
-/// What is mounted on `p` (Linux handle_mounts): crossed, or EXDEV for
-/// a no-xdev walk
-fn step_mounts(p: Path, f: LookupFlags) -> Result<Path, KernelError> {
-    if !f.no_xdev {
-        return Ok(follow_mount(p));
-    }
-    let q = follow_mount(p.clone());
-    if q.same(&p) {
-        Ok(q)
-    } else {
-        Err(KernelError::CrossDevice)
+/// What is mounted on `p` (Linux handle_mounts / follow_managed): run
+/// `d_manage` (autofs triggers) and cross mounts in a loop, or EXDEV for
+/// a no-xdev walk. `last` is true for the walk's final component (where
+/// `f.no_automount` suppresses automount triggers).
+fn step_mounts(mut p: Path, f: LookupFlags, last: bool) -> Result<Path, KernelError> {
+    let allow_automount = !last || !f.no_automount;
+    loop {
+        if p.dentry.is_managed()
+            && let Some(manage) = p.dentry.d_op_manage()
+        {
+            match manage(&p, allow_automount) {
+                Ok(()) => {}
+                Err(KernelError::IsDirectory) => return Ok(p),
+                Err(e) => return Err(e),
+            }
+        }
+        let q = follow_mount(p.clone());
+        if q.same(&p) {
+            return Ok(q);
+        }
+        if f.no_xdev {
+            return Err(KernelError::CrossDevice);
+        }
+        p = q;
     }
 }
 
@@ -1025,7 +1042,7 @@ impl<'a> Nd<'a> {
         last: bool,
         w: &mut RefWalk<'_, '_>,
     ) -> Result<Path, KernelError> {
-        let child = step_mounts(Path::new(cur.mnt.clone(), d), w.f)?;
+        let child = step_mounts(Path::new(cur.mnt.clone(), d), w.f, last)?;
         if (!last || w.f.follow) && child.get_inode().is_some_and(|n| n.mode().is_symlink()) {
             return self.pick_link(cur, child, last, w);
         }
@@ -1070,10 +1087,10 @@ impl<'a> Nd<'a> {
             To::Step {
                 cur,
                 child,
+                last,
                 dots: true,
-                ..
             } => {
-                let p = step_mounts(Path::new(cur.mnt.clone(), child), w.f)?;
+                let p = step_mounts(Path::new(cur.mnt.clone(), child), w.f, last)?;
                 self.recheck()?;
                 p
             }
@@ -1259,7 +1276,7 @@ fn follow_dotdot(p: Path, root: &Path, f: LookupFlags) -> Result<Path, KernelErr
         if f.beneath {
             Err(KernelError::CrossDevice)
         } else {
-            step_mounts(p, f)
+            step_mounts(p, f, false)
         }
     };
     if p.same(root) {
@@ -1280,7 +1297,7 @@ fn follow_dotdot(p: Path, root: &Path, f: LookupFlags) -> Result<Path, KernelErr
     if !path_connected(&p.mnt, &parent, &crate::sync::rcu::read_lock()) {
         return Err(KernelError::NotFound);
     }
-    step_mounts(Path::new(p.mnt.clone(), parent), f)
+    step_mounts(Path::new(p.mnt.clone(), parent), f, false)
 }
 
 /// Create the entry `p` names (Linux filename_create +

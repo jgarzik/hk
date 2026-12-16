@@ -43,6 +43,10 @@ use crate::util::list::{ListPtr, RefPtr};
 /// MOUNT_LOCK): a hint for the walk; which mount covers it is the
 /// namespace's business
 const DCACHE_MOUNTED: u32 = 1 << 16;
+/// Managed transit hook (`d_op->d_manage`, Linux DCACHE_MANAGE_TRANSIT).
+const DCACHE_MANAGE_TRANSIT: u32 = 1 << 17;
+/// Automount point (`d_op->d_automount`, Linux DCACHE_NEED_AUTOMOUNT).
+const DCACHE_NEED_AUTOMOUNT: u32 = 1 << 18;
 /// Nothing may be mounted on it any more (Linux DCACHE_CANT_MOUNT): its
 /// name was removed
 const DCACHE_CANT_MOUNT: u32 = 1 << 8;
@@ -187,7 +191,17 @@ pub struct DentryOps {
     /// Called as the dentry is killed, before its memory's grace period
     /// starts (Linux d_prune): no reference is left or can be taken
     pub d_prune: Option<fn(&Dentry)>,
+    /// Manage transit through a mountpoint or automount trigger (Linux
+    /// `d_manage` + `d_automount`). `allow_automount` is true unless this
+    /// is the final component of a lookup with `AT_NO_AUTOMOUNT`.
+    /// Returns `Ok(())` to follow mounts, `Err(KernelError::IsDirectory)`
+    /// (`-EISDIR`, Linux convention) to stay on this dentry without
+    /// automounting, or another error to abort lookup.
+    pub d_manage: Option<ManageFn>,
 }
+
+/// [`DentryOps::d_manage`] callback type.
+pub type ManageFn = fn(&Path, bool) -> Result<(), KernelError>;
 
 /// [`DentryOps::d_compare`]: the cached child `dentry`, named `stored`,
 /// is the one a lookup of `name` wants (Linux d_compare(dentry, len,
@@ -246,6 +260,7 @@ impl DentryOps {
         d_revalidate: None,
         d_delete: None,
         d_prune: None,
+        d_manage: None,
     };
 }
 
@@ -584,7 +599,11 @@ impl Dentry {
             d_inode: AtomicPtr::new(
                 inode.map_or(core::ptr::null_mut(), |i| InodeRef::into_raw(i).cast_mut()),
             ),
-            d_flags: AtomicU32::new(0),
+            d_flags: AtomicU32::new(if d_op.is_some_and(|o| o.d_manage.is_some()) {
+                DCACHE_MANAGE_TRANSIT
+            } else {
+                0
+            }),
             d_sib: Link::new(),
             d_sib_owner: Owner::new(),
             d_hash: Link::new(),
@@ -1015,6 +1034,24 @@ impl Dentry {
     /// Some mount, in some namespace, sits on this dentry
     pub fn is_mountpoint(&self) -> bool {
         self.flag(DCACHE_MOUNTED)
+    }
+
+    /// True if this dentry has managed transit / automount hooks
+    /// (`DCACHE_MANAGE_TRANSIT` | `DCACHE_NEED_AUTOMOUNT`).
+    pub fn is_managed(&self) -> bool {
+        self.flag(DCACHE_MANAGE_TRANSIT | DCACHE_NEED_AUTOMOUNT)
+    }
+
+    /// Set or clear managed transit / automount flags on this dentry.
+    pub fn set_managed(&self, transit: bool, automount: bool) {
+        let mut l = self.d_lock.write();
+        self.set_flag(&mut l, DCACHE_MANAGE_TRANSIT, transit);
+        self.set_flag(&mut l, DCACHE_NEED_AUTOMOUNT, automount);
+    }
+
+    /// Return the `d_manage` callback if present on this dentry's `DentryOps`.
+    pub fn d_op_manage(&self) -> Option<ManageFn> {
+        self.d_op.and_then(|o| o.d_manage)
     }
 
     /// Mark it a mountpoint or not (Linux d_set_mounted, clearing
