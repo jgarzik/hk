@@ -433,10 +433,11 @@ def run_session(
 
             # 2. Verify PID 1 is systemd and system reaches running state
             sess.clear()
+            max_iters = int(60 * step_scale)
             sess.send(
-                b"for i in $(seq 1 60); do st=$(systemctl is-system-running 2>/dev/null); "
-                b"[ \"$st\" = running ] && break; sleep 0.5; done; "
-                b"printf 'HK_SD_LOGIN=%s:%s\\n' \"$(ps -p 1 -o comm= | tr -d ' ')\" \"$st\"\n"
+                f"for i in $(seq 1 {max_iters}); do st=$(systemctl is-system-running 2>/dev/null); "
+                f"[ \"$st\" = running ] && break; sleep 0.5; done; "
+                f"printf 'HK_SD_LOGIN=%s:%s\\n' \"$(ps -p 1 -o comm= | tr -d ' ')\" \"$st\"\n".encode()
             )
             sess.wait_for(
                 b"HK_SD_LOGIN=systemd:running",
@@ -460,9 +461,10 @@ def run_session(
                 raise RuntimeError("bash bg reported no job control under systemd")
             sess.wait_for(b"root@hk-debian-sd:", 20.0 * step_scale, "prompt after jobctl")
 
-            # 4. Clean systemctl poweroff
+            # 4. Clean systemctl poweroff (exit interactive bash so systemd does not
+            # wait DefaultTimeoutStopSec=90s for bash, which ignores SIGTERM).
             sess.clear()
-            sess.send(b"systemctl poweroff\n")
+            sess.send(b"systemctl --no-block poweroff && exit\n")
             rc = sess.drain_until_exit(60.0 * step_scale)
             if rc != 0:
                 raise RuntimeError(f"QEMU exited with non-zero status {rc} on systemctl poweroff")
@@ -479,7 +481,14 @@ def run_session(
         shutil.rmtree(work, ignore_errors=True)
 
     full_log = log_path.read_text(encoding="utf-8", errors="replace")
-    for bad in ("KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL", "MIGHT_ALLOC:FAIL"):
+    for bad in (
+        "KERNEL PANIC",
+        "Kernel panic",
+        "LOCKDEP:FAIL",
+        "MMCHECK:FAIL",
+        "MIGHT_ALLOC:FAIL",
+        "MIGHT_SLEEP:FAIL",
+    ):
         if bad in full_log:
             raise RuntimeError(f"fatal marker {bad!r} found in serial log")
 

@@ -2641,7 +2641,7 @@ fn lock_mount_beneath(p: &Path) -> Result<LockedMp, KernelError> {
             drop(lock);
             continue;
         }
-        if top_mnt.flags() & MNT_LOCKED != 0 || !check_mnt(&parent) || !parent.has_parent(&*ns) {
+        if top_mnt.flags() & MNT_LOCKED != 0 || !check_mnt(&parent) {
             return Err(KernelError::InvalidArgument);
         }
         if dir.is_dead() || mp_dentry.cant_mount() || !parent.is_mounted() {
@@ -2689,7 +2689,11 @@ pub fn do_move_mount_api(from: &Path, to: &Path, beneath: bool) -> Result<(), Ke
             super::pnode::invent_group_ids(ns, &from.mnt, true)?;
         }
         from.mnt.set_detached(false);
-        return graft(ns, from.mnt.clone(), mp);
+        let res = graft(ns, from.mnt.clone(), mp);
+        if res.is_err() {
+            from.mnt.set_detached(true);
+        }
+        return res;
     }
 
     // Attached mount move (same rules as MS_MOVE, with optional beneath tucking).
@@ -2723,6 +2727,11 @@ pub fn do_move_mount_api(from: &Path, to: &Path, beneath: bool) -> Result<(), Ke
 /// `move_mount(..., MOVE_MOUNT_SET_GROUP)` (Linux `do_set_group`).
 pub fn do_set_group(from: &Path, to: &Path) -> Result<(), KernelError> {
     let mut ns = namespace_lock();
+    if !DentryRef::ptr_eq(&from.dentry, &from.mnt.root)
+        || !DentryRef::ptr_eq(&to.dentry, &to.mnt.root)
+    {
+        return Err(KernelError::InvalidArgument);
+    }
     if !check_mnt(&from.mnt) || (!check_mnt(&to.mnt) && !to.mnt.is_detached()) {
         return Err(KernelError::InvalidArgument);
     }
@@ -2730,6 +2739,9 @@ pub fn do_set_group(from: &Path, to: &Path) -> Result<(), KernelError> {
         return Err(KernelError::InvalidArgument);
     }
     if !super::is_subdir(&to.mnt.root, &from.mnt.root) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if has_locked_children(&ns, &from.mnt, &to.mnt.root) {
         return Err(KernelError::InvalidArgument);
     }
     super::pnode::set_group(&mut ns, &from.mnt, &to.mnt)?;
@@ -2868,8 +2880,10 @@ pub fn statmount_lookup(mnt_id_unique: u64) -> Result<StatMountData, KernelError
     })
 }
 
-/// List direct visible child mount unique IDs of `parent_unique` (or caller's
-/// root mount when `parent_unique == u64::MAX`, `LSMT_ROOT`) for `listmount(2)`.
+/// List all visible mounts reachable under `parent_unique` (excluding
+/// `parent_unique` itself; when `parent_unique == u64::MAX`, `LSMT_ROOT`,
+/// includes the caller's root mount and all reachable descendants), matching
+/// Linux `do_listmount`.
 pub fn listmount_lookup(
     parent_unique: u64,
     last_unique: u64,
@@ -2882,43 +2896,46 @@ pub fn listmount_lookup(
     let g = namespace_read();
     let top = ns_obj.get_root().ok_or(KernelError::NotFound)?;
 
-    let parent = if parent_unique == u64::MAX {
-        root.mnt.clone()
+    let (parent, orig) = if parent_unique == u64::MAX {
+        (root.mnt.clone(), root.clone())
     } else {
         let Some(m) = walk(&top, &*g).find(|m| m.mnt_id_unique == parent_unique) else {
             return Err(KernelError::NotFound);
         };
-        let (_, reached) = super::dentry::d_path(&Path::new(m.clone(), m.root.clone()), &root);
+        let orig = Path::new(m.clone(), m.root.clone());
+        let (_, reached) = super::dentry::d_path(&orig, &root);
         if !reached {
             return Err(KernelError::NotFound);
         }
-        m
+        (m, orig)
     };
 
-    let mut kids: Vec<u64> = parent
-        .kids(&*g)
+    let mut ids: Vec<u64> = walk(&parent, &*g)
         .filter(|c| {
-            let (_, reached) = super::dentry::d_path(&Path::new(c.clone(), c.root.clone()), &root);
+            if c.mnt_id_unique == parent_unique {
+                return false;
+            }
+            let (_, reached) = super::dentry::d_path(&Path::new(c.clone(), c.root.clone()), &orig);
             reached
         })
         .map(|c| c.mnt_id_unique)
         .collect();
 
     if reverse {
-        kids.sort_unstable_by(|a, b| b.cmp(a));
+        ids.sort_unstable_by(|a, b| b.cmp(a));
         if last_unique != 0 {
-            kids.retain(|&id| id < last_unique);
+            ids.retain(|&id| id < last_unique);
         }
     } else {
-        kids.sort_unstable();
+        ids.sort_unstable();
         if last_unique != 0 {
-            kids.retain(|&id| id > last_unique);
+            ids.retain(|&id| id > last_unique);
         }
     }
-    if kids.len() > max {
-        kids.truncate(max);
+    if ids.len() > max {
+        ids.truncate(max);
     }
-    Ok(kids)
+    Ok(ids)
 }
 
 /// Locate an `autofs` mount in the caller's mount namespace for

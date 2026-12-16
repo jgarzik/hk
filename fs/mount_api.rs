@@ -265,6 +265,7 @@ struct FsContextState {
     sb_flags_mask: u32,
     source: Option<Vec<u8>>,
     options: Vec<u8>,
+    fd_file: Option<(i32, crate::fs::FileRef)>,
     sb: Option<SbActive>,
     pick_mnt: Option<MountRef>,
 }
@@ -578,6 +579,7 @@ pub fn sys_fsopen(fs_name_ptr: UserPtr<u8>, flags: u32) -> KernelResult<i64> {
             sb_flags_mask: 0,
             source: None,
             options: Vec::new(),
+            fd_file: None,
             sb: None,
             pick_mnt: None,
         }),
@@ -622,6 +624,7 @@ pub fn sys_fspick(dfd: i32, path_ptr: UserPtr<u8>, flags: u32) -> KernelResult<i
             sb_flags_mask: 0,
             source: None,
             options: Vec::new(),
+            fd_file: None,
             sb: None,
             pick_mnt: Some(pick_mnt),
         }),
@@ -768,8 +771,8 @@ pub fn sys_fsconfig(
             if key.is_empty() {
                 return Err(KernelError::InvalidArgument);
             }
-            // Verify the supplied fd exists (EBADF if invalid).
-            let _fd_file = fget(aux)?;
+            // Verify the supplied fd exists (EBADF if invalid) and pin its FileRef.
+            let fd_file = fget(aux)?;
             let mut st = fc.state.lock();
             if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
                 return Err(KernelError::Busy);
@@ -780,6 +783,7 @@ pub fn sys_fsconfig(
             if st.fs_type.name == "autofs" && key == "fd" {
                 let fd_str = alloc::format!("{aux}");
                 append_option(&mut st.options, b"fd", Some(fd_str.as_bytes()))?;
+                st.fd_file = Some((aux, fd_file));
                 return Ok(0);
             }
             Err(KernelError::InvalidArgument)
@@ -799,6 +803,7 @@ pub fn sys_fsconfig(
                 sb_flags: st.sb_flags,
                 source,
                 data: &st.options,
+                fd_file: st.fd_file.as_ref().map(|(n, f)| (*n, f)),
             };
             let sb = match vfs_get_tree(&ctx) {
                 Ok(locked) => locked.unlock(),
@@ -1087,8 +1092,11 @@ pub fn sys_statmount(
     if bufsize >= ksize {
         put_user(buf_ptr.addr(), out).map_err(|_| KernelError::BadAddress)?;
         if !strings.is_empty() {
-            copy_to_user(buf_ptr.addr() + ksize as u64, &strings)
-                .map_err(|_| KernelError::BadAddress)?;
+            let dst = buf_ptr
+                .addr()
+                .checked_add(ksize as u64)
+                .ok_or(KernelError::BadAddress)?;
+            copy_to_user(dst, &strings).map_err(|_| KernelError::BadAddress)?;
         }
     } else if bufsize > 0 {
         // Linux copy_statmount_to_user: partial header copy when no strings were
@@ -1126,11 +1134,12 @@ pub fn sys_listmount(
     let cap = nr_mnt_ids.min(4096);
     let ids = listmount_lookup(req.mnt_id, req.param, flags & LISTMOUNT_REVERSE != 0, cap)?;
     for (i, &id) in ids.iter().enumerate() {
-        put_user(
-            mnt_ids_ptr.addr() + (i * core::mem::size_of::<u64>()) as u64,
-            id,
-        )
-        .map_err(|_| KernelError::BadAddress)?;
+        let off = (i * core::mem::size_of::<u64>()) as u64;
+        let dst = mnt_ids_ptr
+            .addr()
+            .checked_add(off)
+            .ok_or(KernelError::BadAddress)?;
+        put_user(dst, id).map_err(|_| KernelError::BadAddress)?;
     }
     Ok(ids.len() as i64)
 }

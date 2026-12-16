@@ -358,6 +358,12 @@ impl UserNamespace {
         self.setgroups_denied.load(Ordering::Acquire)
     }
 
+    /// Whether `setgroups(2)` is permitted in this user namespace (Linux
+    /// `userns_may_setgroups`): requires a `gid_map` and `setgroups` not denied.
+    pub fn may_setgroups(&self) -> bool {
+        self.gid_map.is_set() && !self.setgroups_denied()
+    }
+
     /// Write `/proc/<pid>/setgroups` (`"allow"` or `"deny"`, Linux
     /// proc_setgroups_write): `"deny"` fails with EPERM if `gid_map` is
     /// already set; `"allow"` fails with EPERM once denied.

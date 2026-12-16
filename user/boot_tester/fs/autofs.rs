@@ -11,6 +11,7 @@ const AUTOFS_PTYPE_MISSING_INDIRECT: i32 = 3;
 const AUTOFS_PTYPE_MISSING_DIRECT: i32 = 5;
 
 const AUTOFS_IOC_READY: u64 = 0x9360;
+const AUTOFS_IOC_FAIL: u64 = 0x9361;
 
 const AUTOFS_DEV_IOCTL_VERSION: u64 = 0xc018_9371;
 const AUTOFS_DEV_IOCTL_PROTOVER: u64 = 0xc018_9372;
@@ -489,6 +490,13 @@ pub fn run_tests() {
     let pid3 = sys_fork();
     if pid3 == 0 {
         let _ = sys_setsid();
+        // Linux follow_automount(): lstat on a missing indirect entry wakes the
+        // daemon (negative trigger dentry); when the daemon replies FAIL, lstat
+        // returns ENOENT without leaving a phantom directory.
+        let mut lst = Stat::default();
+        if sys_lstat(b"/tmp/auto_ind/ghost_none\0".as_ptr(), &mut lst) != -(ENOENT as i64) {
+            sys_exit(29);
+        }
         let fd = sys_open(b"/tmp/auto_ind/item/msg\0".as_ptr(), O_RDONLY as u32, 0);
         if fd < 0 {
             sys_exit(30);
@@ -502,6 +510,20 @@ pub fn run_tests() {
         sys_exit(31);
     }
 
+    // 4a. Daemon fails the missing "ghost_none" lstat request.
+    let rd_ghost = read_exact(p3[0], &mut pkt_bytes);
+    let pkt_ghost: AutofsV5Packet = unsafe { core::ptr::read_unaligned(pkt_bytes.as_ptr().cast()) };
+    let ghost_ok = rd_ghost == pkt_bytes.len() as i64
+        && pkt_ghost.ptype == AUTOFS_PTYPE_MISSING_INDIRECT
+        && pkt_ghost.len == 10
+        && &pkt_ghost.name[..10] == b"ghost_none";
+    let _ = sys_ioctl(
+        dirfd as i32,
+        AUTOFS_IOC_FAIL,
+        pkt_ghost.wait_queue_token as u64,
+    );
+
+    // 4b. Daemon satisfies the "item" mount request.
     let rd3 = read_exact(p3[0], &mut pkt_bytes);
     let pkt3: AutofsV5Packet = unsafe { core::ptr::read_unaligned(pkt_bytes.as_ptr().cast()) };
     let name_ok =
@@ -535,7 +557,7 @@ pub fn run_tests() {
     let _ = sys_rmdir(b"/tmp/auto_ind\0".as_ptr());
     sys_close(devfd as u64);
 
-    if rd3 != pkt_bytes.len() as i64 || !name_ok || ec3 != 0 {
+    if !ghost_ok || rd3 != pkt_bytes.len() as i64 || !name_ok || ec3 != 0 {
         fail(b"AUTOFS_INDIRECT", b"indirect_trigger", ec3 as i64);
         return;
     }

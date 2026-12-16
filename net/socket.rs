@@ -585,15 +585,29 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
     if opt == SO_ATTACH_FILTER {
         let locked = sk.flag(sf::FILTER_LOCKED);
         let f = try_arc(crate::net::filter::read_fprog(v, locked)?)?;
-        let old = sk.filter.write().replace(f);
+        let old = {
+            let mut slot = sk.filter.write();
+            if sk.flag(sf::FILTER_LOCKED) {
+                drop(slot);
+                drop(f);
+                return Err(KernelError::NotPermitted);
+            }
+            slot.replace(f)
+        };
         drop(old);
         return Ok(());
     }
     if opt == SO_DETACH_FILTER {
-        if sk.flag(sf::FILTER_LOCKED) {
-            return Err(KernelError::NotPermitted);
+        let old = {
+            let mut slot = sk.filter.write();
+            if sk.flag(sf::FILTER_LOCKED) {
+                return Err(KernelError::NotPermitted);
+            }
+            slot.take()
+        };
+        if old.is_none() {
+            return Err(KernelError::NotFound);
         }
-        let old = sk.filter.write().take().ok_or(KernelError::NotFound)?;
         drop(old);
         return Ok(());
     }

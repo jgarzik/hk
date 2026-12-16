@@ -279,11 +279,11 @@ DISK_INIT
             flock 8
             if [ ! -f "$AUTOFS_CACHE" ]; then
                 HOST_AUTOFS="/lib/modules/$KVER/kernel/fs/autofs/autofs4.ko"
-                if $NATIVE && [ -f "${HOST_AUTOFS}.zst" ]; then
-                    zstd -dcq "${HOST_AUTOFS}.zst" > "$AUTOFS_CACHE.tmp"
+                if $NATIVE && [ -f "${HOST_AUTOFS}.zst" ] && command -v zstd >/dev/null 2>&1; then
+                    zstd -dcq "${HOST_AUTOFS}.zst" > "$AUTOFS_CACHE.tmp" || { rm -f "$AUTOFS_CACHE.tmp"; exit 1; }
                     mv "$AUTOFS_CACHE.tmp" "$AUTOFS_CACHE"
                 elif $NATIVE && [ -f "$HOST_AUTOFS" ]; then
-                    cp "$HOST_AUTOFS" "$AUTOFS_CACHE.tmp"
+                    cp "$HOST_AUTOFS" "$AUTOFS_CACHE.tmp" || { rm -f "$AUTOFS_CACHE.tmp"; exit 1; }
                     mv "$AUTOFS_CACHE.tmp" "$AUTOFS_CACHE"
                 else
                     echo "debian-boot: fetching linux-modules-$KVER ($DEB_ARCH) for autofs4.ko..." >&2
@@ -301,9 +301,9 @@ DISK_INIT
                         exit 1
                     fi
                     case "$FOUND_AUTOFS" in
-                        *.zst) zstd -dcq "$FOUND_AUTOFS" > "$AUTOFS_CACHE.tmp" ;;
-                        *.xz)  xz -dc "$FOUND_AUTOFS" > "$AUTOFS_CACHE.tmp" ;;
-                        *)     cp "$FOUND_AUTOFS" "$AUTOFS_CACHE.tmp" ;;
+                        *.zst) zstd -dcq "$FOUND_AUTOFS" > "$AUTOFS_CACHE.tmp" || { rm -f "$AUTOFS_CACHE.tmp"; exit 1; } ;;
+                        *.xz)  xz -dc "$FOUND_AUTOFS" > "$AUTOFS_CACHE.tmp" || { rm -f "$AUTOFS_CACHE.tmp"; exit 1; } ;;
+                        *)     cp "$FOUND_AUTOFS" "$AUTOFS_CACHE.tmp" || { rm -f "$AUTOFS_CACHE.tmp"; exit 1; } ;;
                     esac
                     mv "$AUTOFS_CACHE.tmp" "$AUTOFS_CACHE"
                 fi

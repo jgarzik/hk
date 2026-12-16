@@ -574,7 +574,7 @@ pub fn sys_getgroups(size: i32, list: UserPtr<u32>) -> KernelResult<i64> {
 /// supplementary groups; CAP_SETGID (EPERM), at most NGROUPS_MAX and no
 /// invalid gid -1 (EINVAL)
 pub fn sys_setgroups(size: i32, list: UserPtr<u32>) -> KernelResult<()> {
-    if !super::capable(super::CAP_SETGID) {
+    if !super::capable(super::CAP_SETGID) || !crate::ns::current_user_ns().may_setgroups() {
         return Err(KernelError::NotPermitted);
     }
     if size < 0 || size as usize > super::NGROUPS_MAX {

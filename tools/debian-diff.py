@@ -100,7 +100,7 @@ def valid_systemd(path: Path, block: list[str]) -> bool:
         and block == SYSTEMD_REQUIRED
         and not any(bad in text for bad in (
             "KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL",
-            "MIGHT_ALLOC:FAIL", "HK_DEB_TEST_FAIL",
+            "MIGHT_ALLOC:FAIL", "MIGHT_SLEEP:FAIL", "HK_DEB_TEST_FAIL",
         ))
         and any(banner in text.split(END, 1)[1] for banner in (
             "All filesystems unmounted.",
@@ -125,6 +125,7 @@ def valid_full(path: Path, block: list[str], mode: str = "full") -> bool:
         and any(re.fullmatch(r"hello=\S+", line) for line in block)
         and not any(bad in text for bad in (
             "KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL",
+            "MIGHT_ALLOC:FAIL", "MIGHT_SLEEP:FAIL",
             "HK_DEB_TEST_FAIL", "=missing", "=fail",
         ))
         and any(banner in text.split(END)[1] for banner in (
@@ -149,6 +150,7 @@ def valid_disk_ro(path: Path, block: list[str]) -> bool:
         ))
         and not any(bad in text for bad in (
             "KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL",
+            "MIGHT_ALLOC:FAIL", "MIGHT_SLEEP:FAIL",
             "HK_DEB_TEST_FAIL", "=missing", "=fail",
         ))
     )

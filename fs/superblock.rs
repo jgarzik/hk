@@ -243,6 +243,8 @@ pub struct FsContext<'a> {
     pub sb_flags: u32,
     pub source: &'a [u8],
     pub data: &'a [u8],
+    /// Optional `(fd_num, FileRef)` captured via `FSCONFIG_SET_FD` (e.g. autofs `fd`).
+    pub fd_file: Option<(i32, &'a crate::fs::FileRef)>,
 }
 
 impl<'a> FsContext<'a> {
@@ -254,6 +256,7 @@ impl<'a> FsContext<'a> {
             sb_flags: 0,
             source: b"",
             data,
+            fd_file: None,
         }
     }
 }

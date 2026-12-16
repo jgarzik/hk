@@ -1288,8 +1288,9 @@ Non-fatal gaps observed during Debian L7 (`DEB_SYSTEMD`) bring-up that
 systemd degrades around cleanly:
 
 - **`MOUNT_ATTR_IDMAP` (`fs/mount_api.rs`)**: `mount_setattr` rejects
-  `MOUNT_ATTR_IDMAP` with `EINVAL`; ID-mapped mounts (`userns_fd` UID/GID
-  translation in VFS) are not implemented.
+  `MOUNT_ATTR_IDMAP` (`EOPNOTSUPP` in `attr_set`, `EINVAL` in `attr_clr`);
+  ID-mapped mounts (`userns_fd` UID/GID translation in VFS) are not
+  implemented.
 - **`cgroupfs` extended attributes and `cgroup.threads` (`cgroup/cgroupfs.rs`)**:
   systemd attempts `setxattr("trusted.invocation_id", ...)` and
   `user.*` xattrs on cgroup2 directories (`EOPNOTSUPP`) and probes
@@ -1301,7 +1302,6 @@ systemd degrades around cleanly:
   (systemd-networkd cleanly brings up IPv4 DHCP when `/proc/net/if_inet6`
   is absent); `NETLINK_AUDIT` returns `EPROTONOSUPPORT` (systemd logs to
   journald directly).
-- **`autofs4` expiry (`fs/autofs/`)**: `AUTOFS_IOC_EXPIRE` /
-  `AUTOFS_IOC_EXPIRE_MULTI` and `AUTOFS_DEV_IOCTL_EXPIRE` return `EAGAIN`
-  (nothing expired); idle-timeout unmounting of triggered automounts is
-  not implemented.
+- **`autofs4` idle expiry (`fs/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
+  `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
+  time-based idle-timeout expiry returns `EAGAIN` (nothing expired).

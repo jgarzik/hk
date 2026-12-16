@@ -14,9 +14,9 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 MODE=${1:-boot}
 
 wait_for_target() {
-    # Wait up to 45s for systemd to leave 'starting'/'initializing'.
+    # Wait up to 90s for systemd to leave 'starting'/'initializing' (headroom for TCG/LOCKDEP).
     i=0
-    while [ $i -lt 90 ]; do
+    while [ $i -lt 180 ]; do
         st=$(systemctl is-system-running 2>/dev/null || true)
         case "$st" in
             running|degraded|maintenance) break ;;
@@ -61,7 +61,7 @@ CG_MOUNT=$(awk '$2 == "/sys/fs/cgroup" { print $3; exit }' /proc/mounts 2>/dev/n
 # Verify systemd-networkd acquired an IPv4 lease (10.0.2.x) on the ethernet NIC
 NET_OK=no
 i=0
-while [ $i -lt 30 ]; do
+while [ $i -lt 60 ]; do
     if ip -4 -o addr show 2>/dev/null | grep -q 'inet 10\.0\.2\.'; then
         NET_OK=yes
         break

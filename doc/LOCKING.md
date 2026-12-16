@@ -584,10 +584,6 @@ VFS locks (detailed order):
     mount_api::FsContextFile.state (sync::Mutex; Linux fc->uapi_mutex:
                    serializes fsconfig/fsmount on one fscontext fd,
                    above SuperBlock.s_umount and mount::NAMESPACE_SEM)
-    autofs::AutofsSbInfo.{state, pipe} (sync::Mutex leaves; `pipe` is
-                   cloned and released before calling pipe `write_at`,
-                   and `state` is released before sleeping on `wq`, so
-                   neither is held across VFS or pipe locks)
         ↓
     mount::NAMESPACE_SEM (sync::RwSem; Linux namespace_sem: write for
                    attach, umount, namespace copy, open_tree clone,
@@ -616,6 +612,13 @@ VFS locks (detailed order):
                    and its list_lock, never waiting (Linux
                    __writeback_inodes_wb): no pass writes an inode of a
                    superblock being shut down or remounted)
+        ↓
+    autofs::AutofsInodeData::children, autofs::AutofsSbInfo.{state, pipe}
+                   (sync::Mutex leaves taken under Inode.i_rwsem,
+                   mount::NAMESPACE_SEM read (show_options), or
+                   SuperBlock.s_umount write (autofs_kill_sb); pipe is
+                   cloned and released before calling pipe write_at, and
+                   state is released before sleeping on wq)
         ↓
     mount::MOUNT_LOCK (SeqLock writer, spin; every mnt_flags write, and
                    the tree's links in attach_mnt/detach_mnt; across

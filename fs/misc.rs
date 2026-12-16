@@ -353,6 +353,7 @@ fn new_mount(
         sb_flags,
         source,
         data,
+        fd_file: None,
     };
     // s_umount released before the mount is made (Linux
     // do_new_mount_fc)

@@ -248,8 +248,8 @@ impl AutofsSbInfo {
         let cred = current_cred();
         let uid = cred.uid;
         let gid = cred.gid;
-        let pid = current_pid() as u32;
-        let tgid = current_tid() as u32;
+        let pid = current_tid() as u32;
+        let tgid = current_pid() as u32;
 
         let (waiter, should_send, version) = {
             let mut st = self.state.lock();
@@ -315,7 +315,7 @@ impl AutofsSbInfo {
         if st == 0 {
             Ok(())
         } else {
-            Err(errno_to_kernel_error(-st))
+            Err(errno_to_kernel_error(st.saturating_neg()))
         }
     }
 }
@@ -449,6 +449,7 @@ impl InodeOps for AutofsInodeOps {
                 ))?;
                 child.set_private(try_arc(new_dir_data(true))?);
                 child.inc_nlink();
+                dir.inc_nlink();
                 map.insert(name.to_vec(), child.clone());
                 return Ok(child);
             }
@@ -579,6 +580,7 @@ impl FileOps for AutofsFileOps {
             children
                 .lock()
                 .iter()
+                .filter(|(_, v)| !dir_is_pending(v))
                 .map(|(k, v)| {
                     let ft = v.mode().file_type().unwrap_or(FileType::Directory);
                     (k.clone(), v.ino, ft)
@@ -707,29 +709,43 @@ fn autofs_d_manage(path: &Path, allow_automount: bool) -> Result<(), KernelError
         if is_root {
             return Err(KernelError::IsDirectory);
         }
-        if sbi.is_oz_mode() || !allow_automount {
-            return Err(KernelError::IsDirectory);
-        }
         let inode = path.dentry.get_inode().ok_or(KernelError::NotFound)?;
         if !dir_is_pending(&inode) {
             return Err(KernelError::IsDirectory);
         }
+        if sbi.is_oz_mode() {
+            return Err(KernelError::IsDirectory);
+        }
         let name = path.dentry.name();
+        let cleanup_pending = || {
+            if let Some(parent_d) = path.dentry.get_parent()
+                && let Some(parent_i) = parent_d.get_inode()
+            {
+                let _ = with_dir_children(&parent_i, |c| {
+                    let mut map = c.lock();
+                    if map.get(&name[..]).is_some_and(|cur| {
+                        core::ptr::eq(
+                            core::ptr::from_ref::<Inode>(cur),
+                            core::ptr::from_ref::<Inode>(&inode),
+                        )
+                    }) {
+                        map.remove(&name[..]);
+                        parent_i.dec_nlink();
+                    }
+                });
+            }
+            let _ = crate::fs::dentry::d_drop(&path.dentry);
+        };
+        // Linux follow_automount(): negative (pending) indirect autofs entries
+        // always invoke the daemon even under AT_NO_AUTOMOUNT (e.g. lstat),
+        // because the daemon must either instantiate them or FAIL(ENOENT).
         match sbi.wait_for_daemon(&name, AUTOFS_PTYPE_MISSING_INDIRECT, inode.ino) {
             Ok(()) => {
                 dir_set_pending(&inode, false);
                 Ok(())
             }
             Err(e) => {
-                // Remove failed placeholder so subsequent lookups retry cleanly.
-                if let Some(parent_d) = path.dentry.get_parent()
-                    && let Some(parent_i) = parent_d.get_inode()
-                {
-                    let _ = with_dir_children(&parent_i, |c| {
-                        c.lock().remove(&name[..]);
-                    });
-                }
-                let _ = crate::fs::dentry::d_drop(&path.dentry);
+                cleanup_pending();
                 Err(e)
             }
         }
@@ -885,11 +901,18 @@ fn parse_autofs_opts(data: &[u8]) -> Result<AutofsOpts, KernelError> {
     Ok(opts)
 }
 
-fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
+fn fill_super(
+    sb: &Arc<SuperBlock>,
+    data: &[u8],
+    fd_file: Option<(i32, &crate::fs::FileRef)>,
+) -> Result<(), KernelError> {
     sb.set_d_op(&AUTOFS_DOPS);
     let opts = parse_autofs_opts(data)?;
     let pipefd = opts.pipefd.ok_or(KernelError::InvalidArgument)?;
-    let pipe_file = fget(pipefd)?;
+    let pipe_file = match fd_file {
+        Some((n, f)) if n == pipefd => f.clone(),
+        _ => fget(pipefd)?,
+    };
 
     let (maj, min) = sb.dev_major_minor();
     let dev_user = DevId::new(maj as u16, min as u16).to_user() as u32;
@@ -940,7 +963,9 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
 }
 
 fn autofs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
-    get_tree_nodev(fc, &AUTOFS_SUPER_OPS, |sb| fill_super(sb, fc.data))
+    get_tree_nodev(fc, &AUTOFS_SUPER_OPS, |sb| {
+        fill_super(sb, fc.data, fc.fd_file)
+    })
 }
 
 fn autofs_kill_sb(sb: &SuperBlock, g: SbUmount<'_>) {
@@ -1006,17 +1031,17 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             .try_reserve_exact(path_len)
             .map_err(|_| KernelError::OutOfMemory)?;
         path_bytes.resize(path_len, 0);
-        copy_from_user(
-            &mut path_bytes,
-            arg + AUTOFS_DEV_IOCTL_HDR_SIZE as u64,
-            path_len,
-        )
-        .map_err(|_| KernelError::BadAddress)?;
+        let path_addr = arg
+            .checked_add(AUTOFS_DEV_IOCTL_HDR_SIZE as u64)
+            .ok_or(KernelError::BadAddress)?;
+        copy_from_user(&mut path_bytes, path_addr, path_len)
+            .map_err(|_| KernelError::BadAddress)?;
         if let Some(nul) = path_bytes.iter().position(|&b| b == 0) {
             path_bytes.truncate(nul);
         }
     }
 
+    let mut opened_fd: Option<i32> = None;
     let ret: i64 = match cmd {
         AUTOFS_DEV_IOCTL_VERSION => {
             hdr.ver_major = AUTOFS_DEV_IOCTL_VERSION_MAJOR;
@@ -1043,6 +1068,7 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             let file = File::new(dentry, Some(mnt), fl, &AUTOFS_FILE_OPS).alloc()?;
             let fd = fd_install(file, fflags::O_CLOEXEC)?;
             hdr.ioctlfd = fd;
+            opened_fd = Some(fd);
             0
         }
         AUTOFS_DEV_IOCTL_CLOSEMOUNT => {
@@ -1116,6 +1142,7 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
         }
         AUTOFS_DEV_IOCTL_ASKUMOUNT => {
             let f = fget(hdr.ioctlfd)?;
+            let _sbi = sbi_of_file(&f)?;
             let may_umount = f.mnt().map_or(1, |m| u32::from(!m.has_any_children()));
             hdr.arg0 = may_umount;
             0
@@ -1143,7 +1170,12 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             AUTOFS_DEV_IOCTL_HDR_SIZE,
         )
     };
-    copy_to_user(arg, raw).map_err(|_| KernelError::BadAddress)?;
+    if copy_to_user(arg, raw).is_err() {
+        if let Some(fd) = opened_fd {
+            let _ = sys_close(fd);
+        }
+        return Err(KernelError::BadAddress);
+    }
     Ok(ret)
 }
 

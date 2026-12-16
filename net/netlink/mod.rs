@@ -869,7 +869,11 @@ impl NlSock {
         }
         let peer = NlNet::get(&self.sk.net, self.sk.protocol, portid)
             .ok_or(KernelError::ConnectionRefused)?;
-        let skb = try_arc_gfp(nl_skb(data.to_vec(), cb(0)), Gfp::KERNEL)?;
+        let mut skb = nl_skb(data.to_vec(), cb(0));
+        if !peer.run_filter(&mut skb) {
+            return Ok(data.len());
+        }
+        let skb = try_arc_gfp(skb, Gfp::KERNEL)?;
         peer.deliver(skb, self.sk.snd_timeo(nonblock))?;
         Ok(data.len())
     }
@@ -942,7 +946,7 @@ pub fn notify(net: &NetNamespace, protocol: i32, skb: SkBuff, portid: u32, repor
     };
     match copy {
         Some(c) => {
-            peer.queue(c);
+            peer.queue_filtered(c);
         }
         None => peer.overrun(),
     }

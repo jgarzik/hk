@@ -1213,25 +1213,27 @@ pub fn propagation_info(ns: &NsTree, m: &Mount, root: &Path) -> (u64, u64, u64, 
 }
 
 /// Copy sharing group from `from` to `to` (`MOVE_MOUNT_SET_GROUP`, Linux
-/// `do_set_group`): `to` becomes private first, then joins `from`'s peer group
-/// and/or master chain. Under `NAMESPACE_SEM` write.
+/// `do_set_group`): `to` must currently be private and bindable, and joins
+/// `from`'s peer group and/or master chain. Under `NAMESPACE_SEM` write.
 pub fn set_group(ns: &mut NsTree, from: &Mount, to: &Mount) -> Result<(), super::KernelError> {
     if core::ptr::eq(from, to) {
         return Ok(());
     }
-    if from.is_unbindable() {
+    if from.is_unbindable() || to.is_unbindable() {
         return Err(super::KernelError::InvalidArgument);
     }
     let from_ptr = core::ptr::from_ref(from);
     let to_ptr = core::ptr::from_ref(to);
+    // Linux do_set_group: `to` must not already be shared, slave, or unbindable.
+    let to_links = links(ns, to_ptr);
+    if to_links.group_id != 0 || !to_links.master.is_null() {
+        return Err(super::KernelError::InvalidArgument);
+    }
     let from_group = links(ns, from_ptr).group_id;
     let from_master = links(ns, from_ptr).master;
     if from_group == 0 && from_master.is_null() {
         return Err(super::KernelError::InvalidArgument);
     }
-    // Detach `to` from its current propagation group first.
-    change_mnt_propagation(ns, to, Prop::Private);
-    to.set_unbindable(false);
     if from_group != 0 {
         links_mut(ns, to_ptr).group_id = from_group;
         share_add(ns, to_ptr, from_ptr);

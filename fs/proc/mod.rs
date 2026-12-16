@@ -1776,34 +1776,36 @@ fn write_pid_rw(
     {
         return Err(KernelError::InvalidArgument);
     }
-    let max_len = match kind {
-        PidRwKind::UidMap | PidRwKind::GidMap => crate::mm::PAGE_SIZE as usize,
-        _ => 32,
-    };
     let len = from.len();
-    if len == 0 || len > max_len {
-        return Err(KernelError::InvalidArgument);
-    }
-    let mut kbuf = crate::util::kmem::try_vec(len, 0u8)?;
-    from.copy_from_full(&mut kbuf)?;
     if matches!(kind, PidRwKind::Comm) {
+        if len == 0 {
+            return Ok(0);
+        }
         // Linux comm_write: only same-task/same-thread-group may write;
         // hk's Task.comm is OwnCell so restrict to the owning task itself.
         if t.tid() != crate::task::percpu::current_tid() {
             return Err(KernelError::InvalidArgument);
         }
         // Linux comm_write copies up to TASK_COMM_LEN - 1 (15) bytes without
-        // stripping '\n' (stopping only at NUL).
-        let end = kbuf
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(kbuf.len())
-            .min(15);
+        // stripping '\n' (stopping only at NUL) and returns the full `len`.
+        let copy_len = len.min(15);
         let mut comm = [0u8; 16];
-        comm[..end].copy_from_slice(&kbuf[..end]);
+        from.copy_from(&mut comm[..copy_len])?;
+        if let Some(nul) = comm[..copy_len].iter().position(|&b| b == 0) {
+            comm[nul..].fill(0);
+        }
         t.task_lock().set_comm(comm);
         return Ok(len);
     }
+    let max_len = match kind {
+        PidRwKind::UidMap | PidRwKind::GidMap => crate::mm::PAGE_SIZE as usize,
+        _ => 32,
+    };
+    if len == 0 || len > max_len {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut kbuf = crate::util::kmem::try_vec(len, 0u8)?;
+    from.copy_from_full(&mut kbuf)?;
     let text = core::str::from_utf8(&kbuf)
         .map_err(|_| KernelError::InvalidArgument)?
         .trim_end_matches('\0');
