@@ -84,10 +84,6 @@ trap 'rc=$?; if [ "$rc" != 0 ]; then cat "$OUT"; echo "HK_DEB_TEST_FAIL: $rc"; f
 
         export DEBIAN_FRONTEND=noninteractive
         if dpkg-query -W hello >/dev/null 2>&1; then exit 1; fi
-        epoch=$(cat /etc/hk-epoch)
-        if [ "$(date +%s)" -lt "$epoch" ]; then
-            date -s "@$epoch" >&2
-        fi
         # A single source, mapped to the configured mirror by the host peer.
         . /etc/os-release
         echo "deb http://deb.debian.org/debian $VERSION_CODENAME main" >/etc/apt/hk.list

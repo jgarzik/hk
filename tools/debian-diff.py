@@ -57,6 +57,10 @@ def valid_full(path: Path, block: list[str]) -> bool:
         text.count(BEGIN) == text.count(END) == 1
         and block[:1] == ["mode=full"]
         and block[-1:] == ["HK_DEB_TEST_OK"]
+        and all(block.count(line) == 1 for line in (
+            "file=payload-42", "mode=640", "links=ok", "wait=143", "permissions=ok",
+        ))
+        and any(re.fullmatch(r"su=[1-9][0-9]*", line) for line in block)
         and any(re.fullmatch(r"hello=\S+", line) for line in block)
         and not any(bad in text for bad in (
             "KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL",

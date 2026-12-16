@@ -449,5 +449,7 @@ to exercise the peer against a temporary local HTTP server.
 
 Full mode starts with empty APT lists and archives, runs `apt-get update`,
 installs `hello` over the IPv4-only slirp network, verifies its dpkg status, and runs the binary.
-The host supplies a clock floor for guests without an RTC. A cold run
-requires access to the Debian mirror.
+Before sysvinit starts, the guest advances its clock to at least the host
+launch time so DHCP, account checks and APT use valid dates without an RTC.
+A cold run requires access to the Debian mirror. The gate validates the
+Linux workload and shutdown before starting the hk comparison.

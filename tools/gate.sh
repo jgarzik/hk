@@ -74,7 +74,7 @@ for b in $BOOTS; do
     read -r rc secs < "$OUT/$b.rc"
     res=PASS
     [ "$rc" = 0 ] || { res=FAIL; ok=false; }
-    line=$(grep -aE 'PASSED|FAILED|cached PASS' "$OUT/$b.out" | tail -1)
+    line=$(grep -aE 'PASSED|FAILED|cached PASS|DEBIAN-CHECK' "$OUT/$b.out" | tail -1)
     printf '%-18s %s %4ss  %s\n' "$b" "$res" "$secs" "$line"
     if [ "$res" = FAIL ]; then
         # Where it stopped: the last serial lines and any failure lines

@@ -8,7 +8,12 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent
 PASS = """=== HK_DEB_TEST_BEGIN ===
 mode=full
+file=payload-42
+mode=640
 su=1000
+links=ok
+wait=143
+permissions=ok
 hello=2.10-5
 HK_DEB_TEST_OK
 === HK_DEB_TEST_END ===
@@ -51,8 +56,12 @@ class DiffTest(unittest.TestCase):
                 self.assertEqual(result.returncode, rc)
 
     def test_matching_failures(self):
-        for bad in (PASS * 2, PASS.replace("hello=", "bad="), PASS + "KERNEL PANIC", PASS.replace("OK", "FAIL"),
-                    PASS.replace("END", "bad"), PASS.replace("Will now halt.", "")):
+        for bad in (
+            PASS * 2, PASS + "KERNEL PANIC", PASS.replace("OK", "FAIL"),
+            PASS.replace("hello=", "bad="), PASS.replace("su=1000", "su=0"),
+            PASS.replace("wait=143", ""), PASS.replace("permissions=ok", ""),
+            PASS.replace("END", "bad"), PASS.replace("Will now halt.", ""),
+        ):
             with self.subTest(log=bad):
                 self.assertEqual(self.compare(bad, bad), 1)
 

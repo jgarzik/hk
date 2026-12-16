@@ -12,6 +12,8 @@ set -euo pipefail
 
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 cd "$TOP"
+# Stress-only paths must never redirect a gate boot away from its hashed inputs.
+unset DEBIAN_RUN_DIR DEBIAN_BASE_CPIO
 
 ARCH=${1:-$(uname -m)}
 shift || true
@@ -157,7 +159,8 @@ if [ "$TARGET" = l5 ]; then
     FULL_LOG="$TOP/target/debian/serial-hk-$ARCH-full.log"
     LEDGER_FULL="$TOP/target/debian/ledger-$ARCH-full.txt"
     LINUX_LOG="$TOP/target/debian/serial-linux-$ARCH-full.log"
-    if ! "$TOP/tools/debian-boot.sh" --kernel linux --arch "$ARCH" --mode full; then
+    if ! "$TOP/tools/debian-boot.sh" --kernel linux --arch "$ARCH" --mode full ||
+        ! python3 "$TOP/tools/debian-diff.py" --reference "$LINUX_LOG"; then
         echo "L5 DEB_TESTS ($ARCH): reference boot failed ($LINUX_LOG)" >&2
         exit 1
     fi

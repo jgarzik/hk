@@ -105,7 +105,6 @@ trap 'rm -rf "$WORK"' EXIT
 
 # Build tiny overlay cpio (/init, /etc/rc.local, /usr/local/bin/hk-deb-test)
 OVERLAY_DIR="$WORK/overlay"
-rm -rf "$OVERLAY_DIR"
 mkdir -p "$OVERLAY_DIR/etc" "$OVERLAY_DIR/usr/local/bin"
 
 cat > "$OVERLAY_DIR/init" <<'INIT'
@@ -117,6 +116,13 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
 
 case " $CMDLINE " in
+    *" hk.deb=full "*)
+        # Set the clock before DHCP leases and account checks use it.
+        epoch=$(cat /etc/hk-epoch)
+        if [ "$(date +%s)" -lt "$epoch" ]; then
+            date -s "@$epoch" >&2
+        fi
+        ;;
     *" hk.deb=sh "*)
         if [ -x /usr/local/bin/hk-deb-test ]; then
             /usr/local/bin/hk-deb-test sh
@@ -182,7 +188,7 @@ if [ "$MODE" = full ]; then
 fi
 
 OVERLAY_CPIO="$WORK/overlay.cpio"
-(cd "$OVERLAY_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --quiet > "$OVERLAY_CPIO")
+(cd "$OVERLAY_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --owner=0:0 --quiet > "$OVERLAY_CPIO")
 
 COMBINED_CPIO="$WORK/initramfs.cpio"
 cat "$BASE_CPIO" "$OVERLAY_CPIO" > "$COMBINED_CPIO"
