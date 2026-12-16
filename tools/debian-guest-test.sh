@@ -81,6 +81,31 @@ trap 'rc=$?; if [ "$rc" != 0 ]; then cat "$OUT"; echo "HK_DEB_TEST_FAIL: $rc"; f
         [ "$(cat "$dir/user/data")" = user ]
         echo permissions=ok
         rm -rf "$dir"
+
+        export DEBIAN_FRONTEND=noninteractive
+        if dpkg-query -W hello >/dev/null 2>&1; then exit 1; fi
+        epoch=$(cat /etc/hk-epoch)
+        if [ "$(date +%s)" -lt "$epoch" ]; then
+            date -s "@$epoch" >&2
+        fi
+        # A single source, mapped to the configured mirror by the host peer.
+        . /etc/os-release
+        echo "deb http://deb.debian.org/debian $VERSION_CODENAME main" >/etc/apt/hk.list
+        rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
+        cat >/etc/apt/apt.conf.d/99hk <<'APT'
+Dir::Etc::sourcelist "/etc/apt/hk.list";
+Dir::Etc::sourceparts "-";
+Acquire::http::Proxy "http://10.0.2.100:3142";
+Acquire::http::Pipeline-Depth "0";
+Acquire::Languages "none";
+Acquire::Retries "0";
+APT::Update::Error-Mode "any";
+APT
+        apt-get -q update >&2
+        apt-get -q install -y --no-install-recommends hello >&2
+        [ "$(dpkg-query -W -f='${Status}' hello)" = "install ok installed" ]
+        [ "$(hello)" = "Hello, world!" ]
+        echo "hello=$(dpkg-query -W -f='${Version}' hello)"
         echo HK_DEB_TEST_OK
     fi
 

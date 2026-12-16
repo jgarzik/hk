@@ -9,6 +9,7 @@ TOOLS = Path(__file__).resolve().parent
 PASS = """=== HK_DEB_TEST_BEGIN ===
 mode=full
 su=1000
+hello=2.10-5
 HK_DEB_TEST_OK
 === HK_DEB_TEST_END ===
 Will now halt.
@@ -31,7 +32,7 @@ class DiffTest(unittest.TestCase):
         self.assertEqual(self.compare(PASS, PASS.replace("1000", "1001")), 1)
 
     def test_matching_failures(self):
-        for bad in (PASS * 2, PASS + "KERNEL PANIC", PASS.replace("OK", "FAIL"),
+        for bad in (PASS * 2, PASS.replace("hello=", "bad="), PASS + "KERNEL PANIC", PASS.replace("OK", "FAIL"),
                     PASS.replace("END", "bad"), PASS.replace("Will now halt.", "")):
             with self.subTest(log=bad):
                 self.assertEqual(self.compare(bad, bad), 1)

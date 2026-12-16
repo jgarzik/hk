@@ -133,6 +133,13 @@ if [ -f "$TOP/tools/debian-guest-test.sh" ]; then
     chmod 0755 "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
 fi
 
+if [ "$MODE" = full ]; then
+    # Generic arm64 Linux can start at the Unix epoch without an RTC driver.
+    # Supply a lower bound for APT's signature checks on both kernels.
+    date +%s > "$OVERLAY_DIR/etc/hk-epoch"
+    QEMU_NET_EXTRA="${QEMU_NET_EXTRA:+$QEMU_NET_EXTRA,}guestfwd=tcp:10.0.2.100:3142-cmd:python3 -I $TOP/tools/netpeer/apt.py"
+fi
+
 OVERLAY_CPIO="$WORK/overlay.cpio"
 (cd "$OVERLAY_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --quiet > "$OVERLAY_CPIO")
 

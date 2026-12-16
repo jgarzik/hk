@@ -441,3 +441,8 @@ redirects, and caches successful downloads for a day under
 `${DEBIAN_CACHE_DIR:-~/.cache/hk-debian}/apt`. The guest still verifies signed
 metadata and package hashes. Run `nice python3 -B tools/debian-apt-test.py`
 to exercise the peer against a temporary local HTTP server.
+
+Full mode starts with empty APT lists and archives, runs `apt-get update`,
+installs `hello` over slirp, verifies its dpkg status, and runs the binary.
+The host supplies a clock floor for guests without an RTC. A cold run
+requires access to the Debian mirror.
