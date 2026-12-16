@@ -3313,6 +3313,15 @@ pub fn is_local_mountpoint(d: &DentryRef) -> bool {
 
 /// Where a walk lands on `p` (Linux traverse_mounts): the root of the
 /// topmost mount stacked on it, else `p` itself
+/// Step across one mount stacked on `p` (Linux `lookup_mnt` /
+/// `follow_down_one`), returning `None` if nothing is mounted on `p`.
+pub fn follow_mount_one(p: &Path) -> Option<Path> {
+    if !p.dentry.is_mountpoint() {
+        return None;
+    }
+    lookup_mnt(p).map(|m| Path::new(m.clone(), m.root.clone()))
+}
+
 pub fn follow_mount(p: Path) -> Path {
     let mut p = p;
     while p.dentry.is_mountpoint() {

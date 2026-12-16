@@ -284,6 +284,8 @@ pub const STATX_MNT_ID: u32 = 0x1000;
 pub const STATX_DIOALIGN: u32 = 0x2000;
 /// Got the never-reused mount id in stx_mnt_id
 pub const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+/// Path is the root of a mount (stx_attributes / stx_attributes_mask)
+pub const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
 
 // AT_* flags used by statx
 /// Sync as stat (default)
@@ -363,6 +365,7 @@ fn fill_statx(
     inode: &Inode,
     mask: u32,
     mnt: Option<&super::mount::Mount>,
+    is_mnt_root: bool,
 ) -> Result<Statx, KernelError> {
     inode.i_op().getattr_ok(inode)?;
     let attr = inode.i_op().getattr(inode);
@@ -386,6 +389,11 @@ fn fill_statx(
                 STATX_MNT_ID
             },
         stx_blksize: blksize(&attr, bdev.as_deref()),
+        stx_attributes: if is_mnt_root {
+            STATX_ATTR_MOUNT_ROOT
+        } else {
+            0
+        },
         stx_nlink: attr.nlink,
         stx_uid: attr.uid,
         stx_gid: attr.gid,
@@ -393,6 +401,11 @@ fn fill_statx(
         stx_ino: attr.ino,
         stx_size: attr.size,
         stx_blocks: attr.blocks,
+        stx_attributes_mask: if mnt.is_some() {
+            STATX_ATTR_MOUNT_ROOT
+        } else {
+            0
+        },
         // Birth time not tracked: stx_btime stays zero
         stx_atime: attr.atime.into(),
         stx_ctime: attr.ctime.into(),
@@ -435,5 +448,6 @@ pub fn sys_statx(
     let path = getname_maybe_null(path_ptr, flags)?;
     let p = filename_lookup(dirfd, &path, LookupFlags::at(flags))?;
     let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
-    Ok(buf.write(&fill_statx(&inode, mask, Some(&p.mnt))?)?)
+    let is_mnt_root = super::DentryRef::ptr_eq(&p.dentry, &p.mnt.root);
+    Ok(buf.write(&fill_statx(&inode, mask, Some(&p.mnt), is_mnt_root)?)?)
 }

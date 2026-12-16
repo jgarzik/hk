@@ -31,7 +31,7 @@ use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLIN
 use crate::fs::fsstruct::FsStruct;
 use crate::fs::inode::{Inode, InodeMode, InodeRef, Link, Uid};
 use crate::fs::mount::{
-    MOUNT_LOCK, MountRef, choose_mountpoint, follow_mount, is_path_reachable, path_connected,
+    MOUNT_LOCK, MountRef, choose_mountpoint, follow_mount_one, is_path_reachable, path_connected,
 };
 use crate::fs::path_ref::Path;
 use crate::fs::syscall::PATH_MAX;
@@ -84,6 +84,9 @@ pub struct LookupFlags {
     /// Do not trigger automounts on the final component (Linux AT_NO_AUTOMOUNT
     /// / !LOOKUP_AUTOMOUNT).
     pub no_automount: bool,
+    /// Cross overmounts on the final path component even when it is "." or "/"
+    /// (Linux `LOOKUP_MOUNTPOINT` -> `handle_lookup_down`, used by `umount2`).
+    pub mountpoint: bool,
 }
 
 impl LookupFlags {
@@ -575,30 +578,34 @@ fn may_lookup(c: &Cred, dir: &Dentry) -> Result<InodeRef, KernelError> {
     Ok(inode)
 }
 
-/// What is mounted on `p` (Linux handle_mounts / follow_managed): run
-/// `d_manage` (autofs triggers) and cross mounts in a loop, or EXDEV for
-/// a no-xdev walk. `last` is true for the walk's final component (where
-/// `f.no_automount` suppresses automount triggers).
+/// What is mounted on `p` (Linux `handle_mounts` / `__traverse_mounts`):
+/// in each iteration, check `no_xdev`, run `d_manage` (autofs triggers /
+/// transit checks; `-EISDIR` stops traversal cleanly), then cross a single
+/// mount layer via `follow_mount_one` (`lookup_mnt`) so stacked managed
+/// dentries each run `d_manage` in order. `last` is true for the walk's
+/// final component (where `f.no_automount` suppresses automount triggers).
 fn step_mounts(mut p: Path, f: LookupFlags, last: bool) -> Result<Path, KernelError> {
     let allow_automount = !last || !f.no_automount;
     loop {
         if p.dentry.is_managed()
             && let Some(manage) = p.dentry.d_op_manage()
         {
+            if f.no_xdev {
+                return Err(KernelError::CrossDevice);
+            }
             match manage(&p, allow_automount) {
                 Ok(()) => {}
                 Err(KernelError::IsDirectory) => return Ok(p),
                 Err(e) => return Err(e),
             }
         }
-        let q = follow_mount(p.clone());
-        if q.same(&p) {
-            return Ok(q);
-        }
+        let Some(next) = follow_mount_one(&p) else {
+            return Ok(p);
+        };
         if f.no_xdev {
             return Err(KernelError::CrossDevice);
         }
-        p = q;
+        p = next;
     }
 }
 
@@ -1023,9 +1030,13 @@ impl<'a> Nd<'a> {
         }
     }
 
-    /// The end of a walk: LOOKUP_DIRECTORY's check (Linux
-    /// path_lookupat: ENOTDIR)
-    fn finish(&self, p: Path, f: LookupFlags) -> Result<Path, KernelError> {
+    /// The end of a walk (Linux `path_lookupat` after the component loop):
+    /// `LOOKUP_MOUNTPOINT` (`handle_lookup_down`) crosses overmounts even on
+    /// `.` or `/`, then `LOOKUP_DIRECTORY` checks ENOTDIR.
+    fn finish(&self, mut p: Path, f: LookupFlags) -> Result<Path, KernelError> {
+        if f.mountpoint {
+            p = step_mounts(p, f, true)?;
+        }
         if f.directory && p.get_inode().is_some_and(|n| !n.mode().is_dir()) {
             return Err(KernelError::NotDirectory);
         }

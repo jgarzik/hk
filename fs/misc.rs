@@ -401,8 +401,12 @@ pub fn sys_umount2(target_ptr: UserPtr<u8>, flags: i32) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let target = crate::fs::namei::getname(target_ptr, false)?;
+    // Linux ksys_umount passes LOOKUP_MOUNTPOINT (plus LOOKUP_FOLLOW unless
+    // UMOUNT_NOFOLLOW) and never triggers automounts on the target.
     let lf = LookupFlags {
         follow: flags & UMOUNT_NOFOLLOW == 0,
+        no_automount: true,
+        mountpoint: true,
         ..LookupFlags::open()
     };
     let target = crate::fs::namei::path_lookup(crate::fs::namei::Start::Cwd, &target, lf)?;
