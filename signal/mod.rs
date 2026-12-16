@@ -1027,6 +1027,40 @@ pub fn init_task_signal(
     }
 }
 
+/// Initialize signal handlers and `SignalStruct` for a kernel usermode helper
+/// process (fallible, killable, not `SIGNAL_UNKILLABLE`).
+pub fn init_umh_signal(
+    t: &Task,
+    sighand: Arc<SigHand>,
+    pids: [Option<Arc<crate::task::pid::Pid>>; 2],
+) -> Result<(), crate::util::error::KernelError> {
+    let s = SignalStruct::alloc()?;
+    let state = TaskSignalState::new();
+    let mut table = TASKLIST.write();
+    if table.view(t).is_some() {
+        sighand.get(&mut table);
+        let mut g = SigGuard::lock(&sighand);
+        s.set_owner(&mut table, &mut g, &sighand);
+        let me = crate::task::tasklist::task_ref(t);
+        s.threads.access_mut(&mut table, &mut g).push_back(me);
+        t.sig.set_owner(&mut g, &sighand);
+        *sig_of(t, &g) = state;
+        t.set_sigpending(false);
+        drop(g);
+        t.sighand.replace(Some(sighand), &mut table).defer_put();
+    }
+    let pid = table.view(t).and_then(|v| v.thread_pid());
+    s.set_leader_pid(&mut table, pid);
+    if table.view(t).is_some() {
+        let [pg, ses] = pids;
+        s.pgrp.replace(pg, &mut table).defer_put();
+        s.session.replace(ses, &mut table).defer_put();
+        t.set_cpu_group(&s);
+        table.attach_pids(t);
+    }
+    Ok(())
+}
+
 /// Task `t`'s signal handlers, read under RCU (Linux
 /// rcu_dereference(t->sighand))
 pub fn get_task_sighand(t: &Task) -> Option<Arc<SigHand>> {

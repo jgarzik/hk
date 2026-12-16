@@ -593,6 +593,17 @@ pub fn console_on_rootfs() {
     }
 }
 
+/// Best-effort attach `/dev/null` on fds 0, 1, 2 for kernel usermode helpers.
+pub(crate) fn attach_dev_null() {
+    let op = build_open_flags(&build_open_how(O_RDWR, 0));
+    let Ok(file) = op.and_then(|op| filp_open(OpenAt::Fd(AT_FDCWD), b"/dev/null", &op)) else {
+        return;
+    };
+    for _ in 0..3 {
+        let _ = super::io::fd_install(file.clone(), 0);
+    }
+}
+
 /// close(2) (Linux fs/open.c): the descriptor goes under the table
 /// lock; after it the file is flushed, the caller's POSIX locks on it
 /// go, and the last reference releases it before the call returns

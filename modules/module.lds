@@ -9,6 +9,7 @@ SECTIONS {
     .bss 0 : { *(.bss .bss.* COMMON) }
     .modinfo 0 : { KEEP(*(.modinfo)) }
     __ksymtab 0 : { KEEP(*(__ksymtab)) }
+    __ksymtab_strings 0 : { KEEP(*(__ksymtab_strings)) }
     __versions 0 : { KEEP(*(__versions)) }
     __versions_ext_crc 0 : { KEEP(*(__versions_ext_crc)) }
     __versions_ext_name 0 : { KEEP(*(__versions_ext_name)) }

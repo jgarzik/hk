@@ -5,9 +5,11 @@
 //! valid (CRCs, bounds); the backup is not used as a fallback.
 
 use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 
-use super::{Parsed, ReadSector, le32, le64, sector_buf};
+use super::{Parsed, ReadSector, le16, le32, le64, sector_buf};
 
 const SIG: &[u8; 8] = b"EFI PART";
 const PMBR_GPT: u8 = 0xee;
@@ -119,9 +121,47 @@ pub fn efi_partition(st: &mut Parsed, read: &mut ReadSector<'_>, nr_sects: u64) 
         if p[..16].iter().all(|&b| b == 0) || start > last || end > last || end < start {
             continue;
         }
-        st.put(i + 1, start, end - start + 1);
+        let uuid = format_efi_guid(&p[16..32]);
+        let volname = parse_gpt_volname(&p[56..128]);
+        st.put_meta(i + 1, start, end - start + 1, uuid, volname);
     }
     true
+}
+
+/// Format a 16-byte mixed-endian EFI GUID as lowercase `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
+/// (Linux `snprintf(..., "%pUl", &pte->unique_partition_guid)`). Returns `None` if all zeros.
+fn format_efi_guid(g: &[u8]) -> Option<String> {
+    if g.len() < 16 || g[..16].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let d1 = le32(g, 0);
+    let d2 = le16(g, 4);
+    let d3 = le16(g, 6);
+    Some(format!(
+        "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
+    ))
+}
+
+/// Decode a 72-byte UTF-16LE GPT partition name up to the first NUL (Linux `efi_partition`).
+fn parse_gpt_volname(raw: &[u8]) -> Option<String> {
+    let mut units = [0u16; 36];
+    let mut len = 0;
+    for &chunk in raw.as_chunks::<2>().0.iter().take(36) {
+        let u = u16::from_le_bytes(chunk);
+        if u == 0 {
+            break;
+        }
+        units[len] = u;
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    let s: String = char::decode_utf16(units[..len].iter().copied())
+        .map(|r| r.unwrap_or('\u{FFFD}'))
+        .collect();
+    (!s.is_empty()).then_some(s)
 }
 
 #[cfg(test)]
@@ -174,29 +214,54 @@ mod tests {
         assert_eq!(
             img.scan(NR, 16),
             [
-                (
-                    1,
-                    Part {
-                        start: 2048,
-                        size: 65536
-                    }
-                ),
-                (
-                    2,
-                    Part {
-                        start: 67584,
-                        size: 131072
-                    }
-                ),
-                (
-                    3,
-                    Part {
-                        start: 198656,
-                        size: 32768
-                    }
-                )
+                (1, Part::new(2048, 65536)),
+                (2, Part::new(67584, 131072)),
+                (3, Part::new(198656, 32768))
             ]
         );
+    }
+
+    #[test]
+    fn gpt_partuuid_and_volname() {
+        let mut img = Img::default();
+        mbr_entry(&mut img, 0, 0, PMBR_GPT, 1, (NR - 1) as u32);
+        let mut e = vec![0u8; 128 * ENTRY];
+        let p = &mut e[..ENTRY];
+        p[0] = 0xaf;
+        // Mixed-endian GUID 11223344-5566-7788-99aa-bbccddeeff00
+        p[16..32].copy_from_slice(&[
+            0x44, 0x33, 0x22, 0x11, 0x66, 0x55, 0x88, 0x77, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x00,
+        ]);
+        p[32..40].copy_from_slice(&2048u64.to_le_bytes());
+        p[40..48].copy_from_slice(&(2048u64 + 4096 - 1).to_le_bytes());
+        for (i, ch) in "hkroot".encode_utf16().enumerate() {
+            p[56 + i * 2..58 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        for (i, c) in e.chunks(512).enumerate() {
+            img.sector(2 + i as u64).copy_from_slice(c);
+        }
+        let h = img.sector(1);
+        h[..8].copy_from_slice(SIG);
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&1u64.to_le_bytes());
+        h[32..40].copy_from_slice(&(NR - 1).to_le_bytes());
+        h[40..48].copy_from_slice(&34u64.to_le_bytes());
+        h[48..56].copy_from_slice(&(NR - 34).to_le_bytes());
+        h[72..80].copy_from_slice(&2u64.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&(ENTRY as u32).to_le_bytes());
+        h[88..92].copy_from_slice(&crc32(&e).to_le_bytes());
+        let c = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&c.to_le_bytes());
+
+        let got = img.scan(NR, 16);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].1.uuid.as_deref(),
+            Some("11223344-5566-7788-99aa-bbccddeeff00")
+        );
+        assert_eq!(got[0].1.volname.as_deref(), Some("hkroot"));
     }
 
     #[test]

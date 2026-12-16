@@ -72,13 +72,15 @@ fn bdev_of(dev: &Device) -> Option<&BlockDevice> {
     dev.data::<BlockDevice>()
 }
 
-/// Linux part_uevent (PARTN) and disk_uevent (DISKSEQ)
+/// Linux part_uevent (DISKSEQ, PARTN, PARTNAME) and disk_uevent (DISKSEQ)
 fn block_uevent(dev: &Device, env: &mut Vec<Vec<u8>>) {
     let Some(b) = bdev_of(dev) else { return };
+    env.push(format!("DISKSEQ={}", b.disk.seq).into_bytes());
     if b.partno != 0 {
         env.push(format!("PARTN={}", b.partno).into_bytes());
-    } else {
-        env.push(format!("DISKSEQ={}", b.disk.seq).into_bytes());
+        if let Some(ref name) = b.part_volname {
+            env.push(format!("PARTNAME={name}").into_bytes());
+        }
     }
 }
 
@@ -254,9 +256,16 @@ fn scan_partitions(st: &mut OpenState, whole: &BlockDevice) {
     for (no, p) in parts {
         // A partition that cannot be had is skipped (Linux
         // blk_add_partition)
-        let Ok(b) = BlockDevice::new(disk.clone(), no, p.start, p.size, part_name(&disk.name, no))
-            .and_then(try_arc)
-        else {
+        let Ok(b) = BlockDevice::new_with_meta(
+            disk.clone(),
+            no,
+            p.start,
+            p.size,
+            part_name(&disk.name, no),
+            p.uuid,
+            p.volname,
+        )
+        .and_then(try_arc) else {
             continue;
         };
         if bdev_add(st, &b).is_ok() {

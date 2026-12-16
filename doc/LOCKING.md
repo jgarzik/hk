@@ -729,7 +729,9 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     MOD_FS_LIST (spin leaf, registered module filesystems),
     ModuleSbData.data (spin leaf, module s_fs_info pointer),
     ModAio.st (IrqSpinlock leaf, async O_DIRECT completion state in
-    module/fs_dio.rs, replacing VfatAio); exported module locks in
+    module/fs_dio.rs, replacing VfatAio); MODPROBE_PATH (spin leaf,
+    `/proc/sys/kernel/modprobe` string in module/kmod.rs); UmhWork.args
+    (spin leaf, handoff in task/umh.rs); exported module locks in
     module/blk_exports.rs use per-class sleeping mutexes (8 classes) and
     leaf spinlocks (8 classes) tracked individually by lockdep
 

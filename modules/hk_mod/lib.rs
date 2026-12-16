@@ -297,18 +297,28 @@ macro_rules! export_symbol {
     };
     ($sym:ident, ns = $ns:literal) => {
         const _: () = {
+            const SYM_BYTES: &[u8] = concat!(stringify!($sym), "\0").as_bytes();
+            #[used]
+            #[cfg_attr(not(test), unsafe(link_section = "__ksymtab_strings"))]
+            static KSYM_NAME: [u8; SYM_BYTES.len()] = {
+                let mut a = [0u8; SYM_BYTES.len()];
+                let mut i = 0;
+                while i < SYM_BYTES.len() {
+                    a[i] = SYM_BYTES[i];
+                    i += 1;
+                }
+                a
+            };
             #[used]
             #[cfg_attr(not(test), unsafe(link_section = "__ksymtab"))]
-            static KSYM: $crate::KernelSymbol = $crate::KernelSymbol::new(
-                $sym as *const (),
-                // SAFETY: `concat!(stringify!($sym), "\0")` is NUL-terminated with no interior NUL.
-                unsafe {
-                    core::ffi::CStr::from_bytes_with_nul_unchecked(
-                        concat!(stringify!($sym), "\0").as_bytes(),
-                    )
-                },
-                $ns,
-            );
+            #[cfg_attr(not(test), unsafe(export_name = concat!("__ksymtab_", stringify!($sym))))]
+            static KSYM: $crate::KernelSymbol = $crate::KernelSymbol {
+                addr: $sym as *const (),
+                name: KSYM_NAME.as_ptr(),
+                namespace: $ns.as_ptr().cast::<u8>(),
+                crc: 0,
+                _pad: 0,
+            };
         };
     };
 }

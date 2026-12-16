@@ -3,9 +3,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use hk_syscall::{
-    AF_INET, O_RDONLY, SIGKILL, SOCK_DGRAM, Timespec, UtsName, Zeroable, sys_close,
-    sys_finit_module, sys_ioctl, sys_kill, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_read,
-    sys_socket, sys_uname, sys_wait4, sys_write,
+    AF_INET, O_RDONLY, SIGKILL, SOCK_DGRAM, Timespec, UtsName, Zeroable, sys_close, sys_ioctl,
+    sys_kill, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_read, sys_socket, sys_uname,
+    sys_wait4, sys_write,
 };
 
 pub const STDOUT: u64 = 1;
@@ -44,37 +44,6 @@ pub fn fs_setup() {
         0,
     );
     sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    // Load filesystem modules when not compiled into the kernel image (hk loads
-    // vfat.ko dynamically; reference Linux has vfat built-in).
-    ensure_fs_loaded(b"vfat", b"/lib/modules/6.12.0-hk/kernel/fs/fat/vfat.ko\0");
-}
-
-/// Load `ko_path` via `finit_module(2)` if `fs_name` is not already registered
-/// in `/proc/filesystems`.
-pub fn ensure_fs_loaded(fs_name: &[u8], ko_path: &[u8]) {
-    let mut buf = [0u8; 2048];
-    let n = read_file(b"/proc/filesystems\0", &mut buf);
-    if n > 0 {
-        for line in buf[..n as usize].split(|&b| b == b'\n') {
-            if let Some(tab) = line.iter().position(|&b| b == b'\t')
-                && &line[tab + 1..] == fs_name
-            {
-                return;
-            }
-        }
-    }
-    let fd = sys_open(ko_path.as_ptr(), O_RDONLY, 0);
-    if fd >= 0 {
-        let r = sys_finit_module(fd as i32, b"\0".as_ptr(), 0);
-        sys_close(fd as u64);
-        if r != 0 {
-            print(b"MOD_LOAD:FAIL ");
-            print(fs_name);
-            print(b" ");
-            print_num(r);
-            println(b"");
-        }
-    }
 }
 
 /// devtmpfs on /dev, as init does on both kernels (device nodes of

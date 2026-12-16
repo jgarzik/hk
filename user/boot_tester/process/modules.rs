@@ -3,8 +3,8 @@
 //! `vermagic`, inter-module dependencies, and `CAP_SYS_MODULE`).
 
 use hk_syscall::{
-    O_RDONLY, sys_close, sys_delete_module, sys_exit, sys_finit_module, sys_fork, sys_init_module,
-    sys_mkdir, sys_mount, sys_open, sys_rmdir, sys_setuid, sys_umount2, sys_wait4,
+    O_RDONLY, sys_close, sys_delete_module, sys_execve, sys_exit, sys_finit_module, sys_fork,
+    sys_init_module, sys_mkdir, sys_mount, sys_open, sys_rmdir, sys_setuid, sys_umount2, sys_wait4,
 };
 
 use crate::harness::{R, check, report_r};
@@ -19,7 +19,6 @@ const EEXIST: i64 = 17;
 
 const DEP_PATH: &[u8] = b"/lib/modules/6.12.0-hk/kernel/test/hk_modtest_dep.ko\0";
 const MOD_PATH: &[u8] = b"/lib/modules/6.12.0-hk/kernel/test/hk_modtest.ko\0";
-const VFAT_PATH: &[u8] = b"/lib/modules/6.12.0-hk/kernel/fs/fat/vfat.ko\0";
 
 fn finit_path(path: &[u8], flags: u32) -> i64 {
     let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
@@ -61,6 +60,23 @@ fn test_syscall_errors() -> R {
     let w = sys_wait4(pid, &mut status, 0, 0);
     check(b"wait4", w == pid, w)?;
     check(b"unpriv_eperm", status == 0, status as i64)?;
+
+    // /proc/sys/kernel/modprobe exists and is non-empty on both hk and Linux.
+    let mut mp = [0u8; 256];
+    let n = read_file(b"/proc/sys/kernel/modprobe\0", &mut mp);
+    check(b"proc_sys_modprobe", n > 0, n)?;
+
+    // /sys/class/block/vda1/uevent carries DISKSEQ= and PARTN= on both hk and Linux.
+    let n = read_file(b"/sys/class/block/vda1/uevent\0", &mut mp);
+    if n > 0 {
+        check(
+            b"part_uevent_diskseq",
+            find_subslice(&mp[..n as usize], b"DISKSEQ=").is_some()
+                && find_subslice(&mp[..n as usize], b"PARTN=1").is_some(),
+            n,
+        )?;
+    }
+
     Ok(())
 }
 
@@ -171,8 +187,37 @@ fn test_hk_ko_lifecycle() -> R {
         n,
     )?;
 
-    // 8. Verify loadable vfat.ko pins refcount while mounted, refuses unload with
-    //    EAGAIN, then unloads cleanly once unmounted and reloads for later tests.
+    // 8. Verify standard /sbin/modprobe resolves inter-module dependencies from
+    //    depmod's modules.dep (loading hk_modtest automatically pulls hk_modtest_dep).
+    let pid = sys_fork();
+    check(b"fork_modprobe", pid >= 0, pid)?;
+    if pid == 0 {
+        let prog = b"/sbin/modprobe\0";
+        let arg1 = b"hk_modtest\0";
+        let argv = [prog.as_ptr(), arg1.as_ptr(), core::ptr::null()];
+        let envp = [b"PATH=/sbin:/bin\0".as_ptr(), core::ptr::null()];
+        let _ = sys_execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        sys_exit(127);
+    }
+    let mut st: i32 = 0;
+    let _ = sys_wait4(pid, &mut st as *mut i32, 0, 0);
+    check(b"modprobe_dep_status", st == 0, i64::from(st))?;
+    let n = read_file(b"/proc/modules\0", &mut buf);
+    check(
+        b"modprobe_loaded_both",
+        n > 0
+            && find_subslice(&buf[..n as usize], b"hk_modtest ").is_some()
+            && find_subslice(&buf[..n as usize], b"hk_modtest_dep ").is_some(),
+        n,
+    )?;
+    let r = sys_delete_module(b"hk_modtest\0".as_ptr(), 0);
+    check(b"modprobe_unload_mod", r == 0, r)?;
+    let r = sys_delete_module(b"hk_modtest_dep\0".as_ptr(), 0);
+    check(b"modprobe_unload_dep", r == 0, r)?;
+
+    // 9. Verify loadable vfat.ko pins refcount while mounted, refuses unload with
+    //    EAGAIN, unloads cleanly once unmounted, and autoloads on demand via
+    //    request_module("fs-vfat") -> /sbin/modprobe on the next mount(2).
     let n = read_file(b"/proc/modules\0", &mut buf);
     check(
         b"vfat_in_proc_modules",
@@ -182,20 +227,19 @@ fn test_hk_ko_lifecycle() -> R {
     let mnt = b"/tmp/mod_vfat_pin\0";
     let _ = sys_mkdir(mnt.as_ptr(), 0o755);
     // Try /dev/vda1 (FAT32 disk partition) or /dev/sda (USB vfat) if present.
-    let mut mounted = false;
+    let mut mounted_dev: Option<&[u8]> = None;
     for dev in [&b"/dev/vda1\0"[..], &b"/dev/sda\0"[..]] {
         if sys_mount(dev.as_ptr(), mnt.as_ptr(), b"vfat\0".as_ptr(), 0, 0) == 0 {
-            mounted = true;
+            mounted_dev = Some(dev);
             break;
         }
     }
-    if mounted {
+    if mounted_dev.is_some() {
         let r = sys_delete_module(b"vfat\0".as_ptr(), 0);
         check(b"vfat_busy_while_mounted", r == -EAGAIN, r)?;
         let r = sys_umount2(mnt.as_ptr(), 0);
         check(b"vfat_umount", r == 0, r)?;
     }
-    let _ = sys_rmdir(mnt.as_ptr());
     let r = sys_delete_module(b"vfat\0".as_ptr(), 0);
     check(b"vfat_unload", r == 0, r)?;
     let n = read_file(b"/proc/filesystems\0", &mut buf);
@@ -204,8 +248,13 @@ fn test_hk_ko_lifecycle() -> R {
         n > 0 && find_subslice(&buf[..n as usize], b"\tvfat\n").is_none(),
         n,
     )?;
-    let r = finit_path(VFAT_PATH, 0);
-    check(b"vfat_reload", r == 0, r)?;
+    // Mounting vfat while unloaded must trigger request_module("fs-vfat").
+    let dev = mounted_dev.unwrap_or(b"/dev/vda1\0");
+    let r = sys_mount(dev.as_ptr(), mnt.as_ptr(), b"vfat\0".as_ptr(), 0, 0);
+    check(b"vfat_autoload_mount", r == 0, r)?;
+    let r = sys_umount2(mnt.as_ptr(), 0);
+    check(b"vfat_autoload_umount", r == 0, r)?;
+    let _ = sys_rmdir(mnt.as_ptr());
     let n = read_file(b"/proc/filesystems\0", &mut buf);
     check(
         b"vfat_back_in_filesystems",

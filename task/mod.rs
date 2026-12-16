@@ -39,6 +39,7 @@ pub mod schedsys;
 pub mod stop_machine;
 pub mod syscall;
 pub mod ucount;
+pub mod umh;
 pub use ucount::{Ucount, Ucounts, UcountsRef, alloc_ucounts, set_cred_ucounts};
 
 /// Clone flags for clone() syscall (subset of Linux flags)
@@ -920,6 +921,9 @@ pub struct Task {
     /// An io thread's function and argument (`create_io_thread`), set
     /// before it runs
     pub io_thread: spin::Once<IoThreadFn>,
+    /// Usermode helper completion block (`task::umh`), set before it runs;
+    /// causes `do_exit` to complete the waiter and auto-reap with no zombie.
+    pub umh_done: spin::Once<Arc<umh::UmhDone>>,
     /// Its io_uring context, made by its first submission (Linux
     /// task->io_uring)
     pub io_uring: spin::Once<Arc<crate::io::io_uring::Tctx>>,
@@ -1724,6 +1728,7 @@ impl Task {
             cg_node: crate::util::list::Link::new(),
             task_works: task_work::TaskWorks::new(),
             io_thread: spin::Once::new(),
+            umh_done: spin::Once::new(),
             io_uring: spin::Once::new(),
             vfork_done: AtomicPtr::new(core::ptr::null_mut()),
             wake_q: AtomicPtr::new(core::ptr::null_mut()),
@@ -1800,6 +1805,7 @@ impl Task {
             cg_node: crate::util::list::Link::new(),
             task_works: task_work::TaskWorks::new(),
             io_thread: spin::Once::new(),
+            umh_done: spin::Once::new(),
             io_uring: spin::Once::new(),
             vfork_done: AtomicPtr::new(core::ptr::null_mut()),
             wake_q: AtomicPtr::new(core::ptr::null_mut()),

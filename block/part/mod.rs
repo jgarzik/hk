@@ -7,16 +7,33 @@
 pub mod efi;
 pub mod msdos;
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::util::error::KernelError;
 
-/// A partition: sectors on the disk (512-byte units)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A partition: sectors on the disk (512-byte units) plus optional GPT/MBR metadata
+/// (Linux `struct partition_meta_info`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
     pub start: u64,
     pub size: u64,
+    /// Lowercase partition UUID (GPT GUID `%pUl` or MBR `{sig:08x}-{partno:02x}`).
+    pub uuid: Option<String>,
+    /// GPT UTF-8 partition label (`PARTNAME`).
+    pub volname: Option<String>,
+}
+
+impl Part {
+    pub fn new(start: u64, size: u64) -> Self {
+        Self {
+            start,
+            size,
+            uuid: None,
+            volname: None,
+        }
+    }
 }
 
 /// Parse result (Linux struct parsed_partitions): slot `n` is
@@ -42,8 +59,25 @@ impl Parsed {
 
     /// Record partition `n` (ignored past the limit; Linux put_partition)
     pub fn put(&mut self, n: usize, start: u64, size: u64) {
+        self.put_meta(n, start, size, None, None);
+    }
+
+    /// Record partition `n` with optional PARTUUID and PARTNAME metadata.
+    pub fn put_meta(
+        &mut self,
+        n: usize,
+        start: u64,
+        size: u64,
+        uuid: Option<String>,
+        volname: Option<String>,
+    ) {
         if n < self.limit() {
-            self.parts[n] = Some(Part { start, size });
+            self.parts[n] = Some(Part {
+                start,
+                size,
+                uuid,
+                volname,
+            });
         }
     }
 }
@@ -69,21 +103,15 @@ pub fn scan(read: &mut ReadSector<'_>, nr_sects: u64, limit: usize) -> Vec<(u16,
         msdos::msdos_partition(&mut st, read);
     }
     st.parts
-        .iter()
+        .into_iter()
         .enumerate()
         .filter_map(|(n, p)| {
-            let p = (*p)?;
+            let mut p = p?;
             if p.size == 0 || p.start >= nr_sects {
                 return None;
             }
-            let size = p.size.min(nr_sects - p.start);
-            Some((
-                n as u16,
-                Part {
-                    start: p.start,
-                    size,
-                },
-            ))
+            p.size = p.size.min(nr_sects - p.start);
+            Some((n as u16, p))
         })
         .collect()
 }
@@ -138,15 +166,6 @@ pub(crate) mod tests {
         let mut img = Img::default();
         mbr_entry(&mut img, 0, 0, 0x83, 2048, 100_000);
         mbr_entry(&mut img, 0, 1, 0x83, 200_000, 10);
-        assert_eq!(
-            img.scan(50_000, 16),
-            [(
-                1,
-                Part {
-                    start: 2048,
-                    size: 50_000 - 2048
-                }
-            )]
-        );
+        assert_eq!(img.scan(50_000, 16), [(1, Part::new(2048, 50_000 - 2048))]);
     }
 }

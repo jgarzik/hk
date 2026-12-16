@@ -14,6 +14,7 @@ pub mod fs_abi;
 pub mod fs_bridge;
 pub mod fs_dio;
 pub mod fs_exports;
+pub mod kmod;
 pub mod loader;
 pub mod mem;
 pub mod syscall;
@@ -27,6 +28,7 @@ use crate::arch::{CurrentArch, ModuleArchOps};
 use crate::sysctl::Ctl;
 use crate::util::error::KernelError;
 
+pub use kmod::request_module;
 pub use loader::{
     Module, ModuleRef, delete_module, find_symbol, init, load_module, modules_disabled,
     proc_modules, set_modules_disabled, try_module_get,
@@ -176,24 +178,36 @@ macro_rules! export_symbol {
 }
 
 /// `/proc/sys/kernel/modules_disabled` (one-way latch: 0 -> 1 only; Linux
-/// `kernel/module/main.c`).
-pub static MODULE_CTLS: &[Ctl] = &[Ctl {
-    path: "kernel/modules_disabled",
-    mode: 0o644,
-    show: || alloc::vec![i64::from(modules_disabled())],
-    store: |v| {
-        crate::sysctl::range(v[0], 0, 1)?;
-        if v[0] == 0 {
-            if modules_disabled() {
-                return Err(KernelError::InvalidArgument);
+/// `kernel/module/main.c`) and `/proc/sys/kernel/modprobe` (Linux `kernel/kmod.c`).
+pub static MODULE_CTLS: &[Ctl] = &[
+    Ctl {
+        path: "kernel/modules_disabled",
+        mode: 0o644,
+        show: || alloc::vec![i64::from(modules_disabled())],
+        store: |v| {
+            crate::sysctl::range(v[0], 0, 1)?;
+            if v[0] == 0 {
+                if modules_disabled() {
+                    return Err(KernelError::InvalidArgument);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        set_modules_disabled();
-        Ok(())
+            set_modules_disabled();
+            Ok(())
+        },
+        text: None,
     },
-    text: None,
-}];
+    Ctl {
+        path: "kernel/modprobe",
+        mode: 0o644,
+        show: || alloc::vec![],
+        store: |_| Err(KernelError::InvalidArgument),
+        text: Some(crate::sysctl::Text {
+            show: kmod::modprobe_path_show,
+            store: kmod::modprobe_path_store,
+        }),
+    },
+];
 
 /// Helper to read a NUL-terminated fixed byte array as `&str`.
 pub(crate) fn cstr_from_array(buf: &[u8]) -> Result<&str, KernelError> {

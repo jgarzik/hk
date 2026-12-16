@@ -567,7 +567,12 @@ fn wake_exec(sig: &crate::signal::SignalStruct) {
 /// [`exit_notify`]'s TASKLIST write section for task `tid`
 fn exit_locked(table: &mut GlobalTaskTable, tid: Tid, status: i32) -> Option<Unhashed> {
     let t = table.get(tid)?;
-    let (pid, traced, leader) = (t.task.pid, t.task.ptrace() != 0, t.leader);
+    let (pid, traced, leader, is_umh) = (
+        t.task.pid,
+        t.task.ptrace() != 0,
+        t.leader,
+        t.task.umh_done.get().is_some(),
+    );
     // A traced task stays for its tracer, a leader for its parent; an
     // untraced thread goes now
     let stays = traced || leader;
@@ -586,6 +591,16 @@ fn exit_locked(table: &mut GlobalTaskTable, tid: Tid, status: i32) -> Option<Unh
         // wakes them again
         notify_pidfd(table, tid);
         return Some(unhash_thread(table, tid, teller));
+    }
+    if is_umh && !traced {
+        // Kernel usermode helper: auto-reap cleanly with no parent signal or zombie.
+        let gone = reap_locked(table, tid);
+        return Some(Unhashed {
+            thread: None,
+            told: None,
+            gone,
+            ptracer_cred: None,
+        });
     }
     let (told, gone) = tell(table, teller);
     Some(Unhashed {
@@ -940,6 +955,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         // Signal vfork completion if parent is waiting
         // This must be done after CLEARTID but before we switch away
         signal_vfork_done();
+        crate::task::umh::signal_umh_done(status.unwrap_or(0));
     }
 
     // Leave the address space (Linux exit_mm, after mm_release above has

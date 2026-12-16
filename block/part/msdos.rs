@@ -3,11 +3,20 @@
 //! Primary partitions 1-4; logical partitions 5+ from the chain of
 //! extended boot records. No BSD/Solaris/UnixWare subpartitions, no AIX.
 
+use alloc::format;
+use alloc::string::String;
+
 use super::{Parsed, ReadSector, le32, sector_buf};
 
 const TABLE: usize = 0x1be;
+/// Offset of 4-byte NT/Linux disk signature in MBR (Linux `msdos_partition`).
+const DISK_SIG_OFF: usize = 440;
 /// Protective MBR of a GPT disk: GPT's job
 const EFI_GPT: u8 = 0xee;
+
+fn mbr_uuid(sig: u32, partno: usize) -> Option<String> {
+    (sig != 0).then(|| format!("{sig:08x}-{partno:02x}"))
+}
 
 fn magic(s: &[u8; 512]) -> bool {
     s[510] == 0x55 && s[511] == 0xaa
@@ -56,6 +65,7 @@ pub fn msdos_partition(st: &mut Parsed, read: &mut ReadSector<'_>) -> bool {
     if (0..4).any(|i| entry(&s, i).1 == EFI_GPT) {
         return false;
     }
+    let sig = le32(&s[..], DISK_SIG_OFF);
     st.next = 5;
     for i in 0..4 {
         let (_, sys, start, size) = entry(&s, i);
@@ -64,17 +74,23 @@ pub fn msdos_partition(st: &mut Parsed, read: &mut ReadSector<'_>) -> bool {
         }
         if is_extended(sys) {
             // Two sectors: keeps mkfs off the container (Linux)
-            st.put(i + 1, start, size.min(2));
-            parse_extended(st, read, start, size);
+            st.put_meta(i + 1, start, size.min(2), mbr_uuid(sig, i + 1), None);
+            parse_extended(st, read, start, size, sig);
         } else {
-            st.put(i + 1, start, size);
+            st.put_meta(i + 1, start, size, mbr_uuid(sig, i + 1), None);
         }
     }
     true
 }
 
 /// Follow the chain of extended boot records (Linux parse_extended)
-fn parse_extended(st: &mut Parsed, read: &mut ReadSector<'_>, first: u64, first_size: u64) {
+fn parse_extended(
+    st: &mut Parsed,
+    read: &mut ReadSector<'_>,
+    first: u64,
+    first_size: u64,
+    sig: u32,
+) {
     let (mut this, mut this_size) = (first, first_size);
     let mut loops = 0;
     let Some(mut s) = sector_buf() else {
@@ -100,7 +116,8 @@ fn parse_extended(st: &mut Parsed, read: &mut ReadSector<'_>, first: u64, first_
             {
                 continue;
             }
-            st.put(st.next, next, size);
+            let n = st.next;
+            st.put_meta(n, next, size, mbr_uuid(sig, n), None);
             loops = 0;
             st.next += 1;
             if st.next >= st.limit() {
@@ -124,7 +141,17 @@ mod tests {
     use super::super::tests::{Img, mbr_entry};
 
     fn p(start: u64, size: u64) -> Part {
-        Part { start, size }
+        Part::new(start, size)
+    }
+
+    #[test]
+    fn mbr_partuuid() {
+        let mut img = Img::default();
+        mbr_entry(&mut img, 0, 0, 0x83, 2048, 4096);
+        img.sector(0)[440..444].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        let got = img.scan(1 << 20, 16);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1.uuid.as_deref(), Some("deadbeef-01"));
     }
 
     #[test]

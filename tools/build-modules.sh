@@ -104,7 +104,14 @@ for spec in "${MODULES[@]}"; do
     # 5. Strip .debug_* sections so initramfs .ko images stay compact.
     cp "$raw_ko" "$final_ko"
     "${STRIP_CMD[@]}" "$final_ko"
+    echo "kernel/$subdir/${mod}.ko" >> "$ROOTFS/lib/modules/$RELEASE/modules.order"
 done
+
+# Generate standard kmod/busybox module dependency & alias indices with depmod(8).
+: > "$ROOTFS/lib/modules/$RELEASE/modules.builtin"
+: > "$ROOTFS/lib/modules/$RELEASE/modules.builtin.modinfo"
+DEPMOD=$(command -v depmod || echo /usr/sbin/depmod)
+"$DEPMOD" -b "$ROOTFS" -a "$RELEASE"
 
 # Package /lib/modules/<release>/... into a concatenatable newc cpio archive.
 (cd "$ROOTFS" && find lib -mindepth 1 | sort | cpio -o -H newc --owner=0:0 --quiet > "$OUT_BASE/modules.cpio")
