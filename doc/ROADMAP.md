@@ -23,12 +23,10 @@ both architectures. Each remaining rung is one result the harness prints.
 
 | Rung | Name | Passes when |
 |------|------|-------------|
-| L6 | DEB_DISK | ext4 root on virtio-blk, read-only, then read-write |
 | L7 | DEB_SYSTEMD | systemd reaches multi-user (doc/res/hk-systemd-prep.md) |
 
 | # | Phase | Why here |
 |---|-------|----------|
-| 1 | X — ext4 | L6 |
 | 2 | SD — systemd | L7 |
 | 3 | NW — network sweep close-out | bugs first among the rest |
 | 4 | Y — tty and console core | prerequisite of VT (7) |
@@ -50,13 +48,14 @@ active driver architecture targets unconditional `.ko` modules in a
 separate driver subtree (Phase K, `DESIGN.md`); `M4` and `D`'s firmware
 loading remain as general prerequisites.
 
-## 1. X — ext4
+## 1. X — ext4 (done)
 
-Read-only first (extents, 64bit, metadata_csum, flex_bg, dir_index,
-inline data as trixie's mkfs makes them), `root=` on a virtio-blk
-partition by device, UUID and PARTUUID; then the journal (replay,
-then write), orphan_file, and read-write. The block layer and buffer
-head gaps in BUGS.md that ext4 meets come with it. Test DEB_DISK.
+Loadable `ext4.ko` + separate `jbd2.ko` (autoloaded via `request_module`
+/ `depmod` / `/sbin/modprobe`), extents, `64bit`, `metadata_csum`,
+`flex_bg`, `dir_index`, `inline_data`, JBD2 replay + write, orphan
+cleanup (`s_last_orphan` + `orphan_file`), `ro <-> rw` remount, `root=`
+by device/UUID/PARTUUID via standard initramfs + `switch_root`, and
+Debian L6 (`DEB_DISK`) gated on x86-64 and arm64.
 
 ## 2. SD — systemd
 

@@ -74,6 +74,15 @@ mod runtime {
             Ok(())
         }
 
+        pub(crate) fn write_journal_block_async(&self, jblk: u32, src: &[u8]) -> ModResult<()> {
+            let p = self.phys_block(jblk)?;
+            let bh = self.bdev.getblk(p, self.blocksize)?;
+            bh.write_data(0, src);
+            bh.set_uptodate();
+            bh.mark_dirty();
+            Ok(())
+        }
+
         pub(crate) fn write_journal_block(&self, jblk: u32, src: &[u8]) -> ModResult<()> {
             let p = self.phys_block(jblk)?;
             let bh = self.bdev.getblk(p, self.blocksize)?;
@@ -150,12 +159,16 @@ mod runtime {
                     });
                     let data_jblk = head;
                     head = advance(head);
-                    self.write_journal_block(data_jblk, &data_blk)?;
+                    self.write_journal_block_async(data_jblk, &data_blk)?;
                 }
 
                 write_descriptor_block(&st.jsb, seq, &tags, &mut desc_blk)?;
-                self.write_journal_block(desc_jblk, &desc_blk)?;
+                self.write_journal_block_async(desc_jblk, &desc_blk)?;
             }
+
+            // Flush descriptor + data blocks to the journal before writing the commit block.
+            self.bdev.sync()?;
+            let _ = self.bdev.issue_flush();
 
             let commit_jblk = head;
             head = advance(head);
@@ -169,8 +182,8 @@ mod runtime {
                 bh.write_data(0, bytes);
                 bh.set_uptodate();
                 bh.mark_dirty();
-                bh.sync_dirty()?;
             }
+            self.bdev.sync()?;
             let _ = self.bdev.issue_flush();
 
             st.next_seq = seq.wrapping_add(1);
@@ -367,7 +380,11 @@ mod runtime {
         let jr = unsafe { &*handle.journal };
         let mut st = jr.state.lock();
         st.active_handles = st.active_handles.saturating_sub(1);
-        if st.active_handles == 0 && !st.dirty.is_empty() {
+        // Batch metadata updates into the running transaction (like Linux jbd2);
+        // auto-commit once dirty blocks reach 1/4 of journal capacity, or on
+        // explicit force_commit (fsync, sync_fs, remount,ro, umount).
+        let max_batch = ((st.jsb.maxlen.saturating_sub(st.jsb.first)) / 4).clamp(16, 128) as usize;
+        if st.active_handles == 0 && st.dirty.len() >= max_batch {
             match jr.commit_locked(&mut st) {
                 Ok(()) => 0,
                 Err(e) => e,

@@ -7,7 +7,8 @@
 # /usr/local/bin/hk-deb-test.
 #
 # Usage:
-#   tools/debian-boot.sh --kernel linux|hk --arch x86_64|aarch64 --mode l0|sh|rcs|full
+#   tools/debian-boot.sh --kernel linux|hk --arch x86_64|aarch64 \
+#       --mode l0|sh|rcs|full|disk-ro|disk-rw [--root <spec>] [--log <path>] [--fsck-after]
 #
 # Env:
 #   DEBIAN_MEM      Guest RAM (default: 1536M)
@@ -25,12 +26,18 @@ cd "$TOP"
 KERNEL_KIND=linux
 ARCH=$(uname -m)
 MODE=l0
+ROOT_SPEC=
+LOG_OVERRIDE=
+FSCK_AFTER=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --kernel) KERNEL_KIND=$2; shift 2 ;;
-        --arch)   ARCH=$2; shift 2 ;;
-        --mode)   MODE=$2; shift 2 ;;
+        --kernel)     KERNEL_KIND=$2; shift 2 ;;
+        --arch)       ARCH=$2; shift 2 ;;
+        --mode)       MODE=$2; shift 2 ;;
+        --root)       ROOT_SPEC=$2; shift 2 ;;
+        --log)        LOG_OVERRIDE=$2; shift 2 ;;
+        --fsck-after) FSCK_AFTER=1; shift ;;
         -h|--help)
             sed -n '2,18p' "$0"
             exit 0
@@ -93,6 +100,11 @@ if [ "$KERNEL_KIND" = linux ]; then
     fi
 fi
 
+IS_DISK=0
+if [ "$MODE" = disk-ro ] || [ "$MODE" = disk-rw ]; then
+    IS_DISK=1
+fi
+
 # Ensure base Debian rootfs exists (cached by input hash)
 if [ -z "${DEBIAN_BASE_CPIO:-}" ]; then
     "$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
@@ -103,11 +115,147 @@ mkdir -p "$RUN_DIR"
 WORK=$(mktemp -d "$RUN_DIR/run-$KERNEL_KIND-$ARCH-$MODE.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
-# Build tiny overlay cpio (/init, /etc/rc.local, /usr/local/bin/hk-deb-test)
-OVERLAY_DIR="$WORK/overlay"
-mkdir -p "$OVERLAY_DIR/etc" "$OVERLAY_DIR/usr/local/bin"
+DISK_ARGS=()
+DISK_IMG_COPY=
+EXTRA_CMDLINE=
 
-cat > "$OVERLAY_DIR/init" <<'INIT'
+if [ "$IS_DISK" = 1 ]; then
+    "$TOP/tools/debian-disk.sh" "$ARCH" >/dev/null
+    BASE_DISK="$TOP/target/debian/debian-$ARCH.img"
+    if [ "$FSCK_AFTER" = 1 ]; then
+        # Writable temporary copy so host e2fsck -fn can verify the ext4
+        # partition after the guest shuts down cleanly.
+        DISK_IMG_COPY="$WORK/disk-rw.img"
+        cp --reflink=auto "$BASE_DISK" "$DISK_IMG_COPY"
+        DISK_ARGS=(
+            -drive "file=$DISK_IMG_COPY,if=none,id=vd0,format=raw"
+            -device "virtio-blk-pci,drive=vd0,num-queues=2,serial=hk0,disable-legacy=on"
+        )
+    else
+        DISK_ARGS=(
+            -drive "file=$BASE_DISK,if=none,id=vd0,format=raw,snapshot=on"
+            -device "virtio-blk-pci,drive=vd0,num-queues=2,serial=hk0,disable-legacy=on"
+        )
+    fi
+
+    # Build a standard minimal Linux initramfs (busybox + util-linux blkid +
+    # /init resolving root=/dev/*, UUID=, PARTUUID=, mounting ext4, switch_root).
+    INITRD_DIR="$WORK/initrd"
+    mkdir -p "$INITRD_DIR/proc" "$INITRD_DIR/sys" "$INITRD_DIR/dev" "$INITRD_DIR/newroot" "$INITRD_DIR/lib"
+    "$TOP/tools/busybox-root.sh" "$INITRD_DIR" "$ARCH" >/dev/null
+
+    if [ "$ARCH" = x86_64 ]; then
+        MULTIARCH=x86_64-linux-gnu
+        (cd "$INITRD_DIR" && cpio -id --no-absolute-filenames --quiet \
+            usr/sbin/blkid \
+            "usr/lib/$MULTIARCH/libc.so.6" \
+            "usr/lib/$MULTIARCH/libblkid.so.1" \
+            "usr/lib/$MULTIARCH/libblkid.so.1.*" \
+            "usr/lib/$MULTIARCH/ld-linux-x86-64.so.2" < "$BASE_CPIO")
+        mkdir -p "$INITRD_DIR/lib64"
+        cp -L "$INITRD_DIR/usr/lib/$MULTIARCH/ld-linux-x86-64.so.2" "$INITRD_DIR/lib64/ld-linux-x86-64.so.2"
+    else
+        MULTIARCH=aarch64-linux-gnu
+        (cd "$INITRD_DIR" && cpio -id --no-absolute-filenames --quiet \
+            usr/sbin/blkid \
+            "usr/lib/$MULTIARCH/libc.so.6" \
+            "usr/lib/$MULTIARCH/libblkid.so.1" \
+            "usr/lib/$MULTIARCH/libblkid.so.1.*" \
+            "usr/lib/$MULTIARCH/ld-linux-aarch64.so.1" < "$BASE_CPIO")
+        cp -L "$INITRD_DIR/usr/lib/$MULTIARCH/ld-linux-aarch64.so.1" "$INITRD_DIR/lib/ld-linux-aarch64.so.1"
+    fi
+
+    cat > "$INITRD_DIR/init" <<'DISK_INIT'
+#!/bin/sh
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+ROOT=
+ROOTFSTYPE=ext4
+RO_RW=ro
+INIT=/sbin/init
+INIT_ARG=
+for tok in $(cat /proc/cmdline); do
+    case "$tok" in
+        root=*) ROOT=${tok#root=} ;;
+        rootfstype=*) ROOTFSTYPE=${tok#rootfstype=} ;;
+        ro) RO_RW=ro ;;
+        rw) RO_RW=rw ;;
+        init=*) INIT=${tok#init=} ;;
+        hk.deb=disk-ro) INIT=/usr/local/bin/hk-deb-test; INIT_ARG=disk-ro ;;
+    esac
+done
+
+resolve_root() {
+    case "$1" in
+        /dev/*) [ -b "$1" ] && echo "$1" ;;
+        UUID=*|PARTUUID=*)
+            key=${1%%=*}
+            val=$(printf '%s' "${1#*=}" | tr 'A-Z' 'a-z')
+            /usr/sbin/blkid -c /dev/null -t "$key=$val" -o device 2>/dev/null | head -n 1
+            ;;
+    esac
+}
+
+DEV=
+i=0
+while [ $i -lt 50 ]; do
+    DEV=$(resolve_root "$ROOT")
+    [ -n "$DEV" ] && [ -b "$DEV" ] && break
+    sleep 1
+    i=$((i + 1))
+done
+if [ -z "$DEV" ] || [ ! -b "$DEV" ]; then
+    echo "initramfs: FAILED to resolve root=$ROOT" >&2
+    ls -la /dev/vd* >&2 || true
+    /usr/sbin/blkid -c /dev/null >&2 || true
+    exit 1
+fi
+
+mkdir -p /newroot
+mount -t "$ROOTFSTYPE" -o "$RO_RW" "$DEV" /newroot
+
+# Move devtmpfs into the new root (standard Linux initramfs handoff so /dev/vda1
+# and /dev/console are live before sysvinit runs checkroot.sh).
+mount -o move /dev /newroot/dev
+umount /sys /proc
+if [ -n "$INIT_ARG" ]; then
+    exec /sbin/switch_root /newroot "$INIT" "$INIT_ARG"
+else
+    exec /sbin/switch_root /newroot "$INIT"
+fi
+DISK_INIT
+    chmod 0755 "$INITRD_DIR/init"
+
+    COMBINED_CPIO="$WORK/initramfs.cpio"
+    (cd "$INITRD_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --owner=0:0 --quiet > "$COMBINED_CPIO")
+    if [ "$KERNEL_KIND" = hk ]; then
+        MOD_CPIO="$TOP/target/modules/$ARCH/modules.cpio"
+        [ -f "$MOD_CPIO" ] || "$TOP/tools/build-modules.sh" "$ARCH" >/dev/null
+        cat "$MOD_CPIO" >> "$COMBINED_CPIO"
+    fi
+
+    if [ -z "$ROOT_SPEC" ]; then
+        if [ "$MODE" = disk-ro ]; then
+            ROOT_SPEC="PARTUUID=6b4d2e10-0000-4000-8000-00000000de01"
+        else
+            ROOT_SPEC="UUID=6b4d2e10-0000-4000-8000-00000000de04"
+        fi
+    fi
+    EXTRA_CMDLINE="root=$ROOT_SPEC rootfstype=ext4 ro"
+    if [ "$MODE" = disk-rw ]; then
+        EXTRA_CMDLINE="$EXTRA_CMDLINE hk.epoch=$(date +%s)"
+        QEMU_NET_EXTRA="${QEMU_NET_EXTRA:+$QEMU_NET_EXTRA,}guestfwd=tcp:10.0.2.100:3142-cmd:python3 -I $TOP/tools/netpeer/apt.py"
+    fi
+else
+    # Build tiny overlay cpio (/init, /etc/rc.local, /usr/local/bin/hk-deb-test)
+    OVERLAY_DIR="$WORK/overlay"
+    mkdir -p "$OVERLAY_DIR/etc" "$OVERLAY_DIR/usr/local/bin"
+
+    cat > "$OVERLAY_DIR/init" <<'INIT'
 #!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 mount -t proc proc /proc 2>/dev/null || true
@@ -143,9 +291,9 @@ esac
 
 exec /sbin/init
 INIT
-chmod 0755 "$OVERLAY_DIR/init"
+    chmod 0755 "$OVERLAY_DIR/init"
 
-cat > "$OVERLAY_DIR/etc/rc.local" <<'RCLOCAL'
+    cat > "$OVERLAY_DIR/etc/rc.local" <<'RCLOCAL'
 #!/bin/sh
 CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
 case " $CMDLINE " in
@@ -173,30 +321,31 @@ case " $CMDLINE " in
 esac
 exit 0
 RCLOCAL
-chmod 0755 "$OVERLAY_DIR/etc/rc.local"
+    chmod 0755 "$OVERLAY_DIR/etc/rc.local"
 
-if [ -f "$TOP/tools/debian-guest-test.sh" ]; then
-    cp "$TOP/tools/debian-guest-test.sh" "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
-    chmod 0755 "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
+    if [ -f "$TOP/tools/debian-guest-test.sh" ]; then
+        cp "$TOP/tools/debian-guest-test.sh" "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
+        chmod 0755 "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
+    fi
+
+    if [ "$MODE" = full ]; then
+        # Generic arm64 Linux can start at the Unix epoch without an RTC driver.
+        # Supply a lower bound for APT's signature checks on both kernels.
+        date +%s > "$OVERLAY_DIR/etc/hk-epoch"
+        QEMU_NET_EXTRA="${QEMU_NET_EXTRA:+$QEMU_NET_EXTRA,}guestfwd=tcp:10.0.2.100:3142-cmd:python3 -I $TOP/tools/netpeer/apt.py"
+    fi
+
+    OVERLAY_CPIO="$WORK/overlay.cpio"
+    (cd "$OVERLAY_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --owner=0:0 --quiet > "$OVERLAY_CPIO")
+
+    COMBINED_CPIO="$WORK/initramfs.cpio"
+    cat "$BASE_CPIO" "$OVERLAY_CPIO" > "$COMBINED_CPIO"
 fi
-
-if [ "$MODE" = full ]; then
-    # Generic arm64 Linux can start at the Unix epoch without an RTC driver.
-    # Supply a lower bound for APT's signature checks on both kernels.
-    date +%s > "$OVERLAY_DIR/etc/hk-epoch"
-    QEMU_NET_EXTRA="${QEMU_NET_EXTRA:+$QEMU_NET_EXTRA,}guestfwd=tcp:10.0.2.100:3142-cmd:python3 -I $TOP/tools/netpeer/apt.py"
-fi
-
-OVERLAY_CPIO="$WORK/overlay.cpio"
-(cd "$OVERLAY_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --owner=0:0 --quiet > "$OVERLAY_CPIO")
-
-COMBINED_CPIO="$WORK/initramfs.cpio"
-cat "$BASE_CPIO" "$OVERLAY_CPIO" > "$COMBINED_CPIO"
 
 . "$TOP/tools/qemu-net.sh"
 qemu_net_args "${NIC:-virtio}"
 
-SERIAL_LOG="$RUN_DIR/serial-$KERNEL_KIND-$ARCH-$MODE.log"
+SERIAL_LOG=${LOG_OVERRIDE:-$RUN_DIR/serial-$KERNEL_KIND-$ARCH-$MODE.log}
 STRACE_LOG="$TOP/target/debian/strace-$ARCH.log"
 rm -f "$SERIAL_LOG"
 
@@ -236,7 +385,7 @@ if [ "$KERNEL_KIND" = linux ]; then
         fi
     fi
 
-    CMDLINE="console=$CONSOLE rdinit=/init hk.deb=$MODE $KHO_OFF"
+    CMDLINE="console=$CONSOLE rdinit=/init hk.deb=$MODE $EXTRA_CMDLINE $KHO_OFF"
     if [ "$STRACE" = 1 ]; then
         rm -f "$STRACE_LOG"
         CMDLINE="$CMDLINE hk.strace=1"
@@ -252,11 +401,17 @@ if [ "$KERNEL_KIND" = linux ]; then
         -initrd "$COMBINED_CPIO"
         -append "$CMDLINE"
         -serial "file:$SERIAL_LOG"
+        "${DISK_ARGS[@]}"
         "${QEMU_NET[@]}"
     )
 
     echo "debian-boot: booting Debian ($ARCH, mode=$MODE) on Linux ($KVER, mem=$MEM)..."
-    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || [ "$MODE" != full ]
+    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || {
+        if [ "$MODE" = full ] || [ "$MODE" = disk-rw ] || [ "$MODE" = disk-ro ]; then
+            echo "debian-boot: FAIL: Linux QEMU timed out or exited non-zero ($SERIAL_LOG)" >&2
+            exit 1
+        fi
+    }
 
     if [ "$MODE" = l0 ]; then
         ok=true
@@ -286,7 +441,7 @@ if [ "$KERNEL_KIND" = linux ]; then
     fi
 else
     # Boot on hk with trace_event=compat tp_printk
-    HK_CMDLINE="console=$CONSOLE rdinit=/init hk.deb=$MODE trace_event=compat tp_printk"
+    HK_CMDLINE="console=$CONSOLE rdinit=/init hk.deb=$MODE $EXTRA_CMDLINE trace_event=compat tp_printk"
     if [ "$ARCH" = x86_64 ]; then
         HK_KERNEL="$TOP/target/x86_64-unknown-none/release/kernel"
         [ -f "$HK_KERNEL" ] || nice make build
@@ -312,7 +467,7 @@ GRUB
         else
             QEMU_ARGS+=(-cpu max)
         fi
-        QEMU_ARGS+=(-serial "file:$SERIAL_LOG" -serial null "${QEMU_NET[@]}")
+        QEMU_ARGS+=(-serial "file:$SERIAL_LOG" -serial null "${DISK_ARGS[@]}" "${QEMU_NET[@]}")
     else
         HK_ELF="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
         HK_KERNEL="$WORK/Image"
@@ -329,11 +484,27 @@ GRUB
             -initrd "$COMBINED_CPIO"
             -append "$HK_CMDLINE"
             -serial "file:$SERIAL_LOG"
+            "${DISK_ARGS[@]}"
             "${QEMU_NET[@]}"
         )
     fi
 
     echo "debian-boot: booting Debian ($ARCH, mode=$MODE) on hk (mem=$MEM)..."
-    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || [ "$MODE" != full ]
+    timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || {
+        if [ "$MODE" = full ] || [ "$MODE" = disk-rw ] || [ "$MODE" = disk-ro ]; then
+            echo "debian-boot: FAIL: QEMU timed out or exited non-zero ($SERIAL_LOG)" >&2
+            exit 1
+        fi
+    }
     echo "debian-boot: hk serial log -> $SERIAL_LOG"
+    if [ "$FSCK_AFTER" = 1 ] && [ -n "$DISK_IMG_COPY" ]; then
+        E2FSCK=$(command -v e2fsck || echo /usr/sbin/e2fsck)
+        dd if="$DISK_IMG_COPY" of="$WORK/p1.after.ext4" bs=1M skip=1 count=510 status=none
+        if "$E2FSCK" -fn "$WORK/p1.after.ext4"; then
+            echo "debian-boot: e2fsck -fn PASS ($ARCH, mode=$MODE)"
+        else
+            echo "debian-boot: FAIL: e2fsck -fn found errors after $MODE on $ARCH" >&2
+            exit 1
+        fi
+    fi
 fi

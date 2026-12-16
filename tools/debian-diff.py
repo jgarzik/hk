@@ -20,10 +20,11 @@ END = "=== HK_DEB_TEST_END ==="
 # Kernel printk lines (e.g., from `trace_event=compat tp_printk` or Linux
 # kernel timestamps) can interleave on the serial console during guest output.
 COMPAT_LINE_RE = re.compile(
-    r"^(?:\[\s*\d+\.\d+\]\s*)?[^\s-]+-\d+\s+\[\d+\]\s+compat_[a-z]+:\s+"
+    r"^(?:\[\s*\d+\.\d+\]\s*)?\S+-\d+\s+\[\d+\]\s+compat_[a-z]+:\s+"
 )
 KMSG_TS_RE = re.compile(r"^\[\s*\d+\.\d+\]\s+")
 STACK_DEPTH_RE = re.compile(r"^stack: tid \d+ used greatest stack depth:")
+KSELFTEST_RE = re.compile(r"^(?:kselftest:|KSELFTEST:OK$)")
 
 
 def extract_block(log_path: Path) -> list[str] | None:
@@ -45,21 +46,24 @@ def extract_block(log_path: Path) -> list[str] | None:
                     COMPAT_LINE_RE.match(line)
                     or KMSG_TS_RE.match(line)
                     or STACK_DEPTH_RE.match(line)
+                    or KSELFTEST_RE.match(line)
+                    or not line
                 ):
                     continue
                 lines.append(line)
     return lines if found_end else None
 
 
-def valid_full(path: Path, block: list[str]) -> bool:
+def valid_full(path: Path, block: list[str], mode: str = "full") -> bool:
     text = path.read_text(errors="replace")
+    required = ["file=payload-42", "mode=640", "links=ok", "wait=143", "permissions=ok"]
+    if mode == "disk-rw":
+        required += ["root_mount=ext4:rw", "ext4_rw=ok"]
     return (
         text.count(BEGIN) == text.count(END) == 1
-        and block[:1] == ["mode=full"]
+        and block[:1] == [f"mode={mode}"]
         and block[-1:] == ["HK_DEB_TEST_OK"]
-        and all(block.count(line) == 1 for line in (
-            "file=payload-42", "mode=640", "links=ok", "wait=143", "permissions=ok",
-        ))
+        and all(block.count(line) == 1 for line in required)
         and any(re.fullmatch(r"su=[1-9][0-9]*", line) for line in block)
         and any(re.fullmatch(r"hello=\S+", line) for line in block)
         and not any(bad in text for bad in (
@@ -72,6 +76,27 @@ def valid_full(path: Path, block: list[str]) -> bool:
     )
 
 
+def valid_disk_ro(path: Path, block: list[str]) -> bool:
+    text = path.read_text(errors="replace")
+    return (
+        text.count(BEGIN) == text.count(END) == 1
+        and block[:1] == ["mode=disk-ro"]
+        and block[-1:] == ["HK_DEB_DISK_RO_OK"]
+        and all(block.count(line) == 1 for line in (
+            "root_mount=ext4:ro",
+            "ro_write=erofs",
+            "os=debian",
+            "coreutils=install ok installed",
+            "blkid_uuid=/dev/vda1",
+            "blkid_partuuid=/dev/vda1",
+        ))
+        and not any(bad in text for bad in (
+            "KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL",
+            "HK_DEB_TEST_FAIL", "=missing", "=fail",
+        ))
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Diff Debian guest test output (Linux vs hk).")
     parser.add_argument("linux_log", type=Path, help="Reference Linux serial log")
@@ -79,13 +104,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reference", action="store_true",
                         help="validate only the full Linux stress baseline")
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--disk-ro", action="store_true")
+    parser.add_argument("--disk-rw", action="store_true")
     args = parser.parse_args(argv)
 
     if args.reference:
         if args.hk_log is not None:
             parser.error("--reference takes only the Linux serial log")
         block = extract_block(args.linux_log)
-        if block is None or not valid_full(args.linux_log, block):
+        ok = False
+        if block is not None:
+            if args.disk_ro:
+                ok = valid_disk_ro(args.linux_log, block)
+            elif args.disk_rw:
+                ok = valid_full(args.linux_log, block, mode="disk-rw")
+            else:
+                ok = valid_full(args.linux_log, block, mode="full")
+        if not ok:
             print(f"debian-diff: FAIL: invalid reference {args.linux_log}", file=sys.stderr)
             return 1
         return 0
@@ -106,10 +141,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"debian-diff: FAIL: missing {BEGIN}..{END} in {args.hk_log}", file=sys.stderr)
         return 1
 
-    if args.full:
+    if args.full or args.disk_rw:
+        mode = "disk-rw" if args.disk_rw else "full"
         for path, block in ((args.linux_log, linux_out), (args.hk_log, hk_out)):
-            if not valid_full(path, block):
+            if not valid_full(path, block, mode=mode):
                 print(f"debian-diff: FAIL: incomplete workload or shutdown in {path}", file=sys.stderr)
+                return 1
+    elif args.disk_ro:
+        for path, block in ((args.linux_log, linux_out), (args.hk_log, hk_out)):
+            if not valid_disk_ro(path, block):
+                print(f"debian-diff: FAIL: incomplete disk-ro check in {path}", file=sys.stderr)
                 return 1
 
     if linux_out == hk_out:

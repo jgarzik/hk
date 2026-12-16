@@ -47,11 +47,50 @@ class DiffTest(unittest.TestCase):
 
     def test_unknown_rung(self):
         result = subprocess.run(
-            [TOOLS / "debian-check.sh", "x86_64", "--target", "l6"],
+            [TOOLS / "debian-check.sh", "x86_64", "--target", "l7"],
             capture_output=True,
         )
         self.assertIn(b"unknown target", result.stderr)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_disk_modes(self):
+        disk_ro = """=== HK_DEB_TEST_BEGIN ===
+mode=disk-ro
+arch=x86_64
+id=0:0
+root_mount=ext4:ro
+ro_write=erofs
+os=debian
+coreutils=install ok installed
+blkid_uuid=/dev/vda1
+blkid_partuuid=/dev/vda1
+HK_DEB_DISK_RO_OK
+=== HK_DEB_TEST_END ===
+"""
+        disk_rw = PASS.replace(
+            "mode=full\n",
+            "mode=disk-rw\nroot_mount=ext4:rw\next4_rw=ok\n",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = (Path(directory) / name for name in ("linux", "hk"))
+            a.write_text(disk_ro)
+            b.write_text(disk_ro)
+            self.assertEqual(
+                subprocess.run(
+                    [sys.executable, TOOLS / "debian-diff.py", "--disk-ro", a, b],
+                    capture_output=True,
+                ).returncode,
+                0,
+            )
+            a.write_text(disk_rw)
+            b.write_text(disk_rw)
+            self.assertEqual(
+                subprocess.run(
+                    [sys.executable, TOOLS / "debian-diff.py", "--disk-rw", a, b],
+                    capture_output=True,
+                ).returncode,
+                0,
+            )
 
     def test_full(self):
         self.assertEqual(self.compare(PASS, PASS), 0)

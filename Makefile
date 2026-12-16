@@ -63,7 +63,7 @@ help:
 	@echo "  make check-linux - Run boot tests on a real Linux kernel (native arch)"
 	@echo "  make check-linux-arm - Same, aarch64 Linux (emulated on x86 hosts)"
 	@echo "  make check-linux-ci, check-linux-arm-ci - Same, on CI's Linux (CI_UBUNTU)"
-	@echo "  make check-debian, check-debian-arm - Debian through L5 (DEBIAN_TARGET=l5)"
+	@echo "  make check-debian, check-debian-arm - Debian through L6 (DEBIAN_TARGET=l6)"
 	@echo "  make gate     - Full per-commit gate including Debian on both architectures"
 	@echo "  make check-stress - Repeat hk boot tests and Debian L5 on both architectures"
 	@echo "                  (STRESS_N=10 per arch, STRESS_JOBS=3 at a time)"
@@ -317,8 +317,8 @@ check-linux-ci: $(call nobuild,disk-image)
 check-linux-arm-ci: $(call nobuild,disk-image)
 	LINUX_RELEASE=$(CI_UBUNTU) ./tools/linux-boot-tester.sh -a aarch64 -T $(LINUX_ARM_TEST_TIMEOUT)
 
-# Select a lower rung for diagnosis. The gate always runs through L5.
-DEBIAN_TARGET ?= l5
+# Select a lower rung for diagnosis. The gate always runs through L6.
+DEBIAN_TARGET ?= l6
 check-debian-linux:
 	./tools/debian-boot.sh --kernel linux --arch x86_64 --mode l0
 
@@ -331,10 +331,10 @@ check-debian-size: build user
 check-debian-size-arm: build-arm user-arm
 	./tools/debian-size-test.sh aarch64
 
-check-debian: $(call nobuild,build user)
+check-debian: $(call nobuild,build modules user)
 	./tools/debian-check.sh x86_64 --target $(DEBIAN_TARGET)
 
-check-debian-arm: $(call nobuild,build-arm user-arm)
+check-debian-arm: $(call nobuild,build-arm modules-arm user-arm)
 	./tools/debian-check.sh aarch64 --target $(DEBIAN_TARGET)
 
 info-arm: build-arm
