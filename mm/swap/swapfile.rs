@@ -411,12 +411,12 @@ pub fn proc_swaps() -> alloc::vec::Vec<u8> {
         let start_len = out.len();
         match (&si.swap_file, &root) {
             (Some(p), Some(r)) => {
-                let (bytes, deleted) = crate::fs::dentry::d_path(p, r);
+                let (bytes, _reached) = crate::fs::dentry::d_path(p, r);
                 if bytes.is_empty() {
                     out.extend_from_slice(b"<swap>");
                 } else {
                     crate::fs::name::mangle(&mut out, &bytes, b" \t\n\\");
-                    if deleted {
+                    if p.dentry.d_unlinked() {
                         out.extend_from_slice(b" (deleted)");
                     }
                 }

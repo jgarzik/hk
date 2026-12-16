@@ -21,6 +21,9 @@ const BLKIOMIN: u64 = 0x1278;
 const BLKIOOPT: u64 = 0x1279;
 const BLKALIGNOFF: u64 = 0x127a;
 const BLKPBSZGET: u64 = 0x127b;
+const BLKGETDISKSEQ: u64 = 0x8008_1280;
+const BLKGETZONESZ: u64 = 0x8004_1284;
+const BLKGETNRZONES: u64 = 0x8004_1285;
 
 const EPERM: i64 = -1;
 const EACCES: i64 = -13;
@@ -72,6 +75,7 @@ pub fn run_tests() {
     alignment(w, p);
     sectget(w);
     geometry(w, p);
+    diskseq_zones(w, p);
     roset(w, p);
     sys_close(w as u64);
     sys_close(p as u64);
@@ -227,6 +231,31 @@ fn roset_unprivileged(p: i32) -> i64 {
 /// BLKROSET (root): a partition's flag makes its writes EPERM (sysfs
 /// ro 1) and leaves the disk writable; the whole disk's makes its
 /// partitions read-only too (Linux bdev_read_only -> get_disk_ro);
+/// BLKGETDISKSEQ matches whole disk and partition (and > 0);
+/// BLKGETZONESZ and BLKGETNRZONES return 0 on non-zoned virtio-blk.
+fn diskseq_zones(w: i32, p: i32) {
+    let mut sw = 0u64;
+    let mut sp = 0u64;
+    let r1 = sys_ioctl(w, BLKGETDISKSEQ, &mut sw as *mut u64 as u64);
+    let r2 = sys_ioctl(p, BLKGETDISKSEQ, &mut sp as *mut u64 as u64);
+    let mut zsz = u32::MAX;
+    let mut nrz = u32::MAX;
+    let r3 = sys_ioctl(w, BLKGETZONESZ, &mut zsz as *mut u32 as u64);
+    let r4 = sys_ioctl(w, BLKGETNRZONES, &mut nrz as *mut u32 as u64);
+    let ok = r1 == 0 && r2 == 0 && sw > 0 && sw == sp && r3 == 0 && r4 == 0 && zsz == 0 && nrz == 0;
+    verdict(
+        b"BLK_DISKSEQ_ZONES",
+        ok,
+        if r1 != 0 {
+            r1
+        } else if r2 != 0 {
+            r2
+        } else {
+            sw as i64
+        },
+    );
+}
+
 /// cleared, writes go through again. A NULL argument is EFAULT, and
 /// without CAP_SYS_ADMIN it is EACCES
 fn roset(w: i32, p: i32) {
