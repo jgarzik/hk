@@ -581,13 +581,18 @@ VFS locks (detailed order):
                    parent directory -> the link/unlink/rename victim or
                    link source, two non-directories by address)
         ↓
+    mount_api::FsContextFile.state (sync::Mutex; Linux fc->uapi_mutex:
+                   serializes fsconfig/fsmount on one fscontext fd,
+                   above SuperBlock.s_umount and mount::NAMESPACE_SEM)
+        ↓
     mount::NAMESPACE_SEM (sync::RwSem; Linux namespace_sem: write for
-                   attach, umount, namespace copy; read for /proc mount
-                   lists, is_local_mountpoint and a new mount's
-                   mnt_already_visible, taken there with nothing held;
-                   the write guard's drop is namespace_unlock: an
-                   umount's mountpoints and, after a grace period,
-                   references released with nothing held)
+                   attach, umount, namespace copy, open_tree clone,
+                   move_mount, mount_setattr; read for /proc mount
+                   lists, statmount, listmount, is_local_mountpoint
+                   and a new mount's mnt_already_visible, taken there
+                   with nothing held; the write guard's drop is
+                   namespace_unlock: an umount's mountpoints and, after
+                   a grace period, references released with nothing held)
         → ns::tree NS_TREE (IrqSpinlock leaf, 3.4; graft's
                    mount namespace owner check under NAMESPACE_SEM)
         ↓

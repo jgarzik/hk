@@ -1175,6 +1175,74 @@ pub fn optional_fields(ns: &NsTree, m: &Mount, root: &Path) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// Propagation metadata for `statmount(2)`:
+/// `(mnt_propagation, mnt_peer_group, mnt_master, propagate_from)`.
+/// `mnt_propagation` uses Linux `MS_SHARED | MS_SLAVE | MS_PRIVATE | MS_UNBINDABLE`.
+pub fn propagation_info(ns: &NsTree, m: &Mount, root: &Path) -> (u64, u64, u64, u64) {
+    const MS_UNBINDABLE: u64 = 1 << 17;
+    const MS_PRIVATE: u64 = 1 << 18;
+    const MS_SLAVE: u64 = 1 << 19;
+    const MS_SHARED: u64 = 1 << 20;
+
+    let l = m.prop.access(ns);
+    let mut prop = 0u64;
+    let mut peer_group = 0u64;
+    let mut master_id = 0u64;
+    let mut dom_id = 0u64;
+
+    if l.group_id != 0 {
+        prop |= MS_SHARED;
+        peer_group = u64::from(l.group_id);
+    }
+    if !l.master.is_null() {
+        prop |= MS_SLAVE;
+        let master_g = links(ns, l.master).group_id;
+        master_id = u64::from(master_g);
+        let dom = get_dominating_id(ns, m, root);
+        if dom != 0 && dom != master_g {
+            dom_id = u64::from(dom);
+        }
+    }
+    if m.is_unbindable() {
+        prop |= MS_UNBINDABLE;
+    }
+    if prop == 0 {
+        prop = MS_PRIVATE;
+    }
+    (prop, peer_group, master_id, dom_id)
+}
+
+/// Copy sharing group from `from` to `to` (`MOVE_MOUNT_SET_GROUP`, Linux
+/// `do_set_group`): `to` becomes private first, then joins `from`'s peer group
+/// and/or master chain. Under `NAMESPACE_SEM` write.
+pub fn set_group(ns: &mut NsTree, from: &Mount, to: &Mount) -> Result<(), super::KernelError> {
+    if core::ptr::eq(from, to) {
+        return Ok(());
+    }
+    if from.is_unbindable() {
+        return Err(super::KernelError::InvalidArgument);
+    }
+    let from_ptr = core::ptr::from_ref(from);
+    let to_ptr = core::ptr::from_ref(to);
+    let from_group = links(ns, from_ptr).group_id;
+    let from_master = links(ns, from_ptr).master;
+    if from_group == 0 && from_master.is_null() {
+        return Err(super::KernelError::InvalidArgument);
+    }
+    // Detach `to` from its current propagation group first.
+    change_mnt_propagation(ns, to, Prop::Private);
+    to.set_unbindable(false);
+    if from_group != 0 {
+        links_mut(ns, to_ptr).group_id = from_group;
+        share_add(ns, to_ptr, from_ptr);
+    }
+    if !from_master.is_null() {
+        slave_add_behind(ns, to_ptr, from_ptr);
+        links_mut(ns, to_ptr).master = from_master;
+    }
+    Ok(())
+}
+
 /// A mount being torn down leaves propagation if it is still in it:
 /// it never is (umount and a namespace's end make every mount private
 /// first), but a link left to freed memory would be unsound

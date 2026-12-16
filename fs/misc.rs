@@ -331,28 +331,7 @@ fn new_mount(
     flags: u64,
     data: &[u8],
 ) -> Result<(), KernelError> {
-    let fs_type = match super::superblock::find_filesystem(fstype) {
-        Some(ft) => ft,
-        None => {
-            // Linux fs/filesystems.c get_fs_type: try autoloading `fs-<fstype>` via modprobe.
-            if !fstype.is_empty()
-                && fstype.len() <= 64
-                && fstype
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
-                let alias = alloc::format!("fs-{fstype}");
-                let _ = crate::module::request_module(&alias);
-            }
-            match super::superblock::find_filesystem(fstype) {
-                Some(ft) => ft,
-                None => {
-                    crate::trace::compat::fstype(fstype);
-                    return Err(KernelError::NoDevice);
-                }
-            }
-        }
-    };
+    let fs_type = super::mount_api::find_or_load_filesystem(fstype)?;
     if !mp
         .dentry
         .get_inode()

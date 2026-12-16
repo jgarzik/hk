@@ -65,6 +65,24 @@ pub const SYS_CLOSE: u64 = 3;
 pub const SYS_CLOSE_RANGE: u64 = 436;
 /// openat2(dirfd, pathname, how, size)
 pub const SYS_OPENAT2: u64 = 437;
+/// open_tree(dfd, filename, flags)
+pub const SYS_OPEN_TREE: u64 = 428;
+/// move_mount(from_dfd, from_pathname, to_dfd, to_pathname, flags)
+pub const SYS_MOVE_MOUNT: u64 = 429;
+/// fsopen(fs_name, flags)
+pub const SYS_FSOPEN: u64 = 430;
+/// fsconfig(fd, cmd, key, value, aux)
+pub const SYS_FSCONFIG: u64 = 431;
+/// fsmount(fs_fd, flags, attr_flags)
+pub const SYS_FSMOUNT: u64 = 432;
+/// fspick(dfd, path, flags)
+pub const SYS_FSPICK: u64 = 433;
+/// mount_setattr(dfd, path, flags, uattr, usize)
+pub const SYS_MOUNT_SETATTR: u64 = 442;
+/// statmount(req, buf, bufsize, flags)
+pub const SYS_STATMOUNT: u64 = 457;
+/// listmount(req, mnt_ids, nr_mnt_ids, flags)
+pub const SYS_LISTMOUNT: u64 = 458;
 /// stat(pathname, statbuf)
 pub const SYS_STAT: u64 = 4;
 /// fstat(fd, statbuf)
@@ -1029,6 +1047,15 @@ pub fn sys_of(nr: u64) -> Option<Sys> {
         SYS_MLOCKALL => Sys::Mlockall,
         SYS_MMAP => Sys::Mmap,
         SYS_MOUNT => Sys::Mount,
+        SYS_OPEN_TREE => Sys::OpenTree,
+        SYS_MOVE_MOUNT => Sys::MoveMount,
+        SYS_FSOPEN => Sys::Fsopen,
+        SYS_FSCONFIG => Sys::Fsconfig,
+        SYS_FSMOUNT => Sys::Fsmount,
+        SYS_FSPICK => Sys::Fspick,
+        SYS_MOUNT_SETATTR => Sys::MountSetattr,
+        SYS_STATMOUNT => Sys::Statmount,
+        SYS_LISTMOUNT => Sys::Listmount,
         SYS_MOVE_PAGES => Sys::MovePages,
         SYS_MPROTECT => Sys::Mprotect,
         SYS_MQ_GETSETATTR => Sys::MqGetsetattr,

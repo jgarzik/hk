@@ -22,6 +22,7 @@ pub mod fs_ops;
 pub mod fs_times;
 pub mod inotify;
 pub mod linkat;
+pub mod mount_api;
 pub mod namei;
 pub mod o_path;
 pub mod open_flags;

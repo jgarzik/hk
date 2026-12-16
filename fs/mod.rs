@@ -36,6 +36,7 @@ pub mod libfs;
 pub mod link;
 pub mod locks;
 pub mod misc;
+pub mod mount_api;
 pub mod nav;
 pub mod open;
 pub mod pageio;
