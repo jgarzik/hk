@@ -842,16 +842,35 @@ pub struct HdGeometry {
     pub start: u64,
 }
 
+/// Linux `struct hd_geometry` (64-bit LP64 user layout: 16 bytes, explicit pad)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UserHdGeometry {
+    pub heads: u8,
+    pub sectors: u8,
+    pub cylinders: u16,
+    pub _pad: u32,
+    pub start: u64,
+}
+crate::pod!(UserHdGeometry {
+    heads,
+    sectors,
+    cylinders,
+    _pad,
+    start
+});
+const _: () = assert!(core::mem::size_of::<UserHdGeometry>() == 16);
+
 impl HdGeometry {
-    /// The user layout on 64-bit: heads, sectors, cylinders, padding,
-    /// then `start` as an unsigned long
-    pub fn to_bytes(self) -> [u8; 16] {
-        let mut b = [0u8; 16];
-        b[0] = self.heads;
-        b[1] = self.sectors;
-        b[2..4].copy_from_slice(&self.cylinders.to_ne_bytes());
-        b[8..].copy_from_slice(&self.start.to_ne_bytes());
-        b
+    /// Convert into the 64-bit Linux `struct hd_geometry` user ABI layout
+    pub fn to_user(self) -> UserHdGeometry {
+        UserHdGeometry {
+            heads: self.heads,
+            sectors: self.sectors,
+            cylinders: self.cylinders,
+            _pad: 0,
+            start: self.start,
+        }
     }
 }
 
@@ -1870,7 +1889,8 @@ mod tests {
             cylinders: 0x0102,
             start: 198656,
         };
-        let b = g.to_bytes();
+        let u = g.to_user();
+        let b = crate::util::pod::IntoBytes::as_bytes(&u);
         assert_eq!(b[..4], [16, 63, 0x02, 0x01]);
         assert_eq!(b[4..8], [0; 4]);
         assert_eq!(b[8..], 198656u64.to_le_bytes());

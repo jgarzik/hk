@@ -8,9 +8,8 @@
 use super::termios::{CLOCAL, KTermios, N_TTY, Termio, Termios, Winsize};
 use super::{Tty, jobctrl};
 use crate::fs::File;
-use crate::uaccess::{get_user, put_user};
+use crate::uaccess::{UserPtr, ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
-use crate::util::pod::{FromBytes, IntoBytes};
 
 // =============================================================================
 // TTY ioctl numbers (from include/uapi/asm-generic/ioctls.h)
@@ -123,17 +122,6 @@ pub const TIOCGPTLCK: u32 = 0x8004_5439;
 /// Safely open the slave end of a pty (_IO('T', 0x41))
 pub const TIOCGPTPEER: u32 = 0x5441;
 
-/// Copy `v` out to the user pointer `arg` (EFAULT if bad)
-fn put<T: IntoBytes>(arg: u64, v: T) -> Result<i64, KernelError> {
-    put_user::<T>(arg, v).map_err(|_| KernelError::BadAddress)?;
-    Ok(0)
-}
-
-/// Copy a `T` in from the user pointer `arg` (EFAULT if bad)
-fn get<T: FromBytes>(arg: u64) -> Result<T, KernelError> {
-    get_user::<T>(arg).map_err(|_| KernelError::BadAddress)
-}
-
 /// Wait until the output is sent (Linux tty_wait_until_sent); a
 /// pending signal ends the call with EINTR
 fn drain(tty: &Tty) -> Result<(), KernelError> {
@@ -223,28 +211,26 @@ pub fn tty_ioctl(tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, Kern
         jobctrl::check_change(tty, crate::signal::SIGTTOU)?;
     }
     match cmd {
-        TCGETS => put(arg, tty.get_termios().termios()),
-        TCGETS2 => put(arg, tty.get_termios()),
-        TCGETA => put(arg, tty.get_termios().termio()),
+        TCGETS => ioctl_read(arg, || Ok(tty.get_termios().termios())),
+        TCGETS2 => ioctl_read(arg, || Ok(tty.get_termios())),
+        TCGETA => ioctl_read(arg, || Ok(tty.get_termios().termio())),
         TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 | TCSETA | TCSETAW | TCSETAF => {
             set_termios(tty, cmd, arg)
         }
-        TIOCGWINSZ => put(arg, tty.get_winsize()),
-        TIOCSWINSZ => {
-            tty.resize(get::<Winsize>(arg)?);
-            Ok(0)
-        }
-        FIONREAD => put(
-            arg,
-            i32::try_from(tty.bytes_available()).unwrap_or(i32::MAX),
-        ),
-        TIOCOUTQ => put(arg, tty.chars_in_buffer().min(i32::MAX as usize) as i32),
-        TIOCGPGRP => put(arg, pid_i32(jobctrl::tiocgpgrp(tty)?)),
-        TIOCSPGRP => {
-            jobctrl::tiocspgrp(tty, get::<i32>(arg)?)?;
-            Ok(0)
-        }
-        TIOCGSID => put(arg, pid_i32(jobctrl::tiocgsid(tty)?)),
+        TIOCGWINSZ => ioctl_read(arg, || Ok(tty.get_winsize())),
+        TIOCSWINSZ => ioctl_write::<Winsize>(arg, |ws| {
+            tty.resize(ws);
+            Ok(())
+        }),
+        FIONREAD => ioctl_read(arg, || {
+            Ok(i32::try_from(tty.bytes_available()).unwrap_or(i32::MAX))
+        }),
+        TIOCOUTQ => ioctl_read(arg, || {
+            Ok(tty.chars_in_buffer().min(i32::MAX as usize) as i32)
+        }),
+        TIOCGPGRP => ioctl_read(arg, || Ok(pid_i32(jobctrl::tiocgpgrp(tty)?))),
+        TIOCSPGRP => ioctl_write::<i32>(arg, |pgrp| jobctrl::tiocspgrp(tty, pgrp)),
+        TIOCGSID => ioctl_read(arg, || Ok(pid_i32(jobctrl::tiocgsid(tty)?))),
         TIOCSCTTY => {
             if tty.is_pty_master() {
                 return Err(KernelError::NotPermitted);
@@ -257,11 +243,11 @@ pub fn tty_ioctl(tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, Kern
             jobctrl::tiocnotty(tty)?;
             Ok(0)
         }
-        TIOCGETD => put(arg, i32::from(N_TTY)),
-        TIOCSETD => match get::<i32>(arg)? {
-            0 => Ok(0), // N_TTY, the only one
+        TIOCGETD => ioctl_read(arg, || Ok(i32::from(N_TTY))),
+        TIOCSETD => ioctl_write::<i32>(arg, |ldisc| match ldisc {
+            0 => Ok(()), // N_TTY, the only one
             _ => Err(KernelError::InvalidArgument),
-        },
+        }),
         TCFLSH => {
             match arg {
                 0 => tty.flush_input(),  // TCIFLUSH
@@ -285,36 +271,31 @@ pub fn tty_ioctl(tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, Kern
             Ok(0)
         }
         TCXONC => tcxonc(tty, arg),
-        TIOCGSERIAL => put(arg, tty.get_serial()?),
-        TIOCSSERIAL => {
-            tty.set_serial(&get::<super::SerialStruct>(arg)?)?;
-            Ok(0)
-        }
+        TIOCGSERIAL => ioctl_read(arg, || tty.get_serial()),
+        TIOCSSERIAL => ioctl_write::<super::SerialStruct>(arg, |ss| tty.set_serial(&ss)),
         TIOCSBRK | TIOCCBRK => hw(tty).map(|()| 0),
         TIOCEXCL | TIOCNXCL => {
             tty.set_exclusive(cmd == TIOCEXCL);
             Ok(0)
         }
-        TIOCGEXCL => put(arg, i32::from(tty.exclusive())),
+        TIOCGEXCL => ioctl_read(arg, || Ok(i32::from(tty.exclusive()))),
         // No modem control: the lines read as asserted, sets are ignored
         TIOCMGET => {
             hw(tty)?;
-            put(
-                arg,
-                TIOCM_DTR | TIOCM_RTS | TIOCM_CTS | TIOCM_CAR | TIOCM_DSR,
-            )
+            ioctl_read(arg, || {
+                Ok(TIOCM_DTR | TIOCM_RTS | TIOCM_CTS | TIOCM_CAR | TIOCM_DSR)
+            })
         }
-        TIOCMBIS | TIOCMBIC | TIOCMSET => {
-            get::<i32>(arg)?;
-            hw(tty).map(|()| 0)
-        }
+        TIOCMBIS | TIOCMBIC | TIOCMSET => ioctl_write::<i32>(arg, |_| hw(tty)),
         // Soft carrier is CLOCAL (Linux tty_change_softcar)
-        TIOCGSOFTCAR => put(arg, i32::from(tty.get_termios().c_cflag & CLOCAL != 0)),
-        TIOCSSOFTCAR => {
-            let on = get::<i32>(arg)? != 0;
+        TIOCGSOFTCAR => ioctl_read(arg, || {
+            Ok(i32::from(tty.get_termios().c_cflag & CLOCAL != 0))
+        }),
+        TIOCSSOFTCAR => ioctl_write::<i32>(arg, |v| {
+            let on = v != 0;
             tty.update_termios(|t| t.c_cflag = (t.c_cflag & !CLOCAL) | if on { CLOCAL } else { 0 });
-            Ok(0)
-        }
+            Ok(())
+        }),
         TIOCGPTN | TIOCSPTLCK | TIOCGPTLCK | TIOCGPTPEER => super::pty::ioctl(tty, file, cmd, arg),
         _ => Err(KernelError::NotTty),
     }
@@ -327,9 +308,9 @@ pub fn tty_ioctl(tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, Kern
 fn set_termios(tty: &Tty, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     let mut k = tty.get_termios();
     match cmd {
-        TCSETS | TCSETSW | TCSETSF => k.set_termios(&get::<Termios>(arg)?),
-        TCSETA | TCSETAW | TCSETAF => k.set_termio(&get::<Termio>(arg)?),
-        _ => k = get::<KTermios>(arg)?,
+        TCSETS | TCSETSW | TCSETSF => k.set_termios(&UserPtr::<Termios>::new(arg).read()?),
+        TCSETA | TCSETAW | TCSETAF => k.set_termio(&UserPtr::<Termio>::new(arg).read()?),
+        _ => k = UserPtr::<KTermios>::new(arg).read()?,
     }
     k.set_speeds();
     if !matches!(cmd, TCSETS | TCSETS2 | TCSETA) {

@@ -28,7 +28,7 @@ use crate::fs::superblock::SuperBlock;
 use crate::fs::{File, Path};
 use crate::io::poll::PollTable;
 use crate::sync::Mutex;
-use crate::uaccess::{get_user, put_user};
+use crate::uaccess::{ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
@@ -213,24 +213,22 @@ pub(super) fn ioctl(tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, K
             if !end.is_master {
                 return Err(KernelError::NotTty);
             }
-            put_user::<u32>(arg, end.pair.index()).map_err(|_| KernelError::BadAddress)?;
-            Ok(0)
+            ioctl_read(arg, || Ok(end.pair.index()))
         }
         TIOCSPTLCK => {
             if !end.is_master {
                 return Err(KernelError::NotTty);
             }
-            let lock = get_user::<i32>(arg).map_err(|_| KernelError::BadAddress)? != 0;
-            end.pair.locked.store(lock, Ordering::Release);
-            Ok(0)
+            ioctl_write::<i32>(arg, |v| {
+                end.pair.locked.store(v != 0, Ordering::Release);
+                Ok(())
+            })
         }
         TIOCGPTLCK => {
             if !end.is_master {
                 return Err(KernelError::NotTty);
             }
-            let val: i32 = i32::from(end.pair.is_locked());
-            put_user::<i32>(arg, val).map_err(|_| KernelError::BadAddress)?;
-            Ok(0)
+            ioctl_read(arg, || Ok(i32::from(end.pair.is_locked())))
         }
         TIOCGPTPEER => {
             if !end.is_master {

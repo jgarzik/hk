@@ -719,8 +719,7 @@ impl ProtoOps for PacketSock {
             SIOCOUTQ => 0,
             _ => return Err(KernelError::NotTty),
         };
-        crate::uaccess::put_user::<i32>(arg, v as i32).map_err(|_| KernelError::BadAddress)?;
-        Ok(0)
+        crate::uaccess::ioctl_read(arg, || Ok(v as i32))
     }
 
     fn inq(&self) -> usize {

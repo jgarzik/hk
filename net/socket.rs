@@ -27,7 +27,7 @@ use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
 use crate::net::msg::{Dst, MSG_DONTWAIT, MSG_NOSIGNAL, RecvMsg, SendMsg, Src};
 use crate::net::sock::{Sock, TIMEO_FOREVER, sf};
-use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user, put_user};
+use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user};
 use crate::util::error::KernelError;
 
 /// Address families
@@ -468,14 +468,14 @@ pub const SIOCATMARK: u32 = 0x8905;
 fn sock_ioctl(s: &dyn ProtoOps, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     match cmd {
         FIOSETOWN | SIOCSPGRP => {
-            let who = get_user::<i32>(arg).map_err(|_| KernelError::BadAddress)?;
-            crate::io::fasync::f_setown(file, who, true)?;
-            return Ok(0);
+            return crate::uaccess::ioctl_write::<i32>(arg, |who| {
+                crate::io::fasync::f_setown(file, who, true)
+            });
         }
         FIOGETOWN | SIOCGPGRP => {
-            put_user::<i32>(arg, crate::io::fasync::f_getown(file))
-                .map_err(|_| KernelError::BadAddress)?;
-            return Ok(0);
+            return crate::uaccess::ioctl_read::<i32>(arg, || {
+                Ok(crate::io::fasync::f_getown(file))
+            });
         }
         _ => {}
     }
