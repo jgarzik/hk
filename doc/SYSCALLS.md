@@ -72,7 +72,7 @@
 - [x] preadv2 (RWF_NOWAIT on block devices)
 - [x] pwritev
 - [x] pwritev2 (RWF_DSYNC, RWF_SYNC, RWF_NOWAIT)
-- [x] lseek
+- [x] lseek (ESPIPE on both anonymous pipe ends and FIFOs)
 - [x] truncate
 - [x] ftruncate
 

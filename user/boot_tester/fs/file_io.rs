@@ -65,6 +65,7 @@ const FD_CLOEXEC: u64 = 1;
 /// Run all file I/O tests
 pub fn run_tests() {
     println(b"FILE_IO_TESTS_START");
+    pipe_seek();
     test_writev();
     test_readv();
     test_writev_zero_len();
@@ -1798,5 +1799,28 @@ fn test_rwf_nowait_streams() {
         print(b" socket ");
         print_num(k);
         println(b"");
+    }
+}
+
+/// dpkg tries SEEK_CUR before draining padding from a pipe.
+fn pipe_seek() {
+    let mut fds = [0i32; 2];
+    let ret = sys_pipe2(fds.as_mut_ptr(), 0);
+    if ret != 0 {
+        return fail_num(b"PIPE_SEEK:FAIL: pipe2 ", ret);
+    }
+    let mut error = None;
+    for fd in fds {
+        for (offset, whence) in [(0, 0), (512, 1), (-1, 1), (0, 2)] {
+            let ret = sys_lseek(fd, offset, whence);
+            if ret != -29 {
+                error = Some(ret);
+            }
+        }
+        sys_close(fd as u64);
+    }
+    match error {
+        Some(ret) => fail_num(b"PIPE_SEEK:FAIL: expected ESPIPE, got ", ret),
+        None => pass(b"PIPE_SEEK"),
     }
 }
