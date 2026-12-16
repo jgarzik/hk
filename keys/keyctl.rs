@@ -13,9 +13,9 @@ use super::key::{
     KEY_NEED_LINK, KEY_NEED_READ, KEY_NEED_SEARCH, KEY_NEED_SETATTR, KEY_NEED_VIEW, KEY_NEED_WRITE,
     Key, check_key_permission,
 };
-use super::keyring::{keyring_link, keyring_unlink, resolve_special_keyring};
+use super::keyring::{join_session_keyring, keyring_link, keyring_unlink, resolve_special_keyring};
+use super::remove_key;
 use super::syscall::{MAX_DESC_LEN, MAX_TYPE_LEN, user_str};
-use super::{lookup_key, remove_key};
 
 /// The caller's real uid and gid (the user keyrings belong to the real
 /// uid, Linux cred->user)
@@ -24,21 +24,31 @@ fn current_cred() -> (u32, u32) {
     (cred.uid, cred.gid)
 }
 
+/// The key `serial` names: a special keyring id (optionally created) or a
+/// positive key serial; ENOKEY
+fn find_key_create(serial: i32, create: bool) -> KernelResult<Arc<Key>> {
+    let (uid, gid) = current_cred();
+    resolve_special_keyring(serial, create, &percpu::current(), uid, gid)
+}
+
 /// The key `serial` names: a special keyring id (not created) or a
 /// key serial; ENOKEY
 fn find_key(serial: i32) -> KernelResult<Arc<Key>> {
-    let (uid, gid) = current_cred();
-    resolve_special_keyring(serial, false, &percpu::current(), uid, gid)
-        .or_else(|_| lookup_key(serial).ok_or(KernelError::NoKey))
+    find_key_create(serial, false)
 }
 
-/// [`find_key`] for a keyring: ENOTDIR for another key
-fn find_keyring(serial: i32) -> KernelResult<Arc<Key>> {
-    let keyring = find_key(serial)?;
+/// [`find_key_create`] for a keyring: ENOTDIR for another key
+fn find_keyring_create(serial: i32, create: bool) -> KernelResult<Arc<Key>> {
+    let keyring = find_key_create(serial, create)?;
     if !keyring.is_keyring() {
         return Err(KernelError::NotDirectory);
     }
     Ok(keyring)
+}
+
+/// [`find_key`] for a keyring: ENOTDIR for another key
+fn find_keyring(serial: i32) -> KernelResult<Arc<Key>> {
+    find_keyring_create(serial, false)
 }
 
 /// `key` grants `perm` to the caller, else EACCES
@@ -55,6 +65,18 @@ fn need(key: &Key, perm: u32) -> KernelResult<()> {
 pub fn keyctl_get_keyring_id(special_id: i32, create: bool) -> KernelResult<i32> {
     let (uid, gid) = current_cred();
     Ok(resolve_special_keyring(special_id, create, &percpu::current(), uid, gid)?.serial)
+}
+
+/// KEYCTL_JOIN_SESSION_KEYRING: join a named session keyring (creating it if
+/// absent) or create a fresh anonymous session keyring when `name_ptr` is null
+pub fn keyctl_join_session_keyring(name_ptr: UserPtr<u8>) -> KernelResult<i32> {
+    let name = if name_ptr.is_null() {
+        None
+    } else {
+        Some(user_str(name_ptr, MAX_DESC_LEN)?)
+    };
+    let (uid, gid) = current_cred();
+    join_session_keyring(name.as_deref(), &percpu::current(), uid, gid)
 }
 
 /// KEYCTL_UPDATE: a new payload of `plen` bytes for key `key_serial`
@@ -82,7 +104,7 @@ pub fn keyctl_update(key_serial: i32, payload_ptr: UserPtr<u8>, plen: usize) -> 
 
 /// KEYCTL_REVOKE: revoke key `key_serial` (SETATTR)
 pub fn keyctl_revoke(key_serial: i32) -> KernelResult<()> {
-    let key = lookup_key(key_serial).ok_or(KernelError::NoKey)?;
+    let key = find_key(key_serial)?;
     need(&key, KEY_NEED_SETATTR)?;
     key.revoke();
     Ok(())
@@ -96,7 +118,7 @@ pub fn keyctl_chown(key_serial: i32, new_uid: i32, new_gid: i32) -> KernelResult
     if uid.is_none() && gid.is_none() {
         return Ok(());
     }
-    let key = lookup_key(key_serial).ok_or(KernelError::NoKey)?;
+    let key = find_key_create(key_serial, true)?;
     need(&key, KEY_NEED_SETATTR)?;
     // Another owner, or a group the caller is not in, takes
     // CAP_SYS_ADMIN (EACCES); decided under the key's lock
@@ -118,7 +140,7 @@ pub fn keyctl_setperm(key_serial: i32, perm: u32) -> KernelResult<()> {
     if perm & !(KEY_POS_ALL | KEY_USR_ALL | KEY_GRP_ALL | KEY_OTH_ALL) != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let key = lookup_key(key_serial).ok_or(KernelError::NoKey)?;
+    let key = find_key_create(key_serial, true)?;
     need(&key, KEY_NEED_SETATTR)?;
     // The owner (fsuid) or CAP_SYS_ADMIN, else EACCES; decided under
     // the key's lock
@@ -156,15 +178,15 @@ pub fn keyctl_describe(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> K
 
 /// KEYCTL_CLEAR: unlink every key from keyring `keyring_serial`
 pub fn keyctl_clear(keyring_serial: i32) -> KernelResult<()> {
-    let keyring = find_keyring(keyring_serial)?;
+    let keyring = find_keyring_create(keyring_serial, true)?;
     need(&keyring, KEY_NEED_WRITE)?;
     keyring.keyring_clear()
 }
 
 /// KEYCTL_LINK: link key `key_serial` into keyring `keyring_serial`
 pub fn keyctl_link(key_serial: i32, keyring_serial: i32) -> KernelResult<()> {
-    let key = lookup_key(key_serial).ok_or(KernelError::NoKey)?;
-    let keyring = find_keyring(keyring_serial)?;
+    let key = find_key_create(key_serial, true)?;
+    let keyring = find_keyring_create(keyring_serial, true)?;
     // WRITE on the keyring, and LINK on the key being linked (Linux
     // lookup_user_key: KEY_NEED_LINK), else any user could link another
     // user's key into its own keyring and then possess it
@@ -175,7 +197,7 @@ pub fn keyctl_link(key_serial: i32, keyring_serial: i32) -> KernelResult<()> {
 
 /// KEYCTL_UNLINK: unlink key `key_serial` from keyring `keyring_serial`
 pub fn keyctl_unlink(key_serial: i32, keyring_serial: i32) -> KernelResult<()> {
-    let key = lookup_key(key_serial).ok_or(KernelError::NoKey)?;
+    let key = find_key(key_serial)?;
     let keyring = find_keyring(keyring_serial)?;
     need(&keyring, KEY_NEED_WRITE)?;
     keyring_unlink(&keyring, &key)
@@ -245,13 +267,14 @@ pub fn keyctl_read(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> Kerne
 /// KEYCTL_INVALIDATE: make key `key_serial` unfindable and unlink it
 /// everywhere
 pub fn keyctl_invalidate(key_serial: i32) -> KernelResult<()> {
-    let key = lookup_key(key_serial).ok_or(KernelError::NoKey)?;
+    let key = find_key(key_serial)?;
+    let serial = key.serial;
     // SETATTR (Linux checks KEY_NEED_SEARCH plus a special case)
     need(&key, KEY_NEED_SETATTR)?;
     key.invalidate();
     // Lookups no longer find it, and no keyring links it: it is freed
     // with its last reference (Linux: the key GC unlinks invalidated keys)
     remove_key(&key);
-    crate::keys::unlink_everywhere(key_serial);
+    crate::keys::unlink_everywhere(serial);
     Ok(())
 }

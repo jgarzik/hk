@@ -253,7 +253,9 @@ static SOCK_DIAG: NlProto = NlProto {
 };
 
 static UEVENT: NlProto = NlProto {
-    ngroups: 1,
+    // Linux __netlink_kernel_create clamps groups < 32 to 32; udev uses
+    // group 1 (kernel uevents) and group 2 (udevd userspace uevents).
+    ngroups: 32,
     input: Some(crate::base::uevent::uevent_net_rcv),
 };
 
@@ -594,6 +596,40 @@ impl NlSock {
     /// Queue without waking (the caller wakes after its locks)
     fn enqueue(&self, skb: Arc<SkBuff>) {
         self.rxq.lock().push_back(skb);
+    }
+
+    /// Run the socket's attached cBPF filter (Linux sk_filter_trim_cap(..., 1)
+    /// in do_one_broadcast): returns false to drop, otherwise trims `skb` to
+    /// `max(1, res)` when smaller than the message length.
+    fn run_filter(&self, skb: &mut SkBuff) -> bool {
+        let filter = self.sk.filter.read().clone();
+        let Some(f) = filter else {
+            return true;
+        };
+        let data = skb.data();
+        let res = f.run(&crate::net::filter::Ctx {
+            data,
+            frame: data,
+            mark: self.sk.mark.load(Ordering::Relaxed),
+            ..Default::default()
+        });
+        if res == 0 {
+            return false;
+        }
+        let keep = (res as usize).max(1);
+        if keep < data.len() {
+            skb.set_len(keep);
+        }
+        true
+    }
+
+    /// Filter then queue a broadcast message (Linux do_one_broadcast): a
+    /// filter drop discards the message silently without triggering ENOBUFS.
+    fn queue_filtered(&self, mut skb: SkBuff) -> bool {
+        if !self.run_filter(&mut skb) {
+            return true;
+        }
+        self.queue(skb)
     }
 
     /// Queue a kernel message (reply, ACK, notification): dropped with
@@ -972,13 +1008,13 @@ fn deliver<'a>(
         }
         match skb.clone_gfp(gfp) {
             Some(c) => {
-                s.queue(c);
+                s.queue_filtered(c);
             }
             None => s.overrun(),
         }
     }
     if let Some(s) = first {
-        s.queue(skb);
+        s.queue_filtered(skb);
     }
 }
 

@@ -557,6 +557,23 @@ impl Key {
     }
 }
 
+/// Check only the owner/group/other class bits of `key` without possessor
+/// bits (Linux `key_task_permission(make_key_ref(key, 0), ...)`), used by
+/// `find_keyring_by_name` where possession is not granted by lookup.
+pub fn check_key_permission_unpossessed(key: &Key, needed: u32) -> bool {
+    let c = crate::task::percpu::current_cred();
+    let perm = key.perm();
+    let gid = key.gid();
+    let k = if key.uid() == c.fsuid {
+        perm >> 16
+    } else if gid != u32::MAX && perm & KEY_GRP_ALL != 0 && crate::fs::dac::in_group(&c, gid) {
+        perm >> 8
+    } else {
+        perm
+    };
+    k & needed & 0xff == needed
+}
+
 /// Whether the current task may do `needed` (KEY_NEED_* bits) to `key`
 /// (Linux key_task_permission): one class of bits by the fsuid, the
 /// fsgid or a supplementary group (only if the key grants any group
@@ -589,6 +606,12 @@ pub const KEY_DEFAULT_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_ALL;
 
 /// Default permissions for new keyrings
 pub const KEYRING_DEFAULT_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_ALL | KEY_USR_SEARCH;
+
+/// Default permissions for session keyrings created by
+/// `KEYCTL_JOIN_SESSION_KEYRING` (Linux `join_session_keyring` /
+/// `install_session_keyring_to_cred`): possessor has all rights; owner has
+/// VIEW|READ|LINK (no SEARCH unless explicitly granted via KEYCTL_SETPERM).
+pub const SESSION_KEYRING_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_VIEW | KEY_USR_READ | KEY_USR_LINK;
 
 impl Drop for Key {
     /// The last link and reference went (Linux key_put -> key GC): the

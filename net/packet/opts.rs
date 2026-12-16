@@ -1,14 +1,11 @@
 //! AF_PACKET socket options (Linux packet_setsockopt/getsockopt,
-//! packet_mc_add/drop) and the SO_ATTACH_FILTER family
-//! (net/core/sock.c, net/core/filter.c sk_attach_filter)
+//! packet_mc_add/drop)
 
-use crate::util::kalloc::try_arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use super::rcv::{PACKET_AUXDATA, SOL_PACKET};
 use super::{PacketSock, pf, ring};
-use crate::net::filter::{BPF_MAXINSNS, Filter, Insn};
 use crate::net::rtnl;
 use crate::net::socket::{OptIn, OptOut, SOL_SOCKET};
 use crate::util::error::KernelError;
@@ -42,16 +39,9 @@ const REQ3_LEN: usize = 28;
 const PACKET_MR_PROMISC: u16 = 1;
 const PACKET_MR_ALLMULTI: u16 = 2;
 
-/// SOL_SOCKET filter options
-const SO_ATTACH_FILTER: i32 = 26;
-const SO_DETACH_FILTER: i32 = 27;
-const SO_LOCK_FILTER: i32 = 44;
-
 /// sizeof(struct packet_mreq) and of its 32-byte-address variant
 const MREQ_LEN: usize = 16;
 const MREQ_MAX: usize = 40;
-/// sizeof(struct sock_fprog) (64-bit)
-const FPROG_LEN: usize = 16;
 
 /// A membership (struct packet_mreq + use count)
 #[derive(Clone, Debug)]
@@ -72,14 +62,10 @@ impl Mreq {
     }
 }
 
-/// setsockopt: SOL_PACKET options and the SOL_SOCKET filter options;
-/// None for the generic SOL_SOCKET code
+/// setsockopt: SOL_PACKET options; None for the generic SOL_SOCKET code
 pub fn set(s: &PacketSock, level: i32, opt: i32, v: OptIn) -> Option<Result<(), KernelError>> {
     match level {
-        SOL_SOCKET => match opt {
-            SO_ATTACH_FILTER | SO_DETACH_FILTER | SO_LOCK_FILTER => Some(set_filter(s, opt, v)),
-            _ => None,
-        },
+        SOL_SOCKET => None,
         SOL_PACKET => Some(set_packet(s, opt, v)),
         _ => Some(Err(KernelError::NoProtocolOption)),
     }
@@ -326,59 +312,8 @@ fn dev_mc(r: &rtnl::RtnlGuard, dev: &crate::net::NetDevice, ty: u16, inc: i32) {
     }
 }
 
-/// SO_ATTACH_FILTER / SO_DETACH_FILTER / SO_LOCK_FILTER (Linux
-/// sk_setsockopt: an int-sized option first, then the specific rules)
-fn set_filter(s: &PacketSock, opt: i32, v: OptIn) -> Result<(), KernelError> {
-    let val = v.int()?;
-    let locked = s.flag(pf::FILTER_LOCKED);
-    match opt {
-        SO_ATTACH_FILTER => {
-            let f = read_fprog(v, locked)?;
-            *s.filter.write() = Some(try_arc(f)?);
-        }
-        SO_DETACH_FILTER => {
-            if locked {
-                return Err(KernelError::NotPermitted);
-            }
-            s.filter.write().take().ok_or(KernelError::NotFound)?;
-        }
-        _ => {
-            if val == 0 && locked {
-                return Err(KernelError::NotPermitted);
-            }
-            s.set_flag(pf::FILTER_LOCKED, val != 0);
-        }
-    }
-    Ok(())
-}
-
-/// struct sock_fprog { u16 len; struct sock_filter *filter; } (Linux
-/// copy_bpf_fprog_from_user + __get_filter)
-pub(super) fn read_fprog(v: OptIn, locked: bool) -> Result<Filter, KernelError> {
-    if v.len != FPROG_LEN {
-        return Err(KernelError::InvalidArgument);
-    }
-    let b = v.bytes(FPROG_LEN)?;
-    if locked {
-        return Err(KernelError::NotPermitted);
-    }
-    let n = u16::from_ne_bytes([b[0], b[1]]) as usize;
-    let ptr = u64::from_ne_bytes(b[8..16].try_into().unwrap());
-    if ptr == 0 || n == 0 || n > BPF_MAXINSNS {
-        return Err(KernelError::InvalidArgument);
-    }
-    let raw = OptIn { ptr, len: n * 8 }.bytes(n * 8)?;
-    let insns = raw
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(Insn::from_bytes)
-        .collect();
-    Filter::new(insns)
-}
-
-/// getsockopt: SOL_PACKET options and SO_LOCK_FILTER; `v` the
-/// caller's buffer, when known (PACKET_HDRLEN reads it)
+/// getsockopt: SOL_PACKET options; `v` the caller's buffer, when known
+/// (PACKET_HDRLEN reads it)
 pub fn get(
     s: &PacketSock,
     level: i32,
@@ -386,7 +321,6 @@ pub fn get(
     v: Option<OptIn>,
 ) -> Option<Result<OptOut, KernelError>> {
     match (level, opt) {
-        (SOL_SOCKET, SO_LOCK_FILTER) => Some(Ok(OptOut::Int(i32::from(s.flag(pf::FILTER_LOCKED))))),
         (SOL_SOCKET, _) => None,
         (SOL_PACKET, _) => Some(get_packet(s, opt, v)),
         _ => Some(Err(KernelError::NoProtocolOption)),

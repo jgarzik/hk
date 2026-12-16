@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use crate::task::Task;
 use crate::util::error::KernelError;
 
-use super::key::{KEYRING_DEFAULT_PERM, Key, KeySerial};
+use super::key::{KEYRING_DEFAULT_PERM, Key, KeyPerm, KeySerial, SESSION_KEYRING_PERM};
 use super::types::keyring_key_type;
 use super::{
     KEY_SPEC_PROCESS_KEYRING, KEY_SPEC_SESSION_KEYRING, KEY_SPEC_THREAD_KEYRING,
@@ -50,6 +50,10 @@ impl TaskKeyrings {
 /// lock: a keyring is created under it)
 static USER_KEYRINGS: crate::sync::Mutex<BTreeMap<u32, UserKeyrings>> =
     crate::sync::Mutex::new(BTreeMap::new());
+
+/// Serializes named session keyring lookup and creation in
+/// `join_session_keyring` (Linux keyring_name_lock, sleeping)
+static KEYRING_NAME_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 
 /// Per-user keyrings, which live as long as the system (Linux keeps them
 /// with the user namespace's key_user)
@@ -100,20 +104,40 @@ pub fn exec_keyrings(t: &Task) {
 
 /// Create a new keyring with the given description
 pub fn create_keyring(description: &str, uid: u32, gid: u32) -> Result<Arc<Key>, KernelError> {
-    let key = alloc_key(|s| keyring_key(s, description, uid, gid))?;
+    create_keyring_perm(description, uid, gid, KEYRING_DEFAULT_PERM)
+}
+
+/// Create a new keyring with explicit permissions
+fn create_keyring_perm(
+    description: &str,
+    uid: u32,
+    gid: u32,
+    perm: KeyPerm,
+) -> Result<Arc<Key>, KernelError> {
+    let key = alloc_key(|s| keyring_key_perm(s, description, uid, gid, perm))?;
     publish_keyring(&key);
     Ok(key)
 }
 
 /// A new keyring with `serial`, not yet registered
 fn keyring_key(serial: KeySerial, description: &str, uid: u32, gid: u32) -> Key {
+    keyring_key_perm(serial, description, uid, gid, KEYRING_DEFAULT_PERM)
+}
+
+fn keyring_key_perm(
+    serial: KeySerial,
+    description: &str,
+    uid: u32,
+    gid: u32,
+    perm: KeyPerm,
+) -> Key {
     Key::new(
         serial,
         keyring_key_type(),
         String::from(description),
         uid,
         gid,
-        KEYRING_DEFAULT_PERM,
+        perm,
     )
 }
 
@@ -150,6 +174,76 @@ fn slot_keyring(
     // An invalidated keyring the slot held goes (a sleeping lock held)
     drop(slot.replace(k.clone()));
     Ok(k)
+}
+
+/// Join or create a session keyring for task `t` (Linux
+/// join_session_keyring):
+/// - `name = None`: create a fresh anonymous `"_ses"` keyring and install it.
+/// - `name = Some(desc)`: search for an existing live non-revoked keyring with
+///   description `desc` that the caller has non-possessor SEARCH permission on;
+///   if already joined to that exact keyring, return 0 (Linux quirk); otherwise
+///   install the found or newly created keyring and return its serial.
+pub fn join_session_keyring(
+    name: Option<&str>,
+    t: &Task,
+    uid: u32,
+    gid: u32,
+) -> Result<KeySerial, KernelError> {
+    let keyring = match name {
+        None => create_keyring_perm("_ses", uid, gid, SESSION_KEYRING_PERM)?,
+        Some(desc) => {
+            if desc.is_empty() {
+                return Err(KernelError::InvalidArgument);
+            }
+            if desc.starts_with('.') {
+                return Err(KernelError::NotPermitted);
+            }
+            let _guard = KEYRING_NAME_LOCK.lock();
+            if let Some(found) = find_keyring_by_name(desc) {
+                found
+            } else {
+                create_keyring_perm(desc, uid, gid, SESSION_KEYRING_PERM)?
+            }
+        }
+    };
+    let mut keys = t.keyrings.lock();
+    if keys
+        .session_keyring
+        .as_ref()
+        .is_some_and(|cur| Arc::ptr_eq(cur, &keyring))
+    {
+        return Ok(0);
+    }
+    let serial = keyring.serial;
+    let old = keys.session_keyring.replace(keyring);
+    drop(keys);
+    drop(old);
+    Ok(serial)
+}
+
+/// Search registered live keyrings for a non-revoked keyring named `desc`
+/// that the current task has non-possessor SEARCH permission on (Linux
+/// find_keyring_by_name -> key_task_permission(make_key_ref(k, 0), ...)).
+/// Walks `KEY_DATABASE` one key per read hold so no spin lock is held across
+/// permission checks.
+fn find_keyring_by_name(desc: &str) -> Option<Arc<Key>> {
+    use super::key::{KEY_NEED_SEARCH, check_key_permission_unpossessed};
+    let mut from = 0;
+    while let Some(k) = super::next_key(from) {
+        if k.is_keyring()
+            && k.is_instantiated()
+            && !k.is_revoked()
+            && k.description == desc
+            && check_key_permission_unpossessed(&k, KEY_NEED_SEARCH)
+        {
+            return Some(k);
+        }
+        match k.serial.checked_add(1) {
+            Some(s) => from = s,
+            None => break,
+        }
+    }
+    None
 }
 
 /// Resolve a special keyring ID of task `t` to an actual keyring,

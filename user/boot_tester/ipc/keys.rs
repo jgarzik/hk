@@ -18,12 +18,15 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num};
 use hk_syscall::{
-    KEY_SPEC_PROCESS_KEYRING, KEY_SPEC_THREAD_KEYRING, KEYCTL_CLEAR, KEYCTL_DESCRIBE,
-    KEYCTL_GET_KEYRING_ID, KEYCTL_INVALIDATE, KEYCTL_LINK, KEYCTL_READ, KEYCTL_REVOKE,
+    KEY_SPEC_PROCESS_KEYRING, KEY_SPEC_SESSION_KEYRING, KEY_SPEC_THREAD_KEYRING,
+    KEY_SPEC_USER_KEYRING, KEYCTL_CLEAR, KEYCTL_DESCRIBE, KEYCTL_GET_KEYRING_ID, KEYCTL_INVALIDATE,
+    KEYCTL_JOIN_SESSION_KEYRING, KEYCTL_LINK, KEYCTL_READ, KEYCTL_REVOKE, KEYCTL_SETPERM,
     KEYCTL_UNLINK, KEYCTL_UPDATE, sys_add_key, sys_keyctl, sys_request_key,
 };
 
 // Error codes
+const EPERM: i64 = -1;
+const EINVAL: i64 = -22;
 const ENOKEY: i64 = -126;
 const EKEYREVOKED: i64 = -128;
 
@@ -40,6 +43,7 @@ pub fn run_tests() {
     test_keyctl_clear();
     test_keyctl_invalidate();
     test_key_serial_random();
+    test_join_session_keyring();
 }
 
 /// Two keys made back to back get unrelated serials
@@ -496,4 +500,128 @@ fn test_keyctl_invalidate() {
         print(b"KEYCTL_INVALIDATE:FAIL: read after invalidate returned ");
         print_num(ret);
     }
+}
+
+/// Test KEYCTL_JOIN_SESSION_KEYRING (anonymous and named) and systemd's
+/// service keyring setup sequence (JOIN_SESSION + LINK USER->SESSION +
+/// add_key("invocation_id") + SETPERM on KEY_SPEC_SESSION_KEYRING)
+fn test_join_session_keyring() {
+    const N: &[u8] = b"KEYCTL_JOIN_SESSION";
+    // 1. Anonymous session keyring (NULL name)
+    let s1 = sys_keyctl(KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0, 0);
+    if s1 <= 0 {
+        return crate::harness::fail_why(N, b"anon1", s1);
+    }
+    let got = sys_keyctl(
+        KEYCTL_GET_KEYRING_ID,
+        KEY_SPEC_SESSION_KEYRING as u64,
+        0,
+        0,
+        0,
+    );
+    if got != s1 {
+        return crate::harness::fail_why(N, b"get_id1", got);
+    }
+    // Second NULL join creates a distinct anonymous session keyring
+    let s2 = sys_keyctl(KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0, 0);
+    if s2 <= 0 || s2 == s1 {
+        return crate::harness::fail_why(N, b"anon2", s2);
+    }
+
+    // 2. Systemd service keyring setup sequence
+    let link = sys_keyctl(
+        KEYCTL_LINK,
+        KEY_SPEC_USER_KEYRING as u64,
+        KEY_SPEC_SESSION_KEYRING as u64,
+        0,
+        0,
+    );
+    if link != 0 {
+        return crate::harness::fail_why(N, b"link_user_to_ses", link);
+    }
+    let inv_id = [0x42u8; 16];
+    let k = sys_add_key(
+        b"user\0".as_ptr(),
+        b"invocation_id\0".as_ptr(),
+        inv_id.as_ptr(),
+        inv_id.len(),
+        KEY_SPEC_SESSION_KEYRING,
+    );
+    if k <= 0 {
+        return crate::harness::fail_why(N, b"add_inv_id", k);
+    }
+    // Set permission on special keyring ID KEY_SPEC_SESSION_KEYRING
+    let sp = sys_keyctl(
+        KEYCTL_SETPERM,
+        KEY_SPEC_SESSION_KEYRING as u64,
+        0x3f0b_0000,
+        0,
+        0,
+    );
+    if sp != 0 {
+        return crate::harness::fail_why(N, b"setperm_ses", sp);
+    }
+
+    // 3. Named session keyring: newly created session keyring lacks
+    //    KEY_USR_SEARCH, so a second join without SETPERM creates a new one;
+    //    once KEY_USR_SEARCH is granted, rejoining while already in it returns
+    //    0 (Linux join_session_keyring no-op), and rejoining after switching
+    //    away returns the existing serial.
+    let name = b"hk_test_named_sess\0";
+    let sn1 = sys_keyctl(KEYCTL_JOIN_SESSION_KEYRING, name.as_ptr() as u64, 0, 0, 0);
+    if sn1 <= 0 || sn1 == s2 {
+        return crate::harness::fail_why(N, b"named1", sn1);
+    }
+    let sn_new = sys_keyctl(KEYCTL_JOIN_SESSION_KEYRING, name.as_ptr() as u64, 0, 0, 0);
+    if sn_new <= 0 || sn_new == sn1 {
+        return crate::harness::fail_why(N, b"named_nosearch", sn_new);
+    }
+    let sp2 = sys_keyctl(KEYCTL_SETPERM, sn_new as u64, 0x3f3f_0000, 0, 0);
+    if sp2 != 0 {
+        return crate::harness::fail_why(N, b"named_setperm", sp2);
+    }
+    let sn_same = sys_keyctl(KEYCTL_JOIN_SESSION_KEYRING, name.as_ptr() as u64, 0, 0, 0);
+    if sn_same != 0 {
+        return crate::harness::fail_why(N, b"named_already", sn_same);
+    }
+    // Pin sn_new in process keyring so it stays alive while we switch away
+    let pin = sys_keyctl(
+        KEYCTL_LINK,
+        sn_new as u64,
+        KEY_SPEC_PROCESS_KEYRING as u64,
+        0,
+        0,
+    );
+    if pin != 0 {
+        return crate::harness::fail_why(N, b"named_pin", pin);
+    }
+    let s3 = sys_keyctl(KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0, 0);
+    if s3 <= 0 || s3 == sn_new {
+        return crate::harness::fail_why(N, b"named_away", s3);
+    }
+    let sn2 = sys_keyctl(KEYCTL_JOIN_SESSION_KEYRING, name.as_ptr() as u64, 0, 0, 0);
+    let _ = sys_keyctl(
+        KEYCTL_UNLINK,
+        sn_new as u64,
+        KEY_SPEC_PROCESS_KEYRING as u64,
+        0,
+        0,
+    );
+    if sn2 != sn_new {
+        return crate::harness::fail_why(N, b"named2", sn2);
+    }
+
+    // 4. Error cases: empty name -> EINVAL, dot-prefixed name -> EPERM
+    let empty = b"\0";
+    let r_empty = sys_keyctl(KEYCTL_JOIN_SESSION_KEYRING, empty.as_ptr() as u64, 0, 0, 0);
+    if r_empty != EINVAL {
+        return crate::harness::fail_why(N, b"empty", r_empty);
+    }
+    let dot = b".reserved\0";
+    let r_dot = sys_keyctl(KEYCTL_JOIN_SESSION_KEYRING, dot.as_ptr() as u64, 0, 0, 0);
+    if r_dot != EPERM {
+        return crate::harness::fail_why(N, b"dot", r_dot);
+    }
+
+    pass(N);
 }

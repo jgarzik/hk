@@ -515,6 +515,8 @@ pub const SO_SNDLOWAT: i32 = 19;
 pub const SO_RCVTIMEO_OLD: i32 = 20;
 pub const SO_SNDTIMEO_OLD: i32 = 21;
 pub const SO_BINDTODEVICE: i32 = 25;
+pub const SO_ATTACH_FILTER: i32 = 26;
+pub const SO_DETACH_FILTER: i32 = 27;
 pub const SO_TIMESTAMP_OLD: i32 = 29;
 pub const SO_ACCEPTCONN: i32 = 30;
 pub const SO_SNDBUFFORCE: i32 = 32;
@@ -526,6 +528,7 @@ pub const SO_PROTOCOL: i32 = 38;
 pub const SO_DOMAIN: i32 = 39;
 pub const SO_RXQ_OVFL: i32 = 40;
 pub const SO_PEEK_OFF: i32 = 42;
+pub const SO_LOCK_FILTER: i32 = 44;
 pub const SO_COOKIE: i32 = 57;
 pub const SO_PEERGROUPS: i32 = 59;
 pub const SO_PASSPIDFD: i32 = 76;
@@ -579,8 +582,29 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
     if opt == SO_BINDTODEVICE {
         return bindtodevice(sk, v);
     }
+    if opt == SO_ATTACH_FILTER {
+        let locked = sk.flag(sf::FILTER_LOCKED);
+        let f = try_arc(crate::net::filter::read_fprog(v, locked)?)?;
+        let old = sk.filter.write().replace(f);
+        drop(old);
+        return Ok(());
+    }
+    if opt == SO_DETACH_FILTER {
+        if sk.flag(sf::FILTER_LOCKED) {
+            return Err(KernelError::NotPermitted);
+        }
+        let old = sk.filter.write().take().ok_or(KernelError::NotFound)?;
+        drop(old);
+        return Ok(());
+    }
     let val = v.int()?;
     match opt {
+        SO_LOCK_FILTER => {
+            if val == 0 && sk.flag(sf::FILTER_LOCKED) {
+                return Err(KernelError::NotPermitted);
+            }
+            sk.set_flag(sf::FILTER_LOCKED, val != 0);
+        }
         SO_DEBUG => {
             if val != 0 && !cap(crate::task::CAP_NET_ADMIN) {
                 return Err(KernelError::PermissionDenied);
@@ -742,6 +766,7 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
         // Linux sock_getsockopt: only with a set_peek_off
         SO_PEEK_OFF if s.has_set_peek_off() => int(sk.peek_off.load(Ordering::Relaxed)),
         SO_PEEK_OFF => Err(KernelError::OperationNotSupported),
+        SO_LOCK_FILTER => int(i32::from(sk.flag(sf::FILTER_LOCKED))),
         SO_COOKIE => Ok(OptOut::Bytes(
             sk.ino.load(Ordering::Acquire).to_ne_bytes().to_vec(),
         )),

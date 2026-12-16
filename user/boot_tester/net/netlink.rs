@@ -82,6 +82,7 @@ pub fn run_tests() {
     test_deputy();
     test_dead_receiver();
     test_passcred();
+    test_uevent_bpf();
 }
 
 /// Check `got == want`, printing a failure; returns success
@@ -1546,4 +1547,182 @@ fn test_passcred() {
         Some((pid, 0, 0)) if n == 16 && pid == me => pass(N),
         _ => fail_why(N, b"peer creds pid", c.map_or(n, |c| c.0 as i64)),
     }
+}
+
+/// SO_ATTACH_FILTER / SO_DETACH_FILTER / SO_LOCK_FILTER on
+/// NETLINK_KOBJECT_UEVENT group 2 (UDEV_MONITOR_UDEV): exercises the exact
+/// cBPF filtering path used by systemd / sd-device-monitor.
+fn test_uevent_bpf() {
+    const N: &[u8] = b"NL_UEVENT_BPF";
+    const NETLINK_KOBJECT_UEVENT: i32 = 15;
+    const SO_ATTACH_FILTER: i32 = 26;
+    const SO_DETACH_FILTER: i32 = 27;
+    const SO_LOCK_FILTER: i32 = 44;
+    const UDEV_GROUP: u32 = 2; // bit 1 -> group 2 (UDEV_MONITOR_UDEV)
+
+    let rx = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT) as i32;
+    let tx = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT) as i32;
+    if rx < 0 || tx < 0 {
+        if rx >= 0 {
+            sys_close(rx as u64);
+        }
+        if tx >= 0 {
+            sys_close(tx as u64);
+        }
+        return fail_why(N, b"socket", rx as i64);
+    }
+
+    let rx_addr = nladdr(0, UDEV_GROUP);
+    let r = sys_bind(rx, rx_addr.as_ptr(), rx_addr.len() as u32) as i32;
+    if r != 0 {
+        sys_close(rx as u64);
+        sys_close(tx as u64);
+        return fail_why(N, b"bind_rx", r as i64);
+    }
+
+    // Classic BPF: LD W ABS 0; JEQ K 0xfeedcafe (jt=0, jf=1); RET K 0xffffffff; RET K 0
+    let mut insns = [0u8; 32];
+    let put = |buf: &mut [u8], i: usize, code: u16, jt: u8, jf: u8, k: u32| {
+        let o = i * 8;
+        buf[o..o + 2].copy_from_slice(&code.to_ne_bytes());
+        buf[o + 2] = jt;
+        buf[o + 3] = jf;
+        buf[o + 4..o + 8].copy_from_slice(&k.to_ne_bytes());
+    };
+    put(&mut insns, 0, 0x20, 0, 0, 0); // BPF_LD | BPF_W | BPF_ABS, 0
+    put(&mut insns, 1, 0x15, 0, 1, 0xfeed_cafe); // BPF_JMP | BPF_JEQ | BPF_K
+    put(&mut insns, 2, 0x06, 0, 0, 0xffff_ffff); // BPF_RET | BPF_K
+    put(&mut insns, 3, 0x06, 0, 0, 0); // BPF_RET | BPF_K
+
+    let mut fprog = [0u8; 16];
+    fprog[0..2].copy_from_slice(&4u16.to_ne_bytes());
+    fprog[8..16].copy_from_slice(&(insns.as_ptr() as u64).to_ne_bytes());
+
+    let r = sys_setsockopt(rx, SOL_SOCKET, SO_ATTACH_FILTER, fprog.as_ptr(), 16) as i32;
+    if r != 0 {
+        sys_close(rx as u64);
+        sys_close(tx as u64);
+        return fail_why(N, b"attach", r as i64);
+    }
+
+    // Broadcast non-matching message to group 2: must be dropped
+    let dst = nladdr(0, UDEV_GROUP);
+    let mut bad_msg = [0u8; 24];
+    bad_msg[0..4].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+    let s1 = sys_sendto(tx, bad_msg.as_ptr(), bad_msg.len(), 0, dst.as_ptr(), 12) as i32;
+    let mut buf = [0u8; 64];
+    let g1 = sys_recvfrom(
+        rx,
+        buf.as_mut_ptr(),
+        buf.len(),
+        MSG_DONTWAIT,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    ) as i32;
+    if s1 != 24 || g1 != EAGAIN {
+        sys_close(rx as u64);
+        sys_close(tx as u64);
+        return fail_why(N, b"drop_mismatch", g1 as i64);
+    }
+
+    // Broadcast matching message (0xfeedcafe): must be received intact
+    let mut good_msg = [0u8; 24];
+    good_msg[0..4].copy_from_slice(&0xfeed_cafeu32.to_be_bytes());
+    good_msg[4..8].copy_from_slice(b"udev");
+    let s2 = sys_sendto(tx, good_msg.as_ptr(), good_msg.len(), 0, dst.as_ptr(), 12) as i32;
+    let g2 = sys_recvfrom(
+        rx,
+        buf.as_mut_ptr(),
+        buf.len(),
+        MSG_DONTWAIT,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    ) as i32;
+    if s2 != 24 || g2 != 24 || &buf[4..8] != b"udev" {
+        sys_close(rx as u64);
+        sys_close(tx as u64);
+        return fail_why(N, b"recv_match", g2 as i64);
+    }
+
+    // Truncating filter: RET K 12
+    let mut insns2 = [0u8; 8];
+    put(&mut insns2, 0, 0x06, 0, 0, 12);
+    let mut fprog2 = [0u8; 16];
+    fprog2[0..2].copy_from_slice(&1u16.to_ne_bytes());
+    fprog2[8..16].copy_from_slice(&(insns2.as_ptr() as u64).to_ne_bytes());
+    let r = sys_setsockopt(rx, SOL_SOCKET, SO_ATTACH_FILTER, fprog2.as_ptr(), 16) as i32;
+    if r != 0 {
+        sys_close(rx as u64);
+        sys_close(tx as u64);
+        return fail_why(N, b"attach_trunc", r as i64);
+    }
+    sys_sendto(tx, bad_msg.as_ptr(), bad_msg.len(), 0, dst.as_ptr(), 12);
+    let g3 = sys_recvfrom(
+        rx,
+        buf.as_mut_ptr(),
+        buf.len(),
+        MSG_DONTWAIT,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    ) as i32;
+    if g3 != 12 {
+        sys_close(rx as u64);
+        sys_close(tx as u64);
+        return fail_why(N, b"trunc_len", g3 as i64);
+    }
+
+    // Detach filter: full message now arrives
+    let zero = 0i32;
+    let r = sys_setsockopt(
+        rx,
+        SOL_SOCKET,
+        SO_DETACH_FILTER,
+        &zero as *const i32 as *const u8,
+        4,
+    ) as i32;
+    if r != 0 {
+        sys_close(rx as u64);
+        sys_close(tx as u64);
+        return fail_why(N, b"detach", r as i64);
+    }
+    sys_sendto(tx, bad_msg.as_ptr(), bad_msg.len(), 0, dst.as_ptr(), 12);
+    let g4 = sys_recvfrom(
+        rx,
+        buf.as_mut_ptr(),
+        buf.len(),
+        MSG_DONTWAIT,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    ) as i32;
+    if g4 != 24 {
+        sys_close(rx as u64);
+        sys_close(tx as u64);
+        return fail_why(N, b"after_detach", g4 as i64);
+    }
+
+    // SO_LOCK_FILTER prevents re-attaching
+    let one = 1i32;
+    let r = sys_setsockopt(
+        rx,
+        SOL_SOCKET,
+        SO_LOCK_FILTER,
+        &one as *const i32 as *const u8,
+        4,
+    ) as i32;
+    let r2 = sys_setsockopt(rx, SOL_SOCKET, SO_ATTACH_FILTER, fprog.as_ptr(), 16) as i32;
+    let mut got_lock = 0i32;
+    let mut olen = 4u32;
+    let r3 = sys_getsockopt(
+        rx,
+        SOL_SOCKET,
+        SO_LOCK_FILTER,
+        &mut got_lock as *mut i32 as *mut u8,
+        &mut olen,
+    ) as i32;
+    sys_close(rx as u64);
+    sys_close(tx as u64);
+    if r != 0 || r2 != EPERM || r3 != 0 || got_lock != 1 {
+        return fail_why(N, b"lock_filter", r2 as i64);
+    }
+    pass(N);
 }
