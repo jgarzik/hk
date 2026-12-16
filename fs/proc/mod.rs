@@ -1674,6 +1674,10 @@ pub enum PidRwKind {
     FailNth,
     LoginUid,
     OomScoreAdj,
+    Comm,
+    UidMap,
+    GidMap,
+    Setgroups,
 }
 
 /// Writable per-process files: name, inode offset, kind
@@ -1681,6 +1685,10 @@ const PID_RW_FILES: &[(&str, u64, PidRwKind)] = &[
     ("fail-nth", 113, PidRwKind::FailNth),
     ("loginuid", 114, PidRwKind::LoginUid),
     ("oom_score_adj", 115, PidRwKind::OomScoreAdj),
+    ("comm", 116, PidRwKind::Comm),
+    ("uid_map", 117, PidRwKind::UidMap),
+    ("gid_map", 118, PidRwKind::GidMap),
+    ("setgroups", 119, PidRwKind::Setgroups),
 ];
 
 fn pid_rw_file(name: &str) -> Option<(u64, PidRwKind)> {
@@ -1715,10 +1723,35 @@ fn read_pid_rw(t: &TaskRef, kind: PidRwKind) -> Vec<u8> {
             let adj = crate::signal::get_task_signal_struct(t).map_or(0, |s| s.oom_score_adj());
             alloc::format!("{adj}\n").into_bytes()
         }
+        PidRwKind::Comm => {
+            let comm = t.task_lock().comm();
+            let end = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+            let mut out = Vec::with_capacity(end + 1);
+            out.extend_from_slice(&comm[..end]);
+            out.push(b'\n');
+            out
+        }
+        PidRwKind::UidMap => task_user_ns(t).uid_map.format_map(),
+        PidRwKind::GidMap => task_user_ns(t).gid_map.format_map(),
+        PidRwKind::Setgroups => {
+            if task_user_ns(t).setgroups_denied() {
+                b"deny\n".to_vec()
+            } else {
+                b"allow\n".to_vec()
+            }
+        }
     }
 }
 
-/// Write handler for `/proc/<pid>/{fail-nth,loginuid,oom_score_adj}`
+/// Target task's user namespace (taken safely under `task_lock`)
+fn task_user_ns(t: &TaskRef) -> Arc<crate::ns::UserNamespace> {
+    t.task_lock()
+        .nsproxy()
+        .map(|ns| ns.user_ns.clone())
+        .unwrap_or_else(|| crate::ns::INIT_USER_NS.clone())
+}
+
+/// Write handler for writable `/proc/<pid>/*` files
 fn write_pid_rw(
     t: &TaskRef,
     kind: PidRwKind,
@@ -1736,13 +1769,42 @@ fn write_pid_rw(
             return Err(KernelError::InvalidArgument);
         }
     }
-    let mut buf = [0u8; 32];
-    let len = from.len();
-    if len == 0 || len > buf.len() {
+    if matches!(
+        kind,
+        PidRwKind::UidMap | PidRwKind::GidMap | PidRwKind::Setgroups
+    ) && pos != 0
+    {
         return Err(KernelError::InvalidArgument);
     }
-    from.copy_from_full(&mut buf[..len])?;
-    let text = core::str::from_utf8(&buf[..len])
+    let max_len = match kind {
+        PidRwKind::UidMap | PidRwKind::GidMap => crate::mm::PAGE_SIZE as usize,
+        _ => 32,
+    };
+    let len = from.len();
+    if len == 0 || len > max_len {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut kbuf = crate::util::kmem::try_vec(len, 0u8)?;
+    from.copy_from_full(&mut kbuf)?;
+    if matches!(kind, PidRwKind::Comm) {
+        // Linux comm_write: only same-task/same-thread-group may write;
+        // hk's Task.comm is OwnCell so restrict to the owning task itself.
+        if t.tid() != crate::task::percpu::current_tid() {
+            return Err(KernelError::InvalidArgument);
+        }
+        // Linux comm_write copies up to TASK_COMM_LEN - 1 (15) bytes without
+        // stripping '\n' (stopping only at NUL).
+        let end = kbuf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(kbuf.len())
+            .min(15);
+        let mut comm = [0u8; 16];
+        comm[..end].copy_from_slice(&kbuf[..end]);
+        t.task_lock().set_comm(comm);
+        return Ok(len);
+    }
+    let text = core::str::from_utf8(&kbuf)
         .map_err(|_| KernelError::InvalidArgument)?
         .trim_end_matches('\0');
     match kind {
@@ -1781,6 +1843,15 @@ fn write_pid_rw(
             sig.set_oom_score_adj(val, priv_ok)?;
             Ok(len)
         }
+        PidRwKind::UidMap | PidRwKind::GidMap => {
+            task_user_ns(t).write_id_map(text, matches!(kind, PidRwKind::GidMap))?;
+            Ok(len)
+        }
+        PidRwKind::Setgroups => {
+            task_user_ns(t).write_setgroups(text)?;
+            Ok(len)
+        }
+        PidRwKind::Comm => unreachable!(),
     }
 }
 

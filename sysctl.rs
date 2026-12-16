@@ -228,6 +228,7 @@ pub fn tables() -> &'static [&'static [Ctl]] {
         crate::io::aio::AIO_CTLS,
         crate::power::CAD_CTLS,
         crate::task::pid::PID_CTLS,
+        crate::ns::uts::UTS_CTLS,
         crate::random::RANDOM_CTLS,
         crate::module::MODULE_CTLS,
     ];
