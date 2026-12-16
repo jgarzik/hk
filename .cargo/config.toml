@@ -15,8 +15,17 @@ rustflags = [
     # realigned local follows an early return when it shrink-wraps
     # (rust-lang/rust#165958): off until fixed
     "-C", "llvm-args=-enable-shrink-wrap=false",
+    # Keep per-function DWARF subprogram DIEs for exported __ksymtab
+    # symbols (tools/genmodcrc.py) when LLVM MergeFunctions folds identical
+    # wrapper bodies into another function.
+    "-C", "llvm-args=-mergefunc-use-aliases=false",
+    "-C", "llvm-args=-mergefunc-preserve-debug-info=true",
 ]
 
 # The linker script comes from build.rs
 [target.aarch64-unknown-none-softfloat]
 linker = "rust-lld"
+rustflags = [
+    "-C", "llvm-args=-mergefunc-use-aliases=false",
+    "-C", "llvm-args=-mergefunc-preserve-debug-info=true",
+]

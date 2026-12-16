@@ -7,8 +7,13 @@
 //! `__versions` section at load time, alongside `.modinfo` `vermagic` and
 //! strict W^X section mapping (`TEXT` R+X, `RODATA` R, `DATA`/`BSS` R+W NX).
 
+pub mod blk_exports;
 pub mod elf;
 pub mod exports;
+pub mod fs_abi;
+pub mod fs_bridge;
+pub mod fs_dio;
+pub mod fs_exports;
 pub mod loader;
 pub mod mem;
 pub mod syscall;

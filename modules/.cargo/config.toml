@@ -9,10 +9,14 @@ rustflags = [
     "-C", "relocation-model=static",
     "-C", "embed-bitcode=no",
     "-C", "llvm-args=-enable-shrink-wrap=false",
+    "-C", "llvm-args=-mergefunc-use-aliases=false",
+    "-C", "llvm-args=-mergefunc-preserve-debug-info=true",
 ]
 
 [target.aarch64-unknown-none-softfloat]
 rustflags = [
     "-C", "relocation-model=static",
     "-C", "embed-bitcode=no",
+    "-C", "llvm-args=-mergefunc-use-aliases=false",
+    "-C", "llvm-args=-mergefunc-preserve-debug-info=true",
 ]

@@ -1,0 +1,1291 @@
+//! Bridge adapting a `.ko` module's `#[repr(C)]` `HkFsOps` into hk's kernel
+//! VFS traits (`FileSystemType`, `SuperOps`, `InodeOps`, `FileOps`, `Aops`,
+//! `DentryOps`, `ExportOps`), pinning the owning module's refcount for the
+//! lifetime of every mounted superblock.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::ffi::c_void;
+use core::sync::atomic::AtomicU64;
+
+use crate::fs::dentry::{Dentry, DentryOps, DentryRef, LookupBits, d_find_alias_by};
+use crate::fs::exportfs::{Encoded, ExportOps};
+use crate::fs::file::{DirContext, File, FileOps, RwFlags};
+use crate::fs::inode::{
+    AsAny, DevId, Found, Inode, InodeAttr, InodeData, InodeMode, InodeOps, InodeRef, TimeUpdate,
+    Timespec, generic_fillattr, generic_update_time, setattr_copy_times,
+};
+use crate::fs::iov_iter::{IovDest, IovSource};
+use crate::fs::pageio::buffer::{self, BufferHead, MappingMetadataBhs};
+use crate::fs::pageio::fs_writeback::{SyncMode, WritebackControl, mark_inode_dirty};
+use crate::fs::pageio::mpage;
+use crate::fs::superblock::{
+    FileSystemType, FsContext, FsInfo, FsNext, FsSupers, SbLocked, StatFs, SuperBlock,
+    SuperBlockData, SuperOps, get_tree_bdev, kill_block_super, register_filesystem,
+    unregister_filesystem,
+};
+use crate::mm::filemap::{self, AddressSpace, Aops};
+use crate::sync::spin::Mutex as SpinMutex;
+use crate::util::error::KernelError;
+use crate::util::kalloc::{try_arc, try_box};
+use crate::util::list::WeakList;
+
+use super::fs_abi::{
+    HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_TIME_ATIME, HK_TIME_MTIME_CTIME, HkBh, HkDentry, HkDirCtx,
+    HkFile, HkFound, HkFsOps, HkInode, HkInodeAttr, HkSb, HkStatFs, HkTimespec,
+};
+use super::fs_dio;
+use super::loader::{Module, ModuleRef, current_loading_module, try_module_get};
+
+fn errno_to_result(rc: i32) -> Result<(), KernelError> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(KernelError::from_errno(rc.unsigned_abs() as i32).unwrap_or(KernelError::Io))
+    }
+}
+
+fn ts_to_hk(ts: Timespec) -> HkTimespec {
+    HkTimespec {
+        sec: ts.sec,
+        nsec: i64::from(ts.nsec),
+    }
+}
+
+fn hk_to_ts(ts: HkTimespec) -> Timespec {
+    Timespec {
+        sec: ts.sec,
+        nsec: ts.nsec.clamp(0, 999_999_999) as u32,
+    }
+}
+
+/// Convert an owned `*mut HkInode` returned by a module callback back to `InodeRef`.
+///
+/// # Safety
+/// `ptr` must be a non-null pointer originally produced by `InodeRef::into_raw` in
+/// `hk_inode_new`/`hk_inode_ref`/`hk_icache_*`, transferring ownership here.
+pub(crate) unsafe fn inode_from_raw(ptr: *mut HkInode) -> InodeRef {
+    // SAFETY: caller contract.
+    unsafe { InodeRef::from_raw(ptr.cast::<Inode>()) }
+}
+
+/// Transfer ownership of an `InodeRef` to a module as `*mut HkInode`.
+pub(crate) fn inode_into_raw(inode: InodeRef) -> *mut HkInode {
+    InodeRef::into_raw(inode).cast_mut().cast::<HkInode>()
+}
+
+/// Per-superblock wrapper holding the module's opaque `s_fs_info` pointer, its
+/// drop callback, and the `ModuleRef` pinning the `.ko` module until unmount!
+pub(crate) struct ModuleSbData {
+    pub(crate) fs: &'static ModuleFs,
+    pub(crate) sb: Weak<SuperBlock>,
+    data: SpinMutex<(*mut c_void, Option<extern "C" fn(*mut c_void)>)>,
+    /// Pins the owning `.ko` module so `delete_module` returns `EWOULDBLOCK`
+    /// while any superblock of this filesystem is mounted.
+    _mod_ref: Option<ModuleRef>,
+}
+
+// SAFETY: module filesystem data pointer is shared across threads under the
+// module's own synchronization (exact same contract as `SuperBlockData`).
+unsafe impl Send for ModuleSbData {}
+// SAFETY: see above.
+unsafe impl Sync for ModuleSbData {}
+
+impl AsAny for ModuleSbData {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+impl SuperBlockData for ModuleSbData {}
+
+impl ModuleSbData {
+    pub(crate) fn set_data(&self, ptr: *mut c_void, drop_fn: Option<extern "C" fn(*mut c_void)>) {
+        let mut g = self.data.lock();
+        *g = (ptr, drop_fn);
+    }
+
+    pub(crate) fn get_data(&self) -> *mut c_void {
+        self.data.lock().0
+    }
+}
+
+impl Drop for ModuleSbData {
+    fn drop(&mut self) {
+        let (ptr, drop_fn) = *self.data.get_mut();
+        if !ptr.is_null()
+            && let Some(f) = drop_fn
+        {
+            f(ptr);
+        }
+    }
+}
+
+/// Per-inode private data wrapper holding a module's opaque pointer + drop fn.
+pub(crate) struct ModuleInodeData {
+    ptr: *mut c_void,
+    drop_fn: Option<extern "C" fn(*mut c_void)>,
+}
+
+// SAFETY: module private inode data follows the kernel's `InodeData` thread-safety rules.
+unsafe impl Send for ModuleInodeData {}
+// SAFETY: see above.
+unsafe impl Sync for ModuleInodeData {}
+
+impl AsAny for ModuleInodeData {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+impl InodeData for ModuleInodeData {}
+
+impl ModuleInodeData {
+    pub(crate) fn new(ptr: *mut c_void, drop_fn: Option<extern "C" fn(*mut c_void)>) -> Self {
+        Self { ptr, drop_fn }
+    }
+
+    pub(crate) fn set(&mut self, ptr: *mut c_void, drop_fn: Option<extern "C" fn(*mut c_void)>) {
+        self.ptr = ptr;
+        self.drop_fn = drop_fn;
+    }
+
+    pub(crate) fn ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+}
+
+impl Drop for ModuleInodeData {
+    fn drop(&mut self) {
+        if !self.ptr.is_null()
+            && let Some(f) = self.drop_fn
+        {
+            f(self.ptr);
+        }
+    }
+}
+
+/// Per-inode RCU-freed data carrying `MappingMetadataBhs` for dirty metadata
+/// buffer tracking (`fsync` / `evict_inode`), freed a grace period after eviction.
+pub(crate) struct ModuleInodeRcu {
+    pub(crate) mmb: MappingMetadataBhs,
+}
+
+impl AsAny for ModuleInodeRcu {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+impl InodeData for ModuleInodeRcu {}
+
+impl Drop for ModuleInodeRcu {
+    fn drop(&mut self) {
+        // SAFETY: dropped only from `Inode`'s RCU callback a grace period after
+        // eviction invalidated the metadata buffer list.
+        unsafe { self.mmb.rcu_passed() };
+    }
+}
+
+/// Run `f` on `inode`'s `MappingMetadataBhs` (returns `EIO` if not created with `has_mmb`).
+pub(crate) fn with_inode_mmb<R>(
+    inode: &Inode,
+    f: impl FnOnce(&MappingMetadataBhs) -> R,
+) -> Result<R, KernelError> {
+    let r = inode
+        .private_rcu()
+        .and_then(|p| p.as_any().downcast_ref::<ModuleInodeRcu>())
+        .ok_or(KernelError::Io)?;
+    Ok(f(&r.mmb))
+}
+
+/// Extract `&ModuleSbData` from a superblock.
+pub(crate) fn mod_sb_data(sb: &SuperBlock) -> Option<&ModuleSbData> {
+    // SAFETY: `ModuleFs::put_super` releases `s_fs_info` only via `kill_fs_info_rcu`,
+    // and callers hold an active reference on `sb`, a live inode of `sb`, or `put_super`.
+    unsafe { sb.fs_info_ref::<ModuleSbData>() }
+}
+
+/// Extract `&'static ModuleFs` from a superblock.
+fn fs_of_sb(sb: &SuperBlock) -> Option<&'static ModuleFs> {
+    mod_sb_data(sb).map(|d| d.fs)
+}
+
+/// Extract `&'static ModuleFs` from an inode.
+fn fs_of_inode(inode: &Inode) -> Option<&'static ModuleFs> {
+    let sb = inode.superblock()?;
+    fs_of_sb(sb)
+}
+
+/// Registry of active `ModuleFs` instances (matched by `FileSystemType` pointer in `mount`).
+static MOD_FS_LIST: SpinMutex<Vec<&'static ModuleFs>> = SpinMutex::new(Vec::new());
+
+/// Static kernel adapter for one registered `.ko` filesystem.
+pub(crate) struct ModuleFs {
+    pub(crate) ops: HkFsOps,
+    owner: Option<Arc<Module>>,
+    fs_type: spin::Once<&'static FileSystemType>,
+    has_d_ops: bool,
+}
+
+// SAFETY: `HkFsOps` contains immutable static code pointers inside a pinned `.ko`
+// module that cannot unload while registered or mounted.
+unsafe impl Send for ModuleFs {}
+// SAFETY: see above.
+unsafe impl Sync for ModuleFs {}
+
+/// Shared static `DentryOps` dispatching through `dentry.superblock()` -> `ModuleFs`.
+static MOD_DENTRY_OPS: DentryOps = DentryOps {
+    d_hash: Some(mod_d_hash),
+    d_compare: Some(mod_d_compare),
+    d_revalidate: Some(mod_d_revalidate),
+    ..DentryOps::NONE
+};
+
+fn mod_d_hash(parent: &Dentry, name: &[u8]) -> u64 {
+    if let Some(sb) = parent.superblock()
+        && let Some(fs) = fs_of_sb(&sb)
+        && let Some(f) = fs.ops.d_ops.d_hash
+    {
+        return f(
+            core::ptr::from_ref(parent).cast::<HkDentry>(),
+            name.as_ptr(),
+            name.len(),
+        );
+    }
+    crate::fs::name::name_hash(name)
+}
+
+fn mod_d_compare(dentry: &Dentry, stored: &[u8], name: &[u8]) -> bool {
+    if let Some(sb) = dentry.superblock()
+        && let Some(fs) = fs_of_sb(&sb)
+        && let Some(f) = fs.ops.d_ops.d_compare
+    {
+        return f(
+            core::ptr::from_ref(dentry).cast::<HkDentry>(),
+            stored.as_ptr(),
+            stored.len(),
+            name.as_ptr(),
+            name.len(),
+        );
+    }
+    stored == name
+}
+
+fn mod_d_revalidate(
+    dir: &Inode,
+    dentry: &Dentry,
+    inode: Option<&Inode>,
+    flags: LookupBits,
+) -> Result<bool, KernelError> {
+    if let Some(fs) = fs_of_inode(dir)
+        && let Some(f) = fs.ops.d_ops.d_revalidate
+    {
+        let i_ptr = inode.map_or(core::ptr::null(), |i| {
+            core::ptr::from_ref(i).cast::<HkInode>()
+        });
+        let rc = f(
+            core::ptr::from_ref(dir).cast::<HkInode>(),
+            core::ptr::from_ref(dentry).cast::<HkDentry>(),
+            i_ptr,
+            flags.bits(),
+        );
+        if rc < 0 {
+            return Err(KernelError::from_errno(-rc).unwrap_or(KernelError::Io));
+        }
+        return Ok(rc != 0);
+    }
+    Ok(true)
+}
+
+impl ModuleFs {
+    pub(crate) fn i_ops(&'static self) -> &'static dyn InodeOps {
+        self
+    }
+
+    pub(crate) fn aops(&'static self) -> &'static dyn Aops {
+        self
+    }
+
+    pub(crate) fn call_get_block(
+        &self,
+        inode: &Inode,
+        iblock: u64,
+        bh: &BufferHead,
+        create: bool,
+    ) -> Result<(), KernelError> {
+        let Some(f) = self.ops.get_block else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let rc = f(
+            core::ptr::from_ref(inode).cast::<HkInode>(),
+            iblock,
+            core::ptr::from_ref(bh).cast::<HkBh>(),
+            create,
+        );
+        errno_to_result(rc)
+    }
+
+    pub(crate) fn mmu_private_atomic<'a>(&self, inode: &'a Inode) -> Option<&'a AtomicU64> {
+        let f = self.ops.mmu_private_ptr?;
+        let p = f(core::ptr::from_ref(inode).cast::<HkInode>());
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: module guarantees the returned `AtomicU64` lives inside `inode`'s
+            // private data for as long as `inode` is borrowed.
+            Some(unsafe { &*p })
+        }
+    }
+
+    pub(crate) fn call_write_failed(&self, inode: &Inode, to: u64) {
+        if let Some(f) = self.ops.write_failed {
+            f(core::ptr::from_ref(inode).cast::<HkInode>(), to);
+        }
+    }
+
+    pub(crate) fn call_post_write(
+        &self,
+        inode: &Inode,
+        start: u64,
+        end: u64,
+        is_dio: bool,
+    ) -> Result<(), KernelError> {
+        if let Some(f) = self.ops.post_write {
+            return errno_to_result(f(
+                core::ptr::from_ref(inode).cast::<HkInode>(),
+                start,
+                end,
+                is_dio,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn buffered_write(
+        &self,
+        inode: &InodeRef,
+        from: &mut IovSource<'_>,
+        pos: u64,
+    ) -> Result<usize, KernelError> {
+        if from.is_empty() {
+            return Ok(0);
+        }
+        let max_sz = if self.ops.max_file_size != 0 {
+            self.ops.max_file_size
+        } else {
+            i64::MAX as u64
+        };
+        if pos.saturating_add(from.len() as u64) > max_sz {
+            return Err(KernelError::FileTooLarge);
+        }
+        let n = filemap::write_iter(inode, from, pos)?;
+        crate::mm::writeback::balance_dirty_pages(inode);
+        Ok(n)
+    }
+}
+
+/// Static trampoline `GetBlock` for `buffer::*` / `mpage::*` functions.
+pub(crate) fn mod_get_block_trampoline(
+    inode: &Inode,
+    iblock: u64,
+    bh: &BufferHead,
+    create: bool,
+) -> Result<(), KernelError> {
+    let fs = fs_of_inode(inode).ok_or(KernelError::Io)?;
+    fs.call_get_block(inode, iblock, bh, create)
+}
+
+fn mod_get_block_bmap_trampoline(
+    inode: &Inode,
+    iblock: u64,
+    bh: &BufferHead,
+    create: bool,
+) -> Result<(), KernelError> {
+    let fs = fs_of_inode(inode).ok_or(KernelError::Io)?;
+    if let Some(f) = fs.ops.get_block_bmap {
+        let rc = f(
+            core::ptr::from_ref(inode).cast::<HkInode>(),
+            iblock,
+            core::ptr::from_ref(bh).cast::<HkBh>(),
+        );
+        return errno_to_result(rc);
+    }
+    fs.call_get_block(inode, iblock, bh, create)
+}
+
+// ============================================================================
+// Aops (page cache via buffer heads & mpage)
+// ============================================================================
+
+impl Aops for ModuleFs {
+    fn dirty_folio(&self, m: &AddressSpace, phys: u64) {
+        buffer::block_dirty_folio(m, phys);
+    }
+
+    fn read_folio(&self, inode: &Inode, phys: u64, _index: u64) -> Result<(), KernelError> {
+        mpage::mpage_read_folio(inode, phys, mod_get_block_trampoline);
+        Ok(())
+    }
+
+    fn writepage(&self, inode: &Inode, phys: u64, _index: u64) -> Result<(), KernelError> {
+        mpage::mpage_write_folio(inode, phys, mod_get_block_trampoline)
+    }
+
+    fn write_begin(&self, inode: &Inode, pos: u64, len: usize) -> Result<u64, KernelError> {
+        if let Some(pre) = self.ops.pre_write {
+            errno_to_result(pre(core::ptr::from_ref(inode).cast::<HkInode>(), pos, len))?;
+        }
+        let r = if self.ops.use_cont_write != 0
+            && let Some(mmu) = self.mmu_private_atomic(inode)
+        {
+            buffer::cont_write_begin(inode, pos, len, mod_get_block_trampoline, mmu)
+        } else {
+            buffer::block_write_begin(inode, pos, len, mod_get_block_trampoline)
+        };
+        if r.is_err() {
+            self.call_write_failed(inode, pos + len as u64);
+        }
+        r
+    }
+
+    fn write_end(&self, inode: &Inode, pos: u64, len: usize, copied: usize, phys: u64) -> usize {
+        let written = buffer::generic_write_end(inode, pos, len, copied, phys);
+        if written < len {
+            self.call_write_failed(inode, pos + len as u64);
+        }
+        if written > 0 {
+            let _ = self.call_post_write(inode, pos, pos + written as u64, false);
+        }
+        written
+    }
+
+    fn invalidate_folio(&self, m: &AddressSpace, phys: u64, offset: usize, length: usize) {
+        buffer::block_invalidate_folio(m, phys, offset, length);
+    }
+
+    fn release_folio(&self, m: &AddressSpace, phys: u64) -> bool {
+        buffer::try_to_free_buffers(Some(m), phys)
+    }
+
+    fn bmap(&self, inode: &Inode, block: u64) -> Result<u64, KernelError> {
+        Ok(buffer::generic_block_bmap(
+            inode,
+            block,
+            mod_get_block_bmap_trampoline,
+        ))
+    }
+}
+
+// ============================================================================
+// ExportOps
+// ============================================================================
+
+impl ExportOps for ModuleFs {
+    fn encode_fh(&self, inode: &InodeRef, fh: &mut [u32]) -> Encoded {
+        let Some(f) = self.ops.export_ops.encode_fh else {
+            return Err(0);
+        };
+        let rc = f(
+            core::ptr::from_ref(&**inode).cast::<HkInode>(),
+            fh.as_mut_ptr(),
+            fh.len(),
+        );
+        if rc < 0 {
+            Err((-rc) as usize)
+        } else {
+            let ty = ((rc >> 16) & 0xff) as u8;
+            let words = (rc & 0xffff) as usize;
+            Ok((ty, words))
+        }
+    }
+
+    fn fh_to_dentry(
+        &self,
+        sb: &Arc<SuperBlock>,
+        fh: &[u32],
+        ty: i32,
+    ) -> Result<Option<DentryRef>, KernelError> {
+        let Some(f) = self.ops.export_ops.fh_to_inode else {
+            return Ok(None);
+        };
+        let mut err = 0i32;
+        let ptr = f(
+            core::ptr::from_ref(&**sb).cast::<HkSb>(),
+            fh.as_ptr(),
+            fh.len(),
+            ty,
+            &raw mut err,
+        );
+        if err < 0 {
+            return Err(KernelError::from_errno(-err).unwrap_or(KernelError::Io));
+        }
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: `fh_to_inode` returns an owned `*mut HkInode` from `hk_inode_ref`/`hk_icache_*`.
+        let inode = unsafe { inode_from_raw(ptr) };
+        Ok(d_find_alias_by(&inode, |_| true))
+    }
+}
+
+// ============================================================================
+// SuperOps
+// ============================================================================
+
+impl SuperOps for ModuleFs {
+    fn alloc_inode(
+        &self,
+        sb: &Arc<SuperBlock>,
+        mode: InodeMode,
+        i_op: &'static dyn InodeOps,
+    ) -> Result<InodeRef, KernelError> {
+        Inode::alloc(Inode::new(
+            sb.alloc_ino(),
+            mode,
+            0,
+            0,
+            0,
+            Timespec::ZERO,
+            Some(sb),
+            i_op,
+        ))
+    }
+
+    fn write_inode(&self, inode: &Inode, wbc: &WritebackControl) -> Result<(), KernelError> {
+        let Some(f) = self.ops.write_inode else {
+            return Ok(());
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(inode).cast::<HkInode>(),
+            wbc.sync_mode == SyncMode::All,
+        ))
+    }
+
+    fn sync_inode_metadata(
+        &self,
+        inode: &Inode,
+        wbc: &WritebackControl,
+    ) -> Result<(), KernelError> {
+        let Some(f) = self.ops.sync_inode_metadata else {
+            return Ok(());
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(inode).cast::<HkInode>(),
+            wbc.sync_mode == SyncMode::All,
+        ))
+    }
+
+    fn put_super(&self, sb: &SuperBlock) {
+        if let Some(f) = self.ops.put_super {
+            f(core::ptr::from_ref(sb).cast::<HkSb>());
+        }
+        sb.kill_fs_info_rcu();
+    }
+
+    fn sync_fs(&self, sb: &SuperBlock, wait: bool) -> Result<(), KernelError> {
+        let Some(f) = self.ops.sync_fs else {
+            return Ok(());
+        };
+        errno_to_result(f(core::ptr::from_ref(sb).cast::<HkSb>(), wait))
+    }
+
+    fn statfs(&self, sb: &SuperBlock) -> Result<StatFs, KernelError> {
+        let Some(f) = self.ops.statfs else {
+            return Ok(StatFs::default());
+        };
+        let mut out = HkStatFs::default();
+        errno_to_result(f(core::ptr::from_ref(sb).cast::<HkSb>(), &raw mut out))?;
+        Ok(StatFs {
+            f_type: out.f_type as u64,
+            f_bsize: out.f_bsize,
+            f_blocks: out.f_blocks,
+            f_bfree: out.f_bfree,
+            f_bavail: out.f_bavail,
+            f_files: out.f_files,
+            f_ffree: out.f_ffree,
+            f_namelen: out.f_namelen,
+        })
+    }
+
+    fn remount(&self, sb: &SuperBlock, data: &[u8]) -> Result<(), KernelError> {
+        let Some(f) = self.ops.remount else {
+            return Ok(());
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(sb).cast::<HkSb>(),
+            sb.readonly_or_remounting(),
+            data.as_ptr(),
+            data.len(),
+        ))
+    }
+
+    fn show_options(&self, sb: &SuperBlock, out: &mut Vec<u8>) {
+        extern "C" fn emit_cb(ctx: *mut c_void, ptr: *const u8, len: usize) {
+            if ptr.is_null() || len == 0 {
+                return;
+            }
+            // SAFETY: `ctx` is `&mut Vec<u8>` passed directly below; `ptr..ptr+len` is valid.
+            let out = unsafe { &mut *ctx.cast::<Vec<u8>>() };
+            // SAFETY: caller contract.
+            let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+            let _ = out.try_reserve(slice.len());
+            if out.capacity() - out.len() >= slice.len() {
+                out.extend_from_slice(slice);
+            }
+        }
+        if let Some(f) = self.ops.show_options {
+            f(
+                core::ptr::from_ref(sb).cast::<HkSb>(),
+                emit_cb,
+                core::ptr::from_mut(out).cast::<c_void>(),
+            );
+        }
+    }
+
+    fn export_op(&self) -> Option<&'static dyn ExportOps> {
+        self.ops.export_ops.encode_fh.is_some().then(|| {
+            // SAFETY: `self` is a `&'static ModuleFs` registered in `MOD_FS_LIST`.
+            unsafe { &*core::ptr::from_ref(self) as &'static dyn ExportOps }
+        })
+    }
+}
+
+// ============================================================================
+// InodeOps
+// ============================================================================
+
+impl InodeOps for ModuleFs {
+    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
+        let f = self.lookup_neg(dir, name)?;
+        f.inode.ok_or(KernelError::NotFound)
+    }
+
+    fn lookup_neg(&self, dir: &Inode, name: &[u8]) -> Result<Found, KernelError> {
+        let Some(f) = self.ops.lookup else {
+            return Err(KernelError::NotFound);
+        };
+        let mut out = HkFound {
+            inode: core::ptr::null_mut(),
+            d_time: 0,
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(dir).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+            &raw mut out,
+        ))?;
+        let inode = if out.inode.is_null() {
+            None
+        } else {
+            // SAFETY: `lookup` returns an owned `*mut HkInode`.
+            Some(unsafe { inode_from_raw(out.inode) })
+        };
+        Ok(Found {
+            inode,
+            d_time: out.d_time,
+        })
+    }
+
+    fn create(&self, dir: &Inode, name: &[u8], mode: InodeMode) -> Result<InodeRef, KernelError> {
+        let Some(f) = self.ops.create else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let mut err = 0i32;
+        let ptr = f(
+            core::ptr::from_ref(dir).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+            mode.raw(),
+            &raw mut err,
+        );
+        if ptr.is_null() {
+            return Err(
+                KernelError::from_errno(err.unsigned_abs() as i32).unwrap_or(KernelError::Io)
+            );
+        }
+        // SAFETY: `create` returns an owned `*mut HkInode`.
+        Ok(unsafe { inode_from_raw(ptr) })
+    }
+
+    fn mkdir(&self, dir: &Inode, name: &[u8], mode: InodeMode) -> Result<InodeRef, KernelError> {
+        let Some(f) = self.ops.mkdir else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let mut err = 0i32;
+        let ptr = f(
+            core::ptr::from_ref(dir).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+            mode.raw(),
+            &raw mut err,
+        );
+        if ptr.is_null() {
+            return Err(
+                KernelError::from_errno(err.unsigned_abs() as i32).unwrap_or(KernelError::Io)
+            );
+        }
+        // SAFETY: `mkdir` returns an owned `*mut HkInode`.
+        Ok(unsafe { inode_from_raw(ptr) })
+    }
+
+    fn mknod(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        mode: InodeMode,
+        rdev: DevId,
+    ) -> Result<InodeRef, KernelError> {
+        let Some(f) = self.ops.mknod else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let mut err = 0i32;
+        let ptr = f(
+            core::ptr::from_ref(dir).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+            mode.raw(),
+            rdev.to_user(),
+            &raw mut err,
+        );
+        if ptr.is_null() {
+            return Err(
+                KernelError::from_errno(err.unsigned_abs() as i32).unwrap_or(KernelError::Io)
+            );
+        }
+        // SAFETY: `mknod` returns an owned `*mut HkInode`.
+        Ok(unsafe { inode_from_raw(ptr) })
+    }
+
+    fn symlink(&self, dir: &Inode, name: &[u8], target: &[u8]) -> Result<InodeRef, KernelError> {
+        let Some(f) = self.ops.symlink else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let mut err = 0i32;
+        let ptr = f(
+            core::ptr::from_ref(dir).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+            target.as_ptr(),
+            target.len(),
+            &raw mut err,
+        );
+        if ptr.is_null() {
+            return Err(
+                KernelError::from_errno(err.unsigned_abs() as i32).unwrap_or(KernelError::Io)
+            );
+        }
+        // SAFETY: `symlink` returns an owned `*mut HkInode`.
+        Ok(unsafe { inode_from_raw(ptr) })
+    }
+
+    fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
+        let Some(f) = self.ops.readlink else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let mut buf = crate::util::kmem::try_vec(4096, 0u8)?;
+        let n = f(
+            core::ptr::from_ref(inode).cast::<HkInode>(),
+            buf.as_mut_ptr(),
+            buf.len(),
+        );
+        if n < 0 {
+            return Err(KernelError::from_errno((-n) as i32).unwrap_or(KernelError::Io));
+        }
+        buf.truncate((n as usize).min(buf.len()));
+        Ok(buf)
+    }
+
+    fn link(&self, dir: &Inode, name: &[u8], inode: &InodeRef) -> Result<(), KernelError> {
+        let Some(f) = self.ops.link else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(dir).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+            core::ptr::from_ref(&**inode).cast::<HkInode>(),
+        ))
+    }
+
+    fn unlink(&self, dir: &Inode, name: &[u8], d: &Dentry) -> Result<(), KernelError> {
+        let Some(f) = self.ops.unlink else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(dir).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+            core::ptr::from_ref(d).cast::<HkDentry>(),
+        ))
+    }
+
+    fn rmdir(&self, dir: &Inode, name: &[u8], d: &Dentry) -> Result<(), KernelError> {
+        let Some(f) = self.ops.rmdir else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(dir).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+            core::ptr::from_ref(d).cast::<HkDentry>(),
+        ))
+    }
+
+    fn rename(
+        &self,
+        old_dir: &Inode,
+        old_name: &[u8],
+        new_dir: &InodeRef,
+        new_name: &[u8],
+        flags: u32,
+    ) -> Result<(), KernelError> {
+        let Some(f) = self.ops.rename else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(old_dir).cast::<HkInode>(),
+            old_name.as_ptr(),
+            old_name.len(),
+            core::ptr::from_ref(&**new_dir).cast::<HkInode>(),
+            new_name.as_ptr(),
+            new_name.len(),
+            flags,
+        ))
+    }
+
+    fn truncate(&self, inode: &InodeRef, length: u64) -> Result<(), KernelError> {
+        let Some(f) = self.ops.truncate else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        errno_to_result(f(core::ptr::from_ref(&**inode).cast::<HkInode>(), length))
+    }
+
+    fn fallocate(
+        &self,
+        inode: &InodeRef,
+        mode: i32,
+        offset: u64,
+        len: u64,
+    ) -> Result<(), KernelError> {
+        let Some(f) = self.ops.fallocate else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(&**inode).cast::<HkInode>(),
+            mode,
+            offset,
+            len,
+        ))
+    }
+
+    fn maps_cache(&self) -> bool {
+        self.ops.maps_cache != 0
+    }
+
+    fn update_time(&self, inode: &Inode, what: TimeUpdate, now: Timespec) {
+        if let Some(f) = self.ops.update_time {
+            let w = match what {
+                TimeUpdate::Atime => HK_TIME_ATIME,
+                TimeUpdate::CMtime => HK_TIME_MTIME_CTIME,
+            };
+            f(
+                core::ptr::from_ref(inode).cast::<HkInode>(),
+                w,
+                ts_to_hk(now),
+            );
+        } else {
+            generic_update_time(inode, what, now);
+            mark_inode_dirty(inode);
+        }
+    }
+
+    fn setattr(
+        &self,
+        inode: &Inode,
+        atime: Option<Timespec>,
+        mtime: Option<Timespec>,
+        ctime: Option<Timespec>,
+    ) {
+        if let Some(f) = self.ops.setattr {
+            f(
+                core::ptr::from_ref(inode).cast::<HkInode>(),
+                atime.is_some(),
+                atime.map_or_else(HkTimespec::default, ts_to_hk),
+                mtime.is_some(),
+                mtime.map_or_else(HkTimespec::default, ts_to_hk),
+                ctime.is_some(),
+                ctime.map_or_else(HkTimespec::default, ts_to_hk),
+            );
+        } else {
+            setattr_copy_times(inode, atime, mtime, ctime);
+            mark_inode_dirty(inode);
+        }
+    }
+
+    fn chmod_ok(&self, inode: &Inode, perm: u16) -> Result<(), KernelError> {
+        if let Some(f) = self.ops.chmod_ok {
+            errno_to_result(f(core::ptr::from_ref(inode).cast::<HkInode>(), perm))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn chown_ok(&self, inode: &Inode) -> Result<(), KernelError> {
+        if let Some(f) = self.ops.chown_ok {
+            errno_to_result(f(core::ptr::from_ref(inode).cast::<HkInode>()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn getattr(&self, inode: &Inode) -> InodeAttr {
+        let mut a = generic_fillattr(inode);
+        if let Some(f) = self.ops.getattr {
+            let mut out = HkInodeAttr::default();
+            f(core::ptr::from_ref(inode).cast::<HkInode>(), &raw mut out);
+            if out.valid_mask & HK_ATTR_BLOCKS != 0 {
+                a.blocks = out.blocks;
+            }
+            if out.valid_mask & HK_ATTR_BLKSIZE != 0 {
+                a.blksize = out.blksize;
+            }
+        }
+        a
+    }
+
+    fn evict_inode(&self, inode: &Inode) {
+        if let Some(f) = self.ops.evict_inode {
+            f(core::ptr::from_ref(inode).cast::<HkInode>());
+        }
+        let _ = with_inode_mmb(inode, buffer::mmb_invalidate);
+    }
+
+    fn getxattr(&self, inode: &Inode, name: &[u8], value: &mut [u8]) -> Result<usize, KernelError> {
+        let Some(f) = self.ops.getxattr else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let n = f(
+            core::ptr::from_ref(inode).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+            value.as_mut_ptr(),
+            value.len(),
+        );
+        if n < 0 {
+            Err(KernelError::from_errno((-n) as i32).unwrap_or(KernelError::Io))
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    fn setxattr(
+        &self,
+        inode: &Inode,
+        name: &[u8],
+        value: &[u8],
+        flags: u32,
+    ) -> Result<(), KernelError> {
+        let Some(f) = self.ops.setxattr else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(inode).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+            value.as_ptr(),
+            value.len(),
+            flags,
+        ))
+    }
+
+    fn listxattr(&self, inode: &Inode, list: &mut [u8]) -> Result<usize, KernelError> {
+        let Some(f) = self.ops.listxattr else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let n = f(
+            core::ptr::from_ref(inode).cast::<HkInode>(),
+            list.as_mut_ptr(),
+            list.len(),
+        );
+        if n < 0 {
+            Err(KernelError::from_errno((-n) as i32).unwrap_or(KernelError::Io))
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    fn removexattr(&self, inode: &Inode, name: &[u8]) -> Result<(), KernelError> {
+        let Some(f) = self.ops.removexattr else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(inode).cast::<HkInode>(),
+            name.as_ptr(),
+            name.len(),
+        ))
+    }
+}
+
+// ============================================================================
+// FileOps
+// ============================================================================
+
+impl FileOps for ModuleFs {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn can_poll(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_odirect(&self, file: &File) -> bool {
+        self.ops.can_odirect != 0 && file.get_inode().is_some_and(|i| i.mode().is_file())
+    }
+
+    fn can_async_dio(&self, file: &File) -> bool {
+        self.can_odirect(file)
+    }
+
+    fn dio_submit(
+        &self,
+        file: &File,
+        io: Arc<dyn crate::block::dio::AsyncIo>,
+        pos: u64,
+        write: bool,
+        flags: RwFlags,
+    ) -> Result<Option<usize>, KernelError> {
+        fs_dio::submit(self, file, io, pos, write, flags)
+    }
+
+    fn mmap(&self, file: &File, _shared: bool) -> Result<(), KernelError> {
+        match file.get_inode() {
+            Some(i) if i.mode().is_dir() => Err(KernelError::NoDevice),
+            _ => Ok(()),
+        }
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        flags: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if flags.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+        let pos = at.unwrap_or_else(|| file.get_pos());
+        let n = if self.ops.can_odirect != 0
+            && flags.contains(RwFlags::DIRECT)
+            && to.pinnable()
+            && inode.mode().is_file()
+        {
+            fs_dio::read(self, &inode, to, pos)?
+        } else {
+            filemap::read_iter(&inode, to, pos)?
+        };
+        if at.is_none() {
+            file.advance_pos(n as u64);
+        }
+        Ok(n)
+    }
+
+    fn write_iter(
+        &self,
+        file: &File,
+        from: &mut IovSource<'_>,
+        at: Option<u64>,
+        flags: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if flags.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+        let pos = at.unwrap_or_else(|| file.get_pos());
+        let n = if self.ops.can_odirect != 0
+            && flags.contains(RwFlags::DIRECT)
+            && from.pinnable()
+            && !from.is_empty()
+        {
+            fs_dio::write(self, &inode, from, pos)?
+        } else {
+            self.buffered_write(&inode, from, pos)?
+        };
+        if at.is_none() {
+            file.advance_pos(n as u64);
+        }
+        Ok(n)
+    }
+
+    fn fsync(&self, file: &File, start: u64, end: u64, datasync: bool) -> Result<(), KernelError> {
+        if let Some(f) = self.ops.fsync {
+            return errno_to_result(f(
+                core::ptr::from_ref(file).cast::<HkFile>(),
+                start,
+                end,
+                datasync,
+            ));
+        }
+        crate::fs::libfs::simple_fsync_noflush(file, start, end, datasync)?;
+        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+        if let Some(sb) = inode.superblock()
+            && let Some(bdev) = sb.bdev()
+        {
+            crate::block::blkdev::blkdev_issue_flush(bdev)?;
+        }
+        Ok(())
+    }
+
+    fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
+        let Some(f) = self.ops.readdir else {
+            return Err(KernelError::NotDirectory);
+        };
+        errno_to_result(f(
+            core::ptr::from_ref(file).cast::<HkFile>(),
+            core::ptr::from_mut(ctx).cast::<HkDirCtx>(),
+        ))
+    }
+}
+
+// ============================================================================
+// Registration & mount trampoline
+// ============================================================================
+
+fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
+    let fs: &'static ModuleFs = {
+        let list = MOD_FS_LIST.lock();
+        list.iter()
+            .copied()
+            .find(|m| {
+                m.fs_type
+                    .get()
+                    .is_some_and(|t| core::ptr::eq(*t, fc.fs_type))
+            })
+            .ok_or(KernelError::NoDevice)?
+    };
+    let mod_ref = match &fs.owner {
+        Some(m) => Some(try_module_get(m).ok_or(KernelError::NoDevice)?),
+        None => None,
+    };
+    let mut mod_ref_opt = mod_ref;
+    get_tree_bdev(fc, fs, |sb| {
+        if fs.has_d_ops {
+            sb.set_d_op(&MOD_DENTRY_OPS);
+        }
+        let sb_data = try_arc(ModuleSbData {
+            fs,
+            sb: Arc::downgrade(sb),
+            data: SpinMutex::new((core::ptr::null_mut(), None)),
+            _mod_ref: mod_ref_opt.take(),
+        })?;
+        sb.set_fs_info(FsInfo::new(sb_data)?);
+        let rc = (fs.ops.fill_super)(
+            core::ptr::from_ref(&**sb).cast::<HkSb>(),
+            fc.data.as_ptr(),
+            fc.data.len(),
+        );
+        if rc != 0 {
+            sb.kill_fs_info_rcu();
+            return errno_to_result(rc);
+        }
+        Ok(())
+    })
+}
+
+/// Register a module filesystem and return an opaque handle for `unregister`.
+pub(crate) fn register_mod_fs(ops: HkFsOps) -> Result<*mut ModuleFs, KernelError> {
+    if ops.name.is_null() {
+        return Err(KernelError::InvalidArgument);
+    }
+    // SAFETY: `ops.name` is a NUL-terminated C string inside the module's static memory.
+    let name_str = unsafe { core::ffi::CStr::from_ptr(ops.name.cast()) }
+        .to_str()
+        .map_err(|_| KernelError::InvalidArgument)?;
+    let leaked_name: &'static str = Box::leak(String::from(name_str).into_boxed_str());
+
+    let has_d_ops = ops.d_ops.d_hash.is_some()
+        || ops.d_ops.d_compare.is_some()
+        || ops.d_ops.d_revalidate.is_some();
+
+    let owner = current_loading_module();
+    let mfs_ref: &'static ModuleFs = Box::leak(try_box(ModuleFs {
+        ops,
+        owner,
+        fs_type: spin::Once::new(),
+        has_d_ops,
+    })?);
+    let fs_type: &'static FileSystemType = Box::leak(try_box(FileSystemType {
+        name: leaked_name,
+        fs_flags: ops.fs_flags,
+        mount: mod_fs_mount,
+        kill_sb: kill_block_super,
+        file_ops: mfs_ref,
+        next: FsNext::new(None),
+        fs_supers: FsSupers::new(WeakList::new()),
+    })?);
+    mfs_ref.fs_type.call_once(|| fs_type);
+
+    let ptr = core::ptr::from_ref(mfs_ref).cast_mut();
+    crate::util::kmem::grow_locked(
+        || MOD_FS_LIST.lock(),
+        |g| &mut **g,
+        |mut list| {
+            list.push(mfs_ref);
+        },
+    )?;
+
+    if let Err(e) = register_filesystem(fs_type) {
+        let mut list = MOD_FS_LIST.lock();
+        if let Some(pos) = list.iter().position(|p| core::ptr::eq(*p, mfs_ref)) {
+            list.remove(pos);
+        }
+        return Err(e);
+    }
+    Ok(ptr)
+}
+
+/// Unregister a module filesystem previously registered via `register_mod_fs`.
+///
+/// # Safety
+/// `handle` must have been returned by `register_mod_fs` and no superblocks of
+/// this filesystem may remain active (enforced by module refcount).
+pub(crate) unsafe fn unregister_mod_fs(handle: *mut ModuleFs) -> Result<(), KernelError> {
+    if handle.is_null() {
+        return Err(KernelError::InvalidArgument);
+    }
+    // SAFETY: `handle` came from `register_mod_fs`.
+    let mfs = unsafe { &*handle };
+    let fs_type = mfs.fs_type.get().copied();
+    if let Some(ft) = fs_type {
+        unregister_filesystem(ft)?;
+    }
+    {
+        let mut list = MOD_FS_LIST.lock();
+        if let Some(pos) = list.iter().position(|p| core::ptr::eq(*p, handle)) {
+            list.remove(pos);
+        }
+    }
+    // Wait one RCU grace period so any concurrent lockless reader has finished
+    // before reclaiming `FileSystemType` and `ModuleFs`.
+    crate::sync::rcu::synchronize();
+    if let Some(ft) = fs_type {
+        let name_ptr = core::ptr::from_ref::<str>(ft.name).cast_mut();
+        // SAFETY: `ft` and `name_ptr` were allocated via `Box::leak` in `register_mod_fs`.
+        unsafe {
+            drop(Box::from_raw(core::ptr::from_ref(ft).cast_mut()));
+            drop(Box::from_raw(name_ptr));
+        }
+    }
+    // SAFETY: `handle` was allocated via `Box::leak` in `register_mod_fs`.
+    unsafe { drop(Box::from_raw(handle)) };
+    Ok(())
+}
+
+pub(crate) fn hk_ts_from(ts: HkTimespec) -> Timespec {
+    hk_to_ts(ts)
+}

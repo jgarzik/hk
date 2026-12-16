@@ -170,6 +170,7 @@ run-debug: iso-debug disk-image
 
 test:
 	cargo test -p hk-kernel
+	cargo test --manifest-path modules/Cargo.toml --lib
 
 # Host unit tests built for arm64 (on an x86-64 host they run under
 # qemu-user: packages qemu-user, qemu-user-binfmt, libc6-dev-arm64-cross)

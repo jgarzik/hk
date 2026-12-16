@@ -162,7 +162,7 @@ fn d_hash(key: u64) -> &'static Bucket {
 pub struct DentryOps {
     /// The name's hash (Linux d_hash): names `d_compare` matches hash
     /// alike
-    pub d_hash: Option<fn(&[u8]) -> u64>,
+    pub d_hash: Option<fn(&Dentry, &[u8]) -> u64>,
     /// The cached child named `stored` is the child `name` (Linux
     /// d_compare)
     pub d_compare: Option<CompareFn>,
@@ -253,7 +253,7 @@ impl DentryOps {
 /// full_name_hash, or d_hash where the filesystem has one)
 fn name_hash_in(parent: &Dentry, name: &[u8]) -> u64 {
     match parent.d_op.and_then(|o| o.d_hash) {
-        Some(h) => h(name),
+        Some(h) => h(parent, name),
         None => super::name::name_hash(name),
     }
 }
@@ -263,7 +263,7 @@ fn name_hash_in(parent: &Dentry, name: &[u8]) -> u64 {
 /// bucket (Linux d_add's __d_rehash, d_sib)
 fn hash_in(parent: &Dentry, p: &mut DentryInner, d: &DentryRef, name: &DName) {
     let h = match parent.d_op.and_then(|o| o.d_hash) {
-        Some(h) => h(name),
+        Some(h) => h(parent, name),
         None => name.hash(),
     };
     let key = d_key(parent, h);

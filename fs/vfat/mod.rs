@@ -704,7 +704,7 @@ fn striptail(name: &[u8]) -> &[u8] {
 
 /// Hash of a name, case folded, trailing dots dropped (Linux
 /// vfat_hashi; hk folds ASCII, as its lookups match)
-fn vfat_hashi(name: &[u8]) -> u64 {
+fn vfat_hashi(_: &crate::fs::Dentry, name: &[u8]) -> u64 {
     crate::fs::name::name_hash_nocase(striptail(name))
 }
 

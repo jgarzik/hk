@@ -8,11 +8,47 @@
 //! - `define_module!` (emits `.gnu.linkonce.this_module` and `.modinfo`)
 //! - `export_symbol!` (emits `__ksymtab` entries for inter-module exports)
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
+pub mod abi;
+pub mod blk;
+pub mod err;
+pub mod fs;
+pub mod sync;
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::CStr;
 use core::fmt::{self, Write};
+
+/// Fallible `Box::new` returning `Err(ENOMEM)` instead of aborting on OOM.
+pub fn try_box<T>(val: T) -> err::ModResult<Box<T>> {
+    let mut v: Vec<T> = Vec::new();
+    v.try_reserve_exact(1).map_err(|_| err::ENOMEM)?;
+    v.push(val);
+    let b = v.into_boxed_slice();
+    // SAFETY: `b` has length 1 and identical layout to `Box<T>`.
+    Ok(unsafe { Box::from_raw(Box::into_raw(b).cast::<T>()) })
+}
+
+/// Fallible `vec![val; n]` returning `Err(ENOMEM)`.
+pub fn try_vec<T: Clone>(n: usize, val: T) -> err::ModResult<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| err::ENOMEM)?;
+    v.resize(n, val);
+    Ok(v)
+}
+
+/// Fallible `slice.to_vec()` returning `Err(ENOMEM)`.
+pub fn try_to_vec<T: Clone>(s: &[T]) -> err::ModResult<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(s.len()).map_err(|_| err::ENOMEM)?;
+    v.extend_from_slice(s);
+    Ok(v)
+}
 
 /// Maximum module name length (must match `hk_kernel::module::MODULE_NAME_LEN`).
 pub const MODULE_NAME_LEN: usize = 56;
@@ -184,9 +220,10 @@ macro_rules! define_module {
             unsafe { $crate::hk_module_panic(buf.as_ptr(), len) }
         }
 
+        #[cfg(not(test))]
         #[unsafe(no_mangle)]
         #[used]
-        #[cfg_attr(not(test), unsafe(link_section = ".gnu.linkonce.this_module"))]
+        #[unsafe(link_section = ".gnu.linkonce.this_module")]
         pub static __this_module: $crate::ThisModule =
             $crate::ThisModule::new($name, Some($init), $exit);
 

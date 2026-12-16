@@ -63,8 +63,8 @@ pub trait SuperOps: Send + Sync {
     /// (Linux ->put_super, from generic_shutdown_super)
     fn put_super(&self, _sb: &SuperBlock) {}
 
-    /// Sync filesystem to backing store (no-op for in-memory fs)
-    fn sync_fs(&self) -> Result<(), KernelError> {
+    /// Flush filesystem metadata/journal (Linux ->sync_fs)
+    fn sync_fs(&self, _sb: &SuperBlock, _wait: bool) -> Result<(), KernelError> {
         Ok(())
     }
 
@@ -1613,6 +1613,29 @@ pub fn register_filesystem(fs_type: &'static FileSystemType) -> Result<(), Kerne
         None => l.head = Some(fs_type),
     }
     Ok(())
+}
+
+/// Unregister a filesystem type (Linux unregister_filesystem): removes it from
+/// `FILE_SYSTEMS`; returns EINVAL if not registered.
+pub fn unregister_filesystem(fs_type: &'static FileSystemType) -> Result<(), KernelError> {
+    let mut l = FILE_SYSTEMS.write();
+    if l.head.is_some_and(|h| core::ptr::eq(h, fs_type)) {
+        l.head = *fs_type.next.access(&l);
+        *fs_type.next.access_mut(&mut l) = None;
+        return Ok(());
+    }
+    let mut cur = l.head;
+    while let Some(c) = cur {
+        let next = *c.next.access(&l);
+        if next.is_some_and(|n| core::ptr::eq(n, fs_type)) {
+            let after = *fs_type.next.access(&l);
+            *c.next.access_mut(&mut l) = after;
+            *fs_type.next.access_mut(&mut l) = None;
+            return Ok(());
+        }
+        cur = next;
+    }
+    Err(KernelError::InvalidArgument)
 }
 
 /// Find a filesystem type by name (Linux get_fs_type)

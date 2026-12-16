@@ -725,7 +725,13 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     Module.sysfs_dir (spin leaf), module::mem FLUSH (sleeping, across
     MODULES_VADDR TLB purge) → module::mem AREA (spin leaf, bitmap only,
     no mapping or flush under it), KTABLES; LOADING (sleeping mutex, tid
-    to currently-initializing module, taken outside MODULE_MUTEX)
+    to currently-initializing module, taken outside MODULE_MUTEX);
+    MOD_FS_LIST (spin leaf, registered module filesystems),
+    ModuleSbData.data (spin leaf, module s_fs_info pointer),
+    ModAio.st (IrqSpinlock leaf, async O_DIRECT completion state in
+    module/fs_dio.rs); exported module locks in
+    module/blk_exports.rs use per-class sleeping mutexes (8 classes) and
+    leaf spinlocks (8 classes) tracked individually by lockdep
 
 epoll, inotify, fanotify (3.11, io/): EPNESTED (sleeping) →
     Eventpoll.mtx (sleeping, the item map; held across epoll_ctl, the
