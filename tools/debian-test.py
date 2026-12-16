@@ -1,4 +1,5 @@
 """Host-side regression tests for the Debian workload harness."""
+import os
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,18 @@ class DiffTest(unittest.TestCase):
                 [sys.executable, TOOLS / "debian-diff.py", "--full", a, b],
                 capture_output=True,
             ).returncode
+
+    def test_builder_cpu(self):
+        # Stop at mmdebstrap without downloading packages or publishing an image.
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / "mmdebstrap"
+            stub.write_text('#!/bin/sh\n[ -z "${QEMU_CPU+x}" ] || exit 1\nexit 42\n')
+            stub.chmod(0o755)
+            for cpu in ("", "max"):
+                env = dict(os.environ, PATH=directory + ":" + os.environ["PATH"],
+                           DEBIAN_CACHE_DIR=directory, TMPDIR=directory, QEMU_CPU=cpu)
+                result = subprocess.run([TOOLS / "debian-root.sh"], env=env, capture_output=True)
+                self.assertEqual(result.returncode, 42, result.stderr)
 
     def test_unknown_rung(self):
         result = subprocess.run(

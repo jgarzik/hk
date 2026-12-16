@@ -424,7 +424,8 @@ Or enable GDB for step-by-step debugging:
 
 `nice make gate` runs `check-debian` and `check-debian-arm` through L5 on
 every commit. Install qemu-user-binfmt for foreign-architecture rootfs
-builds. The builder needs unprivileged user namespaces and subordinate
+builds. The rootfs builder clears `QEMU_CPU` so QEMU system CPU options
+do not affect user emulation. The builder needs unprivileged user namespaces and subordinate
 UID/GID ranges. Use `nice make check-debian DEBIAN_TARGET=l4` for a shorter
 diagnostic run. `DEBIAN_NOCACHE=1` rebuilds the image and bypasses cached
 verdicts. Look under `target/debian/` for serial logs and compatibility

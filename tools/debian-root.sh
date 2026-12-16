@@ -112,6 +112,9 @@ rm -rf "\$1"/var/cache/apt/archives/*.deb "\$1"/var/cache/apt/archives/partial/*
 EOF
 )
 
+    # The system-emulator CPU override also affects qemu-user via binfmt.
+    # Even an empty value breaks the mmdebstrap foreign-architecture probe.
+    unset QEMU_CPU
     nice mmdebstrap \
         --mode=unshare \
         --variant=minbase \
