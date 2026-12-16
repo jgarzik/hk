@@ -32,40 +32,31 @@ SYS_STATE=$(systemctl is-system-running 2>/dev/null || true)
 FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ',' | sed 's/,$//')
 [ -n "$FAILED_UNITS" ] || FAILED_UNITS=none
 
-echo "SD_PID1=$(ps -p 1 -o comm= 2>/dev/null | tr -d ' ')"
-echo "SD_STATE=$SYS_STATE"
-echo "SD_FAILED=$FAILED_UNITS"
+PID1_COMM=$(ps -p 1 -o comm= 2>/dev/null | tr -d ' ')
 
 # Core units
-for u in multi-user.target systemd-journald.service systemd-udevd.service dbus.service systemd-networkd.service; do
-    st=$(systemctl is-active "$u" 2>/dev/null || true)
-    echo "SD_UNIT_${u}=$st"
-done
+U_MULTI=$(systemctl is-active multi-user.target 2>/dev/null || true)
+U_JOURNALD=$(systemctl is-active systemd-journald.service 2>/dev/null || true)
+U_UDEVD=$(systemctl is-active systemd-udevd.service 2>/dev/null || true)
+U_DBUS=$(systemctl is-active dbus.service 2>/dev/null || true)
+U_NETD=$(systemctl is-active systemd-networkd.service 2>/dev/null || true)
 
 # vfat ESP mounted by UUID at /boot/efi
 ESP_FS=$(awk '$2 == "/boot/efi" { print $3; exit }' /proc/mounts 2>/dev/null || true)
 ESP_SENT=$(cat /boot/efi/EFI/hk/sentinel.txt 2>/dev/null | tr -d '\r\n' || true)
-echo "SD_ESP_FS=${ESP_FS:-missing}"
-echo "SD_ESP_SENTINEL=${ESP_SENT:-missing}"
 
 # Block device swap activated by systemd .swap unit
 SWAP_ACTIVE=$(awk 'NR > 1 && $2 == "partition" { print "yes"; exit }' /proc/swaps 2>/dev/null || true)
-echo "SD_SWAP=${SWAP_ACTIVE:-no}"
 
 # autofs4 automount: check automount unit is active, then trigger mount on /mnt/auto
 AUTO_UNIT=$(systemctl is-active mnt-auto.automount 2>/dev/null || true)
-echo "SD_AUTOMOUNT_UNIT=$AUTO_UNIT"
-# Trigger autofs4 by accessing /mnt/auto
 ls /mnt/auto >/dev/null 2>&1 || true
 AUTO_MNT_UNIT=$(systemctl is-active mnt-auto.mount 2>/dev/null || true)
 AUTO_FS=$(awk '$2 == "/mnt/auto" && $3 == "tmpfs" { print $3; exit }' /proc/mounts 2>/dev/null || true)
-echo "SD_AUTOMOUNT_TRIGGERED=${AUTO_MNT_UNIT}:${AUTO_FS:-none}"
 
 # Verify cgroup2 hierarchy populated by systemd
 CG_PID1=$(cat /proc/1/cgroup 2>/dev/null | head -n 1 || true)
 CG_MOUNT=$(awk '$2 == "/sys/fs/cgroup" { print $3; exit }' /proc/mounts 2>/dev/null || true)
-echo "SD_CGROUP_FS=${CG_MOUNT:-missing}"
-echo "SD_CGROUP_PID1=${CG_PID1:-missing}"
 
 # Verify systemd-networkd acquired an IPv4 lease (10.0.2.x) on the ethernet NIC
 NET_OK=no
@@ -78,20 +69,19 @@ while [ $i -lt 30 ]; do
     sleep 0.5 2>/dev/null || sleep 1
     i=$((i + 1))
 done
-echo "SD_NET_DHCP=$NET_OK"
 
 # Verify journald can be queried
 if journalctl -n 1 --no-pager >/dev/null 2>&1; then
-    echo "SD_JOURNAL=ok"
+    SD_JOURNAL=ok
 else
-    echo "SD_JOURNAL=fail"
+    SD_JOURNAL=fail
 fi
 
-# Verify dbus responds via busctl or systemctl show
+# Verify dbus responds via systemctl show
 if systemctl show -p Version --value >/dev/null 2>&1; then
-    echo "SD_DBUS_SYSTEMCTL=ok"
+    SD_DBUS=ok
 else
-    echo "SD_DBUS_SYSTEMCTL=fail"
+    SD_DBUS=fail
 fi
 
 if [ "$SYS_STATE" != "running" ]; then
@@ -103,7 +93,29 @@ if [ "$SYS_STATE" != "running" ]; then
     done
 fi
 
-echo "HK_SYSTEMD_TEST_DONE"
+cat <<EOF
+=== HK_DEB_TEST_BEGIN ===
+SD_PID1=$PID1_COMM
+SD_STATE=$SYS_STATE
+SD_FAILED=$FAILED_UNITS
+SD_UNIT_multi-user.target=$U_MULTI
+SD_UNIT_systemd-journald.service=$U_JOURNALD
+SD_UNIT_systemd-udevd.service=$U_UDEVD
+SD_UNIT_dbus.service=$U_DBUS
+SD_UNIT_systemd-networkd.service=$U_NETD
+SD_ESP_FS=${ESP_FS:-missing}
+SD_ESP_SENTINEL=${ESP_SENT:-missing}
+SD_SWAP=${SWAP_ACTIVE:-no}
+SD_AUTOMOUNT_UNIT=$AUTO_UNIT
+SD_AUTOMOUNT_TRIGGERED=${AUTO_MNT_UNIT}:${AUTO_FS:-none}
+SD_CGROUP_FS=${CG_MOUNT:-missing}
+SD_CGROUP_PID1=${CG_PID1:-missing}
+SD_NET_DHCP=$NET_OK
+SD_JOURNAL=$SD_JOURNAL
+SD_DBUS_SYSTEMCTL=$SD_DBUS
+HK_SYSTEMD_TEST_DONE
+=== HK_DEB_TEST_END ===
+EOF
 
 case "$MODE" in
     probe)

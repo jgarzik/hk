@@ -166,6 +166,7 @@ ConditionKernelCommandLine=hk.deb
 
 [Service]
 Type=simple
+SyslogIdentifier=hk-systemd-test
 StandardOutput=journal+console
 StandardError=journal+console
 ExecStart=/bin/sh -c '\''CMD=$(cat /proc/cmdline); case " $CMD " in *" hk.deb=systemd-probe "*) exec /usr/local/bin/hk-systemd-test probe ;; *" hk.deb=systemd "*) exec /usr/local/bin/hk-systemd-test boot ;; esac; exit 0'\''

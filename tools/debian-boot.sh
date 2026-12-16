@@ -540,8 +540,13 @@ if [ "$KERNEL_KIND" = linux ]; then
         fi
     fi
 else
-    # Boot on hk with trace_event=compat tp_printk
-    HK_CMDLINE="console=$CONSOLE rdinit=/init hk.deb=$MODE $EXTRA_CMDLINE trace_event=compat tp_printk"
+    # Boot on hk; omit tp_printk in mode=systemd so concurrent compat trace
+    # printks from systemd daemons cannot split guest verification lines.
+    if [ "$MODE" = systemd ]; then
+        HK_CMDLINE="console=$CONSOLE rdinit=/init hk.deb=$MODE $EXTRA_CMDLINE"
+    else
+        HK_CMDLINE="console=$CONSOLE rdinit=/init hk.deb=$MODE $EXTRA_CMDLINE trace_event=compat tp_printk"
+    fi
     if [ "$ARCH" = x86_64 ]; then
         HK_KERNEL="$TOP/target/x86_64-unknown-none/release/kernel"
         [ -f "$HK_KERNEL" ] || nice make build

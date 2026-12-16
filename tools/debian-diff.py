@@ -25,15 +25,48 @@ COMPAT_LINE_RE = re.compile(
 KMSG_TS_RE = re.compile(r"^\[\s*\d+\.\d+\]\s+")
 STACK_DEPTH_RE = re.compile(r"^stack: tid \d+ used greatest stack depth:")
 KSELFTEST_RE = re.compile(r"^(?:kselftest:|KSELFTEST:OK$)")
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?=!]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+SYSTEMD_PREFIX_RE = re.compile(
+    r"(?:\[\s*\d+\.\d+\]\s+)?(?:hk-systemd-test|sh)\[\d+\]:\s+"
+)
+
+SYSTEMD_REQUIRED = [
+    "SD_PID1=systemd",
+    "SD_STATE=running",
+    "SD_FAILED=none",
+    "SD_UNIT_multi-user.target=active",
+    "SD_UNIT_systemd-journald.service=active",
+    "SD_UNIT_systemd-udevd.service=active",
+    "SD_UNIT_dbus.service=active",
+    "SD_UNIT_systemd-networkd.service=active",
+    "SD_ESP_FS=vfat",
+    "SD_ESP_SENTINEL=hk-esp-ok",
+    "SD_SWAP=yes",
+    "SD_AUTOMOUNT_UNIT=active",
+    "SD_AUTOMOUNT_TRIGGERED=active:tmpfs",
+    "SD_CGROUP_FS=cgroup2",
+    "SD_CGROUP_PID1=0::/init.scope",
+    "SD_NET_DHCP=yes",
+    "SD_JOURNAL=ok",
+    "SD_DBUS_SYSTEMCTL=ok",
+    "HK_SYSTEMD_TEST_DONE",
+]
 
 
-def extract_block(log_path: Path) -> list[str] | None:
+def extract_block(log_path: Path, systemd: bool = False) -> list[str] | None:
     lines: list[str] = []
     inside = False
     found_end = False
     with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
         for raw in fh:
             line = raw.replace("\r", "").rstrip("\n")
+            tagged = False
+            if systemd:
+                line = ANSI_RE.sub("", line)
+                m = SYSTEMD_PREFIX_RE.search(line)
+                if m:
+                    line = line[m.end():]
+                    tagged = True
             if line == BEGIN:
                 inside = True
                 lines = []
@@ -42,6 +75,12 @@ def extract_block(log_path: Path) -> list[str] | None:
                 found_end = True
                 break
             if inside:
+                if systemd:
+                    if not line:
+                        continue
+                    if tagged or line.startswith("SD_") or line == "HK_SYSTEMD_TEST_DONE":
+                        lines.append(line)
+                    continue
                 if (
                     COMPAT_LINE_RE.match(line)
                     or KMSG_TS_RE.match(line)
@@ -52,6 +91,24 @@ def extract_block(log_path: Path) -> list[str] | None:
                     continue
                 lines.append(line)
     return lines if found_end else None
+
+
+def valid_systemd(path: Path, block: list[str]) -> bool:
+    text = path.read_text(errors="replace")
+    return (
+        text.count(BEGIN) == text.count(END) == 1
+        and block == SYSTEMD_REQUIRED
+        and not any(bad in text for bad in (
+            "KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL",
+            "MIGHT_ALLOC:FAIL", "HK_DEB_TEST_FAIL",
+        ))
+        and any(banner in text.split(END, 1)[1] for banner in (
+            "All filesystems unmounted.",
+            "Powering off.",
+            "reboot: Power down",
+            "System shutdown via PSCI",
+        ))
+    )
 
 
 def valid_full(path: Path, block: list[str], mode: str = "full") -> bool:
@@ -106,15 +163,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--disk-ro", action="store_true")
     parser.add_argument("--disk-rw", action="store_true")
+    parser.add_argument("--systemd", action="store_true")
     args = parser.parse_args(argv)
 
     if args.reference:
         if args.hk_log is not None:
             parser.error("--reference takes only the Linux serial log")
-        block = extract_block(args.linux_log)
+        block = extract_block(args.linux_log, systemd=args.systemd)
         ok = False
         if block is not None:
-            if args.disk_ro:
+            if args.systemd:
+                ok = valid_systemd(args.linux_log, block)
+            elif args.disk_ro:
                 ok = valid_disk_ro(args.linux_log, block)
             elif args.disk_rw:
                 ok = valid_full(args.linux_log, block, mode="disk-rw")
@@ -131,17 +191,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: serial log not found: {p}", file=sys.stderr)
             return 2
 
-    linux_out = extract_block(args.linux_log)
+    linux_out = extract_block(args.linux_log, systemd=args.systemd)
     if linux_out is None:
         print(f"debian-diff: FAIL: missing {BEGIN}..{END} in {args.linux_log}", file=sys.stderr)
         return 1
 
-    hk_out = extract_block(args.hk_log)
+    hk_out = extract_block(args.hk_log, systemd=args.systemd)
     if hk_out is None:
         print(f"debian-diff: FAIL: missing {BEGIN}..{END} in {args.hk_log}", file=sys.stderr)
         return 1
 
-    if args.full or args.disk_rw:
+    if args.systemd:
+        for path, block in ((args.linux_log, linux_out), (args.hk_log, hk_out)):
+            if not valid_systemd(path, block):
+                print(f"debian-diff: FAIL: incomplete systemd verification or shutdown in {path}", file=sys.stderr)
+                return 1
+    elif args.full or args.disk_rw:
         mode = "disk-rw" if args.disk_rw else "full"
         for path, block in ((args.linux_log, linux_out), (args.hk_log, hk_out)):
             if not valid_full(path, block, mode=mode):

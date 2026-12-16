@@ -47,7 +47,7 @@ class DiffTest(unittest.TestCase):
 
     def test_unknown_rung(self):
         result = subprocess.run(
-            [TOOLS / "debian-check.sh", "x86_64", "--target", "l7"],
+            [TOOLS / "debian-check.sh", "x86_64", "--target", "l8"],
             capture_output=True,
         )
         self.assertIn(b"unknown target", result.stderr)
@@ -116,6 +116,72 @@ HK_DEB_DISK_RO_OK
         ):
             with self.subTest(log=bad):
                 self.assertEqual(self.compare(bad, bad), 1)
+
+    def test_systemd_mode(self):
+        body = [
+            "=== HK_DEB_TEST_BEGIN ===",
+            "SD_PID1=systemd",
+            "SD_STATE=running",
+            "SD_FAILED=none",
+            "SD_UNIT_multi-user.target=active",
+            "SD_UNIT_systemd-journald.service=active",
+            "SD_UNIT_systemd-udevd.service=active",
+            "SD_UNIT_dbus.service=active",
+            "SD_UNIT_systemd-networkd.service=active",
+            "SD_ESP_FS=vfat",
+            "SD_ESP_SENTINEL=hk-esp-ok",
+            "SD_SWAP=yes",
+            "SD_AUTOMOUNT_UNIT=active",
+            "SD_AUTOMOUNT_TRIGGERED=active:tmpfs",
+            "SD_CGROUP_FS=cgroup2",
+            "SD_CGROUP_PID1=0::/init.scope",
+            "SD_NET_DHCP=yes",
+            "SD_JOURNAL=ok",
+            "SD_DBUS_SYSTEMCTL=ok",
+            "HK_SYSTEMD_TEST_DONE",
+            "=== HK_DEB_TEST_END ===",
+        ]
+        linux_log = (
+            "hk-debian-sd login: \x1b[!p\x1b]104\x07\x1b[?7h\x1b[6n\x1b[32766;32766H\x1b[6n"
+            + "\n".join(f"[    9.327105] hk-systemd-test[6037]: {line}" for line in body)
+            + "\n[   13.172759] systemd-shutdown[1]: All filesystems unmounted.\n"
+        )
+        hk_log = (
+            "\n".join(f"hk-systemd-test[161]: {line}" for line in body)
+            + "\nsystemd-shutdown[1]: All filesystems unmounted.\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = (Path(directory) / name for name in ("linux", "hk"))
+            a.write_text(linux_log)
+            b.write_text(hk_log)
+            self.assertEqual(
+                subprocess.run(
+                    [sys.executable, TOOLS / "debian-diff.py", "--reference", "--systemd", a],
+                    capture_output=True,
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                subprocess.run(
+                    [sys.executable, TOOLS / "debian-diff.py", "--systemd", a, b],
+                    capture_output=True,
+                ).returncode,
+                0,
+            )
+            for bad in (
+                hk_log.replace("SD_SWAP=yes", "SD_SWAP=no"),
+                hk_log.replace("SD_STATE=running", "SD_STATE=degraded"),
+                hk_log.replace("All filesystems unmounted.", ""),
+                hk_log + "MIGHT_ALLOC:FAIL\n",
+            ):
+                b.write_text(bad)
+                self.assertEqual(
+                    subprocess.run(
+                        [sys.executable, TOOLS / "debian-diff.py", "--systemd", a, b],
+                        capture_output=True,
+                    ).returncode,
+                    1,
+                )
 
 
 if __name__ == "__main__":

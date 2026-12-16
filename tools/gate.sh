@@ -63,7 +63,7 @@ echo "gate: $BOOTS (parallel, ${SECONDS}s so far)"
 for b in $BOOTS; do
     (
         t=$SECONDS
-        step "$b" "$b" NOBUILD=1 DEBIAN_TARGET=l6
+        step "$b" "$b" NOBUILD=1 DEBIAN_TARGET=l7
         echo "$? $((SECONDS - t))" > "$OUT/$b.rc"
     ) &
 done
