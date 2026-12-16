@@ -274,6 +274,8 @@ pub struct HkFsOps {
     pub pre_write: Option<extern "C" fn(inode: *const HkInode, pos: u64, len: usize) -> i32>,
     pub fsync:
         Option<extern "C" fn(file: *const HkFile, start: u64, end: u64, datasync: bool) -> i32>,
+    pub read_inline_page:
+        Option<extern "C" fn(inode: *const HkInode, index: u64, dst: *mut u8, len: usize) -> i32>,
 
     pub lookup: Option<
         extern "C" fn(dir: *const HkInode, name: *const u8, len: usize, out: *mut HkFound) -> i32,
@@ -434,6 +436,7 @@ impl HkFsOps {
             post_write: None,
             pre_write: None,
             fsync: None,
+            read_inline_page: None,
             lookup: None,
             readdir: None,
             create: None,

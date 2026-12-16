@@ -11,6 +11,7 @@ pub mod dirents;
 pub mod dpath_rename;
 pub mod emptypath;
 pub mod etxtbsy;
+pub mod ext4;
 pub mod fanotify;
 pub mod fhandle;
 pub mod fifo;

@@ -66,6 +66,7 @@ MODULES=(
     "hk-modtest-dep:hk_modtest_dep:hk_modtest_dep:test"
     "hk-modtest:hk_modtest:hk_modtest:test"
     "hk-mod-vfat:hk_mod_vfat:vfat:fs/fat"
+    "hk-mod-ext4:hk_mod_ext4:ext4:fs/ext4"
 )
 
 for spec in "${MODULES[@]}"; do

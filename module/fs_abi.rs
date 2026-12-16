@@ -219,6 +219,10 @@ pub struct HkFsOps {
     /// Custom `fsync` (if null, uses `simple_fsync_noflush` + `blkdev_issue_flush`).
     pub fsync:
         Option<extern "C" fn(file: *const HkFile, start: u64, end: u64, datasync: bool) -> i32>,
+    /// Optional inline page read for files without block mappings (e.g. ext4 `INLINE_DATA`).
+    /// Returns: `> 0` if `dst[..len]` was populated, `0` to fall back to `mpage_read_folio`, `< 0` on error.
+    pub read_inline_page:
+        Option<extern "C" fn(inode: *const HkInode, index: u64, dst: *mut u8, len: usize) -> i32>,
 
     // --- Directory & inode operations ---
     pub lookup: Option<

@@ -425,7 +425,27 @@ impl Aops for ModuleFs {
         buffer::block_dirty_folio(m, phys);
     }
 
-    fn read_folio(&self, inode: &Inode, phys: u64, _index: u64) -> Result<(), KernelError> {
+    fn read_folio(&self, inode: &Inode, phys: u64, index: u64) -> Result<(), KernelError> {
+        if let Some(f) = self.ops.read_inline_page {
+            // SAFETY: `phys` is a locked page owned by the page cache for the duration of `read_folio`.
+            let buf = unsafe { crate::mm::page::frame_bytes(phys) };
+            buf.fill(0);
+            let rc = f(
+                core::ptr::from_ref(inode).cast::<HkInode>(),
+                index,
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
+            if rc > 0 {
+                filemap::set_uptodate(phys);
+                crate::mm::page::unlock_page(phys);
+                return Ok(());
+            }
+            if rc < 0 {
+                crate::mm::page::unlock_page(phys);
+                return errno_to_result(rc);
+            }
+        }
         mpage::mpage_read_folio(inode, phys, mod_get_block_trampoline);
         Ok(())
     }
