@@ -434,3 +434,10 @@ reach sysvinit runlevel 0. Run host regressions with `nice python3 tools/debian-
 The full guest checks file links, permissions, process enumeration, signals
 and wait status. It switches to debuser with su and checks both access
 denial and ownership of newly written data.
+
+The slirp APT peer maps Debian package and index requests to `DEBIAN_MIRROR`
+(default `http://deb.debian.org/debian`). It allows only that archive, refuses
+redirects, and caches successful downloads for a day under
+`${DEBIAN_CACHE_DIR:-~/.cache/hk-debian}/apt`. The guest still verifies signed
+metadata and package hashes. Run `nice python3 -B tools/debian-apt-test.py`
+to exercise the peer against a temporary local HTTP server.
