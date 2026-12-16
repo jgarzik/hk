@@ -115,15 +115,26 @@ EOF
     # The system-emulator CPU override also affects qemu-user via binfmt.
     # Even an empty value breaks the mmdebstrap foreign-architecture probe.
     unset QEMU_CPU
-    nice mmdebstrap \
-        --mode=unshare \
-        --variant=minbase \
-        --architectures="$DEB_ARCH" \
-        --include="$PACKAGES" \
-        --keyring="$KEYRING" \
-        --format=tar \
-        --customize-hook="$CUSTOMIZE" \
-        "$RELEASE" "$TAR" "$MIRROR"
+    # Close inherited FDs >= 3 in a subshell so mmdebstrap's apt InfoFD stays < 10
+    # (dash rejects multi-digit FD redirections like `cat >&10`), while the parent
+    # keeps flock on FD 9.
+    (
+        for fd_path in /proc/self/fd/*; do
+            fd=${fd_path##*/}
+            if [ "$fd" -gt 2 ] 2>/dev/null; then
+                eval "exec ${fd}>&-" 2>/dev/null || true
+            fi
+        done
+        exec nice mmdebstrap \
+            --mode=unshare \
+            --variant=minbase \
+            --architectures="$DEB_ARCH" \
+            --include="$PACKAGES" \
+            --keyring="$KEYRING" \
+            --format=tar \
+            --customize-hook="$CUSTOMIZE" \
+            "$RELEASE" "$TAR" "$MIRROR"
+    )
 
     nice python3 "$TOP/tools/tar2cpio.py" "$TAR" "$CACHED_CPIO.tmp"
     mv "$CACHED_CPIO.tmp" "$CACHED_CPIO"
