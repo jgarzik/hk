@@ -307,7 +307,7 @@ fn collect_all_extents(
         ino: u32,
         generation: u32,
         buf: &[u8],
-        is_root: bool,
+        expected_depth: Option<u16>,
         out_extents: &mut Vec<LeafExt>,
         out_tree_blocks: &mut Vec<u64>,
     ) -> ModResult<()> {
@@ -319,7 +319,12 @@ fn collect_all_extents(
         if depth > EXT4_MAX_EXTENT_DEPTH || entries > (buf.len() - 12) / 12 {
             return Err(EFSCORRUPTED);
         }
-        if !is_root && esb.has_metadata_csum {
+        if let Some(exp) = expected_depth
+            && depth != exp
+        {
+            return Err(EFSCORRUPTED);
+        }
+        if expected_depth.is_some() && esb.has_metadata_csum {
             let stored = le32(buf, buf.len() - 4);
             let seed = crc32c::inode_seed(esb.csum_seed, ino, generation);
             if stored != crc32c::extent_block_csum(seed, buf) {
@@ -349,7 +354,7 @@ fn collect_all_extents(
                 ino,
                 generation,
                 &child,
-                false,
+                Some(depth - 1),
                 out_extents,
                 out_tree_blocks,
             )?;
@@ -362,7 +367,7 @@ fn collect_all_extents(
         ino,
         generation,
         i_block,
-        true,
+        None,
         out_extents,
         out_tree_blocks,
     )
@@ -406,8 +411,9 @@ fn write_extent_tree(
         let mut leaf_nodes: Vec<(u32, u64)> = Vec::new();
         let mut blk = hk_mod::try_vec(bs, 0u8)?;
         for chunk in exts.chunks(max_ext) {
-            let pblk = balloc::alloc_block(esb, goal, tx)?;
             new_tree_blocks.try_reserve(1).map_err(|_| ENOMEM)?;
+            leaf_nodes.try_reserve(1).map_err(|_| ENOMEM)?;
+            let pblk = balloc::alloc_block(esb, goal, tx)?;
             new_tree_blocks.push(pblk);
             blk.fill(0);
             put_le16(&mut blk, 0, EXT4_EXT_MAGIC);
@@ -419,7 +425,6 @@ fn write_extent_tree(
             }
             stamp_extent_tail(esb, ino, generation, &mut blk);
             write_meta_block(esb, pblk, &blk, tx)?;
-            leaf_nodes.try_reserve(1).map_err(|_| ENOMEM)?;
             leaf_nodes.push((chunk[0].lblk, pblk));
         }
 
@@ -429,8 +434,9 @@ fn write_extent_tree(
         while cur_level.len() > 4 {
             let mut next_level: Vec<(u32, u64)> = Vec::new();
             for chunk in cur_level.chunks(max_ext) {
-                let pblk = balloc::alloc_block(esb, goal, tx)?;
                 new_tree_blocks.try_reserve(1).map_err(|_| ENOMEM)?;
+                next_level.try_reserve(1).map_err(|_| ENOMEM)?;
+                let pblk = balloc::alloc_block(esb, goal, tx)?;
                 new_tree_blocks.push(pblk);
                 blk.fill(0);
                 put_le16(&mut blk, 0, EXT4_EXT_MAGIC);
@@ -442,7 +448,6 @@ fn write_extent_tree(
                 }
                 stamp_extent_tail(esb, ino, generation, &mut blk);
                 write_meta_block(esb, pblk, &blk, tx)?;
-                next_level.try_reserve(1).map_err(|_| ENOMEM)?;
                 next_level.push((chunk[0].0, pblk));
             }
             cur_level = next_level;
@@ -491,6 +496,7 @@ fn write_extent_tree(
 /// Convert an `EXT4_INLINE_DATA_FL` regular file into a normal block-backed extent file.
 pub fn convert_inline_file(
     esb: &Ext4Sb,
+    sb: Sb,
     ino: u32,
     meta: &mut InodeMeta,
     tx: Option<&TxHandle>,
@@ -500,11 +506,17 @@ pub fn convert_inline_file(
     }
     let inline_bytes = xattr::read_inline_bytes_locked(esb, meta)?;
     let bs = esb.block_size as usize;
-    let pblk = balloc::alloc_block(esb, esb.inode_group(ino), tx)?;
     let mut blk = hk_mod::try_vec(bs, 0u8)?;
     let copy_len = (meta.size as usize).min(inline_bytes.len()).min(bs);
     blk[..copy_len].copy_from_slice(&inline_bytes[..copy_len]);
-    let bh = esb.bdev.getblk(pblk, esb.block_size)?;
+    let pblk = balloc::alloc_block(esb, esb.inode_group(ino), tx)?;
+    let bh = match esb.bdev.getblk(pblk, esb.block_size) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = balloc::free_blocks(esb, sb, pblk, 1, tx);
+            return Err(e);
+        }
+    };
     bh.write_data(0, &blk);
     bh.set_uptodate();
     bh.mark_dirty();
@@ -527,6 +539,129 @@ pub fn convert_inline_file(
     let xattr_blks = u64::from(meta.file_acl != 0);
     meta.blocks_512 = (1 + xattr_blks) * u64::from(esb.block_size / 512);
     Ok(())
+}
+
+/// Replace an extent-based inode's entire block map with `new_pblks` (at logical
+/// blocks `0..new_pblks.len()`) and free all previous data + tree blocks ONLY
+/// after the new tree is committed cleanly. Used by `dir::ensure_linear_dir`
+/// so `ENOSPC`/`ENOMEM` can never lose existing directory entries.
+pub fn replace_all_blocks(
+    esb: &Ext4Sb,
+    sb: Sb,
+    ino: u32,
+    generation: u32,
+    meta: &mut InodeMeta,
+    new_pblks: &[u64],
+    tx: Option<&TxHandle>,
+) -> ModResult<()> {
+    let mut old_exts = Vec::new();
+    let mut old_tree = Vec::new();
+    if meta.uses_extents() {
+        collect_all_extents(
+            esb,
+            ino,
+            generation,
+            &meta.i_block,
+            &mut old_exts,
+            &mut old_tree,
+        )?;
+    }
+    let mut new_exts: Vec<LeafExt> = Vec::new();
+    for (idx, &pblk) in new_pblks.iter().enumerate() {
+        insert_merged(&mut new_exts, idx as u32, pblk)?;
+    }
+    write_extent_tree(esb, sb, ino, generation, meta, &new_exts, &old_tree, tx)?;
+    for e in old_exts {
+        let len = u64::from(if e.len > EXT_INIT_MAX_LEN {
+            e.len - EXT_INIT_MAX_LEN
+        } else {
+            e.len
+        });
+        let _ = balloc::free_blocks(esb, sb, e.pblk, len, tx);
+    }
+    Ok(())
+}
+
+/// Convert a single unwritten block at `iblk32` to initialized by splitting its
+/// unwritten extent and zeroing the physical block on disk.
+fn convert_unwritten_block(
+    esb: &Ext4Sb,
+    sb: Sb,
+    ino: u32,
+    generation: u32,
+    meta: &mut InodeMeta,
+    iblk32: u32,
+    tx: Option<&TxHandle>,
+) -> ModResult<Option<u64>> {
+    let mut all = Vec::new();
+    let mut old_tree = Vec::new();
+    collect_all_extents(esb, ino, generation, &meta.i_block, &mut all, &mut old_tree)?;
+
+    let mut found: Option<(usize, u64)> = None;
+    for (i, &e) in all.iter().enumerate() {
+        if e.len > EXT_INIT_MAX_LEN {
+            let elen = u32::from(e.len - EXT_INIT_MAX_LEN);
+            if iblk32 >= e.lblk && iblk32 < e.lblk.saturating_add(elen) {
+                let pblk = e.pblk + u64::from(iblk32 - e.lblk);
+                if pblk >= esb.blocks_count {
+                    return Err(EFSCORRUPTED);
+                }
+                found = Some((i, pblk));
+                break;
+            }
+        }
+    }
+    let Some((idx, pblk)) = found else {
+        return Ok(None);
+    };
+
+    // Zero the physical block before marking it initialized.
+    let zeros = hk_mod::try_vec(esb.block_size as usize, 0u8)?;
+    let bh = esb.bdev.getblk(pblk, esb.block_size)?;
+    bh.write_data(0, &zeros);
+    bh.set_uptodate();
+    bh.mark_dirty();
+
+    let orig = all.remove(idx);
+    let elen = u32::from(orig.len - EXT_INIT_MAX_LEN);
+    let before = iblk32 - orig.lblk;
+    let after = elen - before - 1;
+    let mut ins = idx;
+    if before > 0 {
+        all.try_reserve(1).map_err(|_| ENOMEM)?;
+        all.insert(
+            ins,
+            LeafExt {
+                lblk: orig.lblk,
+                len: (before as u16) + EXT_INIT_MAX_LEN,
+                pblk: orig.pblk,
+            },
+        );
+        ins += 1;
+    }
+    all.try_reserve(1).map_err(|_| ENOMEM)?;
+    all.insert(
+        ins,
+        LeafExt {
+            lblk: iblk32,
+            len: 1,
+            pblk,
+        },
+    );
+    ins += 1;
+    if after > 0 {
+        all.try_reserve(1).map_err(|_| ENOMEM)?;
+        all.insert(
+            ins,
+            LeafExt {
+                lblk: iblk32 + 1,
+                len: (after as u16) + EXT_INIT_MAX_LEN,
+                pblk: pblk + 1,
+            },
+        );
+    }
+    write_extent_tree(esb, sb, ino, generation, meta, &all, &old_tree, tx)?;
+    Ok(Some(pblk))
 }
 
 /// Map logical block `iblock` for reading or writing (`create == true` allocates).
@@ -552,7 +687,7 @@ pub fn map_block_rw(
         return Err(EROFS);
     }
     if meta.has_inline_data() {
-        convert_inline_file(esb, ino, meta, tx)?;
+        convert_inline_file(esb, sb, ino, meta, tx)?;
     }
     if let Some(existing) = map_block_ro_locked(esb, ino, generation, meta, iblock)? {
         return Ok((Some(existing), false));
@@ -563,11 +698,16 @@ pub fn map_block_rw(
             meta.flags |= iflags::EXTENTS;
             init_root_extent_header(&mut meta.i_block);
         } else {
-            return map_indirect_alloc(esb, ino, meta, iblock, tx);
+            return map_indirect_alloc(esb, sb, ino, meta, iblock, tx);
         }
     }
 
     let iblk32 = u32::try_from(iblock).map_err(|_| ENOSPC)?;
+    // If `iblk32` falls inside an unwritten (preallocated) extent, convert it
+    // in place instead of allocating an overlapping duplicate block.
+    if let Some(pblk) = convert_unwritten_block(esb, sb, ino, generation, meta, iblk32, tx)? {
+        return Ok((Some(pblk), true));
+    }
     let goal = esb.inode_group(ino);
 
     // Fast path: root-only extent tree (`depth == 0`) with room or contiguous merge!
@@ -627,9 +767,16 @@ pub fn map_block_rw(
         // Root full (4 extents): fall through to general insert + rebuild with this pblk.
         let mut all = Vec::new();
         let mut old_tree = Vec::new();
-        collect_all_extents(esb, ino, generation, &meta.i_block, &mut all, &mut old_tree)?;
-        insert_merged(&mut all, iblk32, pblk)?;
-        write_extent_tree(esb, sb, ino, generation, meta, &all, &old_tree, tx)?;
+        if let Err(e) =
+            collect_all_extents(esb, ino, generation, &meta.i_block, &mut all, &mut old_tree)
+                .and_then(|()| insert_merged(&mut all, iblk32, pblk))
+                .and_then(|()| {
+                    write_extent_tree(esb, sb, ino, generation, meta, &all, &old_tree, tx)
+                })
+        {
+            let _ = balloc::free_blocks(esb, sb, pblk, 1, tx);
+            return Err(e);
+        }
         return Ok((Some(pblk), true));
     }
 
@@ -702,6 +849,7 @@ fn insert_merged(exts: &mut Vec<LeafExt>, lblk: u32, pblk: u64) -> ModResult<()>
 /// Minimal direct/single-indirect block allocation for legacy non-extent inodes.
 fn map_indirect_alloc(
     esb: &Ext4Sb,
+    sb: Sb,
     ino: u32,
     meta: &mut InodeMeta,
     iblock: u64,
@@ -711,28 +859,69 @@ fn map_indirect_alloc(
     let sec_per_blk = u64::from(esb.block_size / 512);
     if iblock < 12 {
         let pblk = balloc::alloc_block(esb, goal, tx)?;
-        put_le32(&mut meta.i_block, (iblock as usize) * 4, pblk as u32);
+        let Ok(p32) = u32::try_from(pblk) else {
+            let _ = balloc::free_blocks(esb, sb, pblk, 1, tx);
+            return Err(ENOSPC);
+        };
+        put_le32(&mut meta.i_block, (iblock as usize) * 4, p32);
         meta.blocks_512 += sec_per_blk;
         return Ok((Some(pblk), true));
     }
     let ptrs = u64::from(esb.block_size / 4);
     let rem = iblock - 12;
     if rem < ptrs {
-        let mut ind = u64::from(le32(&meta.i_block, 12 * 4));
+        let existing_ind = u64::from(le32(&meta.i_block, 12 * 4));
         let bs = esb.block_size as usize;
         let mut buf = hk_mod::try_vec(bs, 0u8)?;
-        if ind == 0 {
-            ind = balloc::alloc_block(esb, goal, tx)?;
-            put_le32(&mut meta.i_block, 12 * 4, ind as u32);
-            meta.blocks_512 += sec_per_blk;
-        } else {
-            esb.bread(ind)?.read_data(0, &mut buf);
+        if existing_ind != 0 {
+            if existing_ind >= esb.blocks_count {
+                return Err(EFSCORRUPTED);
+            }
+            esb.bread(existing_ind)?.read_data(0, &mut buf);
         }
-        let pblk = balloc::alloc_block(esb, goal, tx)?;
-        put_le32(&mut buf, (rem as usize) * 4, pblk as u32);
-        write_meta_block(esb, ind, &buf, tx)?;
+        let new_ind = if existing_ind == 0 {
+            let ind = balloc::alloc_block(esb, goal, tx)?;
+            if u32::try_from(ind).is_err() {
+                let _ = balloc::free_blocks(esb, sb, ind, 1, tx);
+                return Err(ENOSPC);
+            }
+            Some(ind)
+        } else {
+            None
+        };
+        let pblk = match balloc::alloc_block(esb, goal, tx) {
+            Ok(p) => match u32::try_from(p) {
+                Ok(p32) => (p, p32),
+                Err(_) => {
+                    let _ = balloc::free_blocks(esb, sb, p, 1, tx);
+                    if let Some(ind) = new_ind {
+                        let _ = balloc::free_blocks(esb, sb, ind, 1, tx);
+                    }
+                    return Err(ENOSPC);
+                }
+            },
+            Err(e) => {
+                if let Some(ind) = new_ind {
+                    let _ = balloc::free_blocks(esb, sb, ind, 1, tx);
+                }
+                return Err(e);
+            }
+        };
+        let ind = new_ind.unwrap_or(existing_ind);
+        put_le32(&mut buf, (rem as usize) * 4, pblk.1);
+        if let Err(e) = write_meta_block(esb, ind, &buf, tx) {
+            let _ = balloc::free_blocks(esb, sb, pblk.0, 1, tx);
+            if let Some(ni) = new_ind {
+                let _ = balloc::free_blocks(esb, sb, ni, 1, tx);
+            }
+            return Err(e);
+        }
+        if let Some(ni) = new_ind {
+            put_le32(&mut meta.i_block, 12 * 4, ni as u32);
+            meta.blocks_512 += sec_per_blk;
+        }
         meta.blocks_512 += sec_per_blk;
-        return Ok((Some(pblk), true));
+        return Ok((Some(pblk.0), true));
     }
     Err(ENOSPC)
 }
@@ -801,6 +990,74 @@ pub fn truncate_blocks(
     Ok(())
 }
 
+/// Recursively free an indirect block tree (`level == 1` single, `2` double, `3` triple)
+/// starting at relative block index `keep_rel` (0 frees the entire subtree and `blk` itself).
+fn free_indirect_tree(
+    esb: &Ext4Sb,
+    sb: Sb,
+    meta: &mut InodeMeta,
+    blk: u64,
+    level: u8,
+    keep_rel: u64,
+    tx: Option<&TxHandle>,
+) -> ModResult<bool> {
+    if blk == 0 {
+        return Ok(true);
+    }
+    if blk >= esb.blocks_count {
+        return Err(EFSCORRUPTED);
+    }
+    let bs = esb.block_size as usize;
+    let ptrs = u64::from(esb.block_size / 4);
+    let sec_per_blk = u64::from(esb.block_size / 512);
+    let mut buf = hk_mod::try_vec(bs, 0u8)?;
+    esb.bread(blk)?.read_data(0, &mut buf);
+
+    let sub_span = match level {
+        1 => 1u64,
+        2 => ptrs,
+        3 => ptrs * ptrs,
+        _ => return Err(EFSCORRUPTED),
+    };
+    let mut dirty = false;
+    for i in 0..ptrs {
+        let slot_start = i * sub_span;
+        let slot_end = slot_start + sub_span;
+        if slot_end <= keep_rel {
+            continue;
+        }
+        let child = u64::from(le32(&buf, (i as usize) * 4));
+        if child == 0 {
+            continue;
+        }
+        if level == 1 {
+            if child >= esb.blocks_count {
+                return Err(EFSCORRUPTED);
+            }
+            put_le32(&mut buf, (i as usize) * 4, 0);
+            dirty = true;
+            balloc::free_blocks(esb, sb, child, 1, tx)?;
+            meta.blocks_512 = meta.blocks_512.saturating_sub(sec_per_blk);
+        } else {
+            let child_keep = keep_rel.saturating_sub(slot_start);
+            if free_indirect_tree(esb, sb, meta, child, level - 1, child_keep, tx)? {
+                put_le32(&mut buf, (i as usize) * 4, 0);
+                dirty = true;
+            }
+        }
+    }
+    if keep_rel == 0 {
+        balloc::free_blocks(esb, sb, blk, 1, tx)?;
+        meta.blocks_512 = meta.blocks_512.saturating_sub(sec_per_blk);
+        Ok(true)
+    } else {
+        if dirty {
+            write_meta_block(esb, blk, &buf, tx)?;
+        }
+        Ok(false)
+    }
+}
+
 fn truncate_indirect(
     esb: &Ext4Sb,
     sb: Sb,
@@ -809,30 +1066,40 @@ fn truncate_indirect(
     tx: Option<&TxHandle>,
 ) -> ModResult<()> {
     let sec_per_blk = u64::from(esb.block_size / 512);
-    for idx in (keep_blocks as usize)..12 {
+    let ptrs = u64::from(esb.block_size / 4);
+    for idx in (keep_blocks.min(12) as usize)..12 {
         let p = u64::from(le32(&meta.i_block, idx * 4));
         if p != 0 {
+            if p >= esb.blocks_count {
+                return Err(EFSCORRUPTED);
+            }
             put_le32(&mut meta.i_block, idx * 4, 0);
             balloc::free_blocks(esb, sb, p, 1, tx)?;
             meta.blocks_512 = meta.blocks_512.saturating_sub(sec_per_blk);
         }
     }
-    if keep_blocks <= 12 {
-        let ind = u64::from(le32(&meta.i_block, 12 * 4));
-        if ind != 0 {
-            let bs = esb.block_size as usize;
-            let mut buf = hk_mod::try_vec(bs, 0u8)?;
-            esb.bread(ind)?.read_data(0, &mut buf);
-            for off in (0..bs).step_by(4) {
-                let p = u64::from(le32(&buf, off));
-                if p != 0 {
-                    balloc::free_blocks(esb, sb, p, 1, tx)?;
-                    meta.blocks_512 = meta.blocks_512.saturating_sub(sec_per_blk);
-                }
-            }
+    let ind = u64::from(le32(&meta.i_block, 12 * 4));
+    if ind != 0 && keep_blocks < 12 + ptrs {
+        let keep_rel = keep_blocks.saturating_sub(12);
+        if free_indirect_tree(esb, sb, meta, ind, 1, keep_rel, tx)? {
             put_le32(&mut meta.i_block, 12 * 4, 0);
-            balloc::free_blocks(esb, sb, ind, 1, tx)?;
-            meta.blocks_512 = meta.blocks_512.saturating_sub(sec_per_blk);
+        }
+    }
+    let dind = u64::from(le32(&meta.i_block, 13 * 4));
+    let d_start = 12 + ptrs;
+    let d_span = ptrs * ptrs;
+    if dind != 0 && keep_blocks < d_start + d_span {
+        let keep_rel = keep_blocks.saturating_sub(d_start);
+        if free_indirect_tree(esb, sb, meta, dind, 2, keep_rel, tx)? {
+            put_le32(&mut meta.i_block, 13 * 4, 0);
+        }
+    }
+    let tind = u64::from(le32(&meta.i_block, 14 * 4));
+    let t_start = d_start + d_span;
+    if tind != 0 {
+        let keep_rel = keep_blocks.saturating_sub(t_start);
+        if free_indirect_tree(esb, sb, meta, tind, 3, keep_rel, tx)? {
+            put_le32(&mut meta.i_block, 14 * 4, 0);
         }
     }
     Ok(())

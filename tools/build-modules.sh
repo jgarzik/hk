@@ -39,7 +39,7 @@ if [ ! -f "$KERNEL" ]; then
     echo "build-modules: missing kernel $KERNEL (build kernel first)" >&2
     exit 1
 fi
-if [ ! -f "$SYMVERS" ]; then
+if [ ! -f "$SYMVERS" ] || [ "$KERNEL" -nt "$SYMVERS" ]; then
     python3 "$TOP/tools/genmodcrc.py" patch-kernel "$KERNEL" --symvers "$SYMVERS"
 fi
 
@@ -115,6 +115,7 @@ done
 DEPMOD=$(command -v depmod || echo /usr/sbin/depmod)
 "$DEPMOD" -b "$ROOTFS" -a "$RELEASE"
 
-# Package /lib/modules/<release>/... into a concatenatable newc cpio archive.
-(cd "$ROOTFS" && find lib -mindepth 1 | sort | cpio -o -H newc --owner=0:0 --quiet > "$OUT_BASE/modules.cpio")
+# Package /lib/modules/<release>/... into a concatenatable newc cpio archive atomically.
+(cd "$ROOTFS" && find lib | sort | cpio -o -H newc --owner=0:0 --quiet > "$OUT_BASE/modules.cpio.tmp")
+mv "$OUT_BASE/modules.cpio.tmp" "$OUT_BASE/modules.cpio"
 echo "build-modules: packaged $OUT_BASE/modules.cpio (${#MODULES[@]} modules for $ARCH)"

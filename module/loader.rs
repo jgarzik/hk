@@ -96,7 +96,8 @@ pub struct Module {
     state: AtomicU8,
     refcnt: AtomicI32,
     mem: ModMemory,
-    deps: Vec<Arc<Module>>,
+    /// RAII usage references pinning every dependency module until `self` drops.
+    deps: Vec<ModuleRef>,
     exports: Vec<ExportedSym>,
     exit_fn: Option<extern "C" fn()>,
     sysfs_dir: SpinMutex<Option<Arc<KNode>>>,
@@ -149,8 +150,10 @@ pub fn try_module_get(m: &Arc<Module>) -> Option<ModuleRef> {
     if m.state.load(Ordering::Acquire) != STATE_LIVE {
         return None;
     }
-    let prev = m.refcnt.fetch_add(1, Ordering::AcqRel);
-    if prev < 0 || m.state.load(Ordering::Acquire) != STATE_LIVE {
+    // Full SeqCst Dekker ordering pairs with `delete_module`'s SeqCst
+    // `state.store(STATE_GOING)` + `refcnt.load(SeqCst)`.
+    let prev = m.refcnt.fetch_add(1, Ordering::SeqCst);
+    if prev < 0 || m.state.load(Ordering::SeqCst) != STATE_LIVE {
         m.refcnt.fetch_sub(1, Ordering::AcqRel);
         return None;
     }
@@ -207,7 +210,7 @@ fn create_sysfs(m: &Arc<Module>) {
     let _ = dir.create_dir(b"holders", 0o755);
     // Add holder symlinks on each dependency's `holders/` directory.
     for dep in &m.deps {
-        let dep_dir = dep.sysfs_dir.lock().clone();
+        let dep_dir = dep.module().sysfs_dir.lock().clone();
         if let Some(dep_dir) = dep_dir
             && let Some(holders) = dep_dir.find(b"holders")
         {
@@ -219,7 +222,7 @@ fn create_sysfs(m: &Arc<Module>) {
 
 fn remove_sysfs(m: &Arc<Module>) {
     for dep in &m.deps {
-        let dep_dir = dep.sysfs_dir.lock().clone();
+        let dep_dir = dep.module().sysfs_dir.lock().clone();
         if let Some(dep_dir) = dep_dir
             && let Some(holders) = dep_dir.find(b"holders")
         {
@@ -269,7 +272,7 @@ pub fn load_module(elf_bytes: &[u8], _uargs: &str, flags: u32) -> Result<(), Ker
         state: AtomicU8::new(STATE_COMING),
         refcnt: AtomicI32::new(0),
         mem: loaded.mem,
-        deps: loaded.deps,
+        deps: dep_refs,
         exports: loaded.exports,
         exit_fn: loaded.exit_fn,
         sysfs_dir: SpinMutex::new(None),
@@ -283,10 +286,6 @@ pub fn load_module(elf_bytes: &[u8], _uargs: &str, flags: u32) -> Result<(), Ker
             list.push(m.clone());
         },
     )?;
-    // Keep dependency refcnts pinned while `m` is in `MODULES`.
-    for r in dep_refs {
-        core::mem::forget(r);
-    }
     create_sysfs(&m);
 
     // Drop `MODULE_MUTEX` before calling `mod->init()` so module init can take
@@ -319,10 +318,8 @@ pub fn load_module(elf_bytes: &[u8], _uargs: &str, flags: u32) -> Result<(), Ker
                 list.remove(pos);
             }
         }
-        for dep in &m.deps {
-            dep.refcnt.fetch_sub(1, Ordering::AcqRel);
-        }
         drop(lock);
+        // Dropping `m` releases all `ModuleRef`s in `m.deps` and frees `ModMemory`.
         return Err(KernelError::from_errno(init_rc.unsigned_abs() as i32)
             .unwrap_or(KernelError::InvalidArgument));
     }
@@ -386,11 +383,9 @@ pub fn delete_module(name: &str, _flags: u32) -> Result<(), KernelError> {
             list.remove(pos);
         }
     }
-    for dep in &m.deps {
-        dep.refcnt.fetch_sub(1, Ordering::AcqRel);
-    }
     drop(lock);
-    // Dropping `m` here drops `ModMemory`, unmapping and freeing all regions.
+    // Dropping `m` here drops `m.deps` (releasing dependency refcnts and Arcs)
+    // and drops `ModMemory`, unmapping and freeing all regions.
     Ok(())
 }
 
@@ -415,7 +410,7 @@ pub fn proc_modules() -> Vec<u8> {
     for m in &snapshot {
         let mut holders = String::new();
         for other in &snapshot {
-            if other.deps.iter().any(|d| Arc::ptr_eq(d, m)) {
+            if other.deps.iter().any(|d| Arc::ptr_eq(d.module(), m)) {
                 holders.push_str(&other.name);
                 holders.push(',');
             }

@@ -78,6 +78,8 @@ mod runtime {
     pub struct SbState {
         pub disk: SuperBlockDisk,
         pub groups: Vec<GroupDesc>,
+        /// Live in-memory mirror of the `s_last_orphan` chain (head at index 0).
+        pub orphans: Vec<u32>,
     }
 
     /// Per-superblock state stored in `sb.s_fs_info`.
@@ -129,7 +131,7 @@ mod runtime {
         }
 
         /// Compute `(inode_table_block, byte_offset_in_block)` for 1-based `ino`.
-        fn inode_location(&self, st: &SbState, ino: u32) -> ModResult<(u64, usize)> {
+        pub(crate) fn inode_location(&self, st: &SbState, ino: u32) -> ModResult<(u64, usize)> {
             if ino == 0 || ino > self.inodes_count {
                 return Err(ENOENT);
             }
@@ -178,7 +180,18 @@ mod runtime {
 
             let st = self.state.lock();
             let (blk_nr, off) = self.inode_location(&st, ino)?;
-            disk.encode(&st.disk, ino, ibody_xattr, &mut raw_ino);
+            // If `ino` is currently on the live orphan list, always encode its
+            // authoritative next-orphan pointer from `st.orphans` so out-of-order
+            // evictions can never resurrect a deleted orphan link on writeback.
+            let mut disk_copy;
+            let disk_ref = if let Some(pos) = st.orphans.iter().position(|&x| x == ino) {
+                disk_copy = disk.clone();
+                disk_copy.dtime = st.orphans.get(pos + 1).copied().unwrap_or(0);
+                &disk_copy
+            } else {
+                disk
+            };
+            disk_ref.encode(&st.disk, ino, ibody_xattr, &mut raw_ino);
             self.bread(blk_nr)?.read_data(0, &mut blk);
             blk[off..off + isz].copy_from_slice(&raw_ino);
             write_meta_block(self, blk_nr, &blk, tx)
@@ -445,7 +458,7 @@ mod runtime {
             InodeDisk::parse(&st.disk, journal_inum, &raw)?
         };
         let j_blocks = j_disk.size / u64::from(esb.block_size);
-        if j_blocks < 2 {
+        if j_blocks < 2 || j_blocks > esb.blocks_count {
             return Err(EFSCORRUPTED);
         }
         let j_ei = Ext4Inode::from_disk_ro(journal_inum, &j_disk)?;
@@ -493,6 +506,10 @@ mod runtime {
         drop(sb_bh);
 
         let disk = SuperBlockDisk::parse(&raw_sb)?;
+        let dev_blocks = bdev.size() / u64::from(disk.block_size);
+        if disk.blocks_count > dev_blocks {
+            return Err(EFSCORRUPTED);
+        }
         if !want_ro {
             check_rw_compat(&disk, bdev)?;
             if noload && disk.has_journal() {
@@ -530,7 +547,14 @@ mod runtime {
             rdonly: AtomicBool::new(want_ro),
             noload,
             journal: None,
-            state: SleepMutex::try_new(SbState { disk, groups }, SB_LOCK_CLASS)?,
+            state: SleepMutex::try_new(
+                SbState {
+                    disk,
+                    groups,
+                    orphans: Vec::new(),
+                },
+                SB_LOCK_CLASS,
+            )?,
         };
 
         if let Some(j_ino) = journal_inum {
@@ -590,6 +614,11 @@ mod runtime {
             }
             let _ = esb.bdev.sync();
             let _ = esb.bdev.issue_flush();
+        }
+        // Explicitly destroy the journal while `s_bdev_file` is guaranteed open
+        // (before `kill_block_super` drops `s_bdev_file`).
+        if let Some(j) = &esb.journal {
+            j.destroy_now();
         }
     }
 
@@ -680,16 +709,20 @@ mod runtime {
                     }
                 }
                 esb.rdonly.store(false, Ordering::Release);
-                if let Err(e) = orphan::cleanup_orphans(esb, sb) {
+                let rw_res = (|| -> ModResult<()> {
+                    orphan::cleanup_orphans(esb, sb)?;
+                    let tx = esb.start_tx()?;
+                    let mut st = esb.state.lock();
+                    write_superblock_locked(esb, &mut st, false, tx.as_ref())?;
+                    drop(st);
+                    if let Some(h) = tx {
+                        h.stop()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = rw_res {
                     esb.rdonly.store(true, Ordering::Release);
                     return Err(e);
-                }
-                let tx = esb.start_tx()?;
-                let mut st = esb.state.lock();
-                write_superblock_locked(esb, &mut st, false, tx.as_ref())?;
-                drop(st);
-                if let Some(h) = tx {
-                    h.stop()?;
                 }
             } else if !was_ro && ro {
                 // Transition `rw -> ro`.
@@ -786,7 +819,7 @@ mod runtime {
             if meta.file_acl != 0 {
                 let old = meta.file_acl;
                 meta.file_acl = 0;
-                let _ = balloc::free_blocks(esb, sb, old, 1, tx.as_ref());
+                let _ = xattr::release_file_acl(esb, sb, old, tx.as_ref());
             }
             meta.size = 0;
             meta.blocks_512 = 0;
@@ -919,7 +952,13 @@ mod runtime {
             };
             let ibody_len =
                 usize::from(esb.inode_size).saturating_sub(128 + usize::from(extra_isize));
-            let ibody_xattr = hk_mod::try_vec(ibody_len, 0u8)?;
+            let ibody_xattr = match hk_mod::try_vec(ibody_len, 0u8) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = balloc::free_inode(esb, new_ino, is_dir, tx.as_ref());
+                    return Err(e);
+                }
+            };
 
             let mut meta = InodeMeta {
                 mode,
@@ -1012,13 +1051,26 @@ mod runtime {
             let init_size = meta.size;
             let init_nlink = if is_dir { 2 } else { 1 };
 
-            let priv_data = hk_mod::try_box(Ext4Inode {
+            let mutex = match SleepMutex::try_new(meta, INODE_LOCK_CLASS) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = balloc::free_inode(esb, new_ino, is_dir, tx.as_ref());
+                    return Err(e);
+                }
+            };
+            let priv_data = match hk_mod::try_box(Ext4Inode {
                 ino: new_ino,
                 generation,
                 extra_isize,
-                meta: SleepMutex::try_new(meta, INODE_LOCK_CLASS)?,
-            })?;
-            let child = sb.new_inode(
+                meta: mutex,
+            }) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = balloc::free_inode(esb, new_ino, is_dir, tx.as_ref());
+                    return Err(e);
+                }
+            };
+            let child = match sb.new_inode(
                 u64::from(new_ino),
                 final_mode,
                 uid,
@@ -1030,7 +1082,13 @@ mod runtime {
                 Some(priv_data),
                 is_reg,
                 false,
-            )?;
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = balloc::free_inode(esb, new_ino, is_dir, tx.as_ref());
+                    return Err(e);
+                }
+            };
             let ci = child.as_inode();
             ci.set_nlink(init_nlink);
             ci.set_times_raw(Some(now), Some(now), Some(now));
@@ -1038,7 +1096,11 @@ mod runtime {
             {
                 let cei = inode_data(ci)?;
                 let cmeta = cei.meta.lock();
-                persist_inode(esb, ci, cei, &cmeta, tx.as_ref())?;
+                if let Err(e) = persist_inode(esb, ci, cei, &cmeta, tx.as_ref()) {
+                    drop(cmeta);
+                    ci.set_nlink(0);
+                    return Err(e);
+                }
             }
 
             {
@@ -1747,7 +1809,7 @@ mod runtime {
             let r = {
                 let mut meta = ei.meta.lock();
                 if meta.has_inline_data() {
-                    extents::convert_inline_file(esb, ei.ino, &mut meta, tx.as_ref())?;
+                    extents::convert_inline_file(esb, sb, ei.ino, &mut meta, tx.as_ref())?;
                     persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
                 }
                 Ok(())
@@ -1779,6 +1841,11 @@ mod runtime {
             let ei = inode_data(inode)?;
             if !create {
                 let meta = ei.meta.lock();
+                // Inline files are served by `read_inline_page`; return EOPNOTSUPP so
+                // `fs_dio::direct_read` falls back to buffered `filemap::read_iter`.
+                if meta.has_inline_data() {
+                    return Err(EOPNOTSUPP);
+                }
                 if let Some(pblk) =
                     extents::map_block_ro_locked(esb, ei.ino, ei.generation, &meta, iblock)?
                 {
@@ -1920,7 +1987,7 @@ mod runtime {
                 {
                     let mut meta = ei.meta.lock();
                     if meta.has_inline_data() {
-                        extents::convert_inline_file(esb, ei.ino, &mut meta, tx.as_ref())?;
+                        extents::convert_inline_file(esb, sb, ei.ino, &mut meta, tx.as_ref())?;
                         persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
                     }
                 }
@@ -2010,14 +2077,15 @@ mod runtime {
             let now = current_time();
 
             if punch_hole {
-                // Flush dirty pages in range, then zero the punched range on disk and drop page cache.
-                inode.filemap_write_and_wait_range(offset, end - 1)?;
+                // Flush ALL dirty pages of the file before `truncate_pagecache(0)` so
+                // dirty writes outside `[offset, end)` are never discarded.
+                inode.filemap_write_and_wait_range(0, u64::MAX)?;
                 let mut blk = hk_mod::try_vec(esb.block_size as usize, 0u8)?;
                 let tx = esb.start_tx()?;
                 let r = (|| -> ModResult<()> {
                     let mut meta = ei.meta.lock();
                     if meta.has_inline_data() {
-                        extents::convert_inline_file(esb, ei.ino, &mut meta, tx.as_ref())?;
+                        extents::convert_inline_file(esb, sb, ei.ino, &mut meta, tx.as_ref())?;
                     }
                     for lblk in first_blk..=last_blk {
                         let Some(pblk) =

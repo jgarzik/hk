@@ -113,7 +113,8 @@ mod runtime {
             let first = st.jsb.first;
             let maxlen = st.jsb.maxlen;
             let seq = st.next_seq;
-            let mut head = st.log_head;
+            let tx_start = st.log_head;
+            let mut head = tx_start;
 
             let advance = |h: u32| {
                 let n = h + 1;
@@ -124,73 +125,99 @@ mod runtime {
             let avail = bs.saturating_sub(12 + 16 + 4);
             let max_per_desc = (avail / tag_sz).max(1);
 
-            let mut entries: Vec<(u64, Vec<u8>)> = Vec::new();
-            entries.try_reserve(st.dirty.len()).map_err(|_| ENOMEM)?;
-            while let Some(kv) = st.dirty.pop_first() {
-                entries.push(kv);
+            let n_entries = st.dirty.len();
+            let n_desc = n_entries.div_ceil(max_per_desc);
+            let ring_cap = maxlen.saturating_sub(first) as usize;
+            if n_entries + n_desc + 1 >= ring_cap {
+                return Err(EFSCORRUPTED);
             }
 
             let mut desc_blk = hk_mod::try_vec(bs, 0u8)?;
             let mut data_blk = hk_mod::try_vec(bs, 0u8)?;
+            let mut entries: Vec<(u64, Vec<u8>)> = Vec::new();
+            entries.try_reserve(n_entries).map_err(|_| ENOMEM)?;
+            // Only drain `st.dirty` after all pre-flight checks & allocations succeed;
+            // restore on any I/O failure so dirty metadata is never silently lost.
+            while let Some(kv) = st.dirty.pop_first() {
+                entries.push(kv);
+            }
 
-            for chunk in entries.chunks(max_per_desc) {
-                let desc_jblk = head;
-                head = advance(head);
-
-                let mut tags = Vec::new();
-                tags.try_reserve_exact(chunk.len()).map_err(|_| ENOMEM)?;
-
-                for (fs_blk, bytes) in chunk {
-                    let mut fl = 0u32;
-                    data_blk.copy_from_slice(bytes);
-                    let csum = if st.jsb.has_csum_v2_or_v3() {
-                        data_block_csum(st.jsb.csum_seed, seq, &data_blk)
-                    } else {
-                        0
-                    };
-                    if be32(&data_blk, 0) == JBD2_MAGIC_NUMBER {
-                        fl |= tag_flags::ESCAPE;
-                        put_be32(&mut data_blk, 0, 0);
-                    }
-                    tags.push(BlockTag {
-                        fs_block: *fs_blk,
-                        flags: fl,
-                        csum,
-                    });
-                    let data_jblk = head;
+            let res = (|| -> ModResult<()> {
+                for chunk in entries.chunks(max_per_desc) {
+                    let desc_jblk = head;
                     head = advance(head);
-                    self.write_journal_block_async(data_jblk, &data_blk)?;
+
+                    let mut tags = Vec::new();
+                    tags.try_reserve_exact(chunk.len()).map_err(|_| ENOMEM)?;
+
+                    for (fs_blk, bytes) in chunk {
+                        let mut fl = 0u32;
+                        data_blk.copy_from_slice(bytes);
+                        if be32(&data_blk, 0) == JBD2_MAGIC_NUMBER {
+                            fl |= tag_flags::ESCAPE;
+                            put_be32(&mut data_blk, 0, 0);
+                        }
+                        // Linux `jbd2_block_tag_csum_set` hashes the on-journal
+                        // (post-escape) block bytes.
+                        let csum = if st.jsb.has_csum_v2_or_v3() {
+                            data_block_csum(st.jsb.csum_seed, seq, &data_blk)
+                        } else {
+                            0
+                        };
+                        tags.push(BlockTag {
+                            fs_block: *fs_blk,
+                            flags: fl,
+                            csum,
+                        });
+                        let data_jblk = head;
+                        head = advance(head);
+                        self.write_journal_block_async(data_jblk, &data_blk)?;
+                    }
+
+                    write_descriptor_block(&st.jsb, seq, &tags, &mut desc_blk)?;
+                    self.write_journal_block_async(desc_jblk, &desc_blk)?;
                 }
 
-                write_descriptor_block(&st.jsb, seq, &tags, &mut desc_blk)?;
-                self.write_journal_block_async(desc_jblk, &desc_blk)?;
+                // Flush descriptor + data blocks to the journal before writing the commit block.
+                self.bdev.sync()?;
+                let _ = self.bdev.issue_flush();
+
+                let commit_jblk = head;
+                head = advance(head);
+                write_commit_block(&st.jsb, seq, &mut desc_blk);
+                self.write_journal_block(commit_jblk, &desc_blk)?;
+                let _ = self.bdev.issue_flush();
+
+                // Publish `s_start = tx_start` before checkpointing home blocks so a
+                // crash mid-checkpoint replays this committed transaction on remount.
+                st.jsb.sequence = seq;
+                st.jsb.start = tx_start;
+                self.write_journal_sb(st)?;
+
+                // Checkpoint every metadata block to its home location, flush, and clear `s_start`.
+                for (fs_blk, bytes) in &entries {
+                    let bh = self.bdev.getblk(*fs_blk, self.blocksize)?;
+                    bh.write_data(0, bytes);
+                    bh.set_uptodate();
+                    bh.mark_dirty();
+                }
+                self.bdev.sync()?;
+                let _ = self.bdev.issue_flush();
+
+                st.next_seq = seq.wrapping_add(1);
+                st.log_head = head;
+                st.jsb.sequence = st.next_seq;
+                st.jsb.start = 0;
+                self.write_journal_sb(st)
+            })();
+
+            if let Err(e) = res {
+                for (k, v) in entries {
+                    st.dirty.entry(k).or_insert(v);
+                }
+                return Err(e);
             }
-
-            // Flush descriptor + data blocks to the journal before writing the commit block.
-            self.bdev.sync()?;
-            let _ = self.bdev.issue_flush();
-
-            let commit_jblk = head;
-            head = advance(head);
-            write_commit_block(&st.jsb, seq, &mut desc_blk);
-            self.write_journal_block(commit_jblk, &desc_blk)?;
-            let _ = self.bdev.issue_flush();
-
-            // Checkpoint every metadata block to its home location, flush, and keep journal SB clean.
-            for (fs_blk, bytes) in &entries {
-                let bh = self.bdev.getblk(*fs_blk, self.blocksize)?;
-                bh.write_data(0, bytes);
-                bh.set_uptodate();
-                bh.mark_dirty();
-            }
-            self.bdev.sync()?;
-            let _ = self.bdev.issue_flush();
-
-            st.next_seq = seq.wrapping_add(1);
-            st.log_head = head;
-            st.jsb.sequence = st.next_seq;
-            st.jsb.start = 0;
-            self.write_journal_sb(st)
+            Ok(())
         }
     }
 
@@ -406,10 +433,16 @@ mod runtime {
         }
         // SAFETY: caller guarantees `j` is live.
         let jr = unsafe { &*j };
-        let mut st = jr.state.lock();
-        match jr.commit_locked(&mut st) {
-            Ok(()) => 0,
-            Err(e) => e,
+        loop {
+            let mut st = jr.state.lock();
+            if st.active_handles == 0 {
+                return match jr.commit_locked(&mut st) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                };
+            }
+            drop(st);
+            hk_mod::sync::cond_resched();
         }
     }
     hk_mod::export_symbol!(jbd2_journal_force_commit);

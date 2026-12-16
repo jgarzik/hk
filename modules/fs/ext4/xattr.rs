@@ -351,6 +351,27 @@ pub fn remove_system_data_locked(meta: &mut InodeMeta) {
     }
 }
 
+/// Release one reference to an external xattr block (`i_file_acl`): decrements
+/// `h_refcount` in place when shared (`h_refcount > 1`), or frees the block when
+/// the last reference drops.
+pub fn release_file_acl(esb: &Ext4Sb, sb: Sb, blk_nr: u64, tx: Option<&TxHandle>) -> ModResult<()> {
+    if blk_nr == 0 {
+        return Ok(());
+    }
+    let mut blk = read_ext_block(esb, blk_nr)?;
+    let refcnt = le32(&blk, 4);
+    if refcnt > 1 {
+        put_le32(&mut blk, 4, refcnt - 1);
+        if esb.has_metadata_csum {
+            let c = crc32c::xattr_block_csum(esb.csum_seed, blk_nr, &blk);
+            put_le32(&mut blk, 0x10, c);
+        }
+        write_meta_block(esb, blk_nr, &blk, tx)
+    } else {
+        balloc::free_blocks(esb, sb, blk_nr, 1, tx)
+    }
+}
+
 /// VFS `setxattr` / `removexattr` (`val == None` removes the attribute).
 #[expect(clippy::too_many_arguments)]
 pub fn set_or_remove_xattr(
@@ -454,26 +475,27 @@ pub fn set_or_remove_xattr(
     sort_entries(&mut ibody_entries);
     sort_entries(&mut ext_entries);
 
-    // Repack ibody.
-    if ibody_entries.is_empty() {
-        meta.ibody_xattr.fill(0);
+    // Prepare packed ibody buffer BEFORE mutating `meta` so `ENOSPC`/`ENOMEM`
+    // in external block packing/allocation leaves `meta` completely untouched.
+    let new_ibody_opt = if ibody_entries.is_empty() {
+        None
     } else {
         let mut new_ibody = hk_mod::try_vec(meta.ibody_xattr.len(), 0u8)?;
         if !pack_region(&ibody_entries, &mut new_ibody, 4, 4, false)? {
             return Err(ENOSPC);
         }
         put_le32(&mut new_ibody, 0, EXT4_XATTR_MAGIC);
-        meta.ibody_xattr = new_ibody;
-    }
+        Some(new_ibody)
+    };
 
-    // Repack or free external xattr block.
+    // Prepare external xattr block (copy-on-write if shared `h_refcount > 1`) before mutating `meta`.
     let sec_per_blk = u64::from(esb.block_size / 512);
     if ext_entries.is_empty() {
-        if meta.file_acl != 0 {
-            let old = meta.file_acl;
+        let old = meta.file_acl;
+        if old != 0 {
+            release_file_acl(esb, sb, old, tx)?;
             meta.file_acl = 0;
             meta.blocks_512 = meta.blocks_512.saturating_sub(sec_per_blk);
-            balloc::free_blocks(esb, sb, old, 1, tx)?;
         }
     } else {
         let bs = esb.block_size as usize;
@@ -481,18 +503,21 @@ pub fn set_or_remove_xattr(
         if !pack_region(&ext_entries, &mut blk, 32, 0, true)? {
             return Err(ENOSPC);
         }
-        let target_blk = if meta.file_acl != 0 {
-            meta.file_acl
+        let old = meta.file_acl;
+        let old_shared = if old != 0 {
+            let cur = read_ext_block(esb, old)?;
+            le32(&cur, 4) > 1
         } else {
-            let b = balloc::alloc_block(esb, esb.inode_group(ino), tx)?;
-            meta.file_acl = b;
-            meta.blocks_512 += sec_per_blk;
-            b
+            false
+        };
+        let (target_blk, allocated_new) = if old != 0 && !old_shared {
+            (old, false)
+        } else {
+            (balloc::alloc_block(esb, esb.inode_group(ino), tx)?, true)
         };
         put_le32(&mut blk, 0, EXT4_XATTR_MAGIC);
         put_le32(&mut blk, 4, 1); // h_refcount
         put_le32(&mut blk, 8, 1); // h_blocks
-        put_le32(&mut blk, 12, 0); // h_hash (computed below)
         let mut bhash = 0u32;
         for e in &ext_entries {
             let eh = xattr_entry_hash(&e.name, &e.val);
@@ -503,7 +528,24 @@ pub fn set_or_remove_xattr(
             let c = crc32c::xattr_block_csum(esb.csum_seed, target_blk, &blk);
             put_le32(&mut blk, 0x10, c);
         }
-        write_meta_block(esb, target_blk, &blk, tx)?;
+        if let Err(e) = write_meta_block(esb, target_blk, &blk, tx) {
+            if allocated_new {
+                let _ = balloc::free_blocks(esb, sb, target_blk, 1, tx);
+            }
+            return Err(e);
+        }
+        if old_shared {
+            let _ = release_file_acl(esb, sb, old, tx);
+        } else if allocated_new {
+            meta.blocks_512 += sec_per_blk;
+        }
+        meta.file_acl = target_blk;
+    }
+
+    // Commit repacked ibody only after all fallible external block operations succeeded.
+    match new_ibody_opt {
+        Some(buf) => meta.ibody_xattr = buf,
+        None => meta.ibody_xattr.fill(0),
     }
 
     Ok(())

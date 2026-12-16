@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use hk_mod::err::{EFSCORRUPTED, ENOENT, ENOMEM, ModResult};
 use hk_mod::fs::{DirCtx, Sb};
 
-use crate::balloc::write_meta_block;
+use crate::balloc::{self, write_meta_block};
 use crate::crc32c;
 use crate::extents;
 use crate::jbd2_ffi::TxHandle;
@@ -619,6 +619,9 @@ fn collect_dir_entries(
 
 /// Convert an inline or HTree-indexed directory into clean linear blocks so all
 /// mutations maintain 100% `e2fsck`-valid directory blocks and checksums.
+///
+/// Allocates and writes all replacement linear blocks BEFORE swapping the extent
+/// tree or freeing old HTree blocks, so `ENOSPC`/`ENOMEM` never loses entries.
 fn ensure_linear_dir(
     esb: &Ext4Sb,
     sb: Sb,
@@ -631,58 +634,68 @@ fn ensure_linear_dir(
         return Ok(());
     }
     let entries = collect_dir_entries(esb, dir_ino, dir_gen, meta)?;
-    // Free old blocks (or strip inline data) and rebuild clean linear directory blocks.
-    if meta.has_inline_data() {
-        xattr::remove_system_data_locked(meta);
-        meta.flags &= !iflags::INLINE_DATA;
-        meta.flags |= iflags::EXTENTS;
-        extents::init_root_extent_header(&mut meta.i_block);
-    } else {
-        extents::truncate_blocks(esb, sb, dir_ino, dir_gen, meta, 0, tx)?;
-        meta.flags &= !iflags::INDEX;
-    }
-
     let bs = esb.block_size as usize;
     let usable = dir_block_usable(esb);
+    let goal = esb.inode_group(dir_ino);
+
     let mut blk = hk_mod::try_vec(bs, 0u8)?;
-    let mut lblk = 0u64;
+    let mut new_pblks: Vec<u64> = Vec::new();
     let mut off = 0usize;
     let mut prev_off: Option<usize> = None;
 
-    let flush_block = |lblk: u64,
-                       blk: &mut [u8],
-                       prev_off: Option<usize>,
-                       meta: &mut InodeMeta|
-     -> ModResult<()> {
-        if let Some(po) = prev_off {
-            put_le16(blk, po + 4, encode_rec_len(usable - po));
-        } else {
-            put_le32(blk, 0, 0);
-            put_le16(blk, 4, encode_rec_len(usable));
-        }
-        stamp_dir_tail(esb, dir_ino, dir_gen, blk);
-        let (Some(pblk), _) =
-            extents::map_block_rw(esb, sb, dir_ino, dir_gen, meta, lblk, true, tx)?
-        else {
-            return Err(EFSCORRUPTED);
+    let build_res = (|| -> ModResult<()> {
+        let mut emit_block = |blk: &mut [u8], prev_off: Option<usize>| -> ModResult<()> {
+            if let Some(po) = prev_off {
+                put_le16(blk, po + 4, encode_rec_len(usable - po));
+            } else {
+                put_le32(blk, 0, 0);
+                put_le16(blk, 4, encode_rec_len(usable));
+            }
+            stamp_dir_tail(esb, dir_ino, dir_gen, blk);
+            new_pblks.try_reserve(1).map_err(|_| ENOMEM)?;
+            let pblk = balloc::alloc_block(esb, goal, tx)?;
+            new_pblks.push(pblk);
+            write_meta_block(esb, pblk, blk, tx)
         };
-        write_meta_block(esb, pblk, blk, tx)
-    };
 
-    for e in &entries {
-        let need = (8 + e.name.len()).next_multiple_of(4);
-        if off + need > usable {
-            flush_block(lblk, &mut blk, prev_off, meta)?;
-            blk.fill(0);
-            lblk += 1;
-            off = 0;
+        for e in &entries {
+            let need = (8 + e.name.len()).next_multiple_of(4);
+            if off + need > usable {
+                emit_block(&mut blk, prev_off)?;
+                blk.fill(0);
+                off = 0;
+            }
+            write_entry(&mut blk, off, e.ino, need, e.ftype, &e.name);
+            prev_off = Some(off);
+            off += need;
         }
-        write_entry(&mut blk, off, e.ino, need, e.ftype, &e.name);
-        prev_off = Some(off);
-        off += need;
+        emit_block(&mut blk, prev_off)
+    })();
+
+    if let Err(e) = build_res {
+        for &p in &new_pblks {
+            let _ = balloc::free_blocks(esb, sb, p, 1, tx);
+        }
+        return Err(e);
     }
-    flush_block(lblk, &mut blk, prev_off, meta)?;
-    meta.size = (lblk + 1) * u64::from(esb.block_size);
+
+    // All new linear blocks are written on disk: atomically swap extent tree and
+    // free old blocks (or clear inline_data).
+    let was_inline = meta.has_inline_data();
+    if let Err(e) = extents::replace_all_blocks(esb, sb, dir_ino, dir_gen, meta, &new_pblks, tx) {
+        for &p in &new_pblks {
+            let _ = balloc::free_blocks(esb, sb, p, 1, tx);
+        }
+        return Err(e);
+    }
+    if was_inline {
+        xattr::remove_system_data_locked(meta);
+        meta.flags &= !iflags::INLINE_DATA;
+        meta.flags |= iflags::EXTENTS;
+    } else {
+        meta.flags &= !iflags::INDEX;
+    }
+    meta.size = (new_pblks.len() as u64) * u64::from(esb.block_size);
     Ok(())
 }
 

@@ -202,12 +202,12 @@ resolve_root() {
 
 DEV=
 i=0
-while [ $i -lt 50 ]; do
-    DEV=$(resolve_root "$ROOT")
-    [ -n "$DEV" ] && [ -b "$DEV" ] && break
-    sleep 1
-    i=$((i + 1))
-done
+    while [ $i -lt 50 ]; do
+        DEV=$(resolve_root "$ROOT" || true)
+        [ -n "$DEV" ] && [ -b "$DEV" ] && break
+        sleep 1
+        i=$((i + 1))
+    done
 if [ -z "$DEV" ] || [ ! -b "$DEV" ]; then
     echo "initramfs: FAILED to resolve root=$ROOT" >&2
     ls -la /dev/vd* >&2 || true
@@ -234,7 +234,14 @@ DISK_INIT
     (cd "$INITRD_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --owner=0:0 --quiet > "$COMBINED_CPIO")
     if [ "$KERNEL_KIND" = hk ]; then
         MOD_CPIO="$TOP/target/modules/$ARCH/modules.cpio"
-        [ -f "$MOD_CPIO" ] || "$TOP/tools/build-modules.sh" "$ARCH" >/dev/null
+        if [ "$ARCH" = x86_64 ]; then
+            HK_K="$TOP/target/x86_64-unknown-none/release/kernel"
+        else
+            HK_K="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
+        fi
+        if [ ! -f "$MOD_CPIO" ] || [ "$HK_K" -nt "$MOD_CPIO" ]; then
+            "$TOP/tools/build-modules.sh" "$ARCH" >/dev/null
+        fi
         cat "$MOD_CPIO" >> "$COMBINED_CPIO"
     fi
 

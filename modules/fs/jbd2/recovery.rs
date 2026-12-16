@@ -170,9 +170,8 @@ pub fn recover(j: &Jbd2Journal, st: &mut TxState) -> ModResult<u32> {
                 for tag in tags {
                     j.read_journal_block(cur, &mut data_buf)?;
                     cur = wrap_next(first, maxlen, cur);
-                    if tag.flags & tag_flags::ESCAPE != 0 {
-                        put_be32(&mut data_buf, 0, JBD2_MAGIC_NUMBER);
-                    }
+                    // Linux `jbd2_block_tag_csum_verify` hashes the on-journal
+                    // (pre-unescape) block bytes before restoring `JBD2_MAGIC_NUMBER`.
                     if st.jsb.has_csum_v3() {
                         let calc = data_block_csum(st.jsb.csum_seed, next_seq, &data_buf);
                         if calc != tag.csum {
@@ -183,6 +182,9 @@ pub fn recover(j: &Jbd2Journal, st: &mut TxState) -> ModResult<u32> {
                         if calc != (tag.csum & 0xffff) {
                             return Err(EFSCORRUPTED);
                         }
+                    }
+                    if tag.flags & tag_flags::ESCAPE != 0 {
+                        put_be32(&mut data_buf, 0, JBD2_MAGIC_NUMBER);
                     }
                     if revoked
                         .get(&tag.fs_block)

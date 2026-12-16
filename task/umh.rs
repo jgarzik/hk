@@ -7,7 +7,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 
 use crate::sync::spin::Mutex as SpinMutex;
 use crate::sync::waitqueue::WaitQueue;
@@ -18,9 +18,13 @@ use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::try_to_vec;
 
+const UMH_PENDING: u8 = 0;
+const UMH_WRITING: u8 = 1;
+const UMH_READY: u8 = 2;
+
 /// Completion block shared between a usermode helper task and its caller.
 pub struct UmhDone {
-    done: AtomicBool,
+    state: AtomicU8,
     /// Linux wait status word (>= 0) on normal/signal exit, or negative errno if
     /// `do_execve` failed before entering userspace.
     status: AtomicI32,
@@ -30,7 +34,7 @@ pub struct UmhDone {
 impl UmhDone {
     fn new() -> Self {
         Self {
-            done: AtomicBool::new(false),
+            state: AtomicU8::new(UMH_PENDING),
             status: AtomicI32::new(0),
             wq: WaitQueue::new(),
         }
@@ -38,15 +42,26 @@ impl UmhDone {
 
     /// Record completion status (first writer wins) and wake any waiter.
     pub(crate) fn complete(&self, status: i32) {
-        if !self.done.swap(true, Ordering::AcqRel) {
-            self.status.store(status, Ordering::Release);
+        if self
+            .state
+            .compare_exchange(
+                UMH_PENDING,
+                UMH_WRITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.status.store(status, Ordering::Relaxed);
+            self.state.store(UMH_READY, Ordering::Release);
+            self.wq.wake_all();
         }
-        self.wq.wake_all();
     }
 
     fn wait(&self) -> i32 {
-        self.wq.wait_event(|| self.done.load(Ordering::Acquire));
-        self.status.load(Ordering::Acquire)
+        self.wq
+            .wait_event(|| self.state.load(Ordering::Acquire) == UMH_READY);
+        self.status.load(Ordering::Relaxed)
     }
 }
 

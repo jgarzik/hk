@@ -125,6 +125,15 @@ impl ModuleArchOps for super::Aarch64Arch {
         matches!(r_type, R_AARCH64_ADR_GOT_PAGE | R_AARCH64_LD64_GOT_LO12_NC)
     }
 
+    fn reloc_width(r_type: u32) -> u64 {
+        match r_type {
+            R_AARCH64_NONE => 0,
+            R_AARCH64_ABS64 | R_AARCH64_PREL64 => 8,
+            R_AARCH64_ABS16 | R_AARCH64_PREL16 => 2,
+            _ => 4,
+        }
+    }
+
     unsafe fn apply_relocate_add(
         loc: *mut u8,
         r_type: u32,

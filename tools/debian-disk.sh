@@ -56,15 +56,15 @@ exec 9>"$CACHED_IMG.lock"
 flock 9
 if [ "${DEBIAN_NOCACHE:-0}" = 1 ] || [ ! -s "$CACHED_IMG" ]; then
     echo "debian-disk: building ext4 disk image ($DEB_ARCH, hash $HASH)..."
-    TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/hk-debian-disk.XXXXXX")
-    trap 'rm -rf "$TMPDIR"' EXIT
+    WORK=$(mktemp -d "${TMPDIR:-/tmp}/hk-debian-disk.XXXXXX")
+    trap 'rm -rf "$WORK" "$CACHED_IMG.tmp"' EXIT
 
     # Unpack cpio, install /etc/fstab, /etc/rc.local, /usr/local/bin/hk-deb-test,
     # and run mkfs.ext4 -d all inside one fakeroot session so uid/gid/setuid
     # metadata (including /usr/bin/su 4755) is preserved verbatim on ext4.
     fakeroot bash -euo pipefail -c '
-        TOP=$1; BASE_CPIO=$2; TMPDIR=$3; MKFS_EXT4=$4; FS_UUID=$5
-        ROOT="$TMPDIR/root"
+        TOP=$1; BASE_CPIO=$2; WORK=$3; MKFS_EXT4=$4; FS_UUID=$5
+        ROOT="$WORK/root"
         mkdir -p "$ROOT"
         (cd "$ROOT" && cpio -id --no-absolute-filenames --quiet < "$BASE_CPIO")
 
@@ -105,25 +105,25 @@ RCLOCAL
 
         # 510 MiB ext4 partition with Debian trixie defaults (has_journal,
         # extent, 64bit, metadata_csum, flex_bg, dir_index, etc.).
-        truncate -s 510M "$TMPDIR/p1.ext4"
-        nice "$MKFS_EXT4" -q -F -b 4096 -L hk-debian -U "$FS_UUID" \
-            -d "$ROOT" "$TMPDIR/p1.ext4" >/dev/null
-    ' _ "$TOP" "$BASE_CPIO" "$TMPDIR" "$MKFS_EXT4" "$FS_UUID"
+        truncate -s 510M "$WORK/p1.ext4"
+        E2FSPROGS_FAKE_TIME=1700000000 nice "$MKFS_EXT4" -q -F -b 4096 \
+            -L hk-debian -U "$FS_UUID" -E "hash_seed=$FS_UUID" \
+            -d "$ROOT" "$WORK/p1.ext4" >/dev/null
+    ' _ "$TOP" "$BASE_CPIO" "$WORK" "$MKFS_EXT4" "$FS_UUID"
 
-    "$E2FSCK" -fn "$TMPDIR/p1.ext4" >/dev/null
+    "$E2FSCK" -fn "$WORK/p1.ext4" >/dev/null
 
     # Wrap partition 1 in a 512 MiB GPT disk image (p1 at 1 MiB = sector 2048).
-    truncate -s 512M "$TMPDIR/disk.img"
-    "$SFDISK" --quiet --no-reread --no-tell-kernel "$TMPDIR/disk.img" <<EOF
+    truncate -s 512M "$CACHED_IMG.tmp"
+    "$SFDISK" --quiet --no-reread --no-tell-kernel "$CACHED_IMG.tmp" <<EOF
 label: gpt
 label-id: 6B4D2E10-0000-4000-8000-00000000DE00
 unit: sectors
 start=2048, size=1044480, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="hk-debian-root", uuid=$PART_UUID
 EOF
-    dd if="$TMPDIR/p1.ext4" of="$TMPDIR/disk.img" bs=1M seek=1 conv=notrunc status=none
-    mv "$TMPDIR/disk.img" "$CACHED_IMG.tmp"
+    dd if="$WORK/p1.ext4" of="$CACHED_IMG.tmp" bs=1M seek=1 conv=notrunc status=none
     mv "$CACHED_IMG.tmp" "$CACHED_IMG"
-    rm -rf "$TMPDIR"
+    rm -rf "$WORK"
     trap - EXIT
 else
     echo "debian-disk: cached $CACHED_IMG"

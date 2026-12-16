@@ -768,6 +768,9 @@ pub trait ModuleArchOps {
     /// Whether `r_type` needs an 8-byte read-only GOT slot in `MOD_RODATA`.
     fn needs_got_slot(r_type: u32) -> bool;
 
+    /// Byte width written at `loc` by relocation `r_type` (0 for `NONE`, 2/4/8 otherwise).
+    fn reloc_width(r_type: u32) -> u64;
+
     /// Apply one `Elf64_Rela` relocation at writable target address `loc`
     /// (which will execute/be read at `loc as u64`), resolving against
     /// `sym_val` + `addend`.

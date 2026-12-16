@@ -651,13 +651,16 @@ pub fn load_elf(
             if r_sym >= sym_count {
                 return Err(KernelError::ExecFormat);
             }
-            // Bounds-check relocation offset within the target section (up to 8 bytes).
-            let end_off = rela
-                .r_offset
-                .checked_add(4)
-                .ok_or(KernelError::ExecFormat)?;
-            if rela.r_offset >= target_len || end_off > target_len.next_multiple_of(8) {
-                return Err(KernelError::ExecFormat);
+            // Bounds-check exact relocation width strictly within `target_len`.
+            let width = CurrentArch::reloc_width(r_type);
+            if width > 0 {
+                let end_off = rela
+                    .r_offset
+                    .checked_add(width)
+                    .ok_or(KernelError::ExecFormat)?;
+                if end_off > target_len {
+                    return Err(KernelError::ExecFormat);
+                }
             }
             let loc = core::ptr::with_exposed_provenance_mut::<u8>(
                 target_base.wrapping_add(rela.r_offset) as usize,

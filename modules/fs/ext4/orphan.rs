@@ -11,6 +11,7 @@ use crate::crc32c;
 use crate::extents;
 use crate::jbd2_ffi::TxHandle;
 use crate::ondisk::{InodeDisk, compat, le32, put_le32, ro_compat};
+use crate::xattr;
 use crate::{Ext4Inode, Ext4Sb, InodeMeta};
 
 /// Clean up any unlinked orphan inodes left in `s_last_orphan` or `s_orphan_file_inum`
@@ -133,7 +134,7 @@ fn purge_orphan_inode(esb: &Ext4Sb, sb: Sb, ino: u32, disk: &InodeDisk) -> ModRe
     let mut meta = InodeMeta::from_disk(disk, alloc::vec::Vec::new());
     extents::truncate_blocks(esb, sb, ino, disk.generation, &mut meta, 0, tx.as_ref())?;
     if meta.file_acl != 0 {
-        balloc::free_blocks(esb, sb, meta.file_acl, 1, tx.as_ref())?;
+        xattr::release_file_acl(esb, sb, meta.file_acl, tx.as_ref())?;
         meta.file_acl = 0;
     }
     let mut cleared = disk.clone();
@@ -151,6 +152,10 @@ fn purge_orphan_inode(esb: &Ext4Sb, sb: Sb, ino: u32, disk: &InodeDisk) -> ModRe
 }
 
 /// Add an unlinked-while-open inode to the `s_last_orphan` linked list.
+///
+/// Serialized entirely under `esb.state.lock()` with the in-memory `st.orphans`
+/// mirror so out-of-order evictions and concurrent inode writebacks never
+/// corrupt or resurrect deleted orphan links.
 pub fn orphan_add(
     esb: &Ext4Sb,
     ino: u32,
@@ -161,15 +166,24 @@ pub fn orphan_add(
         return Ok(());
     }
     let mut st = esb.state.lock();
+    st.orphans.try_reserve(1).map_err(|_| hk_mod::err::ENOMEM)?;
     let prev_head = st.disk.last_orphan;
+    st.orphans.insert(0, ino);
+    st.disk.last_orphan = ino;
     meta.dtime = prev_head;
     meta.in_orphan = true;
-    st.disk.last_orphan = ino;
-    write_superblock_locked(esb, &mut st, false, tx)?;
+    if let Err(e) = write_superblock_locked(esb, &mut st, false, tx) {
+        st.orphans.remove(0);
+        st.disk.last_orphan = prev_head;
+        meta.dtime = 0;
+        meta.in_orphan = false;
+        return Err(e);
+    }
     Ok(())
 }
 
-/// Remove `ino` from `s_last_orphan` during eviction (walks at most the live list).
+/// Remove `ino` from `s_last_orphan` during eviction, updating either `s_last_orphan`
+/// or its predecessor's on-disk `i_dtime` atomically under `esb.state.lock()`.
 pub fn orphan_del(
     esb: &Ext4Sb,
     ino: u32,
@@ -180,43 +194,41 @@ pub fn orphan_del(
         return Ok(());
     }
     meta.in_orphan = false;
-    let next_of_me = meta.dtime;
     meta.dtime = 0;
 
     let mut st = esb.state.lock();
-    if st.disk.last_orphan == ino {
+    let Some(pos) = st.orphans.iter().position(|&x| x == ino) else {
+        return Ok(());
+    };
+    let next_of_me = st.orphans.get(pos + 1).copied().unwrap_or(0);
+    st.orphans.remove(pos);
+
+    if pos == 0 {
         st.disk.last_orphan = next_of_me;
         write_superblock_locked(esb, &mut st, false, tx)?;
         return Ok(());
     }
-    // Walk on-disk chain to unlink `ino` from its predecessor.
-    let mut prev = st.disk.last_orphan;
-    drop(st);
 
-    let mut steps = 0u32;
-    while prev != 0 && steps < 4096 {
-        steps += 1;
-        let Ok(raw) = esb.read_raw_inode(prev) else {
-            break;
+    // Non-head removal: update predecessor's on-disk `i_dtime` while holding `st`.
+    let prev_ino = st.orphans[pos - 1];
+    let isz = usize::from(esb.inode_size);
+    let bs = esb.block_size as usize;
+    let (blk_nr, off) = esb.inode_location(&st, prev_ino)?;
+    let mut blk = hk_mod::try_vec(bs, 0u8)?;
+    esb.bread(blk_nr)?.read_data(0, &mut blk);
+    let raw_prev = &blk[off..off + isz];
+    if let Ok(mut pdisk) = InodeDisk::parse(&st.disk, prev_ino, raw_prev) {
+        pdisk.dtime = next_of_me;
+        let xstart = 128 + usize::from(pdisk.extra_isize);
+        let xtail = if xstart < isz {
+            hk_mod::try_to_vec(&raw_prev[xstart..isz])?
+        } else {
+            alloc::vec::Vec::new()
         };
-        let Ok(mut pdisk) = ({
-            let st = esb.state.lock();
-            InodeDisk::parse(&st.disk, prev, &raw)
-        }) else {
-            break;
-        };
-        if pdisk.dtime == ino {
-            pdisk.dtime = next_of_me;
-            let xstart = 128 + usize::from(pdisk.extra_isize);
-            let xtail = if xstart < raw.len() {
-                &raw[xstart..]
-            } else {
-                &[]
-            };
-            esb.write_raw_inode_disk(prev, &pdisk, xtail, tx)?;
-            break;
-        }
-        prev = pdisk.dtime;
+        let mut enc = hk_mod::try_vec(isz, 0u8)?;
+        pdisk.encode(&st.disk, prev_ino, &xtail, &mut enc);
+        blk[off..off + isz].copy_from_slice(&enc);
+        write_meta_block(esb, blk_nr, &blk, tx)?;
     }
     Ok(())
 }

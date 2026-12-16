@@ -127,8 +127,12 @@ fn direct_read(
     let bs = blocksize(inode, pos, to.alignment())?;
     filemap::write_and_wait_range(inode, pos, last(pos, count))?;
     let len = (size.next_multiple_of(bs) - pos).min(count as u64) as usize;
+    let m = match map_extents(fs, inode, pos, len, false) {
+        Ok(Some(m)) => m,
+        Ok(None) | Err(KernelError::OperationNotSupported) => return Ok(0),
+        Err(e) => return Err(e),
+    };
     to.truncate(len);
-    let m = map_extents(fs, inode, pos, len, false)?.ok_or(KernelError::Io)?;
     let _dio = inode.dio_guard();
     let n = dio::direct_io_map(bdev, to, &m, lock)?;
     Ok(n.min((size - pos) as usize))

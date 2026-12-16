@@ -37,6 +37,14 @@ impl ModuleArchOps for super::X86_64Arch {
         )
     }
 
+    fn reloc_width(r_type: u32) -> u64 {
+        match r_type {
+            R_X86_64_NONE => 0,
+            R_X86_64_64 | R_X86_64_PC64 => 8,
+            _ => 4,
+        }
+    }
+
     unsafe fn apply_relocate_add(
         loc: *mut u8,
         r_type: u32,

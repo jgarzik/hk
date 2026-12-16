@@ -210,6 +210,7 @@ pub struct SuperBlockDisk {
     pub hash_seed: [u32; 4],
     pub def_hash_version: u8,
     pub desc_size: u16,
+    pub reserved_gdt_blocks: u16,
     pub first_meta_bg: u32,
     pub log_groups_per_flex: u8,
     pub csum_seed: u32,
@@ -308,9 +309,12 @@ impl SuperBlockDisk {
         let clusters_per_group = le32(raw, 0x24);
         let inodes_per_group = le32(raw, 0x28);
 
+        let max_bits = block_size.saturating_mul(8);
         if blocks_count == 0
             || blocks_per_group == 0
+            || blocks_per_group > max_bits
             || inodes_per_group == 0
+            || inodes_per_group > max_bits
             || inodes_count == 0
             || u64::from(first_data_block) >= blocks_count
         {
@@ -350,11 +354,15 @@ impl SuperBlockDisk {
         let journal_inum = le32(raw, 0xe0);
         let last_orphan = le32(raw, 0xe8);
         let orphan_file_inum = le32(raw, 0x28c);
+        let reserved_gdt_blocks = le16(raw, 0xce);
         let first_meta_bg = le32(raw, 0x104);
         let log_groups_per_flex = raw[0x174];
 
         let data_blocks = blocks_count - u64::from(first_data_block);
         let groups_count = data_blocks.div_ceil(u64::from(blocks_per_group));
+        if u64::from(inodes_count) > groups_count.saturating_mul(u64::from(inodes_per_group)) {
+            return Err(EFSCORRUPTED);
+        }
 
         Ok(Self {
             inodes_count,
@@ -381,6 +389,7 @@ impl SuperBlockDisk {
             hash_seed,
             def_hash_version,
             desc_size,
+            reserved_gdt_blocks,
             first_meta_bg,
             log_groups_per_flex,
             csum_seed,
@@ -583,6 +592,12 @@ impl GroupDesc {
             } else {
                 0
             };
+        if block_bitmap >= sb.blocks_count
+            || inode_bitmap >= sb.blocks_count
+            || inode_table >= sb.blocks_count
+        {
+            return Err(EFSCORRUPTED);
+        }
         let mut raw_buf = [0u8; 64];
         raw_buf[..dsz].copy_from_slice(d);
         Ok(Self {

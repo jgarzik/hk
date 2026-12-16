@@ -2,6 +2,7 @@
 //! kernel-exported `hk_sleep_mutex_*`, `hk_spin_lock_*`, and `hk_current_*`.
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
 use crate::abi::{
@@ -40,7 +41,10 @@ impl<T> SleepMutex<T> {
     pub fn lock(&self) -> SleepMutexGuard<'_, T> {
         // SAFETY: `self.raw` is a live kernel sleeping mutex.
         unsafe { hk_sleep_mutex_lock(self.raw) };
-        SleepMutexGuard { m: self }
+        SleepMutexGuard {
+            m: self,
+            _not_send: PhantomData,
+        }
     }
 }
 
@@ -53,6 +57,7 @@ impl<T> Drop for SleepMutex<T> {
 
 pub struct SleepMutexGuard<'a, T> {
     m: &'a SleepMutex<T>,
+    _not_send: PhantomData<*mut ()>,
 }
 
 impl<T> Deref for SleepMutexGuard<'_, T> {
@@ -105,7 +110,10 @@ impl<T> SpinLock<T> {
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         // SAFETY: `self.raw` is a live kernel spinlock.
         unsafe { hk_spin_lock_acquire(self.raw) };
-        SpinLockGuard { l: self }
+        SpinLockGuard {
+            l: self,
+            _not_send: PhantomData,
+        }
     }
 }
 
@@ -118,6 +126,7 @@ impl<T> Drop for SpinLock<T> {
 
 pub struct SpinLockGuard<'a, T> {
     l: &'a SpinLock<T>,
+    _not_send: PhantomData<*mut ()>,
 }
 
 impl<T> Deref for SpinLockGuard<'_, T> {

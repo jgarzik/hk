@@ -5,6 +5,7 @@
 //! `kernel/fs/ext4/ext4.ko: kernel/fs/jbd2/jbd2.ko` into `modules.dep`.
 
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use hk_mod::abi::HkBdev;
 use hk_mod::blk::Bdev;
@@ -45,7 +46,7 @@ unsafe extern "C" {
 
 /// Owned JBD2 journal instance attached to an `Ext4Sb`.
 pub struct Journal {
-    raw: *mut Jbd2Journal,
+    raw: AtomicPtr<Jbd2Journal>,
 }
 
 // SAFETY: `Jbd2Journal` serializes all access internally with its kernel `SleepMutex`.
@@ -67,7 +68,7 @@ impl Journal {
             let f = unsafe { &mut *ctx.cast::<F>() };
             f(jblk)
         }
-        // SAFETY: `bdev` stays live until `Ext4Sb` is dropped (after `Journal::drop`).
+        // SAFETY: `bdev` stays live until `destroy_now()` in `ext4_put_super` (or `Drop`).
         let raw = unsafe {
             jbd2_journal_init_inode(
                 bdev.as_raw(),
@@ -80,7 +81,9 @@ impl Journal {
         if raw.is_null() {
             Err(EIO)
         } else {
-            Ok(Self { raw })
+            Ok(Self {
+                raw: AtomicPtr::new(raw),
+            })
         }
     }
 
@@ -96,8 +99,12 @@ impl Journal {
 
     #[cfg(not(test))]
     pub fn load(&self, ro: bool) -> ModResult<()> {
-        // SAFETY: `self.raw` is valid.
-        check(unsafe { jbd2_journal_load(self.raw, ro) })
+        let p = self.raw.load(Ordering::Acquire);
+        if p.is_null() {
+            return Err(EIO);
+        }
+        // SAFETY: `p` is valid while not destroyed.
+        check(unsafe { jbd2_journal_load(p, ro) })
     }
 
     #[cfg(test)]
@@ -107,8 +114,12 @@ impl Journal {
 
     #[cfg(not(test))]
     pub fn is_dirty(&self) -> bool {
-        // SAFETY: `self.raw` is valid.
-        unsafe { jbd2_journal_is_dirty(self.raw) }
+        let p = self.raw.load(Ordering::Acquire);
+        if p.is_null() {
+            return false;
+        }
+        // SAFETY: `p` is valid while not destroyed.
+        unsafe { jbd2_journal_is_dirty(p) }
     }
 
     #[cfg(test)]
@@ -118,8 +129,12 @@ impl Journal {
 
     #[cfg(not(test))]
     pub fn start(&self) -> ModResult<TxHandle> {
-        // SAFETY: `self.raw` is valid.
-        let h = unsafe { jbd2_journal_start(self.raw) };
+        let p = self.raw.load(Ordering::Acquire);
+        if p.is_null() {
+            return Err(EIO);
+        }
+        // SAFETY: `p` is valid while not destroyed.
+        let h = unsafe { jbd2_journal_start(p) };
         if h.is_null() {
             Err(ENOMEM)
         } else {
@@ -134,24 +149,35 @@ impl Journal {
 
     #[cfg(not(test))]
     pub fn force_commit(&self) -> ModResult<()> {
-        // SAFETY: `self.raw` is valid.
-        check(unsafe { jbd2_journal_force_commit(self.raw) })
+        let p = self.raw.load(Ordering::Acquire);
+        if p.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `p` is valid while not destroyed.
+        check(unsafe { jbd2_journal_force_commit(p) })
     }
 
     #[cfg(test)]
     pub fn force_commit(&self) -> ModResult<()> {
         Ok(())
     }
+
+    /// Explicitly destroy the journal while `s_bdev_file` is guaranteed open (`put_super`).
+    pub fn destroy_now(&self) {
+        #[cfg(not(test))]
+        {
+            let p = self.raw.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            if !p.is_null() {
+                // SAFETY: `p` was owned by `self` and swapped out atomically.
+                let _ = unsafe { jbd2_journal_destroy(p) };
+            }
+        }
+    }
 }
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        #[cfg(not(test))]
-        if !self.raw.is_null() {
-            // SAFETY: owned by `self`.
-            let _ = unsafe { jbd2_journal_destroy(self.raw) };
-            self.raw = core::ptr::null_mut();
-        }
+        self.destroy_now();
     }
 }
 

@@ -1177,22 +1177,26 @@ impl FileOps for ModuleFs {
 // ============================================================================
 
 fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
-    let fs: &'static ModuleFs = {
+    // Acquire the module reference while holding `MOD_FS_LIST.lock()` so a
+    // concurrent `unregister_mod_fs` cannot remove and free `ModuleFs` before
+    // `try_module_get` pins the owning module.
+    let (fs, mut mod_ref_opt): (&'static ModuleFs, Option<ModuleRef>) = {
         let list = MOD_FS_LIST.lock();
-        list.iter()
+        let fs = list
+            .iter()
             .copied()
             .find(|m| {
                 m.fs_type
                     .get()
                     .is_some_and(|t| core::ptr::eq(*t, fc.fs_type))
             })
-            .ok_or(KernelError::NoDevice)?
+            .ok_or(KernelError::NoDevice)?;
+        let mod_ref = match &fs.owner {
+            Some(m) => Some(try_module_get(m).ok_or(KernelError::NoDevice)?),
+            None => None,
+        };
+        (fs, mod_ref)
     };
-    let mod_ref = match &fs.owner {
-        Some(m) => Some(try_module_get(m).ok_or(KernelError::NoDevice)?),
-        None => None,
-    };
-    let mut mod_ref_opt = mod_ref;
     get_tree_bdev(fc, fs, |sb| {
         if fs.has_d_ops {
             sb.set_d_op(&MOD_DENTRY_OPS);
@@ -1226,20 +1230,38 @@ pub(crate) fn register_mod_fs(ops: HkFsOps) -> Result<*mut ModuleFs, KernelError
     let name_str = unsafe { core::ffi::CStr::from_ptr(ops.name.cast()) }
         .to_str()
         .map_err(|_| KernelError::InvalidArgument)?;
-    let leaked_name: &'static str = Box::leak(String::from(name_str).into_boxed_str());
+    let mut name_buf = String::new();
+    name_buf
+        .try_reserve_exact(name_str.len())
+        .map_err(|_| KernelError::OutOfMemory)?;
+    name_buf.push_str(name_str);
+    let name_box: Box<str> = name_buf.into_boxed_str();
+    let leaked_name: &'static str = Box::leak(name_box);
 
     let has_d_ops = ops.d_ops.d_hash.is_some()
         || ops.d_ops.d_compare.is_some()
         || ops.d_ops.d_revalidate.is_some();
 
     let owner = current_loading_module();
-    let mfs_ref: &'static ModuleFs = Box::leak(try_box(ModuleFs {
+    let mfs_box = match try_box(ModuleFs {
         ops,
         owner,
         fs_type: spin::Once::new(),
         has_d_ops,
-    })?);
-    let fs_type: &'static FileSystemType = Box::leak(try_box(FileSystemType {
+    }) {
+        Ok(b) => b,
+        Err(e) => {
+            // SAFETY: `leaked_name` was allocated by `Box::leak` above and never published.
+            unsafe {
+                drop(Box::from_raw(
+                    core::ptr::from_ref::<str>(leaked_name).cast_mut(),
+                ))
+            };
+            return Err(e);
+        }
+    };
+    let mfs_ref: &'static ModuleFs = Box::leak(mfs_box);
+    let fs_type_box = match try_box(FileSystemType {
         name: leaked_name,
         fs_flags: ops.fs_flags,
         mount: mod_fs_mount,
@@ -1247,22 +1269,55 @@ pub(crate) fn register_mod_fs(ops: HkFsOps) -> Result<*mut ModuleFs, KernelError
         file_ops: mfs_ref,
         next: FsNext::new(None),
         fs_supers: FsSupers::new(WeakList::new()),
-    })?);
+    }) {
+        Ok(b) => b,
+        Err(e) => {
+            // SAFETY: neither `mfs_ref` nor `leaked_name` has been published.
+            unsafe {
+                drop(Box::from_raw(core::ptr::from_ref(mfs_ref).cast_mut()));
+                drop(Box::from_raw(
+                    core::ptr::from_ref::<str>(leaked_name).cast_mut(),
+                ));
+            }
+            return Err(e);
+        }
+    };
+    let fs_type: &'static FileSystemType = Box::leak(fs_type_box);
     mfs_ref.fs_type.call_once(|| fs_type);
 
     let ptr = core::ptr::from_ref(mfs_ref).cast_mut();
-    crate::util::kmem::grow_locked(
+    if let Err(e) = crate::util::kmem::grow_locked(
         || MOD_FS_LIST.lock(),
         |g| &mut **g,
         |mut list| {
             list.push(mfs_ref);
         },
-    )?;
+    ) {
+        // SAFETY: `mfs_ref`, `fs_type`, and `leaked_name` were never published.
+        unsafe {
+            drop(Box::from_raw(core::ptr::from_ref(fs_type).cast_mut()));
+            drop(Box::from_raw(
+                core::ptr::from_ref::<str>(leaked_name).cast_mut(),
+            ));
+            drop(Box::from_raw(ptr));
+        }
+        return Err(e);
+    }
 
     if let Err(e) = register_filesystem(fs_type) {
-        let mut list = MOD_FS_LIST.lock();
-        if let Some(pos) = list.iter().position(|p| core::ptr::eq(*p, mfs_ref)) {
-            list.remove(pos);
+        {
+            let mut list = MOD_FS_LIST.lock();
+            if let Some(pos) = list.iter().position(|p| core::ptr::eq(*p, mfs_ref)) {
+                list.remove(pos);
+            }
+        }
+        // SAFETY: `register_filesystem` failed so `fs_type` was never reachable via VFS.
+        unsafe {
+            drop(Box::from_raw(core::ptr::from_ref(fs_type).cast_mut()));
+            drop(Box::from_raw(
+                core::ptr::from_ref::<str>(leaked_name).cast_mut(),
+            ));
+            drop(Box::from_raw(ptr));
         }
         return Err(e);
     }

@@ -7,7 +7,7 @@ use hk_mod::sync::current_time;
 
 use crate::crc32c;
 use crate::jbd2_ffi::TxHandle;
-use crate::ondisk::{bg_flags, has_superblock_backup};
+use crate::ondisk::{bg_flags, compat, has_superblock_backup};
 use crate::{Ext4Sb, SbState};
 
 /// Write modified block `blk_nr` (`data` bytes) into buffer cache and log to `tx` (if any).
@@ -99,10 +99,15 @@ fn init_block_bitmap(esb: &Ext4Sb, st: &mut SbState, group: u32, bmp: &mut [u8])
     };
     if has_superblock_backup(&st.disk, u64::from(group)) {
         mark_if_in_group(bmp, g_start);
-        // Reserve GDT blocks following backup superblock.
+        // Reserve GDT blocks (plus `s_reserved_gdt_blocks` when RESIZE_INODE is set).
         let desc_per_blk = u64::from(st.disk.block_size) / u64::from(st.disk.desc_size);
         let gdt_blks = st.disk.groups_count.div_ceil(desc_per_blk);
-        for k in 1..=gdt_blks {
+        let res_gdt = if st.disk.feature_compat & compat::RESIZE_INODE != 0 {
+            u64::from(st.disk.reserved_gdt_blocks)
+        } else {
+            0
+        };
+        for k in 1..=(gdt_blks.saturating_add(res_gdt)) {
             mark_if_in_group(bmp, g_start + k);
         }
     }

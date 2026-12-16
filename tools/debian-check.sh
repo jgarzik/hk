@@ -36,14 +36,18 @@ case "$ARCH" in
         HK_KERNEL="$TOP/target/x86_64-unknown-none/release/kernel"
         MOD_CPIO="$TOP/target/modules/x86_64/modules.cpio"
         [ -f "$HK_KERNEL" ] || nice make build
-        [ -f "$MOD_CPIO" ] || nice make modules
+        if [ ! -f "$MOD_CPIO" ] || [ "$HK_KERNEL" -nt "$MOD_CPIO" ]; then
+            nice make modules
+        fi
         ;;
     aarch64|arm64)
         ARCH=aarch64
         HK_KERNEL="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
         MOD_CPIO="$TOP/target/modules/aarch64/modules.cpio"
         [ -f "$HK_KERNEL" ] || nice make build-arm
-        [ -f "$MOD_CPIO" ] || nice make modules-arm
+        if [ ! -f "$MOD_CPIO" ] || [ "$HK_KERNEL" -nt "$MOD_CPIO" ]; then
+            nice make modules-arm
+        fi
         ;;
     *) echo "debian-check: unsupported arch '$ARCH'" >&2; exit 1 ;;
 esac
@@ -63,7 +67,7 @@ KEY=$( (
     "qemu-system-$ARCH" --version
     sha256sum "$TOP/user/initramfs-$ARCH.cpio" "$MOD_CPIO" "$TOP/tools/qemu-net.sh" "$TOP/tools/netpeer/apt.py"
     sha256sum "$HK_KERNEL" "$TOP/tools/debian-check.sh" "$TOP/tools/debian-boot.sh" \
-        "$TOP/tools/debian-disk.sh" \
+        "$TOP/tools/debian-disk.sh" "$TOP/tools/busybox-root.sh" \
         "$TOP/tools/debian-size-test.sh" "$TOP/tools/debian-guest-test.sh" \
         "$TOP/tools/debian-login-test.py" "$TOP/tools/debian-net-test.py" \
         "$TOP/tools/netpeer/http.py" \
