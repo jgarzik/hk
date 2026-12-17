@@ -25,7 +25,17 @@ const RTM_SETLINK: u16 = 19;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_LINK: u16 = 5;
+const IFLA_OPERSTATE: u16 = 16;
+const IFLA_LINKMODE: u16 = 17;
 const IFLA_LINKINFO: u16 = 18;
+
+const IF_OPER_UNKNOWN: u8 = 0;
+const IF_OPER_DOWN: u8 = 2;
+const IF_OPER_LOWERLAYERDOWN: u8 = 3;
+const IF_OPER_DORMANT: u8 = 5;
+const IF_OPER_UP: u8 = 6;
+const IF_LINK_MODE_DEFAULT: u8 = 0;
+const IF_LINK_MODE_DORMANT: u8 = 1;
 const IFLA_NET_NS_PID: u16 = 19;
 const IFLA_NET_NS_FD: u16 = 28;
 const SIOCSIFNAME: u64 = 0x8923;
@@ -96,6 +106,8 @@ struct LinkQuery {
     flags: u32,
     iflink: u32,
     mtu: u32,
+    operstate: u8,
+    link_mode: u8,
     mac: [u8; 6],
     kind: [u8; 16],
     kind_len: usize,
@@ -131,6 +143,14 @@ fn get_link_by_name(nl: &mut Nl, name_nul: &[u8]) -> Result<LinkQuery, i32> {
                         (b.len() >= 4).then(|| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
                     })
                     .unwrap_or(0);
+                let operstate = m
+                    .attr(16, IFLA_OPERSTATE)
+                    .and_then(|b| b.first().copied())
+                    .unwrap_or(0);
+                let link_mode = m
+                    .attr(16, IFLA_LINKMODE)
+                    .and_then(|b| b.first().copied())
+                    .unwrap_or(0);
                 let mut mac = [0u8; 6];
                 if let Some(a) = m.attr(16, IFLA_ADDRESS) {
                     if a.len() >= 6 {
@@ -151,6 +171,8 @@ fn get_link_by_name(nl: &mut Nl, name_nul: &[u8]) -> Result<LinkQuery, i32> {
                     flags,
                     iflink,
                     mtu,
+                    operstate,
+                    link_mode,
                     mac,
                     kind,
                     kind_len,
@@ -1119,6 +1141,189 @@ fn test_move_netns(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
+fn wait_operstate(nl: &mut Nl, name_nul: &[u8], want: u8) -> Option<LinkQuery> {
+    let mut last = None;
+    for _ in 0..40 {
+        if let Ok(q) = get_link_by_name(nl, name_nul) {
+            if q.operstate == want {
+                return Some(q);
+            }
+            last = Some(q);
+        }
+        msleep(5);
+    }
+    last
+}
+
+/// RFC 2863 operational state & link mode (`IFLA_OPERSTATE`, `IFLA_LINKMODE`):
+/// DORMANT link mode holds operstate in DORMANT until userspace transitions it
+/// to UP; LOWERLAYERDOWN when veth peer is down; IFF_RUNNING follows operstate.
+fn test_operstate(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+
+    t.eq(
+        b"create veth",
+        create_veth_req(&mut nl, b"op0\0", b"op1\0", None),
+        0,
+    );
+    let (Ok(q0), Ok(q1)) = (
+        get_link_by_name(&mut nl, b"op0\0"),
+        get_link_by_name(&mut nl, b"op1\0"),
+    ) else {
+        t.ok(b"get", false, 0);
+        return false;
+    };
+    t.eq(b"down op0", q0.operstate as i64, IF_OPER_DOWN as i64);
+    t.eq(
+        b"default lm0",
+        q0.link_mode as i64,
+        IF_LINK_MODE_DEFAULT as i64,
+    );
+
+    // Put op0 in IF_LINK_MODE_DORMANT.
+    let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(q0.ifindex, 0, 0));
+    r.attr(IFLA_LINKMODE, &[IF_LINK_MODE_DORMANT]);
+    t.eq(b"set linkmode dormant", i64::from(nl.ack(&mut r)), 0);
+    if let Ok(q) = get_link_by_name(&mut nl, b"op0\0") {
+        t.eq(
+            b"lm0 == dormant",
+            q.link_mode as i64,
+            IF_LINK_MODE_DORMANT as i64,
+        );
+    }
+
+    // Bring op0 UP while op1 is DOWN -> LOWERLAYERDOWN, !IFF_RUNNING.
+    t.eq(b"up op0", set_link_up(&mut nl, q0.ifindex, true), 0);
+    if let Some(q) = wait_operstate(&mut nl, b"op0\0", IF_OPER_LOWERLAYERDOWN) {
+        t.eq(
+            b"op0 lowerlayerdown",
+            q.operstate as i64,
+            IF_OPER_LOWERLAYERDOWN as i64,
+        );
+        t.ok(
+            b"op0 not running",
+            (q.flags & IFF_RUNNING) == 0,
+            q.flags as i64,
+        );
+    } else {
+        t.ok(b"wait lowerlayerdown", false, 0);
+    }
+
+    // Bring op1 UP -> op1 becomes UP+RUNNING, op0 becomes DORMANT+!RUNNING.
+    t.eq(b"up op1", set_link_up(&mut nl, q1.ifindex, true), 0);
+    if let Some(q) = wait_operstate(&mut nl, b"op1\0", IF_OPER_UP) {
+        t.eq(b"op1 up", q.operstate as i64, IF_OPER_UP as i64);
+        t.ok(b"op1 running", (q.flags & IFF_RUNNING) != 0, q.flags as i64);
+    } else {
+        t.ok(b"wait op1 up", false, 0);
+    }
+    if let Some(q) = wait_operstate(&mut nl, b"op0\0", IF_OPER_DORMANT) {
+        t.eq(b"op0 dormant", q.operstate as i64, IF_OPER_DORMANT as i64);
+        t.ok(
+            b"op0 lower_up",
+            (q.flags & IFF_LOWER_UP) != 0,
+            q.flags as i64,
+        );
+        t.ok(
+            b"op0 dormant !running",
+            (q.flags & IFF_RUNNING) == 0,
+            q.flags as i64,
+        );
+    } else {
+        t.ok(b"wait op0 dormant", false, 0);
+    }
+
+    // Userspace promotes op0 from DORMANT -> UP: IFF_RUNNING turns ON.
+    let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(q0.ifindex, 0, 0));
+    r.attr(IFLA_OPERSTATE, &[IF_OPER_UP]);
+    t.eq(b"set operstate up", i64::from(nl.ack(&mut r)), 0);
+    if let Ok(q) = get_link_by_name(&mut nl, b"op0\0") {
+        t.eq(b"op0 promoted up", q.operstate as i64, IF_OPER_UP as i64);
+        t.ok(
+            b"op0 now running",
+            (q.flags & IFF_RUNNING) != 0,
+            q.flags as i64,
+        );
+    }
+
+    // Userspace transitions op0 back UP -> DORMANT: IFF_RUNNING clears.
+    let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(q0.ifindex, 0, 0));
+    r.attr(IFLA_OPERSTATE, &[IF_OPER_DORMANT]);
+    t.eq(b"set operstate dormant", i64::from(nl.ack(&mut r)), 0);
+    if let Ok(q) = get_link_by_name(&mut nl, b"op0\0") {
+        t.eq(
+            b"op0 back dormant",
+            q.operstate as i64,
+            IF_OPER_DORMANT as i64,
+        );
+        t.ok(
+            b"op0 running off",
+            (q.flags & IFF_RUNNING) == 0,
+            q.flags as i64,
+        );
+    }
+
+    t.eq(b"del op0", del_link_by_index(&mut nl, q0.ifindex), 0);
+    !t.failed()
+}
+
+/// Verify `/sys/class/net/<dev>/link_mode` and `/sys/class/net/<dev>/operstate`.
+fn test_operstate_sysfs() {
+    let mut t = T::new(b"VDEV_OPERSTATE_SYSFS");
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return t.done();
+    };
+    t.eq(b"create", create_dummy_req(&mut nl, b"dop0\0"), 0);
+    if let Ok(q) = get_link_by_name(&mut nl, b"dop0\0") {
+        t.eq(
+            b"sysfs lm 0",
+            read_sysfs_u32(b"/sys/class/net/dop0/link_mode\0").map_or(-1, i64::from),
+            0,
+        );
+        t.eq(b"up", set_link_up(&mut nl, q.ifindex, true), 0);
+        if let Ok(qu) = get_link_by_name(&mut nl, b"dop0\0") {
+            t.eq(
+                b"dummy up unknown",
+                qu.operstate as i64,
+                IF_OPER_UNKNOWN as i64,
+            );
+        }
+        let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(q.ifindex, 0, 0));
+        r.attr(IFLA_LINKMODE, &[IF_LINK_MODE_DORMANT])
+            .attr(IFLA_OPERSTATE, &[IF_OPER_DORMANT]);
+        t.eq(b"set dormant", i64::from(nl.ack(&mut r)), 0);
+        t.eq(
+            b"sysfs lm 1",
+            read_sysfs_u32(b"/sys/class/net/dop0/link_mode\0").map_or(-1, i64::from),
+            1,
+        );
+        // Check operstate file reads "dormant\n".
+        let fd = sys_open(b"/sys/class/net/dop0/operstate\0".as_ptr(), O_RDONLY, 0);
+        let mut buf = [0u8; 32];
+        let n = if fd >= 0 {
+            let k = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+            let _ = sys_close(fd as u64);
+            k
+        } else {
+            -1
+        };
+        t.ok(
+            b"sysfs operstate dormant",
+            n == 8 && &buf[..8] == b"dormant\n",
+            n,
+        );
+        t.eq(b"del", del_link_by_index(&mut nl, q.ifindex), 0);
+    } else {
+        t.ok(b"get", false, 0);
+    }
+    t.done();
+}
+
 pub fn run_tests() {
     crate::helpers::println(b"=== Virtual Link (dummy/veth) Tests ===");
     ensure_vdev_modules();
@@ -1129,4 +1334,6 @@ pub fn run_tests() {
     in_netns(b"VDEV_RENAME", test_rename);
     test_rename_sysfs_uevent();
     in_netns(b"VDEV_MOVE_NETNS", test_move_netns);
+    in_netns(b"VDEV_OPERSTATE", test_operstate);
+    test_operstate_sysfs();
 }

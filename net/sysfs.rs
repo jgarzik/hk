@@ -71,7 +71,7 @@ fn operstate_name(s: u8) -> &'static str {
 /// An attribute: its name and its value, from the interface
 type NAttr = (&'static [u8], fn(&NetDevice) -> Result<String, KernelError>);
 
-const ATTRS: [NAttr; 16] = [
+const ATTRS: [NAttr; 17] = [
     (b"address", |n| Ok(format!("{}\n", mac_str(&n.mac())))),
     (b"broadcast", |n| {
         Ok(format!("{}\n", mac_str(&n.broadcast())))
@@ -93,6 +93,7 @@ const ATTRS: [NAttr; 16] = [
     (b"operstate", |n| {
         Ok(format!("{}\n", operstate_name(n.operstate())))
     }),
+    (b"link_mode", |n| Ok(format!("{}\n", n.link_mode()))),
     // Linux carrier_show: EINVAL while the interface is down
     (b"carrier", |n| {
         if !n.is_up() {

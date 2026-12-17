@@ -20,7 +20,7 @@ use super::attr::{
 };
 use super::*;
 use crate::net::NetNamespace;
-use crate::net::device::{NetDevice, flags as dflags, operstate};
+use crate::net::device::{NetDevice, flags as dflags};
 use crate::net::inet::fib::{
     self, FibConfig, FibEntry, FlowKey, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN,
     RTNH_F_DEAD, RTNH_F_LINKDOWN, RouteType,
@@ -131,9 +131,6 @@ const IFLA_XDP_MAX: u16 = 8;
 const XDP_FLAGS_MODES: u32 = 0xe;
 const XDP_FLAGS_REPLACE: u32 = 0x10;
 const XDP_FLAGS_MASK: u32 = 0x1f;
-/// IF_OPER_* the device module has no use for
-const IF_OPER_TESTING: u8 = 4;
-const IF_OPER_DORMANT: u8 = 5;
 /// Linux IFALIASZ, ETH_ALEN
 const IFALIASZ: usize = 256;
 const ETH_ALEN: usize = 6;
@@ -986,6 +983,12 @@ fn apply_create_attrs(
     if let Some(q) = a.u32(IFLA_TXQLEN)? {
         dev.store_txqlen(q);
     }
+    if let Some(t) = a.u8(IFLA_OPERSTATE)? {
+        dev.set_operstate(t);
+    }
+    if let Some(m) = a.u8(IFLA_LINKMODE)? {
+        dev.set_link_mode(m);
+    }
     {
         use crate::net::device::gso;
         for (t, i) in [
@@ -1130,9 +1133,12 @@ fn create_veth(
         apply_create_attrs(r, &peer, pa, ext)?;
     }
 
-    // Register peer first, then primary (matching Linux veth_newlink).
+    // Register peer first, then primary (matching Linux veth_newlink), then
+    // reconcile linkwatch now that both ifindexes are assigned.
     peer_net.passive().register_device(Arc::clone(&peer));
     tnet.passive().register_device(Arc::clone(&dev));
+    peer.linkwatch_init();
+    dev.linkwatch_init();
 
     configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default())?;
     configure_created_link(r, tnet, &dev, ifm, nl)
@@ -1200,24 +1206,6 @@ fn nested(mut b: &[u8]) -> Result<Vec<(u16, &[u8])>, KernelError> {
         b = &b[align(len).min(b.len())..];
     }
     Ok(v)
-}
-
-/// The operational state IFLA_OPERSTATE `transition` would leave
-/// (Linux set_operstate; hk devices are never dormant or testing)
-fn set_operstate(cur: u8, transition: u8) -> u8 {
-    let oper_up = cur == operstate::IF_OPER_UP || cur == operstate::IF_OPER_UNKNOWN;
-    match transition {
-        operstate::IF_OPER_UP
-            if matches!(
-                cur,
-                IF_OPER_DORMANT | IF_OPER_TESTING | operstate::IF_OPER_UNKNOWN
-            ) =>
-        {
-            operstate::IF_OPER_UP
-        }
-        IF_OPER_TESTING | IF_OPER_DORMANT if oper_up => transition,
-        _ => cur,
-    }
 }
 
 /// Change device `dev` as link request `a` asks (Linux do_setlink), in
@@ -1322,15 +1310,16 @@ fn do_setlink(
             }
         }
     }
-    // Operational state and link mode follow the carrier only
-    if let Some(t) = a.u8(IFLA_OPERSTATE)? {
-        let cur = dev.operstate();
-        if set_operstate(cur, t) != cur {
-            return Err(OperationNotSupported);
-        }
+    // Operational state and link mode (Linux do_setlink: set_operstate + link_mode)
+    if let Some(t) = a.u8(IFLA_OPERSTATE)?
+        && dev.set_operstate(t)
+    {
+        notify = true;
     }
-    if a.u8(IFLA_LINKMODE)?.is_some_and(|m| m != 0) {
-        return Err(OperationNotSupported);
+    if let Some(m) = a.u8(IFLA_LINKMODE)?
+        && dev.set_link_mode(m)
+    {
+        notify = true;
     }
     // The first VF entry decides (Linux do_setvfinfo: nothing to set is
     // EINVAL, anything needs an ndo_set_vf_*: no SR-IOV)
@@ -1449,7 +1438,7 @@ pub fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, chang
         .str(IFLA_IFNAME, &dev.name())
         .u32(IFLA_TXQLEN, dev.txqlen())
         .u8(IFLA_OPERSTATE, dev.operstate())
-        .u8(IFLA_LINKMODE, 0)
+        .u8(IFLA_LINKMODE, dev.link_mode())
         .u32(IFLA_MTU, dev.mtu())
         .u32(IFLA_MIN_MTU, min_mtu)
         .u32(IFLA_MAX_MTU, max_mtu)

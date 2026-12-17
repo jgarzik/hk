@@ -387,6 +387,8 @@ impl NetNamespace {
         // NETDEV_REGISTER: rules naming it take its index (Linux
         // fib_rules_event's attach_rules)
         self.fib.rules.attach(&dev);
+        // Linux linkwatch_init_dev: reconcile pre-registration carrier state
+        dev.linkwatch_init();
         // Sleeping sysfs work
         crate::net::sysfs::netdev_register_kobject(&dev);
     }
