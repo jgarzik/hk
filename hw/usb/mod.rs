@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod context;
+pub mod devio;
 pub mod driver;
 pub mod ext_caps;
 pub mod hcd;

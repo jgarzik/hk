@@ -8,12 +8,13 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use super::context::SlotTopology;
+use super::devio::{self, UsbDevState};
 use super::driver::{UsbDeviceId, UsbIds, modalias, product_env, usb_match_id};
 use super::hcd::{Hcd, HcdRef};
 use super::{EndpointType, UsbConfig, UsbDevice, UsbEndpoint, UsbInterface, UsbSpeed, class};
@@ -21,6 +22,7 @@ use crate::base::bus::BusType;
 use crate::base::{Bound, Device, DeviceInfo, Driver, device_create};
 use crate::fs::kernfs;
 use crate::printkln;
+use crate::sync::Mutex;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc, try_box};
 
@@ -116,12 +118,13 @@ pub static USB_GENERIC_DRIVER: Driver =
     Driver::new("usb", &USB_BUS, None, &UsbIds::Device, generic_probe);
 
 /// Linux usb_init: the giveback bottom half's worker, hub workqueue, bus,
-/// generic device driver, and hub interface driver
+/// generic device driver, hub interface driver, and usbfs driver
 pub fn usb_init() {
     super::hcd::usb_bh_init();
     USB_BUS.register();
     USB_GENERIC_DRIVER.register();
     super::hub::USB_HUB_DRIVER.register();
+    devio::USBFS_DRIVER.register();
 }
 
 /// Per-bus USB device address allocator (2..=127; devnum 1 is the root hub).
@@ -181,6 +184,50 @@ pub struct UsbDevNode {
     pub devnum_alloc: Arc<UsbDevnumAlloc>,
     /// Frees `devnum` when the device is dropped (None for root hub devnum 1)
     _devnum_guard: Option<UsbDevnumGuard>,
+    /// Set once when this USB device is being disconnected/removed
+    disconnected: AtomicBool,
+    /// Active child `usb_interface` devices indexed by `bInterfaceNumber`
+    intfs: Mutex<Vec<(u8, Arc<Device>)>>,
+    /// Live open `/dev/bus/usb/BBB/DDD` file states for disconnect wakeup
+    open_files: Mutex<Vec<Weak<UsbDevState>>>,
+}
+
+impl UsbDevNode {
+    pub(super) fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    pub(super) fn find_interface(&self, ifno: u8) -> Option<Arc<Device>> {
+        self.intfs
+            .lock()
+            .iter()
+            .find(|(n, _)| *n == ifno)
+            .map(|(_, d)| d.clone())
+    }
+
+    pub(super) fn add_open_file(&self, ps: &Arc<UsbDevState>) {
+        let mut files = self.open_files.lock();
+        files.retain(|w| w.strong_count() > 0);
+        files.push(Arc::downgrade(ps));
+    }
+
+    pub(super) fn remove_open_file(&self, ps: &Arc<UsbDevState>) {
+        let mut files = self.open_files.lock();
+        files.retain(|w| w.upgrade().is_some_and(|p| !Arc::ptr_eq(&p, ps)));
+    }
+
+    pub(super) fn disconnect_open_files(&self) {
+        self.disconnected.store(true, Ordering::Release);
+        let live: Vec<Arc<UsbDevState>> = {
+            let mut files = self.open_files.lock();
+            let v = files.iter().filter_map(Weak::upgrade).collect();
+            files.clear();
+            v
+        };
+        for ps in live {
+            ps.notify_disconnect();
+        }
+    }
 }
 
 /// An interface's data (Linux struct usb_interface): its current
@@ -434,20 +481,31 @@ fn root_hub(super_speed: bool) -> UsbDevice {
     d
 }
 
-/// Register a usb_device below `parent` (Linux usb_new_device)
+/// Register a usb_device below `parent` (Linux usb_new_device) and expose its
+/// `/dev/bus/usb/BBB/DDD` (char major 189) node.
 fn usb_new_device(
     parent: &Arc<Device>,
     name: &str,
     node: UsbDevNode,
 ) -> Result<Arc<Device>, KernelError> {
-    device_create(DeviceInfo {
+    let node = try_arc(node)?;
+    let devt = devio::register_usb_chardev(&node)?;
+    match device_create(DeviceInfo {
         parent: Some(parent),
         bus: Some(&USB_BUS),
+        devt: Some(devt),
+        devnode: Some(devio::usb_devnode),
         devtype: Some("usb_device"),
-        data: Some(try_arc(node)?),
+        data: Some(node.clone()),
         attrs: Some(usb_dev_attrs),
         ..DeviceInfo::named(name)
-    })
+    }) {
+        Ok(d) => Ok(d),
+        Err(e) => {
+            devio::unregister_usb_chardev(&node);
+            Err(e)
+        }
+    }
 }
 
 /// Register a child `usb_device` discovered on a hub port (called by `hub.rs`).
@@ -474,6 +532,9 @@ pub(super) fn usb_new_child_device(
         topo,
         devnum_alloc: parent_hub_node.devnum_alloc.clone(),
         _devnum_guard: Some(guard),
+        disconnected: AtomicBool::new(false),
+        intfs: Mutex::new(Vec::new()),
+        open_files: Mutex::new(Vec::new()),
     };
     usb_new_device(parent_hub_dev, name, node)
 }
@@ -541,6 +602,9 @@ pub fn usb_register_root_hub(
         topo: SlotTopology::default(),
         devnum_alloc,
         _devnum_guard: None,
+        disconnected: AtomicBool::new(false),
+        intfs: Mutex::new(Vec::new()),
+        open_files: Mutex::new(Vec::new()),
     };
     let root = usb_new_device(hcd_dev, &format!("usb{}", busnum), node).inspect_err(|e| {
         printkln!("usb: root hub registration failed: {:?}", e);
@@ -570,6 +634,7 @@ pub(super) fn cur_altsettings(intfs: &[UsbInterface]) -> Vec<&UsbInterface> {
 
 /// The interfaces the generic driver added (removed with it)
 struct UsbGeneric {
+    node: Arc<UsbDevNode>,
     intfs: Vec<Arc<Device>>,
 }
 
@@ -579,6 +644,8 @@ impl Bound for UsbGeneric {
     }
 
     fn remove(&self) {
+        devio::unregister_usb_chardev(&self.node);
+        self.node.intfs.lock().clear();
         for f in self.intfs.iter().rev() {
             f.del();
         }
@@ -589,15 +656,19 @@ impl Bound for UsbGeneric {
 /// devices (Linux usb_set_configuration's device_add of each; the
 /// configuration itself was set at enumeration), each probed in turn
 fn generic_probe(dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
-    let n = dev.data::<UsbDevNode>().ok_or(KernelError::NoDevice)?;
+    let n = dev.data_arc::<UsbDevNode>().ok_or(KernelError::NoDevice)?;
     // Allocated first, so ENOMEM leaves nothing registered
-    let mut g = try_box(UsbGeneric { intfs: Vec::new() })?;
+    let mut g = try_box(UsbGeneric {
+        node: n.clone(),
+        intfs: Vec::new(),
+    })?;
     if n.dev.config.value != 0 {
         for f in cur_altsettings(&n.dev.interfaces) {
             let name = format!(
                 "{}-{}:{}.{}",
                 n.busnum, n.devpath, n.dev.config.value, f.number
             );
+            let ifno = f.number;
             let r = try_arc(UsbIntfNode { intf: f.clone() }).and_then(|data| {
                 device_create(DeviceInfo {
                     parent: Some(dev),
@@ -609,7 +680,10 @@ fn generic_probe(dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
                 })
             });
             match r {
-                Ok(i) => g.intfs.push(i),
+                Ok(i) => {
+                    n.intfs.lock().push((ifno, i.clone()));
+                    g.intfs.push(i);
+                }
                 Err(e) => printkln!("usb {}: interface add failed: {:?}", name, e),
             }
         }

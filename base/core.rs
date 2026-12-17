@@ -106,6 +106,9 @@ pub struct DeviceInfo<'a> {
     pub bus: Option<&'static BusType>,
     pub class: Option<&'static Class>,
     pub devt: Option<DevId>,
+    /// Optional devtmpfs node naming/mode callback (Linux `device_type.devnode`;
+    /// overrides `class.devnode` when set, e.g. `usb_device` -> `bus/usb/BBB/DDD`)
+    pub devnode: Option<fn(&Device) -> Option<DevNode>>,
     /// DEVTYPE (Linux device_type.name)
     pub devtype: Option<&'static str>,
     pub data: Option<DevData>,
@@ -146,6 +149,7 @@ pub struct Device {
     pub bus: Option<&'static BusType>,
     pub class: Option<&'static Class>,
     pub devt: Option<DevId>,
+    devnode_fn: Option<fn(&Device) -> Option<DevNode>>,
     pub devtype: Option<&'static str>,
     data: Option<DevData>,
     attrs: Option<AttrsFn>,
@@ -265,6 +269,11 @@ impl Device {
 
     /// devtmpfs name and mode (Linux device_get_devnode)
     pub fn devnode(&self) -> DevNode {
+        if let Some(f) = self.devnode_fn
+            && let Some(n) = f(self)
+        {
+            return n;
+        }
         if let Some(f) = self.class.and_then(|c| c.devnode)
             && let Some(n) = f(self)
         {
@@ -512,6 +521,7 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
         bus: info.bus,
         class: info.class,
         devt: info.devt,
+        devnode_fn: info.devnode,
         devtype: info.devtype,
         data: info.data,
         attrs: info.attrs,

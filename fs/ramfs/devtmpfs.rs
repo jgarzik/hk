@@ -73,14 +73,45 @@ pub static DEVTMPFS_TYPE: FileSystemType = FileSystemType {
 
 /// Create the node `name` for a device (Linux device_add ->
 /// devtmpfs_create_node; nothing before devtmpfs is initialized)
+/// Walk or create intermediate directories for a slash-separated `name`
+/// (e.g. `bus/usb/001/001`, Linux `devtmpfs.c::create_path`), returning
+/// `(parent_dentry, leaf_name)`.
+fn ensure_parent_dir<'a>(
+    root: &DentryRef,
+    name: &'a str,
+) -> Result<(DentryRef, &'a [u8]), KernelError> {
+    let mut cur = root.clone();
+    let mut parts = name.split('/').filter(|p| !p.is_empty()).peekable();
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            return Ok((cur, seg.as_bytes()));
+        }
+        let dir_inode = cur.get_inode().ok_or(KernelError::NoDevice)?;
+        let _lock = dir_inode.lock();
+        let none = crate::fs::dentry::LookupBits::empty();
+        cur = match crate::fs::lookup_one(&cur, seg.as_bytes(), none) {
+            Ok(d) => d,
+            Err(_) => super::ramfs_create_dir(&cur, seg.as_bytes())?,
+        };
+    }
+    Err(KernelError::InvalidArgument)
+}
+
+/// Add a device node under devtmpfs, creating intermediate directories as
+/// needed (Linux `device_add` -> `devtmpfs_create_node`).
 pub fn device_add(name: &str, dev: DevId, blk: bool, mode: u16) {
     let Some(root) = root() else { return };
-    let Some(dir) = root.get_inode() else { return };
+    let Ok((parent, leaf)) = ensure_parent_dir(&root, name) else {
+        return;
+    };
+    let Some(dir) = parent.get_inode() else {
+        return;
+    };
     let lock = dir.lock();
     let r = if blk {
-        super::ramfs_create_blkdev(&root, name.as_bytes(), dev, mode)
+        super::ramfs_create_blkdev(&parent, leaf, dev, mode)
     } else {
-        super::ramfs_create_chrdev(&root, name.as_bytes(), dev, mode)
+        super::ramfs_create_chrdev(&parent, leaf, dev, mode)
     };
     drop(lock);
     if let Err(e) = r {
@@ -88,18 +119,52 @@ pub fn device_add(name: &str, dev: DevId, blk: bool, mode: u16) {
     }
 }
 
-/// Remove the node `name` (Linux device_del -> devtmpfs_delete_node)
+/// Remove the node `name` and prune emptied intermediate directories back
+/// toward the devtmpfs root (Linux `device_del` -> `devtmpfs_delete_node`).
 pub fn device_del(name: &str) {
     let Some(r) = root() else { return };
-    let Some(dir) = r.get_inode() else { return };
-    let _lock = dir.lock();
-    // Its dentry, as Linux handle_remove's lookup gives it to vfs_unlink
     let none = crate::fs::dentry::LookupBits::empty();
-    let Ok(d) = crate::fs::lookup_one(&r, name.as_bytes(), none) else {
-        return;
-    };
-    if dir.i_op().unlink(&dir, name.as_bytes(), &d).is_ok() {
-        r.remove_child(name.as_bytes());
+    let mut chain: alloc::vec::Vec<(DentryRef, &[u8])> = alloc::vec::Vec::new();
+    let mut cur = r;
+    let mut parts = name.split('/').filter(|p| !p.is_empty()).peekable();
+    let mut leaf: Option<&[u8]> = None;
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            leaf = Some(seg.as_bytes());
+            break;
+        }
+        let Some(dir) = cur.get_inode() else { return };
+        let _lock = dir.lock();
+        let Ok(next) = crate::fs::lookup_one(&cur, seg.as_bytes(), none) else {
+            return;
+        };
+        drop(_lock);
+        chain.push((cur, seg.as_bytes()));
+        cur = next;
+    }
+    let Some(leaf) = leaf else { return };
+    if let Some(dir) = cur.get_inode() {
+        let _lock = dir.lock();
+        if let Ok(d) = crate::fs::lookup_one(&cur, leaf, none)
+            && dir.i_op().unlink(&dir, leaf, &d).is_ok()
+        {
+            cur.remove_child(leaf);
+        }
+    }
+    // Prune empty intermediate directories (e.g. /dev/bus/usb/001)
+    for (parent, seg) in chain.into_iter().rev() {
+        let Some(pdir) = parent.get_inode() else {
+            break;
+        };
+        let _lock = pdir.lock();
+        let Ok(child) = crate::fs::lookup_one(&parent, seg, none) else {
+            break;
+        };
+        if pdir.i_op().rmdir(&pdir, seg, &child).is_ok() {
+            parent.remove_child(seg);
+        } else {
+            break;
+        }
     }
 }
 
