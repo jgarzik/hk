@@ -51,8 +51,8 @@ Most of their blocks belong in a missing wrapper:
 - **DMA:** an owned `DmaBox<T: Pod>` with volatile field access, never
   `&T` into device-written memory: xhci rings and contexts, virtio
   rings and blk, e1000 descriptors, virtio-net buffers.
-- **MMIO:** the remaining raw MMIO users move to `mmio::IoMem`: gfx
-  framebuffer, vgacon, rtc, pci_quirks, aarch64 serial, x86 power.
+- **MMIO:** the remaining raw MMIO users move to `mmio::IoMem`: rtc,
+  pci_quirks, aarch64 serial, x86 power.
 - **Lists:** an intrusive `CursorMut` for the walk-and-remove loops
   (futex, waitqueue, sched, percpu).
 - **Callbacks:** smp calls with a plain `usize` (`smp_call_function_many`

@@ -176,6 +176,29 @@ pub unsafe fn ioremap(phys_addr: u64, size: u64) -> Result<*mut u8, KernelError>
     if let Some(va) = CurrentArch::io_window(phys_addr, size) {
         return Ok(core::ptr::with_exposed_provenance_mut(va as usize));
     }
+    // SAFETY: caller's device range (this fn's contract)
+    unsafe { ioremap_prot(phys_addr, size, CurrentArch::PROT_DEVICE) }
+}
+
+/// Map `size` bytes of write-combining MMIO (framebuffers, graphics BARs) at
+/// physical `phys_addr` (Linux `ioremap_wc`: x86 PAT WC, arm64 Normal-NC).
+/// Never reuses the arch's permanent Device-nGnRnE `io_window`.
+///
+/// # Safety
+/// `[phys_addr, phys_addr + size)` is device/framebuffer memory, not kernel RAM.
+pub unsafe fn ioremap_wc(phys_addr: u64, size: u64) -> Result<*mut u8, KernelError> {
+    if size == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    // SAFETY: caller's MMIO/framebuffer range (this fn's contract)
+    unsafe { ioremap_prot(phys_addr, size, CurrentArch::PROT_WC) }
+}
+
+/// Allocate from `IOREMAP` and map `size` bytes at `phys_addr` with PTE bits `prot`.
+///
+/// # Safety
+/// `[phys_addr, phys_addr + size)` is device or firmware memory, not kernel RAM.
+unsafe fn ioremap_prot(phys_addr: u64, size: u64, prot: u64) -> Result<*mut u8, KernelError> {
     let offset = phys_addr & (PAGE_SIZE - 1);
     let aligned_phys = phys_addr & !(PAGE_SIZE - 1);
     let aligned_size = (size + offset).next_multiple_of(PAGE_SIZE);
@@ -187,7 +210,7 @@ pub unsafe fn ioremap(phys_addr: u64, size: u64) -> Result<*mut u8, KernelError>
     let virt_base = page_va(p);
     // SAFETY: the range was just allocated to us; the target is device
     // memory (this fn's contract)
-    unsafe { map_range(virt_base, aligned_phys, num_pages) }?;
+    unsafe { map_range(virt_base, aligned_phys, num_pages, prot) }?;
     if CurrentArch::FLUSH_NEW {
         flush_tlb_kernel_range(virt_base, virt_base + aligned_size);
     }
@@ -196,13 +219,13 @@ pub unsafe fn ioremap(phys_addr: u64, size: u64) -> Result<*mut u8, KernelError>
     ))
 }
 
-/// Map `n` device pages at `pa` to the unmapped range at `va`; on
+/// Map `n` device pages at `pa` to the unmapped range at `va` with `prot`; on
 /// failure the pages mapped are unmapped and the range freed
 ///
 /// # Safety
 /// The range is the caller's, freshly allocated from `IOREMAP`; the
 /// target is device memory.
-unsafe fn map_range(va: u64, pa: u64, n: usize) -> Result<(), KernelError> {
+unsafe fn map_range(va: u64, pa: u64, n: usize, prot: u64) -> Result<(), KernelError> {
     let mut mapped = ScopeGuard::new_with_data(0u64, |m| {
         for j in 0..m {
             // SAFETY: a page of the range just allocated to us, mapped
@@ -215,13 +238,7 @@ unsafe fn map_range(va: u64, pa: u64, n: usize) -> Result<(), KernelError> {
     for i in 0..n as u64 {
         // SAFETY: an unmapped page of the caller's range; the target is
         // device memory (this fn's contract)
-        unsafe {
-            map_page(
-                va + i * PAGE_SIZE,
-                pa + i * PAGE_SIZE,
-                CurrentArch::PROT_DEVICE,
-            )
-        }?;
+        unsafe { map_page(va + i * PAGE_SIZE, pa + i * PAGE_SIZE, prot) }?;
         *mapped += 1;
     }
     mapped.dismiss();

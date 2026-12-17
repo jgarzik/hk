@@ -16,6 +16,8 @@ impl IoremapOps for X86_64Arch {
     const PROT_KERNEL_ROX: u64 = PAGE_PRESENT;
     const PROT_DEVICE: u64 =
         PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE | PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH;
+    /// PAT index 1 (PWT=1, PCD=0, PAT=0) -> Write-Combining (programmed by `cpu::init_pat`)
+    const PROT_WC: u64 = PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE | PAGE_WRITE_THROUGH;
     /// x86 caches no not-present entry
     const FLUSH_NEW: bool = false;
 

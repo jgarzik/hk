@@ -661,6 +661,8 @@ pub trait IoremapOps {
     const PROT_KERNEL_ROX: u64;
     /// A device page (x86 uncached, arm64 Device-nGnRE)
     const PROT_DEVICE: u64;
+    /// A write-combining MMIO page (x86 PAT WC, arm64 Normal Non-Cacheable)
+    const PROT_WC: u64;
     /// A new ioremap mapping is flushed from every CPU before use
     const FLUSH_NEW: bool;
 

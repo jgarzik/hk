@@ -302,8 +302,9 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     let cpu_id = percpu::init_ap(apic_id as u8);
     debug_assert_eq!(cpu_id, boot_cpu_id);
 
-    // Same FP/SIMD setup as the BSP (CR4.OSXSAVE/XCR0 are per CPU)
+    // Same FP/SIMD and PAT setup as the BSP (CR4.OSXSAVE/XCR0 and IA32_PAT are per CPU)
     super::fpu::init_cpu(false);
+    cpu::init_pat();
 
     // The rest of the BSP's per-CPU user-mode setup (Linux cpu_init,
     // syscall_init): SMEP/SMAP in CR4 and the SYSCALL MSRs (EFER.SCE,

@@ -591,6 +591,7 @@ pub fn early_init() {
 
     // Enable NX bit support in page tables (requires EFER.NXE)
     cpu::enable_nx();
+    cpu::init_pat();
 
     // Enable SMEP/SMAP for user memory separation security
     // SMEP: prevents kernel from executing user pages

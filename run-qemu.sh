@@ -126,6 +126,7 @@ setup_x86_config() {
             -cpu "${QEMU_CPU:-host}"
             -cdrom "$ISO"
             -boot d
+            -vga std
             -nographic
             -m "${QEMU_MEM:-512M}"
             -smp "${QEMU_SMP:-4}"
@@ -136,6 +137,7 @@ setup_x86_config() {
             -cpu "${QEMU_CPU:-max}"
             -cdrom "$ISO"
             -boot d
+            -vga std
             -nographic
             -m "${QEMU_MEM:-512M}"
             -smp "${QEMU_SMP:-4}"
