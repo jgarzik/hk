@@ -203,7 +203,8 @@ fn settled(e: SwapEntry) -> bool {
 /// Read `e`, whose slot this task claimed (SWAP_HAS_CACHE), into a new
 /// locked swap-cache page
 fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
-    let Some(phys) = crate::mm::fault::alloc_user() else {
+    let Some(phys) = crate::mm::fault::alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon)
+    else {
         swapcache_clear(e);
         return Err(VmFault::Oom);
     };
@@ -223,6 +224,12 @@ fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
         FRAME_ALLOCATOR.decref(phys);
         return Err(VmFault::Bus);
     }
+    // Mark swap-backed BEFORE adding to the LRU (Linux folio_set_swapbacked in
+    // __read_swap_cache_async): `PG_ANON` is not set until `map_swap_page` runs,
+    // so without `PG_SWAPBACKED` this page would land on `InactiveFile`.
+    if let Some(pg) = phys_to_page(phys) {
+        pg.set_flag(crate::mm::page::PG_SWAPBACKED);
+    }
     super::lru::lru_add(phys);
     Ok(phys)
 }
@@ -234,6 +241,7 @@ fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
 pub fn try_to_unuse(si: &Arc<SwapInfo>) -> Result<(), KernelError> {
     for _ in 0..16 {
         unuse_mms(si.swap_type)?;
+        crate::mm::filemap::unuse_shmem(si.swap_type)?;
         drop_cache(si);
         if si.inuse.load(Ordering::Acquire) == 0 {
             return Ok(());

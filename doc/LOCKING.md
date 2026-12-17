@@ -2110,18 +2110,21 @@ pub struct Zone {
   frame references). munmap / MAP_FIXED / brk shrink / shmdt
   zap pages under it (`munmap_locked`). `TASKLIST` is never held
   while taking an mm lock.
-- Reverse-map chains (`mm::anon_vma`, Linux anon_vma->rwsem):
-  `AnonVma.chain` is a sleeping `RwSem` (thread context only, never
-  under a spinlock). `MmStruct` updates a VMA's entry under it for
-  writing on every change of an anonymous VMA (insert, split, merge,
-  grow, shrink, removal, an mlock change, exit), always with the mm
-  lock held for writing (mm lock -> AnonVma.chain). The reverse map
-  holds it for reading across its page-table accesses: exit and munmap
-  unlink a VMA before freeing its tables, so a walk never reaches a
-  freed table. Under it: the page_table_lock and PTE locks, the TLB
-  flush of a changed entry, `FRAME_ALLOCATOR`; nothing under it takes
-  an mm lock (a walk names address spaces by the `Weak<Mm>` and table
-  root in each entry, never through the task table).
+- Reverse-map chains (`mm::anon_vma`, Linux `anon_vma->root->rwsem`):
+  Every fork hierarchy shares one `AnonVmaRoot` holding a sleeping `RwSem`
+  (thread context only, never under a spinlock); each `AnonVma` node's
+  `chain` vector is protected exclusively by its `root.rwsem`. `MmStruct`
+  updates all `AnonVma`s of a VMA (its `anon_vma_ancestors` plus leaf
+  `anon_vma`) under a single write lock on `root.rwsem` on every VMA
+  change (insert, fork, split, merge, grow, shrink, removal, mlock, exit),
+  always with the mm lock held for writing (`mm lock -> AnonVmaRoot.rwsem`).
+  The reverse map holds `root.rwsem` for reading across its page-table
+  accesses (scanning only the page's own `AnonVma` node): exit and munmap
+  unlink a VMA before freeing its tables, so a walk never reaches a freed
+  table. Under it: the page_table_lock and PTE locks, the TLB flush of a
+  changed entry, `FRAME_ALLOCATOR`; nothing under it takes an mm lock (a
+  walk names address spaces by the `Weak<Mm>` and table root in each
+  entry, never through the task table).
 - Shared anonymous memory and SysV shm segments are files on the
   kernel's tmpfs (Linux shmem_zero_setup, shmem_kernel_file_setup):
   their pages are page-cache pages (Per-inode page cache), faulted and
@@ -2404,7 +2407,8 @@ pub struct Zone {
 
 #### LRU (mm/swap/lru.rs; Linux mm/swap.c lruvec)
 
-- `Lruvec.lock` (`IrqSpinlock`, Linux lruvec->lru_lock): the LRU lists,
+- `Lruvec.lock` (`IrqSpinlock`, Linux lruvec->lru_lock): the four LRU
+  lists (`InactiveAnon`, `ActiveAnon`, `InactiveFile`, `ActiveFile`),
   linked through struct page (`next`/`prev`, owned by the list while
   PG_LRU is set). IRQ-safe because a page leaves its list when it is
   freed (`lru::page_freed`, from the allocator's release with no
@@ -2417,23 +2421,82 @@ pub struct Zone {
   under its lock, then added under `Lruvec.lock` (never both held), then
   its references dropped. `lru_add_drain_all` drains every CPU's batch
   from the caller under each batch's lock (Linux asks each CPU through
-  a work item).
+  a work item). `mark_page_accessed` (`PG_REFERENCED` / `PG_ACTIVE`
+  second-chance promotion) is called with no `i_pages` or `Lruvec.lock`
+  held (it takes `Lruvec.lock` only on the inactive->active promotion).
 - Isolation (reclaim) takes a page off a list under `Lruvec.lock` only
   if it can take a reference (get_page_unless_zero): a page whose count
   reached 0 is left for `page_freed`, which takes the lock and unlinks
   it. Reclaim never takes an mmap_lock while holding it.
 
-#### Reclaim (mm/swap/vmscan.rs; Linux mm/vmscan.c)
+#### Reclaim (mm/swap/vmscan.rs, mm/filemap.rs; Linux mm/vmscan.c)
 
 - `shrink_folio_list` works on pages it isolated (each with a
-  reference) and holds no lock between pages. Per page: page lock by
-  trylock (never waits), then swap cache add (cache lock, then slot
-  counts), the reverse map (AnonVma.chain for reading -> PTE lock ->
-  slot counts, TLB flush), the swap write with only the page lock
-  held (block I/O sleeps), and the delete with its count frozen under
-  the cache lock. It never takes an mmap_lock (callers may hold one for
-  reading: MADV_PAGEOUT, a fault's direct reclaim), and holds no
-  spinlock across I/O or a sleeping lock.
+  reference) and holds no lock between pages.
+  - Anon page: page lock by trylock (never waits), PTE accessed check
+    (`folio_referenced_anon`: `AnonVmaRoot.rwsem` read -> PTE lock),
+    swap cache add (cache lock, then slot counts), reverse map
+    (`AnonVmaRoot.rwsem` read -> PTE lock -> slot counts, TLB flush),
+    swap write with only the page lock held (block I/O sleeps), and the
+    delete with its count frozen under the cache lock.
+  - File page (`filemap::reclaim_file_page`): page lock by trylock
+    (never waits), `host_igrab` + `super_trylock_shared` (`s_umount`
+    read trylock so unmount never deadlocks), PTE accessed check and
+    unmap (`i_mmap` read -> PTE lock, propagating hardware dirty bit),
+    dirty writeback (`Aops::writepage` with only page lock + `s_umount`
+    read held), `filemap_release_folio` (strips buffer heads under page
+    lock + `i_private_lock`), and refcount freeze (`2 -> 0`) + XArray
+    erase under `i_pages.lock()`. `s_umount` and the `InodeRef` are
+    always dropped AFTER releasing the page lock so a final `iput`
+    never nests under a page lock.
+  - Shmem/tmpfs page (`filemap::reclaim_shmem_page`, `PG_SWAPBACKED` on
+    `InactiveAnon`/`ActiveAnon` for `AS_SHMEM` mappings; `noswap` tmpfs
+    keeps `AS_UNEVICTABLE`): page lock by trylock -> `host_igrab` ->
+    `folio_referenced_file` / `try_to_unmap_file` (`i_mmap` read -> PTE
+    lock, clearing PTEs to 0) -> `get_swap_page` + `swap_write_page`
+    (only page lock held during I/O) -> `swap_duplicate` -> refcount
+    freeze (`2 -> 0`) + replace `i_pages[index]` with `xa_mk_swap(e)`
+    under `i_pages.lock()` -> `swapcache_clear(e)` outside `i_pages` ->
+    drop `InodeRef` after unlocking. Swap-in (`shmem_swapin`) installs a
+    locked `!PG_UPTODATE` page into `i_pages` under `i_pages.lock()`
+    (under `invalidate_lock` read on read/fault/unuse), performs
+    `swap_read_page` under the page lock, marks uptodate, and calls
+    `swap_free(e)`. `swapoff` (`filemap::unuse_shmem`) iterates
+    superblocks (`s_umount` read) and `s_inodes` to swap back entries
+    belonging to the deactivated swap device.
+  - Neither path ever takes an `mmap_lock` (callers may hold one for
+    reading: `MADV_PAGEOUT`, a fault's direct reclaim), and neither
+    holds any spinlock across I/O or a sleeping lock.
+- `kswapd0` (`KSWAPD_WAIT`, `WaitQueue` with `IrqSpinlock`, `pf::KSWAPD`):
+  woken from `page_alloc` in any context (including atomic/softirq/IRQ,
+  outside allocator and run-queue locks) when free pages dip below
+  `Wmark::Low`; runs `balance_pgdat` with `PF_MEMALLOC | PF_KSWAPD` set
+  (the sole reclaim path permitted to invoke filesystem `->writepage`),
+  reclaiming up to `Wmark::High` across `DEF_PRIORITY` (12..=0) with
+  `KSWAPD_FAILURES` backoff (`MAX_RECLAIM_RETRIES`).
+
+#### OOM Killer and Memory Cgroup Charging (`mm/oom_kill.rs`, `cgroup/memory.rs`)
+
+- `OOM_LOCK` (`sync::Mutex<()>`, Linux `oom_lock`): serializes system-wide
+  and memcg OOM victim selection and killing. Victim scoring
+  (`oom_badness`) reads only lock-free atomic counters on `Mm`
+  (`rss_pages`, `swap_ents`, `oom_skip`) and
+  `SignalStruct.oom_score_adj`, NEVER taking any task's `mmap_lock`.
+  `oom_kill_process` records `SignalStruct.oom_mm` (leaf spinlock,
+  thread context, under `OOM_LOCK`) so concurrent OOMs observe
+  `InProgress` until `exit_mmap()` frees user pages and sets `oom_skip`.
+  Order: caller's `mmap_lock` (optional, e.g. from memcg charge in a
+  fault) -> `OOM_LOCK` -> `Cgroup.children` / `Cgroup.tasks` (dropped) ->
+  `TASKLIST.read()` (dropped) -> `SignalStruct.oom_mm` (leaf) ->
+  `send_group_sig_info`.
+- `MEMCG_TABLE` (`IrqRwLock<[Option<Arc<MemoryState>>; 2048]>`): fixed
+  BSS table mapping non-root memory cgroup slot IDs (`Page.memcg_id`) to
+  `Arc<MemoryState>` without heap allocation under the lock. Write lock
+  is taken only in `css_alloc` (process context). Read lock is taken in
+  `uncharge_page_tag()` from `page_alloc::release` outside all allocator
+  locks (IRQ-safe, lock-free atomic decrements only, never drops an
+  `Arc` or allocates), and in `subtree_slot_mask()` BEFORE entering
+  `vmscan::try_to_free_memcg_pages` (never nested inside `LRUVEC.lock`).
 
 #### TLB Flushing (mm/tlb.rs; arch/{x86_64,aarch64}/tlb.rs)
 
@@ -3627,14 +3690,18 @@ m->lock) is held across generating its content (which takes
 TASKLIST, mmap_lock, network and mount locks) and the copy to the
 caller (may fault: -> mmap_lock); under f_pos_lock for read().
 
-The dcache shrinker (`dentry::shrink_dcache`: drop_caches 2, direct
-reclaim) walks the superblocks with `superblock::iterate_supers_trylock`
-(`SB_LOCK` to step, s_umount by trylock-read: a superblock whose
-s_umount is busy is skipped, Linux super_cache_scan, since reclaim may
-run under one), then per dentry the parent's d_lock (write)
-and the child's (read): spin locks only, allocating nothing. Direct
-reclaim never runs in atomic context (`may_direct_reclaim`), so an
-allocation under a d_lock cannot re-enter it.
+The dcache shrinker (`dentry::shrink_dcache`, registered via `DCACHE_SHRINKER`
+in `mm::shrinker::SHRINKERS`) pops unused dentries from the global unused-dentry
+LRU `DENTRY_LRU` (spin `Mutex`, leaf: never takes `d_lock` or drops a
+`DentryRef` while held; `dentry_kill` unlinks from `DENTRY_LRU` before
+`call_rcu`, and `shrink_dcache_lru` takes `DentryRef::try_get` under
+`DENTRY_LRU` before releasing it). For each popped candidate it trylocks
+`sb.s_umount` (`super_trylock_shared`, rotating back if busy) and prunes under
+parent-then-child `d_lock` (`prune_one`). `mm::shrinker::SHRINKERS` is a spin
+`RwLock` guarding the shrinker registry; `shrink_slab()` snapshots shrinker
+entries under the read lock and releases it before invoking `count_objects()`
+or `scan_objects()`. Direct reclaim never runs in atomic context
+(`may_direct_reclaim`), so an allocation under a d_lock cannot re-enter it.
 
 **Superblock lists** (`fs/superblock.rs`; Linux fs/super.c,
 fs/filesystems.c): `SB_LOCK` (spin Mutex, thread context; Linux

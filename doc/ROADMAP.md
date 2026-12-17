@@ -103,12 +103,23 @@ per-console ring replay via `CON_PRINTBUFFER`, `earlycon`/`earlyprintk`
 `/proc/consoles`); `-vga std` pinned in `run-qemu.sh` and
 `tools/linux-boot-tester.sh`.
 
-## 5. J — reclaim and OOM
+## 5. J — reclaim and OOM — **DONE**
 
-kswapd, priority reclaim, the slab shrinker API, the OOM killer with
-oom_score_adj; shmem/tmpfs pages swap out (Linux shmem_writeout). Test: 1000 fork+exec of a dynamic binary with slab flat;
-OOM kill semantics. Moves ahead if the Debian tests show slab growth
-or an OOM.
+4-list LRU (`InactiveAnon`/`ActiveAnon`/`InactiveFile`/`ActiveFile`) with
+PTE accessed-bit aging (including ARM64 Access Flag faults), dirty
+file-page writeback from reclaim, `DEF_PRIORITY` (12..=0) scanning with
+`vm.swappiness`, and background `kswapd0`; generic slab shrinker API
+(`mm/shrinker.rs`) with unused-dentry LRU, slab empty-slab drain, and
+`bh_lru` drain; `shmem_writeout` / `shmem_swapin` / `shmem_unuse` for
+tmpfs, `MAP_SHARED|MAP_ANONYMOUS`, memfd, and SysV shm (with `noswap`
+support); OOM killer (`oom_badness`, `oom_score_adj`, `/proc/<pid>/oom_score`,
+`MMF_OOM_SKIP`, `OOM_LOCK`) plus cgroup v2 `memory.max` hierarchical page
+charging and memcg OOM; plus BUGS.md `(J)` review fixes (swap free-slot
+bitmap + cached device list, LRU batch exclusivity drain, per-child
+`AnonVma` hierarchy). Verified with differential boot tests on both `hk`
+and Linux (1000 dynamic fork+exec flat-slab test, cgroup OOM
+`oom_score_adj` + biggest-RSS victim selection, shmem swapout/`noswap`/
+`swapoff`, and LRU/`kswapd0`/`vm.swappiness` checks).
 
 ## 6. T — device topology
 

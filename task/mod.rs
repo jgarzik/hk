@@ -711,6 +711,8 @@ pub mod pf {
     /// In direct reclaim: its allocations neither reclaim again nor
     /// stop at the watermarks (Linux PF_MEMALLOC)
     pub const MEMALLOC: u32 = 0x0000_0800;
+    /// The kswapd kernel reclaim daemon (Linux PF_KSWAPD)
+    pub const KSWAPD: u32 = 0x0002_0000;
     /// Its allocations do no I/O to reclaim, so no direct reclaim (Linux
     /// PF_MEMALLOC_NOIO, memalloc_noio_save)
     pub const MEMALLOC_NOIO: u32 = 0x0008_0000;
@@ -734,6 +736,9 @@ pub mod pf {
     /// Its CPU affinity is not the user's to change (Linux
     /// PF_NO_SETAFFINITY): every hk kernel thread is bound to its CPU
     pub const NO_SETAFFINITY: u32 = 0x0400_0000;
+    /// A cgroup v2 `memory.max` charge failed on this task; prevents
+    /// `pagefault_out_of_memory()` from escalating to system-wide OOM
+    pub const MEMCG_OOM: u32 = 0x0040_0000;
 }
 
 /// An io thread's function and its argument (`fork::create_io_thread`)

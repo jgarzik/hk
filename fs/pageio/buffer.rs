@@ -2529,6 +2529,14 @@ mod lru {
         BH_LRUS.get(cpu).lock().bhs.iter().any(|p| !p.is_null())
     }
 
+    /// Count buffer heads currently cached across all CPUs' `bh_lrus`
+    pub fn count_bh_lrus() -> usize {
+        BH_LRUS
+            .for_each_possible()
+            .map(|(_, l)| l.lock().bhs.iter().filter(|p| !p.is_null()).count())
+            .sum()
+    }
+
     /// Empty every CPU's LRU (Linux invalidate_bh_lrus): a cross-CPU
     /// call only on those holding a buffer (on_each_cpu_cond)
     pub fn invalidate_bh_lrus() {
@@ -2536,7 +2544,34 @@ mod lru {
     }
 }
 
-pub use lru::invalidate_bh_lrus;
+pub use lru::{count_bh_lrus, invalidate_bh_lrus};
+
+/// Buffer-head per-CPU LRU shrinker registered with `mm::shrinker`
+pub struct BhLruShrinker;
+
+pub static BH_LRU_SHRINKER: BhLruShrinker = BhLruShrinker;
+
+impl crate::mm::shrinker::Shrinker for BhLruShrinker {
+    fn name(&self) -> &'static str {
+        "bh_lru"
+    }
+
+    fn count_objects(&self, _sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+        count_bh_lrus()
+    }
+
+    fn scan_objects(&self, _sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+        let before = count_bh_lrus();
+        if before > 0 {
+            invalidate_bh_lrus();
+        }
+        before
+    }
+
+    fn batch(&self) -> usize {
+        16
+    }
+}
 
 // ============================================================================
 // Tests

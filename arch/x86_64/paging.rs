@@ -443,6 +443,26 @@ pub fn pte_exec(pte: u64) -> bool {
     pte & PAGE_NO_EXECUTE == 0
 }
 
+/// The entry's accessed bit is set (Linux pte_young)
+pub fn pte_young(pte: u64) -> bool {
+    pte & PAGE_ACCESSED != 0
+}
+
+/// Clear the accessed bit for LRU aging (Linux pte_mkold)
+pub fn pte_mkold(pte: u64) -> u64 {
+    pte & !PAGE_ACCESSED
+}
+
+/// Set the accessed bit (Linux pte_mkyoung)
+pub fn pte_mkyoung(pte: u64) -> u64 {
+    pte | PAGE_ACCESSED
+}
+
+/// The entry's hardware dirty bit is set (Linux pte_dirty)
+pub fn pte_dirty(pte: u64) -> bool {
+    pte & PAGE_DIRTY != 0
+}
+
 /// The user leaf `pte` is executable by the kernel: never, SMEP
 /// (enabled at boot when the CPU has it) faults any supervisor fetch
 /// from a user page (Linux has the same exposure on CPUs without it)

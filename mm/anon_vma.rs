@@ -1,66 +1,88 @@
 //! Anonymous VMA chains for the reverse map (Linux mm/rmap.c anon_vma)
 //!
-//! Every private anonymous VMA has an [`AnonVma`]; fork's copies of it
-//! and the pieces of a split share it. Its chain lists each VMA that
-//! may map its pages ([`Avc`], Linux anon_vma_chain): the address space,
-//! the VMA's range and its page offset `pgoff` (Linux vm_pgoff). An
-//! anonymous page records its AnonVma (`Page.mapping`, holding a
-//! reference until the page is freed) and its linear index
-//! (`Page.index` = pgoff + (address - start) / 4KB at fault time,
-//! Linux linear_page_index); a VMA that maps it has it at
-//! `start + (index - pgoff) * 4KB`, so the reverse map finds each
-//! mapping without searching (Linux vma_address). mremap moves a VMA
-//! with its pgoff, so its pages keep their index.
+//! Every private anonymous VMA has a leaf [`AnonVma`] plus any ancestor
+//! `AnonVma`s inherited across `fork()` (`Vma::anon_vma_ancestors`,
+//! Linux `anon_vma_fork` / `anon_vma_clone`). All `AnonVma`s in a fork
+//! tree share one [`AnonVmaRoot`] rwsem (`anon_vma->root->rwsem`).
 //!
-//! Locking (Linux anon_vma->rwsem): the chain is a sleeping `RwSem`.
-//! Every change of a VMA that has one (insert, split, merge, grow,
-//! shrink, removal, an mlock change) updates its entry under the
-//! write lock, from `MmStruct` with the mmap_lock held for writing
-//! (mmap_lock -> anon_vma lock). The reverse map reads it, holding it
-//! across its page-table accesses: unmapping a VMA, and exit, unlink
-//! it (write lock) before freeing its page tables, so a walk never
-//! reaches a freed table. Order: mmap_lock -> anon_vma lock -> PTE lock.
+//! Each `AnonVma` holds the [`Avc`] entries (Linux `anon_vma_chain`) of
+//! the VMAs that may map pages allocated under that `AnonVma`:
+//! - A page faulted or COW-copied in a child records the child's leaf
+//!   `AnonVma`, so reverse-map walks for that page scan only the child's
+//!   VMAs (and any descendants it later forks), not its parent or
+//!   siblings.
+//! - A page faulted in a parent before fork records the parent's
+//!   `AnonVma`, whose chain contains both the parent and every live
+//!   descendant VMA.
 //!
-//! Deviation from Linux: one AnonVma per family of VMAs (fork shares
-//! the parent's instead of chaining a child one under it), and the chain
-//! is a vector, not an interval tree.
+//! Locking (Linux `anon_vma->root->rwsem`): a sleeping `RwSem` in
+//! [`AnonVmaRoot`]. Every VMA change (insert, fork, split, merge, grow,
+//! shrink, removal, mlock) updates all `AnonVma`s in the VMA's chain
+//! under a single write lock on `root`, from `MmStruct` with `mmap_lock`
+//! held for writing (`mmap_lock -> anon_vma root rwsem`). Reverse-map
+//! walks take the root rwsem for reading (`read` / `read_for`) across
+//! page-table accesses; unmapping a VMA and exit unlink it under the
+//! write lock before freeing page tables, so a walk never reaches a
+//! freed table. Order: `mmap_lock -> anon_vma root rwsem -> PTE lock`.
 
 extern crate alloc;
 
+use core::cell::UnsafeCell;
+
 use crate::util::error::KernelError;
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use super::Mm;
 use super::pgtable::PgTables;
 
-/// The chain's lock: a sleeping RwSem; host tests, which cannot
-/// schedule, use a spinning one with the same interface
+/// The root lock: a sleeping RwSem; host tests, which cannot schedule,
+/// use a spinning one with the same interface
 #[cfg(not(test))]
-type ChainLock = crate::sync::RwSem<Vec<Avc>>;
+type RootLock = crate::sync::RwSem<()>;
 #[cfg(test)]
-type ChainLock = crate::sync::spin::RwLock<Vec<Avc>>;
+type RootLock = crate::sync::spin::RwLock<()>;
 
 #[cfg(not(test))]
-type ChainReadGuard<'a> = crate::sync::RwSemReadGuard<'a, Vec<Avc>>;
+type RootReadGuard<'a> = crate::sync::RwSemReadGuard<'a, ()>;
 #[cfg(test)]
-type ChainReadGuard<'a> = crate::sync::spin::RwLockReadGuard<'a, Vec<Avc>>;
+type RootReadGuard<'a> = crate::sync::spin::RwLockReadGuard<'a, ()>;
+
+/// Shared lock at the root of an `AnonVma` fork hierarchy (Linux
+/// `anon_vma->root->rwsem`). Every `AnonVma` in a fork tree shares one
+/// `AnonVmaRoot`, serializing multi-level updates and reverse-map walks
+/// with a single rwsem and no parent/child lock ordering deadlock.
+pub struct AnonVmaRoot {
+    rwsem: RootLock,
+}
+
+impl AnonVmaRoot {
+    #[track_caller]
+    fn new() -> Self {
+        Self {
+            rwsem: RootLock::new(()),
+        }
+    }
+}
 
 /// A chain held for reading (Linux anon_vma_lock_read): its entries,
 /// and the page tables of each entry's VMA, pinned while it is held
 ///
 /// # Invariants
 ///
-/// The guard holds the chain's lock for reading: no entry leaves it
-/// meanwhile.
+/// `_guard` holds `av.root.rwsem` for reading: no entry in `entries`
+/// leaves or mutates meanwhile.
 #[must_use]
-pub struct ChainRead<'a>(ChainReadGuard<'a>);
+pub struct ChainRead<'a> {
+    _guard: RootReadGuard<'a>,
+    entries: &'a [Avc],
+}
 
 impl core::ops::Deref for ChainRead<'_> {
-    type Target = Vec<Avc>;
-    fn deref(&self) -> &Vec<Avc> {
-        &self.0
+    type Target = [Avc];
+    fn deref(&self) -> &[Avc] {
+        self.entries
     }
 }
 
@@ -69,9 +91,9 @@ impl ChainRead<'_> {
     /// address space, pinned while the chain is held (Linux
     /// rmap_walk_anon's vma and its page_vma_mapped_walk)
     pub fn entries(&self) -> impl Iterator<Item = (&Avc, PgTables<'_>)> {
-        self.0.iter().map(|c| {
-            // SAFETY: the chain is held for reading (type invariant), so
-            // `c` stays in it; a VMA leaves its chains (under the chain
+        self.entries.iter().map(|c| {
+            // SAFETY: `root.rwsem` is held for reading (type invariant), so
+            // `c` stays in it; a VMA leaves its chains (under `root.rwsem`
             // held for writing) before the tables of its range are freed
             // (munmap and mremap free only outside every VMA left,
             // `free_pgtables`; exit unlinks every VMA first) and before
@@ -98,6 +120,9 @@ pub struct Avc {
     pub pgoff: u64,
     /// The VMA is memory-locked (VM_LOCKED): its pages are not reclaimed
     pub locked: bool,
+    /// The VMA is executable (PROT_EXEC / VM_EXEC): active file code pages
+    /// get one extra trip around `ActiveFile` (Linux `shrink_active_list`)
+    pub exec: bool,
 }
 
 impl Avc {
@@ -109,51 +134,165 @@ impl Avc {
     }
 }
 
-/// The reverse map of a family of anonymous VMAs (Linux struct anon_vma)
+/// Reverse map node for anonymous VMAs (Linux `struct anon_vma`) or a
+/// file mapping's `i_mmap` chain.
+///
+/// `chain` is protected exclusively by `self.root.rwsem`.
 pub struct AnonVma {
-    chain: ChainLock,
+    root: Arc<AnonVmaRoot>,
+    chain: UnsafeCell<Vec<Avc>>,
 }
 
+// SAFETY: `AnonVma` is safe to send across threads because `root` is `Arc` and
+// `chain` holds `Send` `Avc` entries accessed only under `self.root.rwsem`.
+unsafe impl Send for AnonVma {}
+// SAFETY: `AnonVma` is safe to share across threads because every read or
+// mutation of `self.chain` holds `self.root.rwsem` (shared or exclusive).
+unsafe impl Sync for AnonVma {}
+
 impl AnonVma {
-    /// A new, empty reverse map, or ENOMEM
+    /// A new, empty root reverse map, or ENOMEM
     pub fn new() -> Result<Arc<Self>, KernelError> {
-        try_arc(Self::default())
+        let root = try_arc(AnonVmaRoot::new())?;
+        try_arc(Self {
+            root,
+            chain: UnsafeCell::new(Vec::new()),
+        })
+    }
+
+    /// Create a child leaf `AnonVma` sharing `parent`'s root rwsem
+    /// (Linux `anon_vma_fork`).
+    pub fn fork_child(parent: &AnonVma) -> Result<Arc<Self>, KernelError> {
+        try_arc(Self {
+            root: parent.root.clone(),
+            chain: UnsafeCell::new(Vec::new()),
+        })
+    }
+
+    /// Mutable access to `self.chain` when `self.root.rwsem` is write-locked.
+    ///
+    /// # Safety
+    /// Caller must hold `self.root.rwsem` exclusively for the returned borrow.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn chain_mut(&self) -> &mut Vec<Avc> {
+        // SAFETY: caller holds `self.root.rwsem` exclusively.
+        unsafe { &mut *self.chain.get() }
+    }
+
+    /// Shared access to `self.chain` when `self.root.rwsem` is read-locked.
+    ///
+    /// # Safety
+    /// Caller must hold `self.root.rwsem` (shared or exclusive) for the borrow.
+    #[inline]
+    unsafe fn chain_ref(&self) -> &[Avc] {
+        // SAFETY: caller holds `self.root.rwsem`.
+        unsafe { &*self.chain.get() }
     }
 
     /// Add a VMA's entry (Linux anon_vma_chain_link)
     pub fn link(&self, avc: Avc) {
-        self.chain.write().push(avc);
+        let _g = self.root.rwsem.write();
+        // SAFETY: `_g` holds `self.root.rwsem` exclusively.
+        unsafe { self.chain_mut() }.push(avc);
+    }
+
+    /// Link a VMA into its leaf `AnonVma` and all ancestor `AnonVma`s under
+    /// one write lock on their shared `AnonVmaRoot`.
+    pub fn link_vma(ancestors: &[Arc<AnonVma>], leaf: Option<&Arc<AnonVma>>, avc: &Avc) {
+        let Some(first) = leaf.or_else(|| ancestors.first()) else {
+            return;
+        };
+        let _g = first.root.rwsem.write();
+        for av in ancestors.iter().chain(leaf) {
+            debug_assert!(Arc::ptr_eq(&av.root, &first.root));
+            // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
+            unsafe { av.chain_mut() }.push(avc.clone());
+        }
     }
 
     /// Drop the entry of the VMA at `start` of the address space `pgd`
     /// (Linux unlink_anon_vmas)
     pub fn unlink(&self, pgd: u64, start: u64) {
-        self.chain
-            .write()
-            .retain(|c| !(c.pgd == pgd && c.start == start));
+        let _g = self.root.rwsem.write();
+        // SAFETY: `_g` holds `self.root.rwsem` exclusively.
+        unsafe { self.chain_mut() }.retain(|c| !(c.pgd == pgd && c.start == start));
+    }
+
+    /// Unlink a VMA from its leaf `AnonVma` and all ancestor `AnonVma`s under
+    /// one write lock on their shared `AnonVmaRoot`.
+    pub fn unlink_vma(
+        ancestors: &[Arc<AnonVma>],
+        leaf: Option<&Arc<AnonVma>>,
+        pgd: u64,
+        start: u64,
+    ) {
+        let Some(first) = leaf.or_else(|| ancestors.first()) else {
+            return;
+        };
+        let _g = first.root.rwsem.write();
+        for av in ancestors.iter().chain(leaf) {
+            debug_assert!(Arc::ptr_eq(&av.root, &first.root));
+            // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
+            unsafe { av.chain_mut() }.retain(|c| !(c.pgd == pgd && c.start == start));
+        }
     }
 
     /// Change the entry of the VMA at `start` of `pgd` (a VMA split,
     /// merged, grown or relocked)
     pub fn update(&self, pgd: u64, start: u64, f: impl FnOnce(&mut Avc)) {
-        let mut chain = self.chain.write();
+        let _g = self.root.rwsem.write();
+        // SAFETY: `_g` holds `self.root.rwsem` exclusively.
+        let chain = unsafe { self.chain_mut() };
         if let Some(c) = chain.iter_mut().find(|c| c.pgd == pgd && c.start == start) {
             f(c);
         }
     }
 
-    /// Hold the chain for writing with no change (Linux
+    /// Replace a VMA's entry across its leaf and ancestor `AnonVma`s under
+    /// one write lock on their shared `AnonVmaRoot`.
+    pub fn update_vma(
+        ancestors: &[Arc<AnonVma>],
+        leaf: Option<&Arc<AnonVma>>,
+        pgd: u64,
+        old_start: u64,
+        new: &Avc,
+    ) {
+        let Some(first) = leaf.or_else(|| ancestors.first()) else {
+            return;
+        };
+        let _g = first.root.rwsem.write();
+        for av in ancestors.iter().chain(leaf) {
+            debug_assert!(Arc::ptr_eq(&av.root, &first.root));
+            // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
+            let chain = unsafe { av.chain_mut() };
+            if let Some(c) = chain
+                .iter_mut()
+                .find(|c| c.pgd == pgd && c.start == old_start)
+            {
+                *c = new.clone();
+            }
+        }
+    }
+
+    /// Hold the root rwsem for writing with no change (Linux
     /// take_rmap_locks): mremap moves a mapping's entries under it, so
     /// no walk sees the VMA moved but its entries not yet
     pub fn lock_write(&self) -> impl Drop + '_ {
-        self.chain.write()
+        self.root.rwsem.write()
     }
 
     /// The chain, for a reverse-map walk (Linux anon_vma_lock_read)
     #[track_caller]
     pub fn read(&self) -> ChainRead<'_> {
-        // INVARIANT: the chain's read lock, held by the guard
-        ChainRead(self.chain.read())
+        let guard = self.root.rwsem.read();
+        // SAFETY: `guard` holds `self.root.rwsem` for reading and lives inside
+        // `ChainRead` for the same lifetime `'a` as `entries`.
+        let entries = unsafe { self.chain_ref() };
+        ChainRead {
+            _guard: guard,
+            entries,
+        }
     }
 
     /// The chain for a walk; with `try_only` (reclaim), none if it is
@@ -161,8 +300,13 @@ impl AnonVma {
     #[track_caller]
     pub fn read_for(&self, try_only: bool) -> Option<ChainRead<'_>> {
         if try_only {
-            // INVARIANT: as in `read`
-            self.chain.try_read().map(ChainRead)
+            let guard = self.root.rwsem.try_read()?;
+            // SAFETY: `guard` holds `self.root.rwsem` for reading.
+            let entries = unsafe { self.chain_ref() };
+            Some(ChainRead {
+                _guard: guard,
+                entries,
+            })
         } else {
             Some(self.read())
         }
@@ -170,7 +314,7 @@ impl AnonVma {
 
     /// Entries in the chain
     pub fn len(&self) -> usize {
-        self.chain.read().len()
+        self.read().len()
     }
 
     /// No VMA left
@@ -183,7 +327,8 @@ impl Default for AnonVma {
     #[track_caller]
     fn default() -> Self {
         Self {
-            chain: ChainLock::new(Vec::new()),
+            root: arc_nofail(AnonVmaRoot::new()),
+            chain: UnsafeCell::new(Vec::new()),
         }
     }
 }
@@ -200,6 +345,7 @@ mod tests {
             end,
             pgoff,
             locked: false,
+            exec: false,
         }
     }
 
@@ -230,5 +376,30 @@ mod tests {
         assert_eq!(av.read()[0].pgd, 2);
         av.unlink(2, 0x10000);
         assert!(av.is_empty());
+    }
+
+    #[test]
+    fn fork_hierarchy_isolates_child_pages_from_parent_and_siblings() {
+        let parent = AnonVma::new().unwrap();
+        parent.link(avc(1, 0x10000, 0x20000, 0x10));
+
+        // Two forked children each get their own leaf AnonVma sharing parent's root
+        let child1 = AnonVma::fork_child(&parent).unwrap();
+        let child2 = AnonVma::fork_child(&parent).unwrap();
+        let anc = [parent.clone()];
+        AnonVma::link_vma(&anc, Some(&child1), &avc(2, 0x10000, 0x20000, 0x10));
+        AnonVma::link_vma(&anc, Some(&child2), &avc(3, 0x10000, 0x20000, 0x10));
+
+        // Parent's pages see parent + both children; each child's private pages see only itself
+        assert_eq!(parent.len(), 3);
+        assert_eq!(child1.len(), 1);
+        assert_eq!(child1.read()[0].pgd, 2);
+        assert_eq!(child2.len(), 1);
+        assert_eq!(child2.read()[0].pgd, 3);
+
+        // Unlinking child1 removes it from both child1 and parent
+        AnonVma::unlink_vma(&anc, Some(&child1), 2, 0x10000);
+        assert!(child1.is_empty());
+        assert_eq!(parent.len(), 2);
     }
 }

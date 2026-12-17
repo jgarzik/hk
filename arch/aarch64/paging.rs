@@ -545,6 +545,28 @@ pub fn pte_exec(pte: u64) -> bool {
     pte & UXN == 0
 }
 
+/// The entry's Access Flag is set (Linux pte_young)
+pub fn pte_young(pte: u64) -> bool {
+    pte & AF != 0
+}
+
+/// Clear the Access Flag for LRU aging (Linux pte_mkold); next access raises
+/// an Access Flag fault resolved by `mm::fault`
+pub fn pte_mkold(pte: u64) -> u64 {
+    pte & !AF
+}
+
+/// Set the Access Flag (Linux pte_mkyoung)
+pub fn pte_mkyoung(pte: u64) -> u64 {
+    pte | AF
+}
+
+/// Hardware dirty bit (Linux pte_dirty; arm64 tracks shared file dirtying via
+/// write-protect faults when hardware DBM is off)
+pub fn pte_dirty(_pte: u64) -> bool {
+    false
+}
+
 /// The entry is a copy-on-write share (written only after a copy)
 pub fn pte_cow(pte: u64) -> bool {
     pte & PAGE_COW != 0

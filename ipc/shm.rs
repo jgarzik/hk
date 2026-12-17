@@ -498,7 +498,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                 pad: 0,
                 shm_tot: ns.shm_tot.load(Ordering::Relaxed),
                 shm_rss: shm_rss(&ns),
-                shm_swp: 0,
+                shm_swp: shm_swp(&ns),
                 swap_attempts: 0,
                 swap_successes: 0,
             };
@@ -638,15 +638,27 @@ crate::pod!(ShmInfo {
 });
 
 /// The resident pages of a segment (Linux shm_add_rss_swap: its file's
-/// cached pages; none are swapped)
+/// cached pages)
 fn rss(shm: &ShmidKernel) -> u64 {
     shm.inode.i_mapping().nrpages()
+}
+
+/// The swapped pages of a segment
+fn swp(shm: &ShmidKernel) -> u64 {
+    shm.inode.i_mapping().swapped()
 }
 
 /// The resident pages of every segment of `ns` (Linux shm_get_stat)
 fn shm_rss(ns: &IpcNamespace) -> u64 {
     let mut n = 0;
     ns.shm_ids().for_each(|s, _| n += rss(s));
+    n
+}
+
+/// The swapped pages of every segment of `ns` (Linux shm_get_stat)
+fn shm_swp(ns: &IpcNamespace) -> u64 {
+    let mut n = 0;
+    ns.shm_ids().for_each(|s, _| n += swp(s));
     n
 }
 
@@ -685,7 +697,7 @@ pub fn proc_sysvipc_shm() -> Vec<u8> {
             s.dtim.load(Ordering::Relaxed),
             s.ctim.load(Ordering::Relaxed),
             rss(&s) * PAGE_SIZE as u64,
-            0
+            swp(&s) * PAGE_SIZE as u64
         );
     }
     out.into_bytes()

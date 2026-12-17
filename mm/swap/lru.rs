@@ -1,9 +1,9 @@
 //! LRU lists of reclaimable pages (Linux mm/swap.c, the lruvec)
 //!
-//! One lruvec (one node, no memory cgroups) with Linux's lists:
-//! inactive and active anonymous pages (file pages join with the page
-//! cache, P5). A page on a list has `PG_LRU` (and `PG_ACTIVE` on an
-//! active list) and is linked through its struct page (`next`/`prev`,
+//! One lruvec (one node) with Linux's four reclaimable lists:
+//! `InactiveAnon`, `ActiveAnon`, `InactiveFile`, `ActiveFile`. A page on a
+//! list has `PG_LRU` (and `PG_ACTIVE` on an active list; `PG_ANON` chooses
+//! anon vs file) and is linked through its struct page (`next`/`prev`,
 //! pfn + 1), owned by the list while `PG_LRU` is set. New pages go to
 //! the head; reclaim takes from the tail (the oldest).
 //!
@@ -24,17 +24,33 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::FRAME_ALLOCATOR;
-use crate::mm::page::{PG_ACTIVE, PG_LRU, Page, pfn_to_page, phys_to_page};
+use crate::mm::page::{PG_ACTIVE, PG_LRU, PG_LRU_ANON, Page, pfn_to_page, phys_to_page};
 use crate::sync::IrqSpinlock;
 
-/// The lists (Linux enum lru_list)
+/// The four reclaimable LRU lists (Linux enum lru_list)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lru {
     InactiveAnon = 0,
     ActiveAnon = 1,
+    InactiveFile = 2,
+    ActiveFile = 3,
 }
 
-const NR_LRU: usize = 2;
+impl Lru {
+    /// True if this is an active list
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Lru::ActiveAnon | Lru::ActiveFile)
+    }
+
+    /// True if this is an anonymous list
+    #[inline]
+    pub const fn is_anon(self) -> bool {
+        matches!(self, Lru::InactiveAnon | Lru::ActiveAnon)
+    }
+}
+
+const NR_LRU: usize = 4;
 
 /// List heads and tails, pfn + 1 (0: empty)
 struct Lists {
@@ -62,11 +78,20 @@ fn page(pfn: u64) -> &'static Page {
     pfn_to_page(pfn)
 }
 
+#[inline]
+fn is_anon_lru(pg: &Page) -> bool {
+    pg.is_anon() || pg.is_swapbacked()
+}
+
 fn list_of(pg: &Page) -> Lru {
-    if pg.is_active() {
-        Lru::ActiveAnon
-    } else {
-        Lru::InactiveAnon
+    match (
+        pg.flags.load(Ordering::Relaxed) & PG_LRU_ANON != 0,
+        pg.is_active(),
+    ) {
+        (true, true) => Lru::ActiveAnon,
+        (true, false) => Lru::InactiveAnon,
+        (false, true) => Lru::ActiveFile,
+        (false, false) => Lru::InactiveFile,
     }
 }
 
@@ -94,7 +119,12 @@ impl Lruvec {
             ls.head[i] = pfn + 1;
         }
         pg.set_flag(PG_LRU);
-        if l == Lru::ActiveAnon {
+        if l.is_anon() {
+            pg.set_flag(PG_LRU_ANON);
+        } else {
+            pg.clear_flag(PG_LRU_ANON);
+        }
+        if l.is_active() {
             pg.set_flag(PG_ACTIVE);
         } else {
             pg.clear_flag(PG_ACTIVE);
@@ -120,13 +150,23 @@ impl Lruvec {
         }
         pg.next.store(0, Ordering::Relaxed);
         pg.prev.store(0, Ordering::Relaxed);
-        pg.clear_flag(PG_LRU | PG_ACTIVE);
+        pg.clear_flag(PG_LRU | PG_ACTIVE | PG_LRU_ANON);
         self.nr[i].fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Pages on list `l`
     pub fn len(&self, l: Lru) -> usize {
         self.nr[l as usize].load(Ordering::Relaxed)
+    }
+
+    /// Snapshot `[InactiveAnon, ActiveAnon, InactiveFile, ActiveFile]` counts
+    pub fn counts(&self) -> [usize; NR_LRU] {
+        [
+            self.len(Lru::InactiveAnon),
+            self.len(Lru::ActiveAnon),
+            self.len(Lru::InactiveFile),
+            self.len(Lru::ActiveFile),
+        ]
     }
 }
 
@@ -149,16 +189,22 @@ crate::percpu! {
 });
 }
 
-/// Move pages to the head of the inactive list, then drop the batch's
-/// references (after the lock)
+/// Move pages to the head of their inactive list (`InactiveAnon` if `PG_ANON`,
+/// else `InactiveFile`), then drop the batch's references (after the lock)
 fn add_all(pfns: &[u64]) {
     {
         let mut ls = LRUVEC.lock.lock();
         for &pfn in pfns {
+            let pg = page(pfn);
             // Never freed meanwhile (the batch holds a reference); one
             // already on a list (added twice) stays where it is
-            if !page(pfn).is_on_lru() {
-                LRUVEC.add(&mut ls, pfn, Lru::InactiveAnon, false);
+            if !pg.is_on_lru() {
+                let l = if is_anon_lru(pg) {
+                    Lru::InactiveAnon
+                } else {
+                    Lru::InactiveFile
+                };
+                LRUVEC.add(&mut ls, pfn, l, false);
             }
         }
     }
@@ -167,8 +213,9 @@ fn add_all(pfns: &[u64]) {
     }
 }
 
-/// A new anonymous page goes on the LRU (Linux folio_add_lru), through
-/// this CPU's batch; huge pages stay off (not reclaimed whole)
+/// Enqueue a reclaimable page (`InactiveAnon` for anon, `InactiveFile` for
+/// file) onto the LRU through this CPU's batch (Linux folio_add_lru); huge
+/// pages stay off (not reclaimed whole).
 pub fn lru_add(phys: u64) {
     let Some(pg) = phys_to_page(phys) else {
         return;
@@ -196,6 +243,38 @@ pub fn lru_add(phys: u64) {
     }
 }
 
+/// Add a page-cache file page to `InactiveFile` (Linux folio_add_lru)
+#[inline]
+pub fn lru_add_file(phys: u64) {
+    lru_add(phys);
+}
+
+/// Record a cache/read access on `phys` (Linux folio_mark_accessed):
+/// - inactive + unreferenced -> set `PG_REFERENCED`
+/// - inactive + referenced -> promote to active list, clear `PG_REFERENCED`
+/// - active -> set `PG_REFERENCED`
+pub fn mark_page_accessed(phys: u64) {
+    let Some(pg) = phys_to_page(phys) else {
+        return;
+    };
+    if !pg.is_active() {
+        if pg.test_clear_referenced() {
+            if isolate(phys) {
+                let target = if is_anon_lru(pg) {
+                    Lru::ActiveAnon
+                } else {
+                    Lru::ActiveFile
+                };
+                putback(phys, target, false);
+            }
+        } else {
+            pg.set_referenced();
+        }
+    } else if !pg.is_referenced() {
+        pg.set_referenced();
+    }
+}
+
 fn take(b: &mut Batch) -> ([u64; BATCH], usize) {
     let n = core::mem::take(&mut b.n);
     (b.pfn, n)
@@ -205,6 +284,13 @@ fn take(b: &mut Batch) -> ([u64; BATCH], usize) {
 fn drain_cpu(b: &IrqSpinlock<Batch>) {
     let (pfns, n) = take(&mut b.lock());
     add_all(&pfns[..n]);
+}
+
+/// Move this CPU's add batch to the lists (Linux lru_add_drain)
+pub fn lru_add_drain_local() {
+    if let Some(cpu) = crate::mm::page_alloc::this_cpu() {
+        drain_cpu(BATCHES.get(cpu as u32));
+    }
 }
 
 /// Move every CPU's batch to the lists (Linux lru_add_drain_all, which
@@ -251,6 +337,18 @@ pub fn isolate(phys: u64) -> bool {
 /// Up to `nr` pages from the tail of list `l`, each with a reference
 /// (Linux isolate_lru_folios): pages being freed are skipped
 pub fn isolate_tail(l: Lru, nr: usize, out: &mut alloc::vec::Vec<u64>) {
+    isolate_tail_matching(l, nr, out, |_| true);
+}
+
+/// Up to `nr` pages from the tail of list `l` matching `pred(phys)`, each
+/// with a reference (used by memcg-scoped reclaim so other cgroups' pages
+/// stay untouched in place). `pred` must be lock-free (runs under `LRUVEC.lock`).
+pub fn isolate_tail_matching(
+    l: Lru,
+    nr: usize,
+    out: &mut alloc::vec::Vec<u64>,
+    mut pred: impl FnMut(u64) -> bool,
+) {
     let mut ls = LRUVEC.lock.lock();
     let mut cur = ls.tail[l as usize];
     let mut scanned = 0;
@@ -258,9 +356,10 @@ pub fn isolate_tail(l: Lru, nr: usize, out: &mut alloc::vec::Vec<u64>) {
         let pfn = cur - 1;
         cur = page(pfn).prev.load(Ordering::Relaxed);
         scanned += 1;
-        if FRAME_ALLOCATOR.incref(pfn << 12) {
+        let phys = pfn << 12;
+        if pred(phys) && FRAME_ALLOCATOR.incref(phys) {
             LRUVEC.del(&mut ls, pfn);
-            out.push(pfn << 12);
+            out.push(phys);
         }
     }
 }
@@ -275,10 +374,18 @@ pub fn putback(phys: u64, l: Lru, tail: bool) {
     FRAME_ALLOCATOR.decref(phys);
 }
 
-/// Move an LRU page to the tail of the inactive list, next for reclaim
+/// Move an LRU page to the tail of its inactive list, next for reclaim
 /// (Linux folio_deactivate, MADV_COLD)
 pub fn deactivate(phys: u64) {
+    let Some(pg) = phys_to_page(phys) else {
+        return;
+    };
     if isolate(phys) {
-        putback(phys, Lru::InactiveAnon, true);
+        let target = if is_anon_lru(pg) {
+            Lru::InactiveAnon
+        } else {
+            Lru::InactiveFile
+        };
+        putback(phys, target, true);
     }
 }

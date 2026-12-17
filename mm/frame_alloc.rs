@@ -106,7 +106,7 @@ impl FrameAllocator {
         let p = self.ours(frame)?;
         let pg = self.zone.page(p);
         let head = pg.flags.load(Relaxed) & crate::mm::page::PG_HEAD != 0;
-        (head && pg.order.load(Relaxed) == HUGE_ORDER).then_some(p)
+        (head && u32::from(pg.order.load(Relaxed)) == HUGE_ORDER).then_some(p)
     }
 
     /// Allocate a frame with `gfp`
@@ -279,6 +279,11 @@ impl FrameAllocator {
         self.zone.wmark(w)
     }
 
+    /// Free memory is at or below `wmark`
+    pub fn below_watermark(&self, wmark: Wmark) -> bool {
+        self.zone.below(wmark)
+    }
+
     /// vm.min_free_kbytes
     pub fn min_free_kbytes(&self) -> usize {
         self.zone.min_free_kb()
@@ -354,18 +359,31 @@ impl FrameAlloc for FrameAllocRef<'_> {
     }
 }
 
-/// /proc/sys/vm files of the page allocator
-pub static VM_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
-    path: "vm/min_free_kbytes",
-    mode: 0o644,
-    show: || alloc::vec![crate::FRAME_ALLOCATOR.min_free_kbytes() as i64],
-    store: |v| {
-        crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
-        crate::FRAME_ALLOCATOR.set_min_free_kbytes(v[0] as usize);
-        Ok(())
+/// /proc/sys/vm files of the page allocator and reclaim subsystem
+pub static VM_CTLS: &[crate::sysctl::Ctl] = &[
+    crate::sysctl::Ctl {
+        path: "vm/min_free_kbytes",
+        mode: 0o644,
+        show: || alloc::vec![crate::FRAME_ALLOCATOR.min_free_kbytes() as i64],
+        store: |v| {
+            crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
+            crate::FRAME_ALLOCATOR.set_min_free_kbytes(v[0] as usize);
+            Ok(())
+        },
+        text: None,
     },
-    text: None,
-}];
+    crate::sysctl::Ctl {
+        path: "vm/swappiness",
+        mode: 0o644,
+        show: || alloc::vec![crate::mm::swap::vmscan::swappiness() as i64],
+        store: |v| {
+            crate::sysctl::range(v[0], 0, 200)?;
+            crate::mm::swap::vmscan::set_swappiness(v[0] as u64);
+            Ok(())
+        },
+        text: None,
+    },
+];
 
 #[cfg(test)]
 mod tests {

@@ -12,7 +12,9 @@ extern crate alloc;
 use crate::util::kalloc::{arc_cyclic_nofail, box_nofail};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use crate::sync::spin::Mutex;
 use crate::sync::{RwSem, RwSemReadGuard, RwSemWriteGuard};
@@ -35,6 +37,7 @@ pub mod memory;
 pub mod mempolicy;
 pub mod mprotect;
 pub mod mremap;
+pub mod oom_kill;
 pub mod page;
 pub mod page_alloc;
 pub mod pagewalk;
@@ -43,6 +46,7 @@ pub mod ptl;
 pub mod remote;
 pub mod rmap;
 pub mod shared;
+pub mod shrinker;
 pub mod slab;
 pub mod swap;
 pub mod swapper;
@@ -192,6 +196,7 @@ fn avc_of(owner: &Weak<Mm>, pgd: u64, v: &Vma) -> anon_vma::Avc {
         end: v.end,
         pgoff: v.pgoff,
         locked: v.flags & VM_LOCKED_MASK != 0,
+        exec: v.is_executable(),
     }
 }
 
@@ -242,11 +247,12 @@ impl MmStruct {
     // its entry (anon_vma lock under the mmap_lock held for writing)
     // ------------------------------------------------------------------
 
-    /// Add the chain entries of `v`: its anon_vma's, and its file's
+    /// Add the chain entries of `v`: its anon_vma hierarchy, and its file's
     /// i_mmap (Linux vma_link -> vma_link_file)
     fn link(&self, v: &Vma) {
-        if let Some(av) = &v.anon_vma {
-            av.link(avc_of(&self.owner, self.pgd, v));
+        if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
+            let avc = avc_of(&self.owner, self.pgd, v);
+            anon_vma::AnonVma::link_vma(&v.anon_vma_ancestors, v.anon_vma.as_ref(), &avc);
         }
         if let Some(i) = v.inode() {
             if v.shared_maywrite() {
@@ -260,8 +266,13 @@ impl MmStruct {
 
     /// Drop the chain entries of `v`
     fn unlink(&self, v: &Vma) {
-        if let Some(av) = &v.anon_vma {
-            av.unlink(self.pgd, v.start);
+        if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
+            anon_vma::AnonVma::unlink_vma(
+                &v.anon_vma_ancestors,
+                v.anon_vma.as_ref(),
+                self.pgd,
+                v.start,
+            );
         }
         if let Some(i) = v.inode() {
             if v.shared_maywrite() {
@@ -274,9 +285,15 @@ impl MmStruct {
     /// Refresh the entries of the VMA at `idx`, which started at `old_start`
     fn relink(&self, idx: usize, old_start: u64) {
         let v = &self.vmas[idx];
-        if let Some(av) = &v.anon_vma {
+        if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
             let new = avc_of(&self.owner, self.pgd, v);
-            av.update(self.pgd, old_start, |c| *c = new);
+            anon_vma::AnonVma::update_vma(
+                &v.anon_vma_ancestors,
+                v.anon_vma.as_ref(),
+                self.pgd,
+                old_start,
+                &new,
+            );
         }
         if let Some(i) = v.inode() {
             let new = file_avc_of(&self.owner, self.pgd, v);
@@ -916,6 +933,13 @@ pub struct Mm {
     /// Its place on `MMLIST` (Linux mm->mmlist) and that list's mark
     mmlist: crate::util::list::Link,
     mmlist_owner: crate::util::list::Owner,
+    /// Resident 4 KiB pages mapped in user page tables (Linux mm->rss_stat)
+    rss_pages: AtomicI64,
+    /// Swap PTEs in user page tables (Linux MM_SWAPENTS)
+    swap_ents: AtomicI64,
+    /// Skip this mm in OOM selection (Linux MMF_OOM_SKIP): set once `exit_mmap`
+    /// has freed and uncharged all user pages
+    oom_skip: AtomicBool,
 }
 
 crate::owned_adapter!(pub MmlistLink, Mm, mmlist, mmlist_owner);
@@ -1034,6 +1058,54 @@ impl Mm {
     pub fn users(&self) -> usize {
         self.users.load(Ordering::Relaxed)
     }
+
+    /// Adjust mapped resident 4 KiB page count (lock-free, Linux add_mm_counter)
+    #[inline]
+    pub fn add_rss(&self, delta: i64) {
+        self.rss_pages.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Adjust swap PTE count (lock-free, Linux add_mm_counter(MM_SWAPENTS))
+    #[inline]
+    pub fn add_swap(&self, delta: i64) {
+        self.swap_ents.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Resident 4 KiB pages (clamped >= 0 against cross-CPU races)
+    #[inline]
+    pub fn rss_pages(&self) -> u64 {
+        self.rss_pages.load(Ordering::Relaxed).max(0) as u64
+    }
+
+    /// Swap PTE entries (clamped >= 0)
+    #[inline]
+    pub fn swap_ents(&self) -> u64 {
+        self.swap_ents.load(Ordering::Relaxed).max(0) as u64
+    }
+
+    /// Total memory footprint in pages for OOM badness scoring
+    #[inline]
+    pub fn oom_points(&self) -> u64 {
+        self.rss_pages().saturating_add(self.swap_ents())
+    }
+
+    /// Reset accounting when `exit_mmap` tears down all user tables
+    pub(crate) fn clear_rss_counters(&self) {
+        self.rss_pages.store(0, Ordering::Relaxed);
+        self.swap_ents.store(0, Ordering::Relaxed);
+    }
+
+    /// True if `MMF_OOM_SKIP` is set (already OOM-killed or exiting)
+    #[inline]
+    pub fn oom_skip(&self) -> bool {
+        self.oom_skip.load(Ordering::Acquire)
+    }
+
+    /// Mark `MMF_OOM_SKIP` so OOM selection skips this address space
+    #[inline]
+    pub fn set_oom_skip(&self) {
+        self.oom_skip.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for Mm {
@@ -1066,6 +1138,9 @@ impl MmRef {
                 ioctx: crate::io::aio::IoctxTable::new(),
                 mmlist: crate::util::list::Link::new(),
                 mmlist_owner: crate::util::list::Owner::new(),
+                rss_pages: AtomicI64::new(0),
+                swap_ents: AtomicI64::new(0),
+                oom_skip: AtomicBool::new(false),
             }
         }))
     }
@@ -1208,9 +1283,30 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
         v.flags &= !VM_LOCKED_MASK;
         if v.flags & VM_WIPEONFORK != 0 && v.anon_vma.is_some() {
             match anon_vma::AnonVma::new() {
-                Ok(av) => v.anon_vma = Some(av),
+                Ok(av) => {
+                    v.anon_vma = Some(av);
+                    v.anon_vma_ancestors.clear();
+                }
                 Err(e) => {
                     // Not linked: the child is torn down below
+                    res = Err(e);
+                    break;
+                }
+            }
+        } else if let Some(parent_av) = v.anon_vma.take() {
+            // Linux anon_vma_fork: give the child VMA its own leaf AnonVma
+            // sharing parent's root rwsem, while keeping parent + ancestors
+            // in anon_vma_ancestors so shared COW pages stay reachable.
+            match anon_vma::AnonVma::fork_child(&parent_av) {
+                Ok(child_av) if v.anon_vma_ancestors.try_reserve(1).is_ok() => {
+                    v.anon_vma_ancestors.push(parent_av);
+                    v.anon_vma = Some(child_av);
+                }
+                Ok(_) => {
+                    res = Err(crate::util::error::KernelError::OutOfMemory);
+                    break;
+                }
+                Err(e) => {
                     res = Err(e);
                     break;
                 }

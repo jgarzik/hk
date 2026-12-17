@@ -1453,6 +1453,12 @@ fn ns_file(pid: ProcPid, ns_type: NamespaceType) -> Result<crate::fs::Path, Kern
     crate::fs::pseudo::nsfs::ns_get_path(task_ns(&pid, ns_type)?)
 }
 
+/// Generate `/proc/<pid>/oom_score` (`0..=1000`, Linux `proc_oom_score`)
+fn gen_oom_score(t: &TaskRef) -> Vec<u8> {
+    let score = crate::mm::oom_kill::proc_oom_score(t);
+    alloc::format!("{score}\n").into_bytes()
+}
+
 /// Generate content for /proc/<pid>/cgroup
 ///
 /// Returns the cgroup membership for the process.
@@ -1637,6 +1643,7 @@ const PID_FILES: &[(&str, u64, u16, PidGen)] = &[
     ("environ", 108, 0o400, PidGen::Mm(array::gen_environ)),
     ("mounts", 109, 0o444, PidGen::Mnt(mounts::show_mounts)),
     ("mountinfo", 110, 0o444, PidGen::Mnt(mounts::show_mountinfo)),
+    ("oom_score", 111, 0o444, PidGen::Pub(gen_oom_score)),
 ];
 
 /// How a /proc file polls (Linux: which fops it has)
@@ -2788,9 +2795,15 @@ fn gen_meminfo() -> Vec<u8> {
     let buffers = crate::block::blkdev::nr_blockdev_pages() * 4;
     let dirty = filemap::nr_dirty() * 4;
     let unevict = filemap::nr_unevictable() * 4;
+    let shmem = filemap::nr_shmem() * 4;
+    let [inact_anon, act_anon, inact_file, act_file] = crate::mm::swap::lru::LRUVEC
+        .counts()
+        .map(|n| (n as u64) * 4);
+    let active = act_anon + act_file;
+    let inactive = inact_anon + inact_file;
     // What reclaim could free without I/O (Linux si_mem_available,
-    // without the low-watermark and half-of-cache reserve)
-    let avail = free + file.saturating_sub(unevict + dirty);
+    // excluding unevictable, dirty, and swap-backed shmem/tmpfs pages)
+    let avail = free + file.saturating_sub(unevict + dirty + shmem);
     for (label, kb) in [
         ("MemTotal:", total),
         ("MemFree:", free),
@@ -2798,12 +2811,18 @@ fn gen_meminfo() -> Vec<u8> {
         ("Buffers:", buffers),
         ("Cached:", file.saturating_sub(buffers)),
         ("SwapCached:", swap_cached * 4),
+        ("Active:", active),
+        ("Inactive:", inactive),
+        ("Active(anon):", act_anon),
+        ("Inactive(anon):", inact_anon),
+        ("Active(file):", act_file),
+        ("Inactive(file):", inact_file),
         ("Unevictable:", unevict),
         ("SwapTotal:", swap_total * 4),
         ("SwapFree:", swap_free * 4),
         ("Dirty:", dirty),
         ("Writeback:", 0),
-        ("Shmem:", filemap::nr_shmem() * 4),
+        ("Shmem:", shmem),
         ("Slab:", slab),
     ] {
         let _ = writeln!(out, "{label:<16}{kb:>8} kB");

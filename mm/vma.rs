@@ -252,11 +252,17 @@ pub struct Vma {
     pub file: Option<FileRef>,
     /// Offset within file (in bytes, page-aligned)
     pub offset: u64,
-    /// Anonymous VMA tracking for reverse mapping
+    /// Leaf anonymous VMA tracking for reverse mapping (Linux `vma->anon_vma`)
     ///
     /// Set for private anonymous mappings (MAP_ANONYMOUS | MAP_PRIVATE).
-    /// Shared between parent and child on fork for COW pages.
+    /// New pages faulted or COW-copied in this VMA attach to this leaf;
+    /// ancestor `AnonVma`s inherited across `fork()` live in
+    /// `anon_vma_ancestors`.
     pub anon_vma: Option<Arc<AnonVma>>,
+    /// Ancestor `AnonVma`s inherited from parent(s) across `fork()` (Linux
+    /// `vma->anon_vma_chain`, empty for un-forked VMAs). All share the same
+    /// `AnonVmaRoot` as `anon_vma`.
+    pub anon_vma_ancestors: alloc::vec::Vec<Arc<AnonVma>>,
     /// Page index of `start` for anonymous pages (Linux vm_pgoff of an
     /// anonymous VMA): `start / 4KB` when created, kept by mremap,
     /// advanced by a split, lowered when a stack grows down
@@ -476,12 +482,18 @@ impl Vma {
         if !crate::mm::mempolicy::mpol_equal(self.mempolicy.as_ref(), other.mempolicy.as_ref()) {
             return false;
         }
-        // Must have same anon_vma (or both None)
+        // Must have same anon_vma and identical ancestor chain (or both None)
         match (&self.anon_vma, &other.anon_vma) {
             (None, None) => {}
             (Some(av1), Some(av2)) => {
-                // Same family, its pages at contiguous indexes
+                // Same leaf and ancestor chain, with pages at contiguous indexes
                 if !Arc::ptr_eq(av1, av2)
+                    || self.anon_vma_ancestors.len() != other.anon_vma_ancestors.len()
+                    || !self
+                        .anon_vma_ancestors
+                        .iter()
+                        .zip(&other.anon_vma_ancestors)
+                        .all(|(a, b)| Arc::ptr_eq(a, b))
                     || self.pgoff.checked_add(self.size() / PAGE_SIZE) != Some(other.pgoff)
                 {
                     return false;
@@ -524,9 +536,10 @@ impl Vma {
         self.anon_vma.as_ref()
     }
 
-    /// Set the anon_vma for this VMA
+    /// Set the anon_vma for this VMA (clearing any prior ancestor chain)
     pub fn set_anon_vma(&mut self, anon_vma: Arc<AnonVma>) {
         self.anon_vma = Some(anon_vma);
+        self.anon_vma_ancestors.clear();
     }
 
     // =========================================================================

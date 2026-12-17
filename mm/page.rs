@@ -14,7 +14,7 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::mm::anon_vma::AnonVma;
 use crate::sync::rcu::RcuHead;
@@ -79,6 +79,19 @@ pub const PG_ANON_EXCL: u32 = 1 << 14;
 /// (`filemap::folio_attach_private`)
 pub const PG_PRIVATE: u32 = 1 << 15;
 
+/// Page was recently accessed (Linux PG_referenced, second-chance LRU aging)
+pub const PG_REFERENCED: u32 = 1 << 16;
+
+/// Page is backed by swap (anonymous or tmpfs/shmem; Linux PG_swapbacked).
+/// Places the page on the anonymous LRU (`InactiveAnon`/`ActiveAnon`) even
+/// when its `mapping` points to a shmem `AddressSpace` rather than `AnonVma`.
+pub const PG_SWAPBACKED: u32 = 1 << 17;
+
+/// Internal LRU-membership tag: set/cleared ONLY under `LRUVEC.lock` by
+/// `Lruvec::add`/`del` so `del` always unlinks from the exact list `add`
+/// linked the page onto, regardless of any subsequent flag changes.
+pub const PG_LRU_ANON: u32 = 1 << 18;
+
 /// Page frame size
 pub const PAGE_SHIFT: u32 = 12;
 
@@ -91,8 +104,11 @@ pub const PAGE_SHIFT: u32 = 12;
 pub struct Page {
     /// Page flags (atomic for lock-free flag checks)
     pub flags: AtomicU32,
-    /// Buddy block or compound page order
-    pub order: AtomicU32,
+    /// Buddy block or compound page order (0..=MAX_ORDER)
+    pub order: AtomicU16,
+    /// Owning memcg charge tag: bits 0..14 = memcg slot id (0 = uncharged),
+    /// bits 14..16 = ChargeKind (Anon/File/Shmem/Kernel)
+    pub memcg_id: AtomicU16,
     /// References (Linux _refcount): 0 = free
     pub refcount: AtomicU32,
     /// Page table entries mapping an anonymous page (Linux _mapcount)
@@ -140,7 +156,8 @@ impl Page {
     pub const fn new() -> Self {
         Self {
             flags: AtomicU32::new(PG_RESERVED),
-            order: AtomicU32::new(0),
+            order: AtomicU16::new(0),
+            memcg_id: AtomicU16::new(0),
             refcount: AtomicU32::new(0),
             mapcount: AtomicU32::new(0),
             mapping: AtomicU64::new(0),
@@ -192,10 +209,34 @@ impl Page {
         self.has(PG_ACTIVE)
     }
 
+    /// Check if page was recently referenced (PG_REFERENCED)
+    #[inline]
+    pub fn is_referenced(&self) -> bool {
+        self.has(PG_REFERENCED)
+    }
+
+    /// Set PG_REFERENCED
+    #[inline]
+    pub fn set_referenced(&self) {
+        self.set_flag(PG_REFERENCED);
+    }
+
+    /// Atomically test and clear PG_REFERENCED (Linux folio_test_clear_referenced)
+    #[inline]
+    pub fn test_clear_referenced(&self) -> bool {
+        self.flags.fetch_and(!PG_REFERENCED, Ordering::AcqRel) & PG_REFERENCED != 0
+    }
+
     /// Check if page is dirty
     #[inline]
     pub fn is_dirty(&self) -> bool {
         self.has(PG_DIRTY)
+    }
+
+    /// Check if page is swap-backed (anon or shmem/tmpfs)
+    #[inline]
+    pub fn is_swapbacked(&self) -> bool {
+        self.has(PG_SWAPBACKED)
     }
 
     /// Check if page is in swap cache
@@ -298,14 +339,20 @@ impl Page {
     // Anonymous page mapping
     // ========================================================================
 
-    /// Set this page as anonymous with the given anon_vma; the page
-    /// holds a reference on it until `clear_mapping` (a mapping set
-    /// before is released)
+    /// Set this page as anonymous with the given anon_vma; the page holds a
+    /// reference on it until `clear_mapping` / `free_prepare`. Uses CAS from 0
+    /// so an already-installed `AnonVma` is never overwritten/dropped while
+    /// concurrent `get_anon_vma()` readers load `mapping` lock-free.
     pub fn set_anon_mapping(&self, anon_vma: &Arc<AnonVma>) {
         let ptr = Arc::into_raw(anon_vma.clone()) as u64 | 1;
         self.set_flag(PG_ANON);
-        let old = self.mapping.swap(ptr, Ordering::AcqRel);
-        put_mapping(old);
+        if self
+            .mapping
+            .compare_exchange(0, ptr, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            put_mapping(ptr);
+        }
     }
 
     /// Get the anon_vma for this anonymous page

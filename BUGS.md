@@ -224,21 +224,12 @@ Missing:
   memory). No errseq: fsync reports a writeback error once, to the
   caller that ran the writeback, not to every open file.
 
-- The dcache shrinker (`fs/dentry.rs` shrink_dcache) walks the whole
-  tree, locking every dentry, persistent ramfs/tmpfs ones included,
-  to free the unused ones (Linux keeps an LRU of unused dentries):
-  each pass costs the size of the tree, not what it frees.
-- Reclaim (J) drops clean, unmapped page-cache pages inode by inode
-  (no file LRU, no aging: Linux reclaims the oldest file pages; dirty
-  or mapped ones stay until written back or unmapped), then swaps out
-  private anonymous pages, also for MADV_PAGEOUT: no accessed-bit aging
-  (pages are reclaimed oldest first), synchronous writes, no kswapd; 2MB pages stay
-  off the LRU (never reclaimed whole; a split puts their 4KB pages on
-  it). Pages exec copies the image into (see the heap section) are not
-  on the reverse map (never swapped). Page faults, swapoff, page-cache, heap
-  and pipe allocations that may sleep reclaim directly; atomic heap
-  allocations never do, so with anonymous memory filling RAM they fail
-  at the low watermark until kswapd (J) keeps free memory above it.
+- Reclaim (J, remaining details): 2MB transparent huge pages stay off
+  the LRU until split (never reclaimed whole), and swap/file `->writepage`
+  I/O is synchronous (one page per bio). (The 4-list LRU with PTE
+  accessed-bit aging, dirty file writeback, priority scanning with
+  `vm.swappiness`, `kswapd0`, generic slab/dcache/bh_lru shrinkers, and
+  unused-dentry LRU are implemented.)
 - No readahead (Linux page_cache_ra_*, ->readahead): a page is read
   by its own ->read_folio when first needed, so a vfat file has no
   mpage_readahead (`fs/pageio/mpage.rs`). ->writepage is synchronous, a page
@@ -764,15 +755,14 @@ ELR/FAR were not captured. Next occurrence: capture the Message line.
 
 **Location**: `fs/ramfs/tmpfs.rs`, `fs/ramfs/mod.rs`, `mm/filemap.rs`
 
-tmpfs/shmem is not swap-backed (phase J): its pages, SysV shm and
-shared anonymous memory included, never go to swap (the mapping is
-unevictable, like ramfs; Linux shmem_writeout swaps them), and noswap
-is only recorded. huge= takes only
-never, mpol= and the quota options are refused (EINVAL), as on a Linux
-without THP, NUMA or CONFIG_TMPFS_QUOTA. inode32 is recorded and shown
-but inode numbers do not wrap at 2^32 (Linux shmem_reserve_inode).
-F_SEAL_WRITE (`mm/memfd.rs` fcntl) does not wait for or refuse pages
-pinned by other references (Linux memfd_wait_for_pins: EBUSY after
+tmpfs/shmem pages (including SysV shm, memfd, and `MAP_SHARED|MAP_ANONYMOUS`)
+are swap-backed via `reclaim_shmem_page`/`shmem_swapin` (respecting `noswap`
+and `swapoff`). Remaining tmpfs gaps: `huge=` takes only
+`never`, `mpol=` and quota options are refused (`EINVAL`), as on a Linux
+without THP, NUMA or `CONFIG_TMPFS_QUOTA`. `inode32` is recorded and shown
+but inode numbers do not wrap at 2^32 (Linux `shmem_reserve_inode`).
+`F_SEAL_WRITE` (`mm/memfd.rs` fcntl) does not wait for or refuse pages
+pinned by other references (Linux `memfd_wait_for_pins`: `EBUSY` after
 waiting).
 
 ## Fault injection and debugfs gaps
@@ -844,42 +834,21 @@ waiting).
 **Location**: `mm/slab.rs`, `mm/heap.rs`
 
 The heap is the slab allocator over the page allocator, so it grows
-with RAM; what is missing: no shrinker (caches give back empty slabs
-beyond two each, but nothing asks them under pressure), no slab
-merging, poisoning or red zones.
+with RAM (empty slabs are drained under pressure via `SLAB_SHRINKER`);
+what is missing: no slab merging, poisoning or red zones.
 
 Objects are built fallibly (`util/kalloc.rs` try_box/try_arc, ENOMEM) and
 buffers sized from outside through `kmem`; the `*_nofail` calls (boot
 setup, NOFAIL paths) and plain `Vec`/`String` growth bounded by a sysctl
-or a constant still panic when the heap cannot meet them. The heap goes down to the min
-watermark while user data stops at low (also after direct reclaim:
-user allocations stop at low until the OOM killer (J); then Linux's
-min), so only kernel objects can get there (no memcg or OOM killer bounds what a process pins in pipes,
-sockets or fds); a large allocation in atomic context (no vmalloc
-fallback) can fail first (above low - min, about 700KB at 512MB, once
-free memory is near the low watermark).
+or a constant still panic when the heap cannot meet them. User
+allocations stop at `Wmark::Low` on the fastpath (waking `kswapd0`) and
+`Wmark::Min` on the slowpath, matching Linux; a large allocation in
+atomic context (no vmalloc fallback) can still fail under heavy pressure.
 
 exec maps PT_LOAD segments from the page cache, except a static PIE
 with no interpreter (hk relocates it in the kernel, so its pages are
 private copies; Linux applies no relocations at all) and the partial
 last page and bss of each segment (copied).
-
-## The memory cgroup's memory.max is not enforced
-
-**Location**: `cgroup/memory.rs`, `mm/fault.rs`, `mm/filemap.rs`
-
-memory.max, memory.current and memory.events exist, but no page is
-charged: page faults (anonymous and shmem) and page tables are never
-charged, freed pages never uncharged, and memory.events oom/oom_kill
-stay 0. Linux charges each page to its
-memcg (folio memcg_data, mem_cgroup_charge), uncharges on free, and
-over the limit reclaims, then OOM-kills a task in the cgroup
-(mem_cgroup_out_of_memory).
-
-Once enforced, OOM_FAULT_KILL and OOM_SHARED_KILL can run in a small
-cgroup (say memory.max 64MB) at any RAM size, and on Linux too,
-instead of filling all of RAM and being skipped above 4GB
-(`user/boot_tester/mm/mm_oom.rs`).
 
 ## BPF map memory is not charged
 
@@ -1149,15 +1118,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
    ranges per set; RAM ranges past that are dropped with a warning (as
    Linux before memblock_allow_resize), but a reservation past it still
    panics; Linux doubles the arrays then (memblock_double_array).
-4. **LRU batch refs defeat exclusivity checks** (J). `mm/fault.rs`
-   `map_swap_page` / `do_wp_page`: refcount==1 tests fail while a page sits in the per-CPU
-   add batch, so swap-in makes needless COW copies. Linux drains and
-   rechecks (wp_can_reuse_anon_folio).
-5. **alloc_slot linear scan under SwapInfo.map; two Vecs + sort per
-   reclaimed page** (J). `mm/swap/swapfile.rs` `alloc_slot`: cluster/free-hint
-   allocator, cached sorted device list.
-6. **One AnonVma per fork family, Vec chain** (J).
-   `mm/anon_vma.rs` `AnonVma`: O(N×VMAs) under one family write lock.
 7. **reboot(2) in a pid namespace checks `capable`** (B4). It checks
    CAP_SYS_BOOT with `capable`, not in the namespace's user namespace
    (Linux ns_capable(pid_ns->user_ns)): a pid namespace has no owning

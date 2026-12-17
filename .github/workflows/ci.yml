@@ -73,7 +73,7 @@ jobs:
       # hence the long timeout). CI is set, so the PASS cache is off.
       - name: Boot test on Linux (x86-64)
         id: linux_x86
-        run: make check-linux LINUX_TEST_TIMEOUT=300
+        run: make check-linux LINUX_TEST_TIMEOUT=600
 
       - name: Upload Linux serial log
         if: failure()

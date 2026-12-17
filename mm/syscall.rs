@@ -1630,15 +1630,17 @@ fn move_mapping(
         mm.add_locked_vm(new_len / PAGE_SIZE);
     }
     let inode = new_vma.inode();
+    let anon_vma = new_vma.anon_vma.clone();
     // The copy is linked first and the old VMA retired only after the
-    // entries moved, with a file's i_mmap held across the move (Linux
+    // entries moved, with rmap locks held across the move (Linux
     // move_vma: copy_vma, move_page_tables under take_rmap_locks, then
-    // the old range unmapped): a truncate walking i_mmap always finds
-    // the entries, at the old address or the new
+    // the old range unmapped): a truncate or reclaim walking rmap always
+    // finds the entries, at the old address or the new
     mm.insert_vma(new_vma);
     mm.add_total_vm(new_len / PAGE_SIZE);
     {
         let _rmap = inode.as_ref().map(|i| i.i_mapping().i_mmap.lock_write());
+        let _anon_rmap = anon_vma.as_ref().map(|av| av.lock_write());
         let t = super::pgtable::PgTables::new(owner, mm);
         super::mremap::move_ptes(owner, t, old_addr, new_addr, old_len);
     }

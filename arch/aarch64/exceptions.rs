@@ -324,6 +324,8 @@ fn fault_access(iss: u64, insn: bool) -> Option<Access> {
     };
     match dfsc {
         0x04..=0x07 => Some(access),
+        // Access Flag fault (level 1..3): PTE AF bit cleared by LRU aging
+        0x09..=0x0B => Some(access),
         0x0C..=0x0F if write => Some(access),
         _ => None,
     }
@@ -345,6 +347,7 @@ fn user_abort(frame: &UserFrame, esr: u64, far: u64, fsc: u64, res: Result<(), V
     if res == Err(VmFault::Oom) {
         super::cpu::enable_interrupts();
         crate::mm::fault::pagefault_out_of_memory();
+        return;
     }
     let (sig, code) = match fsc {
         _ if res == Err(VmFault::Bus) => (SIGBUS, si_code::BUS_ADRERR),
