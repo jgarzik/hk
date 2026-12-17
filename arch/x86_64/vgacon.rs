@@ -12,7 +12,7 @@
 
 use core::ptr::NonNull;
 
-use crate::console::{ConsoleDriver, ConsoleFlags, ConsolePriority, register_console};
+use crate::console::{ConsoleDriver, ConsoleFlags, register_console};
 use crate::hw::mmio::IoMem;
 use crate::sync::IrqSpinlock;
 
@@ -280,9 +280,5 @@ pub static VGACON: VgaCon = VgaCon::new();
 pub fn init_vgacon() {
     VGACON.init();
 
-    register_console(
-        &VGACON,
-        ConsolePriority::Normal,
-        ConsoleFlags::BOOT | ConsoleFlags::ENABLED,
-    );
+    register_console(&VGACON, ConsoleFlags::PRINTBUFFER);
 }

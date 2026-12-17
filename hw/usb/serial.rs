@@ -17,7 +17,7 @@ use alloc::sync::Arc;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::console::{ConsoleDriver, ConsolePriority, register_console};
+use crate::console::{ConsoleDriver, register_console};
 use crate::printkln;
 use crate::sync::{IrqSpinlock, Mutex};
 use crate::task::workqueue::{SYSTEM_WQ, Work};
@@ -292,11 +292,7 @@ fn register_usb_serial_console(serial: &UsbSerial, dev: &UsbDevice, urb: Arc<Urb
     p.busy = false;
     drop(p);
     *PORT_DEV.lock() = Some((dev.clone(), serial.bulk_in_ep));
-    register_console(
-        &USB_SERIAL_CONSOLE,
-        ConsolePriority::Normal,
-        ConsoleFlags::empty(),
-    );
+    register_console(&USB_SERIAL_CONSOLE, ConsoleFlags::PRINTBUFFER);
 }
 
 #[cfg(test)]

@@ -1,34 +1,25 @@
 //! Kernel printk with buffering
 //!
 //! Implements Linux-style printk that always works:
-//! - Messages are stored in a ring buffer
-//! - When console is attached, buffer is flushed and new messages go directly
-//! - Buffer provides dmesg-like access to boot messages
-//!
-//! ## Console Integration
-//!
-//! Printk uses the console subsystem (kernel/core/console.rs):
-//! - Messages always go to the ring buffer first
-//! - If consoles are registered, messages are also written to all consoles
-//! - Call `flush()` after registering a console to output buffered messages
+//! - Messages are stored in a non-destructive monotonic ring buffer
+//! - Each registered console tracks its own sequence cursor (`seq`)
+//! - Newly registered consoles with `CON_PRINTBUFFER` replay missed bytes
+//!   independently without duplicating output across boot-to-real handoff
 //!
 //! ## SMP Locking
 //!
-//! Two locks are used to avoid deadlock while ensuring message atomicity:
-//! - PRINTK: Protects the ring buffer (short hold time)
-//! - OUTPUT_LOCK: Serializes console/serial writes (held during I/O)
-//!
-//! The output lock ensures entire messages are written atomically,
-//! preventing interleaved output from multiple CPUs.
+//! Lock order (strictly maintained across `printk`, `register_console`, and
+//! `unregister_console`):
+//! 1. `OUTPUT_LOCK` (`IrqSpinlock`, held for entire message or console replay)
+//! 2. `PRINTK` (`IrqSpinlock`, brief ring buffer read/write, released before I/O)
+//! 3. `CONSOLE_REGISTRY` (`IrqSpinlock`, brief snapshot/seq update, released before I/O)
+//! 4. Console driver `write()` (e.g., `UartPort.xmit`)
 //!
 //! ## Panic-Safe Output
 //!
-//! During panic, the normal locking path can deadlock if the panicking CPU
-//! already holds OUTPUT_LOCK. The OOPS_IN_PROGRESS flag switches to
-//! try_lock() with direct serial fallback. A printk nested in one on the
-//! same CPU (console code, or a lockdep report from an allocation made
-//! under OUTPUT_LOCK) takes the same fallback instead of spinning on its
-//! own lock (Linux printk_safe's recursion context).
+//! During panic (`OOPS_IN_PROGRESS`), `output_lock()` uses `try_lock()` and
+//! falls back to `CurrentArch::early_write` if contended or recursive on the
+//! same CPU.
 
 use ::core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -37,22 +28,15 @@ use super::console;
 use crate::arch::{CurrentArch, EarlyConOps};
 use crate::sync::{IrqSpinlock, IrqSpinlockGuard};
 
-/// Output lock - serializes all console/serial writes
-///
-/// This is separate from PRINTK to:
-/// 1. Allow buffering while another CPU writes to console
-/// 2. Prevent deadlock if console code needs to log
-///
-/// Uses IrqSpinlock (not spin::Mutex) to be IRQ-safe - this prevents
-/// deadlock when printk is called from interrupt context while another
-/// CPU holds the lock. Linux uses raw_spin_lock_irqsave().
+/// Output lock - serializes all console/serial writes and console registration
+/// replays across CPUs (Linux `console_lock` role for output atomicity).
 static OUTPUT_LOCK: IrqSpinlock<()> = IrqSpinlock::new(());
 
 /// The CPU holding OUTPUT_LOCK, plus one (0: none or not known)
 static OUTPUT_OWNER: AtomicU32 = AtomicU32::new(0);
 
 /// OUTPUT_LOCK held, its owner recorded
-struct OutputGuard {
+pub(crate) struct OutputGuard {
     _lock: IrqSpinlockGuard<'static, ()>,
 }
 
@@ -84,10 +68,15 @@ fn output_lock() -> Option<OutputGuard> {
     Some(OutputGuard { _lock: g })
 }
 
+/// Run `f` while holding `OUTPUT_LOCK` (used by `console::register_console`
+/// and `console::unregister_console` to preserve the `OUTPUT_LOCK -> PRINTK ->
+/// CONSOLE_REGISTRY -> driver` lock order).
+pub(crate) fn with_output_lock<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let _g = output_lock()?;
+    Some(f())
+}
+
 /// Panic/oops in progress - use non-blocking output
-///
-/// When set, PrintkWriter uses try_lock() instead of lock() to avoid
-/// deadlock if the panicking CPU already holds OUTPUT_LOCK.
 static OOPS_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 /// Enter panic mode - subsequent printk uses try_lock
@@ -105,148 +94,94 @@ pub fn oops_in_progress() -> bool {
 }
 
 /// Ring buffer size (must be power of 2)
-const PRINTK_BUFFER_SIZE: usize = 16384; // 16KB
+const PRINTK_BUFFER_SIZE: usize = 32768; // 32 KiB
+const PRINTK_BUFFER_MASK: usize = PRINTK_BUFFER_SIZE - 1;
 
-/// Ring buffer for printk messages
+/// Non-destructive monotonic ring buffer for printk messages.
+///
+/// Each console tracks its own byte cursor (`seq`) against `next_seq` so
+/// multiple consoles registering at different boot stages replay independently.
 struct RingBuffer {
     /// Buffer storage
     data: [u8; PRINTK_BUFFER_SIZE],
-    /// Write position (next byte to write)
-    head: usize,
-    /// Read position (next byte to read for flush)
-    tail: usize,
-    /// Has the buffer wrapped (overwritten old data)?
-    wrapped: bool,
+    /// Monotonic byte offset of the next byte to write
+    next_seq: u64,
 }
 
 impl RingBuffer {
     const fn new() -> Self {
         Self {
             data: [0; PRINTK_BUFFER_SIZE],
-            head: 0,
-            tail: 0,
-            wrapped: false,
+            next_seq: 0,
         }
     }
 
-    /// Write a byte to the buffer
+    /// Oldest byte sequence number still retained in the ring
+    fn oldest_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(PRINTK_BUFFER_SIZE as u64)
+    }
+
+    /// Next byte sequence number to be written
+    fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Write a byte to the ring
     fn write_byte(&mut self, byte: u8) {
-        self.data[self.head] = byte;
-        self.head = (self.head + 1) & (PRINTK_BUFFER_SIZE - 1);
-
-        // If we caught up to tail, we've overwritten data
-        if self.head == self.tail {
-            self.tail = (self.tail + 1) & (PRINTK_BUFFER_SIZE - 1);
-            self.wrapped = true;
-        }
+        let idx = (self.next_seq as usize) & PRINTK_BUFFER_MASK;
+        self.data[idx] = byte;
+        self.next_seq = self.next_seq.wrapping_add(1);
     }
 
-    /// Write bytes to the buffer
+    /// Write bytes to the ring
     fn write_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.write_byte(b);
         }
     }
 
-    /// Read available bytes for flushing (advances tail)
-    fn read_for_flush(&mut self, buf: &mut [u8]) -> usize {
-        let mut count = 0;
-        while self.tail != self.head && count < buf.len() {
-            buf[count] = self.data[self.tail];
-            self.tail = (self.tail + 1) & (PRINTK_BUFFER_SIZE - 1);
-            count += 1;
+    /// Read bytes starting at `*seq` into `buf`, advancing `*seq`.
+    /// Returns `(count, dropped)` where `dropped` is true if `*seq` had fallen
+    /// behind `oldest_seq()`.
+    fn read_from(&self, seq: &mut u64, buf: &mut [u8]) -> (usize, bool) {
+        let oldest = self.oldest_seq();
+        let dropped = *seq < oldest;
+        if dropped {
+            *seq = oldest;
         }
-        count
+        let avail = self.next_seq.saturating_sub(*seq) as usize;
+        let n = avail.min(buf.len());
+        for (i, slot) in buf[..n].iter_mut().enumerate() {
+            let idx = ((*seq as usize).wrapping_add(i)) & PRINTK_BUFFER_MASK;
+            *slot = self.data[idx];
+        }
+        *seq = seq.wrapping_add(n as u64);
+        (n, dropped)
     }
 
-    /// Get number of bytes available to read
+    /// Bytes currently retained in the ring
     fn available(&self) -> usize {
-        if self.head >= self.tail {
-            self.head - self.tail
-        } else {
-            PRINTK_BUFFER_SIZE - self.tail + self.head
-        }
+        self.next_seq.saturating_sub(self.oldest_seq()) as usize
     }
 
-    /// Check if buffer has overflowed (lost messages)
+    /// True if the ring has ever wrapped
     fn has_overflow(&self) -> bool {
-        self.wrapped
-    }
-
-    /// Clear overflow flag
-    fn clear_overflow(&mut self) {
-        self.wrapped = false;
+        self.next_seq > PRINTK_BUFFER_SIZE as u64
     }
 }
 
-/// Printk state
-struct PrintkState {
-    /// Ring buffer for messages
-    buffer: RingBuffer,
-    /// Has the buffer been flushed since console attach?
-    flushed: bool,
+/// Global printk ring buffer
+static PRINTK: IrqSpinlock<RingBuffer> = IrqSpinlock::new(RingBuffer::new());
+
+/// Current `(oldest_seq, next_seq)` bounds of the printk ring buffer
+pub(crate) fn seq_bounds() -> (u64, u64) {
+    let buf = PRINTK.lock();
+    (buf.oldest_seq(), buf.next_seq())
 }
 
-impl PrintkState {
-    const fn new() -> Self {
-        Self {
-            buffer: RingBuffer::new(),
-            flushed: false, // Buffer needs flush when console is attached
-        }
-    }
-}
-
-/// Global printk state
-///
-/// Uses IrqSpinlock to be IRQ-safe - printk can be called from
-/// interrupt context, and we must disable interrupts while holding
-/// this lock to prevent deadlock. Linux uses raw_spin_lock_irqsave().
-static PRINTK: IrqSpinlock<PrintkState> = IrqSpinlock::new(PrintkState::new());
-
-/// Flush buffered messages to console
-///
-/// Call this after attaching a console to output any messages
-/// that were buffered before the console was ready.
-///
-/// Note: This function is called before heap is initialized, so it
-/// must not allocate. We write directly while holding both locks,
-/// accepting that we block other CPUs during console writes.
-/// This is acceptable for boot-time flush.
-pub fn flush() {
-    // Check if console is available (outside lock)
-    if !console::has_console() {
-        return;
-    }
-
-    // Take output lock first to serialize with other writers
-    let Some(_output) = output_lock() else {
-        return;
-    };
-    let mut state = PRINTK.lock();
-
-    if state.flushed {
-        return;
-    }
-
-    // Check for overflow
-    if state.buffer.has_overflow() {
-        let overflow_msg = b"\n*** printk buffer overflow - some messages lost ***\n";
-        console::console_write(overflow_msg);
-        state.buffer.clear_overflow();
-    }
-
-    // Flush buffer in chunks - we must hold the lock here because we can't
-    // allocate to copy the data, and this is called during early boot
-    let mut chunk = [0u8; 256];
-    loop {
-        let n = state.buffer.read_for_flush(&mut chunk);
-        if n == 0 {
-            break;
-        }
-        console::console_write(&chunk[..n]);
-    }
-
-    state.flushed = true;
+/// Read up to `out.len()` bytes starting at `*seq`, advancing `*seq`
+pub(crate) fn read_ring_from(seq: &mut u64, out: &mut [u8]) -> (usize, bool) {
+    PRINTK.lock().read_from(seq, out)
 }
 
 /// Write bytes to printk (internal) - must be called with OUTPUT_LOCK held
@@ -267,30 +202,17 @@ pub fn console_line(text: &[u8]) {
     console_write_locked(b"\n");
 }
 
-/// The byte ring and the console (OUTPUT_LOCK held)
+/// Buffer in the byte ring and emit to enabled consoles (OUTPUT_LOCK held)
 fn console_write_locked(bytes: &[u8]) {
-    // Buffer the message and get flushed state
-    let should_write = {
-        let mut state = PRINTK.lock();
-        state.buffer.write_bytes(bytes);
-        state.flushed
+    let next_seq = {
+        let mut buf = PRINTK.lock();
+        buf.write_bytes(bytes);
+        buf.next_seq()
     };
-
-    // If we're in flushed state (console attached and initial flush done),
-    // write directly to console
-    if should_write && console::has_console() {
-        console::console_write(bytes);
-    } else {
-        // No console yet: the earlycon, if the arch has one
-        if CurrentArch::EARLYCON {
-            CurrentArch::early_write(bytes);
-        }
-    }
+    console::console_write_at(bytes, next_seq);
 }
 
 /// Direct serial write - bypasses console subsystem for panic safety
-///
-/// Used when OUTPUT_LOCK cannot be acquired during panic.
 fn direct_serial_write(bytes: &[u8]) {
     CurrentArch::early_write(bytes);
 }
@@ -326,7 +248,7 @@ impl Write for PrintkWriter {
             // Normal path: OUTPUT_LOCK is held
             printk_write_locked(s.as_bytes());
         } else {
-            // Panic path: couldn't get lock, write directly to serial
+            // Panic/nested path: couldn't get lock, write directly to serial
             crate::kmsg::log_text(s.as_bytes(), true);
             direct_serial_write(s.as_bytes());
         }
@@ -381,10 +303,46 @@ macro_rules! printkln {
 
 /// Get printk buffer statistics
 pub fn stats() -> (usize, usize, bool) {
-    let state = PRINTK.lock();
-    (
-        state.buffer.available(),
-        PRINTK_BUFFER_SIZE,
-        state.buffer.has_overflow(),
-    )
+    let buf = PRINTK.lock();
+    (buf.available(), PRINTK_BUFFER_SIZE, buf.has_overflow())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_per_console_replay() {
+        let mut ring = RingBuffer::new();
+        ring.write_bytes(b"hello ");
+        let mid = ring.next_seq();
+        ring.write_bytes(b"world\n");
+
+        // Console 1 replays from 0
+        let mut seq1 = 0u64;
+        let mut out = [0u8; 32];
+        let (n1, d1) = ring.read_from(&mut seq1, &mut out);
+        assert!(!d1);
+        assert_eq!(&out[..n1], b"hello world\n");
+        assert_eq!(seq1, ring.next_seq());
+
+        // Console 2 replays independently from `mid`
+        let mut seq2 = mid;
+        let (n2, d2) = ring.read_from(&mut seq2, &mut out);
+        assert!(!d2);
+        assert_eq!(&out[..n2], b"world\n");
+        assert_eq!(seq2, ring.next_seq());
+
+        // Overflow drops old bytes and clamps cursor to oldest_seq
+        let fill = [b'x'; 256];
+        for _ in 0..(PRINTK_BUFFER_SIZE / 256 + 2) {
+            ring.write_bytes(&fill);
+        }
+        assert!(ring.has_overflow());
+        let mut stale = 0u64;
+        let (n3, d3) = ring.read_from(&mut stale, &mut out);
+        assert!(d3);
+        assert_eq!(n3, out.len());
+        assert_eq!(stale, ring.oldest_seq() + out.len() as u64);
+    }
 }

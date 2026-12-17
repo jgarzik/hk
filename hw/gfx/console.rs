@@ -6,7 +6,7 @@
 
 use crate::sync::IrqSpinlock;
 
-use crate::console::{ConsoleDriver, ConsolePriority};
+use crate::console::ConsoleDriver;
 use crate::gfx::font::{DEFAULT_FONT, Font};
 use crate::gfx::{Color, FramebufferInfo, PixelFormat};
 use crate::hw::mmio::IoMem;
@@ -394,15 +394,16 @@ pub fn register_graphics_console() {
     use crate::console::ConsoleFlags;
 
     if let Some(console) = GRAPHICS_CONSOLE.get() {
-        // Register with Normal priority and CONSDEV flag
-        // CONSDEV indicates this is the primary console (/dev/console target)
-        // PRINTBUFFER requests replay of buffered messages (already done by printk)
-        crate::console::register_console(
-            console,
-            ConsolePriority::Normal,
-            ConsoleFlags::CONSDEV | ConsoleFlags::PRINTBUFFER,
-        );
-        crate::printkln!("graphics: console registered as {}", console.name());
+        let flags = if crate::cmdline::has_user_console() {
+            ConsoleFlags::PRINTBUFFER
+        } else {
+            // No explicit console= on cmdline (e.g. GOP framebuffer boot):
+            // keep the framebuffer console enabled alongside serial until VT exists.
+            ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER
+        };
+        if crate::console::register_console(console, flags) {
+            crate::printkln!("graphics: console registered as {}", console.name());
+        }
     }
 }
 

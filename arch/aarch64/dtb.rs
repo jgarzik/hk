@@ -280,6 +280,32 @@ pub fn extract_bootargs() -> Option<&'static str> {
     bootargs.as_str()
 }
 
+/// Resolve DT `/chosen/stdout-path` (stripping optional `:options` and
+/// following `/aliases` if not starting with `/`) into a preferred console
+/// name and options (Linux `of_console_check`).
+pub fn extract_stdout_console() -> Option<(&'static str, Option<&'static str>)> {
+    let dtb_data = blob()?;
+    let dt = DeviceTree::from_fdt(dtb_data).ok()?;
+    let raw = dt.chosen_stdout_path()?;
+    let (path_or_alias, opts) = match raw.find(':') {
+        Some(pos) => (&raw[..pos], Some(&raw[pos + 1..])),
+        None => (raw, None),
+    };
+    let node_path = if path_or_alias.starts_with('/') {
+        path_or_alias
+    } else {
+        dt.find_node("/aliases")?
+            .property(path_or_alias)?
+            .as_str()?
+    };
+    let node = dt.find_node(node_path)?;
+    let is_pl011 = node
+        .compatible()
+        .is_some_and(|c| c.split('\0').any(|s| s == "arm,pl011"))
+        || node.name().starts_with("pl011@");
+    is_pl011.then_some(("ttyAMA0", opts))
+}
+
 /// Extract simple-framebuffer info from DTB
 ///
 /// Looks for nodes with compatible = "simple-framebuffer" and extracts

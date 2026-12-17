@@ -5,7 +5,7 @@
 //! and poll are that tty's; opening it never makes it a controlling tty
 //! (Linux noctty for the console).
 
-use crate::console::console_tty;
+use crate::console::console_device;
 use crate::fs::File;
 use crate::fs::chardev::CharDevice;
 use crate::fs::iov_iter::{IovDest, IovSource};
@@ -28,7 +28,7 @@ impl CharDevice for ConsoleCharDevice {
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
-        let tty = console_tty().ok_or(KernelError::NoDevice)?;
+        let tty = console_device().ok_or(KernelError::NoDevice)?;
         Redirect::open(file, TtyRef::Static(tty), Via::Console)
     }
 

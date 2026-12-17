@@ -473,13 +473,8 @@ pub trait IrqFlagsOps {
 /// The boot UART's direct output behind printk (Linux earlycon, and
 /// the panic path's lockless UART writes)
 pub trait EarlyConOps {
-    /// printk writes the boot UART while no console is registered
-    /// (Linux earlycon: arm64's PL011; x86's COM1 is a console from the
-    /// start)
-    const EARLYCON: bool;
-
-    /// Write `bytes` to the boot UART, taking no lock (early boot,
-    /// panic)
+    /// Write `bytes` to the boot UART, taking no lock (`earlycon`/`earlyprintk`
+    /// and panics)
     fn early_write(bytes: &[u8]);
 }
 

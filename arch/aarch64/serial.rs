@@ -618,10 +618,8 @@ fn rx_irq_exit(irq: IrqRegistration<IrqFn>) {
     drop(irq);
 }
 
-/// The PL011 is the earlycon until ttyAMA0 registers
+/// The PL011 early write path (for `earlycon` and panics)
 impl crate::arch::EarlyConOps for super::Aarch64Arch {
-    const EARLYCON: bool = true;
-
     fn early_write(bytes: &[u8]) {
         if let Ok(s) = core::str::from_utf8(bytes) {
             write_str(s);
@@ -631,11 +629,10 @@ impl crate::arch::EarlyConOps for super::Aarch64Arch {
     }
 }
 
-/// Make ttyAMA0 a console (Linux pl011 console; it is /dev/console's
-/// tty). Printk keeps writing the UART directly
+/// Make ttyAMA0 a console (Linux pl011 console; `/dev/console`'s tty)
 pub fn register_console() {
-    use crate::console::{ConsoleFlags, ConsolePriority};
-    crate::console::register_console(&TTY_AMA0, ConsolePriority::Fallback, ConsoleFlags::empty());
+    use crate::console::ConsoleFlags;
+    crate::console::register_console(&TTY_AMA0, ConsoleFlags::PRINTBUFFER);
 }
 
 /// Initialize the serial console

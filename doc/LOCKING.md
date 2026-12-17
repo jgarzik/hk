@@ -4959,12 +4959,18 @@ if self._guard.is_some() {
 
 **Console Integration:**
 
-`console::console_write()` takes `CONSOLE_REGISTRY` only for a snapshot
-of the enabled consoles (or, with none registered, the early UART
-write), then writes each with the lock dropped; the tty console's write
-waits until the transmitter is empty before it returns (Linux
-serial8250_console_write, pl011_console_write), so nothing else needs
-to flush a console: the idle loop never touches one.
+`console::console_write_at()` (called from `printk` under `OUTPUT_LOCK`)
+takes `CONSOLE_REGISTRY` only to snapshot the enabled consoles and advance
+their per-console sequence cursors (`ConsoleEntry.seq`), then writes each
+with `CONSOLE_REGISTRY` dropped; the tty console's write waits until the
+transmitter is empty before it returns (Linux `serial8250_console_write`,
+`pl011_console_write`), so nothing else needs to flush a console: the idle
+loop never touches one. `console::register_console()` and
+`console::unregister_console()` likewise run under `OUTPUT_LOCK` (via
+`printk::with_output_lock`), taking `PRINTK` and `CONSOLE_REGISTRY` briefly
+and dropping both before replaying missed ring-buffer chunks (`CON_PRINTBUFFER`)
+or flushing on unregister, then calling `tty::console_active_changed()` after
+`OUTPUT_LOCK` is released.
 
 A console whose output a thread sends (the USB serial console, 3.10)
 only queues it in its write: printk runs in any context, run-queue
@@ -4976,11 +4982,11 @@ released, which queues work (Linux defers printk's wakeups through
 irq_work, defer_console_output).
 
 ```rust
-pub fn console_write(data: &[u8]) {
+pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
     let snapshot = {
-        let registry = CONSOLE_REGISTRY.lock();  // IrqSpinlock
-        // ...early UART if none registered...
-        registry.enabled_consoles_snapshot()
+        let mut registry = CONSOLE_REGISTRY.lock();  // IrqSpinlock
+        // ...panic early_write if none registered...
+        registry.snapshot_and_advance(next_seq)
     };
     for console in snapshot.into_iter().flatten() {
         console.write(data);  // outside the lock
@@ -4988,7 +4994,9 @@ pub fn console_write(data: &[u8]) {
 }
 ```
 
-The lock order (OUTPUT_LOCK → PRINTK → CONSOLE_REGISTRY) is maintained throughout.
+The lock order (OUTPUT_LOCK → PRINTK → CONSOLE_REGISTRY → driver `write`) is
+maintained throughout, and `PRINTK` and `CONSOLE_REGISTRY` are never held
+simultaneously or across console I/O.
 
 **Console Flags (Linux CON_* Pattern):**
 

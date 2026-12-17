@@ -279,10 +279,11 @@ impl HaltOps for X86_64Arch {
 
 /// COM1 (the 8250 driver's port)
 impl EarlyConOps for X86_64Arch {
-    const EARLYCON: bool = false;
-
     fn early_write(bytes: &[u8]) {
         for &b in bytes {
+            if b == b'\n' {
+                crate::hw::serial::write_byte_com1(b'\r');
+            }
             crate::hw::serial::write_byte_com1(b);
         }
     }
@@ -554,25 +555,24 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
         kmap::init();
     }
 
-    // Messages before console attach are buffered
+    // Parse kernel command line BEFORE registering consoles so `console=`,
+    // `earlycon`/`earlyprintk`, and `keep_bootcon` take effect immediately.
+    let cmdline = multiboot2::get_cmdline().unwrap_or("");
+    crate::cmdline::parse_cmdline(cmdline);
+
+    // Initialize COM1 hardware so earlycon (if requested) and panic fallback work.
+    crate::hw::serial::init_serial_hardware();
+    crate::console::init_earlycon();
+
+    // Messages before real console attach are buffered (or sent to earlycon)
     crate::printkln!("hk kernel starting...");
-
-    // Initialize VGA text console for early output
-    vgacon::init_vgacon();
-
-    // Initialize serial console (through TTY layer)
-    crate::hw::serial::init_serial_console();
-
-    // Flush buffered messages to console
-    crate::printk::flush();
-
-    // Print and parse kernel command line (if any)
-    if let Some(cmdline) = multiboot2::get_cmdline()
-        && !cmdline.is_empty()
-    {
+    if !cmdline.is_empty() {
         crate::printkln!("Cmdline: {}", cmdline);
-        crate::cmdline::parse_cmdline(cmdline);
     }
+
+    // Register VGA and serial consoles (selection and replay per Linux rules)
+    vgacon::init_vgacon();
+    crate::hw::serial::init_serial_console();
 
     // Initialize architecture-specific code (GDT, IDT, PIC, PIT)
     early_init();

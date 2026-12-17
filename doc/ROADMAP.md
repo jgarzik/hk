@@ -86,21 +86,22 @@ routes (`RTA_MULTIPATH`) and standalone nexthop objects
 + `NETLINK_USERSOCK`); and security/correctness audit of all network
 parsers.
 
-## 4. Y — tty and console core
+## 4. Y — tty and console core — **DONE**
 
-- TtyDriver ops (install, ioctl fall-through, resize, init_termios)
-  on the serial drivers.
-- Console core: register_console with console= rules, preferred
-  console and CON_CONSDEV order, `console_device` for /dev/console,
-  arm64 stdout-path, per-console log replay,
-  earlyprintk/earlycon boot consoles. `console/active` stays in Linux
-  order.
-- Each port's flip buffer pushed by its own work item on the IRQ-safe
-  workqueue (the ttyflip thread goes).
-- ioremap_wc (x86 PAT WC, arm64 Normal-NC) and bulk IoMem copies.
-- Hangup by TIOCVHANGUP and carrier loss (vhangup, session-leader
-  exit and port removal hang up already).
-- `-vga std` pinned in run-qemu.sh and linux-boot-tester.sh.
+`TtyDriver` ops (`install`, `ioctl` fall-through, `resize`, `init_termios`,
+`set_termios`, `tiocmget`/`tiocmset`, `carrier_raised`), locked termios
+(`TIOCGLCKTRMIOS`/`TIOCSLCKTRMIOS`) and `ADDRB` reset, real 16550A/PL011
+hardware `set_termios` (with `uart_get_baud_rate` clamping and
+`tty_termios_encode_baud_rate`) and modem control; per-port flip work on
+`SYSTEM_WQ` (removing `ttyflip` and `DYN_TTYS`); `ioremap_wc` (x86 PAT WC,
+arm64 Normal-NC) and bulk `IoMem` copies with `hw/gfx` and `vgacon`
+migrated onto `IoMem`; `TIOCVHANGUP` and DCD carrier-loss hangup; Linux
+`register_console` (`console=`/`console=null`, preferred `CON_CONSDEV` head
+ordering, `console_device` for `/dev/console`, arm64 DT `stdout-path`,
+per-console ring replay via `CON_PRINTBUFFER`, `earlycon`/`earlyprintk`
+`CON_BOOT` consoles and `keep_bootcon`, Linux-order `console/active` and
+`/proc/consoles`); `-vga std` pinned in `run-qemu.sh` and
+`tools/linux-boot-tester.sh`.
 
 ## 5. J — reclaim and OOM
 

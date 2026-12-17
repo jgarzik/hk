@@ -5,7 +5,7 @@
 //! This provides the hardware interface for serial ports like /dev/ttyS0.
 #![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
-use crate::console::{ConsolePriority, register_console};
+use crate::console::register_console;
 use crate::irq::{IrqRegistration, IrqReturn};
 use crate::sync::spin::Mutex;
 use crate::util::error::KernelError;
@@ -783,28 +783,19 @@ const fn ttys_dev(n: u16) -> DevId {
     DevId::new(major::TTYS, 64 + n)
 }
 
-/// Initialize the primary serial console
-///
-/// This initializes COM1 hardware and registers the TTY as a console
-/// with Fallback priority. USB serial (if present) will have Normal
-/// priority and take precedence.
-///
-/// Marked as BOOT console - this is the early serial output during boot.
-/// When a real console (graphics, USB serial) registers with CONSDEV,
-/// boot consoles are typically demoted or unregistered.
+/// Initialize COM1 hardware early (before `console::init_earlycon` so
+/// `earlycon`/`earlyprintk` and panic fallback can write immediately).
+pub fn init_serial_hardware() {
+    SERIAL_DRIVER_S0.init_hardware(115200);
+}
+
+/// Register COM1 (`ttyS0`) as a real serial console (Linux 8250 console).
+/// Selection against `console=` and log replay via `CON_PRINTBUFFER` are
+/// handled by `console::register_console`.
 pub fn init_serial_console() {
     use crate::console::ConsoleFlags;
 
-    // Initialize hardware
-    SERIAL_DRIVER_S0.init_hardware(115200);
-
-    // Register the TTY (not raw driver) as console with Fallback priority
-    // BOOT flag indicates this is an early boot console
-    register_console(
-        &SERIAL_TTY_S0,
-        ConsolePriority::Fallback,
-        ConsoleFlags::BOOT,
-    );
+    register_console(&SERIAL_TTY_S0, ConsoleFlags::PRINTBUFFER);
 }
 
 /// Write a byte directly to COM1 for panic output
@@ -918,13 +909,10 @@ fn serial8250_probe(
     }
     // Registered at boot already, or again after an unbind (Linux
     // uart_add_one_port's uart_configure_port -> register_console)
-    register_console(
-        &SERIAL_TTY_S0,
-        ConsolePriority::Fallback,
-        crate::console::ConsoleFlags::BOOT,
-    );
+    register_console(&SERIAL_TTY_S0, crate::console::ConsoleFlags::PRINTBUFFER);
     // COM2 is set up as COM1 was at boot (Linux serial8250_config_port)
     SERIAL_DRIVER_S1.init_hardware(115200);
+    register_console(&SERIAL_TTY_S1, crate::console::ConsoleFlags::PRINTBUFFER);
     // COM1's interrupt as the device names it (Linux 8250_pnp)
     if let Some(irq) = crate::base::platform::pdev(dev).and_then(|p| p.irq) {
         SERIAL_DRIVER_S0.uart.set_irq_nr(irq as i32);
