@@ -8,6 +8,7 @@ pub mod fib_rules;
 pub mod genetlink;
 pub mod icmp;
 pub mod icmp_ts;
+pub mod ifaddr_life;
 pub mod ipopts;
 pub mod neigh;
 pub mod neigh_nl;

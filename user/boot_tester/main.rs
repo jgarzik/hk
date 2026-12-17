@@ -424,6 +424,7 @@ pub fn run_all_tests() {
     net::rtnl_link::run_tests();
     net::rtnl_link_set::run_tests();
     net::vdev::run_tests();
+    net::ifaddr_life::run_tests();
     net::fib_rules::run_tests();
     net::netdev_ioctl::run_tests();
     net::ethtool::run_tests();

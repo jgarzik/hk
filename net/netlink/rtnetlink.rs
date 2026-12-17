@@ -25,9 +25,7 @@ use crate::net::inet::fib::{
     self, FibConfig, FibEntry, FlowKey, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN,
     RTNH_F_DEAD, RTNH_F_LINKDOWN, RouteType,
 };
-use crate::net::inet::ifaddr::{
-    self, IFA_F_PERMANENT, IFNAMSIZ, INFINITY_LIFE_TIME, IfaLabel, InIfaddr,
-};
+use crate::net::inet::ifaddr::{self, IFNAMSIZ, INFINITY_LIFE_TIME, IfaLabel, InIfaddr};
 use crate::net::inet::route;
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::neigh_nl::{self, NeighFilter};
@@ -1645,9 +1643,12 @@ fn addr_attrs(nb: &mut NlBuf<'_>, ifa: &InIfaddr, flags: u32) -> Result<(), Kern
         nb.put_u32(IFA_RT_PRIORITY, prio)?;
     }
     // struct ifa_cacheinfo: preferred, valid, cstamp, tstamp
+    let (pref, valid, cstamp, tstamp) = ifa.cacheinfo();
     let mut ci = [0u8; 16];
-    ci[0..4].copy_from_slice(&INFINITY_LIFE_TIME.to_ne_bytes());
-    ci[4..8].copy_from_slice(&INFINITY_LIFE_TIME.to_ne_bytes());
+    ci[0..4].copy_from_slice(&pref.to_ne_bytes());
+    ci[4..8].copy_from_slice(&valid.to_ne_bytes());
+    ci[8..12].copy_from_slice(&cstamp.to_ne_bytes());
+    ci[12..16].copy_from_slice(&tstamp.to_ne_bytes());
     nb.put(IFA_CACHEINFO, &ci)
 }
 
@@ -1725,7 +1726,11 @@ fn newaddr(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
     ifaddr::devconf_setall(&dev);
     let mut ifa = InIfaddr::new(local, ifm.prefixlen, &dev.name());
     ifa.address = at.address.unwrap_or(local);
-    ifa.set_flags(at.flags.unwrap_or(u32::from(ifm.flags)) | IFA_F_PERMANENT);
+    ifa.set_flags(at.flags.unwrap_or(u32::from(ifm.flags)));
+    let (pref, valid) = at
+        .cacheinfo
+        .unwrap_or((INFINITY_LIFE_TIME, INFINITY_LIFE_TIME));
+    ifa.set_lifetime(pref, valid);
     ifa.scope = ifm.scope;
     if let Some(b) = at.broadcast {
         ifa.broadcast = b;

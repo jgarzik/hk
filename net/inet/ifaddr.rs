@@ -30,22 +30,27 @@
 //! lists -> FIB -> netlink socket queues (notifications).
 
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
+use crate::net::inet::devconf::ci;
 use crate::net::inet::fib::{self, RouteType};
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::rtnetlink;
 use crate::net::netlink::{ExtAck, NlInfo};
-use crate::net::rtnl::RtnlGuard;
+use crate::net::rtnl::{self, RtnlGuard};
+use crate::sync::IrqSpinlock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
+use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::util::error::KernelError;
 use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList, RcuUnlinked};
 
 /// Address flags (Linux IFA_F_*)
 pub const IFA_F_SECONDARY: u32 = 0x01;
+pub const IFA_F_DEPRECATED: u32 = 0x20;
 pub const IFA_F_NOPREFIXROUTE: u32 = 0x200;
 pub const IFA_F_PERMANENT: u32 = 0x80;
 /// Flags that only make sense for IPv6 (cleared on IPv4 addresses)
@@ -114,6 +119,14 @@ pub struct InIfaddr {
     rt_priority: AtomicU32,
     /// Originating protocol (IFA_PROTO)
     proto: AtomicU8,
+    /// Valid lifetime in seconds (`INFINITY_LIFE_TIME` = permanent)
+    valid_lft: AtomicU32,
+    /// Preferred lifetime in seconds (`INFINITY_LIFE_TIME` = infinite)
+    prefered_lft: AtomicU32,
+    /// Creation timestamp (monotonic ms)
+    cstamp_ms: AtomicU64,
+    /// Last update timestamp (monotonic ms)
+    tstamp_ms: AtomicU64,
     /// The device it is on (Linux ifa_dev), set when inserted
     dev: Weak<NetDevice>,
     /// Its device's namespace (`NetNamespace::id`), the hash key's half
@@ -133,6 +146,7 @@ crate::rcu_head!(InIfaddr, rcu);
 impl InIfaddr {
     /// A permanent address `local/prefixlen` labelled `label`
     pub fn new(local: Ipv4Addr, prefixlen: u8, label: &str) -> Self {
+        let now = now_ms();
         Self {
             local,
             address: local,
@@ -143,6 +157,10 @@ impl InIfaddr {
             flags: AtomicU32::new(IFA_F_PERMANENT),
             rt_priority: AtomicU32::new(0),
             proto: AtomicU8::new(0),
+            valid_lft: AtomicU32::new(INFINITY_LIFE_TIME),
+            prefered_lft: AtomicU32::new(INFINITY_LIFE_TIME),
+            cstamp_ms: AtomicU64::new(now),
+            tstamp_ms: AtomicU64::new(now),
             dev: Weak::new(),
             net_id: 0,
             ifa_link: Link::new(),
@@ -160,6 +178,10 @@ impl InIfaddr {
         n.set_flags(self.flags());
         n.set_rt_priority(self.rt_priority());
         n.set_proto(self.proto());
+        n.valid_lft.store(self.valid_lft(), Relaxed);
+        n.prefered_lft.store(self.prefered_lft(), Relaxed);
+        n.cstamp_ms.store(self.cstamp_ms.load(Relaxed), Relaxed);
+        n.tstamp_ms.store(self.tstamp_ms.load(Relaxed), Relaxed);
         n
     }
 
@@ -188,6 +210,87 @@ impl InIfaddr {
 
     pub fn set_proto(&self, v: u8) {
         self.proto.store(v, Relaxed);
+    }
+
+    pub fn valid_lft(&self) -> u32 {
+        self.valid_lft.load(Relaxed)
+    }
+
+    pub fn prefered_lft(&self) -> u32 {
+        self.prefered_lft.load(Relaxed)
+    }
+
+    /// Set preferred and valid lifetimes in seconds (Linux `set_ifa_lifetime`):
+    /// clears `IFA_F_PERMANENT | IFA_F_DEPRECATED`, sets `IFA_F_PERMANENT` if
+    /// `valid == INFINITY_LIFE_TIME`, sets `IFA_F_DEPRECATED` if `prefered == 0`,
+    /// and updates `tstamp` (preserving `cstamp` when already non-zero).
+    pub fn set_lifetime(&self, prefered: u32, valid: u32) {
+        let mut f = self.flags() & !(IFA_F_PERMANENT | IFA_F_DEPRECATED);
+        self.valid_lft.store(valid, Relaxed);
+        if valid == INFINITY_LIFE_TIME {
+            f |= IFA_F_PERMANENT;
+        }
+        self.prefered_lft.store(prefered, Relaxed);
+        if prefered == 0 {
+            f |= IFA_F_DEPRECATED;
+        }
+        self.set_flags(f);
+        let now = now_ms();
+        self.tstamp_ms.store(now, Relaxed);
+        if self.cstamp_ms.load(Relaxed) == 0 {
+            self.cstamp_ms.store(now, Relaxed);
+        }
+    }
+
+    /// Remaining `(prefered, valid)` lifetimes in seconds and `(cstamp, tstamp)`
+    /// in centiseconds (1/100 s since boot) for `IFA_CACHEINFO`
+    /// (Linux `inet_fill_ifaddr` -> `put_cacheinfo`).
+    pub fn cacheinfo(&self) -> (u32, u32, u32, u32) {
+        let now = now_ms();
+        let tstamp = self.tstamp_ms.load(Relaxed);
+        let cstamp = self.cstamp_ms.load(Relaxed);
+        let elapsed_s = (now.saturating_sub(tstamp) / 1000).min(u64::from(u32::MAX)) as u32;
+        let pref = self.prefered_lft();
+        let valid = self.valid_lft();
+        let pref_rem = if pref == INFINITY_LIFE_TIME {
+            INFINITY_LIFE_TIME
+        } else {
+            pref.saturating_sub(elapsed_s)
+        };
+        let valid_rem = if valid == INFINITY_LIFE_TIME {
+            INFINITY_LIFE_TIME
+        } else {
+            valid.saturating_sub(elapsed_s)
+        };
+        (
+            pref_rem,
+            valid_rem,
+            (cstamp / 10) as u32,
+            (tstamp / 10) as u32,
+        )
+    }
+
+    /// Milliseconds until this address next needs a lifetime event (deprecation
+    /// or expiry), or `None` if permanent / infinite.
+    fn next_event_ms(&self, now: u64) -> Option<u64> {
+        let flags = self.flags();
+        if flags & IFA_F_PERMANENT != 0 {
+            return None;
+        }
+        let tstamp = self.tstamp_ms.load(Relaxed);
+        let age = now.saturating_sub(tstamp);
+        let valid = self.valid_lft();
+        let pref = self.prefered_lft();
+        let mut soonest: Option<u64> = None;
+        if valid != INFINITY_LIFE_TIME {
+            let rem = u64::from(valid).saturating_mul(1000).saturating_sub(age);
+            soonest = Some(rem);
+        }
+        if pref != INFINITY_LIFE_TIME && (flags & IFA_F_DEPRECATED) == 0 {
+            let rem = u64::from(pref).saturating_mul(1000).saturating_sub(age);
+            soonest = Some(soonest.map_or(rem, |s| s.min(rem)));
+        }
+        soonest
     }
 
     /// Netmask for the prefix
@@ -432,6 +535,9 @@ pub fn inet_insert_ifa(
     hash_chain(&ifa).push_back(Arc::clone(&ifa));
     rtnetlink::notify_addr(net, dev, &ifa, rtnetlink::RTM_NEWADDR, nl);
     fib::fib_add_ifaddr(rtnl, net, dev, &ifa);
+    if let Some(delay) = ifa.next_event_ms(now_ms()) {
+        schedule_lifetime_check(delay);
+    }
     Ok(())
 }
 
@@ -485,15 +591,29 @@ fn inet_unlink_ifa(
     true
 }
 
-/// Delete `ifa` from `dev` (Linux __inet_del_ifa with
-/// promote_secondaries=0: a primary takes the secondaries of its subnet
-/// along, each announced before it)
+/// Delete `ifa` from `dev` (Linux `__inet_del_ifa`):
+/// when `promote_secondaries` is disabled (or the device is being destroyed),
+/// deleting a primary also deletes all secondaries of its subnet; when
+/// `promote_secondaries` is enabled (on `dev` or `all`), the first secondary
+/// of the subnet is promoted to primary, announced with `RTM_NEWADDR`, and
+/// subnet routes are reinstalled with its address as preferred source.
 pub fn inet_del_ifa(
     rtnl: &RtnlGuard,
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
     ifa: &InIfaddr,
     nl: NlInfo,
+) {
+    inet_del_ifa_inner(rtnl, net, dev, ifa, nl, false);
+}
+
+fn inet_del_ifa_inner(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ifa: &InIfaddr,
+    nl: NlInfo,
+    destroying: bool,
 ) {
     let listed = {
         let g = crate::sync::rcu::read_lock();
@@ -502,9 +622,39 @@ pub fn inet_del_ifa(
     if !listed {
         return;
     }
+    let do_promote = !destroying
+        && (net.devconf_all.get(ci::PROMOTE_SECONDARIES) != 0
+            || dev.in_dev().cnf.get(ci::PROMOTE_SECONDARIES) != 0);
+
     if !ifa.is_secondary() {
-        let sec = |x: &InIfaddr| x.is_secondary() && x.same_subnet(ifa);
-        while inet_unlink_ifa(rtnl, net, dev, sec, nl) {}
+        if !do_promote {
+            let sec = |x: &InIfaddr| x.is_secondary() && x.same_subnet(ifa);
+            while inet_unlink_ifa(rtnl, net, dev, sec, nl) {}
+            inet_unlink_ifa(rtnl, net, dev, |x| core::ptr::eq(x, ifa), nl);
+            return;
+        }
+        // Snapshot subnet secondaries before unlinking the primary so we can
+        // remove their routes cleanly, promote the first one, and reinstall
+        // subnet routes with the new primary as prefsrc (Linux __inet_del_ifa).
+        let secs: Vec<Arc<InIfaddr>> = dev
+            .in_dev()
+            .ifa_list
+            .snapshot()
+            .into_iter()
+            .filter(|x| x.is_secondary() && x.same_subnet(ifa))
+            .collect();
+        for s in &secs {
+            fib::fib_inetaddr_down(rtnl, net, dev, s);
+        }
+        inet_unlink_ifa(rtnl, net, dev, |x| core::ptr::eq(x, ifa), nl);
+        if let Some(prom) = secs.first() {
+            prom.set_flags(prom.flags() & !IFA_F_SECONDARY);
+            rtnetlink::notify_addr(net, dev, prom, rtnetlink::RTM_NEWADDR, nl);
+            for s in &secs {
+                fib::fib_add_ifaddr(rtnl, net, dev, s);
+            }
+        }
+        return;
     }
     inet_unlink_ifa(rtnl, net, dev, |x| core::ptr::eq(x, ifa), nl);
 }
@@ -533,6 +683,7 @@ pub fn inet_replace_ifa(
     };
     let secondary = x.flags() & IFA_F_SECONDARY;
     x.set_flags((new.flags() & !(IFA_F_SECONDARY | IPV6ONLY_FLAGS)) | secondary);
+    x.set_lifetime(new.prefered_lft(), new.valid_lft());
     // Its prefix route moves to the new metric (Linux
     // fib_modify_prefix_metric); nothing else is re-added
     if x.rt_priority() != new.rt_priority() {
@@ -541,6 +692,9 @@ pub fn inet_replace_ifa(
     }
     x.set_proto(new.proto());
     rtnetlink::notify_addr(net, dev, &x, rtnetlink::RTM_NEWADDR, nl);
+    if let Some(delay) = x.next_event_ms(now_ms()) {
+        schedule_lifetime_check(delay);
+    }
 }
 
 /// Every devconf attribute and ARP parameter of `dev` marked as its
@@ -585,7 +739,7 @@ pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice
     // Linux inetdev_destroy -> devinet_sysctl_unregister
     dev.in_dev().sysctl_unregister();
     while let Some(ifa) = dev.in_dev().ifa_list.find(|_| true) {
-        inet_del_ifa(rtnl, net, dev, &ifa, NlInfo::default());
+        inet_del_ifa_inner(rtnl, net, dev, &ifa, NlInfo::default(), true);
     }
     fib::fib_disable_ip(rtnl, net, dev, true);
 }
@@ -603,6 +757,90 @@ pub fn inetdev_changename(_rtnl: &RtnlGuard, dev: &NetDevice) {
 /// Type of `addr` in the namespace (Linux inet_addr_type)
 pub fn inet_addr_type(net: &NetNamespace, addr: Ipv4Addr) -> RouteType {
     net.fib.addr_type(addr)
+}
+
+// ============================================================================
+// Address lifetime timer (Linux check_lifetime)
+// ============================================================================
+
+fn now_ms() -> u64 {
+    crate::time::monotonic_ns() / 1_000_000
+}
+
+static ADDR_CHK_WORK: spin::Once<Arc<IrqSpinlock<DelayedWork>>> = spin::Once::new();
+static NEXT_WAKE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn lifetime_work() -> &'static Arc<IrqSpinlock<DelayedWork>> {
+    ADDR_CHK_WORK.call_once(|| {
+        crate::util::kalloc::arc_nofail(IrqSpinlock::new(DelayedWork::new(check_lifetimes)))
+    })
+}
+
+/// Schedule `check_lifetimes` to run after at most `delay_ms` milliseconds.
+fn schedule_lifetime_check(delay_ms: u64) {
+    let now = now_ms();
+    let target = now.saturating_add(delay_ms);
+    let mut cur = NEXT_WAKE_MS.load(Ordering::Acquire);
+    while target < cur {
+        match NEXT_WAKE_MS.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                let ticks = crate::task::percpu::ms_to_ticks(delay_ms.max(50)).max(1);
+                SYSTEM_WQ.mod_delayed_work(lifetime_work(), ticks);
+                return;
+            }
+            Err(v) => cur = v,
+        }
+    }
+}
+
+/// Periodic IPv4 address lifetime check (Linux `check_lifetime` on `SYSTEM_WQ`):
+/// expires addresses past `valid_lft` (`RTM_DELADDR`), deprecates addresses past
+/// `prefered_lft` (`IFA_F_DEPRECATED` + `RTM_NEWADDR`), and re-arms itself for
+/// the next earliest temporary address deadline.
+fn check_lifetimes() {
+    NEXT_WAKE_MS.store(u64::MAX, Ordering::Release);
+    let r = rtnl::lock();
+    let now = now_ms();
+    let mut next_delay: Option<u64> = None;
+
+    for net in crate::ns::net::all_net_ns() {
+        for dev in net.devices() {
+            let addrs = dev.in_dev().ifa_list.snapshot();
+            for ifa in addrs {
+                let flags = ifa.flags();
+                if flags & IFA_F_PERMANENT != 0 {
+                    continue;
+                }
+                let age = now.saturating_sub(ifa.tstamp_ms.load(Relaxed));
+                let valid = ifa.valid_lft();
+                let pref = ifa.prefered_lft();
+                if valid != INFINITY_LIFE_TIME && age >= u64::from(valid).saturating_mul(1000) {
+                    inet_del_ifa(&r, &net, &dev, &ifa, NlInfo::default());
+                    continue;
+                }
+                if pref != INFINITY_LIFE_TIME
+                    && age >= u64::from(pref).saturating_mul(1000)
+                    && (flags & IFA_F_DEPRECATED) == 0
+                {
+                    ifa.set_flags(flags | IFA_F_DEPRECATED);
+                    rtnetlink::notify_addr(
+                        &net,
+                        &dev,
+                        &ifa,
+                        rtnetlink::RTM_NEWADDR,
+                        NlInfo::default(),
+                    );
+                }
+                if let Some(rem) = ifa.next_event_ms(now) {
+                    next_delay = Some(next_delay.map_or(rem, |d| d.min(rem)));
+                }
+            }
+        }
+    }
+    drop(r);
+    if let Some(delay) = next_delay {
+        schedule_lifetime_check(delay);
+    }
 }
 
 #[cfg(test)]
