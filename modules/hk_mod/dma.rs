@@ -288,6 +288,33 @@ impl IoMem {
             && off.checked_add(4).is_some_and(|e| e <= self.len))
         .then(|| self.read32(off))
     }
+
+    #[inline]
+    pub fn try_write32(&self, off: usize, v: u32) -> bool {
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        if addr.is_multiple_of(4)
+            && off.is_multiple_of(4)
+            && off.checked_add(4).is_some_and(|e| e <= self.len)
+        {
+            self.write32(off, v);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sub-window `[off, off + len)` inside this MMIO mapping.
+    #[inline]
+    pub fn sub(&self, off: usize, len: usize) -> Option<Self> {
+        if off.checked_add(len).is_some_and(|end| end <= self.len) {
+            // SAFETY: `[off, off + len)` lies inside `self`.
+            let ptr = unsafe { self.base.as_ptr().add(off) };
+            let base = NonNull::new(ptr)?;
+            Some(Self { base, len })
+        } else {
+            None
+        }
+    }
 }
 
 /// Owning MMIO mapping (`ioremap` / `iounmap` on drop).

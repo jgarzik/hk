@@ -1,0 +1,16 @@
+[package]
+name = "hk-usb-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared C-ABI types and extern declarations for loadable USB kernel modules"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+hk-mod = { path = "../../../hk_mod" }
+
+[lints]
+workspace = true

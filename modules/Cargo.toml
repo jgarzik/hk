@@ -11,6 +11,9 @@ members = [
     "drivers/scsi/scsi_mod",
     "drivers/scsi/sd_mod",
     "drivers/scsi/sg",
+    "drivers/usb/usb_abi",
+    "drivers/usb/core",
+    "drivers/usb/host/xhci_hcd",
 ]
 
 [workspace.package]
