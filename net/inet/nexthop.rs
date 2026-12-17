@@ -135,16 +135,22 @@ impl Nexthop {
         }
     }
 
-    /// Invoke `f` on every underlying nexthop exception table (Linux
+    /// Invoke `f` on every underlying `(dev_mtu, exceptions)` pair (Linux
     /// `__ip_rt_update_pmtu` multipath fan-out across nexthop groups).
-    pub fn for_each_exceptions(&self, mut f: impl FnMut(&NhExceptions)) {
+    pub fn for_each_exceptions(&self, mut f: impl FnMut(u32, &NhExceptions)) {
         let kind = self.kind();
         match kind.as_ref() {
-            NhKind::Single(e) => f(&e.exceptions),
+            NhKind::Single(e) => {
+                if let Some(d) = e.dev.as_ref() {
+                    f(d.mtu(), &e.exceptions);
+                }
+            }
             NhKind::Group(g) => {
                 for m in &g.members {
-                    if let NhKind::Single(e) = m.nh.kind().as_ref() {
-                        f(&e.exceptions);
+                    if let NhKind::Single(e) = m.nh.kind().as_ref()
+                        && let Some(d) = e.dev.as_ref()
+                    {
+                        f(d.mtu(), &e.exceptions);
                     }
                 }
             }

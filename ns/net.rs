@@ -383,33 +383,26 @@ impl NetNamespace {
     /// RTNL held, or the namespace not yet listed); readers see it at
     /// once (list_add_tail_rcu)
     /// Register a network device in this namespace, honoring an optional
-    /// requested `want_idx` (`0` = allocate next unused; non-zero returns
-    /// `-EBUSY` if already in use, matching Linux `register_netdevice`).
+    /// requested `want_idx` (`0` = allocate next unused in `1..=i32::MAX`;
+    /// non-zero returns `-EINVAL` if `> i32::MAX` or `-EBUSY` if already in
+    /// use, matching Linux `register_netdevice`).
     pub fn register_device_at(
         self: &Arc<Self>,
         dev: Arc<NetDevice>,
         want_idx: u32,
     ) -> Result<(), KernelError> {
         let idx = if want_idx != 0 {
+            if want_idx > i32::MAX as u32 {
+                return Err(KernelError::InvalidArgument);
+            }
             if self.dev_get_by_index(want_idx).is_some() {
                 return Err(KernelError::Busy);
-            }
-            let mut cur = self.next_ifindex.load(Ordering::Relaxed);
-            while cur <= want_idx {
-                match self.next_ifindex.compare_exchange_weak(
-                    cur,
-                    want_idx.saturating_add(1),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(v) => cur = v,
-                }
             }
             want_idx
         } else {
             loop {
-                let candidate = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+                let raw = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+                let candidate = raw & (i32::MAX as u32);
                 if candidate > 0 && self.dev_get_by_index(candidate).is_none() {
                     break candidate;
                 }
@@ -434,25 +427,14 @@ impl NetNamespace {
     }
 
     /// Reserve `prefer` ifindex in this namespace if free, otherwise allocate
-    /// the next unused ifindex (Linux `dev_index_reserve`).
+    /// the next unused ifindex in `1..=i32::MAX` (Linux `dev_index_reserve`).
     pub fn alloc_ifindex_prefer(&self, prefer: u32) -> u32 {
-        if prefer > 0 && self.dev_get_by_index(prefer).is_none() {
-            let mut cur = self.next_ifindex.load(Ordering::Relaxed);
-            while cur <= prefer {
-                match self.next_ifindex.compare_exchange_weak(
-                    cur,
-                    prefer + 1,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(v) => cur = v,
-                }
-            }
+        if prefer > 0 && prefer <= i32::MAX as u32 && self.dev_get_by_index(prefer).is_none() {
             return prefer;
         }
         loop {
-            let idx = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+            let raw = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+            let idx = raw & (i32::MAX as u32);
             if idx > 0 && self.dev_get_by_index(idx).is_none() {
                 return idx;
             }

@@ -638,6 +638,27 @@ fn fnhe_remove_oldest(chain: &FnheChain, o: &mut FnheLock) {
 /// never below ip_rt_min_pmtu, as an exception on its nexthop (Linux
 /// __ip_rt_update_pmtu -> update_or_create_fnhe)
 pub fn update_pmtu(net: &NetNamespace, rt: &Rtable, mtu: u32) {
+    let expires = crate::net::neigh::now_ms() + PMTU_EXPIRES;
+    let genid = fnhe_genid(net);
+    // Linux __ip_rt_update_pmtu: for multipath routes (inline or nexthop
+    // group), evaluate each hop's own MTU so a smaller-MTU sibling hop does
+    // not suppress updates on higher-MTU hops.
+    if let Some(fi) = &rt.fi
+        && fi.nh_count() > 1
+    {
+        fi.for_each_nh_exceptions(|hop_mtu, ex| {
+            let cur = ex.find(rt.daddr, genid).map_or(hop_mtu, |p| p.min(hop_mtu));
+            if mtu < cur {
+                let clamped = if mtu < MIN_PMTU {
+                    cur.min(MIN_PMTU)
+                } else {
+                    mtu
+                };
+                ex.update(rt.daddr, clamped, expires, genid);
+            }
+        });
+        return;
+    }
     let cur = rt.mtu;
     if mtu >= cur {
         return;
@@ -647,17 +668,6 @@ pub fn update_pmtu(net: &NetNamespace, rt: &Rtable, mtu: u32) {
     } else {
         mtu
     };
-    let expires = crate::net::neigh::now_ms() + PMTU_EXPIRES;
-    let genid = fnhe_genid(net);
-    // Linux __ip_rt_update_pmtu: for multipath routes (inline or nexthop
-    // group), record the PMTU exception on every nexthop so flows hashing
-    // to any path observe the smaller MTU.
-    if let Some(fi) = &rt.fi
-        && fi.nh_count() > 1
-    {
-        fi.for_each_nh_exceptions(|ex| ex.update(rt.daddr, mtu, expires, genid));
-        return;
-    }
     if let Some(ex) = &rt.nh_exceptions {
         ex.update(rt.daddr, mtu, expires, genid);
     }

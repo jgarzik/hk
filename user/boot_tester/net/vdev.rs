@@ -1680,6 +1680,60 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
     t.eq(b"del idx_d", del_link_by_index(&mut nl, 123), 0);
     t.eq(b"del idx_va", del_link_by_index(&mut nl, 124), 0);
 
+    // Primary veth requesting the next auto-allocated ifindex with auto-allocated peer:
+    // Linux veth_newlink registers peer first (claiming next_idx), then dev collides
+    // (EBUSY) and rolls back peer so neither end leaks.
+    t.eq(b"create probe", create_dummy_req(&mut nl, b"idx_p\0"), 0);
+    let next_idx = get_link_by_name(&mut nl, b"idx_p\0").map_or(0, |q| q.ifindex + 1);
+    if next_idx > 1 {
+        t.eq(
+            b"veth req next_idx ebusy",
+            create_veth_idx(&mut nl, b"idx_na\0", next_idx, b"idx_nb\0", 0),
+            EBUSY,
+        );
+        t.eq(
+            b"veth rollback peer gone",
+            i64::from(get_link_by_name(&mut nl, b"idx_nb\0").err().unwrap_or(0)),
+            ENODEV,
+        );
+        t.eq(
+            b"veth rollback dev gone",
+            i64::from(get_link_by_name(&mut nl, b"idx_na\0").err().unwrap_or(0)),
+            ENODEV,
+        );
+    }
+    if let Ok(qp) = get_link_by_name(&mut nl, b"idx_p\0") {
+        t.eq(b"del idx_p", del_link_by_index(&mut nl, qp.ifindex), 0);
+    }
+
+    // Requesting i32::MAX must not poison subsequent auto-allocated ifindexes.
+    let max_idx = i32::MAX as u32;
+    let mut r_max = Req::new(
+        RTM_NEWLINK,
+        NLM_F_CREATE | NLM_F_EXCL,
+        &ifinfo(max_idx, 0, 0),
+    );
+    r_max
+        .attr(IFLA_IFNAME, b"idx_max\0")
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &dli[..dli_len]);
+    t.eq(b"create dummy i32::MAX", i64::from(nl.ack(&mut r_max)), 0);
+    t.eq(
+        b"create after max",
+        create_dummy_req(&mut nl, b"idx_after\0"),
+        0,
+    );
+    if let Ok(qa) = get_link_by_name(&mut nl, b"idx_after\0") {
+        t.ok(
+            b"after max positive idx",
+            qa.ifindex > 0 && qa.ifindex <= max_idx,
+            i64::from(qa.ifindex),
+        );
+        t.eq(b"del idx_after", del_link_by_index(&mut nl, qa.ifindex), 0);
+    } else {
+        t.ok(b"get idx_after", false, 0);
+    }
+    t.eq(b"del idx_max", del_link_by_index(&mut nl, max_idx), 0);
+
     // #20: IFLA_MASTER rejected on dummy & veth creation, leaving no device behind.
     let mut r_dm = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
     r_dm.attr(IFLA_IFNAME, b"m_fail\0")

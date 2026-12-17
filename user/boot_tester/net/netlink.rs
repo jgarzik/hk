@@ -1741,6 +1741,7 @@ fn test_uevent_bpf() {
 fn test_usersock_perms() {
     const N: &[u8] = b"NL_USERSOCK_PERMS";
     const NETLINK_USERSOCK: i32 = 2;
+    const NETLINK_DROP_MEMBERSHIP: i32 = 2;
     let pid = sys_fork();
     if pid == 0 {
         if !drop_caps() {
@@ -1772,6 +1773,17 @@ fn test_usersock_perms() {
             != EPERM
         {
             sys_exit(6);
+        }
+        if sys_setsockopt(
+            b,
+            SOL_NETLINK,
+            NETLINK_DROP_MEMBERSHIP,
+            &grp as *const u32 as *const u8,
+            4,
+        ) as i32
+            != EPERM
+        {
+            sys_exit(14);
         }
         // Unprivileged unicast send & connect on USERSOCK -> allowed!
         if sys_bind(b, z.as_ptr(), z.len() as u32) != 0 {

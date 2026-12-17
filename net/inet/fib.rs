@@ -247,18 +247,18 @@ impl FibEntry {
         self.nexthops.len()
     }
 
-    /// Invoke `f` on every nexthop exception table of this route (Linux
+    /// Invoke `f` on every nexthop's `(dev_mtu, exceptions)` pair (Linux
     /// `__ip_rt_update_pmtu` multipath fan-out).
     pub fn for_each_nh_exceptions(
         &self,
-        mut f: impl FnMut(&crate::net::inet::route::NhExceptions),
+        mut f: impl FnMut(u32, &crate::net::inet::route::NhExceptions),
     ) {
         if let Some(ref nh) = self.nh_obj {
             nh.for_each_exceptions(f);
             return;
         }
         for nh in &self.nexthops {
-            f(&nh.exceptions);
+            f(nh.dev.mtu(), &nh.exceptions);
         }
     }
 

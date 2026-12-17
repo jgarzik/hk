@@ -1231,13 +1231,21 @@ fn create_veth(
     let peer_attr_src = peer_attrs.as_ref().unwrap_or(a);
     apply_create_attrs(r, peer_net, &peer, peer_attr_src, ext)?;
 
-    // Register peer first, then primary (matching Linux veth_newlink), then
-    // reconcile linkwatch now that both ifindexes are assigned.
+    // Register peer first, then primary (matching Linux veth_newlink), rolling
+    // back peer cleanly if primary registration fails (e.g. peer auto-allocated
+    // primary's requested ifindex -> EBUSY, Linux veth_newlink err_register_dev).
     peer_net
         .passive()
         .register_device_at(Arc::clone(&peer), peer_ifm.index)?;
-    tnet.passive()
-        .register_device_at(Arc::clone(&dev), ifm.index)?;
+    if let Err(e) = tnet
+        .passive()
+        .register_device_at(Arc::clone(&dev), ifm.index)
+    {
+        let _ = dev.detach_peer();
+        let _ = peer.detach_peer();
+        rtnl::unregister_netdevice(r, &peer);
+        return Err(e);
+    }
     peer.linkwatch_init();
     dev.linkwatch_init();
 

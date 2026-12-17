@@ -588,7 +588,7 @@ impl NlSock {
 
     /// Join (`on`) or leave a group (NETLINK_ADD/DROP_MEMBERSHIP)
     pub fn membership(self: &Arc<Self>, group: u32, on: bool) -> Result<(), KernelError> {
-        if on && !self.may_recv_mc() {
+        if !self.may_recv_mc() {
             return Err(KernelError::NotPermitted);
         }
         if group == 0 || group > self.proto.ngroups {
