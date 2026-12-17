@@ -641,6 +641,7 @@ fn oom_cgroup_remote_victim() {
     let procs = b"/sys/fs/cgroup/hk_oom_rem/cgroup.procs\0";
     let max_f = b"/sys/fs/cgroup/hk_oom_rem/memory.max\0";
     let swap_max_f = b"/sys/fs/cgroup/hk_oom_rem/memory.swap.max\0";
+    let events_f = b"/sys/fs/cgroup/hk_oom_rem/memory.events\0";
 
     let _ = sys_rmdir(cg.as_ptr());
     if sys_mkdir(cg.as_ptr(), 0o755) != 0 {
@@ -666,7 +667,8 @@ fn oom_cgroup_remote_victim() {
         return;
     }
 
-    // Child A (faulting, protected -1000): 11 MiB initially, then +4 MiB on go
+    // Child A (faulting, protected -1000): 11 MiB initially, then faults up to
+    // 4 MiB past 32 MiB to trigger OOM on Child C (+500)
     let pid_faulter = sys_fork();
     if pid_faulter == 0 {
         sys_close(p_ready[0] as u64);
@@ -686,8 +688,38 @@ fn oom_cgroup_remote_victim() {
         sys_write(p_ready[1] as u64, &b, 1);
         let mut g = 0u8;
         sys_read(p_go[0] as u64, &mut g, 1);
-        if !fault_anon(4 * MIB) {
+        // Bring usage close to 32 MiB (29 + 2 = 31 MiB), then step one page at
+        // a time checking memory.events so we pause briefly after the first OOM
+        // kill and do not hammer Linux's exit_mmap MMF_OOM_SKIP-before-tlb_finish_mmu
+        // race window on the next microsecond.
+        if !fault_anon(2 * MIB) {
             sys_exit(54);
+        }
+        let p = sys_mmap(
+            0,
+            4 * MIB,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if p < 0 {
+            sys_exit(55);
+        }
+        let mut off = 0u64;
+        let mut evbuf = [0u8; 256];
+        let mut saw_kill = false;
+        while off < 4 * MIB {
+            unsafe { core::ptr::write_volatile((p as u64 + off) as *mut u8, 0x5A) };
+            off += PAGE;
+            if !saw_kill {
+                let en = read_small(events_f, &mut evbuf);
+                if en > 0 && parse_event_field(&evbuf[..en as usize], b"oom_kill").unwrap_or(0) >= 1
+                {
+                    saw_kill = true;
+                    sleep_ms(30);
+                }
+            }
         }
         sys_exit(0);
     }
