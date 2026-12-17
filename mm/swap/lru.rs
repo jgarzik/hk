@@ -207,6 +207,13 @@ fn drain_cpu(b: &IrqSpinlock<Batch>) {
     add_all(&pfns[..n]);
 }
 
+/// Move this CPU's add batch to the lists (Linux lru_add_drain)
+pub fn lru_add_drain_local() {
+    if let Some(cpu) = crate::mm::page_alloc::this_cpu() {
+        drain_cpu(BATCHES.get(cpu as u32));
+    }
+}
+
 /// Move every CPU's batch to the lists (Linux lru_add_drain_all, which
 /// asks each CPU; hk drains them from here under their locks): reclaim
 /// and MADV_PAGEOUT see every page

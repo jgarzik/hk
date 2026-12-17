@@ -133,6 +133,45 @@ pub struct SwapTable {
     /// before it opens anything, given back by a failed swapon or by
     /// swapoff once the device is released
     used: u32,
+    /// Cached priority-sorted list of active writable swap types (Linux
+    /// `swap_avail_heads`, rebuilt only on swapon/swapoff)
+    avail: [u8; MAX_SWAPFILES],
+    /// Valid prefix length of `avail`
+    nr_avail: usize,
+}
+
+impl SwapTable {
+    /// Rebuild `avail` with all `SWP_WRITEOK` devices sorted by descending
+    /// priority (tie-break by lower swap type).
+    fn rebuild_avail(&mut self) {
+        let mut entries: [(i16, u8); MAX_SWAPFILES] = [(0, 0); MAX_SWAPFILES];
+        let mut n = 0;
+        for (i, slot) in self.dev.iter().enumerate() {
+            if let Some(si) = slot
+                && si.writeok()
+            {
+                entries[n] = (si.priority, i as u8);
+                n += 1;
+            }
+        }
+        // Insertion sort on <= 32 elements (no allocation, descending priority, ascending type)
+        for i in 1..n {
+            let key = entries[i];
+            let mut j = i;
+            while j > 0
+                && (entries[j - 1].0 < key.0
+                    || (entries[j - 1].0 == key.0 && entries[j - 1].1 > key.1))
+            {
+                entries[j] = entries[j - 1];
+                j -= 1;
+            }
+            entries[j] = key;
+        }
+        for i in 0..n {
+            self.avail[i] = entries[i].1;
+        }
+        self.nr_avail = n;
+    }
 }
 
 const _: () = assert!(MAX_SWAPFILES <= u32::BITS as usize);
@@ -141,6 +180,8 @@ const _: () = assert!(MAX_SWAPFILES <= u32::BITS as usize);
 pub static SWAP_INFO: RwLock<SwapTable> = RwLock::new(SwapTable {
     dev: [const { None }; MAX_SWAPFILES],
     used: 0,
+    avail: [0; MAX_SWAPFILES],
+    nr_avail: 0,
 });
 
 /// Usable slots of every device taking new ones (Linux
@@ -191,8 +232,107 @@ fn free_type(t: u8) {
 struct SwapMap {
     /// Per slot: swap PTE count | SWAP_HAS_CACHE (0: free)
     count: Vec<u16>,
-    /// Where the next allocation search starts
-    next: u64,
+    /// Free-slot bitmap (1 bit per slot, 1 = free): lets `alloc_slot` skip
+    /// 64 occupied slots per word instead of linearly scanning `count`
+    free_bits: Vec<u64>,
+    /// Lowest potentially-free slot (Linux `si->lowest_bit`)
+    lowest_bit: u64,
+    /// Highest potentially-free slot (inclusive, Linux `si->highest_bit`)
+    highest_bit: u64,
+    /// Rolling allocation cursor (Linux `si->cluster_next`)
+    cluster_next: u64,
+}
+
+impl SwapMap {
+    fn new(max: u64) -> Result<Self, KernelError> {
+        let mut count = Vec::new();
+        count
+            .try_reserve_exact(max as usize)
+            .map_err(|_| KernelError::OutOfMemory)?;
+        count.resize(max as usize, 0u16);
+        // The header page (slot 0) is never handed out
+        count[0] = SWAP_MAP_MAX;
+
+        let nwords = (max as usize).div_ceil(64);
+        let mut free_bits = Vec::new();
+        free_bits
+            .try_reserve_exact(nwords)
+            .map_err(|_| KernelError::OutOfMemory)?;
+        free_bits.resize(nwords, u64::MAX);
+        // Clear slot 0 and any trailing bits >= max
+        if nwords > 0 {
+            free_bits[0] &= !1u64;
+            let rem = (max as usize) & 63;
+            if rem != 0 {
+                free_bits[nwords - 1] &= (1u64 << rem) - 1;
+            }
+        }
+        let (lowest_bit, highest_bit, cluster_next) = if max > 1 {
+            (1, max - 1, 1)
+        } else {
+            (max, 0, max)
+        };
+        Ok(Self {
+            count,
+            free_bits,
+            lowest_bit,
+            highest_bit,
+            cluster_next,
+        })
+    }
+
+    #[inline]
+    fn mark_used(&mut self, off: u64) {
+        let w = (off as usize) >> 6;
+        let b = (off as usize) & 63;
+        self.free_bits[w] &= !(1u64 << b);
+    }
+
+    #[inline]
+    fn mark_free(&mut self, off: u64) {
+        let w = (off as usize) >> 6;
+        let b = (off as usize) & 63;
+        self.free_bits[w] |= 1u64 << b;
+        if off < self.lowest_bit {
+            self.lowest_bit = off;
+        }
+        if off > self.highest_bit {
+            self.highest_bit = off;
+        }
+    }
+
+    /// Find a free slot in `[start..=end]` using `free_bits`.
+    fn find_free_in(&self, start: u64, end: u64) -> Option<u64> {
+        if start > end || self.free_bits.is_empty() {
+            return None;
+        }
+        let first_w = (start as usize) >> 6;
+        let last_w = (end as usize) >> 6;
+        for (w, &word) in self
+            .free_bits
+            .iter()
+            .enumerate()
+            .take(last_w + 1)
+            .skip(first_w)
+        {
+            let mut bits = word;
+            if w == first_w {
+                let shift = (start as usize) & 63;
+                bits &= !0u64 << shift;
+            }
+            if w == last_w {
+                let end_bit = (end as usize) & 63;
+                if end_bit < 63 {
+                    bits &= (1u64 << (end_bit + 1)) - 1;
+                }
+            }
+            if bits != 0 {
+                let off = ((w as u64) << 6) + u64::from(bits.trailing_zeros());
+                return Some(off);
+            }
+        }
+        None
+    }
 }
 
 /// A run of a swap file's slots on its device (Linux struct
@@ -293,14 +433,7 @@ impl SwapInfo {
         max: u64,
         priority: i16,
     ) -> Result<Self, KernelError> {
-        // A large sparse file may still ask for more than there is
-        let mut count = Vec::new();
-        count
-            .try_reserve_exact(max as usize)
-            .map_err(|_| KernelError::OutOfMemory)?;
-        count.resize(max as usize, 0u16);
-        // The header page is never handed out
-        count[0] = SWAP_MAP_MAX;
+        let map = SwapMap::new(max)?;
         Ok(Self {
             inode: backing.0,
             bdev: backing.1,
@@ -309,7 +442,7 @@ impl SwapInfo {
             priority,
             swap_type,
             max,
-            map: Mutex::new(SwapMap { count, next: 1 }),
+            map: Mutex::new(map),
             inuse: AtomicU64::new(0),
             cache: IrqSpinlock::new(XArray::new()),
             cached: AtomicU64::new(0),
@@ -337,16 +470,30 @@ impl SwapInfo {
     /// is cleared under `map`, so a slot taken here is counted in
     /// `inuse` before swapoff's scans start
     fn alloc_slot(&self) -> Option<u64> {
-        let mut m = self.map.lock();
-        if !self.writeok() {
+        if !self.writeok() || self.inuse.load(Ordering::Relaxed) >= self.max.saturating_sub(1) {
             return None;
         }
-        let from = m.next;
-        let off = (from..self.max)
-            .chain(1..from)
-            .find(|&o| m.count[o as usize] == 0)?;
+        let mut m = self.map.lock();
+        if !self.writeok() || m.lowest_bit > m.highest_bit {
+            return None;
+        }
+        let start = m.cluster_next.clamp(m.lowest_bit, m.highest_bit);
+        let off = m
+            .find_free_in(start, m.highest_bit)
+            .or_else(|| m.find_free_in(m.lowest_bit, start.saturating_sub(1)))?;
         m.count[off as usize] = SWAP_HAS_CACHE;
-        m.next = off + 1;
+        m.mark_used(off);
+        if off == m.lowest_bit {
+            m.lowest_bit = off + 1;
+        }
+        if off == m.highest_bit {
+            m.highest_bit = off.saturating_sub(1);
+        }
+        m.cluster_next = if off < m.highest_bit {
+            off + 1
+        } else {
+            m.lowest_bit
+        };
         self.used(1);
         Some(off)
     }
@@ -364,9 +511,7 @@ impl SwapInfo {
         *c = new;
         if freed {
             self.used(-1);
-            if off < m.next {
-                m.next = off;
-            }
+            m.mark_free(off);
         }
         Some(new)
     }
@@ -487,23 +632,14 @@ fn mapping_host(inode: InodeRef) -> KernelResult<InodeRef> {
 /// SWAP_HAS_CACHE (Linux folio_alloc_swap): the writable device of
 /// highest priority with room
 pub fn get_swap_page() -> Option<SwapEntry> {
-    // Each device's priority (no reference kept past the table's lock),
-    // then the usable ones in priority order, each in use while a slot
-    // is taken from it (Linux swap_alloc_slow: get_swap_device_info)
-    let mut prio: [Option<i16>; MAX_SWAPFILES] = [None; MAX_SWAPFILES];
-    for (p, d) in prio.iter_mut().zip(SWAP_INFO.read().dev.iter()) {
-        *p = d.as_ref().map(|s| s.priority);
-    }
-    loop {
-        let best = prio
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| p.map(|p| (i, p)))
-            // Equal priorities: the lower type first, as before
-            .max_by_key(|&(i, p)| (p, core::cmp::Reverse(i)))?
-            .0;
-        prio[best] = None;
-        let Some(si) = get_device(best as u8) else {
+    // Copy the pre-sorted active swap type list under SWAP_INFO read lock
+    // (no heap allocation, no per-call sorting).
+    let (avail, nr) = {
+        let tbl = SWAP_INFO.read();
+        (tbl.avail, tbl.nr_avail)
+    };
+    for &ty in &avail[..nr] {
+        let Some(si) = get_device(ty) else {
             continue;
         };
         if !si.writeok() {
@@ -513,6 +649,7 @@ pub fn get_swap_page() -> Option<SwapEntry> {
             return Some(SwapEntry::new(si.swap_type, off));
         }
     }
+    None
 }
 
 /// One more swap PTE references `e` (Linux swap_duplicate: fork, and
@@ -864,6 +1001,7 @@ pub fn sys_swapon(path: UserPtr<u8>, swap_flags: i32) -> KernelResult<()> {
     {
         let mut t = SWAP_INFO.write();
         t.dev[swap_type as usize] = Some(si);
+        t.rebuild_avail();
         TOTAL_SWAP_PAGES.fetch_add(max - 1, Ordering::Relaxed);
     }
     ty.keep();
@@ -884,23 +1022,26 @@ fn inode_drain_writes(inode: &Inode) -> KernelResult<()> {
 /// swap_lock: p->swap_file->f_mapping == mapping among the SWP_WRITEOK
 /// areas, then del_from_avail_list and total_swap_pages -= p->pages)
 fn swapoff_find(inode: &Inode) -> Option<Arc<SwapInfo>> {
-    let tbl = SWAP_INFO.write();
+    let mut tbl = SWAP_INFO.write();
     let si = tbl
         .dev
         .iter()
         .flatten()
-        .find(|si| si.writeok() && core::ptr::eq(si.swapfile_inode(), inode))?;
+        .find(|si| si.writeok() && core::ptr::eq(si.swapfile_inode(), inode))?
+        .clone();
     si.set_writeok(false);
+    tbl.rebuild_avail();
     TOTAL_SWAP_PAGES.fetch_sub(si.max - 1, Ordering::Relaxed);
-    Some(si.clone())
+    Some(si)
 }
 
 /// A swapoff that failed gives its device back (Linux
 /// reinsert_swap_info: SWP_WRITEOK and its slots in the total again,
 /// under swap_lock)
 fn reinsert_swap_info(si: &SwapInfo) {
-    let _tbl = SWAP_INFO.write();
+    let mut tbl = SWAP_INFO.write();
     si.set_writeok(true);
+    tbl.rebuild_avail();
     TOTAL_SWAP_PAGES.fetch_add(si.max - 1, Ordering::Relaxed);
 }
 
@@ -931,7 +1072,12 @@ pub fn sys_swapoff(path: UserPtr<u8>) -> KernelResult<()> {
     // device is released here, in process context
     si.users.kill();
     si.users.wait();
-    let table = SWAP_INFO.write().dev[t as usize].take();
+    let table = {
+        let mut tbl = SWAP_INFO.write();
+        let taken = tbl.dev[t as usize].take();
+        tbl.rebuild_avail();
+        taken
+    };
     let si_inode = si.swapfile_inode();
     let lock = si_inode.lock();
     si_inode.set_swapfile(false);
@@ -1015,14 +1161,40 @@ mod tests {
         assert_eq!(si.update(a, |c| Some(c + 1)), Some(SWAP_HAS_CACHE | 1));
         assert_eq!(si.update(a, |c| Some(c & !SWAP_HAS_CACHE)), Some(1));
         assert_eq!(si.count(a), 1);
-        // The last reference frees it; it is handed out again first
+        // The last reference frees it; rolling cluster_next allocates 3, then wraps to 1
         assert_eq!(si.update(a, |c| Some(c - 1)), Some(0));
         assert_eq!(si.inuse.load(Ordering::Relaxed), 1);
-        assert_eq!(si.alloc_slot(), Some(1));
         assert_eq!(si.alloc_slot(), Some(3));
+        assert_eq!(si.alloc_slot(), Some(1));
         assert_eq!(si.alloc_slot(), None);
         // The header slot is never touched
         assert_eq!(si.update(0, |_| Some(0)), None);
+    }
+
+    #[test]
+    fn bitmap_multiword_alloc_free_and_wrap() {
+        // 200 slots spans 4 u64 words (bits 1..=199 usable)
+        let si = SwapInfo::new((None, None), None, 0, 200, 0).unwrap();
+        let mut got = Vec::new();
+        while let Some(s) = si.alloc_slot() {
+            got.push(s);
+        }
+        assert_eq!(got.len(), 199);
+        assert_eq!(got[0], 1);
+        assert_eq!(got[198], 199);
+        assert_eq!(si.alloc_slot(), None);
+
+        // Free scattered slots across different 64-bit words and reallocate all
+        for s in [199u64, 130, 64, 63, 1] {
+            assert_eq!(si.update(s, |_| Some(0)), Some(0));
+        }
+        let mut again = Vec::new();
+        while let Some(s) = si.alloc_slot() {
+            again.push(s);
+        }
+        again.sort_unstable();
+        assert_eq!(again, [1, 63, 64, 130, 199]);
+        assert_eq!(si.alloc_slot(), None);
     }
 
     #[test]

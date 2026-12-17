@@ -242,11 +242,12 @@ impl MmStruct {
     // its entry (anon_vma lock under the mmap_lock held for writing)
     // ------------------------------------------------------------------
 
-    /// Add the chain entries of `v`: its anon_vma's, and its file's
+    /// Add the chain entries of `v`: its anon_vma hierarchy, and its file's
     /// i_mmap (Linux vma_link -> vma_link_file)
     fn link(&self, v: &Vma) {
-        if let Some(av) = &v.anon_vma {
-            av.link(avc_of(&self.owner, self.pgd, v));
+        if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
+            let avc = avc_of(&self.owner, self.pgd, v);
+            anon_vma::AnonVma::link_vma(&v.anon_vma_ancestors, v.anon_vma.as_ref(), &avc);
         }
         if let Some(i) = v.inode() {
             if v.shared_maywrite() {
@@ -260,8 +261,13 @@ impl MmStruct {
 
     /// Drop the chain entries of `v`
     fn unlink(&self, v: &Vma) {
-        if let Some(av) = &v.anon_vma {
-            av.unlink(self.pgd, v.start);
+        if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
+            anon_vma::AnonVma::unlink_vma(
+                &v.anon_vma_ancestors,
+                v.anon_vma.as_ref(),
+                self.pgd,
+                v.start,
+            );
         }
         if let Some(i) = v.inode() {
             if v.shared_maywrite() {
@@ -274,9 +280,15 @@ impl MmStruct {
     /// Refresh the entries of the VMA at `idx`, which started at `old_start`
     fn relink(&self, idx: usize, old_start: u64) {
         let v = &self.vmas[idx];
-        if let Some(av) = &v.anon_vma {
+        if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
             let new = avc_of(&self.owner, self.pgd, v);
-            av.update(self.pgd, old_start, |c| *c = new);
+            anon_vma::AnonVma::update_vma(
+                &v.anon_vma_ancestors,
+                v.anon_vma.as_ref(),
+                self.pgd,
+                old_start,
+                &new,
+            );
         }
         if let Some(i) = v.inode() {
             let new = file_avc_of(&self.owner, self.pgd, v);
@@ -1208,9 +1220,30 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
         v.flags &= !VM_LOCKED_MASK;
         if v.flags & VM_WIPEONFORK != 0 && v.anon_vma.is_some() {
             match anon_vma::AnonVma::new() {
-                Ok(av) => v.anon_vma = Some(av),
+                Ok(av) => {
+                    v.anon_vma = Some(av);
+                    v.anon_vma_ancestors.clear();
+                }
                 Err(e) => {
                     // Not linked: the child is torn down below
+                    res = Err(e);
+                    break;
+                }
+            }
+        } else if let Some(parent_av) = v.anon_vma.take() {
+            // Linux anon_vma_fork: give the child VMA its own leaf AnonVma
+            // sharing parent's root rwsem, while keeping parent + ancestors
+            // in anon_vma_ancestors so shared COW pages stay reachable.
+            match anon_vma::AnonVma::fork_child(&parent_av) {
+                Ok(child_av) if v.anon_vma_ancestors.try_reserve(1).is_ok() => {
+                    v.anon_vma_ancestors.push(parent_av);
+                    v.anon_vma = Some(child_av);
+                }
+                Ok(_) => {
+                    res = Err(crate::util::error::KernelError::OutOfMemory);
+                    break;
+                }
+                Err(e) => {
                     res = Err(e);
                     break;
                 }

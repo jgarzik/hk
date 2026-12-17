@@ -2110,18 +2110,21 @@ pub struct Zone {
   frame references). munmap / MAP_FIXED / brk shrink / shmdt
   zap pages under it (`munmap_locked`). `TASKLIST` is never held
   while taking an mm lock.
-- Reverse-map chains (`mm::anon_vma`, Linux anon_vma->rwsem):
-  `AnonVma.chain` is a sleeping `RwSem` (thread context only, never
-  under a spinlock). `MmStruct` updates a VMA's entry under it for
-  writing on every change of an anonymous VMA (insert, split, merge,
-  grow, shrink, removal, an mlock change, exit), always with the mm
-  lock held for writing (mm lock -> AnonVma.chain). The reverse map
-  holds it for reading across its page-table accesses: exit and munmap
-  unlink a VMA before freeing its tables, so a walk never reaches a
-  freed table. Under it: the page_table_lock and PTE locks, the TLB
-  flush of a changed entry, `FRAME_ALLOCATOR`; nothing under it takes
-  an mm lock (a walk names address spaces by the `Weak<Mm>` and table
-  root in each entry, never through the task table).
+- Reverse-map chains (`mm::anon_vma`, Linux `anon_vma->root->rwsem`):
+  Every fork hierarchy shares one `AnonVmaRoot` holding a sleeping `RwSem`
+  (thread context only, never under a spinlock); each `AnonVma` node's
+  `chain` vector is protected exclusively by its `root.rwsem`. `MmStruct`
+  updates all `AnonVma`s of a VMA (its `anon_vma_ancestors` plus leaf
+  `anon_vma`) under a single write lock on `root.rwsem` on every VMA
+  change (insert, fork, split, merge, grow, shrink, removal, mlock, exit),
+  always with the mm lock held for writing (`mm lock -> AnonVmaRoot.rwsem`).
+  The reverse map holds `root.rwsem` for reading across its page-table
+  accesses (scanning only the page's own `AnonVma` node): exit and munmap
+  unlink a VMA before freeing its tables, so a walk never reaches a freed
+  table. Under it: the page_table_lock and PTE locks, the TLB flush of a
+  changed entry, `FRAME_ALLOCATOR`; nothing under it takes an mm lock (a
+  walk names address spaces by the `Weak<Mm>` and table root in each
+  entry, never through the task table).
 - Shared anonymous memory and SysV shm segments are files on the
   kernel's tmpfs (Linux shmem_zero_setup, shmem_kernel_file_setup):
   their pages are page-cache pages (Per-inode page cache), faulted and

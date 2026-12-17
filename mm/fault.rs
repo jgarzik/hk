@@ -569,10 +569,15 @@ fn map_swap_page(
     super::swap::swapfile::swap_free(SwapEntry::from_pte(pte));
     // The cache lets the page go on a write, or when swap runs short
     // (Linux should_try_to_free_swap: vm_swap_full), if no other swap
-    // PTE needs the slot; exclusive: then no reference but ours
+    // PTE needs the slot; exclusive: then no reference but ours.
+    // A freshly-added page sitting in a per-CPU LRU batch holds a batch
+    // reference: drain before giving up exclusivity (Linux wp_can_reuse_anon_folio).
     let write = access == Access::Write;
     let freed = (write || super::swap::swapfile::swap_full())
         && super::swap::swap_state::try_free_swap(page);
+    if write && freed && FRAME_ALLOCATOR.refcount(page) > 1 {
+        drain_for_reuse(page);
+    }
     let exclusive = write && freed && FRAME_ALLOCATOR.refcount(page) == 1;
     // A PROT_NONE VMA (swapoff's unuse_pte skips the access check) gets
     // a protnone entry from mk_pte, not a readable one
@@ -684,6 +689,9 @@ fn wp_locked(
     let old = paging::pte_addr(pte);
     if !area.shared && FRAME_ALLOCATOR.refcount(old) > 1 {
         reuse_swap_page(old);
+        if FRAME_ALLOCATOR.refcount(old) > 1 {
+            drain_for_reuse(old);
+        }
     }
     // The mapping's own page, pinned or not, is reused in place (Linux
     // wp_can_reuse_anon_folio, PageAnonExclusive)
@@ -727,6 +735,22 @@ fn reuse_swap_page(phys: u64) {
     if cached && super::page::trylock_page(phys) {
         super::swap::swap_state::try_free_swap(phys);
         super::page::unlock_page(phys);
+    }
+}
+
+/// If `phys` is not yet on the LRU, it may still sit in a per-CPU add batch
+/// (holding an extra reference that defeats `refcount == 1` exclusivity
+/// checks). Drain the local batch first, then all batches if needed.
+/// Safe under PTE lock (`PTE lock -> batch lock | lru_lock`).
+fn drain_for_reuse(phys: u64) {
+    if super::page::phys_to_page(phys).is_some_and(|p| p.is_on_lru()) {
+        return;
+    }
+    super::swap::lru::lru_add_drain_local();
+    if FRAME_ALLOCATOR.refcount(phys) > 1
+        && !super::page::phys_to_page(phys).is_some_and(|p| p.is_on_lru())
+    {
+        super::swap::lru::lru_add_drain_all();
     }
 }
 
