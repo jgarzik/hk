@@ -63,9 +63,36 @@ fn days_in_month(year: i64, month0: usize) -> i64 {
     DAYS[month0] + i64::from(month0 == 1 && is_leap(year))
 }
 
+/// O(1) Gregorian days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
+/// `month` is 1..=12 and `day` is 1..=31.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }; // [0, 11]
+    let doy = (153 * m_adj + 2) / 5 + day - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// O(1) inverse of [`days_from_civil`]: returns `(year, month0 0..=11, day 1..=31)`.
+fn civil_from_days(days: i64) -> (i64, usize, i64) {
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + i64::from(m <= 2);
+    (year, (m - 1) as usize, d)
+}
+
 /// Convert Unix epoch seconds to [`RtcTime`] (Linux `rtc_time64_to_tm`).
 pub fn unix_to_rtc_time(secs: i64) -> RtcTime {
-    let mut days = secs.div_euclid(86_400);
+    let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let tm_hour = (rem / 3600) as i32;
     let tm_min = ((rem % 3600) / 60) as i32;
@@ -73,40 +100,14 @@ pub fn unix_to_rtc_time(secs: i64) -> RtcTime {
     // 1970-01-01 was a Thursday (4)
     let tm_wday = (days + 4).rem_euclid(7) as i32;
 
-    let mut year = 1970i64;
-    if days >= 0 {
-        loop {
-            let yd = if is_leap(year) { 366 } else { 365 };
-            if days < yd {
-                break;
-            }
-            days -= yd;
-            year += 1;
-        }
-    } else {
-        while days < 0 {
-            year -= 1;
-            let yd = if is_leap(year) { 366 } else { 365 };
-            days += yd;
-        }
-    }
-
-    let tm_yday = days as i32;
-    let mut month0 = 0usize;
-    while month0 < 12 {
-        let md = days_in_month(year, month0);
-        if days < md {
-            break;
-        }
-        days -= md;
-        month0 += 1;
-    }
+    let (year, month0, day) = civil_from_days(days);
+    let tm_yday = (days - days_from_civil(year, 1, 1)) as i32;
 
     RtcTime {
         tm_sec,
         tm_min,
         tm_hour,
-        tm_mday: (days + 1) as i32,
+        tm_mday: day as i32,
         tm_mon: month0 as i32,
         tm_year: (year - 1900) as i32,
         tm_wday,
@@ -115,11 +116,11 @@ pub fn unix_to_rtc_time(secs: i64) -> RtcTime {
     }
 }
 
-/// Validate [`RtcTime`] and convert to Unix epoch seconds (Linux
+/// Validate [`RtcTime`] and convert to Unix epoch seconds in O(1) (Linux
 /// `rtc_valid_tm` + `rtc_tm_to_time64`).
 pub fn rtc_time_to_unix(tm: &RtcTime) -> Result<i64, KernelError> {
     let year = i64::from(tm.tm_year) + 1900;
-    if year < 1970 || !(0..=11).contains(&tm.tm_mon) {
+    if !(1970..=9999).contains(&year) || !(0..=11).contains(&tm.tm_mon) {
         return Err(KernelError::InvalidArgument);
     }
     let md = days_in_month(year, tm.tm_mon as usize);
@@ -131,18 +132,14 @@ pub fn rtc_time_to_unix(tm: &RtcTime) -> Result<i64, KernelError> {
         return Err(KernelError::InvalidArgument);
     }
 
-    let mut days = 0i64;
-    for y in 1970..year {
-        days += if is_leap(y) { 366 } else { 365 };
-    }
-    for m in 0..(tm.tm_mon as usize) {
-        days += days_in_month(year, m);
-    }
-    days += i64::from(tm.tm_mday) - 1;
-    Ok(days * 86_400
-        + i64::from(tm.tm_hour) * 3600
-        + i64::from(tm.tm_min) * 60
-        + i64::from(tm.tm_sec))
+    let days = days_from_civil(year, i64::from(tm.tm_mon) + 1, i64::from(tm.tm_mday));
+    let secs = days
+        .checked_mul(86_400)
+        .and_then(|s| s.checked_add(i64::from(tm.tm_hour) * 3600))
+        .and_then(|s| s.checked_add(i64::from(tm.tm_min) * 60))
+        .and_then(|s| s.checked_add(i64::from(tm.tm_sec)))
+        .ok_or(KernelError::InvalidArgument)?;
+    Ok(secs)
 }
 
 /// Hardware operations implemented by an RTC driver (e.g. PL031, CMOS RTC).
@@ -328,13 +325,13 @@ pub fn rtc_device_register(
         dev_name: dev_name.clone(),
         ops: ops.clone(),
     })?;
-    register_chardev(devt, cdev)?;
-
     let data = try_arc(RtcData {
         id,
         display_name,
         ops,
     })?;
+    register_chardev(devt, cdev)?;
+
     let cls_dev = match device_create(DeviceInfo {
         name: dev_name,
         parent: Some(parent),
@@ -395,5 +392,20 @@ mod tests {
         let mut bad = tm;
         bad.tm_year = 125;
         assert!(rtc_time_to_unix(&bad).is_err());
+
+        // Extreme tm_year rejected in O(1) without overflow or hang
+        let mut huge = tm;
+        huge.tm_year = i32::MAX;
+        assert!(rtc_time_to_unix(&huge).is_err());
+
+        // Century / leap-year / max-year round-trips
+        for &ts in &[
+            951_782_400i64,     // 2000-02-29 00:00:00 UTC (divisible by 400: leap)
+            4_107_542_400i64,   // 2100-03-01 00:00:00 UTC (2100 is not leap)
+            253_402_300_799i64, // 9999-12-31 23:59:59 UTC
+        ] {
+            let t = unix_to_rtc_time(ts);
+            assert_eq!(rtc_time_to_unix(&t).unwrap(), ts);
+        }
     }
 }

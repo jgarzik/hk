@@ -42,8 +42,8 @@ use super::context::SlotTopology;
 use super::driver::{UsbDeviceId, UsbIds};
 use super::hcd::{Hcd, USB_HUB_WQ};
 use super::message::{USB_CTRL_GET_TIMEOUT, USB_CTRL_SET_TIMEOUT, usb_control_msg};
-use super::urb::{Pipe, Urb, usb_kill_urb, usb_submit_urb};
-use super::usbcore::{USB_BUS, UsbDevNode, usb_intf, usb_new_child_device};
+use super::urb::{Pipe, Urb, usb_poison_urb, usb_submit_urb};
+use super::usbcore::{USB_BUS, UsbDevNode, usb_disconnect_device, usb_intf, usb_new_child_device};
 use super::{EndpointType, SetupPacket, UsbDevice, UsbError, UsbSpeed, class, descriptor_type};
 
 // ============================================================================
@@ -163,9 +163,9 @@ struct UsbHub {
     /// Number of downstream ports (`1..=31`)
     num_ports: u8,
     /// Port devices (`ports[port - 1]`)
-    ports: Vec<Arc<Device>>,
+    ports: spin::Once<Vec<Arc<Device>>>,
     /// Per-port state data (`port_data[port - 1]`)
-    port_data: Vec<Arc<UsbPortData>>,
+    port_data: spin::Once<Vec<Arc<UsbPortData>>>,
     /// Set once by `hub_remove` before stopping hotplug notifications
     disconnecting: AtomicBool,
     /// Serializes port scans, `hub_event`, and `hub_remove` child teardown
@@ -391,14 +391,14 @@ impl UsbHub {
         let Some(child) = state.children.get_mut(idx).and_then(Option::take) else {
             return;
         };
-        if let Some(pd) = self.port_data.get(idx) {
+        if let Some(pd) = self.port_data.get().and_then(|v| v.get(idx)) {
             pd.connected.store(0, Ordering::Release);
         }
-        if let Some(pdev) = self.ports.get(idx) {
+        if let Some(pdev) = self.ports.get().and_then(|v| v.get(idx)) {
             pdev.kobj().remove_child(b"device");
         }
         child.dev.kobj().remove_child(b"port");
-        child.dev.del();
+        usb_disconnect_device(&child.dev);
         self.hcd.free_device(child.slot_id);
     }
 
@@ -477,11 +477,11 @@ impl UsbHub {
             }
         };
 
-        if let Some(pdev) = self.ports.get(idx) {
+        if let Some(pdev) = self.ports.get().and_then(|v| v.get(idx)) {
             let _ = pdev.kobj().create_link(b"device", child_dev.kobj());
             let _ = child_dev.kobj().create_link(b"port", pdev.kobj());
         }
-        if let Some(pd) = self.port_data.get(idx) {
+        if let Some(pd) = self.port_data.get().and_then(|v| v.get(idx)) {
             pd.connected.store(1, Ordering::Release);
         }
         if let Some(slot) = state.children.get_mut(idx) {
@@ -561,7 +561,7 @@ impl UsbHub {
         if self.is_root {
             self.hcd.unregister_rh_notify(self.super_speed);
         } else if let Some(urb) = self.int_urb.get() {
-            usb_kill_urb(urb);
+            usb_poison_urb(urb);
         }
 
         let children: Vec<(usize, HubChild)> = {
@@ -574,19 +574,21 @@ impl UsbHub {
         };
 
         for (idx, child) in children.into_iter().rev() {
-            if let Some(pd) = self.port_data.get(idx) {
+            if let Some(pd) = self.port_data.get().and_then(|v| v.get(idx)) {
                 pd.connected.store(0, Ordering::Release);
             }
-            if let Some(pdev) = self.ports.get(idx) {
+            if let Some(pdev) = self.ports.get().and_then(|v| v.get(idx)) {
                 pdev.kobj().remove_child(b"device");
             }
             child.dev.kobj().remove_child(b"port");
-            child.dev.del();
+            usb_disconnect_device(&child.dev);
             self.hcd.free_device(child.slot_id);
         }
 
-        for pdev in self.ports.iter().rev() {
-            pdev.del();
+        if let Some(ports) = self.ports.get() {
+            for pdev in ports.iter().rev() {
+                pdev.del();
+            }
         }
     }
 }
@@ -673,15 +675,69 @@ fn hub_probe(intf_dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
         if is_root { "root hub" } else { "external hub" }
     );
 
-    // Create port devices `<hub>-port1..N` under the hub interface
+    // Pre-allocate all hub state before creating sysfs port devices so OOM
+    // leaves nothing behind in sysfs.
+    let mut children = Vec::new();
+    children
+        .try_reserve_exact(usize::from(num_ports))
+        .map_err(|_| KernelError::OutOfMemory)?;
+    children.resize_with(usize::from(num_ports), || None);
+
     let hub_name = hub_dev.name();
-    let mut ports = Vec::new();
-    let mut port_data = Vec::new();
+    let hub = try_arc(UsbHub {
+        hcd: hcd.clone(),
+        hub_dev,
+        hub_node: hub_node.clone(),
+        is_root,
+        super_speed,
+        num_ports,
+        ports: spin::Once::new(),
+        port_data: spin::Once::new(),
+        disconnecting: AtomicBool::new(false),
+        state: Mutex::new(HubState { children }),
+        work: spin::Once::new(),
+        int_urb: spin::Once::new(),
+    })?;
+
+    let weak: Weak<UsbHub> = Arc::downgrade(&hub);
+    let work = try_arc(IrqSpinlock::new(Work::new(move || {
+        if let Some(h) = weak.upgrade() {
+            h.handle_event();
+        }
+    })))?;
+    hub.work.call_once(|| work.clone());
+
+    let rh_notify: Option<Arc<dyn Fn() + Send + Sync>> = if is_root {
+        let w = work.clone();
+        Some(try_arc(move || {
+            USB_HUB_WQ.queue_work(w.clone());
+        })?)
+    } else {
+        None
+    };
+
+    // Create port devices `<hub>-port1..N` under the hub interface
+    let mut ports: Vec<Arc<Device>> = Vec::new();
+    let mut port_data: Vec<Arc<UsbPortData>> = Vec::new();
+    ports
+        .try_reserve_exact(usize::from(num_ports))
+        .map_err(|_| KernelError::OutOfMemory)?;
+    port_data
+        .try_reserve_exact(usize::from(num_ports))
+        .map_err(|_| KernelError::OutOfMemory)?;
     for port in 1..=num_ports {
         let pname = format!("{hub_name}-port{port}");
-        let pd = try_arc(UsbPortData {
+        let pd = match try_arc(UsbPortData {
             connected: AtomicU8::new(0),
-        })?;
+        }) {
+            Ok(pd) => pd,
+            Err(e) => {
+                for p in ports.into_iter().rev() {
+                    p.del();
+                }
+                return Err(e);
+            }
+        };
         match device_create(DeviceInfo {
             name: pname,
             parent: Some(intf_dev),
@@ -702,44 +758,11 @@ fn hub_probe(intf_dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
             }
         }
     }
+    hub.ports.call_once(|| ports);
+    hub.port_data.call_once(|| port_data);
 
-    let mut children = Vec::new();
-    children
-        .try_reserve_exact(usize::from(num_ports))
-        .map_err(|_| KernelError::OutOfMemory)?;
-    children.resize_with(usize::from(num_ports), || None);
-
-    let hub = try_arc(UsbHub {
-        hcd: hcd.clone(),
-        hub_dev,
-        hub_node: hub_node.clone(),
-        is_root,
-        super_speed,
-        num_ports,
-        ports,
-        port_data,
-        disconnecting: AtomicBool::new(false),
-        state: Mutex::new(HubState { children }),
-        work: spin::Once::new(),
-        int_urb: spin::Once::new(),
-    })?;
-
-    let weak: Weak<UsbHub> = Arc::downgrade(&hub);
-    let work = try_arc(IrqSpinlock::new(Work::new(move || {
-        if let Some(h) = weak.upgrade() {
-            h.handle_event();
-        }
-    })))?;
-    hub.work.call_once(|| work.clone());
-
-    if is_root {
-        let w = work.clone();
-        hcd.register_rh_notify(
-            super_speed,
-            try_arc(move || {
-                USB_HUB_WQ.queue_work(w.clone());
-            })?,
-        );
+    if let Some(notify) = rh_notify {
+        hcd.register_rh_notify(super_speed, notify);
     }
 
     // Enumerate everything already connected at probe time

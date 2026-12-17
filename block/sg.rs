@@ -321,7 +321,12 @@ fn do_sg_io(sdev: &ScsiDevice, arg: u64) -> Result<i64, KernelError> {
     hdr.sb_len_wr = sb_len_wr;
     hdr.host_status = comp.host_status;
     hdr.driver_status = if comp.sense.len > 0 { DRIVER_SENSE } else { 0 };
-    hdr.resid = (dxfer_len as i32).saturating_sub(transferred as i32);
+    let effective_len = if direction == DataDirection::None {
+        0
+    } else {
+        dxfer_len
+    };
+    hdr.resid = (effective_len as i32).saturating_sub(transferred as i32);
     hdr.duration = elapsed_ms;
     hdr.info = if hdr.status != 0 || hdr.host_status != 0 || hdr.driver_status != 0 {
         SG_INFO_CHECK
@@ -477,7 +482,7 @@ impl SgFactory for SgDriverFactory {
         let parent = sdev.gendev();
         let cls_dev = match device_create(DeviceInfo {
             name,
-            parent,
+            parent: parent.as_ref(),
             class: Some(&SCSI_GENERIC_CLASS),
             devt: Some(devt),
             data: Some(sdev.clone()),
@@ -490,16 +495,26 @@ impl SgFactory for SgDriverFactory {
             }
         };
 
-        if let Some(gd) = parent {
+        if let Some(gd) = parent.as_ref() {
             let _ = gd.kobj().create_link(b"generic", cls_dev.kobj());
         }
 
-        Ok(try_arc(SgDevice {
+        match try_arc(SgDevice {
             _index: index,
             devt,
-            cls_dev,
+            cls_dev: cls_dev.clone(),
             sdev: sdev.clone(),
-        })?)
+        }) {
+            Ok(sg) => Ok(sg),
+            Err(e) => {
+                if let Some(gd) = parent.as_ref() {
+                    gd.kobj().remove_child(b"generic");
+                }
+                cls_dev.del();
+                unregister_chardev(devt);
+                Err(e)
+            }
+        }
     }
 }
 

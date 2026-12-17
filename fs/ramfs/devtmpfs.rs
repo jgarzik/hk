@@ -101,21 +101,28 @@ fn ensure_parent_dir<'a>(
 /// needed (Linux `device_add` -> `devtmpfs_create_node`).
 pub fn device_add(name: &str, dev: DevId, blk: bool, mode: u16) {
     let Some(root) = root() else { return };
-    let Ok((parent, leaf)) = ensure_parent_dir(&root, name) else {
+    for _ in 0..4 {
+        let Ok((parent, leaf)) = ensure_parent_dir(&root, name) else {
+            return;
+        };
+        let Some(dir) = parent.get_inode() else {
+            return;
+        };
+        let lock = dir.lock();
+        if dir.is_dead() {
+            drop(lock);
+            continue;
+        }
+        let r = if blk {
+            super::ramfs_create_blkdev(&parent, leaf, dev, mode)
+        } else {
+            super::ramfs_create_chrdev(&parent, leaf, dev, mode)
+        };
+        drop(lock);
+        if let Err(e) = r {
+            crate::printkln!("devtmpfs: {}: {:?}", name, e);
+        }
         return;
-    };
-    let Some(dir) = parent.get_inode() else {
-        return;
-    };
-    let lock = dir.lock();
-    let r = if blk {
-        super::ramfs_create_blkdev(&parent, leaf, dev, mode)
-    } else {
-        super::ramfs_create_chrdev(&parent, leaf, dev, mode)
-    };
-    drop(lock);
-    if let Err(e) = r {
-        crate::printkln!("devtmpfs: {}: {:?}", name, e);
     }
 }
 
@@ -151,16 +158,29 @@ pub fn device_del(name: &str) {
             cur.remove_child(leaf);
         }
     }
-    // Prune empty intermediate directories (e.g. /dev/bus/usb/001)
+    // Prune empty intermediate directories (e.g. /dev/bus/usb/001), taking the
+    // child inode lock under the parent lock and respecting mountpoints / S_DEAD
+    // (Linux `vfs_rmdir`).
     for (parent, seg) in chain.into_iter().rev() {
         let Some(pdir) = parent.get_inode() else {
             break;
         };
-        let _lock = pdir.lock();
+        let _plock = pdir.lock();
         let Ok(child) = crate::fs::lookup_one(&parent, seg, none) else {
             break;
         };
+        let Some(cdir) = child.get_inode() else {
+            break;
+        };
+        let _clock = cdir.lock();
+        if crate::fs::mount::is_local_mountpoint(&child) {
+            break;
+        }
         if pdir.i_op().rmdir(&pdir, seg, &child).is_ok() {
+            crate::fs::dentry::d_drop_tree(&child);
+            cdir.set_dead();
+            child.dont_mount();
+            crate::fs::mount::detach_mounts(&child);
             parent.remove_child(seg);
         } else {
             break;

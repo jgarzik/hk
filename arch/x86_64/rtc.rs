@@ -198,9 +198,10 @@ impl crate::base::Bound for CmosRtcBound {
 fn rtc_cmos_probe(
     dev: &alloc::sync::Arc<crate::base::Device>,
 ) -> Result<alloc::boxed::Box<dyn crate::base::Bound>, crate::util::error::KernelError> {
+    let slot = crate::util::kalloc::try_box(core::mem::MaybeUninit::<CmosRtcBound>::uninit())?;
     let ops = crate::util::kalloc::try_arc(CmosRtcOps)?;
     let rtc = crate::hw::rtc::rtc_device_register(dev, "rtc_cmos", ops)?;
-    Ok(crate::util::kalloc::try_box(CmosRtcBound { rtc })?)
+    Ok(alloc::boxed::Box::write(slot, CmosRtcBound { rtc }))
 }
 
 #[cfg(test)]

@@ -205,6 +205,11 @@ impl UsbDevNode {
             .map(|(_, d)| d.clone())
     }
 
+    pub(super) fn has_bound_interface(&self) -> bool {
+        let intfs = self.intfs.lock().clone();
+        intfs.iter().any(|(_, d)| d.driver().is_some())
+    }
+
     pub(super) fn add_open_file(&self, ps: &Arc<UsbDevState>) {
         let mut files = self.open_files.lock();
         files.retain(|w| w.strong_count() > 0);
@@ -612,10 +617,19 @@ pub fn usb_register_root_hub(
     Ok(UsbRootHub { _busnum: num, root })
 }
 
+/// Unregister a `usb_device` and tear down its `/dev/bus/usb/BBB/DDD` chardev
+/// (Linux `usb_disconnect`).
+pub(super) fn usb_disconnect_device(dev: &Arc<Device>) {
+    if let Some(node) = dev.data_arc::<UsbDevNode>() {
+        devio::unregister_usb_chardev(&node);
+    }
+    dev.del();
+}
+
 /// Unregister a root hub and recursively disconnect every downstream device
 /// (Linux `usb_remove_hcd` -> `usb_disconnect`).
 pub fn usb_unregister_root_hub(rh: &UsbRootHub) {
-    rh.root.del();
+    usb_disconnect_device(&rh.root);
 }
 
 /// Each interface's current setting: alternate setting 0, else its
@@ -644,7 +658,6 @@ impl Bound for UsbGeneric {
     }
 
     fn remove(&self) {
-        devio::unregister_usb_chardev(&self.node);
         self.node.intfs.lock().clear();
         for f in self.intfs.iter().rev() {
             f.del();

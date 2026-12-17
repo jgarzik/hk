@@ -32,7 +32,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
@@ -46,6 +46,7 @@ use crate::fs::chardev::{
 use crate::fs::file::{FileOps, RwFlags, generic_llseek};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::{POLLERR, POLLHUP, POLLOUT, POLLWRNORM, PollTable};
+use crate::sync::spin::Mutex as SpinMutex;
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, Mutex, RwSem};
 use crate::uaccess::{
@@ -58,7 +59,7 @@ use crate::util::list::{ArcList, Link};
 
 use super::driver::UsbIds;
 use super::message::{clear_halt, usb_bulk_msg_len, usb_control_msg};
-use super::urb::{Pipe, Urb, usb_kill_urb, usb_submit_urb, usb_unlink_urb};
+use super::urb::{Pipe, Urb, usb_kill_urb, usb_poison_urb, usb_submit_urb, usb_unlink_urb};
 use super::usbcore::{USB_BUS, UsbDevNode};
 use super::{SetupPacket, UsbError, UsbSpeed, descriptor_type};
 
@@ -259,16 +260,54 @@ pub static USBFS_DRIVER: Driver = Driver::new(
     usbfs_intf_probe,
 );
 
-struct BoundUsbfs;
+struct BoundUsbfs {
+    /// Owning open fd and claimed interface number; cleared on remove so
+    /// `USBDEVFS_DISCONNECT` or device unplug clears `ps.ifclaimed` and no fd
+    /// can ever release another fd's claim.
+    owner: SpinMutex<Option<(Weak<UsbDevState>, u8)>>,
+}
 
 impl Bound for BoundUsbfs {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn remove(&self) {
+        let prev = self.owner.lock().take();
+        if let Some((weak, ifno)) = prev
+            && ifno < 64
+            && let Some(ps) = weak.upgrade()
+        {
+            *ps.ifclaimed.lock() &= !(1u64 << ifno);
+        }
+    }
 }
 
 fn usbfs_intf_probe(_dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
-    Ok(try_box(BoundUsbfs)?)
+    Ok(try_box(BoundUsbfs {
+        owner: SpinMutex::new(None),
+    })?)
+}
+
+fn is_usbfs_owned_by(idev: &Arc<Device>, ps: &Arc<UsbDevState>) -> bool {
+    let Some(bound) = idev.drvdata() else {
+        return false;
+    };
+    let Some(u) = bound.as_any().downcast_ref::<BoundUsbfs>() else {
+        return false;
+    };
+    let g = u.owner.lock();
+    g.as_ref()
+        .and_then(|(w, _)| w.upgrade())
+        .is_some_and(|owner| Arc::ptr_eq(&owner, ps))
+}
+
+fn set_usbfs_owner(idev: &Arc<Device>, ps: &Arc<UsbDevState>, ifno: u8) {
+    if let Some(bound) = idev.drvdata()
+        && let Some(u) = bound.as_any().downcast_ref::<BoundUsbfs>()
+    {
+        *u.owner.lock() = Some((Arc::downgrade(ps), ifno));
+    }
 }
 
 // ============================================================================
@@ -341,6 +380,7 @@ crate::adapter!(AsyncLink, AsyncUrb, link);
 struct AsyncState {
     pending: ArcList<AsyncLink>,
     completed: ArcList<AsyncLink>,
+    disconnected: bool,
 }
 
 /// Per-open state of `/dev/bus/usb/BBB/DDD` (Linux `struct usb_dev_state`).
@@ -357,18 +397,13 @@ impl UsbDevState {
         self.node.is_disconnected()
     }
 
-    /// Called on device disconnect: cancel all pending URBs and wake sleepers.
+    /// Called on device disconnect: mark disconnected under `async_state`,
+    /// poison/cancel all pending URBs (blocking any concurrent submit), and
+    /// wake sleepers.
     pub(super) fn notify_disconnect(&self) {
+        self.async_state.lock().disconnected = true;
         let mut to_cancel: Vec<Arc<Urb>> = Vec::new();
-        {
-            let st = self.async_state.lock();
-            // Walk pending list without allocating under lock? Use count check
-            // or pop all pending into a temporary loop — since we only unlink
-            // (completion callback removes from `pending` and pushes to
-            // `completed`), snapshot pointers via a bounded stack array.
-            let _ = st;
-        }
-        // Unlink pending URBs cleanly one pass at a time without holding lock
+        // Poison pending URBs cleanly one pass at a time without holding lock
         loop {
             let next_urb = {
                 let st = self.async_state.lock();
@@ -382,7 +417,7 @@ impl UsbDevState {
             let Some(u) = next_urb else {
                 break;
             };
-            let _ = usb_unlink_urb(&u);
+            usb_poison_urb(&u);
             to_cancel.push(u);
         }
         self.wait.wake_all();
@@ -405,7 +440,7 @@ impl UsbDevState {
         self.wait.wake_all();
     }
 
-    fn release_all_interfaces(&self) {
+    fn release_all_interfaces(self: &Arc<Self>) {
         let mask = {
             let mut c = self.ifclaimed.lock();
             core::mem::replace(&mut *c, 0)
@@ -416,16 +451,14 @@ impl UsbDevState {
         for ifno in 0..64u32 {
             if mask & (1u64 << ifno) != 0
                 && let Some(idev) = self.node.find_interface(ifno as u8)
-                && idev
-                    .driver()
-                    .is_some_and(|d| core::ptr::eq(d, &raw const USBFS_DRIVER))
+                && is_usbfs_owned_by(&idev, self)
             {
                 device_release_driver(&idev);
             }
         }
     }
 
-    fn cleanup_on_close(&self) {
+    fn cleanup_on_close(self: &Arc<Self>) {
         // Kill every still-pending URB (waits for its giveback completion)
         loop {
             let next = {
@@ -496,7 +529,25 @@ fn proc_control(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
     Ok(n as i64)
 }
 
-fn proc_bulk(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
+/// Locate the interface owning non-zero endpoint `ep` and claim it for `ps`
+/// (matching Linux `findintfep` + `checkintf`). Rejects EP0 (`EINVAL`) and
+/// interfaces owned by another driver/fd (`EBUSY`).
+fn claim_ep_interface(ps: &Arc<UsbDevState>, ep: u8) -> Result<(), KernelError> {
+    if (ep & 0x0f) == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let ifno = ps
+        .node
+        .dev
+        .interfaces
+        .iter()
+        .find(|f| f.endpoints.iter().any(|e| e.address == ep))
+        .map(|f| u32::from(f.number))
+        .ok_or(KernelError::NotFound)?;
+    claim_interface_num(ps, ifno)
+}
+
+fn proc_bulk(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
     if ps.is_disconnected() || ps.node.dev.slot_id == 0 {
         return Err(KernelError::NoDevice);
     }
@@ -506,6 +557,7 @@ fn proc_bulk(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
         return Err(KernelError::InvalidArgument);
     }
     let ep = bulk.ep as u8;
+    claim_ep_interface(ps, ep)?;
     let is_in = (ep & 0x80) != 0;
     let pipe = if is_in {
         Pipe::bulk_in(ep)
@@ -536,12 +588,13 @@ fn proc_bulk(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
     Ok(n as i64)
 }
 
-fn proc_clear_halt(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
+fn proc_clear_halt(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
     if ps.is_disconnected() || ps.node.dev.slot_id == 0 {
         return Err(KernelError::NoDevice);
     }
     ioctl_write::<u32>(arg, |ep| {
         let ep = ep as u8;
+        claim_ep_interface(ps, ep)?;
         let pipe = if (ep & 0x80) != 0 {
             Pipe::bulk_in(ep)
         } else {
@@ -551,23 +604,26 @@ fn proc_clear_halt(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
     })
 }
 
-fn proc_resetep(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
+fn proc_resetep(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
     if ps.is_disconnected() || ps.node.dev.slot_id == 0 {
         return Err(KernelError::NoDevice);
     }
     ioctl_write::<u32>(arg, |ep| {
+        let ep = ep as u8;
+        claim_ep_interface(ps, ep)?;
         if let Some(hcd) = ps.node.dev.bus.get() {
-            hcd.endpoint_reset(&ps.node.dev, ep as u8);
+            hcd.endpoint_reset(&ps.node.dev, ep);
         }
         Ok(())
     })
 }
 
-fn proc_setinterface(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
+fn proc_setinterface(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
     if ps.is_disconnected() || ps.node.dev.slot_id == 0 {
         return Err(KernelError::NoDevice);
     }
     let si: UsbdevfsSetInterface = copy_val_from_user(arg)?;
+    claim_interface_num(ps, si.interface)?;
     let alt = ps
         .node
         .dev
@@ -597,8 +653,13 @@ fn proc_setconfiguration(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError>
         return Err(KernelError::NoDevice);
     }
     ioctl_write::<u32>(arg, |cfg| {
-        if cfg > 255 {
+        if cfg > 255 || (cfg != 0 && cfg != u32::from(ps.node.dev.config.value)) {
             return Err(KernelError::InvalidArgument);
+        }
+        // Refuse configuration changes while any interface is bound to a driver
+        // (Linux `proc_setconfig`: returns `-EBUSY`).
+        if ps.node.has_bound_interface() {
+            return Err(KernelError::Busy);
         }
         let hcd = ps.node.dev.bus.get().ok_or(KernelError::NoDevice)?;
         hcd.set_configuration(&ps.node.dev, cfg as u8, &ps.node.dev.interfaces)
@@ -611,6 +672,9 @@ fn proc_getdriver(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
         return Err(KernelError::NoDevice);
     }
     let mut gd: UsbdevfsGetDriver = copy_val_from_user(arg)?;
+    if gd.interface > u32::from(u8::MAX) {
+        return Err(KernelError::NoData);
+    }
     let idev = ps
         .node
         .find_interface(gd.interface as u8)
@@ -624,7 +688,7 @@ fn proc_getdriver(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
     Ok(0)
 }
 
-fn claim_interface_num(ps: &UsbDevState, ifno: u32) -> Result<(), KernelError> {
+fn claim_interface_num(ps: &Arc<UsbDevState>, ifno: u32) -> Result<(), KernelError> {
     if ifno >= 64 {
         return Err(KernelError::InvalidArgument);
     }
@@ -632,25 +696,26 @@ fn claim_interface_num(ps: &UsbDevState, ifno: u32) -> Result<(), KernelError> {
         .node
         .find_interface(ifno as u8)
         .ok_or(KernelError::NotFound)?;
-    if *ps.ifclaimed.lock() & (1u64 << ifno) != 0 {
+    if (*ps.ifclaimed.lock() & (1u64 << ifno)) != 0 && is_usbfs_owned_by(&idev, ps) {
         return Ok(());
     }
     if idev.driver().is_some() {
         return Err(KernelError::Busy);
     }
     driver_probe_device(&USBFS_DRIVER, &idev)?;
+    set_usbfs_owner(&idev, ps, ifno as u8);
     *ps.ifclaimed.lock() |= 1u64 << ifno;
     Ok(())
 }
 
-fn proc_claiminterface(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
+fn proc_claiminterface(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
     if ps.is_disconnected() {
         return Err(KernelError::NoDevice);
     }
     ioctl_write::<u32>(arg, |ifno| claim_interface_num(ps, ifno))
 }
 
-fn proc_releaseinterface(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
+fn proc_releaseinterface(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
     if ps.is_disconnected() {
         return Err(KernelError::NoDevice);
     }
@@ -667,9 +732,7 @@ fn proc_releaseinterface(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError>
             *c &= !bit;
         }
         if let Some(idev) = ps.node.find_interface(ifno as u8)
-            && idev
-                .driver()
-                .is_some_and(|d| core::ptr::eq(d, &raw const USBFS_DRIVER))
+            && is_usbfs_owned_by(&idev, ps)
         {
             device_release_driver(&idev);
         }
@@ -677,11 +740,14 @@ fn proc_releaseinterface(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError>
     })
 }
 
-fn proc_disconnect_claim(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError> {
+fn proc_disconnect_claim(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
     if ps.is_disconnected() {
         return Err(KernelError::NoDevice);
     }
     let dc: UsbdevfsDisconnectClaim = copy_val_from_user(arg)?;
+    if dc.interface >= 64 {
+        return Err(KernelError::InvalidArgument);
+    }
     let idev = ps
         .node
         .find_interface(dc.interface as u8)
@@ -694,7 +760,8 @@ fn proc_disconnect_claim(ps: &UsbDevState, arg: u64) -> Result<i64, KernelError>
     let req_name = core::str::from_utf8(&dc.driver[..end]).unwrap_or("");
     if let Some(drv) = idev.driver() {
         if core::ptr::eq(drv, &raw const USBFS_DRIVER) {
-            if *ps.ifclaimed.lock() & (1u64 << dc.interface) != 0 {
+            if (*ps.ifclaimed.lock() & (1u64 << dc.interface)) != 0 && is_usbfs_owned_by(&idev, ps)
+            {
                 return Ok(0);
             }
             return Err(KernelError::Busy);
@@ -755,7 +822,7 @@ fn proc_submiturb(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
 
     match uurb.urb_type {
         USBDEVFS_URB_TYPE_CONTROL => {
-            if blen < 8 {
+            if (uurb.endpoint & 0x0f) != 0 || blen < 8 {
                 return Err(KernelError::InvalidArgument);
             }
             if uurb.buffer == 0 {
@@ -770,7 +837,10 @@ fn proc_submiturb(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
                 index: u16::from_le_bytes([raw_setup[4], raw_setup[5]]),
                 length: u16::from_le_bytes([raw_setup[6], raw_setup[7]]),
             };
-            let data_len = (blen - 8).min(usize::from(setup.length));
+            if blen - 8 < usize::from(setup.length) {
+                return Err(KernelError::InvalidArgument);
+            }
+            let data_len = usize::from(setup.length);
             let user_buf_ptr = uurb.buffer.checked_add(8).ok_or(KernelError::BadAddress)?;
             let is_in = setup.is_in();
 
@@ -834,7 +904,13 @@ fn proc_submiturb(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
                 .map_err(usb_err_to_kernel)?;
             drop(out_data.take());
             as_urb.urb.call_once(|| urb.clone());
-            ps.async_state.lock().pending.push_back(as_urb.clone());
+            {
+                let mut st = ps.async_state.lock();
+                if st.disconnected {
+                    return Err(KernelError::NoDevice);
+                }
+                st.pending.push_back(as_urb.clone());
+            }
             if let Err(e) = usb_submit_urb(&urb) {
                 let mut st = ps.async_state.lock();
                 if as_urb.link.is_linked() {
@@ -852,6 +928,7 @@ fn proc_submiturb(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
                 return Err(KernelError::NoDevice);
             }
             let ep = uurb.endpoint;
+            claim_ep_interface(ps, ep)?;
             let is_in = (ep & 0x80) != 0;
             let pipe = match (uurb.urb_type, is_in) {
                 (USBDEVFS_URB_TYPE_BULK, true) => Pipe::bulk_in(ep),
@@ -896,7 +973,13 @@ fn proc_submiturb(ps: &Arc<UsbDevState>, arg: u64) -> Result<i64, KernelError> {
                 .map_err(usb_err_to_kernel)?;
             drop(out_data.take());
             as_urb.urb.call_once(|| urb.clone());
-            ps.async_state.lock().pending.push_back(as_urb.clone());
+            {
+                let mut st = ps.async_state.lock();
+                if st.disconnected {
+                    return Err(KernelError::NoDevice);
+                }
+                st.pending.push_back(as_urb.clone());
+            }
             if let Err(e) = usb_submit_urb(&urb) {
                 let mut st = ps.async_state.lock();
                 if as_urb.link.is_linked() {
@@ -1012,6 +1095,7 @@ impl FileOps for UsbDevFileOps {
             async_state: IrqSpinlock::new(AsyncState {
                 pending: ArcList::new(),
                 completed: ArcList::new(),
+                disconnected: false,
             }),
             wait: WaitQueue::new(),
             ifclaimed: Mutex::new(0),

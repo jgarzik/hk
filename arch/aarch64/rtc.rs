@@ -99,6 +99,7 @@ impl Bound for Pl031Bound {
 
 fn pl031_probe(dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
     let a = adev(dev).ok_or(KernelError::NoDevice)?;
+    let slot = try_box(core::mem::MaybeUninit::<Pl031Bound>::uninit())?;
     let size = a.size.max(0x1000);
     let virt = unsafe { crate::mm::ioremap::ioremap(a.base, size) }? as usize;
     unsafe {
@@ -107,7 +108,13 @@ fn pl031_probe(dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
             ptr::write_volatile((virt + RTCCR) as *mut u32, ctrl | 1);
         }
     }
-    let ops = try_arc(Pl031Ops { virt, size })?;
+    let ops = match try_arc(Pl031Ops { virt, size }) {
+        Ok(o) => o,
+        Err(e) => {
+            unsafe { crate::mm::ioremap::iounmap(virt as *mut u8, size) };
+            return Err(e);
+        }
+    };
     let rtc = rtc_device_register(dev, "rtc-pl031", ops)?;
-    Ok(try_box(Pl031Bound { rtc })?)
+    Ok(Box::write(slot, Pl031Bound { rtc }))
 }

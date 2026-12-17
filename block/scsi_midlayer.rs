@@ -319,8 +319,8 @@ pub struct ScsiHostDev {
     state: SpinMutex<ScsiHostState>,
     host_busy: AtomicU32,
     scan: Mutex<HostScanState>,
-    shost_gendev: Once<Arc<Device>>,
-    shost_dev: Once<Arc<Device>>,
+    shost_gendev: SpinMutex<Option<Arc<Device>>>,
+    shost_dev: SpinMutex<Option<Arc<Device>>>,
 }
 
 impl ScsiHostDev {
@@ -369,8 +369,8 @@ impl ScsiHostDev {
         self.host_busy.load(Ordering::Acquire)
     }
 
-    pub fn gendev(&self) -> Option<&Arc<Device>> {
-        self.shost_gendev.get()
+    pub fn gendev(&self) -> Option<Arc<Device>> {
+        self.shost_gendev.lock().clone()
     }
 
     /// Snapshot of currently attached SCSI devices on this host.
@@ -411,8 +411,8 @@ pub fn scsi_host_alloc(
             targets: BTreeMap::new(),
             devices: BTreeMap::new(),
         }),
-        shost_gendev: Once::new(),
-        shost_dev: Once::new(),
+        shost_gendev: SpinMutex::new(None),
+        shost_dev: SpinMutex::new(None),
     })
 }
 
@@ -432,7 +432,7 @@ pub fn scsi_add_host(
         data: Some(shost.clone()),
         ..Default::default()
     })?;
-    shost.shost_gendev.call_once(|| gendev.clone());
+    *shost.shost_gendev.lock() = Some(gendev.clone());
 
     let cls_dev = match device_create(DeviceInfo {
         name,
@@ -444,11 +444,12 @@ pub fn scsi_add_host(
     }) {
         Ok(d) => d,
         Err(e) => {
+            shost.shost_gendev.lock().take();
             gendev.del();
             return Err(e);
         }
     };
-    shost.shost_dev.call_once(|| cls_dev);
+    *shost.shost_dev.lock() = Some(cls_dev);
     let _ = shost.set_state(ScsiHostState::Running);
     Ok(())
 }
@@ -474,10 +475,12 @@ pub fn scsi_remove_host(shost: &Arc<ScsiHostDev>) {
             target.dev.del();
         }
     }
-    if let Some(d) = shost.shost_dev.get() {
+    let shost_dev = shost.shost_dev.lock().take();
+    if let Some(d) = shost_dev {
         d.del();
     }
-    if let Some(d) = shost.shost_gendev.get() {
+    let shost_gendev = shost.shost_gendev.lock().take();
+    if let Some(d) = shost_gendev {
         d.del();
     }
     let _ = shost.set_state(ScsiHostState::Del);
@@ -524,8 +527,8 @@ pub struct ScsiDevice {
     iotmo_cnt: AtomicU32,
     timeout_secs: AtomicU32,
     evt_media_change: AtomicU8,
-    gendev: Once<Arc<Device>>,
-    sdev_dev: Once<Arc<Device>>,
+    gendev: SpinMutex<Option<Arc<Device>>>,
+    sdev_dev: SpinMutex<Option<Arc<Device>>>,
     sg: SpinMutex<Option<Arc<dyn SgAttachment>>>,
 }
 
@@ -548,8 +551,8 @@ impl ScsiDevice {
         )
     }
 
-    pub fn gendev(&self) -> Option<&Arc<Device>> {
-        self.gendev.get()
+    pub fn gendev(&self) -> Option<Arc<Device>> {
+        self.gendev.lock().clone()
     }
 
     pub fn state(&self) -> ScsiDeviceState {
@@ -708,10 +711,12 @@ fn teardown_sdev(sdev: &Arc<ScsiDevice>) {
     if let Some(sg) = sdev.take_sg() {
         sg.remove();
     }
-    if let Some(d) = sdev.sdev_dev.get() {
+    let sdev_dev = sdev.sdev_dev.lock().take();
+    if let Some(d) = sdev_dev {
         d.del();
     }
-    if let Some(d) = sdev.gendev.get() {
+    let gendev = sdev.gendev.lock().take();
+    if let Some(d) = gendev {
         d.del();
     }
     sdev.mark_deleted();
@@ -860,29 +865,35 @@ fn add_lun_with_inquiry(
     if scan.devices.contains_key(&(channel, id, lun)) {
         return Ok(());
     }
-    let host_gendev = shost.shost_gendev.get().ok_or(KernelError::NoDevice)?;
-    let target = match scan.targets.get(&(channel, id)) {
-        Some(t) => t.clone(),
+    let host_gendev = shost.gendev().ok_or(KernelError::NoDevice)?;
+    let (target, created_target) = match scan.targets.get(&(channel, id)) {
+        Some(t) => (t.clone(), false),
         None => {
             let tname = format!("target{}:{}:{}", shost.host_no(), channel, id);
             let tdev = device_create(DeviceInfo {
                 name: tname,
-                parent: Some(host_gendev),
+                parent: Some(&host_gendev),
                 bus: Some(&SCSI_BUS),
                 devtype: Some("scsi_target"),
                 ..Default::default()
             })?;
-            let t = try_arc(ScsiTarget {
+            let t = match try_arc(ScsiTarget {
                 channel,
                 id,
-                dev: tdev,
-            })?;
+                dev: tdev.clone(),
+            }) {
+                Ok(t) => t,
+                Err(e) => {
+                    tdev.del();
+                    return Err(e);
+                }
+            };
             scan.targets.insert((channel, id), t.clone());
-            t
+            (t, true)
         }
     };
 
-    let sdev = try_arc(ScsiDevice {
+    let sdev = match try_arc(ScsiDevice {
         host: shost.clone(),
         channel,
         id,
@@ -901,10 +912,18 @@ fn add_lun_with_inquiry(
         iotmo_cnt: AtomicU32::new(0),
         timeout_secs: AtomicU32::new(30),
         evt_media_change: AtomicU8::new(0),
-        gendev: Once::new(),
-        sdev_dev: Once::new(),
+        gendev: SpinMutex::new(None),
+        sdev_dev: SpinMutex::new(None),
         sg: SpinMutex::new(None),
-    })?;
+    }) {
+        Ok(s) => s,
+        Err(e) => {
+            if created_target && let Some(t) = scan.targets.remove(&(channel, id)) {
+                t.dev.del();
+            }
+            return Err(e);
+        }
+    };
 
     let dname = sdev.name();
     let gendev = match device_create(DeviceInfo {
@@ -918,18 +937,13 @@ fn add_lun_with_inquiry(
     }) {
         Ok(d) => d,
         Err(e) => {
-            if !scan
-                .devices
-                .keys()
-                .any(|&(c, i, _)| c == channel && i == id)
-                && let Some(t) = scan.targets.remove(&(channel, id))
-            {
+            if created_target && let Some(t) = scan.targets.remove(&(channel, id)) {
                 t.dev.del();
             }
             return Err(e);
         }
     };
-    sdev.gendev.call_once(|| gendev.clone());
+    *sdev.gendev.lock() = Some(gendev.clone());
 
     let cls_dev = match device_create(DeviceInfo {
         name: dname,
@@ -940,19 +954,15 @@ fn add_lun_with_inquiry(
     }) {
         Ok(d) => d,
         Err(e) => {
+            sdev.gendev.lock().take();
             gendev.del();
-            if !scan
-                .devices
-                .keys()
-                .any(|&(c, i, _)| c == channel && i == id)
-                && let Some(t) = scan.targets.remove(&(channel, id))
-            {
+            if created_target && let Some(t) = scan.targets.remove(&(channel, id)) {
                 t.dev.del();
             }
             return Err(e);
         }
     };
-    sdev.sdev_dev.call_once(|| cls_dev);
+    *sdev.sdev_dev.lock() = Some(cls_dev);
 
     // Attach scsi_generic (/dev/sgN) if registered
     if let Some(factory) = SG_FACTORY.get()

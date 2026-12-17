@@ -940,7 +940,10 @@ impl Xhci {
         let Some(bar) = bar else {
             return Err(UsbError::NoResources);
         };
-        let max_ports = ((bar.read32(0x04) >> 24) & 0xFF) as u8;
+        let Some(hcsparams1) = bar.try_read32(0x04) else {
+            return Err(UsbError::NoResources);
+        };
+        let max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
         let (usb2_ports, usb3_ports) = {
             struct BarMmio<'a>(&'a IoMem);
             impl Mmio for BarMmio<'_> {

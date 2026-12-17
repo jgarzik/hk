@@ -98,7 +98,7 @@ fn amba_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
 /// # Safety
 /// `base` must point to a mapped MMIO region of at least `size` (>= 0x1000) bytes.
 pub unsafe fn read_primecell_ids(base: *const u8, size: usize) -> (u32, u32) {
-    if size < 0x1000 {
+    if size < 0x1000 || !size.is_multiple_of(4) || !(base as usize).is_multiple_of(4) {
         return (0, 0);
     }
     let off = size - 0x20;
