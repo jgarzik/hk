@@ -310,7 +310,7 @@ fn own_page(e: &AtomicU64) -> Option<u64> {
     super::page::phys_to_page(phys)
         .filter(|pg| {
             (pg.is_anon() && pg.mapcount() == 1)
-                || (pg.is_swapbacked() && pg.refcount.load(Ordering::Relaxed) <= 2)
+                || (!pg.is_anon() && pg.is_swapbacked() && pg.refcount.load(Ordering::Relaxed) <= 2)
         })
         .map(|_| phys)
 }

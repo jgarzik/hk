@@ -66,8 +66,6 @@ pub(super) fn zap_leaf(leaf: Leaf) {
 /// flushed (paging-structure caches included) before anything is
 /// freed (Linux tlb_gather_mmu_fullmm).
 pub(super) fn exit_mmap(mm: &Mm) {
-    // Mark MMF_OOM_SKIP so concurrent OOM selection skips this dying mm
-    mm.set_oom_skip();
     // Out of their reverse-map chains first (Linux free_pgtables
     // unlinks each VMA): a walk holding a chain never meets the tables
     // freed below. The tables go with the mmap_lock held for writing
@@ -81,6 +79,9 @@ pub(super) fn exit_mmap(mm: &Mm) {
     tlb.free_tables(super::pgtable::detach_user(mm, &mut map));
     drop(tlb);
     mm.clear_rss_counters();
+    // Mark MMF_OOM_SKIP only AFTER user pages are freed & uncharged so
+    // `oom_kill::SelectResult::InProgress` waits for this mm to drain.
+    mm.set_oom_skip();
     drop(map);
     // VMAs go last, outside any lock: they may hold the last reference
     // to a mapped file

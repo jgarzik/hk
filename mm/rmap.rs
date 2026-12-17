@@ -205,9 +205,6 @@ pub fn folio_referenced_file(
     use crate::arch::paging;
     let mut referenced = 0usize;
     let mut locked = false;
-    if m.i_mmap.is_empty() {
-        return (0, false);
-    }
     let reclaiming = crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC);
     let Some(chain) = m.i_mmap.read_for(reclaiming) else {
         return (1, false);
@@ -245,9 +242,6 @@ pub fn folio_referenced_file(
 /// any mapping is `VM_LOCKED`, DMA-pinned, or `i_mmap` could not be trylocked.
 pub fn try_to_unmap_file(m: &crate::mm::filemap::AddressSpace, index: u64, phys: u64) -> bool {
     use crate::arch::paging;
-    if m.i_mmap.is_empty() {
-        return true;
-    }
     let reclaiming = crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC);
     let Some(chain) = m.i_mmap.read_for(reclaiming) else {
         return false;

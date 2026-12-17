@@ -2477,17 +2477,22 @@ pub struct Zone {
 - `OOM_LOCK` (`sync::Mutex<()>`, Linux `oom_lock`): serializes system-wide
   and memcg OOM victim selection and killing. Victim scoring
   (`oom_badness`) reads only lock-free atomic counters on `Mm`
-  (`rss_pages`, `swap_ents`, `pgtables`, `oom_skip`) and
+  (`rss_pages`, `swap_ents`, `oom_skip`) and
   `SignalStruct.oom_score_adj`, NEVER taking any task's `mmap_lock`.
+  `oom_kill_process` records `SignalStruct.oom_mm` (leaf spinlock,
+  thread context, under `OOM_LOCK`) so concurrent OOMs observe
+  `InProgress` until `exit_mmap()` frees user pages and sets `oom_skip`.
   Order: caller's `mmap_lock` (optional, e.g. from memcg charge in a
   fault) -> `OOM_LOCK` -> `Cgroup.children` / `Cgroup.tasks` (dropped) ->
-  `TASKLIST.read()` (dropped) -> `send_group_sig_info`.
-- `MEMCG_TABLE` (`IrqRwLock<Vec<Option<Arc<MemoryState>>>>`): maps
-  non-root memory cgroup slot IDs (`Page.memcg_id`) to `Arc<MemoryState>`.
-  Write lock is taken only in `css_alloc` (process context). Read lock
-  is taken in `uncharge_page_tag()` from `page_alloc::release` outside
-  all allocator locks (IRQ-safe, lock-free atomic decrements only, never
-  drops an `Arc` or allocates).
+  `TASKLIST.read()` (dropped) -> `SignalStruct.oom_mm` (leaf) ->
+  `send_group_sig_info`.
+- `MEMCG_TABLE` (`IrqRwLock<[Option<Arc<MemoryState>>; 512]>`): fixed
+  BSS table mapping non-root memory cgroup slot IDs (`Page.memcg_id`) to
+  `Arc<MemoryState>` without heap allocation under the lock. Write lock
+  is taken only in `css_alloc` (process context). Read lock is taken in
+  `uncharge_page_tag()` from `page_alloc::release` outside all allocator
+  locks (IRQ-safe, lock-free atomic decrements only, never drops an
+  `Arc` or allocates).
 
 #### TLB Flushing (mm/tlb.rs; arch/{x86_64,aarch64}/tlb.rs)
 

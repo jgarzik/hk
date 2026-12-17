@@ -195,9 +195,12 @@ fn do_shrink_slab(entry: &Entry, priority: usize, may_io: bool) -> usize {
 
     if remaining > 0 {
         let cap = freeable.saturating_mul(2) as i64;
-        let cur = entry.nr_deferred.load(Ordering::Relaxed);
-        let next = cur.saturating_add(remaining as i64).min(cap);
-        entry.nr_deferred.store(next, Ordering::Relaxed);
+        let add = remaining as i64;
+        let _ = entry
+            .nr_deferred
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_add(add).min(cap))
+            });
     }
 
     freed

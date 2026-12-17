@@ -90,7 +90,9 @@ fn register_memcg_slot(state: &Arc<MemoryState>) -> Result<u16, KernelError> {
             let reusable = match entry {
                 None => true,
                 Some(old) => {
-                    old.dead.load(Ordering::Acquire) && old.current.load(Ordering::Acquire) <= 0
+                    Arc::strong_count(old) == 1
+                        && old.dead.load(Ordering::Acquire)
+                        && old.current.load(Ordering::Acquire) <= 0
                 }
             };
             if reusable {
@@ -326,7 +328,7 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
     }
 
     // Slow path: over memory.max — reclaim, then memcg OOM kill
-    for _attempt in 0..32 {
+    for attempt in 0..128u32 {
         match try_charge_hierarchy(&state, bytes, kind, false) {
             Ok(()) => {
                 if let Some(pg) = crate::mm::page::phys_to_page(phys) {
@@ -355,8 +357,9 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
                 }
 
                 // Still over limit: trigger memcg OOM killer
-                over.events_oom.fetch_add(1, Ordering::Relaxed);
                 let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade) else {
+                    over.events_oom.fetch_add(1, Ordering::Relaxed);
+                    cur.set_flag(crate::task::pf::MEMCG_OOM);
                     return Err(KernelError::OutOfMemory);
                 };
                 let limit_pages = (over.max() / PAGE_BYTES).max(1);
@@ -367,8 +370,10 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
                     });
                 match res {
                     crate::mm::oom_kill::OomResult::Killed => {
+                        over.events_oom.fetch_add(1, Ordering::Relaxed);
                         over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
                         if crate::signal::fatal_signal_pending() {
+                            cur.set_flag(crate::task::pf::MEMCG_OOM);
                             return Err(KernelError::OutOfMemory);
                         }
                         // Yield so the killed sibling exits and uncharges its pages
@@ -376,17 +381,26 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
                     }
                     crate::mm::oom_kill::OomResult::InProgress => {
                         if crate::signal::fatal_signal_pending() {
+                            cur.set_flag(crate::task::pf::MEMCG_OOM);
                             return Err(KernelError::OutOfMemory);
                         }
-                        crate::task::percpu::yield_now();
+                        if attempt < 4 {
+                            crate::task::percpu::yield_now();
+                        } else {
+                            let wake = crate::task::percpu::get_ticks().saturating_add(1);
+                            crate::task::percpu::sleep_current_until(wake);
+                        }
                     }
                     crate::mm::oom_kill::OomResult::NoVictim => {
+                        over.events_oom.fetch_add(1, Ordering::Relaxed);
+                        cur.set_flag(crate::task::pf::MEMCG_OOM);
                         return Err(KernelError::OutOfMemory);
                     }
                 }
             }
         }
     }
+    cur.set_flag(crate::task::pf::MEMCG_OOM);
     Err(KernelError::OutOfMemory)
 }
 

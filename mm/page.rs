@@ -339,14 +339,20 @@ impl Page {
     // Anonymous page mapping
     // ========================================================================
 
-    /// Set this page as anonymous with the given anon_vma; the page
-    /// holds a reference on it until `clear_mapping` (a mapping set
-    /// before is released)
+    /// Set this page as anonymous with the given anon_vma; the page holds a
+    /// reference on it until `clear_mapping` / `free_prepare`. Uses CAS from 0
+    /// so an already-installed `AnonVma` is never overwritten/dropped while
+    /// concurrent `get_anon_vma()` readers load `mapping` lock-free.
     pub fn set_anon_mapping(&self, anon_vma: &Arc<AnonVma>) {
         let ptr = Arc::into_raw(anon_vma.clone()) as u64 | 1;
         self.set_flag(PG_ANON);
-        let old = self.mapping.swap(ptr, Ordering::AcqRel);
-        put_mapping(old);
+        if self
+            .mapping
+            .compare_exchange(0, ptr, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            put_mapping(ptr);
+        }
     }
 
     /// Get the anon_vma for this anonymous page

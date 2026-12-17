@@ -1967,9 +1967,13 @@ fn shrink_dcache_lru(budget: usize, may_io: bool) -> usize {
                 };
                 // SAFETY: `ptr` was linked on `DENTRY_LRU` and `dentry_kill`
                 // unlinks under `DENTRY_LRU` before freeing, so it is live.
+                // Take `try_get` BEFORE clearing `LRU_LIST` so a racing
+                // `dentry_kill` cannot bypass `DENTRY_LRU.lock()` via the
+                // fast-path `LRU_LIST == 0` check while we dereference `d`.
                 let d = unsafe { &*ptr };
+                let got = DentryRef::try_get(d);
                 d.d_lru_flags.fetch_and(!LRU_LIST, Ordering::Release);
-                if let Some(r) = DentryRef::try_get(d) {
+                if let Some(r) = got {
                     batch[n] = Some(r);
                     n += 1;
                 }

@@ -64,6 +64,8 @@ struct Area {
     pgoff: u64,
     file: Option<FileRef>,
     anon_vma: Option<Arc<AnonVma>>,
+    /// Root ancestor AnonVma for shared (COW) swap-in (Linux `anon_vma->root`)
+    anon_vma_root: Option<Arc<AnonVma>>,
     /// The driver's pages were inserted at mmap (VM_MIXEDMAP)
     mixed: bool,
 }
@@ -121,6 +123,11 @@ fn area_of(vma: &super::Vma) -> Area {
         pgoff: vma.pgoff,
         file: vma.file.clone(),
         anon_vma: vma.anon_vma.clone(),
+        anon_vma_root: vma
+            .anon_vma_ancestors
+            .first()
+            .or(vma.anon_vma.as_ref())
+            .cloned(),
         mixed: vma.flags & super::vma::VM_MIXEDMAP != 0,
     }
 }
@@ -624,7 +631,15 @@ fn map_swap_page(
     if exclusive {
         set_exclusive(page);
     }
-    if let Some(av) = &area.anon_vma {
+    // Exclusive swap-in attaches to this VMA's leaf AnonVma; shared (COW)
+    // swap-in attaches to the fork family's root AnonVma so all sharing
+    // processes remain visible to `rmap_walk()` (Linux `__folio_set_anon`).
+    let rmap_av = if exclusive {
+        area.anon_vma.as_ref()
+    } else {
+        area.anon_vma_root.as_ref().or(area.anon_vma.as_ref())
+    };
+    if let Some(av) = rmap_av {
         super::rmap::page_add_anon_rmap(page, av, area.index(addr));
     }
     flush_tlb_page(mm, addr);
@@ -808,13 +823,31 @@ pub fn pagefault_out_of_memory() {
     use crate::mm::oom_kill::{OomResult, OomScope, out_of_memory};
     use crate::signal::SIGKILL;
 
+    let me = crate::task::percpu::current();
+    let memcg_oom = me.has_flag(crate::task::pf::MEMCG_OOM);
+    if memcg_oom {
+        me.clear_flag(crate::task::pf::MEMCG_OOM);
+    }
     if crate::signal::fatal_signal_pending() {
         return;
+    }
+    if memcg_oom {
+        // Never escalate a cgroup `memory.max` failure to system-wide OOM:
+        // if memcg OOM could not free memory (e.g. all tasks `-1000`),
+        // terminate the faulting process cleanly.
+        let (pid, name) = (me.pid, me.comm());
+        let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        let comm = crate::fs::name::Escaped(&name[..len]);
+        crate::printkln!(
+            "Memory cgroup out of memory: Killed process {} ({}) (no killable victim)",
+            pid,
+            comm
+        );
+        crate::signal::do_group_exit(i32::from(SIGKILL));
     }
     match out_of_memory(OomScope::System) {
         OomResult::Killed | OomResult::InProgress => {}
         OomResult::NoVictim => {
-            let me = crate::task::percpu::current();
             let (pid, name) = (me.pid, me.comm());
             let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
             let comm = crate::fs::name::Escaped(&name[..len]);

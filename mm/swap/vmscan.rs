@@ -358,7 +358,11 @@ fn shrink_at_priority(priority: usize, nr_to_reclaim: usize, io: bool) -> usize 
     }
 
     // Run registered slab/object shrinkers (dcache LRU, empty slabs, bh_lrus)
+    // and credit any reclaimed pages so callers observe slab-only progress.
+    let free_before = FRAME_ALLOCATOR.stats().free_bytes / crate::mm::PAGE_SIZE;
     let _ = crate::mm::shrinker::shrink_slab(priority, io);
+    let free_after = FRAME_ALLOCATOR.stats().free_bytes / crate::mm::PAGE_SIZE;
+    freed = freed.saturating_add(free_after.saturating_sub(free_before) as usize);
     freed
 }
 
@@ -409,7 +413,11 @@ pub fn wakeup_kswapd(order: u32) {
         return;
     }
     let _ = KSWAPD_ORDER.fetch_max(order, Ordering::Relaxed);
-    if KSWAPD_SLEEPING.swap(false, Ordering::AcqRel) {
+    // Full barrier pairs with kswapd_main's store(SLEEPING=true) + fence +
+    // below_watermark(Low) check so a wakeup cannot be lost on weak memory
+    // architectures (ARM64).
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if KSWAPD_SLEEPING.swap(false, Ordering::SeqCst) {
         KSWAPD_WAIT.wake_one();
     }
 }
@@ -443,15 +451,17 @@ fn kswapd_main(_arg: usize) {
 
     loop {
         if !FRAME_ALLOCATOR.below_watermark(Wmark::High) {
-            KSWAPD_SLEEPING.store(true, Ordering::Release);
-            // Re-check after publishing sleeping state so a wakeup cannot be lost
+            KSWAPD_SLEEPING.store(true, Ordering::SeqCst);
+            // Full barrier pairs with wakeup_kswapd() so we cannot observe
+            // above-Low after a waiter missed our SLEEPING=true store.
+            core::sync::atomic::fence(Ordering::SeqCst);
             if !FRAME_ALLOCATOR.below_watermark(Wmark::Low)
-                && KSWAPD_SLEEPING.load(Ordering::Acquire)
+                && KSWAPD_SLEEPING.load(Ordering::SeqCst)
             {
-                KSWAPD_WAIT.wait_event(|| !KSWAPD_SLEEPING.load(Ordering::Acquire));
+                KSWAPD_WAIT.wait_event(|| !KSWAPD_SLEEPING.load(Ordering::SeqCst));
                 continue;
             }
-            KSWAPD_SLEEPING.store(false, Ordering::Release);
+            KSWAPD_SLEEPING.store(false, Ordering::SeqCst);
         }
 
         let _order = KSWAPD_ORDER.swap(0, Ordering::AcqRel);
@@ -466,11 +476,21 @@ fn kswapd_main(_arg: usize) {
             }
             crate::task::percpu::cond_resched();
         }
-        // If even priority 0 freed nothing, sleep until the next wakeup so
-        // kswapd0 never busy-spins when all memory is pinned/unevictable.
+        // If all inactive pages only had their initial accessed bits cleared
+        // on the first pass (second-chance aging), run one more priority-0
+        // pass before deciding nothing is reclaimable.
+        if !made_progress
+            && FRAME_ALLOCATOR.below_watermark(Wmark::Low)
+            && shrink_at_priority(0, SWAP_CLUSTER_MAX, true) > 0
+        {
+            made_progress = true;
+        }
+        // If even the second priority-0 pass freed nothing, sleep until the
+        // next wakeup so kswapd0 never busy-spins when memory is pinned.
         if !made_progress {
-            KSWAPD_SLEEPING.store(true, Ordering::Release);
-            KSWAPD_WAIT.wait_event(|| !KSWAPD_SLEEPING.load(Ordering::Acquire));
+            KSWAPD_SLEEPING.store(true, Ordering::SeqCst);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            KSWAPD_WAIT.wait_event(|| !KSWAPD_SLEEPING.load(Ordering::SeqCst));
         }
     }
 }

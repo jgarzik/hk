@@ -18,6 +18,10 @@
 //! - `OOM_CGROUP_BIGGEST`: inside a 16 MiB `memory.max` cgroup (equal
 //!   `oom_score_adj = 0`), the large RSS child is OOM-killed while the small
 //!   sibling survives, and `memory.current` drains back down after exit.
+//! - `OOM_CGROUP_REMOTE_VICTIM`: inside a 20 MiB `memory.max` cgroup, a
+//!   protected (`-1000`) task triggers OOM while a bystander (`0`) and a
+//!   higher-score non-faulting sibling (`+500`) wait; the non-faulting `+500`
+//!   sibling is killed while BOTH the faulting task and the bystander survive.
 
 use crate::harness::verdict_detail;
 use crate::helpers::{print, print_num, println, proc_kb, skip};
@@ -394,11 +398,16 @@ fn oom_cgroup_tests() {
             b"OOM_CGROUP_BIGGEST",
             b"cgroup v2 memory controller not available",
         );
+        skip(
+            b"OOM_CGROUP_REMOTE_VICTIM",
+            b"cgroup v2 memory controller not available",
+        );
         return;
     }
 
     oom_cgroup_score_adj();
     oom_cgroup_biggest();
+    oom_cgroup_remote_victim();
 }
 
 fn oom_cgroup_score_adj() {
@@ -602,5 +611,145 @@ fn oom_cgroup_biggest() {
         b"OOM_CGROUP_BIGGEST",
         ok,
         (st_big as i64) * 10000 + (st_small as i64) * 100 + (cur_after / 4096),
+    );
+}
+
+fn oom_cgroup_remote_victim() {
+    let cg = b"/sys/fs/cgroup/hk_oom_rem\0";
+    let procs = b"/sys/fs/cgroup/hk_oom_rem/cgroup.procs\0";
+    let max_f = b"/sys/fs/cgroup/hk_oom_rem/memory.max\0";
+    let swap_max_f = b"/sys/fs/cgroup/hk_oom_rem/memory.swap.max\0";
+
+    let _ = sys_rmdir(cg.as_ptr());
+    if sys_mkdir(cg.as_ptr(), 0o755) != 0 {
+        verdict_detail(b"OOM_CGROUP_REMOTE_VICTIM", false, -1);
+        return;
+    }
+    if write_small(max_f, b"20971520\n") <= 0 {
+        let _ = sys_rmdir(cg.as_ptr());
+        verdict_detail(b"OOM_CGROUP_REMOTE_VICTIM", false, -2);
+        return;
+    }
+    let _ = write_small(swap_max_f, b"0\n");
+
+    let mut p_ready = [0i32; 2];
+    let mut p_go = [0i32; 2];
+    let mut p_done = [0i32; 2];
+    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0
+        || sys_pipe2(p_go.as_mut_ptr(), 0) != 0
+        || sys_pipe2(p_done.as_mut_ptr(), 0) != 0
+    {
+        let _ = sys_rmdir(cg.as_ptr());
+        verdict_detail(b"OOM_CGROUP_REMOTE_VICTIM", false, -3);
+        return;
+    }
+
+    // Child A (faulting, protected -1000): 4 MiB initially, then +10 MiB on go
+    let pid_faulter = sys_fork();
+    if pid_faulter == 0 {
+        sys_close(p_ready[0] as u64);
+        sys_close(p_go[1] as u64);
+        sys_close(p_done[0] as u64);
+        sys_close(p_done[1] as u64);
+        if !write_pid_to_procs(procs, sys_getpid()) {
+            sys_exit(51);
+        }
+        if write_small(b"/proc/self/oom_score_adj\0", b"-1000\n") <= 0 {
+            sys_exit(52);
+        }
+        if !fault_anon(4 * MIB) {
+            sys_exit(53);
+        }
+        let b = 1u8;
+        sys_write(p_ready[1] as u64, &b, 1);
+        let mut g = 0u8;
+        sys_read(p_go[0] as u64, &mut g, 1);
+        if !fault_anon(10 * MIB) {
+            sys_exit(54);
+        }
+        sys_exit(0);
+    }
+
+    // Child B (bystander, adj 0): 2 MiB, sleeps until done
+    let pid_bystander = sys_fork();
+    if pid_bystander == 0 {
+        sys_close(p_ready[0] as u64);
+        sys_close(p_go[0] as u64);
+        sys_close(p_go[1] as u64);
+        sys_close(p_done[1] as u64);
+        if !write_pid_to_procs(procs, sys_getpid()) {
+            sys_exit(61);
+        }
+        if !fault_anon(2 * MIB) {
+            sys_exit(62);
+        }
+        let b = 1u8;
+        sys_write(p_ready[1] as u64, &b, 1);
+        let mut g = 0u8;
+        sys_read(p_done[0] as u64, &mut g, 1);
+        sys_exit(0);
+    }
+
+    // Child C (non-faulting victim, adj +500): 8 MiB, sleeps until killed
+    let pid_victim = sys_fork();
+    if pid_victim == 0 {
+        sys_close(p_ready[0] as u64);
+        sys_close(p_go[0] as u64);
+        sys_close(p_go[1] as u64);
+        sys_close(p_done[1] as u64);
+        if !write_pid_to_procs(procs, sys_getpid()) {
+            sys_exit(71);
+        }
+        if write_small(b"/proc/self/oom_score_adj\0", b"500\n") <= 0 {
+            sys_exit(72);
+        }
+        if !fault_anon(8 * MIB) {
+            sys_exit(73);
+        }
+        let b = 1u8;
+        sys_write(p_ready[1] as u64, &b, 1);
+        let mut g = 0u8;
+        sys_read(p_done[0] as u64, &mut g, 1);
+        sys_exit(74);
+    }
+
+    sys_close(p_ready[1] as u64);
+    sys_close(p_go[0] as u64);
+    sys_close(p_done[0] as u64);
+
+    // Wait for all 3 children to be mapped (4 + 2 + 8 = 14 MiB < 20 MiB)
+    for _ in 0..3 {
+        let mut r = 0u8;
+        sys_read(p_ready[0] as u64, &mut r, 1);
+    }
+    sys_close(p_ready[0] as u64);
+
+    // Release faulter (+10 MiB -> 24 MiB > 20 MiB): must kill Child C (+500),
+    // leaving Child A (4 + 10 = 14 MiB) and Child B (2 MiB) both alive (16 MiB)
+    let g = 1u8;
+    sys_write(p_go[1] as u64, &g, 1);
+    sys_close(p_go[1] as u64);
+
+    let mut st_faulter = 0i32;
+    sys_wait4(pid_faulter, &mut st_faulter, 0, 0);
+
+    let mut st_victim = 0i32;
+    sys_wait4(pid_victim, &mut st_victim, 0, 0);
+
+    // Release bystander (closing p_done[1] wakes it)
+    sys_close(p_done[1] as u64);
+    let mut st_bystander = 0i32;
+    sys_wait4(pid_bystander, &mut st_bystander, 0, 0);
+
+    let _ = sys_rmdir(cg.as_ptr());
+
+    let vic_killed = (st_victim & 0x7f) == SIGKILL;
+    let faulter_ok = st_faulter == 0;
+    let bystander_ok = st_bystander == 0;
+    let ok = vic_killed && faulter_ok && bystander_ok;
+    verdict_detail(
+        b"OOM_CGROUP_REMOTE_VICTIM",
+        ok,
+        (st_victim as i64) * 10000 + (st_faulter as i64) * 100 + (st_bystander as i64),
     );
 }

@@ -2874,6 +2874,12 @@ pub struct SignalStruct {
     /// Packed `(oom_score_adj: i16, oom_score_adj_min: i16)` in low/high 16 bits
     /// (Linux signal->oom_score_adj, signal->oom_score_adj_min); lock-free atomic.
     oom_score_adj: core::sync::atomic::AtomicU32,
+    /// Address space marked as an OOM victim (Linux signal->oom_mm): set by
+    /// `oom_kill_process` under `OOM_LOCK` so concurrent OOMs wait until
+    /// `exit_mmap()` finishes freeing pages and sets `MMF_OOM_SKIP`, even
+    /// after `SIGKILL` is dequeued and `exit_mm()` drops `mm_users` to 0.
+    /// Spin leaf, thread context, under `OOM_LOCK`.
+    oom_mm: Mutex<Option<Arc<crate::mm::Mm>>>,
 }
 
 const GROUP_EXIT: u64 = 1 << 63;
@@ -3053,12 +3059,28 @@ impl SignalStruct {
             unkillable: AtomicBool::new(false),
             ctty: Mutex::new(crate::tty::jobctrl::Ctty::new()),
             oom_score_adj: core::sync::atomic::AtomicU32::new(0),
+            oom_mm: Mutex::new(None),
         }
     }
 
     /// Current `oom_score_adj` (Linux signal->oom_score_adj, in -1000..=1000)
     pub fn oom_score_adj(&self) -> i16 {
         (self.oom_score_adj.load(Ordering::Acquire) & 0xffff) as u16 as i16
+    }
+
+    /// Record `mm` as this thread group's OOM-victim address space
+    /// (Linux `mark_oom_victim` -> `signal->oom_mm`).
+    pub fn set_oom_mm(&self, mm: Arc<crate::mm::Mm>) {
+        let mut slot = self.oom_mm.lock();
+        if slot.is_none() {
+            *slot = Some(mm);
+        }
+    }
+
+    /// Return the OOM-victim address space if this group was marked by the OOM
+    /// killer (Linux `tsk_is_oom_victim` / `signal->oom_mm`).
+    pub fn oom_mm(&self) -> Option<Arc<crate::mm::Mm>> {
+        self.oom_mm.lock().clone()
     }
 
     /// Update `oom_score_adj` (and `oom_score_adj_min` when `privileged`,

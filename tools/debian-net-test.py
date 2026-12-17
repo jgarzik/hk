@@ -204,7 +204,7 @@ def build_overlay(work: Path) -> Path:
         "/usr/local/bin/hk-deb-net\n"
         "RC=$?\n"
         "echo \"HK_DEB_NET_RC=$RC\"\n"
-        "poweroff\n"
+        "(sleep 1; /sbin/poweroff) >/dev/null 2>&1 &\n"
         "exit 0\n",
         encoding="utf-8",
     )

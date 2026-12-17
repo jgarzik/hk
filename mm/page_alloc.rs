@@ -151,14 +151,17 @@ fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp, slowpath: bool) -> usize {
     min
 }
 
-/// True if the current task has `PF_MEMALLOC` (reclaim, `kswapd0`, or a dying
-/// OOM victim exiting), granting `ALLOC_NO_WATERMARKS` reserve access.
+/// True if the current task has `PF_MEMALLOC` (reclaim, `kswapd0`) or a fatal
+/// signal pending (dying OOM victim), granting `ALLOC_NO_WATERMARKS` reserve
+/// access without any cross-task `Task.flags` write.
 fn memalloc_bypass() -> bool {
     #[cfg(not(test))]
     {
-        !in_interrupt()
-            && crate::task::percpu::can_sleep()
-            && crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
+        if in_interrupt() || !crate::task::percpu::can_sleep() {
+            return false;
+        }
+        crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
+            || crate::signal::fatal_signal_pending()
     }
     #[cfg(test)]
     false

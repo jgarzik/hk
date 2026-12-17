@@ -1000,9 +1000,18 @@ fn truncate_pages(m: &AddressSpace, from: u64, last: u64) {
             }
             Some(Found::Page(index, phys)) => {
                 lock_page(phys);
-                truncate_folio(m, phys);
+                let still_ours = page(phys).mapping.load(Ordering::Acquire) == m.key();
+                if still_ours {
+                    truncate_folio(m, phys);
+                }
                 unlock_page(phys);
                 put_page(phys);
+                if !still_ours {
+                    // A racing shmem_swapin failure may have restored a swap
+                    // entry at `index`: re-check `index` rather than skipping it.
+                    at = index;
+                    continue;
+                }
                 index
             }
             None => return,
@@ -1027,22 +1036,47 @@ fn truncate_final(m: &AddressSpace) {
     debug_assert_eq!(m.swapped(), 0, "filemap: a swap entry left in teardown");
     count_file(m, -(m.nrpages() as i64));
     m.uncharge(m.nrpages() + m.swapped());
-    let mut swap_to_free = alloc::vec::Vec::new();
+    // Drain any residual swap entries without heap allocation under i_pages.lock()
+    let mut next = 0u64;
+    let mut done = false;
+    while !done {
+        let swap = {
+            let mut pages = m.i_pages.lock();
+            let mut found = None;
+            while let Some((idx, v)) = pages.find(next, u64::MAX, None) {
+                if idx == u64::MAX {
+                    done = true;
+                } else {
+                    next = idx + 1;
+                }
+                if xa_is_swap(v) {
+                    pages.erase(idx);
+                    found = Some(xa_to_swap(v));
+                    break;
+                }
+                if done {
+                    break;
+                }
+            }
+            found
+        };
+        match swap {
+            Some(e) => {
+                let _ = super::swap::swapfile::swap_free(e);
+            }
+            None => break,
+        }
+    }
     {
         let mut pages = m.i_pages.lock();
         pages.destroy(&mut |v| {
-            if xa_is_swap(v) {
-                swap_to_free.push(xa_to_swap(v));
-            } else {
+            if !xa_is_swap(v) {
                 let pg = page(v);
                 pg.mapping.store(0, Ordering::Release);
                 test_clear_dirty(pg);
                 put_page(v);
             }
         });
-    }
-    for e in swap_to_free {
-        super::swap::swapfile::swap_free(e);
     }
     m.nrpages.store(0, Ordering::Relaxed);
     m.swapped.store(0, Ordering::Relaxed);
@@ -1814,7 +1848,9 @@ pub fn truncate_pagecache(inode: &Inode, size: u64) {
     unmap_mapping_range(m, from);
     let off = (size % PAGE_SIZE as u64) as usize;
     if off != 0
-        && let Ok(Some(phys)) = find_get_or_swapin(m, size / PAGE_SIZE as u64)
+        && let Ok(Some(phys)) = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
+            find_get_or_swapin(m, size / PAGE_SIZE as u64)
+        })
     {
         lock_page(phys);
         if uptodate(phys) {
@@ -1848,7 +1884,9 @@ pub fn punch_range(inode: &Inode, start: u64, end: u64) {
         unmap_pages(m, first, past - 1);
     }
     let zero = |index: u64, from: u64, to: u64| {
-        if let Ok(Some(phys)) = find_get_or_swapin(m, index) {
+        if let Ok(Some(phys)) =
+            crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || find_get_or_swapin(m, index))
+        {
             lock_page(phys);
             if uptodate(phys) {
                 zero_bytes(phys, from as usize, to as usize);
@@ -2040,6 +2078,12 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
         unlock_page(phys);
         return FileReclaim::Keep { active: true };
     }
+    // Never swap out a `!PG_UPTODATE` page (e.g. an unzeroed `fallocate`
+    // placeholder), or subsequent `shmem_swapin()` would mark stale RAM uptodate.
+    if !uptodate(phys) {
+        unlock_page(phys);
+        return FileReclaim::Keep { active: false };
+    }
     let pg = page(phys);
     // SAFETY: page lock is held; we release it only after last use of `m`.
     let Some(m_ptr) = (unsafe { locked_mapping(phys) }).map(core::ptr::from_ref) else {
@@ -2112,7 +2156,8 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
             pages.clear_mark(index, MARK_DIRTY);
             pages.set_mark(index, MARK_WRITEBACK);
         }
-        mkclean(m, index, phys);
+        // `try_to_unmap_file()` already unmapped every PTE under the page lock,
+        // so no blocking `mkclean()` (`i_mmap.read()`) is needed here.
         let write_res = if test_clear_dirty(pg) {
             m.aops().writepage(&inode, phys, index)
         } else {
@@ -2189,6 +2234,12 @@ pub fn reclaim_shmem_page(phys: u64, io: bool, ignore_references: bool) -> FileR
     if super::gup::maybe_dma_pinned(phys) {
         unlock_page(phys);
         return FileReclaim::Keep { active: true };
+    }
+    // Never swap out a `!PG_UPTODATE` page (e.g. an unzeroed `fallocate`
+    // placeholder), or subsequent `shmem_swapin()` would mark stale RAM uptodate.
+    if !uptodate(phys) {
+        unlock_page(phys);
+        return FileReclaim::Keep { active: false };
     }
     let pg = page(phys);
     // SAFETY: page lock is held; we release it only after last use of `m`.

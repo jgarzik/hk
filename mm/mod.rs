@@ -936,10 +936,8 @@ pub struct Mm {
     rss_pages: AtomicI64,
     /// Swap PTEs in user page tables (Linux MM_SWAPENTS)
     swap_ents: AtomicI64,
-    /// User page-table pages (Linux mm->pgtables_bytes / PAGE_SIZE)
-    pgtables: AtomicI64,
-    /// Skip this mm in OOM selection (Linux MMF_OOM_SKIP): set once killed
-    /// by the OOM killer or once `exit_mmap` begins tearing down its mappings
+    /// Skip this mm in OOM selection (Linux MMF_OOM_SKIP): set once `exit_mmap`
+    /// has freed and uncharged all user pages
     oom_skip: AtomicBool,
 }
 
@@ -1072,12 +1070,6 @@ impl Mm {
         self.swap_ents.fetch_add(delta, Ordering::Relaxed);
     }
 
-    /// Adjust user page-table page count
-    #[inline]
-    pub fn add_pgtables(&self, delta: i64) {
-        self.pgtables.fetch_add(delta, Ordering::Relaxed);
-    }
-
     /// Resident 4 KiB pages (clamped >= 0 against cross-CPU races)
     #[inline]
     pub fn rss_pages(&self) -> u64 {
@@ -1090,25 +1082,16 @@ impl Mm {
         self.swap_ents.load(Ordering::Relaxed).max(0) as u64
     }
 
-    /// User page-table pages (clamped >= 0)
-    #[inline]
-    pub fn pgtables(&self) -> u64 {
-        self.pgtables.load(Ordering::Relaxed).max(0) as u64
-    }
-
     /// Total memory footprint in pages for OOM badness scoring
     #[inline]
     pub fn oom_points(&self) -> u64 {
-        self.rss_pages()
-            .saturating_add(self.swap_ents())
-            .saturating_add(self.pgtables())
+        self.rss_pages().saturating_add(self.swap_ents())
     }
 
     /// Reset accounting when `exit_mmap` tears down all user tables
     pub(crate) fn clear_rss_counters(&self) {
         self.rss_pages.store(0, Ordering::Relaxed);
         self.swap_ents.store(0, Ordering::Relaxed);
-        self.pgtables.store(0, Ordering::Relaxed);
     }
 
     /// True if `MMF_OOM_SKIP` is set (already OOM-killed or exiting)
@@ -1156,7 +1139,6 @@ impl MmRef {
                 mmlist_owner: crate::util::list::Owner::new(),
                 rss_pages: AtomicI64::new(0),
                 swap_ents: AtomicI64::new(0),
-                pgtables: AtomicI64::new(0),
                 oom_skip: AtomicBool::new(false),
             }
         }))
