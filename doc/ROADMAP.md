@@ -136,12 +136,13 @@ Missing intermediate subsystems built in Linux's shape:
   `REQUEST SENSE`.
 - **T2 USB dual root hubs, `"hub"` driver, and `usbfs`**: xHCI `CAP_PROTOCOL`
   parsing into separate USB 2.0 (`usb1`, `1d6b:0002`) and USB 3.0 (`usb2`,
-  `1d6b:0003`) root hubs; `"hub"` driver (`hw/usb/hub.rs`) for root and
-  external hubs with port devices (`<hub>-portN`), `maxchild`, xHCI route
-  strings / TT hub slot & port (`SlotTopology`), `B-P.P` topology naming, and
-  `USB_HUB_WQ` hotplug; full `usbfs` (`/dev/bus/usb/BBB/DDD`, char major 189,
-  nested `devtmpfs` subdirs, `"usbfs"` claim/release, sync `CONTROL`/`BULK`,
-  async `SUBMITURB`/`REAPURB`/`DISCARDURB` + `poll(POLLOUT)`).
+  `1d6b:0003`) root hubs; `"hub"` driver (`modules/drivers/usb/core/hub.rs`)
+  for root and external hubs with port devices (`<hub>-portN`), `maxchild`,
+  xHCI route strings / TT hub slot & port (`SlotTopology`), `B-P.P` topology
+  naming, and `usb_hub_wq` hotplug; full `usbfs` (`/dev/bus/usb/BBB/DDD`, char
+  major 189, nested `devtmpfs` subdirs, `"usbfs"` claim/release, sync
+  `CONTROL`/`BULK`, async `SUBMITURB`/`REAPURB`/`DISCARDURB` +
+  `poll(POLLOUT)`).
 - **T3 AMBA bus, ARM64 DT discovery, and RTC class**: `AMBA_BUS`
   (`/sys/bus/amba`) with hardware PrimeCell PID/CID probing and
   `AMBA_ID` / `MODALIAS=amba:d%08X`; dynamic ARM64 DTB parsing for
@@ -149,11 +150,21 @@ Missing intermediate subsystems built in Linux's shape:
   `"arm,primecell"` nodes; `PL011_DRIVER` (`uart-pl011`) and `PL031_DRIVER`
   (`rtc-pl031`) moved onto `AMBA_BUS`; `/sys/class/rtc/rtcN` and `/dev/rtcN`
   (`RTC_RD_TIME` / `RTC_SET_TIME`) wired to PL031 (arm64) and `rtc_cmos` (x86).
+- **Modular kernel/driver boundary (unconditional `.ko` SCSI & USB stacks)**:
+  versioned `#[repr(C)]` kernel/driver C-ABI (`module/drv_abi.rs`,
+  `module/drv_exports.rs`) and `no_std` driver SDK (`modules/hk_mod/`) with
+  dynamic bus/class/driver/tracepoint unregistration (`ProbeGate`), open-fd /
+  open-bdev / open-tty `ModuleOwner` refcounting (`-EAGAIN` on busy `rmmod`),
+  and all 7 SCSI/USB modules (`scsi_mod`, `sd_mod`, `sg`, `usbcore`,
+  `xhci_hcd`, `usb_storage`, `ftdi_sio`) moved unconditionally out of
+  `hk-kernel` into `modules/drivers/{scsi,usb}/` and autoloaded via standard
+  `MODALIAS` + `depmod` + `/sbin/modprobe` (verified end-to-end with
+  `MODULE_USB_SCSI_LIFECYCLE` unload/reload + refcount tests).
 - x86 `ttyS0` below the ACPI `PNP0501` device waits for ACPI namespace
   enumeration (Phase D). Verified with differential boot tests (`SYSFS_BUS_SCSI`,
-  `SCSI_SG_IO`, `USB_TOPOLOGY`, `USBFS_DEVIO`, `SYSFS_BUS_AMBA`, `RTC_CLASS`)
-  on both `hk` and reference Linux (x86-64 and arm64) with dual xHCI +
-  external `usb-hub` + downstream `usb-storage`.
+  `SCSI_SG_IO`, `USB_TOPOLOGY`, `USBFS_DEVIO`, `SYSFS_BUS_AMBA`, `RTC_CLASS`,
+  `MODULE_USB_SCSI_LIFECYCLE`) on both `hk` and reference Linux (x86-64 and
+  arm64) with dual xHCI + external `usb-hub` + downstream `usb-storage`.
 
 ## 7. V — virtual terminals
 

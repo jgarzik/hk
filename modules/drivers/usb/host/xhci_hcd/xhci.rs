@@ -129,7 +129,7 @@ pub mod imp {
     use hk_mod::{try_arc, try_box};
     use hk_usb_abi::{
         EndpointType, HkUsbHcd, HkUsbHcdOps, HkUsbRootHub, HkUsbUrb, HkUsbUrbReq, SlotTopology,
-        UsbEndpoint, UsbError, UsbSpeed, hk_usb_hcd_alloc, hk_usb_hcd_put,
+        UsbEndpoint, UsbError, UsbSpeed, hk_usb_hcd_alloc, hk_usb_hcd_put, hk_usb_hcd_remove,
         hk_usb_register_root_hub, hk_usb_unregister_root_hub, hk_usb_urb_put,
     };
 
@@ -1603,8 +1603,11 @@ pub mod imp {
         if usb2.is_null() {
             xhci.stop();
             drop(irq);
-            // SAFETY: release owned `hcd`.
-            unsafe { hk_usb_hcd_put(hcd) };
+            // SAFETY: detach HCD callbacks before releasing owned `hcd`.
+            unsafe {
+                hk_usb_hcd_remove(hcd);
+                hk_usb_hcd_put(hcd);
+            }
             pci_dev.disable_device();
             return Err(rh_err);
         }
@@ -1627,8 +1630,11 @@ pub mod imp {
                 unsafe { hk_usb_unregister_root_hub(usb2) };
                 xhci.stop();
                 drop(irq);
-                // SAFETY: release owned `hcd`.
-                unsafe { hk_usb_hcd_put(hcd) };
+                // SAFETY: detach HCD callbacks before releasing owned `hcd`.
+                unsafe {
+                    hk_usb_hcd_remove(hcd);
+                    hk_usb_hcd_put(hcd);
+                }
                 pci_dev.disable_device();
                 return Err(rh3_err);
             }
@@ -1646,8 +1652,11 @@ pub mod imp {
                     hk_usb_unregister_root_hub(usb2);
                 }
                 xhci.stop();
-                // SAFETY: release owned `hcd`.
-                unsafe { hk_usb_hcd_put(hcd) };
+                // SAFETY: detach HCD callbacks before releasing owned `hcd`.
+                unsafe {
+                    hk_usb_hcd_remove(hcd);
+                    hk_usb_hcd_put(hcd);
+                }
                 pci_dev.disable_device();
                 return Err(e);
             }
@@ -1668,8 +1677,11 @@ pub mod imp {
                     hk_usb_unregister_root_hub(usb2);
                 }
                 xhci.stop();
-                // SAFETY: release owned `hcd`.
-                unsafe { hk_usb_hcd_put(hcd) };
+                // SAFETY: detach HCD callbacks before releasing owned `hcd`.
+                unsafe {
+                    hk_usb_hcd_remove(hcd);
+                    hk_usb_hcd_put(hcd);
+                }
                 pci_dev.disable_device();
                 Err(e)
             }
@@ -1695,8 +1707,12 @@ pub mod imp {
         let irq = b.irq.lock().take();
         drop(irq);
         let hcd = core::mem::replace(&mut b.hcd, core::ptr::null_mut());
-        // SAFETY: release owned HCD reference.
-        unsafe { hk_usb_hcd_put(hcd) };
+        // SAFETY: detach HCD callbacks synchronously while `xhci_hcd.ko` is still live,
+        // then release owned HCD reference.
+        unsafe {
+            hk_usb_hcd_remove(hcd);
+            hk_usb_hcd_put(hcd);
+        }
         let pdev = b.xhci.pci_dev();
         pdev.disable_device();
         hk_mod::printkln!("xHCI: {} stopped", pdev.bus_id());

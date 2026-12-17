@@ -388,6 +388,9 @@ pub(crate) mod runtime {
 
     struct HostTransport {
         ops: HkScsiHostOps,
+        ctx_owned: core::sync::atomic::AtomicBool,
+        detached: core::sync::atomic::AtomicBool,
+        active_calls: AtomicU32,
     }
 
     // SAFETY: transport module warrants `ops.ctx` is Send + Sync.
@@ -395,18 +398,59 @@ pub(crate) mod runtime {
     // SAFETY: transport module warrants `ops.ctx` is Send + Sync.
     unsafe impl Sync for HostTransport {}
 
+    struct HostOpsGuard<'a>(&'a HostTransport);
+
+    impl Drop for HostOpsGuard<'_> {
+        fn drop(&mut self) {
+            self.0.active_calls.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     impl HostTransport {
+        fn new(ops: HkScsiHostOps) -> Self {
+            Self {
+                ops,
+                ctx_owned: core::sync::atomic::AtomicBool::new(true),
+                detached: core::sync::atomic::AtomicBool::new(false),
+                active_calls: AtomicU32::new(0),
+            }
+        }
+
         fn execute(&self, target: u8, lun: u8, cmd: &HkScsiCmd) -> ModResult<HkScsiCompletion> {
+            self.active_calls.fetch_add(1, Ordering::SeqCst);
+            if self.detached.load(Ordering::SeqCst) {
+                self.active_calls.fetch_sub(1, Ordering::AcqRel);
+                return Err(ENODEV);
+            }
+            let _guard = HostOpsGuard(self);
             let mut comp = HkScsiCompletion::default();
-            // SAFETY: `cmd` and `comp` are valid for the duration of `execute`.
+            // SAFETY: `cmd` and `comp` are valid while `_guard` is held.
             let rc = unsafe { (self.ops.execute)(self.ops.ctx, target, lun, cmd, &raw mut comp) };
             if rc == 0 { Ok(comp) } else { Err(rc) }
+        }
+
+        /// Synchronously detach transport callbacks and invoke `drop_ctx` before the
+        /// transport module (e.g., `usb_storage.ko`) unloads, so orphaned
+        /// `Arc<ScsiDevice>` / `Arc<ScsiHostDev>` refs never jump into unmapped `.text`.
+        fn detach(&self) {
+            self.detached.store(true, Ordering::SeqCst);
+            while self.active_calls.load(Ordering::SeqCst) != 0 {
+                hk_mod::sync::cond_resched();
+            }
+            if self.ctx_owned.swap(false, Ordering::AcqRel)
+                && let Some(f) = self.ops.drop_ctx
+            {
+                // SAFETY: `detached == true`, `active_calls == 0`, single-drop via `ctx_owned`.
+                unsafe { f(self.ops.ctx) };
+            }
         }
     }
 
     impl Drop for HostTransport {
         fn drop(&mut self) {
-            if let Some(f) = self.ops.drop_ctx {
+            if self.ctx_owned.swap(false, Ordering::AcqRel)
+                && let Some(f) = self.ops.drop_ctx
+            {
                 // SAFETY: matches `ops.ctx`.
                 unsafe { f(self.ops.ctx) };
             }
@@ -1351,7 +1395,7 @@ pub(crate) mod runtime {
         // SAFETY: caller contract.
         let ops_val = unsafe { *ops };
         // Wrap `ops_val` immediately so `drop_ctx` runs unconditionally on any error path.
-        let transport = HostTransport { ops: ops_val };
+        let transport = HostTransport::new(ops_val);
         let pname = if proc_name.is_null() || proc_name_len == 0 {
             String::from("scsi")
         } else {
@@ -1545,6 +1589,7 @@ pub(crate) mod runtime {
             d.del();
         }
         let _ = shost.set_state(ScsiHostState::Del);
+        shost.transport.detach();
     }
     hk_mod::export_symbol!(hk_scsi_host_remove);
 

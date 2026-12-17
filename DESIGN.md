@@ -117,8 +117,14 @@ This hard split serves three purposes:
 
 ### Enforcing the boundary in tree
 
-While the `.ko` loader and subtree split are pending (`doc/ROADMAP.md`,
-Phase K), drivers in `hw/` adhere to the same boundary:
+The versioned `#[repr(C)]` kernel/driver ABI (`module/drv_abi.rs`,
+`module/drv_exports.rs`) and `no_std` driver SDK (`modules/hk_mod/`) are live
+in tree, and the entire SCSI and USB stacks (`scsi_mod`, `sd_mod`, `sg`,
+`usbcore`, `xhci_hcd`, `usb_storage`, `ftdi_sio`) plus `vfat`, `jbd2`, and
+`ext4` already build and ship unconditionally as `.ko` modules under
+`modules/` with zero crate dependency on `hk-kernel` and zero in-kernel build
+option. Remaining drivers still in `hw/` adhere to the same boundary while
+queued for migration:
 
 - Hardware-touching code stays in `hw/` or `arch/`; generic protocol and
   policy layers stay out of `hw/`.

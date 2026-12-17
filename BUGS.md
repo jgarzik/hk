@@ -900,7 +900,9 @@ up memory.
 
 ## xHCI driver gaps on real hardware
 
-**Location**: `hw/usb/xhci.rs`, `hw/usb/xhci_ring.rs`, `hw/usb/msc.rs`
+**Location**: `modules/drivers/usb/host/xhci_hcd/xhci.rs`,
+`modules/drivers/usb/host/xhci_hcd/xhci_ring.rs`,
+`modules/drivers/usb/storage/lib.rs`
 
 QEMU's xHCI hides all of them.
 - Only bulk and interrupt endpoints are added to the controller
@@ -913,8 +915,10 @@ QEMU's xHCI hides all of them.
 
 ## USB core gaps
 
-**Location**: `hw/usb/usbcore.rs`, `hw/usb/xhci.rs`, `hw/usb/msc.rs`,
-`hw/usb/serial.rs`
+**Location**: `modules/drivers/usb/core/lib.rs`,
+`modules/drivers/usb/host/xhci_hcd/xhci.rs`,
+`modules/drivers/usb/storage/lib.rs`,
+`modules/drivers/usb/serial/ftdi_sio/lib.rs`
 
 - sysfs subset: no string descriptors (`manufacturer`, `product`,
   `serial`, `configuration`, interface `interface`), no `descriptors`,
@@ -939,7 +943,7 @@ QEMU's xHCI hides all of them.
 ## No DMA for 32-bit devices with RAM above 4GB
 
 **Location**: `hw/dma.rs`, `mm/frame_alloc.rs`,
-`hw/net/e1000.rs`, `hw/usb/xhci.rs`
+`hw/net/e1000.rs`, `modules/drivers/usb/host/xhci_hcd/xhci.rs`
 
 `DirectDmaOps` only checks the mask: a buffer or coherent frame above
 the device's mask fails (`None`) instead of being bounced (Linux

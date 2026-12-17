@@ -11,17 +11,19 @@
 //!   `MODALIAS`) and `/sys/class/rtc/rtc0` + `/dev/rtc0` (`RTC_RD_TIME`).
 
 use hk_syscall::{
-    O_RDONLY, O_RDWR, POLLOUT, PollFd, Stat, Timespec, sys_close, sys_ioctl, sys_lseek,
-    sys_nanosleep, sys_open, sys_poll, sys_pread64, sys_read, sys_readlink, sys_stat,
+    O_NONBLOCK, O_RDONLY, O_RDWR, POLLOUT, PollFd, Stat, Timespec, sys_close, sys_delete_module,
+    sys_ioctl, sys_lseek, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_poll, sys_pread64,
+    sys_read, sys_readlink, sys_rmdir, sys_stat, sys_umount2,
 };
 
 use crate::harness::{fail_why, pass};
-use crate::helpers::{dev_major, dev_minor, host_mode, println, read_file};
+use crate::helpers::{coldplug_modules, dev_major, dev_minor, host_mode, println, read_file, skip};
 use crate::proc::sysfs::each_entry;
 
 const S_IFMT: u32 = 0o170000;
 const S_IFCHR: u32 = 0o020000;
 const DT_LNK: u8 = 10;
+const EAGAIN: i64 = 11;
 
 pub fn run_tests() {
     println(b"=== Device Topology Tests ===");
@@ -32,6 +34,7 @@ pub fn run_tests() {
     test_usbfs_devio();
     test_bus_amba();
     test_rtc_class();
+    test_module_usb_scsi_lifecycle();
 }
 
 /// On reference Linux, USB host/hub/scsi scanning runs asynchronously on
@@ -1130,5 +1133,253 @@ fn test_rtc_class() {
     {
         return fail_why(N, b"RTC_RD_TIME range", i64::from(tm.tm_year));
     }
+    pass(N);
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Modular USB & SCSI `.ko` lifecycle test (`hk` only):
+/// - Verifies all 7 loadable modules (`scsi_mod`, `sd_mod`, `sg`, `usbcore`,
+///   `xhci_hcd`, `usb_storage`, and `ftdi_sio` on x86_64) are live in
+///   `/proc/modules`.
+/// - Verifies `delete_module(2)` refuses unload (`-EAGAIN`) while dependents
+///   are loaded or while `/dev/sg0`, `/dev/sda`, `/dev/ttyUSB0`, or
+///   `/dev/bus/usb/001/001` (even after `xhci_hcd` unloads) are held open.
+/// - Unloads all 7 modules in reverse dependency order, verifies `/sys/bus/usb`,
+///   `/sys/bus/scsi`, and dynamic tracefs `events/xhci-hcd` disappear cleanly.
+/// - Reloads via userspace modalias coldplug (`coldplug_modules()`) and verifies
+///   `/dev/sda`, `/dev/sdb`, `/dev/sg0`, `/dev/bus/usb/001/001`, and
+///   `events/xhci-hcd` are operational again.
+fn test_module_usb_scsi_lifecycle() {
+    const N: &[u8] = b"MODULE_USB_SCSI_LIFECYCLE";
+    if host_mode() {
+        return skip(N, b"hk modular USB/SCSI lifecycle");
+    }
+
+    let mut mods = [0u8; 4096];
+    let n = read_file(b"/proc/modules\0", &mut mods);
+    if n <= 0 {
+        return fail_why(N, b"read /proc/modules", n);
+    }
+    let mtxt = &mods[..n as usize];
+    for req in [
+        b"scsi_mod ".as_slice(),
+        b"sd_mod ".as_slice(),
+        b"sg ".as_slice(),
+        b"usbcore ".as_slice(),
+        b"xhci_hcd ".as_slice(),
+        b"usb_storage ".as_slice(),
+    ] {
+        if !contains_bytes(mtxt, req) {
+            return fail_why(N, b"missing module", req.len() as i64);
+        }
+    }
+    let has_ftdi = contains_bytes(mtxt, b"ftdi_sio ");
+    #[cfg(target_arch = "x86_64")]
+    if !has_ftdi {
+        return fail_why(N, b"missing ftdi_sio on x86_64", 0);
+    }
+
+    // Mount a private tracefs instance to verify dynamic `xhci-hcd` tracepoint
+    // system registration/unregistration without disturbing `/sys/kernel/tracing`.
+    const TRACE_MP: &[u8] = b"/tmp/trace_modtest\0";
+    const TRACE_XHCI: &[u8] = b"/tmp/trace_modtest/events/xhci-hcd\0";
+    let _ = sys_mkdir(TRACE_MP.as_ptr(), 0o755);
+    let tr_mounted = sys_mount(
+        b"tracefs\0".as_ptr(),
+        TRACE_MP.as_ptr(),
+        b"tracefs\0".as_ptr(),
+        0,
+        0,
+    ) == 0;
+    if !tr_mounted || stat(TRACE_XHCI).is_err() {
+        if tr_mounted {
+            let _ = sys_umount2(TRACE_MP.as_ptr(), 0);
+        }
+        let _ = sys_rmdir(TRACE_MP.as_ptr());
+        return fail_why(N, b"tracefs xhci-hcd before unload", 0);
+    }
+
+    let cleanup_trace = || {
+        let _ = sys_umount2(TRACE_MP.as_ptr(), 0);
+        let _ = sys_rmdir(TRACE_MP.as_ptr());
+    };
+
+    // 1. Dependents block unload of `usbcore` and `scsi_mod` with `-EAGAIN`.
+    let r = sys_delete_module(b"usbcore\0".as_ptr(), 0);
+    if r != -EAGAIN {
+        cleanup_trace();
+        return fail_why(N, b"usbcore dep refcnt", r);
+    }
+    let r = sys_delete_module(b"scsi_mod\0".as_ptr(), 0);
+    if r != -EAGAIN {
+        cleanup_trace();
+        return fail_why(N, b"scsi_mod dep refcnt", r);
+    }
+
+    // 2. Open device nodes pin their owning modules (`-EAGAIN` on delete_module).
+    let sg_fd = sys_open(b"/dev/sg0\0".as_ptr(), O_RDONLY, 0);
+    if sg_fd < 0 {
+        cleanup_trace();
+        return fail_why(N, b"open /dev/sg0", sg_fd);
+    }
+    let r = sys_delete_module(b"sg\0".as_ptr(), 0);
+    let _ = sys_close(sg_fd as u64);
+    if r != -EAGAIN {
+        cleanup_trace();
+        return fail_why(N, b"sg open refcnt", r);
+    }
+
+    let sd_fd = sys_open(b"/dev/sda\0".as_ptr(), O_RDONLY, 0);
+    if sd_fd < 0 {
+        cleanup_trace();
+        return fail_why(N, b"open /dev/sda", sd_fd);
+    }
+    let r = sys_delete_module(b"sd_mod\0".as_ptr(), 0);
+    let _ = sys_close(sd_fd as u64);
+    if r != -EAGAIN {
+        cleanup_trace();
+        return fail_why(N, b"sd_mod open refcnt", r);
+    }
+
+    if has_ftdi {
+        let tty_fd = sys_open(b"/dev/ttyUSB0\0".as_ptr(), O_RDONLY | O_NONBLOCK, 0);
+        if tty_fd < 0 {
+            cleanup_trace();
+            return fail_why(N, b"open /dev/ttyUSB0", tty_fd);
+        }
+        let r = sys_delete_module(b"ftdi_sio\0".as_ptr(), 0);
+        let _ = sys_close(tty_fd as u64);
+        if r != -EAGAIN {
+            cleanup_trace();
+            return fail_why(N, b"ftdi_sio open refcnt", r);
+        }
+    }
+
+    // 3. Unload all 7 modules in reverse dependency order, also verifying an open
+    //    `/dev/bus/usb/001/001` fd survives `xhci_hcd` teardown and still pins
+    //    `usbcore` until closed.
+    let r = sys_delete_module(b"usb_storage\0".as_ptr(), 0);
+    if r != 0 {
+        cleanup_trace();
+        return fail_why(N, b"rmmod usb_storage", r);
+    }
+    if has_ftdi {
+        let r = sys_delete_module(b"ftdi_sio\0".as_ptr(), 0);
+        if r != 0 {
+            cleanup_trace();
+            return fail_why(N, b"rmmod ftdi_sio", r);
+        }
+    }
+
+    let usbfs_fd = sys_open(b"/dev/bus/usb/001/001\0".as_ptr(), O_RDONLY, 0);
+    if usbfs_fd < 0 {
+        cleanup_trace();
+        return fail_why(N, b"open /dev/bus/usb/001/001", usbfs_fd);
+    }
+    let r = sys_delete_module(b"xhci_hcd\0".as_ptr(), 0);
+    if r != 0 {
+        let _ = sys_close(usbfs_fd as u64);
+        cleanup_trace();
+        return fail_why(N, b"rmmod xhci_hcd", r);
+    }
+    let r = sys_delete_module(b"usbcore\0".as_ptr(), 0);
+    let _ = sys_close(usbfs_fd as u64);
+    if r != -EAGAIN {
+        cleanup_trace();
+        return fail_why(N, b"usbcore usbfs refcnt", r);
+    }
+    let r = sys_delete_module(b"usbcore\0".as_ptr(), 0);
+    if r != 0 {
+        cleanup_trace();
+        return fail_why(N, b"rmmod usbcore", r);
+    }
+    for m in [
+        b"sg\0".as_slice(),
+        b"sd_mod\0".as_slice(),
+        b"scsi_mod\0".as_slice(),
+    ] {
+        let r = sys_delete_module(m.as_ptr(), 0);
+        if r != 0 {
+            cleanup_trace();
+            return fail_why(N, b"rmmod scsi stack", r);
+        }
+    }
+
+    // 4. Verify complete sysfs, tracefs, and /proc/modules teardown.
+    if stat(b"/sys/bus/usb\0").is_ok() {
+        cleanup_trace();
+        return fail_why(N, b"/sys/bus/usb remained", 0);
+    }
+    if stat(b"/sys/bus/scsi\0").is_ok() {
+        cleanup_trace();
+        return fail_why(N, b"/sys/bus/scsi remained", 0);
+    }
+    if stat(TRACE_XHCI).is_ok() {
+        cleanup_trace();
+        return fail_why(N, b"tracefs xhci-hcd remained", 0);
+    }
+    let n = read_file(b"/proc/modules\0", &mut mods);
+    if n < 0 {
+        cleanup_trace();
+        return fail_why(N, b"read /proc/modules after unload", n);
+    }
+    let mtxt = &mods[..n as usize];
+    for gone in [
+        b"scsi_mod ".as_slice(),
+        b"sd_mod ".as_slice(),
+        b"sg ".as_slice(),
+        b"usbcore ".as_slice(),
+        b"xhci_hcd ".as_slice(),
+        b"usb_storage ".as_slice(),
+        b"ftdi_sio ".as_slice(),
+    ] {
+        if contains_bytes(mtxt, gone) {
+            cleanup_trace();
+            return fail_why(N, b"module remained in /proc/modules", gone.len() as i64);
+        }
+    }
+
+    // 5. Reload entire stack via modalias coldplug and verify end-to-end I/O.
+    coldplug_modules();
+
+    if stat(TRACE_XHCI).is_err() {
+        cleanup_trace();
+        return fail_why(N, b"tracefs xhci-hcd after reload", 0);
+    }
+    cleanup_trace();
+
+    for p in [
+        b"/sys/bus/usb/devices/usb1\0".as_slice(),
+        b"/sys/bus/scsi/devices\0".as_slice(),
+        b"/dev/sda\0".as_slice(),
+        b"/dev/sdb\0".as_slice(),
+        b"/dev/sg0\0".as_slice(),
+        b"/dev/bus/usb/001/001\0".as_slice(),
+    ] {
+        if stat(p).is_err() {
+            return fail_why(N, b"path missing after reload", p.len() as i64);
+        }
+    }
+
+    let fd = sys_open(b"/dev/sda\0".as_ptr(), O_RDONLY, 0);
+    if fd < 0 {
+        return fail_why(N, b"reopen /dev/sda", fd);
+    }
+    let mut sec = [0u8; 512];
+    let n = sys_pread64(fd as i32, sec.as_mut_ptr(), 512, 0);
+    let _ = sys_close(fd as u64);
+    if n != 512 {
+        return fail_why(N, b"pread /dev/sda after reload", n);
+    }
+
+    let sg_fd = sys_open(b"/dev/sg0\0".as_ptr(), O_RDONLY, 0);
+    if sg_fd < 0 {
+        return fail_why(N, b"reopen /dev/sg0", sg_fd);
+    }
+    let _ = sys_close(sg_fd as u64);
+
     pass(N);
 }

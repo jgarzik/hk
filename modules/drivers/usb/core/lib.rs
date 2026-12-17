@@ -1019,6 +1019,21 @@ pub mod ko {
     }
     hk_mod::export_symbol!(hk_usb_hcd_alloc);
 
+    /// Synchronously detach the HCD module's callbacks and drop its `ops.ctx`
+    /// while the HCD module is still live (must be called before `hk_usb_hcd_put`).
+    ///
+    /// # Safety
+    /// `hcd` must be null or a live pointer from `hk_usb_hcd_alloc`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn hk_usb_hcd_remove(hcd: *mut HkUsbHcd) {
+        if !hcd.is_null() {
+            // SAFETY: borrow `Arc<UsbHcd>`.
+            let h = ManuallyDrop::new(unsafe { Arc::from_raw(hcd.cast::<UsbHcd>()) });
+            h.remove();
+        }
+    }
+    hk_mod::export_symbol!(hk_usb_hcd_remove);
+
     /// Release an owned `HkUsbHcd` reference.
     ///
     /// # Safety

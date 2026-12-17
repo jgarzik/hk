@@ -751,6 +751,7 @@ unsafe extern "C" {
 
     // HCD side (`xhci_hcd.ko`)
     pub fn hk_usb_hcd_alloc(ops: *const HkUsbHcdOps, err_out: *mut i32) -> *mut HkUsbHcd;
+    pub fn hk_usb_hcd_remove(hcd: *mut HkUsbHcd);
     pub fn hk_usb_hcd_put(hcd: *mut HkUsbHcd);
     pub fn hk_usb_register_root_hub(
         hcd: *mut HkUsbHcd,
