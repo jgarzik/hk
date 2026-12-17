@@ -6,25 +6,29 @@
 
 #![cfg_attr(not(test), no_std)]
 
-#[cfg(not(test))]
 extern crate alloc;
 
-/// Lock-free single-struct ring buffer for TTY/console output (`N` must be power of two).
+use alloc::vec::Vec;
+
+/// Heap-backed ring buffer for TTY/console output (`N` must be power of two).
 pub struct Kfifo<const N: usize> {
-    buf: [u8; N],
+    buf: Vec<u8>,
     head: usize,
     tail: usize,
     len: usize,
 }
 
 impl<const N: usize> Kfifo<N> {
-    pub const fn new() -> Self {
-        Self {
-            buf: [0; N],
+    pub fn try_new() -> Result<Self, i32> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(N).map_err(|_| -12)?;
+        buf.resize(N, 0);
+        Ok(Self {
+            buf,
             head: 0,
             tail: 0,
             len: 0,
-        }
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -626,7 +630,7 @@ mod ko {
             let port = IrqSpinlock::try_new(
                 PortState {
                     out: None,
-                    fifo: Kfifo::new(),
+                    fifo: Kfifo::try_new()?,
                     urb: None,
                     tty: None,
                     busy: false,
@@ -713,7 +717,7 @@ mod tests {
 
     #[test]
     fn console_cr_after_lf() {
-        let mut f = Kfifo::<64>::new();
+        let mut f = Kfifo::<64>::try_new().unwrap();
         console_push(&mut f, b"a\nb\n\nc");
         let mut b = [0u8; 64];
         let n = f.pop(&mut b);

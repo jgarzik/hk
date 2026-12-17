@@ -1142,43 +1142,45 @@ pub(crate) mod runtime {
     }
 
     #[inline(never)]
-    fn add_lun_with_inquiry(
+    fn ensure_scsi_target(
+        g: &ScsiModGlobals,
         shost: &Arc<ScsiHostDev>,
+        host_gendev: &DeviceRef,
         scan: &mut HostScanState,
+        channel: u32,
+        id: u32,
+    ) -> ModResult<(Arc<ScsiTarget>, bool)> {
+        if let Some(t) = scan.targets.get(&(channel, id)) {
+            return Ok((t.clone(), false));
+        }
+        let tname = format!("target{}:{}:{}", shost.host_no(), channel, id);
+        let mut args = device_args_named(&tname);
+        args.parent = host_gendev.as_ptr();
+        args.bus = g.bus.as_ptr();
+        args.devtype = b"scsi_target".as_ptr();
+        args.devtype_len = b"scsi_target".len();
+        // SAFETY: all pointers in `args` are valid for the call.
+        let tdev = unsafe { device_create_raw(args) }?;
+        let t = match try_arc(ScsiTarget { dev: tdev.clone() }) {
+            Ok(t) => t,
+            Err(e) => {
+                tdev.del();
+                return Err(e);
+            }
+        };
+        scan.targets.insert((channel, id), t.clone());
+        Ok((t, true))
+    }
+
+    #[inline(never)]
+    fn alloc_sdev(
+        shost: &Arc<ScsiHostDev>,
         channel: u32,
         id: u32,
         lun: u64,
         inq: &InquiryData,
-    ) -> ModResult<()> {
-        let g = globals().ok_or(ENODEV)?;
-        if scan.devices.contains_key(&(channel, id, lun)) {
-            return Ok(());
-        }
-        let host_gendev = shost.gendev().ok_or(ENODEV)?;
-        let (target, created_target) = match scan.targets.get(&(channel, id)) {
-            Some(t) => (t.clone(), false),
-            None => {
-                let tname = format!("target{}:{}:{}", shost.host_no(), channel, id);
-                let mut args = device_args_named(&tname);
-                args.parent = host_gendev.as_ptr();
-                args.bus = g.bus.as_ptr();
-                args.devtype = b"scsi_target".as_ptr();
-                args.devtype_len = b"scsi_target".len();
-                // SAFETY: all pointers in `args` are valid for the call.
-                let tdev = unsafe { device_create_raw(args) }?;
-                let t = match try_arc(ScsiTarget { dev: tdev.clone() }) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        tdev.del();
-                        return Err(e);
-                    }
-                };
-                scan.targets.insert((channel, id), t.clone());
-                (t, true)
-            }
-        };
-
-        let sdev = match try_arc(ScsiDevice {
+    ) -> ModResult<Arc<ScsiDevice>> {
+        try_arc(ScsiDevice {
             host: shost.clone(),
             channel,
             id,
@@ -1200,7 +1202,64 @@ pub(crate) mod runtime {
             gendev: SpinLock::try_new(None, 1)?,
             sdev_dev: SpinLock::try_new(None, 1)?,
             sg: SpinLock::try_new(None, 2)?,
-        }) {
+        })
+    }
+
+    #[inline(never)]
+    fn register_sdev_bus(
+        g: &ScsiModGlobals,
+        target: &ScsiTarget,
+        sdev: &Arc<ScsiDevice>,
+        dname: &str,
+    ) -> ModResult<DeviceRef> {
+        let data_ptr = Box::into_raw(try_box(ScsiBusData::Device(sdev.clone()))?).cast::<c_void>();
+        let mut args = device_args_named(dname);
+        args.parent = target.dev.as_ptr();
+        args.bus = g.bus.as_ptr();
+        args.devtype = b"scsi_device".as_ptr();
+        args.devtype_len = b"scsi_device".len();
+        args.data = data_ptr;
+        args.drop_data = Some(drop_bus_data);
+        args.attrs = Some(sdev_attrs_cb);
+        // SAFETY: all pointers in `args` are valid; `drop_bus_data` owns `data_ptr`.
+        unsafe { device_create_raw(args) }
+    }
+
+    #[inline(never)]
+    fn register_sdev_class(
+        g: &ScsiModGlobals,
+        gendev: &DeviceRef,
+        sdev: &Arc<ScsiDevice>,
+        dname: &str,
+    ) -> ModResult<DeviceRef> {
+        let cls_data = Box::into_raw(try_box(ScsiBusData::Device(sdev.clone()))?).cast::<c_void>();
+        let mut cargs = device_args_named(dname);
+        cargs.parent = gendev.as_ptr();
+        cargs.class = g.device_class.as_ptr();
+        cargs.data = cls_data;
+        cargs.drop_data = Some(drop_bus_data);
+        // SAFETY: all pointers in `cargs` are valid.
+        unsafe { device_create_raw(cargs) }
+    }
+
+    #[inline(never)]
+    fn add_lun_with_inquiry(
+        shost: &Arc<ScsiHostDev>,
+        scan: &mut HostScanState,
+        channel: u32,
+        id: u32,
+        lun: u64,
+        inq: &InquiryData,
+    ) -> ModResult<()> {
+        let g = globals().ok_or(ENODEV)?;
+        if scan.devices.contains_key(&(channel, id, lun)) {
+            return Ok(());
+        }
+        let host_gendev = shost.gendev().ok_or(ENODEV)?;
+        let (target, created_target) =
+            ensure_scsi_target(g, shost, &host_gendev, scan, channel, id)?;
+
+        let sdev = match alloc_sdev(shost, channel, id, lun, inq) {
             Ok(s) => s,
             Err(e) => {
                 if created_target && let Some(t) = scan.targets.remove(&(channel, id)) {
@@ -1211,17 +1270,7 @@ pub(crate) mod runtime {
         };
 
         let dname = sdev.name();
-        let data_ptr = Box::into_raw(try_box(ScsiBusData::Device(sdev.clone()))?).cast::<c_void>();
-        let mut args = device_args_named(&dname);
-        args.parent = target.dev.as_ptr();
-        args.bus = g.bus.as_ptr();
-        args.devtype = b"scsi_device".as_ptr();
-        args.devtype_len = b"scsi_device".len();
-        args.data = data_ptr;
-        args.drop_data = Some(drop_bus_data);
-        args.attrs = Some(sdev_attrs_cb);
-        // SAFETY: all pointers in `args` are valid; `drop_bus_data` owns `data_ptr`.
-        let gendev = match unsafe { device_create_raw(args) } {
+        let gendev = match register_sdev_bus(g, &target, &sdev, &dname) {
             Ok(d) => d,
             Err(e) => {
                 if created_target && let Some(t) = scan.targets.remove(&(channel, id)) {
@@ -1232,17 +1281,11 @@ pub(crate) mod runtime {
         };
         *sdev.gendev.lock() = Some(gendev.clone());
 
-        let cls_data = Box::into_raw(try_box(ScsiBusData::Device(sdev.clone()))?).cast::<c_void>();
-        let mut cargs = device_args_named(&dname);
-        cargs.parent = gendev.as_ptr();
-        cargs.class = g.device_class.as_ptr();
-        cargs.data = cls_data;
-        cargs.drop_data = Some(drop_bus_data);
-        // SAFETY: all pointers in `cargs` are valid.
-        let cls_dev = match unsafe { device_create_raw(cargs) } {
+        let cls_dev = match register_sdev_class(g, &gendev, &sdev, &dname) {
             Ok(d) => d,
             Err(e) => {
-                sdev.gendev.lock().take();
+                let old = sdev.gendev.lock().take();
+                drop(old);
                 gendev.del();
                 if created_target && let Some(t) = scan.targets.remove(&(channel, id)) {
                     t.dev.del();
@@ -1408,7 +1451,8 @@ pub(crate) mod runtime {
         *shost.shost_gendev.lock() = Some(gendev.clone());
 
         let Ok(cdata) = try_box(ScsiBusData::Host(Arc::clone(&shost))) else {
-            shost.shost_gendev.lock().take();
+            let old = shost.shost_gendev.lock().take();
+            drop(old);
             gendev.del();
             return ENOMEM;
         };
@@ -1422,7 +1466,8 @@ pub(crate) mod runtime {
         let cls_dev = match unsafe { device_create_raw(cargs) } {
             Ok(d) => d,
             Err(e) => {
-                shost.shost_gendev.lock().take();
+                let old = shost.shost_gendev.lock().take();
+                drop(old);
                 gendev.del();
                 return e;
             }

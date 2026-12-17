@@ -405,16 +405,39 @@ mod ko {
     }
 
     #[inline(never)]
-    fn sd_probe_inner(drv_ctx: &SdDrvCtx, dev: *const HkDevice) -> ModResult<Box<BoundSd>> {
+    fn create_sd_class_dev(parent_ref: &DeviceRef, dev_name: &str) -> ModResult<DeviceRef> {
+        // SAFETY: `hk_scsi_disk_class` returns the live class owned by `scsi_mod.ko`.
+        let disk_class = unsafe { hk_scsi_disk_class() };
+        if disk_class.is_null() {
+            return Err(ENODEV);
+        }
+        let mut cargs = device_args_named(dev_name);
+        cargs.parent = parent_ref.as_ptr();
+        cargs.class = disk_class;
+        cargs.attrs = Some(scsi_disk_attrs_cb);
+        // SAFETY: all pointers in `cargs` are valid.
+        unsafe { device_create_raw(cargs) }
+    }
+
+    #[inline(never)]
+    fn probe_sd_unit(
+        dev: *const HkDevice,
+    ) -> ModResult<(String, String, DeviceRef, Arc<ScsiDisk>)> {
         // SAFETY: `dev` is a live `SCSI_BUS` device.
         let sdev =
             unsafe { ScsiDevHandle::from_owned(hk_scsi_dev_from_device(dev)) }.ok_or(ENODEV)?;
         let info = sdev.info().ok_or(ENODEV)?;
         let dev_name = format!("{}:{}:{}:{}", info.host_no, info.channel, info.id, info.lun);
+        let model_str = String::from(core::str::from_utf8(&info.model).unwrap_or("").trim());
         // SAFETY: `dev` is live for the duration of `probe`.
         let parent_ref = unsafe { DeviceRef::from_borrowed_raw(dev) }.ok_or(ENODEV)?;
-
         let scsi_disk = try_arc(ScsiDisk::probe(sdev, &dev_name)?)?;
+        Ok((dev_name, model_str, parent_ref, scsi_disk))
+    }
+
+    #[inline(never)]
+    fn sd_probe_inner(drv_ctx: &SdDrvCtx, dev: *const HkDevice) -> ModResult<Box<BoundSd>> {
+        let (dev_name, model_str, parent_ref, scsi_disk) = probe_sd_unit(dev)?;
         let index = SdIndex::alloc(&drv_ctx.ida)?;
         let i = index.id;
         register_blkdev(major::SCSI_DISK, "sd")?;
@@ -428,18 +451,7 @@ mod ko {
             _pad: [0; 3],
         };
         let dname = disk_name("sd", i);
-
-        // SAFETY: `hk_scsi_disk_class` returns the live class owned by `scsi_mod.ko`.
-        let disk_class = unsafe { hk_scsi_disk_class() };
-        if disk_class.is_null() {
-            return Err(ENODEV);
-        }
-        let mut cargs = device_args_named(&dev_name);
-        cargs.parent = parent_ref.as_ptr();
-        cargs.class = disk_class;
-        cargs.attrs = Some(scsi_disk_attrs_cb);
-        // SAFETY: all pointers in `cargs` are valid.
-        let disk_cls = unsafe { device_create_raw(cargs) }?;
+        let disk_cls = create_sd_class_dev(&parent_ref, &dev_name)?;
 
         let dctx = try_box(DiskCtx {
             disk: scsi_disk.clone(),
@@ -471,16 +483,11 @@ mod ko {
         } {
             Ok(reg) => reg,
             Err(e) => {
-                // `hk_disk_add` calls `drop_ctx` on error after `DropCtx` wraps it, or
-                // only fails before `Disk::new`; wait: `hk_disk_add` wraps `DropCtx`
-                // immediately at entry before any fallible call, so `dctx_raw` is already
-                // freed on error. Just delete `disk_cls`.
                 disk_cls.del();
                 return Err(e);
             }
         };
 
-        let model_str = core::str::from_utf8(&info.model).unwrap_or("").trim();
         hk_mod::printkln!(
             "sd {}: [{}] {} ({} MB, {} byte sectors)",
             dev_name,

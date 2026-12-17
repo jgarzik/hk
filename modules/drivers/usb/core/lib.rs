@@ -146,8 +146,8 @@ pub mod ko {
         pub bus: Bus,
         // 4. Support state
         pub bus_ida: Arc<Ida>,
-        dynids: SpinLock<Vec<DynIdEntry>>,
-        pub usbfs_claims: SpinLock<BTreeMap<usize, (Weak<UsbDevState>, u8)>>,
+        dynids: SleepMutex<Vec<DynIdEntry>>,
+        pub usbfs_claims: SleepMutex<BTreeMap<usize, (Weak<UsbDevState>, u8)>>,
         pub kill_urb_wq: WaitQueue,
         pub owner: ModuleOwner,
     }
@@ -555,6 +555,14 @@ pub mod ko {
     }
 
     /// # Safety
+    /// `dev` must be a live `*const HkDevice` during its `attrs` callback.
+    #[inline(never)]
+    unsafe fn add_str_attr(dev: *const HkDevice, name: &str, v: String) -> ModResult<()> {
+        // SAFETY: `dev` is live during `attrs` callback.
+        unsafe { dev_create_file_show(dev, name, 0o444, move |o| o.bytes(v.as_bytes())) }
+    }
+
+    /// # Safety
     /// Invoked by `hk_device_create` for `DEVTYPE=usb_device`.
     unsafe extern "C" fn usb_dev_attrs_cb(_ctx: *mut c_void, dev: *const HkDevice) -> i32 {
         let create = || -> ModResult<()> {
@@ -569,36 +577,53 @@ pub mod ko {
                     String::new()
                 }
             };
-            let files: [(&str, String); 17] = [
-                ("idVendor", format!("{:04x}\n", d.vendor_id)),
-                ("idProduct", format!("{:04x}\n", d.product_id)),
-                ("bcdDevice", format!("{:04x}\n", d.bcd_device)),
-                ("bDeviceClass", format!("{:02x}\n", d.device_class)),
-                ("bDeviceSubClass", format!("{:02x}\n", d.device_subclass)),
-                ("bDeviceProtocol", format!("{:02x}\n", d.device_protocol)),
-                ("bNumConfigurations", format!("{}\n", d.num_configurations)),
-                ("bMaxPacketSize0", format!("{}\n", d.max_packet_size0)),
-                ("bConfigurationValue", cfg(format!("{}\n", d.config.value))),
-                (
-                    "bNumInterfaces",
-                    cfg(format!("{:2}\n", d.config.num_interfaces)),
-                ),
-                ("bmAttributes", cfg(format!("{:2x}\n", d.config.attributes))),
-                ("bMaxPower", cfg(format!("{}mA\n", max_power_ma(d)))),
-                ("speed", format!("{}\n", speed_mbps(d.speed))),
-                ("busnum", format!("{}\n", n.busnum)),
-                ("devnum", format!("{}\n", n.devnum)),
-                ("devpath", format!("{}\n", n.devpath)),
-                (
-                    "version",
-                    format!("{:2x}.{:02x}\n", d.bcd_usb >> 8, d.bcd_usb & 0xff),
-                ),
-            ];
             // SAFETY: `dev` is live during `attrs` callback.
             unsafe {
-                for (name, v) in files {
-                    dev_create_file_show(dev, name, 0o444, move |o| o.bytes(v.as_bytes()))?;
-                }
+                add_str_attr(dev, "idVendor", format!("{:04x}\n", d.vendor_id))?;
+                add_str_attr(dev, "idProduct", format!("{:04x}\n", d.product_id))?;
+                add_str_attr(dev, "bcdDevice", format!("{:04x}\n", d.bcd_device))?;
+                add_str_attr(dev, "bDeviceClass", format!("{:02x}\n", d.device_class))?;
+                add_str_attr(
+                    dev,
+                    "bDeviceSubClass",
+                    format!("{:02x}\n", d.device_subclass),
+                )?;
+                add_str_attr(
+                    dev,
+                    "bDeviceProtocol",
+                    format!("{:02x}\n", d.device_protocol),
+                )?;
+                add_str_attr(
+                    dev,
+                    "bNumConfigurations",
+                    format!("{}\n", d.num_configurations),
+                )?;
+                add_str_attr(dev, "bMaxPacketSize0", format!("{}\n", d.max_packet_size0))?;
+                add_str_attr(
+                    dev,
+                    "bConfigurationValue",
+                    cfg(format!("{}\n", d.config.value)),
+                )?;
+                add_str_attr(
+                    dev,
+                    "bNumInterfaces",
+                    cfg(format!("{:2}\n", d.config.num_interfaces)),
+                )?;
+                add_str_attr(
+                    dev,
+                    "bmAttributes",
+                    cfg(format!("{:2x}\n", d.config.attributes)),
+                )?;
+                add_str_attr(dev, "bMaxPower", cfg(format!("{}mA\n", max_power_ma(d))))?;
+                add_str_attr(dev, "speed", format!("{}\n", speed_mbps(d.speed)))?;
+                add_str_attr(dev, "busnum", format!("{}\n", n.busnum))?;
+                add_str_attr(dev, "devnum", format!("{}\n", n.devnum))?;
+                add_str_attr(dev, "devpath", format!("{}\n", n.devpath))?;
+                add_str_attr(
+                    dev,
+                    "version",
+                    format!("{:2x}.{:02x}\n", d.bcd_usb >> 8, d.bcd_usb & 0xff),
+                )?;
                 let node = n.clone();
                 dev_create_file_show(dev, "maxchild", 0o444, move |o| {
                     let _ = writeln!(o, "{}", node.maxchild.load(Ordering::Acquire));
@@ -620,20 +645,19 @@ pub mod ko {
                 return Ok(());
             };
             let mi = n.dev.match_info();
-            let files: [(&str, String); 7] = [
-                ("bInterfaceNumber", format!("{:02x}\n", f.number)),
-                ("bAlternateSetting", format!("{:2}\n", f.alternate_setting)),
-                ("bNumEndpoints", format!("{:02x}\n", f.num_endpoints)),
-                ("bInterfaceClass", format!("{:02x}\n", f.class)),
-                ("bInterfaceSubClass", format!("{:02x}\n", f.subclass)),
-                ("bInterfaceProtocol", format!("{:02x}\n", f.protocol)),
-                ("modalias", format!("{}\n", modalias(&mi, &f))),
-            ];
             // SAFETY: `dev` is live during `attrs` callback.
             unsafe {
-                for (name, v) in files {
-                    dev_create_file_show(dev, name, 0o444, move |o| o.bytes(v.as_bytes()))?;
-                }
+                add_str_attr(dev, "bInterfaceNumber", format!("{:02x}\n", f.number))?;
+                add_str_attr(
+                    dev,
+                    "bAlternateSetting",
+                    format!("{:2}\n", f.alternate_setting),
+                )?;
+                add_str_attr(dev, "bNumEndpoints", format!("{:02x}\n", f.num_endpoints))?;
+                add_str_attr(dev, "bInterfaceClass", format!("{:02x}\n", f.class))?;
+                add_str_attr(dev, "bInterfaceSubClass", format!("{:02x}\n", f.subclass))?;
+                add_str_attr(dev, "bInterfaceProtocol", format!("{:02x}\n", f.protocol))?;
+                add_str_attr(dev, "modalias", format!("{}\n", modalias(&mi, &f)))?;
             }
             Ok(())
         };
@@ -768,7 +792,8 @@ pub mod ko {
         match unsafe { device_create_raw(args) } {
             Ok(d) => Ok(d),
             Err(e) => {
-                node.chardev.lock().take();
+                let old = node.chardev.lock().take();
+                drop(old);
                 Err(e)
             }
         }
@@ -805,7 +830,8 @@ pub mod ko {
 
     pub fn usb_disconnect_device(dev: &DeviceRef) {
         if let Some(node) = usb_devnode_of_raw(dev.as_ptr()) {
-            node.chardev.lock().take();
+            let old = node.chardev.lock().take();
+            drop(old);
             node.disconnect_open_files();
         }
         dev.del();
@@ -838,6 +864,51 @@ pub mod ko {
         }
     }
 
+    #[inline(never)]
+    fn create_one_intf(
+        g: &UsbCoreGlobals,
+        dev: *const HkDevice,
+        n: &Arc<UsbDevNode>,
+        f: &UsbInterface,
+    ) -> Option<(u8, DeviceRef)> {
+        let name = format!(
+            "{}-{}:{}.{}",
+            n.busnum, n.devpath, n.dev.config.value, f.number
+        );
+        let ifno = f.number;
+        let inode = match try_arc(UsbIntfNode { intf: f.clone() }) {
+            Ok(v) => v,
+            Err(e) => {
+                hk_mod::printkln!("usb {}: interface alloc failed: {e}", name);
+                return None;
+            }
+        };
+        let data_ptr = match try_box(UsbBusData::Interface(inode)) {
+            Ok(b) => Box::into_raw(b).cast::<c_void>(),
+            Err(e) => {
+                hk_mod::printkln!("usb {}: interface box failed: {e}", name);
+                return None;
+            }
+        };
+        let mut iargs = device_args_named(&name);
+        iargs.parent = dev;
+        iargs.bus = g.bus.as_ptr();
+        iargs.devtype = b"usb_interface".as_ptr();
+        iargs.devtype_len = b"usb_interface".len();
+        iargs.data = data_ptr;
+        iargs.drop_data = Some(drop_usb_bus_data);
+        iargs.attrs = Some(usb_intf_attrs_cb);
+        // SAFETY: all pointers in `iargs` are valid.
+        match unsafe { device_create_raw(iargs) } {
+            Ok(i) => Some((ifno, i)),
+            Err(e) => {
+                hk_mod::printkln!("usb {}: interface add failed: {e}", name);
+                None
+            }
+        }
+    }
+
+    #[inline(never)]
     fn generic_probe_inner(dev: *const HkDevice) -> ModResult<Box<UsbGeneric>> {
         let g = globals().ok_or(ENODEV)?;
         let n = usb_devnode_of_raw(dev).ok_or(ENODEV)?;
@@ -847,40 +918,9 @@ pub mod ko {
         })?;
         if n.dev.config.value != 0 {
             for f in cur_altsettings(&n.dev.interfaces) {
-                let name = format!(
-                    "{}-{}:{}.{}",
-                    n.busnum, n.devpath, n.dev.config.value, f.number
-                );
-                let ifno = f.number;
-                let inode = match try_arc(UsbIntfNode { intf: f.clone() }) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        hk_mod::printkln!("usb {}: interface alloc failed: {e}", name);
-                        continue;
-                    }
-                };
-                let data_ptr = match try_box(UsbBusData::Interface(inode)) {
-                    Ok(b) => Box::into_raw(b).cast::<c_void>(),
-                    Err(e) => {
-                        hk_mod::printkln!("usb {}: interface box failed: {e}", name);
-                        continue;
-                    }
-                };
-                let mut iargs = device_args_named(&name);
-                iargs.parent = dev;
-                iargs.bus = g.bus.as_ptr();
-                iargs.devtype = b"usb_interface".as_ptr();
-                iargs.devtype_len = b"usb_interface".len();
-                iargs.data = data_ptr;
-                iargs.drop_data = Some(drop_usb_bus_data);
-                iargs.attrs = Some(usb_intf_attrs_cb);
-                // SAFETY: all pointers in `iargs` are valid.
-                match unsafe { device_create_raw(iargs) } {
-                    Ok(i) => {
-                        n.intfs.lock().push((ifno, i.clone()));
-                        bound.intfs.push(i);
-                    }
-                    Err(e) => hk_mod::printkln!("usb {}: interface add failed: {e}", name),
+                if let Some((ifno, i)) = create_one_intf(g, dev, &n, f) {
+                    n.intfs.lock().push((ifno, i.clone()));
+                    bound.intfs.push(i);
                 }
             }
         }
@@ -1038,7 +1078,13 @@ pub mod ko {
             ports.extend_from_slice(unsafe { core::slice::from_raw_parts(rh_ports, rh_ports_len) });
         }
 
-        let build = || -> ModResult<Box<UsbRootHub>> {
+        #[inline(never)]
+        fn build_root_hub_node(
+            g: &UsbCoreGlobals,
+            hcd_arc: Arc<UsbHcd>,
+            super_speed: bool,
+            ports: Vec<u8>,
+        ) -> ModResult<(UsbBusnum, String, Arc<UsbDevNode>)> {
             let num = UsbBusnum::alloc(&g.bus_ida)?;
             let busnum = num.busnum;
             let mut rh_dev = root_hub_desc(super_speed);
@@ -1059,7 +1105,12 @@ pub mod ko {
                 intfs: SleepMutex::try_new(Vec::new(), 1)?,
                 open_files: SleepMutex::try_new(Vec::new(), 1)?,
             })?;
-            let root = usb_new_device(&parent, &format!("usb{busnum}"), node)?;
+            Ok((num, format!("usb{busnum}"), node))
+        }
+
+        let build = || -> ModResult<Box<UsbRootHub>> {
+            let (num, name, node) = build_root_hub_node(g, hcd_arc, super_speed, ports)?;
+            let root = usb_new_device(&parent, &name, node)?;
             try_box(UsbRootHub { _busnum: num, root })
         };
 
@@ -1712,8 +1763,8 @@ pub mod ko {
             let bh_wq = Workqueue::try_new("usb_bh", HK_WQ_HIGHPRI)?;
             let hub_wq = Workqueue::try_new("usb_hub_wq", 0)?;
             let bus_ida = try_arc(Ida::try_new()?)?;
-            let dynids = SpinLock::try_new(Vec::new(), 2)?;
-            let usbfs_claims = SpinLock::try_new(BTreeMap::new(), 2)?;
+            let dynids = SleepMutex::try_new(Vec::new(), 2)?;
+            let usbfs_claims = SleepMutex::try_new(BTreeMap::new(), 2)?;
             let kill_urb_wq = WaitQueue::try_new()?;
 
             let bus_ops = HkBusOps {

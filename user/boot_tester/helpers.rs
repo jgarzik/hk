@@ -3,9 +3,10 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use hk_syscall::{
-    AF_INET, O_RDONLY, SIGKILL, SOCK_DGRAM, Timespec, UtsName, Zeroable, sys_close,
-    sys_finit_module, sys_ioctl, sys_kill, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_read,
-    sys_socket, sys_uname, sys_wait4, sys_write,
+    AF_INET, O_DIRECTORY, O_RDONLY, SIGKILL, SOCK_DGRAM, Timespec, UtsName, Zeroable, sys_close,
+    sys_execve, sys_exit, sys_finit_module, sys_fork, sys_getdents64, sys_ioctl, sys_kill,
+    sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_read, sys_socket, sys_uname, sys_wait4,
+    sys_write,
 };
 
 pub const STDOUT: u64 = 1;
@@ -82,6 +83,151 @@ pub fn dev_setup() {
                 let _ = sys_close(fd as u64);
             }
         }
+    } else {
+        coldplug_modules();
+    }
+}
+
+/// Invoke `/sbin/modprobe -q -- <arg>` (NUL-terminated `arg`); returns true on exit 0.
+pub fn run_modprobe(arg: &[u8]) -> bool {
+    let pid = sys_fork();
+    if pid < 0 {
+        return false;
+    }
+    if pid == 0 {
+        let prog = b"/sbin/modprobe\0";
+        let q = b"-q\0";
+        let sep = b"--\0";
+        let argv = [
+            prog.as_ptr(),
+            q.as_ptr(),
+            sep.as_ptr(),
+            arg.as_ptr(),
+            core::ptr::null(),
+        ];
+        let envp = [b"PATH=/sbin:/bin\0".as_ptr(), core::ptr::null()];
+        let _ = sys_execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        sys_exit(127);
+    }
+    let mut st: i32 = 0;
+    let _ = sys_wait4(pid, &mut st as *mut i32, 0, 0);
+    st == 0
+}
+
+fn proc_modules_lines() -> usize {
+    let mut buf = [0u8; 4096];
+    let n = read_file(b"/proc/modules\0", &mut buf);
+    if n <= 0 {
+        return 0;
+    }
+    buf[..n as usize].iter().filter(|&&b| b == b'\n').count()
+}
+
+/// Standard userspace modalias coldplug pass (no udevd in boot_tester PID 1):
+/// reads `/sys/bus/{pci,usb,scsi}/devices/*/modalias` and invokes
+/// `/sbin/modprobe -q -- <modalias>` until no new modules load, then loads `sg`
+/// if a SCSI bus is present (matching Linux udev's `80-drivers.rules`).
+pub fn coldplug_modules() {
+    const BUS_DIRS: [&[u8]; 3] = [
+        b"/sys/bus/pci/devices",
+        b"/sys/bus/usb/devices",
+        b"/sys/bus/scsi/devices",
+    ];
+    let mut seen = [[0u8; 128]; 48];
+    let mut seen_len = [0usize; 48];
+    let mut seen_n = 0usize;
+
+    for _pass in 0..5 {
+        let before = proc_modules_lines();
+        for dir in BUS_DIRS {
+            let mut dpath = [0u8; 64];
+            dpath[..dir.len()].copy_from_slice(dir);
+            dpath[dir.len()] = 0;
+            let fd = sys_open(dpath.as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+            if fd < 0 {
+                continue;
+            }
+            let mut dbuf = [0u8; 2048];
+            loop {
+                let r = sys_getdents64(fd as u64, dbuf.as_mut_ptr(), dbuf.len() as u64);
+                if r <= 0 {
+                    break;
+                }
+                let mut off = 0usize;
+                while off < r as usize {
+                    let reclen = u16::from_ne_bytes([dbuf[off + 16], dbuf[off + 17]]) as usize;
+                    if reclen == 0 {
+                        break;
+                    }
+                    let raw = &dbuf[off + 19..off + reclen];
+                    let nlen = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                    let name = &raw[..nlen];
+                    off += reclen;
+                    if name == b"." || name == b".." || name.is_empty() {
+                        continue;
+                    }
+                    let tail = b"/modalias\0";
+                    let total = dir.len() + 1 + name.len() + tail.len();
+                    if total > 192 {
+                        continue;
+                    }
+                    let mut mpath = [0u8; 192];
+                    let mut pos = 0;
+                    mpath[pos..pos + dir.len()].copy_from_slice(dir);
+                    pos += dir.len();
+                    mpath[pos] = b'/';
+                    pos += 1;
+                    mpath[pos..pos + name.len()].copy_from_slice(name);
+                    pos += name.len();
+                    mpath[pos..pos + tail.len()].copy_from_slice(tail);
+
+                    let mut alias = [0u8; 128];
+                    let n = read_file(&mpath[..total], &mut alias[..127]);
+                    if n <= 0 {
+                        continue;
+                    }
+                    let mut alen = n as usize;
+                    while alen > 0 && (alias[alen - 1] == b'\n' || alias[alen - 1] == b'\r') {
+                        alen -= 1;
+                    }
+                    if alen == 0 {
+                        continue;
+                    }
+                    let mut dup = false;
+                    for i in 0..seen_n {
+                        if seen_len[i] == alen && seen[i][..alen] == alias[..alen] {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if dup {
+                        continue;
+                    }
+                    if seen_n < seen.len() {
+                        seen[seen_n][..alen].copy_from_slice(&alias[..alen]);
+                        seen_len[seen_n] = alen;
+                        seen_n += 1;
+                    }
+                    alias[alen] = 0;
+                    let _ = run_modprobe(&alias[..=alen]);
+                }
+            }
+            let _ = sys_close(fd as u64);
+        }
+        let after = proc_modules_lines();
+        if after == before {
+            break;
+        }
+    }
+
+    let scsi_fd = sys_open(
+        b"/sys/bus/scsi/devices\0".as_ptr(),
+        O_RDONLY | O_DIRECTORY,
+        0,
+    );
+    if scsi_fd >= 0 {
+        let _ = sys_close(scsi_fd as u64);
+        let _ = run_modprobe(b"sg\0");
     }
 }
 

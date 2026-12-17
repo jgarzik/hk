@@ -564,7 +564,7 @@ mod ko {
     }
 
     #[inline(never)]
-    fn usb_storage_probe_inner(dev: *const HkDevice) -> ModResult<Box<UsbStorage>> {
+    fn alloc_msc_host(dev: *const HkDevice) -> ModResult<(Arc<UsbMscDevice>, *mut HkScsiHost)> {
         // SAFETY: `dev` is live during `probe`.
         let intf_raw = unsafe { hk_usb_intf_from_device(dev) };
         if intf_raw.is_null() {
@@ -622,17 +622,19 @@ mod ko {
         };
         let mut err = ENOMEM;
         let pname = b"usb-storage";
-        // SAFETY: `pname` and `hops` are valid.
+        // SAFETY: `pname` and `hops` are valid; `hk_scsi_host_alloc` owns `ctx_raw`.
         let shost = unsafe {
             hk_scsi_host_alloc(pname.as_ptr(), pname.len(), &raw const hops, &raw mut err)
         };
         if shost.is_null() {
-            // `hk_scsi_host_alloc` only invokes `drop_ctx` if `HostTransport` was constructed
-            // inside `try_arc` (and failed there), otherwise it hasn't wrapped it; wait — check!
-            // If `HostIndex::alloc` failed before `HostTransport`, `ctx_raw` was not wrapped.
-            // To avoid ambiguity, only fail if `shost` is null.
             return Err(err);
         }
+        Ok((msc_dev, shost))
+    }
+
+    #[inline(never)]
+    fn usb_storage_probe_inner(dev: *const HkDevice) -> ModResult<Box<UsbStorage>> {
+        let (msc_dev, shost) = alloc_msc_host(dev)?;
         // SAFETY: `shost` and `dev` are live.
         let add_rc = unsafe { hk_scsi_host_add(shost, dev) };
         if add_rc != 0 {

@@ -1512,6 +1512,34 @@ pub mod imp {
     }
 
     #[inline(never)]
+    fn alloc_xhci_hcd(xhci: &Arc<Xhci>) -> ModResult<*mut HkUsbHcd> {
+        let hcd_ctx = Arc::into_raw(xhci.clone()).cast_mut().cast::<c_void>();
+        let ops = HkUsbHcdOps {
+            ctx: hcd_ctx,
+            dma_mask: xhci.dma_mask,
+            urb_enqueue: hcd_urb_enqueue,
+            urb_dequeue: hcd_urb_dequeue,
+            endpoint_reset: hcd_endpoint_reset,
+            enable_address_device: hcd_enable_address_device,
+            evaluate_ep0: hcd_evaluate_ep0,
+            configure_eps: hcd_configure_eps,
+            free_device: hcd_free_device,
+            update_hub_device: hcd_update_hub_device,
+            root_port_status: hcd_root_port_status,
+            root_port_reset: hcd_root_port_reset,
+            root_port_clear_changes: hcd_root_port_clear_changes,
+            root_port_power: hcd_root_port_power,
+            register_rh_notify: hcd_register_rh_notify,
+            unregister_rh_notify: hcd_unregister_rh_notify,
+            drop_ctx: Some(hcd_drop_ctx),
+        };
+        let mut err = ENOMEM;
+        // SAFETY: `ops` is valid; `hk_usb_hcd_alloc` unconditionally takes ownership of `hcd_ctx`.
+        let hcd = unsafe { hk_usb_hcd_alloc(&raw const ops, &raw mut err) };
+        if hcd.is_null() { Err(err) } else { Ok(hcd) }
+    }
+
+    #[inline(never)]
     fn xhci_probe_inner(dev: *const HkDevice) -> ModResult<Box<XhciDeviceHandle>> {
         // SAFETY: `dev` is live during `probe`.
         let dev_ref = unsafe { DeviceRef::from_borrowed_raw(dev) }.ok_or(ENODEV)?;
@@ -1550,35 +1578,15 @@ pub mod imp {
             xhci.usb3_ports.len()
         );
 
-        let hcd_ctx = Arc::into_raw(xhci.clone()).cast_mut().cast::<c_void>();
-        let ops = HkUsbHcdOps {
-            ctx: hcd_ctx,
-            dma_mask: xhci.dma_mask,
-            urb_enqueue: hcd_urb_enqueue,
-            urb_dequeue: hcd_urb_dequeue,
-            endpoint_reset: hcd_endpoint_reset,
-            enable_address_device: hcd_enable_address_device,
-            evaluate_ep0: hcd_evaluate_ep0,
-            configure_eps: hcd_configure_eps,
-            free_device: hcd_free_device,
-            update_hub_device: hcd_update_hub_device,
-            root_port_status: hcd_root_port_status,
-            root_port_reset: hcd_root_port_reset,
-            root_port_clear_changes: hcd_root_port_clear_changes,
-            root_port_power: hcd_root_port_power,
-            register_rh_notify: hcd_register_rh_notify,
-            unregister_rh_notify: hcd_unregister_rh_notify,
-            drop_ctx: Some(hcd_drop_ctx),
+        let hcd = match alloc_xhci_hcd(&xhci) {
+            Ok(h) => h,
+            Err(err) => {
+                xhci.stop();
+                drop(irq);
+                pci_dev.disable_device();
+                return Err(err);
+            }
         };
-        let mut err = ENOMEM;
-        // SAFETY: `ops` is valid; `hk_usb_hcd_alloc` unconditionally takes ownership of `hcd_ctx`.
-        let hcd = unsafe { hk_usb_hcd_alloc(&raw const ops, &raw mut err) };
-        if hcd.is_null() {
-            xhci.stop();
-            drop(irq);
-            pci_dev.disable_device();
-            return Err(err);
-        }
 
         let mut rh_err = ENOMEM;
         // SAFETY: `hcd`, `dev`, and `usb2_ports` are valid.

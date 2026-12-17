@@ -293,11 +293,13 @@ pub fn load_module(elf_bytes: &[u8], _uargs: &str, flags: u32) -> Result<(), Ker
     drop(lock);
 
     let tid = crate::task::percpu::current_tid();
-    {
-        let mut l = LOADING.lock();
-        let _ = l.try_reserve(1);
-        l.push((tid, m.clone()));
-    }
+    let _ = kmem::grow_locked(
+        || LOADING.lock(),
+        |g| &mut **g,
+        |mut l| {
+            l.push((tid, m.clone()));
+        },
+    );
     let init_rc = match init_fn {
         Some(f) => f(),
         None => 0,

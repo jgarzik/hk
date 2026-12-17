@@ -12,5 +12,4 @@ pub mod pci;
 pub mod rtc;
 #[cfg(target_arch = "x86_64")]
 pub mod serial;
-pub mod usb;
 pub mod virtio;

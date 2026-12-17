@@ -1067,14 +1067,17 @@ pub mod imp {
         let status = as_urb.status.load(Ordering::Acquire);
         let actual_len = as_urb.actual_length.load(Ordering::Acquire) as usize;
         if as_urb.is_in && actual_len > 0 && as_urb.user_buf_ptr != 0 {
-            let rh = as_urb.rh_data.lock().clone();
+            let rh = as_urb.rh_data.lock().take();
             if let Some(rh) = rh {
                 let n = rh.len().min(actual_len);
                 copy_to_user(as_urb.user_buf_ptr, &rh[..n])?;
-            } else if let Some(urb) = as_urb.urb.lock().clone() {
-                let mut tmp = try_vec(actual_len, 0u8)?;
-                let n = urb.copy_out(&mut tmp).map_err(usb_err_to_errno)?;
-                copy_to_user(as_urb.user_buf_ptr, &tmp[..n.min(actual_len)])?;
+            } else {
+                let urb = as_urb.urb.lock().clone();
+                if let Some(urb) = urb {
+                    let mut tmp = try_vec(actual_len, 0u8)?;
+                    let n = urb.copy_out(&mut tmp).map_err(usb_err_to_errno)?;
+                    copy_to_user(as_urb.user_buf_ptr, &tmp[..n.min(actual_len)])?;
+                }
             }
         }
         let st_addr = as_urb

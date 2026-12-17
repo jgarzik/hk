@@ -51,7 +51,7 @@ pub mod imp {
     };
     use hk_mod::drv_abi::{HkDevice, HkDriverOps};
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
-    use hk_mod::sync::{SleepMutex, SpinLock, mdelay};
+    use hk_mod::sync::{Completion, SleepMutex, SpinLock, mdelay};
     use hk_mod::work::Work;
     use hk_mod::{try_arc, try_box};
     use hk_usb_abi::{
@@ -516,12 +516,13 @@ pub mod imp {
             }
             drop(st);
 
-            if !self.is_root
-                && !self.disconnecting.load(Ordering::Acquire)
-                && let Some(urb) = self.int_urb.lock().clone()
-                && !urb.in_flight()
-            {
-                let _ = usb_submit_urb(&urb);
+            if !self.is_root && !self.disconnecting.load(Ordering::Acquire) {
+                let urb = self.int_urb.lock().clone();
+                if let Some(urb) = urb
+                    && !urb.in_flight()
+                {
+                    let _ = usb_submit_urb(&urb);
+                }
             }
         }
 
@@ -529,10 +530,14 @@ pub mod imp {
             self.disconnecting.store(true, Ordering::Release);
             if self.is_root {
                 self.hcd.unregister_rh_notify(self.super_speed);
-            } else if let Some(urb) = self.int_urb.lock().take() {
-                usb_poison_urb(&urb);
+            } else {
+                let urb = self.int_urb.lock().take();
+                if let Some(urb) = urb {
+                    usb_poison_urb(&urb);
+                }
             }
-            if let Some(w) = self.work.lock().clone() {
+            let w = self.work.lock().clone();
+            if let Some(w) = w {
                 w.flush();
             }
 
@@ -561,7 +566,8 @@ pub mod imp {
             for pdev in ports.into_iter().rev() {
                 pdev.del();
             }
-            self.work.lock().take();
+            let w = self.work.lock().take();
+            drop(w);
         }
     }
 
@@ -776,7 +782,28 @@ pub mod imp {
     fn hub_probe_inner(intf_dev: *const HkDevice) -> ModResult<Box<BoundHub>> {
         let HubSetup { hub, int_ep } = setup_hub(intf_dev)?;
         let bound = try_box(BoundHub { hub: hub.clone() })?;
-        hub.scan_initial();
+        if hub.is_root
+            && let Some(g) = globals()
+            && let Ok(done) = try_arc(Completion::try_new()?)
+        {
+            // Offload root-hub initial port enumeration onto `usb_hub_wq` (fresh
+            // 16 KiB kernel stack) and wait synchronously so caller stack depth
+            // (`finit_module` / sysfs `bind`) stays shallow while preserving exact
+            // synchronous uevent ordering (`add@/usbN -> add@/block/sdX -> bind@`).
+            let h = hub.clone();
+            let d = done.clone();
+            if let Ok(scan_work) = Work::try_new(move || {
+                h.scan_initial();
+                d.complete_all();
+            }) {
+                g.hub_wq.queue(&scan_work);
+                done.wait();
+            } else {
+                hub.scan_initial();
+            }
+        } else {
+            hub.scan_initial();
+        }
         if let Some((ep_addr, maxp)) = int_ep {
             arm_hub_int_urb(&hub, ep_addr, maxp);
         }
