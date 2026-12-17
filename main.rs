@@ -382,9 +382,10 @@ pub(crate) fn kmain() -> ! {
 
     // RAM disk rd0 (Linux brd_init, a device initcall)
     let _ = crate::block::create_ramdisk(0, DEFAULT_RAMDISK_SIZE_MB);
-    // Late initcalls: shrinker registry and fault-injection knobs (Linux
-    // failslab_debugfs_init, fail_page_alloc_debugfs)
+    // Late initcalls: shrinker registry, kswapd0 daemon, and fault-injection
+    // knobs (Linux failslab_debugfs_init, fail_page_alloc_debugfs)
     mm::shrinker::init();
+    mm::swap::vmscan::start_kswapd();
     mm::fault_inject::init_debugfs();
 
     // pid 1's root and working directory: the VFS exists now

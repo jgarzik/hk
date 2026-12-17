@@ -2407,7 +2407,8 @@ pub struct Zone {
 
 #### LRU (mm/swap/lru.rs; Linux mm/swap.c lruvec)
 
-- `Lruvec.lock` (`IrqSpinlock`, Linux lruvec->lru_lock): the LRU lists,
+- `Lruvec.lock` (`IrqSpinlock`, Linux lruvec->lru_lock): the four LRU
+  lists (`InactiveAnon`, `ActiveAnon`, `InactiveFile`, `ActiveFile`),
   linked through struct page (`next`/`prev`, owned by the list while
   PG_LRU is set). IRQ-safe because a page leaves its list when it is
   freed (`lru::page_freed`, from the allocator's release with no
@@ -2420,23 +2421,41 @@ pub struct Zone {
   under its lock, then added under `Lruvec.lock` (never both held), then
   its references dropped. `lru_add_drain_all` drains every CPU's batch
   from the caller under each batch's lock (Linux asks each CPU through
-  a work item).
+  a work item). `mark_page_accessed` (`PG_REFERENCED` / `PG_ACTIVE`
+  second-chance promotion) is called with no `i_pages` or `Lruvec.lock`
+  held (it takes `Lruvec.lock` only on the inactive->active promotion).
 - Isolation (reclaim) takes a page off a list under `Lruvec.lock` only
   if it can take a reference (get_page_unless_zero): a page whose count
   reached 0 is left for `page_freed`, which takes the lock and unlinks
   it. Reclaim never takes an mmap_lock while holding it.
 
-#### Reclaim (mm/swap/vmscan.rs; Linux mm/vmscan.c)
+#### Reclaim (mm/swap/vmscan.rs, mm/filemap.rs; Linux mm/vmscan.c)
 
 - `shrink_folio_list` works on pages it isolated (each with a
-  reference) and holds no lock between pages. Per page: page lock by
-  trylock (never waits), then swap cache add (cache lock, then slot
-  counts), the reverse map (AnonVma.chain for reading -> PTE lock ->
-  slot counts, TLB flush), the swap write with only the page lock
-  held (block I/O sleeps), and the delete with its count frozen under
-  the cache lock. It never takes an mmap_lock (callers may hold one for
-  reading: MADV_PAGEOUT, a fault's direct reclaim), and holds no
-  spinlock across I/O or a sleeping lock.
+  reference) and holds no lock between pages.
+  - Anon page: page lock by trylock (never waits), PTE accessed check
+    (`folio_referenced_anon`: `AnonVmaRoot.rwsem` read -> PTE lock),
+    swap cache add (cache lock, then slot counts), reverse map
+    (`AnonVmaRoot.rwsem` read -> PTE lock -> slot counts, TLB flush),
+    swap write with only the page lock held (block I/O sleeps), and the
+    delete with its count frozen under the cache lock.
+  - File page (`filemap::reclaim_file_page`): page lock by trylock
+    (never waits), `host_igrab` + `super_trylock_shared` (`s_umount`
+    read trylock so unmount never deadlocks), PTE accessed check and
+    unmap (`i_mmap` read -> PTE lock, propagating hardware dirty bit),
+    dirty writeback (`Aops::writepage` with only page lock + `s_umount`
+    read held), `filemap_release_folio` (strips buffer heads under page
+    lock + `i_private_lock`), and refcount freeze (`2 -> 0`) + XArray
+    erase under `i_pages.lock()`. `s_umount` and the `InodeRef` are
+    always dropped AFTER releasing the page lock so a final `iput`
+    never nests under a page lock.
+  - Neither path ever takes an `mmap_lock` (callers may hold one for
+    reading: `MADV_PAGEOUT`, a fault's direct reclaim), and neither
+    holds any spinlock across I/O or a sleeping lock.
+- `kswapd0` (`KSWAPD_WAIT`, `WaitQueue`, `pf::KSWAPD`): woken from
+  `page_alloc` (outside any frame allocator lock) when free pages dip
+  below `Wmark::Low`; runs `balance_pgdat` with `PF_MEMALLOC` set to
+  reclaim up to `Wmark::High` across `DEF_PRIORITY` (12..=0).
 
 #### TLB Flushing (mm/tlb.rs; arch/{x86_64,aarch64}/tlb.rs)
 

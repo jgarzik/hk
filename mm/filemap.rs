@@ -574,9 +574,15 @@ pub fn put_page(phys: u64) {
 /// The cached page at `index` with a reference (Linux
 /// filemap_get_folio), or None
 pub fn find_get(m: &AddressSpace, index: u64) -> Option<u64> {
-    let pages = m.i_pages.lock();
-    let phys = pages.load(index);
-    (phys != 0 && FRAME_ALLOCATOR.incref(phys)).then_some(phys)
+    let phys = {
+        let pages = m.i_pages.lock();
+        let phys = pages.load(index);
+        (phys != 0 && FRAME_ALLOCATOR.incref(phys)).then_some(phys)
+    };
+    if let Some(p) = phys {
+        super::swap::lru::mark_page_accessed(p);
+    }
+    phys
 }
 
 /// Insert the locked page `phys` at `index` (Linux filemap_add_folio),
@@ -618,6 +624,9 @@ fn insert(m: &AddressSpace, phys: u64, index: u64) -> Result<(), KernelError> {
             crate::sync::Sole::sole_add(&m.nrpages, 1);
             drop(pages);
             count_file(m, 1);
+            if !m.has_flag(AS_UNEVICTABLE) {
+                super::swap::lru::lru_add_file(phys);
+            }
             Ok(())
         }
         Err(e) => {
@@ -1756,11 +1765,178 @@ fn for_each_cache_inode(reclaim: bool, f: &mut dyn FnMut(&Inode) -> bool) {
     }
 }
 
-/// Drop up to `nr` clean, unmapped page-cache pages for direct reclaim
-/// (Linux shrink_inactive_list of the file LRU). Deviation: no file
-/// LRU, so the pages go inode by inode, not oldest first. Allocates
-/// nothing (it runs when memory is short) and never sleeps on a page
-/// lock (trylock); stops once `nr` are freed. The number freed.
+/// Outcome of attempting to reclaim one isolated page-cache page
+pub enum FileReclaim {
+    /// Page was removed from the page cache and freed
+    Freed,
+    /// Page stays in memory (`active`: promote to `ActiveFile`, else `InactiveFile`)
+    Keep { active: bool },
+}
+
+/// Test whether an isolated active file page was recently referenced (used by
+/// `vmscan::shrink_active_list` for `ActiveFile`). Locks the page via trylock
+/// to safely read its `AddressSpace`.
+pub fn active_file_referenced(phys: u64) -> bool {
+    if !super::page::trylock_page(phys) {
+        return true;
+    }
+    let pg = page(phys);
+    // SAFETY: page lock is held across the borrow of `m`.
+    let referenced = match unsafe { locked_mapping(phys) } {
+        Some(m) => {
+            if m.has_flag(AS_UNEVICTABLE) {
+                true
+            } else {
+                let index = pg.index.load(Ordering::Relaxed);
+                let (refs, locked) = super::rmap::folio_referenced_file(m, index, phys);
+                locked || refs > 0
+            }
+        }
+        None => pg.test_clear_referenced(),
+    };
+    unlock_page(phys);
+    referenced
+}
+
+/// Reclaim one isolated file page from `InactiveFile` (Linux
+/// `shrink_folio_list` file branch): checks PTE/page references, unmaps via
+/// `i_mmap`, writes back dirty pages via `Aops::writepage` when `io` is true,
+/// strips private buffer heads via `filemap_release_folio`, and freezes/frees
+/// the page atomically under `i_pages.lock()`.
+pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
+    if !super::page::trylock_page(phys) {
+        return FileReclaim::Keep { active: false };
+    }
+    if super::gup::maybe_dma_pinned(phys) {
+        unlock_page(phys);
+        return FileReclaim::Keep { active: true };
+    }
+    let pg = page(phys);
+    // SAFETY: page lock is held; we release it only after last use of `m`.
+    let Some(m_ptr) = (unsafe { locked_mapping(phys) }).map(core::ptr::from_ref) else {
+        unlock_page(phys);
+        return FileReclaim::Keep { active: false };
+    };
+    // SAFETY: `m_ptr` points to the page's `AddressSpace`, kept live while
+    // `phys` is locked (and pinned by `inode` below).
+    let m = unsafe { &*m_ptr };
+    if m.has_flag(AS_UNEVICTABLE) {
+        unlock_page(phys);
+        return FileReclaim::Keep { active: true };
+    }
+    if writeback(phys) {
+        unlock_page(phys);
+        return FileReclaim::Keep { active: false };
+    }
+    let Some(inode) = host_igrab(m) else {
+        unlock_page(phys);
+        return FileReclaim::Keep { active: false };
+    };
+    let sb = inode.superblock();
+    let umount = match sb {
+        Some(s) => match crate::fs::superblock::super_trylock_shared(s) {
+            Some(g) => Some(g),
+            None => {
+                unlock_page(phys);
+                return FileReclaim::Keep { active: false };
+            }
+        },
+        None => None,
+    };
+
+    let m = inode.i_mapping();
+    let index = pg.index.load(Ordering::Relaxed);
+    let (refs, locked) = super::rmap::folio_referenced_file(m, index, phys);
+    if locked || refs > 0 {
+        unlock_page(phys);
+        drop(umount);
+        drop(inode);
+        return FileReclaim::Keep { active: true };
+    }
+
+    if !super::rmap::try_to_unmap_file(m, index, phys) {
+        unlock_page(phys);
+        drop(umount);
+        drop(inode);
+        return FileReclaim::Keep { active: true };
+    }
+
+    // Dirty file page writeback from reclaim (Linux pageout -> ->writepage)
+    if page_dirty(phys) {
+        if !io || !m.aops().can_dirty() {
+            unlock_page(phys);
+            drop(umount);
+            drop(inode);
+            return FileReclaim::Keep { active: false };
+        }
+        {
+            let mut pages = m.i_pages.lock();
+            pages.clear_mark(index, MARK_DIRTY);
+            pages.set_mark(index, MARK_WRITEBACK);
+        }
+        mkclean(m, index, phys);
+        let write_res = if test_clear_dirty(pg) {
+            m.aops().writepage(&inode, phys, index)
+        } else {
+            Ok(())
+        };
+        m.i_pages.lock().clear_mark(index, MARK_WRITEBACK);
+        if let Err(e) = write_res {
+            mapping_set_error(&inode, e);
+            unlock_page(phys);
+            drop(umount);
+            drop(inode);
+            return FileReclaim::Keep { active: true };
+        }
+    }
+
+    // Strip attached buffer heads / private data before evicting
+    if !filemap_release_folio(m, phys) {
+        unlock_page(phys);
+        drop(umount);
+        drop(inode);
+        return FileReclaim::Keep { active: false };
+    }
+
+    // Freeze refcount from 2 (cache + isolation) -> 0 under i_pages.lock()
+    // (Linux __remove_mapping)
+    let frozen = {
+        let mut pages = m.i_pages.lock();
+        if pg.mapping.load(Ordering::Acquire) == m.key()
+            && !page_dirty(phys)
+            && !writeback(phys)
+            && pg
+                .refcount
+                .compare_exchange(2, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let old = pages.erase(index);
+            debug_assert_eq!(old, phys);
+            pg.mapping.store(0, Ordering::Release);
+            crate::sync::Sole::sole_add(&m.nrpages, u64::MAX);
+            true
+        } else {
+            false
+        }
+    };
+
+    if frozen {
+        count_file(m, -1);
+        m.uncharge(1);
+        pg.unlock();
+        FRAME_ALLOCATOR.free_frozen(phys);
+        drop(umount);
+        drop(inode);
+        FileReclaim::Freed
+    } else {
+        unlock_page(phys);
+        drop(umount);
+        drop(inode);
+        FileReclaim::Keep { active: false }
+    }
+}
+
+/// Drop up to `nr` clean, unmapped page-cache pages (fallback helper)
 pub fn shrink_cache(nr: usize) -> usize {
     let mut freed = 0;
     for_each_cache_inode(true, &mut |inode| {

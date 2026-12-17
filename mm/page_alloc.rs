@@ -580,8 +580,20 @@ impl Zone {
         if crate::mm::fault_inject::should_fail_alloc_page(gfp, order) {
             return None;
         }
-        self.try_alloc(order, gfp)
-            .or_else(|| self.slowpath(order, gfp))
+        let pfn = self
+            .try_alloc(order, gfp)
+            .or_else(|| self.slowpath(order, gfp));
+        // Wake kswapd0 in background whenever free pages drop to/below low
+        // watermark (outside allocator locks, non-atomic context only).
+        #[cfg(not(test))]
+        if self.below(Wmark::Low)
+            && !in_interrupt()
+            && !crate::sync::in_atomic()
+            && crate::task::percpu::can_sleep()
+        {
+            crate::mm::swap::vmscan::wakeup_kswapd(order);
+        }
+        pfn
     }
 
     /// The allocation failed its first attempt (Linux
@@ -589,6 +601,10 @@ impl Zone {
     fn slowpath(&self, order: u32, gfp: Gfp) -> Option<u64> {
         if !gfp.has(Gfp::RECLAIM) || in_interrupt() {
             return None;
+        }
+        #[cfg(not(test))]
+        if !crate::sync::in_atomic() && crate::task::percpu::can_sleep() {
+            crate::mm::swap::vmscan::wakeup_kswapd(order);
         }
         if !may_direct_reclaim() {
             // A drain already running elsewhere is making progress:

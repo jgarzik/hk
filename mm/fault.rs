@@ -248,6 +248,17 @@ fn fault(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault> {
         return Ok(());
     }
     if paging::pte_present(pte) {
+        if !paging::pte_young(pte) {
+            // Access Flag fault (arm64 AF cleared by LRU aging): restore young bit
+            let l = ptep.lock();
+            let cur = l.get(addr);
+            if paging::pte_present(cur) && !paging::pte_young(cur) {
+                let _ = l.set(addr, cur, paging::pte_mkyoung(cur));
+                flush_tlb_page(mm, addr);
+            }
+            drop(l);
+            return Ok(());
+        }
         if access == Access::Write && !paging::pte_write(pte) {
             return do_wp_page(mm, ptep, pte, addr, &area);
         }

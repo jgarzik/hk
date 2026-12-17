@@ -324,6 +324,8 @@ fn fault_access(iss: u64, insn: bool) -> Option<Access> {
     };
     match dfsc {
         0x04..=0x07 => Some(access),
+        // Access Flag fault (level 1..3): PTE AF bit cleared by LRU aging
+        0x09..=0x0B => Some(access),
         0x0C..=0x0F if write => Some(access),
         _ => None,
     }

@@ -79,6 +79,9 @@ pub const PG_ANON_EXCL: u32 = 1 << 14;
 /// (`filemap::folio_attach_private`)
 pub const PG_PRIVATE: u32 = 1 << 15;
 
+/// Page was recently accessed (Linux PG_referenced, second-chance LRU aging)
+pub const PG_REFERENCED: u32 = 1 << 16;
+
 /// Page frame size
 pub const PAGE_SHIFT: u32 = 12;
 
@@ -190,6 +193,24 @@ impl Page {
     #[inline]
     pub fn is_active(&self) -> bool {
         self.has(PG_ACTIVE)
+    }
+
+    /// Check if page was recently referenced (PG_REFERENCED)
+    #[inline]
+    pub fn is_referenced(&self) -> bool {
+        self.has(PG_REFERENCED)
+    }
+
+    /// Set PG_REFERENCED
+    #[inline]
+    pub fn set_referenced(&self) {
+        self.set_flag(PG_REFERENCED);
+    }
+
+    /// Atomically test and clear PG_REFERENCED (Linux folio_test_clear_referenced)
+    #[inline]
+    pub fn test_clear_referenced(&self) -> bool {
+        self.flags.fetch_and(!PG_REFERENCED, Ordering::AcqRel) & PG_REFERENCED != 0
     }
 
     /// Check if page is dirty

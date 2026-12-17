@@ -113,6 +113,164 @@ pub fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> bool {
     phys_to_page(phys).is_some_and(|p| p.mapcount() == 0)
 }
 
+/// Atomically clear the accessed/young bit on PTE `p` mapping `phys` (PTE lock
+/// held). Returns true if the young bit was set.
+fn clear_young_one(p: &core::sync::atomic::AtomicU64, pte: u64, phys: u64) -> bool {
+    use crate::arch::paging;
+    let mut cur = pte;
+    loop {
+        if !paging::pte_present(cur) || paging::pte_addr(cur) != phys || !paging::pte_young(cur) {
+            return false;
+        }
+        match p.compare_exchange(
+            cur,
+            paging::pte_mkold(cur),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(now) => cur = now,
+        }
+    }
+}
+
+/// Test and clear accessed bits across all PTEs mapping anonymous page `phys`
+/// (Linux `folio_referenced` for anon pages). Returns `(referenced_count, vm_locked)`.
+pub fn folio_referenced_anon(phys: u64) -> (usize, bool) {
+    let mut referenced = 0usize;
+    let mut locked = false;
+    if let Some(pg) = phys_to_page(phys)
+        && pg.test_clear_referenced()
+    {
+        referenced += 1;
+    }
+    let walked = rmap_walk(phys, &mut |mm, avc, addr, t, pte| {
+        if avc.locked {
+            locked = true;
+            return false;
+        }
+        if clear_young_one(t.entry(addr), pte, phys) {
+            crate::mm::tlb::flush_tlb_page(mm, addr);
+            referenced += 1;
+        }
+        true
+    });
+    if !walked && !locked {
+        // Chain lock was contended under PF_MEMALLOC: treat as referenced so
+        // reclaim leaves it active rather than evicting blindly.
+        referenced += 1;
+    }
+    (referenced, locked)
+}
+
+/// Test and clear accessed bits across all PTEs mapping page-cache page
+/// `(m, index, phys)` via `m.i_mmap` (Linux `folio_referenced` for file pages).
+/// Returns `(referenced_count, vm_locked)`.
+pub fn folio_referenced_file(
+    m: &crate::mm::filemap::AddressSpace,
+    index: u64,
+    phys: u64,
+) -> (usize, bool) {
+    use crate::arch::paging;
+    let mut referenced = 0usize;
+    let mut locked = false;
+    if let Some(pg) = phys_to_page(phys)
+        && pg.test_clear_referenced()
+    {
+        referenced += 1;
+    }
+    if m.i_mmap.is_empty() {
+        return (referenced, false);
+    }
+    let reclaiming = crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC);
+    let Some(chain) = m.i_mmap.read_for(reclaiming) else {
+        return (referenced + 1, false);
+    };
+    for (avc, tables) in chain.entries() {
+        let Some(addr) = avc.address(index) else {
+            continue;
+        };
+        let Some(mm) = avc.mm.upgrade() else {
+            continue;
+        };
+        let Some(ptep) = tables.pte(addr) else {
+            continue;
+        };
+        let t = ptep.lock();
+        let pte = t.get(addr);
+        if !paging::pte_present(pte) || paging::pte_addr(pte) != phys {
+            continue;
+        }
+        if avc.locked {
+            locked = true;
+            break;
+        }
+        if clear_young_one(t.entry(addr), pte, phys) {
+            crate::mm::tlb::flush_tlb_page(&mm, addr);
+            referenced += 1;
+        }
+    }
+    (referenced, locked)
+}
+
+/// Unmap every PTE mapping page-cache page `(m, index, phys)` via `m.i_mmap`
+/// (Linux `try_to_unmap` for file/shmem pages). Preserves hardware dirty bit
+/// into the page's `PG_DIRTY` flag before clearing the PTE. Returns `false` if
+/// any mapping is `VM_LOCKED`, DMA-pinned, or `i_mmap` could not be trylocked.
+pub fn try_to_unmap_file(m: &crate::mm::filemap::AddressSpace, index: u64, phys: u64) -> bool {
+    use crate::arch::paging;
+    if m.i_mmap.is_empty() {
+        return true;
+    }
+    let reclaiming = crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC);
+    let Some(chain) = m.i_mmap.read_for(reclaiming) else {
+        return false;
+    };
+    let mut dirtied = false;
+    for (avc, tables) in chain.entries() {
+        let Some(addr) = avc.address(index) else {
+            continue;
+        };
+        let Some(mm) = avc.mm.upgrade() else {
+            continue;
+        };
+        let Some(ptep) = tables.pte(addr) else {
+            continue;
+        };
+        let t = ptep.lock();
+        let p = t.entry(addr);
+        let mut cur = p.load(Ordering::Acquire);
+        loop {
+            if !paging::pte_present(cur) || paging::pte_addr(cur) != phys {
+                break;
+            }
+            if avc.locked || crate::mm::gup::maybe_dma_pinned(phys) {
+                drop(t);
+                if dirtied {
+                    crate::mm::filemap::dirty_page(m, phys);
+                }
+                return false;
+            }
+            match p.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(old) => {
+                    if paging::pte_dirty(old) {
+                        dirtied = true;
+                    }
+                    crate::mm::tlb::flush_tlb_page(&mm, addr);
+                    crate::FRAME_ALLOCATOR.decref(phys);
+                    break;
+                }
+                Err(now) => cur = now,
+            }
+        }
+    }
+    drop(chain);
+    if dirtied {
+        crate::mm::filemap::dirty_page(m, phys);
+    }
+    true
+}
+
 /// Swap the entry `p` (last seen as `pte`) from mapping `phys` to the
 /// swap entry `e`, its PTE lock held. Only the MMU changes it meanwhile
 /// (accessed/dirty bits): retry with those; false if it no longer maps
