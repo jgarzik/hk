@@ -1018,6 +1018,8 @@ pub struct TcpCb {
     pub(super) peer_mss: u32,
     /// Path MTU - 40 (route, then ICMP frag needed)
     pub(super) path_mss: u32,
+    /// Extra IP header option bytes (`IP_OPTIONS`, Linux `icsk_ext_hdr_len`)
+    pub(super) ext_hdr_len: u32,
     /// MSS we advertise (our device MTU - 40)
     pub adv_mss: u32,
 
@@ -1259,6 +1261,7 @@ impl TcpCb {
             tcp_mstamp: 0,
             peer_mss: MSS_DEFAULT,
             path_mss: 65495,
+            ext_hdr_len: 0,
             adv_mss: MSS_DEFAULT,
             srtt_us: 0,
             mdev_us: 0,
@@ -1431,7 +1434,7 @@ impl TcpCb {
         }
         self.peer_mss = m.max(64);
         self.update_mss();
-        let space = self.path_mss.saturating_sub(40) as usize;
+        let space = self.path_mss.saturating_sub(40 + self.ext_hdr_len) as usize;
         space.min(size).min(self.live.mss.get() as usize)
     }
 
@@ -1588,15 +1591,26 @@ impl TcpCb {
         if self.ts_ok { TS_LEN } else { 0 }
     }
 
-    /// Recompute the send MSS (Linux tcp_sync_mss: the peer's and the
-    /// user's clamp, the option bytes off, then at most half the
-    /// peer's largest window)
+    /// Update IP option header length (`icsk_ext_hdr_len`) and resync MSS
+    /// (Linux `do_ip_setsockopt(IP_OPTIONS)` -> `icsk_sync_mss`)
+    pub(super) fn set_ext_hdr_len(&mut self, len: u32) {
+        self.ext_hdr_len = len;
+        self.update_mss();
+    }
+
+    /// Recompute the send MSS (Linux tcp_sync_mss / __tcp_mtu_to_mss:
+    /// the peer's and the user's clamp, IP options `ext_hdr_len` off,
+    /// TCP option bytes off, then at most half the peer's largest window)
     pub(super) fn update_mss(&mut self) {
         let mut m = self.peer_mss.min(self.path_mss);
         if self.opts.user_mss != 0 {
             m = m.min(self.opts.user_mss);
         }
-        let m = m.saturating_sub(self.opt_len()).max(MSS_MIN);
+        let m = m
+            .saturating_sub(self.ext_hdr_len)
+            .max(MSS_MIN)
+            .saturating_sub(self.opt_len())
+            .max(MSS_MIN);
         self.live.mss.set(self.bound_half_wnd(m));
     }
 

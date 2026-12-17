@@ -447,7 +447,8 @@ fn send(net: &NetNamespace, t: &Tuple, skb: Box<SkBuff>, p: IpParams, oif: u32) 
         dport: t.rport,
         anysrc: p.anysrc,
     };
-    let Ok(rt) = route::output_key(net, t.raddr, t.laddr, oif, &k) else {
+    let hop = ipv4::TxOpt::first_hop(&p.opt, t.raddr);
+    let Ok(rt) = route::output_key(net, hop, t.laddr, oif, &k) else {
         return false;
     };
     let mut skb = skb;
@@ -487,6 +488,17 @@ pub(super) fn send_segs(
             net.mib.ip.inc(crate::net::mib::IPSTATS_MIB_OUTNOROUTES);
         }
     }
+}
+
+/// Save echoed IPv4 options from an incoming TCP segment (Linux
+/// `tcp_v4_save_options`): None if no options or echoing fails.
+fn save_ip_opts(net: &NetNamespace, skb: &SkBuff) -> Option<crate::net::inet::options::IpOptions> {
+    if skb.ip_opt.optlen == 0 {
+        return None;
+    }
+    let iph = skb.network_packet()?;
+    let o = crate::net::inet::options::echo(iph, &skb.ip_opt, &|a| net.fib.addr_type(a)).ok()?;
+    (o.m.optlen != 0).then_some(o)
 }
 
 /// MSS we advertise toward `daddr` (route MTU - 40)
@@ -742,13 +754,15 @@ impl TcpSock {
         // GFP_ATOMIC under the socket lock (Linux inet_twsk_alloc: none
         // past tcp_max_tw_buckets)
         let twcb = TwCb::from_cb(&g.cb);
+        let mut tw_params = self.inet.params();
+        tw_params.opt = ipv4::TxOpt::of(self.inet.options(), t.raddr);
         let tw = with_gfp(Gfp::ATOMIC, || {
             TimeWait::new(
                 Arc::clone(self.sk.net.passive()),
                 t,
                 bind,
                 self.by_bind.load(Ordering::Relaxed),
-                self.inet.params(),
+                tw_params,
                 self.oif(),
                 twcb.clone(),
             )
@@ -819,6 +833,7 @@ impl TcpSock {
         }
         if let Some(t) = t {
             let mut p = self.inet.params();
+            p.opt = ipv4::TxOpt::of(self.inet.options(), t.raddr);
             let k = self.sk.out_key(0, 0, 0);
             (p.mark, p.uid) = (k.mark, k.uid);
             send_segs(&self.sk.net, &t, out, p, self.oif(), confirm);
@@ -1139,7 +1154,7 @@ impl TcpSock {
         if s.has(flags::ACK) {
             // A stray ACK (no request): RST (Linux tcp_rcv_state_process)
             if let Some(r) = output::reset_for(s) {
-                send_reset(&self.sk.net, &t, &r);
+                send_reset(&self.sk.net, &t, &r, &skb);
             }
             return;
         }
@@ -1182,18 +1197,19 @@ impl TcpSock {
         }
         let opts = *self.listen_opts.lock();
         let caps = self.child_caps();
+        let syn_opt = save_ip_opts(&self.sk.net, &skb);
         if want_cookie {
-            return self.cookie_synack(s, t, &opts, caps, now);
+            return self.cookie_synack(s, t, &opts, caps, syn_opt, now);
         }
         let (tfo, alt, foc) = self.try_fastopen(s, &t, &opts);
         // The child's SYN-ACK carries the primary key's cookie only
         // when a backup key matched; without a child the plain
         // request's carries it whatever key matched
         let child_foc = foc.filter(|_| alt);
-        if tfo && self.fastopen_child(s, skb, t, opts, caps, child_foc, now) {
+        if tfo && self.fastopen_child(s, skb, t, opts, caps, child_foc, syn_opt, now) {
             return;
         }
-        self.child(s, t, opts, caps, now, isn, foc);
+        self.child(s, t, opts, caps, now, isn, foc, syn_opt);
     }
 
     /// Linux tcp_try_fastopen: with TFO_SERVER_ENABLE, a SYN with data
@@ -1287,6 +1303,7 @@ impl TcpSock {
         opts: cb::Opts,
         caps: (u32, u32, u8),
         foc: Option<cb::Foc>,
+        syn_opt: Option<crate::net::inet::options::IpOptions>,
         now: u64,
     ) -> bool {
         let net = &self.sk.net;
@@ -1297,6 +1314,9 @@ impl TcpSock {
         let Some((c, eh)) = self.new_child(&t) else {
             return fail();
         };
+        if let Some(ip_opt) = syn_opt {
+            c.inet.set_options(Some(ip_opt));
+        }
         let mut b = c.lock.bh_lock();
         // The child's buffers read as its own (sync_caps): what its
         // creation tunes is stored from them (put_caps)
@@ -1306,6 +1326,7 @@ impl TcpSock {
         let mut out = Out::default();
         let o = open(net, &t, self.oif());
         let mut cb = self.child_cb(&c, opts, caps);
+        cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
         // A backup key's cookie: the SYN-ACK carries the primary's
         cb.synack_foc = foc;
         cb.fastopen_open(s, skb, o, now, &mut out);
@@ -1386,7 +1407,15 @@ impl TcpSock {
     /// tcp_conn_request with want_cookie: cookie_init_sequence, counting
     /// SyncookiesSent and noting the overflow, then tcp_v4_send_synack
     /// with TCP_SYNACK_COOKIE; `opts` and `caps` the listener's)
-    fn cookie_synack(&self, s: &SegIn, t: Tuple, opts: &cb::Opts, caps: (u32, u32, u8), now: u64) {
+    fn cookie_synack(
+        &self,
+        s: &SegIn,
+        t: Tuple,
+        opts: &cb::Opts,
+        caps: (u32, u32, u8),
+        syn_opt: Option<crate::net::inet::options::IpOptions>,
+        now: u64,
+    ) {
         let net = &self.sk.net;
         let c = cfg(net);
         let (r, mss) = syncookies::request(s, &c, opts.user_mss);
@@ -1403,7 +1432,9 @@ impl TcpSock {
             ts_off: if c.ts == 1 { ts_off(&t) } else { 0 },
         };
         let h = syncookies::synack(s, &r, isn, &c, &a, now);
-        xmit(net, &t, &h, self.inet.params(), oif);
+        let mut p = self.inet.params();
+        p.opt = ipv4::TxOpt::of(syn_opt, t.raddr);
+        xmit(net, &t, &h, p, oif);
         net.mib.tcp.inc(TCP_MIB_OUTSEGS);
     }
 
@@ -1473,9 +1504,13 @@ impl TcpSock {
         };
         let opts = *self.listen_opts.lock();
         let caps = self.child_caps();
+        let ack_opt = save_ip_opts(&self.sk.net, &skb);
         let Some((c, eh)) = self.new_child(&t) else {
             return;
         };
+        if let Some(ip_opt) = ack_opt {
+            c.inet.set_options(Some(ip_opt));
+        }
         let mut b = c.lock.bh_lock();
         // The child's buffers read as its own (sync_caps): what its
         // creation tunes is stored from them (put_caps)
@@ -1483,6 +1518,7 @@ impl TcpSock {
             return;
         };
         let mut cb = self.child_cb(&c, opts, caps);
+        cb.ext_hdr_len = ack_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
         cb.cookie_open(&syn, o, now);
         g.cb = cb;
         if !self.sk.net.tcp.hash(t, &eh, &c) {
@@ -1523,10 +1559,14 @@ impl TcpSock {
         now: u64,
         isn: u32,
         foc: Option<cb::Foc>,
+        syn_opt: Option<crate::net::inet::options::IpOptions>,
     ) {
         let Some((c, eh)) = self.new_child(&t) else {
             return;
         };
+        if let Some(ip_opt) = syn_opt {
+            c.inet.set_options(Some(ip_opt));
+        }
         let mut out = Out::default();
         let mut o = open(&self.sk.net, &t, self.oif());
         // Linux tcp_conn_request: af_ops->init_seq only without tcp_tw_isn
@@ -1540,6 +1580,7 @@ impl TcpSock {
             return;
         };
         let mut cb = self.child_cb(&c, opts, caps);
+        cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
         cb.synack_foc = foc;
         cb.passive(s, o, now, &mut out);
         g.cb = cb;
@@ -1672,9 +1713,12 @@ impl TcpSock {
                 return Err(KernelError::AlreadyConnected);
             }
             let a = self.inet.get();
+            let ip_opt = self.inet.options();
+            let tx_opt = ipv4::TxOpt::of(ip_opt, daddr);
+            let hop = ipv4::TxOpt::first_hop(&tx_opt, daddr);
             let mut k = self.sk.out_key(IPPROTO_TCP, a.sport, dport);
             k.anysrc = self.inet.anysrc();
-            let rt = route::output_key(&self.sk.net, daddr, a.saddr, self.oif(), &k)
+            let rt = route::output_key(&self.sk.net, hop, a.saddr, self.oif(), &k)
                 .inspect_err(|e| self.sk.net.mib.route_err(e))?;
             if matches!(rt.rtype, RouteType::Broadcast | RouteType::Multicast) {
                 return Err(KernelError::NetworkUnreachable);
@@ -1719,6 +1763,7 @@ impl TcpSock {
             cb.mib = Some(Arc::clone(&self.sk.net.mib));
             cb.net = Some(Arc::clone(&self.sk.net.tcp_net));
             cb.opts = g.cb.opts;
+            cb.ext_hdr_len = ip_opt.map_or(0, |o| u32::from(o.m.optlen));
             (cb.rcvbuf, cb.sndbuf, cb.userlocks) = (g.cb.rcvbuf, g.cb.sndbuf, g.cb.userlocks);
             g.cb = cb;
             let o = Open {
@@ -2298,14 +2343,18 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     }
     // No socket: reset (never answer a RST)
     if let Some(r) = output::reset_for(&s) {
-        send_reset(&net, &t, &r);
+        send_reset(&net, &t, &r, &skb);
     }
 }
 
 /// RST `r` answering a segment on `t` with no socket to send it
-/// (Linux tcp_v4_send_reset)
-fn send_reset(net: &NetNamespace, t: &Tuple, r: &Seg) {
-    xmit(net, t, r, IpParams::default(), 0);
+/// (Linux tcp_v4_send_reset), echoing incoming IP options when present
+fn send_reset(net: &NetNamespace, t: &Tuple, r: &Seg, skb: &SkBuff) {
+    let p = IpParams {
+        opt: ipv4::TxOpt::of(save_ip_opts(net, skb), t.raddr),
+        ..Default::default()
+    };
+    xmit(net, t, r, p, 0);
     net.mib.tcp.inc(TCP_MIB_OUTSEGS);
     net.mib.tcp.inc(TCP_MIB_OUTRSTS);
 }
@@ -3115,7 +3164,7 @@ impl ProtoOps for TcpSock {
             SOL_SOCKET if opt == SO_KEEPALIVE => Some(self.set_keepalive(v)),
             SOL_SOCKET if opt == SO_RCVLOWAT => Some(self.set_rcvlowat(v)),
             SOL_SOCKET => None,
-            SOL_IP => Some(self.inet.setsockopt(&self.sk, opt, v)),
+            SOL_IP => Some(self.set_ip_opt(opt, v)),
             PROTO_TCP => Some(self.set_tcp_opt(opt, v)),
             _ => Some(Err(KernelError::NoProtocolOption)),
         }
@@ -3151,6 +3200,18 @@ impl ProtoOps for TcpSock {
 }
 
 impl TcpSock {
+    /// SOL_IP setsockopt (Linux `do_ip_setsockopt` + `icsk_sync_mss` on `IP_OPTIONS`)
+    fn set_ip_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
+        self.inet.setsockopt(&self.sk, opt, v)?;
+        if opt == af_inet::IP_OPTIONS {
+            let ext = self.inet.options().map_or(0, |o| u32::from(o.m.optlen));
+            self.step(|g, _| {
+                g.cb.set_ext_hdr_len(ext);
+            });
+        }
+        Ok(())
+    }
+
     /// IPPROTO_TCP setsockopt (Linux do_tcp_setsockopt)
     fn set_tcp_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
         if opt == TCP_CONGESTION {

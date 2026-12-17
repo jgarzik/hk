@@ -201,6 +201,12 @@ impl Inet {
         *self.opt.lock()
     }
 
+    /// Replace its IP_OPTIONS (Linux `tcp_v4_syn_recv_sock` installing
+    /// echoed SYN options onto an accepted child)
+    pub fn set_options(&self, opt: Option<crate::net::inet::options::IpOptions>) {
+        *self.opt.lock() = opt;
+    }
+
     /// IP parameters of the next packet (Linux ip_select_ident_segs:
     /// a connected socket numbers its packets from its own counter)
     pub fn params(&self) -> IpParams {
