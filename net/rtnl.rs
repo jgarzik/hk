@@ -373,7 +373,7 @@ pub fn dev_change_name(
         dev.set_name(rtnl, &old_name);
         return Err(e);
     }
-    ifaddr::inetdev_changename(rtnl, dev);
+    ifaddr::inetdev_changename(rtnl, net, dev);
     net.fib.rules.detach(dev);
     net.fib.rules.attach(dev);
     rtnetlink::notify_link(net, dev, nl);
@@ -435,12 +435,17 @@ pub fn dev_change_net_namespace(
     netdev_unregister_notify(rtnl, &old_net, dev);
     rtnetlink::notify_dellink(&old_net, dev);
 
+    // Emit "remove" uevent while old name, ifindex, and namespace tag are intact
+    // (Linux __dev_change_net_namespace -> kobject_uevent(KOBJ_REMOVE)).
+    crate::net::sysfs::netdev_uevent_remove(dev);
+
     // Move identity to target namespace and re-register protocol & sysfs state.
     dev.set_name(rtnl, &new_name);
     dev.set_net(target, new_ifindex);
     dev.in_dev().init(target, &new_name);
     target.list_device(Arc::clone(dev));
     target.fib.rules.attach(dev);
+    // Retag sysfs entries and emit "add" uevent in the target namespace.
     let _ = crate::net::sysfs::netdev_rename_kobject(dev, &new_name, target.id);
     rtnetlink::notify_link(target, dev, NlInfo::default());
     Ok(())

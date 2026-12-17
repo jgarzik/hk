@@ -220,6 +220,15 @@ pub fn netdev_unregister_kobject(n: &NetDevice) {
     }
 }
 
+/// Emit a `"remove"` uevent for `n` in its current namespace before a
+/// cross-namespace move (Linux `__dev_change_net_namespace` ->
+/// `kobject_uevent(KOBJ_REMOVE)`).
+pub fn netdev_uevent_remove(n: &NetDevice) {
+    if let Some(d) = n.kdev.get() {
+        d.uevent_remove();
+    }
+}
+
 /// Rename `n`'s sysfs device and/or move it to namespace tag `new_ns`
 /// (Linux `device_rename` / `netdev_change_net_namespace`).
 pub fn netdev_rename_kobject(

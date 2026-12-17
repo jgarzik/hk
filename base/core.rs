@@ -203,10 +203,20 @@ impl Device {
         self.ns.load(Ordering::Acquire)
     }
 
+    /// Emit a `"remove"` uevent in `self`'s current namespace (Linux
+    /// `kobject_uevent(KOBJ_REMOVE)` prior to cross-namespace move).
+    pub fn uevent_remove(self: &Arc<Self>) {
+        if self.kobj.get().is_some() {
+            super::uevent::uevent(self, super::uevent::Action::Remove);
+        }
+    }
+
     /// Rename `self` and/or move it to namespace tag `new_ns` (Linux
     /// `device_rename` + `kobject_move`): renames the sysfs directory and
-    /// class symlink, updates `name`/`ns`, and sends a `"move"` uevent with
-    /// `DEVPATH_OLD`.
+    /// class symlink and updates `name`/`ns`. Same-namespace renames send
+    /// `"move"` with `DEVPATH_OLD`; cross-namespace moves send `"add"` in
+    /// the target namespace (the caller emits `"remove"` in the old
+    /// namespace first via [`uevent_remove`](Self::uevent_remove)).
     pub fn rename_ns(self: &Arc<Self>, new_name: &str, new_ns: u64) -> Result<(), KernelError> {
         let Some(dir) = self.kobj.get() else {
             return Err(KernelError::NoDevice);
@@ -230,8 +240,12 @@ impl Device {
         self.ns.store(new_ns, Ordering::Release);
         drop(prev);
 
-        let devpath_old = [b"DEVPATH_OLD=".as_slice(), &old_path].concat();
-        super::uevent::uevent_env(self, super::uevent::Action::Move, &[devpath_old]);
+        if new_ns != old_ns {
+            super::uevent::uevent(self, super::uevent::Action::Add);
+        } else {
+            let devpath_old = [b"DEVPATH_OLD=".as_slice(), &old_path].concat();
+            super::uevent::uevent_env(self, super::uevent::Action::Move, &[devpath_old]);
+        }
         Ok(())
     }
 

@@ -25,9 +25,13 @@ const RTM_SETLINK: u16 = 19;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_LINK: u16 = 5;
+const IFLA_MASTER: u16 = 10;
 const IFLA_OPERSTATE: u16 = 16;
 const IFLA_LINKMODE: u16 = 17;
 const IFLA_LINKINFO: u16 = 18;
+const IFLA_GROUP: u16 = 27;
+const IFA_LABEL: u16 = 3;
+const SIOCGIFADDR: u64 = 0x8915;
 
 const IF_OPER_UNKNOWN: u8 = 0;
 const IF_OPER_DOWN: u8 = 2;
@@ -55,6 +59,9 @@ const IFF_LOWER_UP: u32 = 1 << 16;
 
 const NLA_F_NESTED: u16 = 1 << 15;
 
+const EPERM: i64 = -1;
+const ENOENT: i64 = -2;
+const EBUSY: i64 = -16;
 const EEXIST: i64 = -17;
 const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
@@ -1324,6 +1331,516 @@ fn test_operstate_sysfs() {
     t.done();
 }
 
+fn get_link_by_index(nl: &mut Nl, idx: u32) -> Result<LinkQuery, i32> {
+    let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(idx, 0, 0));
+    let seq = nl.send(&mut r);
+    let buf = rxbuf();
+    let n = nl.recv(buf, 0);
+    let mut err = -19;
+    let mut out: Option<LinkQuery> = None;
+    if n > 0 {
+        each_msg(&buf[..n as usize], &mut |m| {
+            if m.seq != seq {
+                return;
+            }
+            if m.ty == NLMSG_ERROR && m.body.len() >= 4 {
+                err = i32::from_ne_bytes([m.body[0], m.body[1], m.body[2], m.body[3]]);
+            } else if m.ty == RTM_NEWLINK && m.body.len() >= 16 {
+                let ifindex = u32::from_ne_bytes([m.body[4], m.body[5], m.body[6], m.body[7]]);
+                let flags = u32::from_ne_bytes([m.body[8], m.body[9], m.body[10], m.body[11]]);
+                let iflink = m
+                    .attr(16, IFLA_LINK)
+                    .and_then(|b| {
+                        (b.len() >= 4).then(|| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                    })
+                    .unwrap_or(ifindex);
+                let mtu = m
+                    .attr(16, IFLA_MTU)
+                    .and_then(|b| {
+                        (b.len() >= 4).then(|| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                    })
+                    .unwrap_or(0);
+                let operstate = m
+                    .attr(16, IFLA_OPERSTATE)
+                    .and_then(|b| b.first().copied())
+                    .unwrap_or(0);
+                let link_mode = m
+                    .attr(16, IFLA_LINKMODE)
+                    .and_then(|b| b.first().copied())
+                    .unwrap_or(0);
+                let mut mac = [0u8; 6];
+                if let Some(a) = m.attr(16, IFLA_ADDRESS)
+                    && a.len() >= 6
+                {
+                    mac.copy_from_slice(&a[..6]);
+                }
+                let mut kind = [0u8; 16];
+                let mut kind_len = 0;
+                if let Some(li) = m.attr(16, IFLA_LINKINFO)
+                    && let Some(k) = find_nested_attr(li, IFLA_INFO_KIND)
+                {
+                    let l = k.iter().position(|&c| c == 0).unwrap_or(k.len()).min(16);
+                    kind[..l].copy_from_slice(&k[..l]);
+                    kind_len = l;
+                }
+                out = Some(LinkQuery {
+                    ifindex,
+                    flags,
+                    iflink,
+                    mtu,
+                    operstate,
+                    link_mode,
+                    mac,
+                    kind,
+                    kind_len,
+                });
+            }
+        });
+    }
+    out.ok_or(err)
+}
+
+/// Edge-case virtual link creation, group deletion, and address-label rename tests:
+/// - #4: dellink by group 0 -> EPERM; group containing non-deletable lo -> EOPNOTSUPP deleting nothing
+/// - #12: rename rewrites address labels (preserving :N suffixes) and SIOCGIFADDR works on new name
+/// - #18: unnamed veth peer inherits MTU and target netns
+/// - #19: requested ifindex honored on dummy & veth (primary + peer), EBUSY on collision
+/// - #20: IFLA_MASTER rejected on dummy & veth creation, leaving no device behind
+fn test_create_del_edges(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+    let mut dli = [0u8; 256];
+    let dli_len = build_linkinfo(&mut dli, b"dummy\0", None);
+    let mut vli = [0u8; 256];
+    let vli_len = build_linkinfo(&mut vli, b"veth\0", None);
+
+    // #4: group 0 dellink -> EPERM; group containing lo -> EOPNOTSUPP deleting nothing.
+    t.eq(b"create dg0", create_dummy_req(&mut nl, b"dg0\0"), 0);
+    let dg0_idx = get_link_by_name(&mut nl, b"dg0\0").map_or(0, |q| q.ifindex);
+    let mut del_g0 = Req::new(RTM_DELLINK, 0, &ifinfo(0, 0, 0));
+    del_g0.u32(IFLA_GROUP, 0);
+    t.eq(
+        b"dellink group 0 eperm",
+        i64::from(nl.ack(&mut del_g0)),
+        EPERM,
+    );
+    t.ok(
+        b"dg0 survived group 0",
+        get_link_by_name(&mut nl, b"dg0\0").is_ok(),
+        0,
+    );
+
+    let mut set_lo_g = Req::new(RTM_SETLINK, 0, &ifinfo(1, 0, 0));
+    set_lo_g.u32(IFLA_GROUP, 77);
+    t.eq(b"lo group 77", i64::from(nl.ack(&mut set_lo_g)), 0);
+    let mut set_dg0_g = Req::new(RTM_SETLINK, 0, &ifinfo(dg0_idx, 0, 0));
+    set_dg0_g.u32(IFLA_GROUP, 77);
+    t.eq(b"dg0 group 77", i64::from(nl.ack(&mut set_dg0_g)), 0);
+    let mut del_g77 = Req::new(RTM_DELLINK, 0, &ifinfo(0, 0, 0));
+    del_g77.u32(IFLA_GROUP, 77);
+    t.eq(
+        b"dellink mixed group eopnotsupp",
+        i64::from(nl.ack(&mut del_g77)),
+        EOPNOTSUPP,
+    );
+    t.ok(
+        b"dg0 survived mixed group",
+        get_link_by_name(&mut nl, b"dg0\0").is_ok(),
+        0,
+    );
+    let mut set_lo_0 = Req::new(RTM_SETLINK, 0, &ifinfo(1, 0, 0));
+    set_lo_0.u32(IFLA_GROUP, 0);
+    t.eq(b"lo group 0", i64::from(nl.ack(&mut set_lo_0)), 0);
+    let mut del_g77_ok = Req::new(RTM_DELLINK, 0, &ifinfo(0, 0, 0));
+    del_g77_ok.u32(IFLA_GROUP, 77);
+    t.eq(
+        b"dellink virt group ok",
+        i64::from(nl.ack(&mut del_g77_ok)),
+        0,
+    );
+    t.eq(
+        b"dg0 deleted by group",
+        i64::from(get_link_by_name(&mut nl, b"dg0\0").err().unwrap_or(0)),
+        ENODEV,
+    );
+
+    // #12: rename rewrites address labels (preserving :N suffixes) and SIOCGIFADDR works on new name.
+    t.eq(b"create rn_a", create_dummy_req(&mut nl, b"rn_a\0"), 0);
+    if let Ok(qa) = get_link_by_name(&mut nl, b"rn_a\0") {
+        t.eq(b"rn_a up", set_link_up(&mut nl, qa.ifindex, true), 0);
+        let add_lbl = |nl: &mut Nl, ip: [u8; 4], lbl_nul: &[u8]| -> i64 {
+            let mut ifa = [0u8; 8];
+            ifa[0] = crate::net::nl::AF_INET;
+            ifa[1] = 24;
+            ifa[4..8].copy_from_slice(&qa.ifindex.to_ne_bytes());
+            let mut r = Req::new(RTM_NEWADDR, NLM_F_CREATE, &ifa);
+            r.attr(IFA_LOCAL, &ip)
+                .attr(IFA_ADDRESS, &ip)
+                .attr(IFA_LABEL, lbl_nul);
+            i64::from(nl.ack(&mut r))
+        };
+        t.eq(b"add rn_a", add_lbl(&mut nl, [10, 230, 0, 1], b"rn_a\0"), 0);
+        t.eq(
+            b"add rn_a:1",
+            add_lbl(&mut nl, [10, 230, 0, 2], b"rn_a:1\0"),
+            0,
+        );
+        let mut ren = Req::new(RTM_SETLINK, 0, &ifinfo(qa.ifindex, 0, 0));
+        ren.attr(IFLA_IFNAME, b"rn_b\0");
+        t.eq(b"rename rn_a->rn_b", i64::from(nl.ack(&mut ren)), 0);
+
+        let ioc = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+        let check_gifaddr = |nm: &[u8], want: [u8; 4]| -> bool {
+            let mut ifr = [0u8; 40];
+            ifr[..nm.len()].copy_from_slice(nm);
+            sys_ioctl(ioc, SIOCGIFADDR, ifr.as_mut_ptr() as u64) == 0 && ifr[20..24] == want
+        };
+        t.ok(b"gifaddr rn_b", check_gifaddr(b"rn_b", [10, 230, 0, 1]), 0);
+        t.ok(
+            b"gifaddr rn_b:1",
+            check_gifaddr(b"rn_b:1", [10, 230, 0, 2]),
+            0,
+        );
+        let _ = sys_close(ioc as u64);
+
+        let mut ad = Req::new(
+            RTM_GETADDR,
+            NLM_F_DUMP,
+            &[crate::net::nl::AF_INET, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let mut saw_b = false;
+        let mut saw_b1 = false;
+        let mut saw_old = false;
+        nl.dump(&mut ad, &mut |m| {
+            if m.ty != RTM_NEWADDR || m.body.len() < 8 {
+                return;
+            }
+            let idx = u32::from_ne_bytes([m.body[4], m.body[5], m.body[6], m.body[7]]);
+            if idx != qa.ifindex {
+                return;
+            }
+            if let Some(lb) = m.attr(8, IFA_LABEL) {
+                let s = lb.split(|&c| c == 0).next().unwrap_or(lb);
+                if s == b"rn_b" {
+                    saw_b = true;
+                } else if s == b"rn_b:1" {
+                    saw_b1 = true;
+                } else if s.starts_with(b"rn_a") {
+                    saw_old = true;
+                }
+            }
+        });
+        t.ok(b"label rn_b", saw_b, 0);
+        t.ok(b"label rn_b:1", saw_b1, 0);
+        t.ok(b"no old label rn_a", !saw_old, 0);
+        t.eq(b"del rn_b", del_link_by_index(&mut nl, qa.ifindex), 0);
+    } else {
+        t.ok(b"get rn_a", false, 0);
+    }
+
+    // #18: unnamed veth peer inherits main MTU and target netns.
+    let mut r_uv = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r_uv.attr(IFLA_IFNAME, b"uv0\0")
+        .u32(IFLA_MTU, 9000)
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &vli[..vli_len]);
+    t.eq(b"create unnamed veth", i64::from(nl.ack(&mut r_uv)), 0);
+    if let Ok(q_uv) = get_link_by_name(&mut nl, b"uv0\0") {
+        t.eq(b"uv0 mtu 9000", i64::from(q_uv.mtu), 9000);
+        if let Ok(q_peer) = get_link_by_index(&mut nl, q_uv.iflink) {
+            t.eq(b"unnamed peer mtu 9000", i64::from(q_peer.mtu), 9000);
+        } else {
+            t.ok(b"get unnamed peer", false, i64::from(q_uv.iflink));
+        }
+        t.eq(b"del uv0", del_link_by_index(&mut nl, q_uv.ifindex), 0);
+    } else {
+        t.ok(b"get uv0", false, 0);
+    }
+
+    // Unnamed veth created with IFLA_NET_NS_PID puts BOTH ends in target netns.
+    let mut p_ready = [-1i32; 2];
+    let mut p_go = [-1i32; 2];
+    t.eq(b"pipe1", sys_pipe2(p_ready.as_mut_ptr(), 0), 0);
+    t.eq(b"pipe2", sys_pipe2(p_go.as_mut_ptr(), 0), 0);
+    let cpid = sys_fork();
+    if cpid == 0 {
+        let _ = sys_close(p_ready[0] as u64);
+        let _ = sys_close(p_go[1] as u64);
+        if sys_unshare(CLONE_NEWNET) != 0 {
+            sys_exit(2);
+        }
+        let _ = sys_write(p_ready[1] as u64, b"R".as_ptr(), 1);
+        let mut b = [0u8; 1];
+        let _ = sys_read(p_go[0] as u64, b.as_mut_ptr(), 1);
+        let Some(mut cnl) = Nl::open() else {
+            sys_exit(3);
+        };
+        let Ok(qu) = get_link_by_name(&mut cnl, b"uv_ns\0") else {
+            sys_exit(4);
+        };
+        if qu.mtu != 4000 {
+            sys_exit(5);
+        }
+        let Ok(qp) = get_link_by_index(&mut cnl, qu.iflink) else {
+            sys_exit(6);
+        };
+        if qp.ifindex == qu.ifindex || qp.mtu != 4000 {
+            sys_exit(7);
+        }
+        sys_exit(0);
+    }
+    let _ = sys_close(p_ready[1] as u64);
+    let _ = sys_close(p_go[0] as u64);
+    let mut rb = [0u8; 1];
+    let _ = sys_read(p_ready[0] as u64, rb.as_mut_ptr(), 1);
+    let mut r_uvns = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r_uvns
+        .attr(IFLA_IFNAME, b"uv_ns\0")
+        .u32(IFLA_NET_NS_PID, cpid as u32)
+        .u32(IFLA_MTU, 4000)
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &vli[..vli_len]);
+    t.eq(b"create uv_ns", i64::from(nl.ack(&mut r_uvns)), 0);
+    // Neither end should exist in parent netns.
+    t.eq(
+        b"uv_ns not in parent",
+        i64::from(get_link_by_name(&mut nl, b"uv_ns\0").err().unwrap_or(0)),
+        ENODEV,
+    );
+    let _ = sys_write(p_go[1] as u64, b"G".as_ptr(), 1);
+    let mut st = 0i32;
+    let _ = sys_wait4(cpid, &mut st, 0, 0);
+    t.eq(b"uv_ns child ok", i64::from(st), 0);
+    let _ = sys_close(p_ready[0] as u64);
+    let _ = sys_close(p_go[1] as u64);
+
+    // #19: requested ifindex honored on dummy & veth (primary + peer); EBUSY on collision.
+    let mut r_idx = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(123, 0, 0));
+    r_idx
+        .attr(IFLA_IFNAME, b"idx_d\0")
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &dli[..dli_len]);
+    t.eq(b"create dummy idx 123", i64::from(nl.ack(&mut r_idx)), 0);
+    t.eq(
+        b"dummy got idx 123",
+        get_link_by_name(&mut nl, b"idx_d\0").map_or(-1, |q| i64::from(q.ifindex)),
+        123,
+    );
+
+    let create_veth_idx = |nl: &mut Nl, na: &[u8], ia: u32, nb: &[u8], ib: u32| -> i64 {
+        let mut peer_payload = [0u8; 128];
+        peer_payload[4..8].copy_from_slice(&ib.to_ne_bytes());
+        let mut ppos = 16;
+        push_attr(&mut peer_payload, &mut ppos, IFLA_IFNAME, nb);
+        let mut info_data = [0u8; 160];
+        let mut dpos = 0;
+        push_attr(
+            &mut info_data,
+            &mut dpos,
+            VETH_INFO_PEER,
+            &peer_payload[..ppos],
+        );
+        let mut li = [0u8; 256];
+        let li_len = build_linkinfo(&mut li, b"veth\0", Some(&info_data[..dpos]));
+        let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(ia, 0, 0));
+        r.attr(IFLA_IFNAME, na)
+            .attr(IFLA_LINKINFO | NLA_F_NESTED, &li[..li_len]);
+        i64::from(nl.ack(&mut r))
+    };
+    t.eq(
+        b"create veth idx 124/125",
+        create_veth_idx(&mut nl, b"idx_va\0", 124, b"idx_vb\0", 125),
+        0,
+    );
+    t.eq(
+        b"veth got idx 124",
+        get_link_by_name(&mut nl, b"idx_va\0").map_or(-1, |q| i64::from(q.ifindex)),
+        124,
+    );
+    t.eq(
+        b"veth peer got idx 125",
+        get_link_by_name(&mut nl, b"idx_vb\0").map_or(-1, |q| i64::from(q.ifindex)),
+        125,
+    );
+    t.eq(
+        b"veth dup idx ebusy",
+        create_veth_idx(&mut nl, b"idx_da\0", 126, b"idx_db\0", 126),
+        EBUSY,
+    );
+    t.eq(
+        b"veth busy peer idx ebusy",
+        create_veth_idx(&mut nl, b"idx_ba\0", 127, b"idx_bb\0", 123),
+        EBUSY,
+    );
+    t.eq(
+        b"no leftover idx_ba",
+        i64::from(get_link_by_name(&mut nl, b"idx_ba\0").err().unwrap_or(0)),
+        ENODEV,
+    );
+    t.eq(b"del idx_d", del_link_by_index(&mut nl, 123), 0);
+    t.eq(b"del idx_va", del_link_by_index(&mut nl, 124), 0);
+
+    // #20: IFLA_MASTER rejected on dummy & veth creation, leaving no device behind.
+    let mut r_dm = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r_dm.attr(IFLA_IFNAME, b"m_fail\0")
+        .u32(IFLA_MASTER, 1)
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &dli[..dli_len]);
+    t.eq(
+        b"dummy master eopnotsupp",
+        i64::from(nl.ack(&mut r_dm)),
+        EOPNOTSUPP,
+    );
+    t.eq(
+        b"m_fail not created",
+        i64::from(get_link_by_name(&mut nl, b"m_fail\0").err().unwrap_or(0)),
+        ENODEV,
+    );
+    let mut r_vm = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r_vm.attr(IFLA_IFNAME, b"vm_fail\0")
+        .u32(IFLA_MASTER, 1)
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &vli[..vli_len]);
+    t.eq(
+        b"veth master eopnotsupp",
+        i64::from(nl.ack(&mut r_vm)),
+        EOPNOTSUPP,
+    );
+    t.eq(
+        b"vm_fail not created",
+        i64::from(get_link_by_name(&mut nl, b"vm_fail\0").err().unwrap_or(0)),
+        ENODEV,
+    );
+
+    !t.failed()
+}
+
+/// #10 + #11: Moving a netdev to another netns invalidates the cached sysfs
+/// dentry in the old netns (ENOENT), emits `remove` uevent to the old netns,
+/// and emits `add` uevent to the target netns.
+fn test_move_sysfs_uevent() {
+    let mut t = T::new(b"VDEV_MOVE_SYSFS_UEVENT");
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return t.done();
+    };
+    t.eq(b"create mvsys0", create_dummy_req(&mut nl, b"mvsys0\0"), 0);
+    let Ok(qm) = get_link_by_name(&mut nl, b"mvsys0\0") else {
+        t.ok(b"get mvsys0", false, 0);
+        return t.done();
+    };
+
+    // Prime old netns sysfs dentry cache for /sys/class/net/mvsys0.
+    t.eq(
+        b"sysfs before move",
+        read_sysfs_u32(b"/sys/class/net/mvsys0/ifindex\0").map_or(-1, i64::from),
+        i64::from(qm.ifindex),
+    );
+
+    // Open uevent listener in init_net before the move.
+    let uev_old = sys_socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT) as i32;
+    let mut usa = [0u8; 12];
+    usa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
+    usa[8..12].copy_from_slice(&1u32.to_ne_bytes()); // group 1
+    t.eq(b"uev old bind", sys_bind(uev_old, usa.as_ptr(), 12), 0);
+
+    let mut p_ready = [-1i32; 2];
+    let mut p_go = [-1i32; 2];
+    t.eq(b"pipe1", sys_pipe2(p_ready.as_mut_ptr(), 0), 0);
+    t.eq(b"pipe2", sys_pipe2(p_go.as_mut_ptr(), 0), 0);
+
+    let cpid = sys_fork();
+    if cpid == 0 {
+        let _ = sys_close(uev_old as u64);
+        let _ = sys_close(p_ready[0] as u64);
+        let _ = sys_close(p_go[1] as u64);
+        if sys_unshare(CLONE_NEWNET) != 0 {
+            sys_exit(2);
+        }
+        let uev_new = sys_socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT) as i32;
+        if uev_new < 0 || sys_bind(uev_new, usa.as_ptr(), 12) != 0 {
+            sys_exit(3);
+        }
+        let _ = sys_write(p_ready[1] as u64, b"R".as_ptr(), 1);
+        let mut b = [0u8; 1];
+        let _ = sys_read(p_go[0] as u64, b.as_mut_ptr(), 1);
+        let mut ubuf = [0u8; 1024];
+        let mut saw_add = false;
+        for _ in 0..32 {
+            let n = sys_recvfrom(
+                uev_new,
+                ubuf.as_mut_ptr(),
+                ubuf.len(),
+                MSG_DONTWAIT,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
+            if n <= 0 {
+                break;
+            }
+            let s = &ubuf[..n as usize];
+            if s.windows(10).any(|w| w == b"ACTION=add")
+                && s.windows(16).any(|w| w == b"INTERFACE=mvsys0")
+            {
+                saw_add = true;
+                break;
+            }
+        }
+        let _ = sys_close(uev_new as u64);
+        sys_exit(if saw_add { 0 } else { 4 });
+    }
+
+    let _ = sys_close(p_ready[1] as u64);
+    let _ = sys_close(p_go[0] as u64);
+    let mut rb = [0u8; 1];
+    let _ = sys_read(p_ready[0] as u64, rb.as_mut_ptr(), 1);
+
+    // Move mvsys0 into child's netns keeping its name.
+    let mut mv = Req::new(RTM_SETLINK, 0, &ifinfo(qm.ifindex, 0, 0));
+    mv.u32(IFLA_NET_NS_PID, cpid as u32);
+    t.eq(b"move mvsys0", i64::from(nl.ack(&mut mv)), 0);
+
+    // #10: Cached dentry in old netns sysfs must now return ENOENT.
+    let fd_after = sys_open(b"/sys/class/net/mvsys0/ifindex\0".as_ptr(), O_RDONLY, 0);
+    if fd_after >= 0 {
+        let _ = sys_close(fd_after as u64);
+    }
+    t.eq(b"sysfs enoent after move", fd_after, ENOENT);
+
+    // #11: Old netns uevent socket must receive ACTION=remove for mvsys0.
+    let mut ubuf = [0u8; 1024];
+    let mut saw_remove = false;
+    for _ in 0..32 {
+        let n = sys_recvfrom(
+            uev_old,
+            ubuf.as_mut_ptr(),
+            ubuf.len(),
+            MSG_DONTWAIT,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        if n <= 0 {
+            break;
+        }
+        let s = &ubuf[..n as usize];
+        if s.windows(13).any(|w| w == b"ACTION=remove")
+            && s.windows(16).any(|w| w == b"INTERFACE=mvsys0")
+        {
+            saw_remove = true;
+            break;
+        }
+    }
+    t.ok(b"old netns remove uevent", saw_remove, 0);
+
+    let _ = sys_write(p_go[1] as u64, b"G".as_ptr(), 1);
+    let mut st = 0i32;
+    let _ = sys_wait4(cpid, &mut st, 0, 0);
+    t.eq(b"new netns add uevent", i64::from(st), 0);
+
+    let _ = sys_close(uev_old as u64);
+    let _ = sys_close(p_ready[0] as u64);
+    let _ = sys_close(p_go[1] as u64);
+    t.done();
+}
+
 pub fn run_tests() {
     crate::helpers::println(b"=== Virtual Link (dummy/veth) Tests ===");
     ensure_vdev_modules();
@@ -1336,4 +1853,6 @@ pub fn run_tests() {
     in_netns(b"VDEV_MOVE_NETNS", test_move_netns);
     in_netns(b"VDEV_OPERSTATE", test_operstate);
     test_operstate_sysfs();
+    in_netns(b"VDEV_CREATE_DEL_EDGES", test_create_del_edges);
+    test_move_sysfs_uevent();
 }

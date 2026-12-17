@@ -109,8 +109,8 @@ pub struct InIfaddr {
     pub prefixlen: u8,
     /// Broadcast address (unspecified = none)
     pub broadcast: Ipv4Addr,
-    /// Label (device name, or "eth0:1" style alias)
-    pub label: IfaLabel,
+    /// Label (device name, or "eth0:1" style alias); leaf lock, written under RTNL
+    label: crate::sync::spin::RwLock<IfaLabel>,
     /// Scope (RT_SCOPE_*)
     pub scope: u8,
     /// IFA_F_* flags (Linux ifa_flags, READ_ONCE by readers)
@@ -152,7 +152,7 @@ impl InIfaddr {
             address: local,
             prefixlen,
             broadcast: Ipv4Addr(0),
-            label: IfaLabel::new(label),
+            label: crate::sync::spin::RwLock::new(IfaLabel::new(label)),
             scope: RT_SCOPE_UNIVERSE,
             flags: AtomicU32::new(IFA_F_PERMANENT),
             rt_priority: AtomicU32::new(0),
@@ -169,9 +169,25 @@ impl InIfaddr {
         }
     }
 
+    /// Current label copy (lock-free after 16-byte copy under leaf read lock).
+    pub fn label(&self) -> IfaLabel {
+        *self.label.read()
+    }
+
+    /// Set label before insertion on an unlinked `InIfaddr`.
+    pub fn init_label(&mut self, label: IfaLabel) {
+        *self.label.get_mut() = label;
+    }
+
+    /// Update label under RTNL (Linux `inetdev_changename`).
+    pub fn set_label(&self, _rtnl: &RtnlGuard, label: IfaLabel) {
+        *self.label.write() = label;
+    }
+
     /// An unlinked copy, to build a changed address from
     pub fn dup(&self) -> Self {
-        let mut n = Self::new(self.local, self.prefixlen, self.label.as_str());
+        let label = self.label();
+        let mut n = Self::new(self.local, self.prefixlen, label.as_str());
         n.address = self.address;
         n.broadcast = self.broadcast;
         n.scope = self.scope;
@@ -767,13 +783,45 @@ pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice
 }
 
 /// `dev` was renamed (Linux inetdev_event NETDEV_CHANGENAME, RTNL
-/// held): its sysctl directories move to the new name
-/// (devinet_sysctl_unregister + devinet_sysctl_register); the old
-/// name's lookups and open files are ENOENT
-pub fn inetdev_changename(_rtnl: &RtnlGuard, dev: &NetDevice) {
+/// held): rewrite address labels (preserving `:N` suffixes) and announce
+/// `RTM_NEWADDR` for each (Linux `inetdev_changename`), then move its
+/// sysctl directories to the new name (`devinet_sysctl_unregister` +
+/// `devinet_sysctl_register`).
+pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
+    let dev_name = dev.name();
+    let addrs = dev.in_dev().ifa_list.snapshot();
+    let mut named: usize = 0;
+    for ifa in &addrs {
+        let old = ifa.label();
+        let old_s = old.as_str();
+        let mut new_buf = [0u8; IFNAMSIZ];
+        let dn = dev_name.as_bytes();
+        let dn_len = dn.len().min(IFNAMSIZ - 1);
+        new_buf[..dn_len].copy_from_slice(&dn[..dn_len]);
+        let idx = named;
+        named += 1;
+        if idx > 0 {
+            let dot_owned;
+            let dot: &[u8] = if let Some(pos) = old_s.find(':') {
+                &old_s.as_bytes()[pos..]
+            } else {
+                dot_owned = alloc::format!(":{}", named);
+                dot_owned.as_bytes()
+            };
+            let dot_len = dot.len().min(IFNAMSIZ - 1);
+            if dn_len + dot_len < IFNAMSIZ {
+                new_buf[dn_len..dn_len + dot_len].copy_from_slice(&dot[..dot_len]);
+            } else {
+                let start = (IFNAMSIZ - 1).saturating_sub(dot_len);
+                new_buf[start..start + dot_len].copy_from_slice(&dot[..dot_len]);
+            }
+        }
+        ifa.set_label(rtnl, IfaLabel(new_buf));
+        rtnetlink::notify_addr(net, dev, ifa, rtnetlink::RTM_NEWADDR, NlInfo::default());
+    }
     let i = dev.in_dev();
     i.sysctl_unregister();
-    i.sysctl_register(&dev.name());
+    i.sysctl_register(&dev_name);
 }
 
 /// Type of `addr` in the namespace (Linux inet_addr_type)

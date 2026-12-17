@@ -948,13 +948,22 @@ fn dellink(sk: &NlSock, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
     let Some(group) = a.u32(IFLA_GROUP)? else {
         return Err(KernelError::NoDevice);
     };
+    // Linux rtnl_group_dellink: group 0 is the default group and cannot be
+    // bulk-deleted; if any member in the group is non-deletable (no link_kind),
+    // return EOPNOTSUPP without deleting any device.
+    if group == 0 {
+        return Err(KernelError::NotPermitted);
+    }
     let devs: Vec<Arc<NetDevice>> = net
         .devices()
         .into_iter()
-        .filter(|d| d.group() == group && d.link_kind().is_some())
+        .filter(|d| d.group() == group)
         .collect();
     if devs.is_empty() {
         return Err(KernelError::NoDevice);
+    }
+    if devs.iter().any(|d| d.link_kind().is_none()) {
+        return Err(KernelError::OperationNotSupported);
     }
     for dev in devs {
         rtnl::unregister_netdevice(&r, &dev);
@@ -1011,11 +1020,25 @@ fn parse_create_mac(a: &Attrs<'_>) -> Result<[u8; 6], KernelError> {
 /// Validate and apply creation-time link attributes before registering `dev`.
 fn apply_create_attrs(
     r: &RtnlGuard,
+    net: &NetNamespace,
     dev: &NetDevice,
     a: &Attrs<'_>,
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
     validate_linkmsg(dev, a, ext)?;
+    // Reject unsupported attributes matching do_setlink BEFORE registering,
+    // so failed creation leaves no device behind (Linux rtnl_newlink_create).
+    if let Some(m) = a.u32(IFLA_MASTER)?
+        && m != 0
+    {
+        return Err(match net.dev_get_by_index(m) {
+            Some(_) => KernelError::OperationNotSupported,
+            None => KernelError::InvalidArgument,
+        });
+    }
+    if a.u8(IFLA_CARRIER)?.is_some() {
+        return Err(KernelError::OperationNotSupported);
+    }
     if let Some(mtu) = a.u32(IFLA_MTU)? {
         let mtu = u32::try_from(mtu.cast_signed()).map_err(|_| KernelError::InvalidArgument)?;
         let (min, max) = dev.mtu_range();
@@ -1093,8 +1116,9 @@ fn create_dummy(
     let mac = parse_create_mac(a)?;
     let name = resolve_new_name(tnet, a.str(IFLA_IFNAME, IFNAMSIZ)?, "dummy%d")?;
     let dev = crate::net::vdev::new_dummy(name, mac)?;
-    apply_create_attrs(r, &dev, a, ext)?;
-    tnet.passive().register_device(Arc::clone(&dev));
+    apply_create_attrs(r, tnet, &dev, a, ext)?;
+    tnet.passive()
+        .register_device_at(Arc::clone(&dev), ifm.index)?;
     configure_created_link(r, tnet, &dev, ifm, nl)
 }
 
@@ -1121,6 +1145,10 @@ fn create_veth(
 
     let (peer_ifm, peer_attrs) = if let Some(pr) = peer_raw {
         let pifm = ifinfo(pr)?;
+        if pifm.index.cast_signed() < 0 {
+            ext.msg("ifindex can't be negative");
+            return Err(KernelError::InvalidArgument);
+        }
         let pa = Attrs::parse(&pr[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
         ifla_validate(&pa)?;
         ensure_unique_netns(&pa, ext)?;
@@ -1136,7 +1164,15 @@ fn create_veth(
         )
     };
 
-    let peer_net: &NetRef = peer_tgt.unwrap_or(src_net);
+    // Linux rtnl_newlink_peer_net: when VETH_INFO_PEER is absent, the unnamed
+    // peer inherits the primary's target namespace (`tnet`) and main link
+    // attributes (except name and MAC); when VETH_INFO_PEER is present, the
+    // peer defaults to `src_net` unless its own netns attribute is given.
+    let peer_net: &NetRef = match (&peer_attrs, peer_tgt) {
+        (Some(_), Some(pt)) => pt,
+        (Some(_), None) => src_net,
+        (None, _) => tnet,
+    };
 
     let mac = parse_create_mac(a)?;
     let peer_mac = match &peer_attrs {
@@ -1179,16 +1215,29 @@ fn create_veth(
         }
     };
 
-    let (dev, peer) = crate::net::vdev::new_veth_pair(name, mac, peer_name, peer_mac)?;
-    apply_create_attrs(r, &dev, a, ext)?;
-    if let Some(pa) = &peer_attrs {
-        apply_create_attrs(r, &peer, pa, ext)?;
+    // Validate requested ifindexes before registering either side so a busy
+    // index leaves no orphaned device behind.
+    if peer_ifm.index != 0 && peer_net.dev_get_by_index(peer_ifm.index).is_some() {
+        return Err(KernelError::Busy);
     }
+    if ifm.index != 0
+        && (tnet.dev_get_by_index(ifm.index).is_some() || (same_ns && ifm.index == peer_ifm.index))
+    {
+        return Err(KernelError::Busy);
+    }
+
+    let (dev, peer) = crate::net::vdev::new_veth_pair(name, mac, peer_name, peer_mac)?;
+    apply_create_attrs(r, tnet, &dev, a, ext)?;
+    let peer_attr_src = peer_attrs.as_ref().unwrap_or(a);
+    apply_create_attrs(r, peer_net, &peer, peer_attr_src, ext)?;
 
     // Register peer first, then primary (matching Linux veth_newlink), then
     // reconcile linkwatch now that both ifindexes are assigned.
-    peer_net.passive().register_device(Arc::clone(&peer));
-    tnet.passive().register_device(Arc::clone(&dev));
+    peer_net
+        .passive()
+        .register_device_at(Arc::clone(&peer), peer_ifm.index)?;
+    tnet.passive()
+        .register_device_at(Arc::clone(&dev), ifm.index)?;
     peer.linkwatch_init();
     dev.linkwatch_init();
 
@@ -1683,7 +1732,8 @@ fn addr_attrs(nb: &mut NlBuf<'_>, ifa: &InIfaddr, flags: u32) -> Result<(), Kern
         nb.put(IFA_BROADCAST, &ifa.broadcast.to_be_bytes())?;
     }
     // NUL-terminated (nla_put_string)
-    let label = ifa.label.as_str().as_bytes();
+    let label_val = ifa.label();
+    let label = label_val.as_str().as_bytes();
     let mut l = [0u8; IFNAMSIZ];
     l[..label.len()].copy_from_slice(label);
     nb.put(IFA_LABEL, &l[..=label.len()])?;
@@ -1790,7 +1840,7 @@ fn newaddr(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         ifa.broadcast = b;
     }
     if let Some(l) = at.label {
-        ifa.label = IfaLabel::new(l);
+        ifa.init_label(IfaLabel::new(l));
     }
     ifa.set_rt_priority(at.rt_priority.unwrap_or(0));
     ifa.set_proto(at.proto.unwrap_or(0));
@@ -1819,7 +1869,7 @@ fn deladdr(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, Kern
     };
     let victim = dev.in_dev().ifa_list.find(|x| {
         local.is_none_or(|l| l == x.local)
-            && label.is_none_or(|l| l == x.label.as_str())
+            && label.is_none_or(|l| l == x.label().as_str())
             && address.is_none_or(|ad| ifm.prefixlen == x.prefixlen && x.matches(ad))
     });
     let Some(ifa) = victim else {

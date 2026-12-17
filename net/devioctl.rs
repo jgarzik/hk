@@ -320,7 +320,7 @@ fn ifconf(net: &NetNamespace, arg: u64) -> Result<i64, KernelError> {
             }
             if !dst.is_null() {
                 let mut r = Ifreq::zeroed();
-                r.set_name(ifa.label.as_str());
+                r.set_name(ifa.label().as_str());
                 r.set_sin(ifa.local);
                 dst.offset(count)
                     .ok_or(KernelError::BadAddress)?
@@ -369,8 +369,8 @@ fn devinet(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), KernelEr
     let dev = dev_by_name(net, label.split(':').next().unwrap_or(""))?;
     let addrs = &dev.in_dev().ifa_list;
     let found = addrs
-        .find(|a| family == AF_INET && a.label.as_str() == label && a.local == sin)
-        .or_else(|| addrs.find(|a| a.label.as_str() == label));
+        .find(|a| family == AF_INET && a.label().as_str() == label && a.local == sin)
+        .or_else(|| addrs.find(|a| a.label().as_str() == label));
     let ctx = Ctx {
         r: &r,
         net,
@@ -560,7 +560,7 @@ fn rtentry_cfg(
             let ifa = dev
                 .in_dev()
                 .ifa_list
-                .find(|a| a.label.as_str() == label)
+                .find(|a| a.label().as_str() == label)
                 .ok_or(KernelError::NoDevice)?;
             cfg.prefsrc = Some(ifa.local);
         }

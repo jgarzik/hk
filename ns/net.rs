@@ -382,8 +382,39 @@ impl NetNamespace {
     /// ifindex and set the device's netns (Linux register_netdevice:
     /// RTNL held, or the namespace not yet listed); readers see it at
     /// once (list_add_tail_rcu)
-    pub fn register_device(self: &Arc<Self>, dev: Arc<NetDevice>) {
-        let idx = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+    /// Register a network device in this namespace, honoring an optional
+    /// requested `want_idx` (`0` = allocate next unused; non-zero returns
+    /// `-EBUSY` if already in use, matching Linux `register_netdevice`).
+    pub fn register_device_at(
+        self: &Arc<Self>,
+        dev: Arc<NetDevice>,
+        want_idx: u32,
+    ) -> Result<(), KernelError> {
+        let idx = if want_idx != 0 {
+            if self.dev_get_by_index(want_idx).is_some() {
+                return Err(KernelError::Busy);
+            }
+            let mut cur = self.next_ifindex.load(Ordering::Relaxed);
+            while cur <= want_idx {
+                match self.next_ifindex.compare_exchange_weak(
+                    cur,
+                    want_idx.saturating_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(v) => cur = v,
+                }
+            }
+            want_idx
+        } else {
+            loop {
+                let candidate = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+                if candidate > 0 && self.dev_get_by_index(candidate).is_none() {
+                    break candidate;
+                }
+            }
+        };
         dev.set_net(self, idx);
         // Linux inetdev_init from the NETDEV_REGISTER notifier
         dev.in_dev().init(self, &dev.name());
@@ -395,6 +426,11 @@ impl NetNamespace {
         dev.linkwatch_init();
         // Sleeping sysfs work
         crate::net::sysfs::netdev_register_kobject(&dev);
+        Ok(())
+    }
+
+    pub fn register_device(self: &Arc<Self>, dev: Arc<NetDevice>) {
+        let _ = self.register_device_at(dev, 0);
     }
 
     /// Reserve `prefer` ifindex in this namespace if free, otherwise allocate

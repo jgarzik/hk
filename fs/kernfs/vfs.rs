@@ -205,9 +205,10 @@ pub static KERNFS_DOPS: crate::fs::dentry::DentryOps = crate::fs::dentry::Dentry
 /// Linux kernfs_dop_revalidate: ECHILD in an RCU walk; a negative
 /// dentry is valid while its directory's revision is the one its
 /// lookup saw (kernfs_dir_changed); a positive one while its node is
-/// active, still the child of `dir`'s node, by the dentry's name (the
-/// node is the inode data; a node's name and namespace never change
-/// here: no kernfs_rename)
+/// active, still the child of `dir`'s node, matches the mount's
+/// namespace tag (if tagged), and has the dentry's name (a node's name
+/// and namespace tag can change via `rename_ns`, e.g. netdev rename /
+/// netns move).
 fn kernfs_revalidate(
     dir: &Inode,
     d: &crate::fs::dentry::Dentry,
@@ -225,6 +226,9 @@ fn kernfs_revalidate(
         return Ok(false);
     };
     if kn.removed() {
+        return Ok(false);
+    }
+    if kn.ns() != 0 && kn.ns() != sb_ns(dir) {
         return Ok(false);
     }
     let same_parent = match (kn.parent(), parent) {
