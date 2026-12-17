@@ -488,12 +488,12 @@ fn root_hub(super_speed: bool) -> UsbDevice {
 
 /// Register a usb_device below `parent` (Linux usb_new_device) and expose its
 /// `/dev/bus/usb/BBB/DDD` (char major 189) node.
-fn usb_new_device(
+#[inline(never)]
+pub(super) fn usb_new_device(
     parent: &Arc<Device>,
     name: &str,
-    node: UsbDevNode,
+    node: Arc<UsbDevNode>,
 ) -> Result<Arc<Device>, KernelError> {
-    let node = try_arc(node)?;
     let devt = devio::register_usb_chardev(&node)?;
     match device_create(DeviceInfo {
         parent: Some(parent),
@@ -513,21 +513,19 @@ fn usb_new_device(
     }
 }
 
-/// Register a child `usb_device` discovered on a hub port (called by `hub.rs`).
-pub(super) fn usb_new_child_device(
-    parent_hub_dev: &Arc<Device>,
+#[inline(never)]
+pub(super) fn alloc_child_node(
     parent_hub_node: &UsbDevNode,
-    name: &str,
     devpath: String,
     topo: SlotTopology,
     dev: UsbDevice,
-) -> Result<Arc<Device>, KernelError> {
+) -> Result<Arc<UsbDevNode>, KernelError> {
     let devnum = parent_hub_node.devnum_alloc.alloc()?;
     let guard = UsbDevnumGuard {
         alloc: parent_hub_node.devnum_alloc.clone(),
         devnum,
     };
-    let node = UsbDevNode {
+    try_arc(UsbDevNode {
         dev,
         busnum: parent_hub_node.busnum,
         devnum,
@@ -540,8 +538,7 @@ pub(super) fn usb_new_child_device(
         disconnected: AtomicBool::new(false),
         intfs: Mutex::new(Vec::new()),
         open_files: Mutex::new(Vec::new()),
-    };
-    usb_new_device(parent_hub_dev, name, node)
+    })
 }
 
 /// Bus numbers end below this (Linux USB_MAXBUS)
@@ -582,22 +579,17 @@ pub struct UsbRootHub {
     root: Arc<Device>,
 }
 
-/// Register one root hub (`usbN`, USB 2.0 or USB 3.0) below `hcd_dev`
-/// (Linux `usb_add_hcd`). Registering `usbN` binds `"usb"` (`generic_probe`),
-/// which adds `N-0:1.0`, which binds `"hub"` (`hub_probe`), which creates port
-/// devices and enumerates connected devices recursively.
-pub fn usb_register_root_hub(
-    hcd_dev: &Arc<Device>,
+#[inline(never)]
+fn alloc_root_node(
     hcd: Arc<dyn Hcd>,
+    busnum: u8,
     super_speed: bool,
     rh_ports: Vec<u8>,
-) -> Result<UsbRootHub, KernelError> {
-    let num = UsbBusnum::alloc()?;
-    let busnum = num.0;
+) -> Result<Arc<UsbDevNode>, KernelError> {
     let mut rh_dev = root_hub(super_speed);
     rh_dev.bus = HcdRef::new(hcd);
     let devnum_alloc = try_arc(UsbDevnumAlloc::new())?;
-    let node = UsbDevNode {
+    try_arc(UsbDevNode {
         dev: rh_dev,
         busnum,
         devnum: 1,
@@ -610,7 +602,23 @@ pub fn usb_register_root_hub(
         disconnected: AtomicBool::new(false),
         intfs: Mutex::new(Vec::new()),
         open_files: Mutex::new(Vec::new()),
-    };
+    })
+}
+
+/// Register one root hub (`usbN`, USB 2.0 or USB 3.0) below `hcd_dev`
+/// (Linux `usb_add_hcd`). Registering `usbN` binds `"usb"` (`generic_probe`),
+/// which adds `N-0:1.0`, which binds `"hub"` (`hub_probe`), which creates port
+/// devices and enumerates connected devices recursively.
+#[inline(never)]
+pub fn usb_register_root_hub(
+    hcd_dev: &Arc<Device>,
+    hcd: Arc<dyn Hcd>,
+    super_speed: bool,
+    rh_ports: Vec<u8>,
+) -> Result<UsbRootHub, KernelError> {
+    let num = UsbBusnum::alloc()?;
+    let busnum = num.0;
+    let node = alloc_root_node(hcd, busnum, super_speed, rh_ports)?;
     let root = usb_new_device(hcd_dev, &format!("usb{}", busnum), node).inspect_err(|e| {
         printkln!("usb: root hub registration failed: {:?}", e);
     })?;

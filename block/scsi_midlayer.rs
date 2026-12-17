@@ -789,6 +789,7 @@ pub fn scsi_scan_host_selected(
 
 /// Probe LUN 0, then issue `REPORT LUNS` (falling back to sequential LUN scan)
 /// to discover all LUNs on `(channel, id)`.
+#[inline(never)]
 fn scan_target_all_luns(shost: &Arc<ScsiHostDev>, scan: &mut HostScanState, channel: u32, id: u32) {
     let Some(inq0) = probe_inquiry(&shost.transport, id as u8, 0) else {
         return;
@@ -832,6 +833,7 @@ fn scan_target_all_luns(shost: &Arc<ScsiHostDev>, scan: &mut HostScanState, chan
 
 /// Probe a single LUN via `INQUIRY` and register it if present and not already
 /// present. Returns `Ok(true)` if the LUN is present.
+#[inline(never)]
 fn probe_and_add_lun(
     shost: &Arc<ScsiHostDev>,
     scan: &mut HostScanState,
@@ -854,6 +856,7 @@ fn probe_and_add_lun(
 
 /// Register the `ScsiTarget` (if needed), `ScsiDevice`, `scsi_device` class
 /// link, and optional `sg` attachment for a discovered LUN.
+#[inline(never)]
 fn add_lun_with_inquiry(
     shost: &Arc<ScsiHostDev>,
     scan: &mut HostScanState,
@@ -976,6 +979,7 @@ fn add_lun_with_inquiry(
 }
 
 /// Issue `INQUIRY(36)` retrying `UNIT ATTENTION` / `NOT READY` up to 3 times.
+#[inline(never)]
 fn probe_inquiry(transport: &Arc<dyn ScsiHost>, target: u8, lun: u8) -> Option<InquiryData> {
     let mut data = crate::util::kalloc::try_box(InquiryData::default()).ok()?;
     for attempt in 0..3 {
@@ -1000,6 +1004,7 @@ fn probe_inquiry(transport: &Arc<dyn ScsiHost>, target: u8, lun: u8) -> Option<I
 }
 
 /// Issue `REPORT LUNS` on LUN 0 retrying `UNIT ATTENTION` up to 3 times.
+#[inline(never)]
 fn probe_report_luns(transport: &Arc<dyn ScsiHost>, target: u8) -> Option<Vec<u64>> {
     const BUF_LEN: usize = 8 + 64 * 8;
     let mut buf = crate::util::kalloc::try_box([0u8; BUF_LEN]).ok()?;

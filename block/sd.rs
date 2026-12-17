@@ -93,6 +93,7 @@ pub struct ScsiDisk {
 
 impl ScsiDisk {
     /// Probe capacity/readiness of a midlayer [`ScsiDevice`].
+    #[inline(never)]
     pub fn probe(sdev: Arc<ScsiDevice>) -> ScsiResult<Self> {
         crate::printkln!("sd {}: probing", sdev.name());
         sdev_test_unit_ready(&sdev)?;

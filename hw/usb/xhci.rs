@@ -192,7 +192,7 @@ fn xhci_probe(
         mmio_base
     );
     let xhci = match Xhci::setup(pci_dev.clone(), mmio_base) {
-        Ok(x) => try_arc(x)?,
+        Ok(x) => x,
         Err(e) => {
             printkln!("xHCI: Failed to initialize controller: {:?}", e);
             pci_dev.disable_device();
@@ -919,8 +919,11 @@ pub struct Xhci {
 
 impl Xhci {
     /// Map, halt and reset the controller and give it its memory (Linux
-    /// xhci_gen_setup, xhci_init, xhci_mem_init); not yet running
-    fn setup(pci_dev: PciDevice, mmio_base: u64) -> Result<Self, UsbError> {
+    /// xhci_gen_setup, xhci_init, xhci_mem_init); not yet running.
+    /// `#[inline(never)]` keeps setup locals off `xhci_probe`'s stack while
+    /// root hubs and downstream USB/SCSI drivers probe synchronously.
+    #[inline(never)]
+    fn setup(pci_dev: PciDevice, mmio_base: u64) -> Result<Arc<Self>, UsbError> {
         let bar_size = pci_dev.bar_size(0);
         // SAFETY: BAR0 of this xHCI, its register space
         let virt = unsafe { crate::mm::ioremap::ioremap(mmio_base, bar_size) }.map_err(|e| {
@@ -1025,7 +1028,7 @@ impl Xhci {
             cmd_ring_stop: Completion::new(),
         };
         x.configure();
-        Ok(x)
+        try_arc(x).map_err(|_| UsbError::NoResources)
     }
 
     pub(super) fn read_op(&self, offset: usize) -> u32 {

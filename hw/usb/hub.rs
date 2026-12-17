@@ -22,6 +22,7 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
@@ -43,7 +44,9 @@ use super::driver::{UsbDeviceId, UsbIds};
 use super::hcd::{Hcd, USB_HUB_WQ};
 use super::message::{USB_CTRL_GET_TIMEOUT, USB_CTRL_SET_TIMEOUT, usb_control_msg};
 use super::urb::{Pipe, Urb, usb_poison_urb, usb_submit_urb};
-use super::usbcore::{USB_BUS, UsbDevNode, usb_disconnect_device, usb_intf, usb_new_child_device};
+use super::usbcore::{
+    USB_BUS, UsbDevNode, alloc_child_node, usb_disconnect_device, usb_intf, usb_new_device,
+};
 use super::{EndpointType, SetupPacket, UsbDevice, UsbError, UsbSpeed, class, descriptor_type};
 
 // ============================================================================
@@ -402,7 +405,11 @@ impl UsbHub {
         self.hcd.free_device(child.slot_id);
     }
 
-    fn connect_port(&self, state: &mut HubState, port: u8) {
+    /// Enumerate a newly connected child on `port` and box its `UsbDevNode`
+    /// (`#[inline(never)]` keeps `UsbDevice` off `connect_port`'s stack during
+    /// recursive `usb_new_device` -> `device_create` -> driver probes).
+    #[inline(never)]
+    fn enumerate_port_node(&self, port: u8) -> Option<(u8, String, Arc<UsbDevNode>)> {
         let idx = usize::from(port - 1);
         let speed = match self.reset_port(port) {
             Ok(s) => s,
@@ -413,14 +420,12 @@ impl UsbHub {
                     port,
                     e
                 );
-                return;
+                return None;
             }
         };
 
         let topo = if self.is_root {
-            let Some(&hw) = self.hub_node.rh_ports.get(idx) else {
-                return;
-            };
+            let hw = *self.hub_node.rh_ports.get(idx)?;
             SlotTopology::root_child(hw)
         } else {
             let Some(t) = self.hub_node.topo.hub_child(
@@ -434,7 +439,7 @@ impl UsbHub {
                     self.hub_dev.name(),
                     port
                 );
-                return;
+                return None;
             };
             t
         };
@@ -448,7 +453,7 @@ impl UsbHub {
                     port,
                     e
                 );
-                return;
+                return None;
             }
         };
         usb_dev.port = port;
@@ -460,15 +465,24 @@ impl UsbHub {
             format!("{}.{port}", self.hub_node.devpath)
         };
         let name = format!("{}-{devpath}", self.hub_node.busnum);
+        match alloc_child_node(&self.hub_node, devpath, topo, usb_dev) {
+            Ok(node) => Some((slot_id, name, node)),
+            Err(e) => {
+                printkln!("usb {name}: node allocation failed: {:?}", e);
+                self.hcd.free_device(slot_id);
+                None
+            }
+        }
+    }
 
-        let child_dev = match usb_new_child_device(
-            &self.hub_dev,
-            &self.hub_node,
-            &name,
-            devpath,
-            topo,
-            usb_dev,
-        ) {
+    #[inline(never)]
+    fn connect_port(&self, state: &mut HubState, port: u8) {
+        let idx = usize::from(port - 1);
+        let Some((slot_id, name, node)) = self.enumerate_port_node(port) else {
+            return;
+        };
+
+        let child_dev = match usb_new_device(&self.hub_dev, &name, node) {
             Ok(d) => d,
             Err(e) => {
                 printkln!("usb {name}: registration failed: {:?}", e);
@@ -607,14 +621,22 @@ impl Bound for BoundHub {
     }
 }
 
-fn hub_probe(intf_dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
+struct HubSetup {
+    hub: Arc<UsbHub>,
+    int_ep: Option<(u8, u16)>,
+}
+
+/// Setup hub hardware, port devices, workqueue item, and root-hub notify
+/// (`#[inline(never)]` keeps setup locals off `hub_probe`'s stack during
+/// synchronous `scan_initial` -> downstream driver probes).
+#[inline(never)]
+fn setup_hub(intf_dev: &Arc<Device>) -> Result<HubSetup, KernelError> {
     let hub_dev = intf_dev.parent().ok_or(KernelError::NoDevice)?.clone();
     let hub_node = hub_dev
         .data_arc::<UsbDevNode>()
         .ok_or(KernelError::NoDevice)?;
     let (_, intf) = usb_intf(intf_dev).ok_or(KernelError::NoDevice)?;
     let hcd = hub_node.dev.bus.get().ok_or(KernelError::NoDevice)?.clone();
-    let slot = try_box(MaybeUninit::<BoundHub>::uninit())?;
 
     let is_root = !hub_node.rh_ports.is_empty();
     let super_speed = hub_node.dev.speed.is_super();
@@ -765,27 +787,46 @@ fn hub_probe(intf_dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
         hcd.register_rh_notify(super_speed, notify);
     }
 
+    Ok(HubSetup { hub, int_ep })
+}
+
+#[inline(never)]
+fn arm_hub_int_urb(hub: &Arc<UsbHub>, ep_addr: u8, maxp: u16) {
+    let Some(work) = hub.work.get().cloned() else {
+        return;
+    };
+    let len = ((usize::from(hub.num_ports) + 8) / 8).clamp(1, usize::from(maxp.max(1)));
+    let weak_cb = Arc::downgrade(hub);
+    if let Ok(cb) = try_box(move |u: &Arc<Urb>| {
+        if u.status().is_ok()
+            && let Some(h) = weak_cb.upgrade()
+            && !h.disconnecting.load(Ordering::Acquire)
+        {
+            USB_HUB_WQ.queue_work(work.clone());
+        }
+    }) && let Some(urb) = Urb::new(
+        &hub.hub_node.dev,
+        Pipe::interrupt_in(ep_addr),
+        None,
+        len,
+        cb,
+    ) && urb.fill(None, len).is_ok()
+    {
+        hub.int_urb.call_once(|| urb.clone());
+        let _ = usb_submit_urb(&urb);
+    }
+}
+
+fn hub_probe(intf_dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
+    let slot = try_box(MaybeUninit::<BoundHub>::uninit())?;
+    let HubSetup { hub, int_ep } = setup_hub(intf_dev)?;
+
     // Enumerate everything already connected at probe time
     hub.scan_initial();
 
     // Arm interrupt IN status-change URB for external hub runtime hotplug
     if let Some((ep_addr, maxp)) = int_ep {
-        let len = ((usize::from(num_ports) + 8) / 8).clamp(1, usize::from(maxp.max(1)));
-        let weak_cb = Arc::downgrade(&hub);
-        let w = work.clone();
-        if let Ok(cb) = try_box(move |u: &Arc<Urb>| {
-            if u.status().is_ok()
-                && let Some(h) = weak_cb.upgrade()
-                && !h.disconnecting.load(Ordering::Acquire)
-            {
-                USB_HUB_WQ.queue_work(w.clone());
-            }
-        }) && let Some(urb) = Urb::new(&hub_node.dev, Pipe::interrupt_in(ep_addr), None, len, cb)
-            && urb.fill(None, len).is_ok()
-        {
-            hub.int_urb.call_once(|| urb.clone());
-            let _ = usb_submit_urb(&urb);
-        }
+        arm_hub_int_urb(&hub, ep_addr, maxp);
     }
 
     Ok(Box::write(slot, BoundHub { hub }))
