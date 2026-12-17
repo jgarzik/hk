@@ -14,6 +14,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-ftdi-sio"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-usb-abi",
+]
+
+[[package]]
 name = "hk-mod-jbd2"
 version = "0.3.0"
 dependencies = [
@@ -21,10 +29,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-scsi-mod"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-scsi-abi",
+]
+
+[[package]]
+name = "hk-mod-sd-mod"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-scsi-abi",
+]
+
+[[package]]
+name = "hk-mod-sg"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-scsi-abi",
+]
+
+[[package]]
+name = "hk-mod-usb-storage"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-scsi-abi",
+ "hk-usb-abi",
+]
+
+[[package]]
+name = "hk-mod-usbcore"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-usb-abi",
+]
+
+[[package]]
 name = "hk-mod-vfat"
 version = "0.3.0"
 dependencies = [
  "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-xhci-hcd"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-usb-abi",
 ]
 
 [[package]]
@@ -36,6 +93,20 @@ dependencies = [
 
 [[package]]
 name = "hk-modtest-dep"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-scsi-abi"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-usb-abi"
 version = "0.3.0"
 dependencies = [
  "hk-mod",

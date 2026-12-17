@@ -950,7 +950,8 @@ pub mod ko {
     /// Allocate a `UsbHcd` wrapping an HCD module's `HkUsbHcdOps`.
     ///
     /// # Safety
-    /// `ops` must be valid; on failure `ops.drop_ctx` is NOT invoked (caller retains `ops.ctx`).
+    /// `ops` must be valid; when `ops` is non-null, ownership of `ops.ctx` is
+    /// unconditionally transferred and `ops.drop_ctx` is invoked on failure.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn hk_usb_hcd_alloc(
         ops: *const HkUsbHcdOps,

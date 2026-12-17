@@ -1571,11 +1571,9 @@ pub mod imp {
             drop_ctx: Some(hcd_drop_ctx),
         };
         let mut err = ENOMEM;
-        // SAFETY: `ops` is valid; on failure `hcd_ctx` is NOT dropped by `hk_usb_hcd_alloc`.
+        // SAFETY: `ops` is valid; `hk_usb_hcd_alloc` unconditionally takes ownership of `hcd_ctx`.
         let hcd = unsafe { hk_usb_hcd_alloc(&raw const ops, &raw mut err) };
         if hcd.is_null() {
-            // SAFETY: reclaim `hcd_ctx` since `hk_usb_hcd_alloc` failed.
-            unsafe { hcd_drop_ctx(hcd_ctx) };
             xhci.stop();
             drop(irq);
             pci_dev.disable_device();

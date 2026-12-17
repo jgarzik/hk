@@ -1305,6 +1305,10 @@ pub(crate) mod runtime {
             set_err(EINVAL);
             return core::ptr::null_mut();
         }
+        // SAFETY: caller contract.
+        let ops_val = unsafe { *ops };
+        // Wrap `ops_val` immediately so `drop_ctx` runs unconditionally on any error path.
+        let transport = HostTransport { ops: ops_val };
         let pname = if proc_name.is_null() || proc_name_len == 0 {
             String::from("scsi")
         } else {
@@ -1322,8 +1326,6 @@ pub(crate) mod runtime {
             set_err(ENODEV);
             return core::ptr::null_mut();
         };
-        // SAFETY: caller contract.
-        let ops_val = unsafe { *ops };
         let unique_id = host_idx.0;
         let max_id = u32::from(ops_val.num_targets).max(1);
         let max_channel = ops_val.max_channel;
@@ -1332,10 +1334,10 @@ pub(crate) mod runtime {
         let cmd_per_lun = ops_val.cmd_per_lun.max(1);
         let sg_tablesize = ops_val.sg_tablesize;
 
-        let build = || -> ModResult<Arc<ScsiHostDev>> {
+        let build = move || -> ModResult<Arc<ScsiHostDev>> {
             try_arc(ScsiHostDev {
                 host_idx,
-                transport: HostTransport { ops: ops_val },
+                transport,
                 proc_name: pname,
                 can_queue,
                 cmd_per_lun,

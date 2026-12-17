@@ -44,7 +44,16 @@ impl Drop for UsbHcd {
 
 impl UsbHcd {
     pub fn try_new(ops: HkUsbHcdOps) -> ModResult<Self> {
-        let bh = GivebackBh::try_new()?;
+        let bh = match GivebackBh::try_new() {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(f) = ops.drop_ctx {
+                    // SAFETY: `ops.ctx` ownership transferred to `UsbHcd::try_new`; drop on failure.
+                    unsafe { f(ops.ctx) };
+                }
+                return Err(e);
+            }
+        };
         Ok(Self { ops, bh })
     }
 
