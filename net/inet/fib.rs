@@ -162,6 +162,10 @@ impl FibNh {
     fn mark_dead(&self) -> bool {
         self.nh_flags.fetch_or(RTNH_F_DEAD, Relaxed) & RTNH_F_DEAD == 0
     }
+
+    fn clear_dead(&self) {
+        self.nh_flags.fetch_and(!RTNH_F_DEAD, Relaxed);
+    }
 }
 
 /// One multipath hop in a [`FibConfig`] request (`RTA_MULTIPATH`).
@@ -318,6 +322,7 @@ impl FibEntry {
         };
         let target = u64::from(hash) % total;
         let mut acc: u64 = 0;
+        let mut fallback: Option<SelectedNh> = None;
         for nh in &self.nexthops {
             if nh.is_dead() || (key.oif != 0 && nh.oif() != key.oif) {
                 continue;
@@ -325,16 +330,18 @@ impl FibEntry {
             if use_up && !(nh.dev.is_up() && nh.dev.carrier_ok()) {
                 continue;
             }
+            let cand = SelectedNh {
+                dev: Arc::clone(&nh.dev),
+                gateway: nh.gateway,
+                exceptions: Arc::clone(&nh.exceptions),
+            };
             acc += u64::from(nh.weight);
             if target < acc {
-                return Ok(SelectedNh {
-                    dev: Arc::clone(&nh.dev),
-                    gateway: nh.gateway,
-                    exceptions: Arc::clone(&nh.exceptions),
-                });
+                return Ok(cand);
             }
+            fallback = Some(cand);
         }
-        Err(KernelError::NetworkUnreachable)
+        fallback.ok_or(KernelError::NetworkUnreachable)
     }
 
     fn matches(&self, addr: Ipv4Addr) -> bool {
@@ -1325,6 +1332,23 @@ fn fib_sync_down_dev(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, for
         }
         any_marked && e.nexthops.iter().all(FibNh::is_dead)
     })
+}
+
+/// Clear `RTNH_F_DEAD` on surviving multipath hops through `dev` when `dev`
+/// comes back up (Linux `fib_sync_up`).
+pub fn fib_sync_up(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
+    let idx = dev.ifindex();
+    let g = crate::sync::rcu::read_lock();
+    for e in net.fib.entries(&g) {
+        if e.dead() || e.nh_obj.is_some() {
+            continue;
+        }
+        for nh in &e.nexthops {
+            if nh.oif() == idx && nh.is_dead() {
+                nh.clear_dead();
+            }
+        }
+    }
 }
 
 /// Flush all routes referencing nexthop object `nh_id`, emitting

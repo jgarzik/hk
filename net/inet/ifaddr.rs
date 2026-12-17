@@ -246,9 +246,17 @@ impl InIfaddr {
     /// in centiseconds (1/100 s since boot) for `IFA_CACHEINFO`
     /// (Linux `inet_fill_ifaddr` -> `put_cacheinfo`).
     pub fn cacheinfo(&self) -> (u32, u32, u32, u32) {
-        let now = now_ms();
         let tstamp = self.tstamp_ms.load(Relaxed);
         let cstamp = self.cstamp_ms.load(Relaxed);
+        if self.flags() & IFA_F_PERMANENT != 0 {
+            return (
+                INFINITY_LIFE_TIME,
+                INFINITY_LIFE_TIME,
+                (cstamp / 10) as u32,
+                (tstamp / 10) as u32,
+            );
+        }
+        let now = now_ms();
         let elapsed_s = (now.saturating_sub(tstamp) / 1000).min(u64::from(u32::MAX)) as u32;
         let pref = self.prefered_lft();
         let valid = self.valid_lft();
@@ -724,6 +732,7 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     for ifa in dev.in_dev().ifa_list.snapshot() {
         fib::fib_add_ifaddr(rtnl, net, dev, &ifa);
     }
+    fib::fib_sync_up(rtnl, net, dev);
 }
 
 /// Device went down (Linux fib_netdev_event NETDEV_DOWN): routes through
@@ -800,8 +809,10 @@ fn schedule_lifetime_check(delay_ms: u64) {
 /// `prefered_lft` (`IFA_F_DEPRECATED` + `RTM_NEWADDR`), and re-arms itself for
 /// the next earliest temporary address deadline.
 fn check_lifetimes() {
-    NEXT_WAKE_MS.store(u64::MAX, Ordering::Release);
     let r = rtnl::lock();
+    // Reset and re-arm under RTNL so concurrent inet_insert_ifa /
+    // inet_replace_ifa calls cannot race NEXT_WAKE_MS against mod_delayed_work.
+    NEXT_WAKE_MS.store(u64::MAX, Ordering::Release);
     let now = now_ms();
     let mut next_delay: Option<u64> = None;
 
@@ -809,6 +820,17 @@ fn check_lifetimes() {
         for dev in net.devices() {
             let addrs = dev.in_dev().ifa_list.snapshot();
             for ifa in addrs {
+                // Skip if a prior primary expiration in this pass already
+                // deleted this secondary address.
+                let still_linked = {
+                    let g = crate::sync::rcu::read_lock();
+                    dev.in_dev()
+                        .addrs(&g)
+                        .any(|cur| core::ptr::eq(cur, Arc::as_ptr(&ifa)))
+                };
+                if !still_linked {
+                    continue;
+                }
                 let flags = ifa.flags();
                 if flags & IFA_F_PERMANENT != 0 {
                     continue;
@@ -839,10 +861,10 @@ fn check_lifetimes() {
             }
         }
     }
-    drop(r);
     if let Some(delay) = next_delay {
         schedule_lifetime_check(delay);
     }
+    drop(r);
 }
 
 #[cfg(test)]

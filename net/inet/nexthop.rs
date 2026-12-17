@@ -72,7 +72,10 @@ impl NhKind {
     }
 
     pub fn is_blackhole(&self) -> bool {
-        matches!(self, Self::Single(e) if e.blackhole)
+        match self {
+            Self::Single(e) => e.blackhole,
+            Self::Group(g) => g.members.len() == 1 && g.members[0].nh.is_blackhole(),
+        }
     }
 }
 
@@ -182,6 +185,7 @@ impl Nexthop {
                 };
                 let target = u64::from(hash) % total;
                 let mut acc: u64 = 0;
+                let mut fallback: Option<SelectedNh> = None;
                 for m in &g.members {
                     if m.nh.is_dead() {
                         continue;
@@ -199,16 +203,18 @@ impl Nexthop {
                     if use_up && !(dev.is_up() && dev.carrier_ok()) {
                         continue;
                     }
+                    let cand = SelectedNh {
+                        dev: Arc::clone(dev),
+                        gateway: e.gateway,
+                        exceptions: Arc::clone(&e.exceptions),
+                    };
                     acc += u64::from(m.weight);
                     if target < acc {
-                        return Ok(SelectedNh {
-                            dev: Arc::clone(dev),
-                            gateway: e.gateway,
-                            exceptions: Arc::clone(&e.exceptions),
-                        });
+                        return Ok(cand);
                     }
+                    fallback = Some(cand);
                 }
-                Err(KernelError::NetworkUnreachable)
+                fallback.ok_or(KernelError::NetworkUnreachable)
             }
         }
     }
@@ -446,7 +452,9 @@ pub fn nexthop_add(
         }
         existing.protocol.store(cfg.protocol, Relaxed);
         existing.flags.store(cfg.flags, Relaxed);
-        *existing.inner.write() = new_kind;
+        // Drop the previous Arc<NhKind> outside the leaf spinlock.
+        let old = core::mem::replace(&mut *existing.inner.write(), new_kind);
+        drop(old);
         rtnetlink::notify_nexthop(net, &existing, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
         return Ok(existing);
     }
@@ -549,7 +557,9 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
             members: remaining,
             total_weight,
         })) {
-            *grp_nh.inner.write() = updated;
+            // Drop the previous Arc<NhKind> outside the leaf spinlock.
+            let old = core::mem::replace(&mut *grp_nh.inner.write(), updated);
+            drop(old);
             rtnetlink::notify_nexthop(net, &grp_nh, rtnetlink::RTM_NEWNEXTHOP, NlInfo::default());
         }
     }

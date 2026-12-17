@@ -275,8 +275,19 @@ pub fn netns_exit(net: &Arc<crate::net::NetNamespace>) {
     let mut devs = net.devices();
     // Registration order puts lo first; it goes last
     devs.sort_by_key(|d| d.is_loopback());
+    let init_net = &crate::net::INIT_NET_NS;
     let r = lock();
     for dev in devs {
+        // Linux default_device_exit_batch: non-virtual, non-loopback devices
+        // (e.g. hardware NICs moved into this netns) return to init_net rather
+        // than being permanently unregistered.
+        if dev.link_kind().is_none()
+            && !dev.is_loopback()
+            && net.id != init_net.id
+            && dev_change_net_namespace(&r, &dev, init_net.passive(), Some("dev%d")).is_ok()
+        {
+            continue;
+        }
         unregister_netdevice(&r, &dev);
     }
     // Device-less proxy entries go with their namespace (Linux keeps
