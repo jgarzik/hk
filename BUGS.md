@@ -973,9 +973,10 @@ QEMU's xHCI hides all of them.
   usb_stor_invoke_transport's REQUEST SENSE), and past a Bulk-Only
   reset there is no port reset (Linux usb_stor_port_reset,
   usb_reset_device) or SCSI error handler.
-- ftdi_sio: a console only, for the FT232 (0403:6001): no usb-serial
-  bus or ttyUSB0 tty device, no baud rate or modem control requests,
-  the bulk IN endpoint is never read.
+- ftdi_sio: single-port output-only driver for the FT232 (0403:6001):
+  exposes `/dev/ttyUSB0` (major 188, minor 0) and registers as console
+  `ttyUSB0`, but has no usb-serial bus, no baud rate or modem control
+  requests, and the bulk IN endpoint is never read.
 
 ## No DMA for 32-bit devices with RAM above 4GB
 

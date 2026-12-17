@@ -117,6 +117,24 @@ setup_x86_config() {
         exit 1
     fi
 
+    # USB serial console mode needs `console=ttyUSB0` on the kernel command line
+    # (the standard ISO boots with `console=ttyS0`). Build a small variant ISO
+    # in $QEMU_LOG_DIR from target/iso when available.
+    if [ "$USB_CONSOLE" = true ] && [ -d "target/iso/boot/grub" ] && command -v grub-mkrescue >/dev/null 2>&1; then
+        local usb_stage="$QEMU_LOG_DIR/iso-usb"
+        local usb_iso="$QEMU_LOG_DIR/hk-x86_64-usb.iso"
+        rm -rf "$usb_stage"
+        cp -a target/iso "$usb_stage"
+        if grep -q 'console=ttyS0' "$usb_stage/boot/grub/grub.cfg"; then
+            sed -i 's|console=ttyS0|console=ttyUSB0|g' "$usb_stage/boot/grub/grub.cfg"
+        else
+            sed -i 's|multiboot2 /boot/kernel .*|& console=ttyUSB0|' "$usb_stage/boot/grub/grub.cfg"
+        fi
+        grub-mkrescue -o "$usb_iso" "$usb_stage" 2>/dev/null
+        rm -rf "$usb_stage"
+        ISO="$usb_iso"
+    fi
+
     # Base QEMU arguments
     # Use KVM if available for proper CPU feature support (invtsc)
     # Fall back to TCG (software emulation) if KVM not available or NO_KVM=1

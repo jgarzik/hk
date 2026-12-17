@@ -272,6 +272,10 @@ pub trait TtyDriver: Send + Sync {
     /// empty. A UART takes its port lock (`serial_core::UartPort`)
     fn console_write(&self, data: &[u8]);
 
+    /// Deferred console kick from scheduler tick (interrupt context, no lock
+    /// held; used by consoles like USB serial whose writes queue for a thread)
+    fn console_kick(&self) {}
+
     /// TIOCGSERIAL (Linux tty_operations.get_serial), under the tty's
     /// `port`: ENOTTY if the driver has none
     fn get_serial(&self, port: &TtyPort) -> Result<SerialStruct, KernelError> {
@@ -1478,6 +1482,10 @@ impl ConsoleDriver for Tty {
         self.driver.flush();
     }
 
+    fn kick(&self) {
+        self.driver.console_kick();
+    }
+
     fn tty(&'static self) -> Option<&'static Tty> {
         Some(self)
     }
@@ -1683,6 +1691,13 @@ pub fn console_active_changed() {
     if let Some(a) = CONS_ACTIVE.get() {
         a.notify();
     }
+}
+
+/// Initialize a dynamically-bound tty's termios and register its character
+/// device (used by pluggable drivers such as USB serial `ttyUSB0`).
+pub fn register_tty_chardev(tty: &'static Tty) {
+    tty.init_driver_termios();
+    let _ = crate::fs::chardev::register_chardev(tty.dev, arc_nofail(TtyChar(tty)));
 }
 
 /// The class device of a port's tty, below the port's device (Linux
