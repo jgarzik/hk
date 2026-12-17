@@ -699,13 +699,13 @@ impl TtyDriver for SerialTty {
     }
 
     /// Linux uart_hangup
-    fn hangup(&self, up: bool) {
-        self.uart.down(self, up);
+    fn hangup(&self, up: bool, drop_dtr: bool) {
+        self.uart.down(self, up, drop_dtr);
     }
 
     /// Linux uart_tty_port_shutdown
-    fn shutdown(&self, down: bool) {
-        self.uart.shutdown(self, down);
+    fn shutdown(&self, down: bool, drop_dtr: bool) {
+        self.uart.shutdown(self, down, drop_dtr);
     }
 
     /// Linux serial8250_console_write: under the port lock

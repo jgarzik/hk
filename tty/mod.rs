@@ -240,9 +240,10 @@ pub trait TtyDriver: Send + Sync {
 
     /// A hangup with no /dev/console file open (Linux uart_hangup,
     /// uart_shutdown), under the tty's `port`: queued output is dropped
-    /// and its buffer freed; `up`: the port was up, and now goes down
-    fn hangup(&self, up: bool) {
-        let _ = up;
+    /// and its buffer freed; `up`: the port was up, and now goes down;
+    /// `drop_dtr`: lower DTR/RTS before shutdown (Linux `!tty || C_HUPCL(tty)`)
+    fn hangup(&self, up: bool, drop_dtr: bool) {
+        let _ = (up, drop_dtr);
     }
 
     /// The port's device goes (true) or comes back (false), under the
@@ -254,10 +255,11 @@ pub trait TtyDriver: Send + Sync {
     /// The tty's last close (Linux tty_port_shutdown), under the tty's
     /// `port`: `down`, the port was up and is not a console
     /// (port->console), so it goes down and its output buffer is freed
-    /// (uart_tty_port_shutdown); either way the tty's flow control
-    /// state goes with the tty
-    fn shutdown(&self, down: bool) {
-        let _ = down;
+    /// (uart_tty_port_shutdown); `drop_dtr`, lower DTR/RTS when `HUPCL`
+    /// is set (Linux `tty_port_shutdown_locked`); either way the tty's
+    /// flow control state goes with the tty
+    fn shutdown(&self, down: bool, drop_dtr: bool) {
+        let _ = (down, drop_dtr);
     }
 
     /// Run after the port's last close releases `Tty.files` and `Tty.port`
@@ -1190,7 +1192,7 @@ impl Tty {
                 if !notify_post_close && f.hupped && self.pty.is_some() {
                     // Last open of a hung-up pty (e.g. slave hung up by session-leader
                     // exit or vhangup): still notify the peer side as Linux pty_close does.
-                    self.driver.shutdown(true);
+                    self.driver.shutdown(true, false);
                     notify_post_close = true;
                 }
                 f.hupped = false;
@@ -1238,7 +1240,8 @@ impl Tty {
         if down {
             port.initialized = false;
         }
-        self.driver.shutdown(down);
+        let drop_dtr = (self.get_termios().c_cflag & HUPCL) != 0;
+        self.driver.shutdown(down, drop_dtr);
         if !console {
             self.set_io_error(true);
         }
@@ -1252,7 +1255,9 @@ impl Tty {
     pub fn port_remove(&self) {
         let mut port = self.port.lock();
         if core::mem::replace(&mut port.initialized, false) {
-            self.driver.hangup(true);
+            // Linux serial_core_remove_one_port -> uart_shutdown(NULL):
+            // `!tty || C_HUPCL(tty)` always lowers DTR/RTS when detached.
+            self.driver.hangup(true, true);
         }
         // Linux state->uart_port = NULL: opens ENXIO, TIOCSSERIAL EIO,
         // TIOCGSERIAL ENODEV from now on
@@ -1335,7 +1340,8 @@ impl Tty {
             let mut port = self.port.lock();
             self.set_io_error(true);
             let up = core::mem::replace(&mut port.initialized, false);
-            self.driver.hangup(up);
+            let drop_dtr = (self.get_termios().c_cflag & HUPCL) != 0;
+            self.driver.hangup(up, drop_dtr);
             drop(port);
             f.port_count = 0;
         }

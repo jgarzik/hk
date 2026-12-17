@@ -201,7 +201,7 @@ impl TtyDriver for PtyDriver {
         new.c_cflag |= super::termios::CS8 | super::termios::CREAD;
     }
 
-    fn shutdown(&self, down: bool) {
+    fn shutdown(&self, down: bool, _drop_dtr: bool) {
         if !down {
             return;
         }

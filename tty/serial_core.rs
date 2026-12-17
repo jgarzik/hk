@@ -26,7 +26,7 @@ use crate::sync::spin::Mutex;
 
 use super::TtyPort;
 use super::termios::{
-    B0, BRKINT, CBAUD, CLOCAL, CRTSCTS, IGNBRK, IGNPAR, INPCK, KTermios, PARMRK, TIOCM_CAR,
+    B0, BRKINT, CBAUD, CLOCAL, CRTSCTS, HUPCL, IGNBRK, IGNPAR, INPCK, KTermios, PARMRK, TIOCM_CAR,
     TIOCM_DTR, TIOCM_RTS,
 };
 use crate::util::error::KernelError;
@@ -703,11 +703,12 @@ impl UartPort {
 
     /// The tty's last close (Linux tty_port_shutdown): the tty's
     /// stopped state goes with it; `down`, the port is up and not a
-    /// console, so it goes down (uart_tty_port_shutdown)
-    pub fn shutdown(&self, ops: &dyn UartOps, down: bool) {
+    /// console, so it goes down (uart_tty_port_shutdown), lowering
+    /// DTR/RTS first when `drop_dtr` (`C_HUPCL`) is set
+    pub fn shutdown(&self, ops: &dyn UartOps, down: bool, drop_dtr: bool) {
         self.xmit.lock().stopped = false;
         if down {
-            self.down(ops, true);
+            self.down(ops, true, drop_dtr);
         }
     }
 
@@ -746,13 +747,17 @@ impl UartPort {
     }
 
     /// Linux uart_shutdown's port part (a hangup's, a removal's): if
-    /// `up`, the transmitter stopped and the port taken down
+    /// `up`, the transmitter stopped, DTR/RTS lowered when `drop_dtr`
+    /// (`!tty || C_HUPCL(tty)`), and the port taken down
     /// (uart_port_shutdown, which takes the port lock itself); then the
     /// transmit buffer freed, queued output and the x_char with it
     /// (uart_free_xmit_buf); the tty's stopped state stays with the tty
-    pub fn down(&self, ops: &dyn UartOps, up: bool) {
+    pub fn down(&self, ops: &dyn UartOps, up: bool, drop_dtr: bool) {
         if up {
             self.stop_tx(ops, &mut self.xmit.lock());
+            if drop_dtr {
+                self.update_mctrl(ops, 0, TIOCM_DTR | TIOCM_RTS);
+            }
             ops.shutdown();
         }
         let mut x = self.xmit.lock();
@@ -985,7 +990,8 @@ impl UartPort {
     fn shutdown_tty(&self, ops: &dyn UartOps, tty: &super::Tty, port: &mut TtyPort) {
         tty.set_io_error(true);
         let up = core::mem::replace(&mut port.initialized, false);
-        self.down(ops, up);
+        let drop_dtr = (tty.get_termios().c_cflag & HUPCL) != 0;
+        self.down(ops, up, drop_dtr);
     }
 
     /// Linux uart_port_activate: ENXIO once the port's device is gone,
@@ -1077,7 +1083,7 @@ mod tests {
         }
         fn send_xchar(&self, _tty: &super::super::Tty, _ch: u8) {}
         fn console_write(&self, _data: &[u8]) {}
-        fn hangup(&self, up: bool) {
+        fn hangup(&self, up: bool, _drop_dtr: bool) {
             if up {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
@@ -1319,7 +1325,7 @@ mod tests {
         // Without CAP_SYS_ADMIN a port that does not start fails the
         // open (Linux uart_port_startup's capable check)
         f.at.store(ABSENT, Ordering::Relaxed);
-        p.down(&f, true);
+        p.down(&f, true, true);
         assert_eq!(p.activate(&f, &TTY, false), Err(KernelError::NoDevice));
         assert_eq!(p.activate(&f, &TTY, true), Ok(false));
     }
@@ -1465,5 +1471,75 @@ mod tests {
         ops.dcd_lost.store(true, Ordering::Release);
         assert_eq!(p.tiocmget(&ops, &tty), Ok((TIOCM_DTR | TIOCM_RTS) as i32));
         assert!(!tty.has_hangup_due());
+    }
+
+    #[test]
+    fn hupcl_controls_dtr_rts_on_shutdown_and_hangup() {
+        use super::super::termios::{TIOCM_OUT2, Termios};
+
+        struct MctrlFake {
+            writes: Mutex<Vec<u32>>,
+            shutdowns: AtomicUsize,
+        }
+        impl UartOps for MctrlFake {
+            fn tx_burst(&self, _from_irq: bool) -> usize {
+                16
+            }
+            fn tx_put(&self, _b: u8) {}
+            fn tx_irq(&self, _on: bool) {}
+            fn console_putc(&self, _b: u8) {}
+            fn tx_drain(&self) {}
+            fn arm_poll(&self) {}
+            fn set_mctrl(&self, mctrl: u32) {
+                self.writes.lock().unwrap().push(mctrl);
+            }
+            fn shutdown(&self) {
+                self.shutdowns.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let ops = MctrlFake {
+            writes: Mutex::new(Vec::new()),
+            shutdowns: AtomicUsize::new(0),
+        };
+        let p = port();
+        let tty = super::super::Tty::new("ttyS8", crate::fs::chardev::DevId::new(4, 72), &NULL_TTY);
+        tty.store_termios_raw(KTermios::from_termios(Termios::serial()));
+
+        // Startup raises DTR | RTS; simulate OUT2 set by 8250 startup
+        assert_eq!(p.activate(&ops, &tty, true), Ok(true));
+        p.set_mctrl_bits(TIOCM_OUT2);
+        ops.writes.lock().unwrap().clear();
+
+        // Shutdown with HUPCL (drop_dtr = true) lowers DTR and RTS before ops.shutdown()
+        p.shutdown(&ops, true, true);
+        assert_eq!(p.mctrl() & (TIOCM_DTR | TIOCM_RTS), 0);
+        assert_eq!(p.mctrl() & TIOCM_OUT2, TIOCM_OUT2);
+        assert_eq!(*ops.writes.lock().unwrap(), [TIOCM_OUT2]);
+        assert_eq!(ops.shutdowns.load(Ordering::Relaxed), 1);
+
+        // Re-activate, then shutdown with HUPCL clear (drop_dtr = false): DTR/RTS stay high
+        assert_eq!(p.activate(&ops, &tty, true), Ok(true));
+        ops.writes.lock().unwrap().clear();
+        p.shutdown(&ops, true, false);
+        assert_eq!(p.mctrl() & (TIOCM_DTR | TIOCM_RTS), TIOCM_DTR | TIOCM_RTS);
+        assert!(ops.writes.lock().unwrap().is_empty());
+        assert_eq!(ops.shutdowns.load(Ordering::Relaxed), 2);
+
+        // Hangup path (`down`) with HUPCL set lowers DTR/RTS
+        assert_eq!(p.activate(&ops, &tty, true), Ok(true));
+        ops.writes.lock().unwrap().clear();
+        p.down(&ops, true, true);
+        assert_eq!(p.mctrl() & (TIOCM_DTR | TIOCM_RTS), 0);
+        assert_eq!(*ops.writes.lock().unwrap(), [TIOCM_OUT2]);
+        assert_eq!(ops.shutdowns.load(Ordering::Relaxed), 3);
+
+        // Hangup path (`down`) with HUPCL clear keeps DTR/RTS asserted
+        assert_eq!(p.activate(&ops, &tty, true), Ok(true));
+        ops.writes.lock().unwrap().clear();
+        p.down(&ops, true, false);
+        assert_eq!(p.mctrl() & (TIOCM_DTR | TIOCM_RTS), TIOCM_DTR | TIOCM_RTS);
+        assert!(ops.writes.lock().unwrap().is_empty());
+        assert_eq!(ops.shutdowns.load(Ordering::Relaxed), 4);
     }
 }
