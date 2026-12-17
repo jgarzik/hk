@@ -73,6 +73,9 @@ pub struct NetNamespace {
     /// IPv4 routing tables
     pub fib: Fib,
 
+    /// Nexthop objects (`RTM_*NEXTHOP`, `RTA_NH_ID`)
+    pub nexthops: crate::net::inet::nexthop::NhTable,
+
     /// Generation of path MTU exceptions (Linux net->fnhe_genid): one
     /// learned under an older generation counts as reset. Bumped by a
     /// write to net.ipv4.route.flush (`route::fnhe_genid_bump`), read by
@@ -246,6 +249,7 @@ impl NetNamespace {
             devices: RcuList::new(),
             next_ifindex: AtomicU32::new(1),
             fib: Fib::new()?,
+            nexthops: crate::net::inet::nexthop::NhTable::new(),
             fnhe_genid: AtomicU32::new(0),
             nl: Default::default(),
             tcp: Default::default(),

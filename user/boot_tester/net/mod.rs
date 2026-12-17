@@ -10,6 +10,7 @@ pub mod icmp;
 pub mod icmp_ts;
 pub mod ifaddr_life;
 pub mod ipopts;
+pub mod multipath;
 pub mod neigh;
 pub mod neigh_nl;
 pub mod neigh_sysctl;

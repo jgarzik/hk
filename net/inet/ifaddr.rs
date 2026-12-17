@@ -729,6 +729,7 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 /// Device went down (Linux fib_netdev_event NETDEV_DOWN): routes through
 /// it go, except host-scope (local) ones, and its ARP entries
 pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev);
     fib::fib_disable_ip(rtnl, net, dev, false);
 }
 
@@ -741,6 +742,7 @@ pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice
     while let Some(ifa) = dev.in_dev().ifa_list.find(|_| true) {
         inet_del_ifa_inner(rtnl, net, dev, &ifa, NlInfo::default(), true);
     }
+    crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev);
     fib::fib_disable_ip(rtnl, net, dev, true);
 }
 

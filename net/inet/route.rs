@@ -45,6 +45,8 @@ pub struct Rtable {
     /// The route it came from (Linux the fib_info its nexthop is in),
     /// for a unicast route out of the FIB
     pub fi: Option<Arc<FibEntry>>,
+    /// Exception table of the selected nexthop (PMTU)
+    pub nh_exceptions: Option<Arc<NhExceptions>>,
 }
 
 impl Rtable {
@@ -91,7 +93,7 @@ pub fn input_fwd(net: &NetNamespace, daddr: Ipv4Addr) -> Option<Arc<NetDevice>> 
     if e.rtype != RouteType::Unicast {
         return None;
     }
-    e.dev.clone()
+    e.select_nh(&key, net.hash_mix).ok().map(|nh| nh.dev)
 }
 
 /// lo's index (Linux LOOPBACK_IFINDEX): the input interface of an
@@ -147,9 +149,9 @@ pub fn output_key(
     let genid = fnhe_genid(net);
     if rt.rtype == RouteType::Unicast
         && let Some(m) = rt
-            .fi
+            .nh_exceptions
             .as_ref()
-            .and_then(|fi| fi.exceptions.find(rt.daddr, genid))
+            .and_then(|ex| ex.find(rt.daddr, genid))
     {
         rt.mtu = rt.mtu.min(m);
     }
@@ -235,24 +237,25 @@ fn output_fib(
         rt.rtype = RouteType::Local;
         return Ok(rt);
     }
-    let dev = res.dev.clone().ok_or(KernelError::NetworkUnreachable)?;
+    let nh = res.select_nh(&key, net.hash_mix)?;
     if saddr.is_unspecified() {
         saddr = match res.prefsrc {
             Some(p) => p,
-            None => inet_select_addr(net, &dev, res.gateway.unwrap_or_default(), res.scope)
+            None => inet_select_addr(net, &nh.dev, nh.gateway.unwrap_or_default(), res.scope)
                 .unwrap_or_default(),
         };
     }
     let gw = if res.rtype == RouteType::Broadcast {
         None
     } else {
-        res.gateway
+        nh.gateway
     };
-    let mut rt = make(dev, daddr, saddr, gw, res.table)?;
+    let mut rt = make(nh.dev, daddr, saddr, gw, res.table)?;
     if res.rtype == RouteType::Broadcast {
         rt.rtype = RouteType::Broadcast;
     }
     rt.fi = Some(res);
+    rt.nh_exceptions = Some(nh.exceptions);
     Ok(rt)
 }
 
@@ -286,6 +289,7 @@ pub fn input_key(
             table: crate::net::inet::fib::RT_TABLE_LOCAL,
             mtu,
             fi: None,
+            nh_exceptions: None,
         });
     }
     if zeronet(saddr) || zeronet(daddr) {
@@ -307,6 +311,7 @@ pub fn input_key(
             table: 0,
             mtu,
             fi: None,
+            nh_exceptions: None,
         });
     }
 
@@ -348,27 +353,29 @@ pub fn input_key(
                 table: e.table,
                 mtu,
                 fi: Some(e),
+                nh_exceptions: None,
             })
         }
         RouteType::Unicast => {
             if !fwd {
                 return Err(KernelError::HostUnreachable);
             }
-            let dev = e.dev.clone().ok_or(KernelError::NetworkUnreachable)?;
-            let mut mtu = dev.mtu();
+            let nh = e.select_nh(&key, net.hash_mix)?;
+            let mut mtu = nh.dev.mtu();
             let genid = fnhe_genid(net);
-            if let Some(m) = e.exceptions.find(daddr, genid) {
+            if let Some(m) = nh.exceptions.find(daddr, genid) {
                 mtu = mtu.min(m);
             }
             Ok(Rtable {
-                dev,
+                dev: nh.dev,
                 rtype: RouteType::Unicast,
                 saddr: Ipv4Addr(0),
                 daddr,
-                gateway: e.gateway,
+                gateway: nh.gateway,
                 table: e.table,
                 mtu,
                 fi: Some(e),
+                nh_exceptions: Some(nh.exceptions),
             })
         }
         _ => Err(KernelError::InvalidArgument),
@@ -430,6 +437,7 @@ fn make(
         table,
         mtu,
         fi: None,
+        nh_exceptions: None,
     })
 }
 
@@ -639,10 +647,9 @@ pub fn update_pmtu(net: &NetNamespace, rt: &Rtable, mtu: u32) {
     } else {
         mtu
     };
-    if let Some(fi) = &rt.fi {
+    if let Some(ex) = &rt.nh_exceptions {
         let expires = crate::net::neigh::now_ms() + PMTU_EXPIRES;
-        fi.exceptions
-            .update(rt.daddr, mtu, expires, fnhe_genid(net));
+        ex.update(rt.daddr, mtu, expires, fnhe_genid(net));
     }
 }
 

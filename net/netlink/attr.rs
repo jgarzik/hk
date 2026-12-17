@@ -253,9 +253,39 @@ impl<'a> NlBuf<'a> {
         Ok(())
     }
 
+    /// A u16 attribute (Linux nla_put_u16)
+    pub fn put_u16(&mut self, ty: u16, v: u16) -> Result<(), KernelError> {
+        self.put(ty, &v.to_ne_bytes())
+    }
+
     /// A u32 attribute (Linux nla_put_u32)
     pub fn put_u32(&mut self, ty: u16, v: u32) -> Result<(), KernelError> {
         self.put(ty, &v.to_ne_bytes())
+    }
+
+    /// Append raw already-aligned bytes (e.g. `struct rtnexthop` inside
+    /// `RTA_MULTIPATH` or `struct nexthop_grp` entries inside `NHA_GROUP`)
+    pub fn put_raw(&mut self, data: &[u8]) -> Result<(), KernelError> {
+        self.room(data.len())?;
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Begin a container attribute (Linux `nla_nest_start_noflag`), returning
+    /// its start offset for [`nest_end`](Self::nest_end)
+    pub fn nest_start(&mut self, ty: u16) -> Result<usize, KernelError> {
+        self.room(NLA_HDRLEN)?;
+        let at = self.buf.len();
+        self.buf.extend_from_slice(&0u16.to_ne_bytes());
+        self.buf.extend_from_slice(&ty.to_ne_bytes());
+        Ok(at)
+    }
+
+    /// Finish a container attribute begun by [`nest_start`](Self::nest_start)
+    pub fn nest_end(&mut self, start: usize) -> Result<(), KernelError> {
+        let len = u16::try_from(self.buf.len() - start).map_err(|_| KernelError::MessageTooLong)?;
+        self.buf[start..start + 2].copy_from_slice(&len.to_ne_bytes());
+        Ok(())
     }
 
     /// Overwrite bytes already written at `at` (a family header
@@ -345,6 +375,11 @@ impl<'a> Attrs<'a> {
             Some(p) if p.len() > max => Err(self.policy_err(p)),
             r => Ok(r),
         }
+    }
+
+    /// u16 attribute (NLA_U16); ERANGE if present but too short
+    pub fn u16(&self, ty: u16) -> Result<Option<u16>, KernelError> {
+        Ok(self.min(ty, 2)?.map(|p| u16::from_ne_bytes([p[0], p[1]])))
     }
 
     /// u32 attribute (NLA_U32); ERANGE if present but too short
