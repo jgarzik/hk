@@ -162,12 +162,8 @@ pub fn try_to_free_pages(nr: usize) -> usize {
     if cached >= nr {
         return cached;
     }
-    // Then the dcache (Linux shrink_slab): unused dentries and the
-    // inodes only they hold; their memory is slab, not counted here.
-    // Not without I/O (Linux super_cache_scan: no __GFP_FS)
-    if may_io() {
-        crate::fs::dentry::shrink_dcache(nr.saturating_mul(16));
-    }
+    // Then registered slab/object shrinkers (dcache LRU, empty slabs, bh_lrus)
+    crate::mm::shrinker::shrink_slab(2, may_io());
     let nr = nr - cached;
     let (total, free) = super::swapfile::swap_totals();
     if total == 0 || free == 0 {

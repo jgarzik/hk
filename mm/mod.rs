@@ -43,6 +43,7 @@ pub mod ptl;
 pub mod remote;
 pub mod rmap;
 pub mod shared;
+pub mod shrinker;
 pub mod slab;
 pub mod swap;
 pub mod swapper;

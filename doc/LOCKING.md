@@ -3630,14 +3630,18 @@ m->lock) is held across generating its content (which takes
 TASKLIST, mmap_lock, network and mount locks) and the copy to the
 caller (may fault: -> mmap_lock); under f_pos_lock for read().
 
-The dcache shrinker (`dentry::shrink_dcache`: drop_caches 2, direct
-reclaim) walks the superblocks with `superblock::iterate_supers_trylock`
-(`SB_LOCK` to step, s_umount by trylock-read: a superblock whose
-s_umount is busy is skipped, Linux super_cache_scan, since reclaim may
-run under one), then per dentry the parent's d_lock (write)
-and the child's (read): spin locks only, allocating nothing. Direct
-reclaim never runs in atomic context (`may_direct_reclaim`), so an
-allocation under a d_lock cannot re-enter it.
+The dcache shrinker (`dentry::shrink_dcache`, registered via `DCACHE_SHRINKER`
+in `mm::shrinker::SHRINKERS`) pops unused dentries from the global unused-dentry
+LRU `DENTRY_LRU` (spin `Mutex`, leaf: never takes `d_lock` or drops a
+`DentryRef` while held; `dentry_kill` unlinks from `DENTRY_LRU` before
+`call_rcu`, and `shrink_dcache_lru` takes `DentryRef::try_get` under
+`DENTRY_LRU` before releasing it). For each popped candidate it trylocks
+`sb.s_umount` (`super_trylock_shared`, rotating back if busy) and prunes under
+parent-then-child `d_lock` (`prune_one`). `mm::shrinker::SHRINKERS` is a spin
+`RwLock` guarding the shrinker registry; `shrink_slab()` snapshots shrinker
+entries under the read lock and releases it before invoking `count_objects()`
+or `scan_objects()`. Direct reclaim never runs in atomic context
+(`may_direct_reclaim`), so an allocation under a d_lock cannot re-enter it.
 
 **Superblock lists** (`fs/superblock.rs`; Linux fs/super.c,
 fs/filesystems.c): `SB_LOCK` (spin Mutex, thread context; Linux

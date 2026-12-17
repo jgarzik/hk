@@ -334,6 +334,44 @@ impl KmemCache {
         Some(base)
     }
 
+    /// Number of completely empty slabs currently retained by this cache
+    fn empty_slabs(&self) -> usize {
+        self.list_lock.lock().nr_empty
+    }
+
+    /// Drain up to `max_slabs` empty slabs (down to 0, releasing even the
+    /// normally-retained `KEEP_EMPTY` slabs under memory pressure).
+    /// Returns the number of pages released.
+    fn shrink_empty(&self, max_slabs: usize) -> usize {
+        if max_slabs == 0 {
+            return 0;
+        }
+        let mut bases = [0usize; 16];
+        let mut freed_slabs = 0usize;
+        while freed_slabs < max_slabs {
+            let want = (max_slabs - freed_slabs).min(bases.len());
+            let mut n = 0usize;
+            {
+                let mut l = self.list_lock.lock();
+                while n < want && l.empty != 0 {
+                    let base = l.empty;
+                    self.unlink(&mut l.empty, base);
+                    l.nr_empty -= 1;
+                    bases[n] = base;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+            for &base in &bases[..n] {
+                self.discard(base);
+            }
+            freed_slabs += n;
+        }
+        freed_slabs << self.order
+    }
+
     // ------------------------------------------------------------------
     // Slabs from the page allocator
     // ------------------------------------------------------------------
@@ -853,6 +891,61 @@ pub fn slab_bytes() -> usize {
             .sum::<usize>()
 }
 
+/// Total empty slab pages held across all kernel caches
+pub fn empty_slab_pages() -> usize {
+    OWN.iter()
+        .chain(NAMED.iter())
+        .copied()
+        .chain(KMALLOC.iter())
+        .map(|c| c.empty_slabs() << c.order)
+        .sum()
+}
+
+/// Drain up to `nr_pages` of empty slabs across all caches under memory pressure
+pub fn shrink_empty_slabs(nr_pages: usize) -> usize {
+    let mut freed = 0usize;
+    for c in OWN
+        .iter()
+        .chain(NAMED.iter())
+        .copied()
+        .chain(KMALLOC.iter())
+    {
+        if freed >= nr_pages {
+            break;
+        }
+        let want_slabs = (nr_pages - freed).div_ceil(1 << c.order);
+        freed += c.shrink_empty(want_slabs);
+    }
+    freed
+}
+
+/// Slab empty-slab shrinker registered with `mm::shrinker`
+pub struct SlabShrinker;
+
+pub static SLAB_SHRINKER: SlabShrinker = SlabShrinker;
+
+impl crate::mm::shrinker::Shrinker for SlabShrinker {
+    fn name(&self) -> &'static str {
+        "slab_empty"
+    }
+
+    fn count_objects(&self, _sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+        empty_slab_pages()
+    }
+
+    fn scan_objects(&self, sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+        shrink_empty_slabs(sc.nr_to_scan)
+    }
+
+    fn seeks(&self) -> usize {
+        1
+    }
+
+    fn batch(&self) -> usize {
+        16
+    }
+}
+
 const _: () = assert!(SIZES[SIZES.len() - 1] == KMALLOC_MAX);
 
 #[cfg(test)]
@@ -1140,5 +1233,12 @@ pub mod tests {
         assert!(src.live.load(Ordering::Relaxed) <= KEEP_EMPTY);
         let l = c.list_lock.lock();
         assert_eq!(l.partial, 0);
+        drop(l);
+        // Under memory pressure, shrink_empty drains the normally-kept empty slabs
+        assert_eq!(c.empty_slabs(), KEEP_EMPTY);
+        let freed = c.shrink_empty(KEEP_EMPTY);
+        assert_eq!(freed, KEEP_EMPTY << c.order);
+        assert_eq!(c.empty_slabs(), 0);
+        assert_eq!(src.live.load(Ordering::Relaxed), 0);
     }
 }

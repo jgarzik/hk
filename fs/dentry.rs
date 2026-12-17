@@ -21,12 +21,12 @@ use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{
-    AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed, fence,
+    AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed, fence,
 };
 
-use crate::sync::spin::RwLock;
+use crate::sync::spin::{Mutex as SpinMutex, RwLock};
 use crate::util::hlist_bl::BlHead;
-use crate::util::list::{Link, OwnedList, Owner};
+use crate::util::list::{Link, List, OwnedList, Owner};
 
 use super::inode::{Inode, InodeRef};
 use super::mount::{MOUNT_LOCK, Mount, MountRef};
@@ -80,6 +80,27 @@ pub fn rename_seq_retry(start: u32) -> bool {
 crate::owned_adapter!(SibAdapter, Dentry, d_sib, d_sib_owner);
 crate::adapter!(HashAdapter, Dentry, d_hash);
 crate::adapter!(pub AliasA, Dentry, d_alias);
+crate::adapter!(LruAdapter, Dentry, d_lru);
+
+/// `Dentry.d_lru_flags` bit: currently linked on `DENTRY_LRU` (Linux DCACHE_LRU_LIST)
+const LRU_LIST: u8 = 1 << 0;
+/// `Dentry.d_lru_flags` bit: looked up again while unused (Linux DCACHE_REFERENCED)
+const LRU_REFERENCED: u8 = 1 << 1;
+
+/// Global unused-dentry LRU (Linux `s_dentry_lru`): oldest at the front,
+/// newest at the back. Holds raw pointers (no reference); every dentry is
+/// unlinked in `dentry_kill` before its memory is freed, and `shrink_dcache_lru`
+/// takes a `DentryRef::try_get` under `DENTRY_LRU` before releasing the lock.
+/// Leaf spinlock (never takes `d_lock` or drops a `DentryRef` while held).
+struct DentryLru {
+    list: List<LruAdapter>,
+}
+
+// SAFETY: `DentryLru` is accessed only under `DENTRY_LRU` spinlock and stores
+// pointers to `Sync` `Dentry` items unlinked before they are freed.
+unsafe impl Send for DentryLru {}
+
+static DENTRY_LRU: SpinMutex<DentryLru> = SpinMutex::new(DentryLru { list: List::new() });
 
 /// An inode's dentries (Linux i_dentry) are in what its `i_lock` guards
 type Aliases = super::inode::ILocked;
@@ -357,6 +378,9 @@ fn __d_lookup(parent: &Dentry, name: &[u8]) -> Option<DentryRef> {
             return false;
         }
         found = DentryRef::try_get(c);
+        if let Some(ref hit) = found {
+            hit.mark_lru_referenced();
+        }
         found.is_some()
     });
     found
@@ -554,6 +578,10 @@ pub struct Dentry {
     d_time: AtomicU64,
     /// On its inode's `i_dentry` (Linux d_u.d_alias)
     d_alias: Link,
+    /// On the global unused-dentry LRU (`DENTRY_LRU`, Linux `d_lru`)
+    d_lru: Link,
+    /// `LRU_LIST` / `LRU_REFERENCED` bits (atomic, independent of `d_flags`)
+    d_lru_flags: AtomicU8,
 
     /// Name in the parent (empty for a root; Linux d_name): changed
     /// only by a move, under the d_lock (write) inside a `d_seq` write
@@ -613,6 +641,8 @@ impl Dentry {
             d_hkey: AtomicU64::new(0),
             d_time: AtomicU64::new(0),
             d_alias: Link::new(),
+            d_lru: Link::new(),
+            d_lru_flags: AtomicU8::new(0),
             d_name: DNameSlot::new(name),
             d_lock: RwLock::new(DentryInner {
                 children: OwnedList::new(),
@@ -1493,10 +1523,13 @@ impl Drop for DentryRef {
     /// could make it
     fn drop(&mut self) {
         // Linux dput's retain_dentry: the last holder of a hashed
-        // dentry its filesystem keeps no unused copy of takes it out of
-        // the tree, so this put kills it
-        if Self::count(self) == TREE_REFS + 1 && !self.d_unhashed() && self.unretained() {
-            d_delete_unused(self);
+        // dentry either kills it (d_delete) or places it on the unused LRU.
+        if Self::count(self) == TREE_REFS + 1 && !self.d_unhashed() && !self.is_cursor() {
+            if self.unretained() {
+                d_delete_unused(self);
+            } else {
+                d_lru_add(self);
+            }
         }
         let mut d = self.0;
         loop {
@@ -1512,7 +1545,20 @@ impl Drop for DentryRef {
             // none can be taken (`try_get` refuses), so this is its one
             // kill
             match unsafe { dentry_kill(d) } {
-                Some(p) => d = p,
+                Some(p) => {
+                    // Parent just lost a child: if it is now an unused leaf
+                    // (TREE_REFS + 1 before dropping this child's d_parent ref),
+                    // place it on DENTRY_LRU so empty directories reclaim too.
+                    // SAFETY: `p` is the live parent reference handed over by `dentry_kill`.
+                    let pr = unsafe { p.as_ref() };
+                    if pr.d_count.load(Ordering::Relaxed) == TREE_REFS + 1
+                        && !pr.d_unhashed()
+                        && !pr.is_cursor()
+                    {
+                        d_lru_add(pr);
+                    }
+                    d = p;
+                }
                 None => return,
             }
         }
@@ -1549,11 +1595,53 @@ unsafe impl RefPtr for DentryRef {
 }
 
 impl Dentry {
+    /// Mark a cached dentry as referenced on lookup hit (second-chance aging
+    /// on `DENTRY_LRU`, Linux `DCACHE_REFERENCED`).
+    #[inline]
+    fn mark_lru_referenced(&self) {
+        if self.d_lru_flags.load(Relaxed) & LRU_LIST != 0 {
+            self.d_lru_flags.fetch_or(LRU_REFERENCED, Relaxed);
+        }
+    }
+
     /// Its filesystem keeps no unused copy of it (Linux retain_dentry
     /// false: d_op->d_delete)
     fn unretained(&self) -> bool {
         self.d_op.and_then(|o| o.d_delete).is_some_and(|f| f(self))
     }
+}
+
+/// Add an unused retained dentry to the back of `DENTRY_LRU` (Linux
+/// `d_lru_add`). Caller still holds a live `DentryRef` on `d`.
+fn d_lru_add(d: &Dentry) {
+    if d.d_unhashed() || d.is_cursor() || d.flag(DCACHE_MOUNTED) {
+        return;
+    }
+    if !d.is_negative() && d.sb.upgrade().is_some_and(|s| s.s_op.d_persistent()) {
+        return;
+    }
+    let mut lru = DENTRY_LRU.lock();
+    if !d.d_unhashed() && !d.d_lru.is_linked() {
+        // SAFETY: `d` is live (caller holds a reference) and will be unlinked
+        // under `DENTRY_LRU` in `dentry_kill` before being freed; `!is_linked`
+        // guarantees it is on no list.
+        unsafe { lru.list.push_back(core::ptr::from_ref(d)) };
+        d.d_lru_flags.fetch_or(LRU_LIST, Ordering::Release);
+    }
+}
+
+/// Remove `d` from `DENTRY_LRU` if currently linked (Linux `d_lru_del`).
+fn d_lru_del(d: &Dentry) {
+    if d.d_lru_flags.load(Ordering::Acquire) & LRU_LIST == 0 {
+        return;
+    }
+    let mut lru = DENTRY_LRU.lock();
+    if d.d_lru.is_linked() {
+        // SAFETY: `d` is linked on `lru.list` and we hold `DENTRY_LRU`.
+        unsafe { lru.list.remove(d) };
+    }
+    d.d_lru_flags
+        .fetch_and(!(LRU_LIST | LRU_REFERENCED), Ordering::Release);
 }
 
 /// The caller is the last holder of `d`, hashed, which its filesystem
@@ -1581,6 +1669,7 @@ fn d_delete_unused(d: &DentryRef) {
 unsafe fn dentry_kill(d: NonNull<Dentry>) -> Option<NonNull<Dentry>> {
     // SAFETY: live until the free queued below runs
     let r = unsafe { d.as_ref() };
+    d_lru_del(r);
     NR_DENTRY.this_add(-1);
     if let Some(prune) = r.d_op.and_then(|o| o.d_prune) {
         prune(r);
@@ -1627,14 +1716,20 @@ unsafe fn d_free(p: *const ()) {
 }
 
 /// /proc/sys/fs/dentry-state (Linux: nr_dentry, nr_unused, age_limit,
-/// want_pages, nr_negative, dummy); hk counts only nr_dentry
+/// want_pages, nr_negative, dummy)
 pub fn dentry_state() -> Vec<i64> {
     let n: i64 = NR_DENTRY
         .for_each_possible()
         .map(|(_, c)| c.load(core::sync::atomic::Ordering::Relaxed))
         .sum::<i64>()
         .max(0);
-    alloc::vec![n, 0, 45, 0, 0, 0]
+    let unused = DENTRY_LRU.lock().list.len() as i64;
+    alloc::vec![n, unused, 45, 0, 0, 0]
+}
+
+/// Number of unused dentries currently queued on `DENTRY_LRU`
+pub fn dcache_lru_count() -> usize {
+    DENTRY_LRU.lock().list.len()
 }
 
 /// Drop `d` from `parent` if it is an unused leaf: in the tree and held
@@ -1813,6 +1908,7 @@ fn first_child(d: &Dentry) -> Option<DentryRef> {
 /// Prune up to `budget` unused leaves of the tree under `root`, post
 /// order, so a directory left empty goes too; positive ones stay if
 /// `keep`
+#[cfg(test)]
 fn prune_tree(root: &DentryRef, budget: usize, keep: bool) -> usize {
     let mut freed = 0;
     let mut cur = root.clone();
@@ -1842,24 +1938,109 @@ fn prune_tree(root: &DentryRef, budget: usize, keep: bool) -> usize {
     }
 }
 
-/// The dcache shrinker (Linux prune_dcache_sb over every superblock,
-/// super_cache_scan: one whose s_umount is busy is skipped): up to
-/// `budget` unused dentries, negative ones included, leave the tree;
-/// what they held (inodes not otherwise cached) goes with them. The
-/// positive dentries of a filesystem whose entries live in the dcache
-/// (ramfs, tmpfs: `SuperOps::d_persistent`, Linux d_make_persistent)
-/// stay. Allocates nothing. Deviation: no LRU, so not oldest first.
-/// The number dropped.
+/// The dcache shrinker (Linux `prune_dcache_sb` via `DENTRY_LRU`): pops up to
+/// `budget` candidates from the oldest end of `DENTRY_LRU` in O(budget) instead
+/// of walking the entire directory tree. Dentries touched since entering the
+/// LRU (`LRU_REFERENCED`) get one second chance at the back of the list;
+/// dentries on superblocks whose `s_umount` is busy are rotated back.
 pub fn shrink_dcache(budget: usize) -> usize {
-    let mut freed = 0;
-    super::superblock::iterate_supers_trylock(|sb| {
-        if freed < budget
-            && let Some(root) = sb.get_root()
+    shrink_dcache_lru(budget, true)
+}
+
+/// Pop and prune up to `budget` unused dentries from `DENTRY_LRU`.
+fn shrink_dcache_lru(budget: usize, may_io: bool) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    let mut freed = 0usize;
+    let mut scanned = 0usize;
+    let mut batch: [Option<DentryRef>; 32] = [const { None }; 32];
+
+    while scanned < budget {
+        let take = (budget - scanned).min(batch.len());
+        let mut n = 0usize;
         {
-            freed += prune_tree(&root, budget - freed, sb.s_op.d_persistent());
+            let mut lru = DENTRY_LRU.lock();
+            while n < take {
+                let Some(ptr) = lru.list.pop_front() else {
+                    break;
+                };
+                // SAFETY: `ptr` was linked on `DENTRY_LRU` and `dentry_kill`
+                // unlinks under `DENTRY_LRU` before freeing, so it is live.
+                let d = unsafe { &*ptr };
+                d.d_lru_flags.fetch_and(!LRU_LIST, Ordering::Release);
+                if let Some(r) = DentryRef::try_get(d) {
+                    batch[n] = Some(r);
+                    n += 1;
+                }
+            }
         }
-    });
+        if n == 0 {
+            break;
+        }
+        scanned += n;
+
+        for slot in &mut batch[..n] {
+            let Some(d) = slot.take() else {
+                continue;
+            };
+            // Second-chance aging: a lookup hit since entering the LRU
+            // rotates the dentry to the back instead of evicting it.
+            if d.d_lru_flags.fetch_and(!LRU_REFERENCED, Relaxed) & LRU_REFERENCED != 0 {
+                if DentryRef::count(&d) == TREE_REFS + 1 && !d.d_unhashed() {
+                    d_lru_add(&d);
+                }
+                continue;
+            }
+            if !may_io && !d.is_negative() {
+                // Under PF_MEMALLOC_NOIO avoid dropping positive dentries whose
+                // inode eviction could trigger filesystem I/O.
+                if DentryRef::count(&d) == TREE_REFS + 1 && !d.d_unhashed() {
+                    d_lru_add(&d);
+                }
+                continue;
+            }
+            let Some(parent) = d.get_parent() else {
+                continue;
+            };
+            // Match Linux super_cache_scan: trylock s_umount when the dentry
+            // belongs to a mounted superblock; skip if busy (rotate back).
+            if let Some(sb) = d.sb.upgrade() {
+                let Some(_umount) = super::superblock::super_trylock_shared(&sb) else {
+                    if DentryRef::count(&d) == TREE_REFS + 1 && !d.d_unhashed() {
+                        d_lru_add(&d);
+                    }
+                    continue;
+                };
+                if prune_one(&parent, &d, sb.s_op.d_persistent()) {
+                    freed += 1;
+                }
+            } else if prune_one(&parent, &d, false) {
+                freed += 1;
+            }
+        }
+    }
     freed
+}
+
+/// Dcache shrinker registered with `mm::shrinker` (Linux `super_cache_count` /
+/// `super_cache_scan` dentry portion)
+pub struct DcacheShrinker;
+
+pub static DCACHE_SHRINKER: DcacheShrinker = DcacheShrinker;
+
+impl crate::mm::shrinker::Shrinker for DcacheShrinker {
+    fn name(&self) -> &'static str {
+        "dcache"
+    }
+
+    fn count_objects(&self, _sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+        dcache_lru_count()
+    }
+
+    fn scan_objects(&self, sc: &crate::mm::shrinker::ShrinkControl) -> usize {
+        shrink_dcache_lru(sc.nr_to_scan, sc.may_io)
+    }
 }
 
 /// `p1` is an ancestor of `p2`: the child of `p1` on the way up from
@@ -2195,6 +2376,40 @@ mod tests {
         drop(a);
         assert_eq!(prune_tree(&r, 100, true), 2);
         assert!(r.lookup_child(b"a").is_some_and(|a| a.num_children() == 0));
+    }
+
+    /// Unused dentries join `DENTRY_LRU` in FIFO order; a lookup hit marks
+    /// `LRU_REFERENCED` for one second chance; pruning children promotes an
+    /// empty parent onto the LRU too.
+    #[test]
+    fn dcache_lru_order_and_second_chance() {
+        let r = crate::fs::DentryRef::new(Dentry::new_root(inode(), Weak::new())).unwrap();
+        let a = Dentry::alloc(&r, b"lru_a", Some(inode())).unwrap();
+        let b = Dentry::alloc(&r, b"lru_b", Some(inode())).unwrap();
+        let dir = Dentry::alloc(&r, b"lru_dir", Some(inode())).unwrap();
+        let leaf = Dentry::alloc(&dir, b"lru_leaf", None).unwrap();
+        drop(a);
+        drop(b);
+        drop(leaf);
+        drop(dir);
+
+        // Touch `lru_a` via lookup so it gets second-chance protection
+        let hit = r.lookup_child(b"lru_a").unwrap();
+        drop(hit);
+
+        // Drain whatever is on DENTRY_LRU in bounded steps
+        let mut total = 0;
+        for _ in 0..8 {
+            let n = shrink_dcache(64);
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        assert!(total >= 4);
+        assert!(r.lookup_child(b"lru_a").is_none());
+        assert!(r.lookup_child(b"lru_b").is_none());
+        assert!(r.lookup_child(b"lru_dir").is_none());
     }
 
     /// The last put of a deep chain of parents, each held only by its
