@@ -9,8 +9,8 @@ use crate::arch::IoremapOps;
 
 use super::Aarch64Arch;
 use super::paging::{
-    AF, AP_EL1_RO, AP_EL1_RW, ATTR_IDX_DEVICE, ATTR_IDX_NORMAL, IO_BASE, IO_SIZE, PXN,
-    PageTableEntry, SH_INNER, UXN, io_va,
+    AF, AP_EL1_RO, AP_EL1_RW, ATTR_IDX_DEVICE, ATTR_IDX_NORMAL, ATTR_IDX_NORMAL_NC, IO_BASE,
+    IO_SIZE, PXN, PageTableEntry, SH_INNER, UXN, io_va,
 };
 
 impl IoremapOps for Aarch64Arch {
@@ -18,6 +18,8 @@ impl IoremapOps for Aarch64Arch {
     const PROT_KERNEL_RO: u64 = AF | SH_INNER | ATTR_IDX_NORMAL | AP_EL1_RO | PXN | UXN;
     const PROT_KERNEL_ROX: u64 = AF | SH_INNER | ATTR_IDX_NORMAL | AP_EL1_RO | UXN;
     const PROT_DEVICE: u64 = AF | SH_INNER | ATTR_IDX_DEVICE | AP_EL1_RW | PXN | UXN;
+    /// Normal Non-Cacheable (MT_NORMAL_NC, MAIR Attr2 = 0x44) for write-combining MMIO
+    const PROT_WC: u64 = AF | SH_INNER | ATTR_IDX_NORMAL_NC | AP_EL1_RW | PXN | UXN;
     const FLUSH_NEW: bool = true;
 
     fn pte_present(e: u64) -> bool {

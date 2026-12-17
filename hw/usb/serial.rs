@@ -2,11 +2,14 @@
 //! QEMU's usb-serial is an FT232 (0403:6001). `USB_SERIAL_DRIVER`
 //! binds its interface on the USB bus as "ftdi_sio".
 //!
-//! ## Console Integration
+//! ## TTY and Console Integration
 //!
-//! The port is registered as a console with Normal priority, ahead of
-//! the legacy serial port (Fallback priority). As Linux's usb-serial
-//! console, a write only queues the output in the port's FIFO (any
+//! The first bound FTDI port is exposed as `/dev/ttyUSB0` (major 188,
+//! minor 0) and registered with the console subsystem under Linux
+//! `console=ttyUSB0` selection rules (`CON_PRINTBUFFER`), with
+//! `ConsoleDriver::tty()` bound to `TTY_USB0` so `/dev/console` resolves
+//! when `ttyUSB0` is the preferred console. As Linux's usb-serial
+//! console, a console write only queues output in the port's FIFO (any
 //! context, dropping what does not fit); the port's write URB sends it
 //! out the bulk OUT endpoint raw (the FT232 frames only its IN data),
 //! one chunk at a time, its completion handler submitting the next
@@ -17,10 +20,14 @@ use alloc::sync::Arc;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::console::{ConsoleDriver, ConsolePriority, register_console};
+use crate::console::{ConsoleFlags, register_console};
+use crate::fs::chardev::{DevId, major};
 use crate::printkln;
 use crate::sync::{IrqSpinlock, Mutex};
 use crate::task::workqueue::{SYSTEM_WQ, Work};
+use crate::tty::serial_core::WAKEUP_CHARS;
+use crate::tty::termios::{KTermios, Termios};
+use crate::tty::{Tty, TtyDriver};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_box};
 use crate::util::kfifo::Kfifo;
@@ -35,7 +42,7 @@ const FTDI_8U232AM_PID: u16 = 0x6001;
 /// Devices it drives (a subset of Linux ftdi_sio's id_table_combined)
 static FTDI_IDS: [UsbDeviceId; 1] = [UsbDeviceId::device(FTDI_VID, FTDI_8U232AM_PID)];
 
-/// The FTDI serial driver: its port becomes a console
+/// The FTDI serial driver: its first port becomes `ttyUSB0`
 pub static USB_SERIAL_DRIVER: crate::base::Driver = crate::base::Driver::new(
     "ftdi_sio",
     &super::USB_BUS,
@@ -52,10 +59,11 @@ fn ftdi_probe(
         printkln!("ftdi_sio {}: no bulk endpoints", dev.name());
         return Err(KernelError::NoDevice);
     };
-    let serial = try_box(UsbSerial {
+    let mut serial = try_box(UsbSerial {
         slot_id: usb_dev.slot_id,
         bulk_in_ep,
         bulk_out_ep,
+        tty: None,
     })?;
     // The write URB and its buffer (Linux usb_serial_probe's
     // write_urbs[0], bulk_out_size bytes)
@@ -74,7 +82,7 @@ fn ftdi_probe(
         bulk_in_ep,
         bulk_out_ep
     );
-    register_usb_serial_console(&serial, usb_dev, urb);
+    serial.tty = register_usb_serial_port(dev, &serial, usb_dev, urb);
     Ok(serial)
 }
 
@@ -86,6 +94,8 @@ pub struct UsbSerial {
     pub bulk_in_ep: u8,
     /// Bulk OUT endpoint address
     pub bulk_out_ep: u8,
+    /// Registered `/sys/class/tty/ttyUSB0` device (if this is port 0)
+    tty: Option<Arc<crate::base::Device>>,
 }
 
 impl crate::base::Bound for UsbSerial {
@@ -93,25 +103,33 @@ impl crate::base::Bound for UsbSerial {
         self
     }
 
-    /// Off the console list if it is the console (Linux
-    /// usb_serial_console_disconnect); then the port loses its device
-    /// and its queued output, and its write URB is killed (Linux
+    /// Tear down the tty device, hang up opens, unregister the console
+    /// (Linux usb_serial_console_disconnect), drop the port's device
+    /// and queued output, and kill its write URB (Linux
     /// usb_serial_disconnect: usb_serial_port_poison_urbs)
     fn remove(&self) {
         if PORT.lock().out != Some((self.slot_id, self.bulk_out_ep)) {
             return;
         }
-        crate::console::unregister_console(USB_SERIAL_CONSOLE.name());
+        if let Some(t) = &self.tty {
+            t.del();
+        }
+        TTY_USB0.hangup(false);
+        crate::console::unregister_console(TTY_USB0.name());
         let urb = {
             let mut p = PORT.lock();
             p.out = None;
             p.fifo.reset();
+            p.stopped = false;
+            p.x_char = 0;
             p.urb.take()
         };
+        TTY_USB0.write_wakeup();
         if let Some(urb) = urb {
             usb_poison_urb(&urb);
         }
         *PORT_DEV.lock() = None;
+        crate::tty::flip::flush_work(&TTY_USB0);
     }
 }
 
@@ -131,6 +149,10 @@ struct Port {
     urb: Option<Arc<Urb>>,
     /// The write URB is submitted (Linux USB_SERIAL_WRITE_BUSY)
     busy: bool,
+    /// Output stopped by TCXONC/IXON (`stop()`/`start()`)
+    stopped: bool,
+    /// Out-of-band flow-control character queued by `send_xchar`
+    x_char: u8,
 }
 
 /// The USB serial console's port (Linux port->lock, IRQ-safe leaf: the
@@ -140,6 +162,8 @@ static PORT: IrqSpinlock<Port> = IrqSpinlock::new(Port {
     fifo: Kfifo::new(),
     urb: None,
     busy: false,
+    stopped: false,
+    x_char: 0,
 });
 
 /// The console port's device and bulk IN endpoint (Linux
@@ -152,6 +176,9 @@ static PORT_DEV: Mutex<Option<(UsbDevice, u8)>> = Mutex::new(None);
 /// submission builds its TRBs on the heap, which an interrupt handler
 /// does not)
 static WRITE_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
+
+/// Ensures `/dev/ttyUSB0` chardev registration runs once across hotplug cycles
+static TTY_CHARDEV_INIT: spin::Once<()> = spin::Once::new();
 
 /// A failed write transfer was reported: a console port's errors are
 /// printed once, or each report would queue the next (Linux
@@ -174,7 +201,7 @@ fn write_error(e: super::UsbError) {
 /// the giveback bottom half)
 fn write_start() {
     let mut chunk = [0u8; BULK_OUT_SIZE];
-    let (urb, n) = {
+    let (urb, n, wake) = {
         let mut p = PORT.lock();
         if p.busy || p.out.is_none() {
             return;
@@ -182,19 +209,34 @@ fn write_start() {
         let Some(urb) = p.urb.clone() else {
             return;
         };
-        let n = p.fifo.pop(&mut chunk);
-        if n == 0 {
-            return;
+        if p.x_char != 0 {
+            chunk[0] = p.x_char;
+            p.x_char = 0;
+            p.busy = true;
+            (urb, 1, false)
+        } else {
+            if p.stopped {
+                return;
+            }
+            let n = p.fifo.pop(&mut chunk);
+            if n == 0 {
+                return;
+            }
+            let wake = p.fifo.len() < WAKEUP_CHARS;
+            p.busy = true;
+            (urb, n, wake)
         }
-        p.busy = true;
-        (urb, n)
     };
+    if wake {
+        TTY_USB0.write_wakeup();
+    }
     // A failed submission's data is lost, as a failed URB's
     let r = urb
         .fill(Some(&chunk[..n]), n)
         .and_then(|_| usb_submit_urb(&urb));
     if let Err(e) = r {
         PORT.lock().busy = false;
+        TTY_USB0.write_wakeup();
         // Rejected: poisoned by remove
         if e != super::UsbError::Rejected {
             write_error(e);
@@ -238,20 +280,102 @@ fn console_push<const N: usize>(fifo: &mut Kfifo<N>, data: &[u8]) {
     }
 }
 
-/// The FTDI port as a console (`ttyUSB0`); one at a time
-struct UsbSerialConsole;
+/// TTY driver for the bound FTDI USB serial port (`ttyUSB0`)
+struct UsbSerialTty;
 
-static USB_SERIAL_CONSOLE: UsbSerialConsole = UsbSerialConsole;
+static USB_SERIAL_TTY_DRV: UsbSerialTty = UsbSerialTty;
 
-impl ConsoleDriver for UsbSerialConsole {
-    fn name(&self) -> &str {
-        "ttyUSB0"
+/// The FTDI port's tty and console (`ttyUSB0`, major 188 minor 0)
+static TTY_USB0: Tty = Tty::new("ttyUSB0", DevId::new(major::TTYUSB, 0), &USB_SERIAL_TTY_DRV);
+
+impl TtyDriver for UsbSerialTty {
+    /// Queue tty output into the port's FIFO and kick `WRITE_WORK`
+    /// (Linux `usb_serial_generic_write`)
+    fn write(&self, _tty: &Tty, data: &[u8]) -> Result<usize, KernelError> {
+        let (n, start) = {
+            let mut p = PORT.lock();
+            if p.out.is_none() {
+                return Err(KernelError::Io);
+            }
+            let n = p.fifo.push(data);
+            (n, n > 0 && !p.busy && !p.stopped)
+        };
+        if start && let Some(w) = WRITE_WORK.get() {
+            SYSTEM_WQ.queue_work(w.clone());
+        }
+        Ok(n)
+    }
+
+    fn stop(&self) {
+        PORT.lock().stopped = true;
+    }
+
+    fn start(&self) {
+        let start = {
+            let mut p = PORT.lock();
+            p.stopped = false;
+            !p.busy && (p.x_char != 0 || !p.fifo.is_empty())
+        };
+        if start && let Some(w) = WRITE_WORK.get() {
+            SYSTEM_WQ.queue_work(w.clone());
+        }
+    }
+
+    fn send_xchar(&self, _tty: &Tty, ch: u8) {
+        let start = {
+            let mut p = PORT.lock();
+            if p.out.is_none() {
+                return;
+            }
+            p.x_char = ch;
+            ch != 0 && !p.busy
+        };
+        if start && let Some(w) = WRITE_WORK.get() {
+            SYSTEM_WQ.queue_work(w.clone());
+        }
+    }
+
+    fn write_room(&self) -> usize {
+        let p = PORT.lock();
+        if p.out.is_some() {
+            WRITE_FIFO_SIZE - p.fifo.len()
+        } else {
+            0
+        }
+    }
+
+    fn chars_in_buffer(&self) -> usize {
+        PORT.lock().fifo.len()
+    }
+
+    fn flush_buffer(&self) {
+        PORT.lock().fifo.reset();
+    }
+
+    fn shutdown(&self, _down: bool, _drop_dtr: bool) {
+        PORT.lock().stopped = false;
+    }
+
+    fn activate(&self, _tty: &Tty, _admin: bool) -> Result<bool, KernelError> {
+        if PORT.lock().out.is_none() {
+            return Err(KernelError::NoDeviceOrAddress);
+        }
+        Ok(true)
+    }
+
+    fn init_termios(&self) -> Termios {
+        Termios::serial()
+    }
+
+    fn set_termios(&self, _tty: &Tty, _new: &mut KTermios, _old: &KTermios) {
+        // Software-only until USB control requests for baud/line-coding exist;
+        // accept cflag/speed changes rather than reverting via copy_hw.
     }
 
     /// Queue `data` in the port's FIFO, dropping what does not fit
     /// (Linux usb_console_write -> usb_serial_generic_write), in any
     /// context; the next tick starts the write work
-    fn write(&self, data: &[u8]) {
+    fn console_write(&self, data: &[u8]) {
         let mut p = PORT.lock();
         if p.out.is_none() {
             return;
@@ -262,10 +386,10 @@ impl ConsoleDriver for UsbSerialConsole {
     }
 
     /// Start the write work if output is queued and the write URB idle
-    fn kick(&self) {
+    fn console_kick(&self) {
         let start = {
             let p = PORT.lock();
-            !p.fifo.is_empty() && !p.busy
+            !p.busy && (p.x_char != 0 || (!p.stopped && !p.fifo.is_empty()))
         };
         if start && let Some(w) = WRITE_WORK.get() {
             SYSTEM_WQ.queue_work(w.clone());
@@ -273,30 +397,33 @@ impl ConsoleDriver for UsbSerialConsole {
     }
 }
 
-/// Make the port the console (`ttyUSB0`) if there is none: Normal
-/// priority, above legacy serial's Fallback, no special flags
-fn register_usb_serial_console(serial: &UsbSerial, dev: &UsbDevice, urb: Arc<Urb>) {
-    use crate::console::ConsoleFlags;
-
+/// Bind `ttyUSB0` as a tty device and register it with the console subsystem.
+fn register_usb_serial_port(
+    parent: &Arc<crate::base::Device>,
+    serial: &UsbSerial,
+    dev: &UsbDevice,
+    urb: Arc<Urb>,
+) -> Option<Arc<crate::base::Device>> {
     WRITE_WORK.call_once(|| arc_nofail(IrqSpinlock::new(Work::new(write_start))));
     let mut p = PORT.lock();
     if p.out.is_some() {
-        // Not the console: its URB is freed here, with the lock dropped
+        // Not the first port: its URB is freed here, with the lock dropped
         drop(p);
         drop(urb);
-        return;
+        return None;
     }
     p.out = Some((serial.slot_id, serial.bulk_out_ep));
     p.fifo.reset();
     p.urb = Some(urb);
     p.busy = false;
+    p.stopped = false;
+    p.x_char = 0;
     drop(p);
     *PORT_DEV.lock() = Some((dev.clone(), serial.bulk_in_ep));
-    register_console(
-        &USB_SERIAL_CONSOLE,
-        ConsolePriority::Normal,
-        ConsoleFlags::empty(),
-    );
+    TTY_CHARDEV_INIT.call_once(|| crate::tty::register_tty_chardev(&TTY_USB0));
+    let tty_dev = crate::tty::tty_register_device(&TTY_USB0, parent);
+    register_console(&TTY_USB0, ConsoleFlags::PRINTBUFFER);
+    tty_dev
 }
 
 #[cfg(test)]

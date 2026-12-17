@@ -7,7 +7,8 @@
 //!
 //! Data written to either side is pushed into the peer's flip buffer
 //! (`tty::flip::receive_partial`), avoiding any cross-tty mutex nesting under
-//! `output_lock`. The flip thread feeds the peer's `N_TTY` line discipline and
+//! `output_lock`. The port's flip work on `SYSTEM_WQ` feeds the peer's `N_TTY`
+//! line discipline and
 //! wakes writers via `unthrottle` -> `peer.write_wakeup()`.
 //!
 //! Closing the last master fd marks `master_closed` under `files`/`port`, then
@@ -157,7 +158,7 @@ impl TtyDriver for PtyDriver {
         }
     }
 
-    fn activate(&self, _admin: bool) -> Result<bool, KernelError> {
+    fn activate(&self, _tty: &Tty, _admin: bool) -> Result<bool, KernelError> {
         if !self.is_master {
             if self.pair.master_closed.load(Ordering::Acquire) {
                 return Err(KernelError::Io);
@@ -169,7 +170,38 @@ impl TtyDriver for PtyDriver {
         Ok(true)
     }
 
-    fn shutdown(&self, down: bool) {
+    fn ioctl(&self, tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+        ioctl(tty, file, cmd, arg)
+    }
+
+    fn resize(&self, tty: &Tty, ws: super::termios::Winsize) -> Result<(), KernelError> {
+        tty.do_resize(ws);
+        if let Some(peer) = self.peer() {
+            peer.do_resize(ws);
+        }
+        Ok(())
+    }
+
+    fn init_termios(&self) -> Termios {
+        if self.is_master {
+            Termios::pty_master()
+        } else {
+            Termios::cooked()
+        }
+    }
+
+    fn set_termios(
+        &self,
+        _tty: &Tty,
+        new: &mut super::termios::KTermios,
+        _old: &super::termios::KTermios,
+    ) {
+        // Linux pty_set_termios: always 8-bit, no parity, receiver enabled
+        new.c_cflag &= !(super::termios::CSIZE | super::termios::PARENB);
+        new.c_cflag |= super::termios::CS8 | super::termios::CREAD;
+    }
+
+    fn shutdown(&self, down: bool, _drop_dtr: bool) {
         if !down {
             return;
         }
@@ -326,11 +358,11 @@ impl CharDevice for PtmxCharDevice {
         pair.master.call_once(|| Arc::downgrade(&master));
         pair.slave.call_once(|| Arc::downgrade(&slave));
 
+        flip::register_dyn(&master)?;
+        flip::register_dyn(&slave)?;
+
         let dentry = crate::fs::devpts::pty_create_node(&sb, idx, &pair, &slave)?;
         *pair.peer_path.lock() = Some(Path::new(mnt, dentry));
-
-        flip::register_dyn(&master);
-        flip::register_dyn(&slave);
 
         if let Err(e) = Redirect::open(file, TtyRef::Dyn(master), Via::Master) {
             pair.master_closed.store(true, Ordering::Release);

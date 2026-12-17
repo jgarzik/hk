@@ -129,7 +129,7 @@ fn read_exact_timed(fd: u64, buf: &mut [u8], timeout_ms: i32) -> i64 {
 }
 
 /// Ensure `/dev/pts` is mounted with `devpts` so `/dev/ptmx` works.
-fn ensure_devpts() -> Result<(), i64> {
+pub(super) fn ensure_devpts() -> Result<(), i64> {
     let r = sys_mkdir(b"/dev/pts\0".as_ptr(), 0o755);
     if r < 0 && r != EEXIST {
         return Err(r);
@@ -148,7 +148,7 @@ fn ensure_devpts() -> Result<(), i64> {
 }
 
 /// Allocate an unlocked `(master_fd, slave_fd, pty_num)` pair via `/dev/ptmx`.
-fn open_pty_pair() -> Result<(u64, u64, u32), i64> {
+pub(super) fn open_pty_pair() -> Result<(u64, u64, u32), i64> {
     let m = sys_open(b"/dev/ptmx\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
     if m < 0 {
         return Err(m);

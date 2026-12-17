@@ -25,6 +25,10 @@ use crate::sync::IrqSpinlock;
 use crate::sync::spin::Mutex;
 
 use super::TtyPort;
+use super::termios::{
+    B0, BRKINT, CBAUD, CLOCAL, CRTSCTS, HUPCL, IGNBRK, IGNPAR, INPCK, KTermios, PARMRK, TIOCM_CAR,
+    TIOCM_DTR, TIOCM_RTS,
+};
 use crate::util::error::KernelError;
 use crate::util::kfifo::Kfifo;
 
@@ -102,7 +106,11 @@ pub const UPIO_PORT: u8 = 0;
 pub const UPIO_MEM: u8 = 2;
 
 /// Port flags (Linux UPF_*, the ASYNC_* bits user space sees)
+pub const UPF_SPD_HI: u32 = 1 << 4;
+pub const UPF_SPD_VHI: u32 = 1 << 5;
 pub const UPF_SKIP_TEST: u32 = 1 << 6;
+pub const UPF_SPD_SHI: u32 = 1 << 12;
+pub const UPF_SPD_WARP: u32 = UPF_SPD_HI | UPF_SPD_SHI;
 pub const UPF_SPD_MASK: u32 = 0x1030;
 pub const UPF_LOW_LATENCY: u32 = 1 << 13;
 pub const UPF_BOOT_AUTOCONF: u32 = 1 << 28;
@@ -242,6 +250,35 @@ pub trait UartOps: Sync {
     fn set_port(&self, iobase: u64, type_: i32) {
         let _ = (iobase, type_);
     }
+
+    /// Read hardware modem status lines (Linux uart_ops.get_mctrl), under the
+    /// port lock (`UartPort.xmit`)
+    fn get_mctrl(&self) -> u32 {
+        0
+    }
+
+    /// Read hardware modem status lines and report whether DCD dropped while
+    /// `dcd_enabled` (Linux `serial8250_do_get_mctrl` calling
+    /// `serial8250_modem_status`). Caller invokes `tty.carrier_lost()` after
+    /// releasing the port and tty locks.
+    fn get_mctrl_checked(&self, dcd_enabled: bool) -> (u32, bool) {
+        let _ = dcd_enabled;
+        (self.get_mctrl(), false)
+    }
+
+    /// Write hardware modem control lines (Linux uart_ops.set_mctrl), under the
+    /// port lock (`UartPort.xmit`)
+    fn set_mctrl(&self, mctrl: u32) {
+        let _ = mctrl;
+    }
+
+    /// Program hardware line settings and baud rate (Linux
+    /// uart_ops.set_termios), under the tty's `port` mutex (takes the port lock
+    /// internally when touching hardware). May update `termios` in place for
+    /// baud clamping/encoding.
+    fn set_termios(&self, termios: &mut KTermios, old: Option<&KTermios>) {
+        let _ = (termios, old);
+    }
 }
 
 /// The port lock's data (Linux uart_state.port.xmit_fifo)
@@ -259,6 +296,11 @@ struct Xmit {
     /// shutdown (Linux uart_alloc_xmit_buf, uart_shutdown's free); a
     /// write to a port without one takes nothing (uart_write)
     buf: bool,
+    /// Software shadow of modem control outputs (Linux `uart_port.mctrl`)
+    mctrl: u32,
+    /// Carrier-detect hangup enabled (`termios.c_cflag & CLOCAL == 0`; Linux
+    /// `UPSTAT_DCD_ENABLE`)
+    dcd_enable: bool,
 }
 
 /// A UART port: its lock and transmit buffer
@@ -287,6 +329,8 @@ impl UartPort {
                 stopped: false,
                 x_char: 0,
                 buf: false,
+                mctrl: 0,
+                dcd_enable: false,
             }),
             irq: AtomicBool::new(false),
             detached: AtomicBool::new(false),
@@ -308,6 +352,183 @@ impl UartPort {
     pub fn locked<R>(&self, f: impl FnOnce() -> R) -> R {
         let _g = self.xmit.lock();
         f()
+    }
+
+    /// Run `f(dcd_enabled)` under the port lock (`UartPort.xmit`)
+    pub fn locked_dcd<R>(&self, f: impl FnOnce(bool) -> R) -> R {
+        let x = self.xmit.lock();
+        f(x.dcd_enable)
+    }
+
+    /// UART clock in Hz (Linux `uart_port.uartclk`)
+    pub fn uartclk(&self) -> u32 {
+        self.cfg.lock().uartclk
+    }
+
+    /// Current shadow of modem control outputs (Linux `uart_port.mctrl`)
+    pub fn mctrl(&self) -> u32 {
+        self.xmit.lock().mctrl
+    }
+
+    /// Set bits in the `mctrl` shadow under the port lock (e.g. `TIOCM_OUT2`
+    /// during 8250 startup)
+    pub fn set_mctrl_bits(&self, bits: u32) {
+        self.xmit.lock().mctrl |= bits;
+    }
+
+    /// Clear bits in the `mctrl` shadow under the port lock (e.g. `TIOCM_OUT2`
+    /// during 8250 shutdown)
+    pub fn clear_mctrl_bits(&self, bits: u32) {
+        self.xmit.lock().mctrl &= !bits;
+    }
+
+    /// Update modem control outputs and write to hardware if changed (Linux
+    /// `uart_update_mctrl`)
+    pub fn update_mctrl(&self, ops: &dyn UartOps, set: u32, clear: u32) {
+        let mut x = self.xmit.lock();
+        let old = x.mctrl;
+        x.mctrl = (old & !clear) | set;
+        if x.mctrl != old {
+            ops.set_mctrl(x.mctrl);
+        }
+    }
+
+    /// TIOCMGET (Linux `uart_tiocmget`): under `tty.port`, then `xmit`.
+    /// Defers any carrier-loss hangup until after both locks are released.
+    pub fn tiocmget(&self, ops: &dyn UartOps, tty: &super::Tty) -> Result<i32, KernelError> {
+        let (val, dcd_lost) = {
+            let _port = tty.port.lock();
+            if self.gone() || tty.io_error() {
+                return Err(KernelError::Io);
+            }
+            let x = self.xmit.lock();
+            let (m, lost) = ops.get_mctrl_checked(x.dcd_enable);
+            ((x.mctrl | m) as i32, lost)
+        };
+        if dcd_lost {
+            tty.carrier_lost();
+        }
+        Ok(val)
+    }
+
+    /// TIOCMBIS / TIOCMBIC / TIOCMSET (Linux `uart_tiocmset`)
+    pub fn tiocmset(
+        &self,
+        ops: &dyn UartOps,
+        tty: &super::Tty,
+        set: u32,
+        clear: u32,
+    ) -> Result<(), KernelError> {
+        let _port = tty.port.lock();
+        if self.gone() || tty.io_error() {
+            return Err(KernelError::Io);
+        }
+        self.update_mctrl(ops, set, clear);
+        Ok(())
+    }
+
+    /// True if carrier (DCD) is raised (Linux `uart_carrier_raised`)
+    pub fn carrier_raised(&self, ops: &dyn UartOps) -> bool {
+        let _x = self.xmit.lock();
+        ops.get_mctrl() & TIOCM_CAR != 0
+    }
+
+    /// Compute and clamp the requested baud rate to `[min, max]` (Linux
+    /// `uart_get_baud_rate`). Updates `termios` if the requested rate was out
+    /// of range and fell back to `old` or was clipped.
+    pub fn get_baud_rate(
+        &self,
+        termios: &mut KTermios,
+        mut old: Option<&KTermios>,
+        min: u32,
+        max: u32,
+    ) -> u32 {
+        let altbaud = match self.cfg.lock().flags & UPF_SPD_MASK {
+            UPF_SPD_HI => 57_600,
+            UPF_SPD_VHI => 115_200,
+            UPF_SPD_SHI => 230_400,
+            UPF_SPD_WARP => 460_800,
+            _ => 38_400,
+        };
+
+        for attempt in 0..2 {
+            let mut baud = termios.baud();
+
+            if attempt == 0 && baud == 38_400 {
+                baud = altbaud;
+            }
+
+            // Special case: B0 ("hang up") keeps B0 in termios, uses >=9600 for divisor
+            if baud == 0 {
+                return min.max(9600);
+            }
+
+            if baud >= min && baud <= max {
+                return baud;
+            }
+
+            termios.c_cflag &= !CBAUD;
+            if let Some(prev) = old.take() {
+                let prev_baud = prev.baud();
+                termios.encode_baud_rate(prev_baud, prev_baud);
+                continue;
+            }
+
+            // Last resort: clip inside [min, max]
+            let clipped = if baud <= min {
+                min.saturating_add(1).min(max)
+            } else {
+                max.saturating_sub(1).max(min)
+            };
+            termios.encode_baud_rate(clipped, clipped);
+            return clipped;
+        }
+
+        min.max(9600).min(max.max(1))
+    }
+
+    /// Apply termios changes to the UART (Linux `uart_set_termios`), called
+    /// under `tty.ldata` (Linux `termios_rwsem`).
+    pub fn set_termios(
+        &self,
+        ops: &dyn UartOps,
+        tty: &super::Tty,
+        new: &mut KTermios,
+        old: &KTermios,
+    ) {
+        // Read throttled state before taking `tty.port` so `throttle` and `port`
+        // never nest.
+        let throttled = tty.is_throttled();
+        let _port = tty.port.lock();
+        if self.gone() || tty.io_error() || self.cfg.lock().type_ == PORT_UNKNOWN {
+            return;
+        }
+
+        const IFLAG_MASK: u32 = IGNBRK | BRKINT | IGNPAR | PARMRK | INPCK;
+        if (new.c_cflag ^ old.c_cflag) == 0
+            && new.c_ospeed == old.c_ospeed
+            && new.c_ispeed == old.c_ispeed
+            && ((new.c_iflag ^ old.c_iflag) & IFLAG_MASK) == 0
+        {
+            return;
+        }
+
+        // Set dcd_enable before ops.set_termios enables hardware MSI/DCD IRQ
+        // so an immediate DCD drop interrupt cannot miss it.
+        self.xmit.lock().dcd_enable = (new.c_cflag & CLOCAL) == 0;
+        ops.set_termios(new, Some(old));
+
+        let cflag = new.c_cflag;
+        self.xmit.lock().dcd_enable = (cflag & CLOCAL) == 0;
+        if (old.c_cflag & CBAUD) != B0 && (cflag & CBAUD) == B0 {
+            self.update_mctrl(ops, 0, TIOCM_RTS | TIOCM_DTR);
+        } else if (old.c_cflag & CBAUD) == B0 && (cflag & CBAUD) != B0 {
+            let mut mask = TIOCM_DTR;
+            if (cflag & CRTSCTS) == 0 || !throttled {
+                mask |= TIOCM_RTS;
+            }
+            self.update_mctrl(ops, mask, 0);
+        }
     }
 
     /// The port has an interrupt (probe) or lost it (remove); queued
@@ -482,11 +703,12 @@ impl UartPort {
 
     /// The tty's last close (Linux tty_port_shutdown): the tty's
     /// stopped state goes with it; `down`, the port is up and not a
-    /// console, so it goes down (uart_tty_port_shutdown)
-    pub fn shutdown(&self, ops: &dyn UartOps, down: bool) {
+    /// console, so it goes down (uart_tty_port_shutdown), lowering
+    /// DTR/RTS first when `drop_dtr` (`C_HUPCL`) is set
+    pub fn shutdown(&self, ops: &dyn UartOps, down: bool, drop_dtr: bool) {
         self.xmit.lock().stopped = false;
         if down {
-            self.down(ops, true);
+            self.down(ops, true, drop_dtr);
         }
     }
 
@@ -495,32 +717,54 @@ impl UartPort {
     /// caller may go on (Linux returns 1: an unknown port type, or a
     /// failed startup for CAP_SYS_ADMIN, so setserial can reconfigure
     /// it); else the driver's error
-    pub fn port_startup(&self, ops: &dyn UartOps, admin: bool) -> Result<bool, KernelError> {
+    pub fn port_startup(
+        &self,
+        ops: &dyn UartOps,
+        tty: &super::Tty,
+        admin: bool,
+    ) -> Result<bool, KernelError> {
         if self.cfg.lock().type_ == PORT_UNKNOWN {
             return Ok(false);
         }
         self.xmit.lock().buf = true;
         match ops.startup() {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                // Linux uart_port_startup: apply current termios to hardware
+                // and assert DTR/RTS when baud != B0.
+                let mut k = tty.get_termios();
+                self.xmit.lock().dcd_enable = (k.c_cflag & CLOCAL) == 0;
+                ops.set_termios(&mut k, None);
+                tty.store_termios_raw(k);
+                self.xmit.lock().dcd_enable = (k.c_cflag & CLOCAL) == 0;
+                if (k.c_cflag & CBAUD) != B0 {
+                    self.update_mctrl(ops, TIOCM_DTR | TIOCM_RTS, 0);
+                }
+                Ok(true)
+            }
             Err(_) if admin => Ok(false),
             Err(e) => Err(e),
         }
     }
 
     /// Linux uart_shutdown's port part (a hangup's, a removal's): if
-    /// `up`, the transmitter stopped and the port taken down
+    /// `up`, the transmitter stopped, DTR/RTS lowered when `drop_dtr`
+    /// (`!tty || C_HUPCL(tty)`), and the port taken down
     /// (uart_port_shutdown, which takes the port lock itself); then the
     /// transmit buffer freed, queued output and the x_char with it
     /// (uart_free_xmit_buf); the tty's stopped state stays with the tty
-    pub fn down(&self, ops: &dyn UartOps, up: bool) {
+    pub fn down(&self, ops: &dyn UartOps, up: bool, drop_dtr: bool) {
         if up {
             self.stop_tx(ops, &mut self.xmit.lock());
+            if drop_dtr {
+                self.update_mctrl(ops, 0, TIOCM_DTR | TIOCM_RTS);
+            }
             ops.shutdown();
         }
         let mut x = self.xmit.lock();
         x.fifo.reset();
         x.x_char = 0;
         x.buf = false;
+        x.dcd_enable = false;
     }
 
     /// The port's interrupt number (probe)
@@ -681,7 +925,7 @@ impl UartPort {
         admin: bool,
     ) -> Result<(), KernelError> {
         if self.cfg.lock().type_ != PORT_UNKNOWN && !port.initialized {
-            match self.port_startup(ops, admin) {
+            match self.port_startup(ops, tty, admin) {
                 Ok(true) => port.initialized = true,
                 // Linux uart_startup: TTY_IO_ERROR; 1 is success here
                 Ok(false) => tty.set_io_error(true),
@@ -746,16 +990,22 @@ impl UartPort {
     fn shutdown_tty(&self, ops: &dyn UartOps, tty: &super::Tty, port: &mut TtyPort) {
         tty.set_io_error(true);
         let up = core::mem::replace(&mut port.initialized, false);
-        self.down(ops, up);
+        let drop_dtr = (tty.get_termios().c_cflag & HUPCL) != 0;
+        self.down(ops, up, drop_dtr);
     }
 
     /// Linux uart_port_activate: ENXIO once the port's device is gone,
-    /// else uart_startup without init_hw
-    pub fn activate(&self, ops: &dyn UartOps, admin: bool) -> Result<bool, KernelError> {
+    /// else uart_startup
+    pub fn activate(
+        &self,
+        ops: &dyn UartOps,
+        tty: &super::Tty,
+        admin: bool,
+    ) -> Result<bool, KernelError> {
         if self.gone() {
             return Err(KernelError::NoDeviceOrAddress);
         }
-        self.port_startup(ops, admin)
+        self.port_startup(ops, tty, admin)
     }
 
     /// A console write: under the port lock, only tried during an oops
@@ -833,7 +1083,7 @@ mod tests {
         }
         fn send_xchar(&self, _tty: &super::super::Tty, _ch: u8) {}
         fn console_write(&self, _data: &[u8]) {}
-        fn hangup(&self, up: bool) {
+        fn hangup(&self, up: bool, _drop_dtr: bool) {
             if up {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
@@ -938,7 +1188,7 @@ mod tests {
         // Down: no transmit buffer, nothing taken (Linux uart_write)
         assert_eq!(PORT.write(&f, b"abcdefghij"), (0, false));
         assert_eq!(PORT.write_room(), 0);
-        assert_eq!(PORT.activate(&f, false), Ok(true));
+        assert_eq!(PORT.activate(&f, &TTY, false), Ok(true));
         assert_eq!(PORT.write(&f, b"abcdefghij"), (10, true));
         assert_eq!(&*f.out.lock().unwrap(), b"abcd");
         assert!(f.irq_on.load(Ordering::Relaxed));
@@ -965,7 +1215,7 @@ mod tests {
     fn xmit_stop_start() {
         let f = fake();
         STOP_PORT.irq.store(true, Ordering::Relaxed);
-        assert_eq!(STOP_PORT.activate(&f, false), Ok(true));
+        assert_eq!(STOP_PORT.activate(&f, &TTY, false), Ok(true));
         STOP_PORT.stop(&f);
         assert_eq!(STOP_PORT.write(&f, b"abcdef"), (6, false));
         assert!(f.out.lock().unwrap().is_empty());
@@ -1051,7 +1301,7 @@ mod tests {
         let f = fake();
         let p = port();
         let mut tp = TtyPort::new();
-        assert_eq!(p.activate(&f, true), Ok(true));
+        assert_eq!(p.activate(&f, &TTY, true), Ok(true));
         tp.initialized = true;
         TTY.set_io_error(false);
         let home = p.get_info(&tp).unwrap();
@@ -1075,9 +1325,9 @@ mod tests {
         // Without CAP_SYS_ADMIN a port that does not start fails the
         // open (Linux uart_port_startup's capable check)
         f.at.store(ABSENT, Ordering::Relaxed);
-        p.down(&f, true);
-        assert_eq!(p.activate(&f, false), Err(KernelError::NoDevice));
-        assert_eq!(p.activate(&f, true), Ok(false));
+        p.down(&f, true, true);
+        assert_eq!(p.activate(&f, &TTY, false), Err(KernelError::NoDevice));
+        assert_eq!(p.activate(&f, &TTY, true), Ok(false));
     }
 
     /// TIOCSSERIAL's port_high is the iobase's high half (Linux
@@ -1089,7 +1339,7 @@ mod tests {
         let f = fake();
         let p = port();
         let mut tp = TtyPort::new();
-        assert_eq!(p.activate(&f, true), Ok(true));
+        assert_eq!(p.activate(&f, &TTY, true), Ok(true));
         tp.initialized = true;
         let home = p.get_info(&tp).unwrap();
         let mut ss = home;
@@ -1116,13 +1366,180 @@ mod tests {
         let mut tp = TtyPort::new();
         let ss = p.get_info(&tp).unwrap();
         p.detach(true);
-        assert_eq!(p.activate(&f, true), Err(KernelError::NoDeviceOrAddress));
+        assert_eq!(
+            p.activate(&f, &TTY, true),
+            Err(KernelError::NoDeviceOrAddress)
+        );
         assert_eq!(
             p.set_info(&f, &TTY, &mut tp, &ss, 1, true),
             Err(KernelError::Io)
         );
         assert_eq!(p.get_info(&tp), Err(KernelError::NoDevice));
         p.detach(false);
-        assert_eq!(p.activate(&f, true), Ok(true));
+        assert_eq!(p.activate(&f, &TTY, true), Ok(true));
+    }
+
+    #[test]
+    fn baud_clamping() {
+        use super::super::termios::{B9600, B115200, B230400, BOTHER, Termios};
+        let p = port(); // uartclk = 1_843_200 => max ~ 115200
+        let min = p.uartclk() / 16 / 65535;
+        let max = (p.uartclk() + p.uartclk() / 100) / 16;
+        let old = KTermios::from_termios(Termios::serial()); // B115200
+        // Out-of-range speed falls back to `old`
+        let mut k = old;
+        k.c_cflag = (k.c_cflag & !CBAUD) | B230400;
+        k.set_speeds();
+        let b = p.get_baud_rate(&mut k, Some(&old), min, max);
+        assert_eq!(b, 115_200);
+        assert_eq!(k.c_cflag & CBAUD, B115200);
+        // Valid B9600
+        let mut k = old;
+        k.c_cflag = (k.c_cflag & !CBAUD) | B9600;
+        k.set_speeds();
+        assert_eq!(p.get_baud_rate(&mut k, Some(&old), min, max), 9600);
+        // Valid custom BOTHER
+        let mut k = old;
+        k.c_cflag = (k.c_cflag & !CBAUD) | BOTHER;
+        k.c_ospeed = 50_000;
+        k.set_speeds();
+        assert_eq!(p.get_baud_rate(&mut k, Some(&old), min, max), 50_000);
+        // B0 returns 9600 without overwriting B0
+        let mut k = old;
+        k.c_cflag &= !CBAUD;
+        k.set_speeds();
+        assert_eq!(p.get_baud_rate(&mut k, Some(&old), min, max), 9600);
+        assert_eq!(k.c_cflag & CBAUD, B0);
+    }
+
+    #[test]
+    fn dcd_carrier_loss_hangup() {
+        use super::super::termios::Termios;
+
+        struct DcdFake {
+            dcd_lost: AtomicBool,
+        }
+        impl UartOps for DcdFake {
+            fn tx_burst(&self, _from_irq: bool) -> usize {
+                16
+            }
+            fn tx_put(&self, _b: u8) {}
+            fn tx_irq(&self, _on: bool) {}
+            fn console_putc(&self, _b: u8) {}
+            fn tx_drain(&self) {}
+            fn arm_poll(&self) {}
+            fn get_mctrl_checked(&self, dcd_enabled: bool) -> (u32, bool) {
+                let lost = dcd_enabled && self.dcd_lost.swap(false, Ordering::AcqRel);
+                (0, lost)
+            }
+        }
+
+        let ops = DcdFake {
+            dcd_lost: AtomicBool::new(false),
+        };
+        let p = port();
+        let tty = super::super::Tty::new("ttyS9", crate::fs::chardev::DevId::new(4, 73), &NULL_TTY);
+        tty.store_termios_raw(KTermios::from_termios(Termios::serial())); // CLOCAL set
+        assert_eq!(p.activate(&ops, &tty, true), Ok(true));
+
+        // With CLOCAL set, dcd_enable is false: DCD drop does NOT trigger hangup_due
+        ops.dcd_lost.store(true, Ordering::Release);
+        assert_eq!(p.tiocmget(&ops, &tty), Ok((TIOCM_DTR | TIOCM_RTS) as i32));
+        assert!(!tty.has_hangup_due());
+
+        // Clear CLOCAL via set_termios -> dcd_enable becomes true
+        let old = tty.get_termios();
+        let mut new = old;
+        new.c_cflag &= !CLOCAL;
+        p.set_termios(&ops, &tty, &mut new, &old);
+        tty.store_termios_raw(new);
+
+        // Now a DCD drop triggers carrier_lost -> sets hangup_due
+        ops.dcd_lost.store(true, Ordering::Release);
+        assert_eq!(p.tiocmget(&ops, &tty), Ok((TIOCM_DTR | TIOCM_RTS) as i32));
+        assert!(tty.has_hangup_due());
+
+        // deferred_hangup consumes hangup_due cleanly
+        tty.deferred_hangup();
+        assert!(!tty.has_hangup_due());
+
+        // Re-setting CLOCAL disables DCD hangup again
+        let old2 = tty.get_termios();
+        let mut new2 = old2;
+        new2.c_cflag |= CLOCAL;
+        p.set_termios(&ops, &tty, &mut new2, &old2);
+        ops.dcd_lost.store(true, Ordering::Release);
+        assert_eq!(p.tiocmget(&ops, &tty), Ok((TIOCM_DTR | TIOCM_RTS) as i32));
+        assert!(!tty.has_hangup_due());
+    }
+
+    #[test]
+    fn hupcl_controls_dtr_rts_on_shutdown_and_hangup() {
+        use super::super::termios::{TIOCM_OUT2, Termios};
+
+        struct MctrlFake {
+            writes: Mutex<Vec<u32>>,
+            shutdowns: AtomicUsize,
+        }
+        impl UartOps for MctrlFake {
+            fn tx_burst(&self, _from_irq: bool) -> usize {
+                16
+            }
+            fn tx_put(&self, _b: u8) {}
+            fn tx_irq(&self, _on: bool) {}
+            fn console_putc(&self, _b: u8) {}
+            fn tx_drain(&self) {}
+            fn arm_poll(&self) {}
+            fn set_mctrl(&self, mctrl: u32) {
+                self.writes.lock().unwrap().push(mctrl);
+            }
+            fn shutdown(&self) {
+                self.shutdowns.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let ops = MctrlFake {
+            writes: Mutex::new(Vec::new()),
+            shutdowns: AtomicUsize::new(0),
+        };
+        let p = port();
+        let tty = super::super::Tty::new("ttyS8", crate::fs::chardev::DevId::new(4, 72), &NULL_TTY);
+        tty.store_termios_raw(KTermios::from_termios(Termios::serial()));
+
+        // Startup raises DTR | RTS; simulate OUT2 set by 8250 startup
+        assert_eq!(p.activate(&ops, &tty, true), Ok(true));
+        p.set_mctrl_bits(TIOCM_OUT2);
+        ops.writes.lock().unwrap().clear();
+
+        // Shutdown with HUPCL (drop_dtr = true) lowers DTR and RTS before ops.shutdown()
+        p.shutdown(&ops, true, true);
+        assert_eq!(p.mctrl() & (TIOCM_DTR | TIOCM_RTS), 0);
+        assert_eq!(p.mctrl() & TIOCM_OUT2, TIOCM_OUT2);
+        assert_eq!(*ops.writes.lock().unwrap(), [TIOCM_OUT2]);
+        assert_eq!(ops.shutdowns.load(Ordering::Relaxed), 1);
+
+        // Re-activate, then shutdown with HUPCL clear (drop_dtr = false): DTR/RTS stay high
+        assert_eq!(p.activate(&ops, &tty, true), Ok(true));
+        ops.writes.lock().unwrap().clear();
+        p.shutdown(&ops, true, false);
+        assert_eq!(p.mctrl() & (TIOCM_DTR | TIOCM_RTS), TIOCM_DTR | TIOCM_RTS);
+        assert!(ops.writes.lock().unwrap().is_empty());
+        assert_eq!(ops.shutdowns.load(Ordering::Relaxed), 2);
+
+        // Hangup path (`down`) with HUPCL set lowers DTR/RTS
+        assert_eq!(p.activate(&ops, &tty, true), Ok(true));
+        ops.writes.lock().unwrap().clear();
+        p.down(&ops, true, true);
+        assert_eq!(p.mctrl() & (TIOCM_DTR | TIOCM_RTS), 0);
+        assert_eq!(*ops.writes.lock().unwrap(), [TIOCM_OUT2]);
+        assert_eq!(ops.shutdowns.load(Ordering::Relaxed), 3);
+
+        // Hangup path (`down`) with HUPCL clear keeps DTR/RTS asserted
+        assert_eq!(p.activate(&ops, &tty, true), Ok(true));
+        ops.writes.lock().unwrap().clear();
+        p.down(&ops, true, false);
+        assert_eq!(p.mctrl() & (TIOCM_DTR | TIOCM_RTS), TIOCM_DTR | TIOCM_RTS);
+        assert!(ops.writes.lock().unwrap().is_empty());
+        assert_eq!(ops.shutdowns.load(Ordering::Relaxed), 4);
     }
 }

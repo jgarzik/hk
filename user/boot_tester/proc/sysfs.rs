@@ -1905,7 +1905,8 @@ fn test_unbind_usb() {
 }
 
 /// /sys/class/tty/console/active: the console ttys, each a tty class
-/// device
+/// device; the last entry is the preferred (`CON_CONSDEV`) console and
+/// must appear in `/proc/consoles` with both `E` and `C` flags.
 fn test_console() {
     const N: &[u8] = b"SYSFS_CONSOLE";
     let mut b = [0u8; 256];
@@ -1914,12 +1915,60 @@ fn test_console() {
         return fail_why(N, b"active format", n);
     }
     let mut count = 0;
+    let mut last_name: &[u8] = b"";
+    let mut last_dev = [0u8; 32];
+    let mut last_dev_len = 0usize;
     for name in b[..n as usize - 1].split(|&c| c == b' ') {
         let mut p = [0u8; 256];
-        if name.is_empty() || stat(path(&mut p, &[b"/sys/class/tty/", name, b"/dev\0"])).is_err() {
+        let dn = read_file(
+            path(&mut p, &[b"/sys/class/tty/", name, b"/dev\0"]),
+            &mut last_dev,
+        );
+        if name.is_empty() || dn <= 1 {
             return fail_why(N, b"console tty", count);
         }
+        last_name = name;
+        last_dev_len = (dn as usize) - usize::from(last_dev[dn as usize - 1] == b'\n');
         count += 1;
+    }
+
+    // Cross-check the preferred (last) active tty against /proc/consoles
+    let mut pc = [0u8; 1024];
+    let pn = read_file(b"/proc/consoles\0", &mut pc);
+    if pn <= 0 {
+        return fail_why(N, b"proc consoles read", pn);
+    }
+    let mut matched = false;
+    for line in pc[..pn as usize].split(|&c| c == b'\n') {
+        if line.len() > last_name.len()
+            && &line[..last_name.len()] == last_name
+            && line[last_name.len()] == b' '
+        {
+            let paren = line.iter().position(|&c| c == b'(').and_then(|s| {
+                line[s..]
+                    .iter()
+                    .position(|&c| c == b')')
+                    .map(|e| &line[s + 1..s + e])
+            });
+            let Some(flags) = paren else {
+                return fail_why(N, b"proc consoles flags", 0);
+            };
+            if !flags.contains(&b'E') || !flags.contains(&b'C') {
+                return fail_why(N, b"proc consoles EC", 0);
+            }
+            // Verify major:minor suffix (skip exact match for VT tty0 -> 4:1 on Linux host)
+            if last_name != b"tty0" {
+                let dev_str = &last_dev[..last_dev_len];
+                if !line.ends_with(dev_str) {
+                    return fail_why(N, b"proc consoles dev", 0);
+                }
+            }
+            matched = true;
+            break;
+        }
+    }
+    if !matched {
+        return fail_why(N, b"proc consoles missing preferred", count);
     }
     pass(N);
 }

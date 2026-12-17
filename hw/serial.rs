@@ -5,7 +5,7 @@
 //! This provides the hardware interface for serial ports like /dev/ttyS0.
 #![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
-use crate::console::{ConsolePriority, register_console};
+use crate::console::register_console;
 use crate::irq::{IrqRegistration, IrqReturn};
 use crate::sync::spin::Mutex;
 use crate::util::error::KernelError;
@@ -18,6 +18,10 @@ use crate::time::timer::{TIMER_HARD, TimerList};
 use crate::tty::serial_core::{
     PORT_16550A, PORT_CIRRUS, PORT_STARTECH, PORT_UNKNOWN, UPF_BOOT_AUTOCONF, UPF_SKIP_TEST,
     UPIO_PORT, UartCfg, UartDesc, UartOps, UartPort,
+};
+use crate::tty::termios::{
+    CLOCAL, CMSPAR, CS5, CS6, CS7, CSIZE, CSTOPB, KTermios, PARENB, PARODD, TIOCM_CAR, TIOCM_CTS,
+    TIOCM_DSR, TIOCM_DTR, TIOCM_LOOP, TIOCM_OUT1, TIOCM_OUT2, TIOCM_RNG, TIOCM_RTS, Termios,
 };
 use crate::tty::{Tty, TtyDriver};
 
@@ -42,6 +46,8 @@ mod regs {
     pub const MCR: u16 = 4;
     /// Line Status Register
     pub const LSR: u16 = 5;
+    /// Modem Status Register
+    pub const MSR: u16 = 6;
 }
 
 /// Line Status Register bits
@@ -60,6 +66,8 @@ mod ier {
     pub const RDI: u8 = 0x01;
     /// Transmitter Holding Register Empty Interrupt (Linux UART_IER_THRI)
     pub const THRI: u8 = 0x02;
+    /// Modem Status Interrupt (Linux UART_IER_MSI)
+    pub const MSI: u8 = 0x08;
 }
 
 /// Bytes the transmitter takes once THR is empty: the 16550A's FIFO
@@ -74,10 +82,23 @@ mod iir {
 
 /// Line Control Register bits
 mod lcr {
+    /// Word length: 5, 6, 7, 8 bits
+    pub const WLEN_5: u8 = 0x00;
+    pub const WLEN_6: u8 = 0x01;
+    pub const WLEN_7: u8 = 0x02;
+    pub const WLEN_8: u8 = 0x03;
+    /// 2 stop bits (1.5 for 5-bit)
+    pub const STOP: u8 = 0x04;
+    /// Enable parity
+    pub const PARITY: u8 = 0x08;
+    /// Even parity select
+    pub const EPAR: u8 = 0x10;
+    /// Stick parity
+    pub const SPAR: u8 = 0x20;
     /// Divisor Latch Access Bit
     pub const DLAB: u8 = 0x80;
     /// 8 data bits, no parity, 1 stop bit
-    pub const MODE_8N1: u8 = 0x03;
+    pub const MODE_8N1: u8 = WLEN_8;
 }
 
 /// Modem Control Register bits
@@ -86,8 +107,26 @@ mod mcr {
     pub const DTR: u8 = 0x01;
     /// Request To Send
     pub const RTS: u8 = 0x02;
+    /// Auxiliary Output 1
+    pub const OUT1: u8 = 0x04;
     /// Auxiliary Output 2 (enables interrupts on PC)
     pub const OUT2: u8 = 0x08;
+    /// Loopback mode
+    pub const LOOP: u8 = 0x10;
+}
+
+/// Modem Status Register bits
+mod msr {
+    /// Delta Data Carrier Detect
+    pub const DDCD: u8 = 0x08;
+    /// Clear To Send
+    pub const CTS: u8 = 0x10;
+    /// Data Set Ready
+    pub const DSR: u8 = 0x20;
+    /// Ring Indicator
+    pub const RI: u8 = 0x40;
+    /// Data Carrier Detect
+    pub const DCD: u8 = 0x80;
 }
 
 /// FIFO Control Register bits
@@ -98,6 +137,8 @@ mod fcr {
     pub const CLEAR_RX: u8 = 0x02;
     /// Clear transmit FIFO
     pub const CLEAR_TX: u8 = 0x04;
+    /// 1-byte trigger level (for slow speeds < 2400 baud)
+    pub const TRIGGER_1: u8 = 0x00;
     /// 14-byte trigger level
     pub const TRIGGER_14: u8 = 0xC0;
 }
@@ -253,6 +294,36 @@ impl SerialTty {
         }
     }
 
+    /// Read MSR under the port lock and check for a DCD carrier drop while
+    /// `!CLOCAL` and `IER.MSI` is enabled (Linux `serial8250_modem_status`).
+    fn modem_status_locked(&self, dcd_enabled: bool) -> (u8, bool) {
+        // SAFETY: MSR is a register of this UART
+        let status = unsafe { self.inb(regs::MSR) };
+        let dcd_lost = dcd_enabled
+            && (self.ier.load(Ordering::Relaxed) & ier::MSI != 0)
+            && (status & msr::DDCD != 0)
+            && (status & msr::DCD == 0);
+        (status, dcd_lost)
+    }
+
+    /// Map an MSR byte to `TIOCM_*` input status bits
+    fn msr_to_tiocm(status: u8) -> u32 {
+        let mut val = 0u32;
+        if status & msr::DCD != 0 {
+            val |= TIOCM_CAR;
+        }
+        if status & msr::RI != 0 {
+            val |= TIOCM_RNG;
+        }
+        if status & msr::DSR != 0 {
+            val |= TIOCM_DSR;
+        }
+        if status & msr::CTS != 0 {
+            val |= TIOCM_CTS;
+        }
+        val
+    }
+
     /// Write byte to I/O port
     ///
     /// # Safety
@@ -362,10 +433,9 @@ impl UartOps for SerialTty {
             let reg = crate::irq::request_irq(irq as u32, h)?;
             *self.irq.lock() = Some(reg);
             self.uart.set_irq(self, true);
+            // Linux serial8250_do_startup: PC 8250 routes IRQs via MCR.OUT2
+            self.uart.set_mctrl_bits(TIOCM_OUT2);
         }
-        // Linux serial8250_do_set_termios: under the port lock, so a
-        // console write's THR byte never lands in the divisor latch
-        self.uart.locked(|| self.init_hardware(115200));
         if irq > 0 {
             self.enable_rx_irq();
         }
@@ -377,10 +447,11 @@ impl UartOps for SerialTty {
     /// free_irq waits out a running handler) and the transmitter back
     /// on its poll timer. The caller holds no port lock
     fn shutdown(&self) {
+        self.uart.clear_mctrl_bits(TIOCM_OUT2);
+        let mctrl = self.uart.mctrl();
         self.uart.locked(|| {
             self.set_ier(0);
-            // SAFETY: MCR is a register of this UART
-            unsafe { self.outb(regs::MCR, mcr::DTR | mcr::RTS) };
+            self.set_mctrl(mctrl);
         });
         // SAFETY: FCR and RBR are registers of this UART
         unsafe {
@@ -430,6 +501,104 @@ impl UartOps for SerialTty {
             return Err(KernelError::InvalidArgument);
         }
         Ok(())
+    }
+
+    /// Linux `serial8250_do_get_mctrl`: read MSR modem status bits
+    fn get_mctrl(&self) -> u32 {
+        // SAFETY: MSR is a register of this UART
+        Self::msr_to_tiocm(unsafe { self.inb(regs::MSR) })
+    }
+
+    /// Linux `serial8250_do_get_mctrl` -> `serial8250_modem_status`: read MSR
+    /// and detect any DCD loss cleared by the MSR read.
+    fn get_mctrl_checked(&self, dcd_enabled: bool) -> (u32, bool) {
+        let (status, dcd_lost) = self.modem_status_locked(dcd_enabled);
+        (Self::msr_to_tiocm(status), dcd_lost)
+    }
+
+    /// Linux `serial8250_do_set_mctrl`: program MCR modem control bits
+    fn set_mctrl(&self, mctrl: u32) {
+        let mut mcr = 0u8;
+        if mctrl & TIOCM_RTS != 0 {
+            mcr |= mcr::RTS;
+        }
+        if mctrl & TIOCM_DTR != 0 {
+            mcr |= mcr::DTR;
+        }
+        if mctrl & TIOCM_OUT1 != 0 {
+            mcr |= mcr::OUT1;
+        }
+        if mctrl & TIOCM_OUT2 != 0 {
+            mcr |= mcr::OUT2;
+        }
+        if mctrl & TIOCM_LOOP != 0 {
+            mcr |= mcr::LOOP;
+        }
+        // SAFETY: MCR is a register of this UART
+        unsafe { self.outb(regs::MCR, mcr) };
+    }
+
+    /// Linux `serial8250_do_set_termios`: program divisor, LCR, FCR, and MCR
+    /// under the port lock, then encode the actual baud rate into `termios`.
+    fn set_termios(&self, termios: &mut KTermios, old: Option<&KTermios>) {
+        let mut lcr = match termios.c_cflag & CSIZE {
+            CS5 => lcr::WLEN_5,
+            CS6 => lcr::WLEN_6,
+            CS7 => lcr::WLEN_7,
+            _ => lcr::WLEN_8,
+        };
+        if termios.c_cflag & CSTOPB != 0 {
+            lcr |= lcr::STOP;
+        }
+        if termios.c_cflag & PARENB != 0 {
+            lcr |= lcr::PARITY;
+            if termios.c_cflag & PARODD == 0 {
+                lcr |= lcr::EPAR;
+            }
+            if termios.c_cflag & CMSPAR != 0 {
+                lcr |= lcr::SPAR;
+            }
+        }
+
+        let uartclk = self.uart.uartclk();
+        let min = uartclk / 16 / 65535;
+        let max = (uartclk + uartclk / 100) / 16;
+        let baud = self.uart.get_baud_rate(termios, old, min, max);
+        let quot = ((u64::from(uartclk) + u64::from(baud) * 8) / (u64::from(baud) * 16))
+            .clamp(1, 0xffff) as u16;
+        let fcr = fcr::ENABLE
+            | if baud < 2400 {
+                fcr::TRIGGER_1
+            } else {
+                fcr::TRIGGER_14
+            };
+        let mctrl = self.uart.mctrl();
+        let enable_ms = termios.c_cflag & CLOCAL == 0;
+
+        self.uart.locked(|| {
+            // Linux serial8250_set_ier: enable MSI when !CLOCAL
+            let mut ier = self.ier.load(Ordering::Relaxed);
+            if enable_ms {
+                ier |= ier::MSI;
+            } else {
+                ier &= !ier::MSI;
+            }
+            self.set_ier(ier);
+            // SAFETY: LCR, DLL, DLH, FCR, MCR are registers of this UART
+            unsafe {
+                self.outb(regs::LCR, lcr | lcr::DLAB);
+                self.outb(regs::DLL, (quot & 0xff) as u8);
+                self.outb(regs::DLH, ((quot >> 8) & 0xff) as u8);
+                self.outb(regs::LCR, lcr);
+                self.outb(regs::FCR, fcr);
+            }
+            self.set_mctrl(mctrl);
+        });
+
+        // Linux serial8250_do_set_termios: don't rewrite B0
+        if termios.baud() != 0 {
+            termios.encode_baud_rate(baud, baud);
+        }
     }
 }
 
@@ -492,8 +661,36 @@ impl TtyDriver for SerialTty {
     }
 
     /// Linux uart_port_activate
-    fn activate(&self, admin: bool) -> Result<bool, KernelError> {
-        self.uart.activate(self, admin)
+    fn activate(&self, tty: &Tty, admin: bool) -> Result<bool, KernelError> {
+        self.uart.activate(self, tty, admin)
+    }
+
+    fn init_termios(&self) -> Termios {
+        Termios::serial()
+    }
+
+    /// Linux uart_set_termios
+    fn set_termios(&self, tty: &Tty, new: &mut KTermios, old: &KTermios) {
+        self.uart.set_termios(self, tty, new, old);
+    }
+
+    fn has_modem(&self) -> bool {
+        true
+    }
+
+    /// Linux uart_tiocmget
+    fn tiocmget(&self, tty: &Tty) -> Result<i32, KernelError> {
+        self.uart.tiocmget(self, tty)
+    }
+
+    /// Linux uart_tiocmset
+    fn tiocmset(&self, tty: &Tty, set: u32, clear: u32) -> Result<(), KernelError> {
+        self.uart.tiocmset(self, tty, set, clear)
+    }
+
+    /// Linux uart_carrier_raised
+    fn carrier_raised(&self) -> bool {
+        self.uart.carrier_raised(self)
     }
 
     /// Linux uart_state.uart_port, set and cleared
@@ -502,13 +699,13 @@ impl TtyDriver for SerialTty {
     }
 
     /// Linux uart_hangup
-    fn hangup(&self, up: bool) {
-        self.uart.down(self, up);
+    fn hangup(&self, up: bool, drop_dtr: bool) {
+        self.uart.down(self, up, drop_dtr);
     }
 
     /// Linux uart_tty_port_shutdown
-    fn shutdown(&self, down: bool) {
-        self.uart.shutdown(self, down);
+    fn shutdown(&self, down: bool, drop_dtr: bool) {
+        self.uart.shutdown(self, down, drop_dtr);
     }
 
     /// Linux serial8250_console_write: under the port lock
@@ -586,28 +783,19 @@ const fn ttys_dev(n: u16) -> DevId {
     DevId::new(major::TTYS, 64 + n)
 }
 
-/// Initialize the primary serial console
-///
-/// This initializes COM1 hardware and registers the TTY as a console
-/// with Fallback priority. USB serial (if present) will have Normal
-/// priority and take precedence.
-///
-/// Marked as BOOT console - this is the early serial output during boot.
-/// When a real console (graphics, USB serial) registers with CONSDEV,
-/// boot consoles are typically demoted or unregistered.
+/// Initialize COM1 hardware early (before `console::init_earlycon` so
+/// `earlycon`/`earlyprintk` and panic fallback can write immediately).
+pub fn init_serial_hardware() {
+    SERIAL_DRIVER_S0.init_hardware(115200);
+}
+
+/// Register COM1 (`ttyS0`) as a real serial console (Linux 8250 console).
+/// Selection against `console=` and log replay via `CON_PRINTBUFFER` are
+/// handled by `console::register_console`.
 pub fn init_serial_console() {
     use crate::console::ConsoleFlags;
 
-    // Initialize hardware
-    SERIAL_DRIVER_S0.init_hardware(115200);
-
-    // Register the TTY (not raw driver) as console with Fallback priority
-    // BOOT flag indicates this is an early boot console
-    register_console(
-        &SERIAL_TTY_S0,
-        ConsolePriority::Fallback,
-        ConsoleFlags::BOOT,
-    );
+    register_console(&SERIAL_TTY_S0, ConsoleFlags::PRINTBUFFER);
 }
 
 /// Write a byte directly to COM1 for panic output
@@ -630,6 +818,13 @@ impl crate::irq::IrqHandler for PortIrq {
         let PortIrq(drv, tty) = *self;
         if !drv.rx_chars(tty) {
             return IrqReturn::None;
+        }
+        // Check modem status (clears any pending MSI and detects DCD drop)
+        let dcd_lost = drv
+            .uart
+            .locked_dcd(|dcd_en| drv.modem_status_locked(dcd_en).1);
+        if dcd_lost {
+            tty.carrier_lost();
         }
         if drv.uart.interrupt_tx(drv) {
             tty.write_wakeup();
@@ -676,9 +871,12 @@ impl crate::base::Bound for Serial8250 {
         for tty in serial_ttys().iter().rev() {
             tty.hangup(false);
         }
-        crate::console::unregister_console(SERIAL_TTY_S0.name());
+        for tty in serial_ttys().iter().rev() {
+            crate::console::unregister_console(tty.name());
+        }
         for tty in serial_ttys() {
             tty.port_remove();
+            crate::tty::flip::flush_work(tty);
         }
         // A port of known type releases its registers
         for d in [&SERIAL_DRIVER_S0, &SERIAL_DRIVER_S1] {
@@ -713,13 +911,10 @@ fn serial8250_probe(
     }
     // Registered at boot already, or again after an unbind (Linux
     // uart_add_one_port's uart_configure_port -> register_console)
-    register_console(
-        &SERIAL_TTY_S0,
-        ConsolePriority::Fallback,
-        crate::console::ConsoleFlags::BOOT,
-    );
+    register_console(&SERIAL_TTY_S0, crate::console::ConsoleFlags::PRINTBUFFER);
     // COM2 is set up as COM1 was at boot (Linux serial8250_config_port)
     SERIAL_DRIVER_S1.init_hardware(115200);
+    register_console(&SERIAL_TTY_S1, crate::console::ConsoleFlags::PRINTBUFFER);
     // COM1's interrupt as the device names it (Linux 8250_pnp)
     if let Some(irq) = crate::base::platform::pdev(dev).and_then(|p| p.irq) {
         SERIAL_DRIVER_S0.uart.set_irq_nr(irq as i32);

@@ -731,11 +731,22 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     unsafe { kmap::init() };
 
     // Extract and parse kernel command line from DTB /chosen/bootargs
-    if let Some(cmdline) = dtb::extract_bootargs()
-        && !cmdline.is_empty()
+    let cmdline = dtb::extract_bootargs().unwrap_or("");
+    crate::cmdline::parse_cmdline(cmdline);
+
+    // Apply DT /chosen/stdout-path as platform default console when no user
+    // console= was given (Linux of_console_check -> add_preferred_console)
+    if !crate::cmdline::has_user_console()
+        && let Some((name, opts)) = dtb::extract_stdout_console()
     {
+        crate::cmdline::add_preferred_console(name, opts, false);
+    }
+
+    // Register CON_BOOT earlycon if requested on cmdline (and ttynull if console=null)
+    crate::console::init_earlycon();
+
+    if !cmdline.is_empty() {
         crate::printkln!("Cmdline: {}", cmdline);
-        crate::cmdline::parse_cmdline(cmdline);
     }
 
     // Continue to unified main kernel

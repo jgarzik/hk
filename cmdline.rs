@@ -6,25 +6,46 @@
 //!
 //! - `trace_event=<system>[:<event>][,...]` - Enable trace events at
 //!   boot (`trace`; Linux kernel/trace/trace_events.c)
-//! - `console=<device>[,<options>]` - Set kernel console device
-//!   - Examples: `console=ttyS0`, `console=ttyS0,115200`
-//!   - Multiple console= options can be specified; all receive output
-//!   - The last one specified is the primary console
+//! - `console=<device>[,<options>]` - Set kernel console device(s);
+//!   all matching consoles are enabled, and the last one specified is
+//!   the preferred (`CON_CONSDEV`) console (`console=null` or `console=`
+//!   selects `ttynull`)
+//! - `earlycon[=<spec>]` / `earlyprintk[=<spec>]` - Register an early
+//!   `CON_BOOT` console before real consoles arrive
+//! - `keep_bootcon` - Do not unregister `CON_BOOT` consoles when a real
+//!   console registers
 
 use crate::sync::spin::Mutex;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-/// Maximum number of console specifications from command line
-const MAX_CONSOLE_SPECS: usize = 4;
+/// Maximum number of console specifications (Linux MAX_CMDLINECONSOLES)
+const MAX_CONSOLE_SPECS: usize = 8;
 
-/// Console specification from command line
+/// Match result against `console_cmdline[]` (Linux `register_console`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleMatch {
+    /// No `console=` or platform default (`stdout-path`) was configured
+    NoPreference,
+    /// Matched an entry; `preferred` is true iff it is the preferred (last) entry
+    Matched { preferred: bool },
+    /// Entries exist and this console did not match any of them
+    NotMatched,
+}
+
+/// Console specification from command line or platform firmware (`stdout-path`)
 #[derive(Clone, Copy)]
 pub struct ConsoleSpec {
-    /// Device name (e.g., "ttyS0", "ttyUSB0")
+    /// Device name (e.g., "ttyS0", "ttyAMA0", "ttyUSB0", "ttynull")
     pub device: [u8; 16],
     /// Device name length
     pub device_len: usize,
-    /// Baud rate (0 = default)
-    pub baud_rate: u32,
+    /// Options string after `,` or `:` (e.g., "115200n8")
+    pub options: [u8; 32],
+    /// Options length
+    pub options_len: usize,
+    /// True if specified via kernel command line `console=`, false for platform
+    /// defaults like DT `/chosen/stdout-path` (Linux `user_specified`)
+    pub user_specified: bool,
 }
 
 impl ConsoleSpec {
@@ -33,7 +54,9 @@ impl ConsoleSpec {
         Self {
             device: [0; 16],
             device_len: 0,
-            baud_rate: 0,
+            options: [0; 32],
+            options_len: 0,
+            user_specified: false,
         }
     }
 
@@ -48,24 +71,89 @@ impl ConsoleSpec {
     }
 }
 
-/// Global console specifications from command line
-struct CmdlineConsole {
-    /// Console specifications
+/// Ordered table of preferred consoles (Linux `console_cmdline[]` + `preferred_console`)
+pub struct ConsoleCmdline {
     specs: [ConsoleSpec; MAX_CONSOLE_SPECS],
-    /// Number of valid specs
     count: usize,
+    preferred: Option<usize>,
 }
 
-impl CmdlineConsole {
-    const fn new() -> Self {
+impl ConsoleCmdline {
+    pub const fn new() -> Self {
         Self {
             specs: [ConsoleSpec::empty(); MAX_CONSOLE_SPECS],
             count: 0,
+            preferred: None,
         }
+    }
+
+    /// Add or update a preferred console entry (Linux `__add_preferred_console`).
+    /// Firmware defaults (`user_specified = false`) never override or hijack
+    /// user-specified `console=` entries.
+    pub fn add(&mut self, name: &str, options: Option<&str>, user_specified: bool) {
+        if name.is_empty() || (!user_specified && self.has_user_specified()) {
+            return;
+        }
+        for i in 0..self.count {
+            if self.specs[i].matches(name) {
+                self.preferred = Some(i);
+                if user_specified {
+                    self.specs[i].user_specified = true;
+                }
+                return;
+            }
+        }
+        if self.count >= MAX_CONSOLE_SPECS {
+            return;
+        }
+        let mut spec = ConsoleSpec::empty();
+        let nb = name.as_bytes();
+        let nlen = nb.len().min(spec.device.len());
+        spec.device[..nlen].copy_from_slice(&nb[..nlen]);
+        spec.device_len = nlen;
+        if let Some(opts) = options {
+            let ob = opts.as_bytes();
+            let olen = ob.len().min(spec.options.len());
+            spec.options[..olen].copy_from_slice(&ob[..olen]);
+            spec.options_len = olen;
+        }
+        spec.user_specified = user_specified;
+        let idx = self.count;
+        self.specs[idx] = spec;
+        self.count += 1;
+        self.preferred = Some(idx);
+    }
+
+    /// True if any entry came from `console=` on the kernel command line
+    pub fn has_user_specified(&self) -> bool {
+        self.specs[..self.count].iter().any(|s| s.user_specified)
+    }
+
+    /// Match a registering console name against the table (Linux
+    /// `try_enable_preferred_console`: user-specified entries take precedence
+    /// over firmware defaults).
+    pub fn match_console(&self, name: &str) -> ConsoleMatch {
+        let Some(pref) = self.preferred else {
+            return ConsoleMatch::NoPreference;
+        };
+        let has_user = self.has_user_specified();
+        for (i, spec) in self.specs[..self.count].iter().enumerate() {
+            if has_user && !spec.user_specified {
+                continue;
+            }
+            if spec.matches(name) {
+                return ConsoleMatch::Matched {
+                    preferred: i == pref,
+                };
+            }
+        }
+        ConsoleMatch::NotMatched
     }
 }
 
-static CMDLINE_CONSOLE: Mutex<CmdlineConsole> = Mutex::new(CmdlineConsole::new());
+static CMDLINE_CONSOLE: Mutex<ConsoleCmdline> = Mutex::new(ConsoleCmdline::new());
+static EARLYCON_REQUESTED: AtomicBool = AtomicBool::new(false);
+static KEEP_BOOTCON: AtomicBool = AtomicBool::new(false);
 
 /// Longest command line kept (Linux COMMAND_LINE_SIZE on x86)
 const COMMAND_LINE_SIZE: usize = 2048;
@@ -91,6 +179,8 @@ pub fn saved() -> &'static str {
 const KERNEL_PARAMS: &[&str] = &[
     "console",
     "earlycon",
+    "earlyprintk",
+    "keep_bootcon",
     "trace_event",
     "watchdog_thresh",
     "root",
@@ -145,10 +235,6 @@ pub fn init_args(cmdline: &str) -> InitArgs {
 }
 
 /// Parse kernel command line and apply options
-///
-/// Supported options:
-/// - `console=<device>[,<baud>]`: Set kernel console device
-/// - `watchdog_thresh=<seconds>`: soft lockup threshold (`watchdog`)
 pub fn parse_cmdline(cmdline: &str) {
     SAVED.call_once(|| {
         let mut b = [0; COMMAND_LINE_SIZE];
@@ -159,6 +245,14 @@ pub fn parse_cmdline(cmdline: &str) {
     for option in cmdline.split_whitespace() {
         if let Some(console_arg) = option.strip_prefix("console=") {
             parse_console_option(console_arg);
+        } else if option == "earlycon"
+            || option.starts_with("earlycon=")
+            || option == "earlyprintk"
+            || option.starts_with("earlyprintk=")
+        {
+            EARLYCON_REQUESTED.store(true, Ordering::Release);
+        } else if option == "keep_bootcon" {
+            KEEP_BOOTCON.store(true, Ordering::Release);
         } else if let Some(n) = option.strip_prefix("virtio_blk.poll_queues=")
             && let Ok(n) = n.parse()
         {
@@ -168,64 +262,48 @@ pub fn parse_cmdline(cmdline: &str) {
         {
             crate::time::watchdog::set_thresh(s);
         }
-        // Unknown options are ignored
     }
 }
 
-/// Parse a console= option
-///
-/// Format: `console=<device>[,<baud>]`
-/// Examples: `console=ttyS0`, `console=ttyS0,115200`
+/// Parse a `console=` option (Linux `console_setup`):
+/// - `console=` or `console=null` selects `ttynull`
+/// - `console=<device>[,<options>]` adds `<device>` as preferred console
 fn parse_console_option(arg: &str) {
-    let mut console = CMDLINE_CONSOLE.lock();
-
-    if console.count >= MAX_CONSOLE_SPECS {
-        return; // Too many console specs, ignore
+    if arg.is_empty() || arg == "null" {
+        add_preferred_console("ttynull", None, true);
+        return;
     }
-
-    let mut spec = ConsoleSpec::empty();
-
-    // Split on comma to separate device from baud rate
-    let (device, baud_str) = match arg.find(',') {
+    let (device, opts) = match arg.find(',') {
         Some(pos) => (&arg[..pos], Some(&arg[pos + 1..])),
         None => (arg, None),
     };
-
-    // Copy device name
-    let device_bytes = device.as_bytes();
-    let len = device_bytes.len().min(spec.device.len());
-    spec.device[..len].copy_from_slice(&device_bytes[..len]);
-    spec.device_len = len;
-
-    // Parse baud rate if present
-    if let Some(baud) = baud_str {
-        spec.baud_rate = parse_baud_rate(baud);
-    }
-
-    let idx = console.count;
-    console.specs[idx] = spec;
-    console.count += 1;
+    add_preferred_console(device, opts, true);
 }
 
-/// Parse baud rate string (e.g., "115200", "9600n8")
-fn parse_baud_rate(s: &str) -> u32 {
-    // Take digits only (ignore parity/bits suffix like "n8")
-    let digits: &str = s.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
-    let mut result = 0u32;
-    for c in digits.chars() {
-        if let Some(digit) = c.to_digit(10) {
-            result = result.saturating_mul(10).saturating_add(digit);
-        }
-    }
-    result
+/// Register a preferred console from cmdline (`user_specified = true`) or
+/// platform firmware like DT `/chosen/stdout-path` (`user_specified = false`).
+pub fn add_preferred_console(name: &str, options: Option<&str>, user_specified: bool) {
+    CMDLINE_CONSOLE.lock().add(name, options, user_specified);
 }
 
-/// Check if a console device was specified on the command line
-pub fn is_cmdline_console(name: &str) -> bool {
-    let console = CMDLINE_CONSOLE.lock();
-    console.specs[..console.count]
-        .iter()
-        .any(|spec| spec.matches(name))
+/// True if at least one `console=` parameter was given on the kernel command line
+pub fn has_user_console() -> bool {
+    CMDLINE_CONSOLE.lock().has_user_specified()
+}
+
+/// Match `name` against the preferred console table
+pub fn match_console(name: &str) -> ConsoleMatch {
+    CMDLINE_CONSOLE.lock().match_console(name)
+}
+
+/// True if `earlycon` or `earlyprintk` was requested on the command line
+pub fn earlycon_requested() -> bool {
+    EARLYCON_REQUESTED.load(Ordering::Acquire)
+}
+
+/// True if `keep_bootcon` was passed on the command line
+pub fn keep_bootcon() -> bool {
+    KEEP_BOOTCON.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
@@ -235,11 +313,59 @@ mod tests {
     #[test]
     fn init_args_split() {
         let a = init_args(
-            "console=ttyS0 root=/dev/ram0 rdinit=/bin/init single FOO=bar mod.p=1 quiet -- -x y=z",
+            "console=ttyS0 earlyprintk=serial keep_bootcon root=/dev/ram0 rdinit=/bin/init single FOO=bar mod.p=1 quiet -- -x y=z",
         );
         assert_eq!(a.rdinit.as_deref(), Some("/bin/init"));
         assert_eq!(a.init, None);
         assert_eq!(a.argv, ["single", "-x", "y=z"]);
         assert_eq!(a.envp, ["FOO=bar"]);
+    }
+
+    #[test]
+    fn console_cmdline_matching() {
+        let mut list = ConsoleCmdline::new();
+        assert_eq!(list.match_console("ttyS0"), ConsoleMatch::NoPreference);
+
+        // Firmware default (stdout-path)
+        list.add("ttyAMA0", Some("115200n8"), false);
+        assert!(!list.has_user_specified());
+        assert_eq!(
+            list.match_console("ttyAMA0"),
+            ConsoleMatch::Matched { preferred: true }
+        );
+        assert_eq!(list.match_console("ttyS0"), ConsoleMatch::NotMatched);
+
+        // User console= overrides firmware default; last console= is preferred
+        list.add("ttyS0", Some("115200"), true);
+        list.add("ttyS1", None, true);
+        assert!(list.has_user_specified());
+        assert_eq!(list.match_console("ttyAMA0"), ConsoleMatch::NotMatched);
+        assert_eq!(
+            list.match_console("ttyS0"),
+            ConsoleMatch::Matched { preferred: false }
+        );
+        assert_eq!(
+            list.match_console("ttyS1"),
+            ConsoleMatch::Matched { preferred: true }
+        );
+
+        // Duplicate entry updates preferred_console to that entry
+        list.add("ttyS0", None, true);
+        assert_eq!(
+            list.match_console("ttyS0"),
+            ConsoleMatch::Matched { preferred: true }
+        );
+        assert_eq!(
+            list.match_console("ttyS1"),
+            ConsoleMatch::Matched { preferred: false }
+        );
+
+        // Late firmware default after user console= must not hijack preferred
+        list.add("ttyAMA0", None, false);
+        assert_eq!(
+            list.match_console("ttyS0"),
+            ConsoleMatch::Matched { preferred: true }
+        );
+        assert_eq!(list.match_console("ttyAMA0"), ConsoleMatch::NotMatched);
     }
 }

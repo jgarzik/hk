@@ -45,7 +45,7 @@ NATIVE=false
 case "$ARCH" in
     x86_64)
         ARCH=x86_64; DEB_ARCH=amd64; QEMU_BIN=qemu-system-x86_64
-        QEMU_MACHINE=(-cpu max)
+        QEMU_MACHINE=(-cpu max -vga std)
         CONSOLE=ttyS0
         # COM2 (ttyS1) goes nowhere, as in run-qemu.sh: a non-console tty
         SERIAL2=(-serial null)
@@ -257,7 +257,7 @@ KVM=()
 if [ -w /dev/kvm ] && $NATIVE && [ "${NO_KVM:-}" != 1 ]; then
     KVM=(-accel kvm)
     case $ARCH in
-        x86_64) QEMU_MACHINE=(-cpu host) ;;
+        x86_64) QEMU_MACHINE=(-cpu host -vga std) ;;
         aarch64) QEMU_MACHINE=(-machine virt,gic-version=host -cpu host) ;;
     esac
 fi

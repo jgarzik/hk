@@ -31,6 +31,13 @@ use super::msr::{rdmsr, wrmsr};
 const MSR_EFER: u32 = 0xC0000080;
 /// EFER.NXE bit (enables NX/XD bit in page tables)
 const EFER_NXE: u64 = 1 << 11;
+/// IA32_PAT MSR address (Page Attribute Table)
+const MSR_IA32_PAT: u32 = 0x277;
+/// Linux x86-64 PAT layout (arch/x86/mm/pat/memtype.c):
+///   0: WB (0x06)   1: WC (0x01)   2: UC- (0x07)  3: UC (0x00)
+///   4: WB (0x06)   5: WP (0x05)   6: UC- (0x07)  7: WT (0x04)
+/// Keeps PWT=0,PCD=0 as WB, PWT=1,PCD=0 as WC, and PWT=1,PCD=1 as UC.
+const PAT_LINUX_LAYOUT: u64 = 0x0407_0506_0007_0106;
 
 /// Check required CPU features, panic if missing
 pub fn check_cpu_features() {
@@ -58,6 +65,19 @@ pub fn check_cpu_features() {
     if edx & (1 << 26) == 0 {
         panic!("CPU does not support SSE2");
     }
+}
+
+/// Program `IA32_PAT` with Linux's cache-type layout on the current CPU
+/// (BSP and every AP) so `PWT=1, PCD=0` maps to Write-Combining (`PROT_WC`).
+pub fn init_pat() {
+    let (_, _, _, edx) = cpuid(0x1, 0);
+    if edx & (1 << 16) == 0 {
+        return;
+    }
+    // SAFETY: CPUID.01h:EDX[16] confirms PAT support; PAT0 remains WB and
+    // PAT3 remains UC, matching all existing page tables while assigning
+    // PAT1 (PWT=1, PCD=0) to WC for ioremap_wc.
+    unsafe { wrmsr(MSR_IA32_PAT, PAT_LINUX_LAYOUT) };
 }
 
 /// Enable the NX (No-Execute) bit in page tables

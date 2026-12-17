@@ -175,16 +175,75 @@ pub trait TtyDriver: Send + Sync {
     /// tty's I/O failing (Linux's 1: a port of unknown type, or one
     /// that did not start for CAP_SYS_ADMIN, `admin`); else the error
     /// the open fails with
-    fn activate(&self, admin: bool) -> Result<bool, KernelError> {
-        let _ = admin;
+    fn activate(&self, tty: &Tty, admin: bool) -> Result<bool, KernelError> {
+        let _ = (tty, admin);
         Ok(true)
+    }
+
+    /// Driver-specific first-open installation (Linux tty_operations.install),
+    /// called under `files` when opening a tty with no existing opens.
+    fn install(&self, tty: &Tty) -> Result<(), KernelError> {
+        let _ = tty;
+        Ok(())
+    }
+
+    /// Driver-specific ioctl fall-through after core TTY ioctls (Linux
+    /// tty_operations.ioctl); default returns ENOTTY.
+    fn ioctl(&self, tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+        let _ = (tty, file, cmd, arg);
+        Err(KernelError::NotTty)
+    }
+
+    /// Resize hook called from TIOCSWINSZ (Linux tty_operations.resize).
+    /// Default updates `ctrl.winsize` and sends SIGWINCH.
+    fn resize(&self, tty: &Tty, ws: Winsize) -> Result<(), KernelError> {
+        tty.do_resize(ws);
+        Ok(())
+    }
+
+    /// Initial termios for a freshly initialized tty (Linux
+    /// tty_driver.init_termios).
+    fn init_termios(&self) -> Termios {
+        Termios::cooked()
+    }
+
+    /// Apply termios changes to hardware (Linux tty_operations.set_termios).
+    /// Called under `ldata` (Linux `termios_rwsem`); `new` may be modified in
+    /// place to reflect actual hardware capabilities. Default preserves
+    /// hardware bits from `old` (`tty_termios_copy_hw`).
+    fn set_termios(&self, tty: &Tty, new: &mut KTermios, old: &KTermios) {
+        let _ = tty;
+        new.copy_hw(old);
+    }
+
+    /// True if this driver supports modem control lines (`TIOCMGET`/`TIOCMSET`).
+    fn has_modem(&self) -> bool {
+        false
+    }
+
+    /// Read modem control and status lines (Linux tty_operations.tiocmget).
+    fn tiocmget(&self, tty: &Tty) -> Result<i32, KernelError> {
+        let _ = tty;
+        Err(KernelError::NotTty)
+    }
+
+    /// Set/clear modem control lines (Linux tty_operations.tiocmset).
+    fn tiocmset(&self, tty: &Tty, set: u32, clear: u32) -> Result<(), KernelError> {
+        let _ = (tty, set, clear);
+        Err(KernelError::NotTty)
+    }
+
+    /// True if carrier (DCD) is raised (Linux tty_port_operations.carrier_raised).
+    fn carrier_raised(&self) -> bool {
+        true
     }
 
     /// A hangup with no /dev/console file open (Linux uart_hangup,
     /// uart_shutdown), under the tty's `port`: queued output is dropped
-    /// and its buffer freed; `up`: the port was up, and now goes down
-    fn hangup(&self, up: bool) {
-        let _ = up;
+    /// and its buffer freed; `up`: the port was up, and now goes down;
+    /// `drop_dtr`: lower DTR/RTS before shutdown (Linux `!tty || C_HUPCL(tty)`)
+    fn hangup(&self, up: bool, drop_dtr: bool) {
+        let _ = (up, drop_dtr);
     }
 
     /// The port's device goes (true) or comes back (false), under the
@@ -196,10 +255,11 @@ pub trait TtyDriver: Send + Sync {
     /// The tty's last close (Linux tty_port_shutdown), under the tty's
     /// `port`: `down`, the port was up and is not a console
     /// (port->console), so it goes down and its output buffer is freed
-    /// (uart_tty_port_shutdown); either way the tty's flow control
-    /// state goes with the tty
-    fn shutdown(&self, down: bool) {
-        let _ = down;
+    /// (uart_tty_port_shutdown); `drop_dtr`, lower DTR/RTS when `HUPCL`
+    /// is set (Linux `tty_port_shutdown_locked`); either way the tty's
+    /// flow control state goes with the tty
+    fn shutdown(&self, down: bool, drop_dtr: bool) {
+        let _ = (down, drop_dtr);
     }
 
     /// Run after the port's last close releases `Tty.files` and `Tty.port`
@@ -211,6 +271,10 @@ pub trait TtyDriver: Send + Sync {
     /// hardware, LF as CR LF, then a wait until the transmitter is
     /// empty. A UART takes its port lock (`serial_core::UartPort`)
     fn console_write(&self, data: &[u8]);
+
+    /// Deferred console kick from scheduler tick (interrupt context, no lock
+    /// held; used by consoles like USB serial whose writes queue for a thread)
+    fn console_kick(&self) {}
 
     /// TIOCGSERIAL (Linux tty_operations.get_serial), under the tty's
     /// `port`: ENOTTY if the driver has none
@@ -364,6 +428,8 @@ pub struct Tty {
     dev: DevId,
     /// Terminal settings
     pub termios: Mutex<KTermios>,
+    /// Locked termios bitmask (Linux `tty->termios_locked`, TIOCGLCKTRMIOS/TIOCSLCKTRMIOS)
+    termios_locked: Mutex<Termios>,
     /// Hardware or virtual driver
     driver: TtyDriverRef,
     /// N_TTY input state (sleeping: Linux termios_rwsem's role for the
@@ -373,9 +439,12 @@ pub struct Tty {
     avail: n_tty::Avail,
     /// Bytes from the driver's interrupt handler
     flip: IrqSpinlock<flip::Flip>,
+    /// Per-port flip work item on `SYSTEM_WQ` (Linux `tty_bufhead.work`)
+    pub(super) flip_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
     /// Serializes feeding the flip buffer to the line discipline with
-    /// input flushes (Linux tty_bufhead.lock, a mutex)
-    buf_lock: crate::sync::Mutex<()>,
+    /// input flushes (Linux tty_bufhead.lock, a mutex) and owns the
+    /// `FLIP_SIZE` drain scratch buffer off the kernel stack.
+    buf_lock: crate::sync::Mutex<flip::DrainBuf>,
     /// Readers and pollers wait here for input (Linux read_wait)
     read_wait: WaitQueue,
     /// Writers, pollers and tcdrain wait here for the driver's room
@@ -406,9 +475,12 @@ pub struct Tty {
     /// A write could not finish with O_ASYNC files listening: the next
     /// wakeup sends them SIGIO (Linux TTY_DO_WRITE_WAKEUP)
     do_write_wakeup: AtomicBool,
-    /// That SIGIO is due from an interrupt handler: the flip thread
-    /// sends it
+    /// That SIGIO is due from an interrupt handler: the flip work sends it
     wakeup_due: AtomicBool,
+    /// A carrier-loss (DCD drop) hangup is due from IRQ/modem status: the
+    /// flip work runs `hangup(false)` in thread context with no lock held
+    /// (Linux `tty_hangup` via `system_wq`)
+    hangup_due: AtomicBool,
     /// Open files and the port's opens (Linux tty_lock: tty->count,
     /// tty_files, port->count): held across an open, a release (the
     /// port's last close drains output) and a hangup
@@ -468,6 +540,7 @@ impl Tty {
             (&raw mut (*p).name).write(name);
             (&raw mut (*p).dev).write(dev);
             (&raw mut (*p).termios).write(Mutex::new(KTermios::from_termios(termios)));
+            (&raw mut (*p).termios_locked).write(Mutex::new(Termios::zero()));
             (&raw mut (*p).driver).write(TtyDriverRef::Dyn(driver));
             crate::sync::Mutex::init_at(&raw mut (*p).ldata, |d| {
                 n_tty::NTtyData::init_at(d, icanon);
@@ -476,7 +549,10 @@ impl Tty {
             IrqSpinlock::init_at(&raw mut (*p).flip, |d| {
                 flip::Flip::init_at(d);
             });
-            (&raw mut (*p).buf_lock).write(crate::sync::Mutex::new(()));
+            (&raw mut (*p).flip_work).write(spin::Once::new());
+            crate::sync::Mutex::init_at(&raw mut (*p).buf_lock, |d| {
+                flip::DrainBuf::init_at(d);
+            });
             (&raw mut (*p).read_wait).write(WaitQueue::new());
             (&raw mut (*p).write_wait).write(WaitQueue::new());
             (&raw mut (*p).read_lock).write(crate::sync::Mutex::new(()));
@@ -492,6 +568,7 @@ impl Tty {
             (&raw mut (*p).closing).write(AtomicBool::new(false));
             (&raw mut (*p).do_write_wakeup).write(AtomicBool::new(false));
             (&raw mut (*p).wakeup_due).write(AtomicBool::new(false));
+            (&raw mut (*p).hangup_due).write(AtomicBool::new(false));
             (&raw mut (*p).files).write(crate::sync::Mutex::new(TtyFiles::new()));
             (&raw mut (*p).exclusive).write(AtomicBool::new(false));
             (&raw mut (*p).hupping).write(AtomicBool::new(false));
@@ -505,10 +582,12 @@ impl Tty {
                     name: _,
                     dev: _,
                     termios: _,
+                    termios_locked: _,
                     driver: _,
                     ldata: _,
                     avail: _,
                     flip: _,
+                    flip_work: _,
                     buf_lock: _,
                     read_wait: _,
                     write_wait: _,
@@ -522,6 +601,7 @@ impl Tty {
                     closing: _,
                     do_write_wakeup: _,
                     wakeup_due: _,
+                    hangup_due: _,
                     files: _,
                     exclusive: _,
                     hupping: _,
@@ -547,11 +627,13 @@ impl Tty {
             name,
             dev,
             termios: Mutex::new(KTermios::from_termios(termios)),
+            termios_locked: Mutex::new(Termios::zero()),
             driver,
             ldata: crate::sync::Mutex::new(n_tty::NTtyData::new()),
             avail: n_tty::Avail::new(),
             flip: IrqSpinlock::new(flip::Flip::new()),
-            buf_lock: crate::sync::Mutex::new(()),
+            flip_work: spin::Once::new(),
+            buf_lock: crate::sync::Mutex::new(flip::DrainBuf::new()),
             read_lock: crate::sync::Mutex::new(()),
             write_lock: crate::sync::Mutex::new(()),
             output_lock: crate::sync::Mutex::new(()),
@@ -567,6 +649,7 @@ impl Tty {
             closing: AtomicBool::new(false),
             do_write_wakeup: AtomicBool::new(false),
             wakeup_due: AtomicBool::new(false),
+            hangup_due: AtomicBool::new(false),
             files: crate::sync::Mutex::new(TtyFiles::new()),
             exclusive: AtomicBool::new(false),
             hupping: AtomicBool::new(false),
@@ -703,6 +786,11 @@ impl Tty {
         }
     }
 
+    /// True if the driver is currently throttled
+    pub(crate) fn is_throttled(&self) -> bool {
+        *self.throttle.lock()
+    }
+
     /// Unthrottle a throttled driver (Linux tty_unthrottle_safe)
     pub(crate) fn unthrottle(&self) {
         let mut th = self.throttle.lock();
@@ -752,12 +840,12 @@ impl Tty {
     /// the line discipline's write wakeup if a write asked for it, then
     /// writers, pollers and tcdrain woken; any context, no port lock
     /// held. Signals cannot be sent from an interrupt handler (3.7), so
-    /// there the flip thread sends the SIGIO
+    /// there the port's flip work sends the SIGIO
     pub fn write_wakeup(&self) {
         if self.do_write_wakeup.load(Ordering::Acquire) {
             if crate::sync::in_interrupt() {
                 self.wakeup_due.store(true, Ordering::Release);
-                flip::kick_wakeup();
+                flip::kick_wakeup(self);
             } else {
                 self.ldisc_write_wakeup();
             }
@@ -772,13 +860,36 @@ impl Tty {
         kill_fasync(&self.fasync, crate::signal::SIGIO, POLL_OUT);
     }
 
-    /// The flip thread: a write wakeup due from an interrupt handler
+    /// Flip work: a write wakeup due from an interrupt handler
     pub(crate) fn deferred_wakeup(&self) {
         if self.wakeup_due.swap(false, Ordering::AcqRel)
             && self.do_write_wakeup.load(Ordering::Acquire)
         {
             self.ldisc_write_wakeup();
         }
+    }
+
+    pub(super) fn has_wakeup_due(&self) -> bool {
+        self.wakeup_due.load(Ordering::Acquire)
+    }
+
+    /// Carrier (DCD) dropped while `!CLOCAL`: defer `hangup(false)` to
+    /// `SYSTEM_WQ` via this port's flip work (Linux `uart_handle_dcd_change`
+    /// -> `tty_hangup`). Safe from IRQ context; caller must hold no tty/port lock.
+    pub fn carrier_lost(&self) {
+        self.hangup_due.store(true, Ordering::Release);
+        flip::kick_hangup(self);
+    }
+
+    /// Flip work: execute a deferred carrier-loss hangup with no lock held
+    pub(crate) fn deferred_hangup(&self) {
+        if self.hangup_due.swap(false, Ordering::AcqRel) {
+            self.hangup(false);
+        }
+    }
+
+    pub(super) fn has_hangup_due(&self) -> bool {
+        self.hangup_due.load(Ordering::Acquire)
     }
 
     /// A write stopped short (Linux n_tty_write's break_out): with
@@ -822,15 +933,76 @@ impl Tty {
         *self.termios.lock()
     }
 
-    /// Set the termios structure
-    pub fn set_termios(&self, termios: KTermios) {
-        self.update_termios(|t| *t = termios);
+    /// Overwrite `termios` directly (leaf spinlock; used by `UartPort::port_startup`
+    /// under `port` mutex, where `ldata` must not be taken)
+    pub(crate) fn store_termios_raw(&self, termios: KTermios) {
+        *self.termios.lock() = termios;
     }
 
-    /// Change termios in place (Linux: under termios_rwsem). Under
-    /// ldata, so input, reads and polls see the old settings or the new
-    /// ones with the ICANON change applied, never half; readers and
-    /// pollers are woken (VMIN, VTIME or ICANON may make input readable)
+    /// Apply `driver.init_termios()` to a static tty during boot registration
+    pub(crate) fn init_driver_termios(&self) {
+        let t = KTermios::from_termios(self.driver.init_termios());
+        let icanon = t.c_lflag & termios::ICANON != 0;
+        let mut ld = n_tty::ldata(self);
+        *self.termios.lock() = t;
+        ld.set_icanon(icanon);
+    }
+
+    /// Get the locked termios bitmask (Linux `copy_termios_locked`)
+    pub fn get_termios_locked(&self) -> Termios {
+        *self.termios_locked.lock()
+    }
+
+    /// Set the locked termios bitmask (Linux `TIOCSLCKTRMIOS` under `termios_rwsem`)
+    pub fn set_termios_locked(&self, locked: Termios) {
+        let _ld = n_tty::ldata(self);
+        *self.termios_locked.lock() = locked;
+    }
+
+    /// Set the termios structure (Linux `tty_set_termios`): enforces
+    /// `termios_locked`, resets any `ADDRB` change, invokes
+    /// `driver.set_termios`, and applies N_TTY `ICANON`/`IXON` changes.
+    pub fn set_termios(&self, mut new: KTermios) {
+        let mut ld = n_tty::ldata(self);
+        let old = *self.termios.lock();
+        let locked = *self.termios_locked.lock();
+        new.unset_locked(&old, &locked);
+        // Linux tty_set_termios: ADDRB is changed only through rs485_config()
+        new.c_cflag ^= (new.c_cflag ^ old.c_cflag) & termios::ADDRB;
+        self.driver.set_termios(self, &mut new, &old);
+        *self.termios.lock() = new;
+        let canon = new.c_lflag & termios::ICANON != 0;
+        let ixon_off = old.c_iflag & IXON != 0 && new.c_iflag & IXON == 0;
+        ld.set_icanon(canon);
+        // Linux n_tty_set_termios: output stopped by STOP restarts once
+        // IXON is cleared (not output stopped by TCOOFF)
+        if ixon_off && !self.flow.lock().tco_stopped {
+            self.start_tty();
+            n_tty::process_echoes(self, &mut ld);
+        }
+        drop(ld);
+        self.read_wait.wake_all();
+    }
+
+    /// Change CLOCAL soft-carrier flag and notify the driver (Linux
+    /// `tty_change_softcar`)
+    pub fn change_softcar(&self, enable: bool) -> Result<(), KernelError> {
+        let bit = if enable { termios::CLOCAL } else { 0 };
+        let _ld = n_tty::ldata(self);
+        let old = *self.termios.lock();
+        let mut new = old;
+        new.c_cflag = (new.c_cflag & !termios::CLOCAL) | bit;
+        self.driver.set_termios(self, &mut new, &old);
+        *self.termios.lock() = new;
+        if new.c_cflag & termios::CLOCAL != bit {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(())
+    }
+
+    /// Change termios in place (used by unit tests). Under ldata, so
+    /// input, reads and polls see the old settings or the new ones with
+    /// the ICANON change applied, never half; readers and pollers are woken.
     pub fn update_termios(&self, f: impl FnOnce(&mut KTermios)) {
         let mut ld = n_tty::ldata(self);
         let (canon, ixon_off) = {
@@ -859,7 +1031,8 @@ impl Tty {
     }
 
     /// Update this tty's own window size and signal its foreground pgrp
-    fn resize_local(&self, ws: Winsize) {
+    /// (Linux `tty_do_resize`)
+    pub fn do_resize(&self, ws: Winsize) {
         let pgrp = {
             let mut c = self.ctrl.lock();
             if c.winsize == ws {
@@ -873,14 +1046,10 @@ impl Tty {
         }
     }
 
-    /// Set the window size; a new one signals the foreground process
-    /// group with SIGWINCH (Linux tty_do_resize). For a pty, both master
-    /// and slave share the window size (with `ctrl` never nested).
-    pub fn resize(&self, ws: Winsize) {
-        self.resize_local(ws);
-        if let Some(peer) = self.pty.as_ref().and_then(|e| e.peer()) {
-            peer.resize_local(ws);
-        }
+    /// Set the window size through the driver's resize hook (Linux
+    /// `tiocswinsz` -> `tty->ops->resize` / `tty_do_resize`).
+    pub fn resize(&self, ws: Winsize) -> Result<(), KernelError> {
+        self.driver.resize(self, ws)
     }
 
     /// Bytes a read can return (TIOCINQ)
@@ -963,6 +1132,9 @@ impl Tty {
         {
             return Err(KernelError::Busy);
         }
+        if f.list.is_empty() {
+            self.driver.install(self)?;
+        }
         let any: Arc<dyn core::any::Any + Send + Sync> = r.clone();
         file.private.call_once(|| any);
         f.list.push(r);
@@ -985,7 +1157,7 @@ impl Tty {
         }
         self.set_io_error(false);
         let admin = crate::task::capable(crate::task::CAP_SYS_ADMIN);
-        match self.driver.activate(admin) {
+        match self.driver.activate(self, admin) {
             Ok(true) => {
                 port.initialized = true;
                 Ok(())
@@ -1024,7 +1196,7 @@ impl Tty {
                 if !notify_post_close && f.hupped && self.pty.is_some() {
                     // Last open of a hung-up pty (e.g. slave hung up by session-leader
                     // exit or vhangup): still notify the peer side as Linux pty_close does.
-                    self.driver.shutdown(true);
+                    self.driver.shutdown(true, false);
                     notify_post_close = true;
                 }
                 f.hupped = false;
@@ -1037,6 +1209,7 @@ impl Tty {
                 };
                 self.do_write_wakeup.store(false, Ordering::Release);
                 self.wakeup_due.store(false, Ordering::Release);
+                self.hangup_due.store(false, Ordering::Release);
                 *self.throttle.lock() = false;
                 self.closing.store(false, Ordering::Release);
             }
@@ -1071,7 +1244,8 @@ impl Tty {
         if down {
             port.initialized = false;
         }
-        self.driver.shutdown(down);
+        let drop_dtr = (self.get_termios().c_cflag & HUPCL) != 0;
+        self.driver.shutdown(down, drop_dtr);
         if !console {
             self.set_io_error(true);
         }
@@ -1085,7 +1259,9 @@ impl Tty {
     pub fn port_remove(&self) {
         let mut port = self.port.lock();
         if core::mem::replace(&mut port.initialized, false) {
-            self.driver.hangup(true);
+            // Linux serial_core_remove_one_port -> uart_shutdown(NULL):
+            // `!tty || C_HUPCL(tty)` always lowers DTR/RTS when detached.
+            self.driver.hangup(true, true);
         }
         // Linux state->uart_port = NULL: opens ENXIO, TIOCSSERIAL EIO,
         // TIOCGSERIAL ENODEV from now on
@@ -1160,6 +1336,7 @@ impl Tty {
         *self.throttle.lock() = false;
         self.do_write_wakeup.store(false, Ordering::Release);
         self.wakeup_due.store(false, Ordering::Release);
+        self.hangup_due.store(false, Ordering::Release);
         if cons {
             f.port_count = f.port_count.saturating_sub(closecount);
         } else {
@@ -1167,7 +1344,8 @@ impl Tty {
             let mut port = self.port.lock();
             self.set_io_error(true);
             let up = core::mem::replace(&mut port.initialized, false);
-            self.driver.hangup(up);
+            let drop_dtr = (self.get_termios().c_cflag & HUPCL) != 0;
+            self.driver.hangup(up, drop_dtr);
             drop(port);
             f.port_count = 0;
         }
@@ -1302,6 +1480,10 @@ impl ConsoleDriver for Tty {
 
     fn flush(&self) {
         self.driver.flush();
+    }
+
+    fn kick(&self) {
+        self.driver.console_kick();
     }
 
     fn tty(&'static self) -> Option<&'static Tty> {
@@ -1447,10 +1629,12 @@ impl CharDevice for TtyChar {
 pub fn init_tty_chardevs() {
     use crate::fs::chardev::{major, register_chardev};
 
-    // The serial ports (Linux uart_register_driver), fed by the flip
-    // thread
+    // The serial ports (Linux uart_register_driver), fed by per-port flip
+    // work on SYSTEM_WQ
     flip::init();
+    crate::console::init_null_console();
     for &tty in crate::arch::serial_ttys() {
+        tty.init_driver_termios();
         let _ = register_chardev(tty.dev, arc_nofail(TtyChar(tty)));
     }
 
@@ -1507,6 +1691,13 @@ pub fn console_active_changed() {
     if let Some(a) = CONS_ACTIVE.get() {
         a.notify();
     }
+}
+
+/// Initialize a dynamically-bound tty's termios and register its character
+/// device (used by pluggable drivers such as USB serial `ttyUSB0`).
+pub fn register_tty_chardev(tty: &'static Tty) {
+    tty.init_driver_termios();
+    let _ = crate::fs::chardev::register_chardev(tty.dev, arc_nofail(TtyChar(tty)));
 }
 
 /// The class device of a port's tty, below the port's device (Linux

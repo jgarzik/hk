@@ -3,15 +3,13 @@
 //! Provides a text console that renders to a DRM scanout surface.
 //! This console implements the ConsoleDriver trait and can be registered
 //! as a kernel console alongside serial.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
-
-use core::ptr;
 
 use crate::sync::IrqSpinlock;
 
-use crate::console::{ConsoleDriver, ConsolePriority};
+use crate::console::ConsoleDriver;
 use crate::gfx::font::{DEFAULT_FONT, Font};
 use crate::gfx::{Color, FramebufferInfo, PixelFormat};
+use crate::hw::mmio::IoMem;
 
 /// Scanout surface - abstraction over the framebuffer
 ///
@@ -19,11 +17,11 @@ use crate::gfx::{Color, FramebufferInfo, PixelFormat};
 /// the underlying hardware (GOP, DRM, etc.).
 ///
 /// # Invariants
-/// `pitch * height` bytes at `buffer` are mapped framebuffer memory, and
-/// a row's `width` pixels fit in `pitch`.
+/// `pitch * height` bytes fit inside `io`, and a row's `width` pixels fit in
+/// `pitch`.
 pub struct ScanoutSurface {
-    /// CPU-accessible buffer pointer (ioremap'd)
-    buffer: *mut u8,
+    /// Mapped framebuffer window (write-combining `IoMem`)
+    io: IoMem,
     /// Width in pixels
     width: u32,
     /// Height in pixels
@@ -34,27 +32,17 @@ pub struct ScanoutSurface {
     format: PixelFormat,
 }
 
-// SAFETY: device memory reached only by volatile access through `&self`
-// methods of the console, which serializes them (its state lock)
-unsafe impl Send for ScanoutSurface {}
-// SAFETY: as above
-unsafe impl Sync for ScanoutSurface {}
-
 impl ScanoutSurface {
-    /// Create a new scanout surface from framebuffer info and mapped address
-    ///
-    /// # Safety
-    /// The buffer must be a valid, mapped pointer to framebuffer memory
-    /// with at least `fb_info.size` bytes accessible.
-    pub unsafe fn new(fb_info: &FramebufferInfo, buffer: *mut u8) -> Self {
-        // INVARIANT: the size the firmware reports bounds the rows used,
-        // and a row's pixels fit its pitch (a bad mode shrinks, never
-        // writes past the mapping)
+    /// Create a new scanout surface from framebuffer info and an `IoMem` window.
+    pub fn new(fb_info: &FramebufferInfo, io: IoMem) -> Self {
+        // INVARIANT: the mapped window bounds the rows used, and a row's
+        // pixels fit its pitch (a bad mode shrinks, never writes past `io`).
         let bpp = fb_info.format.bytes_per_pixel().max(1);
         let pitch = fb_info.pitch.max(1);
-        let rows = (fb_info.size / u64::from(pitch)).min(u64::from(u32::MAX)) as u32;
+        let avail = (io.len() as u64).min(fb_info.size);
+        let rows = (avail / u64::from(pitch)).min(u64::from(u32::MAX)) as u32;
         Self {
-            buffer,
+            io,
             width: fb_info.width.min(pitch / bpp),
             height: fb_info.height.min(rows),
             pitch,
@@ -88,18 +76,10 @@ impl ScanoutSurface {
 
         match self.format {
             PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => {
-                let pixel = color.to_pixel(self.format);
-                unsafe {
-                    let ptr = self.buffer.add(offset).cast::<u32>();
-                    ptr::write_volatile(ptr, pixel);
-                }
+                self.io.write32(offset, color.to_pixel(self.format));
             }
             PixelFormat::Rgb565 => {
-                let pixel = color.to_pixel(self.format) as u16;
-                unsafe {
-                    let ptr = self.buffer.add(offset).cast::<u16>();
-                    ptr::write_volatile(ptr, pixel);
-                }
+                self.io.write16(offset, color.to_pixel(self.format) as u16);
             }
         }
     }
@@ -108,20 +88,21 @@ impl ScanoutSurface {
     pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: Color) {
         let pixel = color.to_pixel(self.format);
         let bpp = self.bytes_per_pixel();
+        let x_end = x.saturating_add(w).min(self.width);
+        if x >= x_end {
+            return;
+        }
+        let cols = (x_end - x) as usize;
+        let x_off = (x * bpp) as usize;
 
         for row in y..y.saturating_add(h).min(self.height) {
-            let row_offset = (row * self.pitch) as usize;
-            for col in x..x.saturating_add(w).min(self.width) {
-                let offset = row_offset + (col * bpp) as usize;
-                match self.format {
-                    PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => unsafe {
-                        let ptr = self.buffer.add(offset).cast::<u32>();
-                        ptr::write_volatile(ptr, pixel);
-                    },
-                    PixelFormat::Rgb565 => unsafe {
-                        let ptr = self.buffer.add(offset).cast::<u16>();
-                        ptr::write_volatile(ptr, pixel as u16);
-                    },
+            let offset = (row * self.pitch) as usize + x_off;
+            match self.format {
+                PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => {
+                    self.io.fill32(offset, pixel, cols);
+                }
+                PixelFormat::Rgb565 => {
+                    self.io.fill16(offset, pixel as u16, cols);
                 }
             }
         }
@@ -166,14 +147,12 @@ impl ScanoutSurface {
                 let offset = row_offset + (x * bpp) as usize;
 
                 match self.format {
-                    PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => unsafe {
-                        let ptr = self.buffer.add(offset).cast::<u32>();
-                        ptr::write_volatile(ptr, pixel);
-                    },
-                    PixelFormat::Rgb565 => unsafe {
-                        let ptr = self.buffer.add(offset).cast::<u16>();
-                        ptr::write_volatile(ptr, pixel as u16);
-                    },
+                    PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => {
+                        self.io.write32(offset, pixel);
+                    }
+                    PixelFormat::Rgb565 => {
+                        self.io.write16(offset, pixel as u16);
+                    }
                 }
             }
         }
@@ -181,27 +160,19 @@ impl ScanoutSurface {
 
     /// Scroll the entire surface up by one character row
     ///
-    /// Uses memmove to shift content up, then clears the bottom row.
+    /// Uses overlap-safe volatile `IoMem::copy_within`, then clears the bottom row.
     pub fn scroll_up(&mut self, font_height: u32, bg: Color) {
         let scroll_bytes = (font_height * self.pitch) as usize;
         let total_bytes = (self.height * self.pitch) as usize;
 
         if scroll_bytes >= total_bytes {
-            // Just clear the whole screen
             self.clear(bg);
             return;
         }
 
-        // Move content up using memmove (handles overlapping regions)
-        unsafe {
-            ptr::copy(
-                self.buffer.add(scroll_bytes),
-                self.buffer,
-                total_bytes - scroll_bytes,
-            );
-        }
+        self.io
+            .copy_within(scroll_bytes, 0, total_bytes - scroll_bytes);
 
-        // Clear the bottom row(s)
         let clear_start_y = self.height - font_height;
         self.fill_rect(0, clear_start_y, self.width, font_height, bg);
     }
@@ -384,18 +355,15 @@ pub unsafe fn init_graphics_console() -> bool {
         return false;
     };
 
-    // Map the framebuffer
+    // Map the framebuffer write-combining (Linux simplefb/efifb -> ioremap_wc).
     // SAFETY: the firmware framebuffer, video memory outside the RAM
-    // memblock hands out
-    let Ok(fb_ptr) = (unsafe { crate::mm::ioremap::ioremap(fb_info.phys_addr, fb_info.size) })
-    else {
+    // memblock hands out.
+    let Some(io) = (unsafe { IoMem::ioremap_wc(fb_info.phys_addr, fb_info.size as usize) }) else {
         crate::printkln!("graphics: failed to map framebuffer");
         return false;
     };
 
-    // Create the scanout surface
-    // SAFETY: fb_ptr is a valid mapping of the framebuffer returned by ioremap
-    let surface = unsafe { ScanoutSurface::new(fb_info, fb_ptr) };
+    let surface = ScanoutSurface::new(fb_info, io);
 
     // Create the console
     let console = GfxConsole::new("gfx0", surface, &DEFAULT_FONT);
@@ -418,23 +386,24 @@ pub unsafe fn init_graphics_console() -> bool {
     true
 }
 
-/// Register the graphics console with the console subsystem
+/// Register the graphics console with the console subsystem.
 ///
-/// Should be called after init_graphics_console().
-/// Registered with CONSDEV flag indicating this is the primary interactive console.
+/// Should be called after `init_graphics_console()`. Enabled alongside serial
+/// when no explicit `console=` was given on the command line.
 pub fn register_graphics_console() {
     use crate::console::ConsoleFlags;
 
     if let Some(console) = GRAPHICS_CONSOLE.get() {
-        // Register with Normal priority and CONSDEV flag
-        // CONSDEV indicates this is the primary console (/dev/console target)
-        // PRINTBUFFER requests replay of buffered messages (already done by printk)
-        crate::console::register_console(
-            console,
-            ConsolePriority::Normal,
-            ConsoleFlags::CONSDEV | ConsoleFlags::PRINTBUFFER,
-        );
-        crate::printkln!("graphics: console registered as {}", console.name());
+        let flags = if crate::cmdline::has_user_console() {
+            ConsoleFlags::PRINTBUFFER
+        } else {
+            // No explicit console= on cmdline (e.g. GOP framebuffer boot):
+            // keep the framebuffer console enabled alongside serial until VT exists.
+            ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER
+        };
+        if crate::console::register_console(console, flags) {
+            crate::printkln!("graphics: console registered as {}", console.name());
+        }
     }
 }
 
@@ -458,7 +427,13 @@ mod tests {
             format: PixelFormat::Xrgb8888,
         };
         // SAFETY: `mem` is `fb.size` bytes, outliving the console
-        let s = unsafe { ScanoutSurface::new(&fb, mem.as_mut_ptr()) };
+        let io = unsafe {
+            IoMem::new(
+                core::ptr::NonNull::new(mem.as_mut_ptr()).unwrap(),
+                mem.len(),
+            )
+        };
+        let s = ScanoutSurface::new(&fb, io);
         GfxConsole::new("t", s, &DEFAULT_FONT)
     }
 

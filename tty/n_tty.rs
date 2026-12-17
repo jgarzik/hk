@@ -1,6 +1,6 @@
 //! N_TTY line discipline (Linux drivers/tty/n_tty.c), the only one
 //!
-//! Input (`receive_buf`, from the flip thread): ISTRIP, IXON/IXANY
+//! Input (`receive_buf`, from the port's flip work): ISTRIP, IXON/IXANY
 //! output flow control (STOP/START, also looked at ahead of a full read
 //! ring), ISIG signal characters, IGNCR/ICRNL/INLCR, canonical line
 //! editing (ICANON: erase, kill, word erase, EOF) and echo. Completed lines and raw input sit in the

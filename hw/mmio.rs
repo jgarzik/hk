@@ -12,7 +12,7 @@
 
 use core::ptr::{NonNull, read_volatile, write_volatile};
 
-use crate::mm::ioremap::{ioremap, iounmap};
+use crate::mm::ioremap::{ioremap, ioremap_wc, iounmap};
 
 /// A mapped register window
 ///
@@ -57,6 +57,18 @@ impl IoMem {
         Some(unsafe { Self::new(NonNull::new(p)?, len) })
     }
 
+    /// Write-combining ioremap of `len` bytes (framebuffers, graphics BARs) at
+    /// physical `phys` (Linux `ioremap_wc`).
+    ///
+    /// # Safety
+    /// As [`IoMem::ioremap`]; the target range must support write-combining.
+    pub unsafe fn ioremap_wc(phys: u64, len: usize) -> Option<Self> {
+        // SAFETY: the caller's MMIO/framebuffer range (this fn's contract)
+        let p = unsafe { ioremap_wc(phys, len as u64) }.ok()?;
+        // SAFETY: ioremap_wc mapped `len` bytes and nothing unmaps it
+        Some(unsafe { Self::new(NonNull::new(p)?, len) })
+    }
+
     /// Bytes in the window
     #[inline]
     pub fn len(&self) -> usize {
@@ -80,12 +92,15 @@ impl IoMem {
     #[inline]
     fn reg<T>(&self, off: usize) -> *mut T {
         let size = core::mem::size_of::<T>();
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
         assert!(
-            off.is_multiple_of(size) && off.checked_add(size).is_some_and(|e| e <= self.len),
-            "IoMem: register {off:#x} (width {size}) outside a {:#x}-byte window",
+            addr.is_multiple_of(core::mem::align_of::<T>())
+                && off.is_multiple_of(size)
+                && off.checked_add(size).is_some_and(|e| e <= self.len),
+            "IoMem: register {off:#x} (addr {addr:#x}, width {size}) outside or misaligned in {:#x}-byte window",
             self.len
         );
-        // SAFETY: inside the window (checked)
+        // SAFETY: inside the window and aligned (checked)
         unsafe { self.base.as_ptr().add(off) }.cast::<T>()
     }
 
@@ -93,8 +108,11 @@ impl IoMem {
     #[inline]
     fn try_reg<T>(&self, off: usize) -> Option<*mut T> {
         let size = core::mem::size_of::<T>();
-        (off.is_multiple_of(size) && off.checked_add(size).is_some_and(|e| e <= self.len))
-            .then(|| self.reg::<T>(off))
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        (addr.is_multiple_of(core::mem::align_of::<T>())
+            && off.is_multiple_of(size)
+            && off.checked_add(size).is_some_and(|e| e <= self.len))
+        .then(|| self.reg::<T>(off))
     }
 
     /// A sub-window [off, off + len); None if it does not fit
@@ -106,6 +124,222 @@ impl IoMem {
         let base = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(off)) };
         // INVARIANT: part of this window, mapped as long as it is
         Some(Self { base, len })
+    }
+
+    /// Check that `[off, off + len)` fits inside this window.
+    #[inline]
+    fn check_range(&self, off: usize, len: usize) {
+        assert!(
+            off.checked_add(len).is_some_and(|e| e <= self.len),
+            "IoMem: range {off:#x}..+{len:#x} outside a {:#x}-byte window",
+            self.len
+        );
+    }
+
+    /// Bulk volatile copy from MMIO `[off, off + dst.len())` into `dst`
+    /// (Linux `memcpy_fromio`), using aligned 64-bit transfers where possible.
+    pub fn copy_from(&self, off: usize, dst: &mut [u8]) {
+        let len = dst.len();
+        self.check_range(off, len);
+        let mut i = 0;
+        let base = self.base.as_ptr();
+        while i < len && !(base.addr() + off + i).is_multiple_of(8) {
+            // SAFETY: `off + i < self.len` verified by `check_range`.
+            dst[i] = unsafe { read_volatile(base.add(off + i)) };
+            i += 1;
+        }
+        while i + 8 <= len {
+            // SAFETY: 8-byte aligned MMIO address inside `[off, off + len)`.
+            let word = unsafe { read_volatile(base.add(off + i).cast::<u64>()) };
+            dst[i..i + 8].copy_from_slice(&word.to_ne_bytes());
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: `off + i < self.len` verified by `check_range`.
+            dst[i] = unsafe { read_volatile(base.add(off + i)) };
+            i += 1;
+        }
+    }
+
+    /// Bulk volatile copy from `src` into MMIO `[off, off + src.len())`
+    /// (Linux `memcpy_toio`), using aligned 64-bit transfers where possible.
+    pub fn copy_to(&self, off: usize, src: &[u8]) {
+        let len = src.len();
+        self.check_range(off, len);
+        let mut i = 0;
+        let base = self.base.as_ptr();
+        while i < len && !(base.addr() + off + i).is_multiple_of(8) {
+            // SAFETY: `off + i < self.len` verified by `check_range`.
+            unsafe { write_volatile(base.add(off + i), src[i]) };
+            i += 1;
+        }
+        while i + 8 <= len {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&src[i..i + 8]);
+            // SAFETY: 8-byte aligned MMIO address inside `[off, off + len)`.
+            unsafe { write_volatile(base.add(off + i).cast::<u64>(), u64::from_ne_bytes(b)) };
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: `off + i < self.len` verified by `check_range`.
+            unsafe { write_volatile(base.add(off + i), src[i]) };
+            i += 1;
+        }
+    }
+
+    /// Bulk volatile byte fill over MMIO `[off, off + len)` (Linux `memset_io`).
+    pub fn memset(&self, off: usize, val: u8, len: usize) {
+        self.check_range(off, len);
+        let word = u64::from_ne_bytes([val; 8]);
+        let mut i = 0;
+        let base = self.base.as_ptr();
+        while i < len && !(base.addr() + off + i).is_multiple_of(8) {
+            // SAFETY: `off + i < self.len` verified by `check_range`.
+            unsafe { write_volatile(base.add(off + i), val) };
+            i += 1;
+        }
+        while i + 8 <= len {
+            // SAFETY: 8-byte aligned MMIO address inside `[off, off + len)`.
+            unsafe { write_volatile(base.add(off + i).cast::<u64>(), word) };
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: `off + i < self.len` verified by `check_range`.
+            unsafe { write_volatile(base.add(off + i), val) };
+            i += 1;
+        }
+    }
+
+    /// Bulk volatile 16-bit fill of `count` cells starting at 2-byte aligned `off`
+    /// (for VGA text cells and RGB565 scanlines).
+    pub fn fill16(&self, off: usize, val: u16, count: usize) {
+        let len = count.checked_mul(2).expect("IoMem::fill16 overflow");
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        assert!(
+            addr.is_multiple_of(2),
+            "IoMem::fill16 misaligned addr {addr:#x} (off {off:#x})"
+        );
+        self.check_range(off, len);
+        let word = u64::from(val)
+            | (u64::from(val) << 16)
+            | (u64::from(val) << 32)
+            | (u64::from(val) << 48);
+        let mut i = 0;
+        let base = self.base.as_ptr();
+        while i + 2 <= len && !(base.addr() + off + i).is_multiple_of(8) {
+            // SAFETY: 2-byte aligned address inside checked range.
+            unsafe { write_volatile(base.add(off + i).cast::<u16>(), val) };
+            i += 2;
+        }
+        while i + 8 <= len {
+            // SAFETY: 8-byte aligned address inside checked range.
+            unsafe { write_volatile(base.add(off + i).cast::<u64>(), word) };
+            i += 8;
+        }
+        while i + 2 <= len {
+            // SAFETY: 2-byte aligned address inside checked range.
+            unsafe { write_volatile(base.add(off + i).cast::<u16>(), val) };
+            i += 2;
+        }
+    }
+
+    /// Bulk volatile 32-bit fill of `count` pixels starting at 4-byte aligned `off`
+    /// (for XRGB8888/XBGR8888 scanlines).
+    pub fn fill32(&self, off: usize, val: u32, count: usize) {
+        let len = count.checked_mul(4).expect("IoMem::fill32 overflow");
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        assert!(
+            addr.is_multiple_of(4),
+            "IoMem::fill32 misaligned addr {addr:#x} (off {off:#x})"
+        );
+        self.check_range(off, len);
+        let word = u64::from(val) | (u64::from(val) << 32);
+        let mut i = 0;
+        let base = self.base.as_ptr();
+        if i + 4 <= len && !(base.addr() + off + i).is_multiple_of(8) {
+            // SAFETY: 4-byte aligned address inside checked range.
+            unsafe { write_volatile(base.add(off + i).cast::<u32>(), val) };
+            i += 4;
+        }
+        while i + 8 <= len {
+            // SAFETY: 8-byte aligned address inside checked range.
+            unsafe { write_volatile(base.add(off + i).cast::<u64>(), word) };
+            i += 8;
+        }
+        if i + 4 <= len {
+            // SAFETY: 4-byte aligned address inside checked range.
+            unsafe { write_volatile(base.add(off + i).cast::<u32>(), val) };
+        }
+    }
+
+    /// Overlap-safe volatile copy of `len` bytes within this MMIO window
+    /// (`[src_off..src_off+len)` -> `[dst_off..dst_off+len)`), using aligned
+    /// 64-bit transfers when source and destination share 8-byte alignment.
+    pub fn copy_within(&self, src_off: usize, dst_off: usize, len: usize) {
+        self.check_range(src_off, len);
+        self.check_range(dst_off, len);
+        if len == 0 || src_off == dst_off {
+            return;
+        }
+        let base = self.base.as_ptr();
+        let aligned8 = (base.addr() + src_off) % 8 == (base.addr() + dst_off) % 8;
+        if dst_off < src_off {
+            let mut i = 0;
+            if aligned8 {
+                while i < len && !(base.addr() + dst_off + i).is_multiple_of(8) {
+                    // SAFETY: both offsets verified within `self.len`.
+                    unsafe {
+                        let b = read_volatile(base.add(src_off + i));
+                        write_volatile(base.add(dst_off + i), b);
+                    }
+                    i += 1;
+                }
+                while i + 8 <= len {
+                    // SAFETY: both pointers are 8-byte aligned and within `self.len`.
+                    unsafe {
+                        let w = read_volatile(base.add(src_off + i).cast::<u64>());
+                        write_volatile(base.add(dst_off + i).cast::<u64>(), w);
+                    }
+                    i += 8;
+                }
+            }
+            while i < len {
+                // SAFETY: both offsets verified within `self.len`.
+                unsafe {
+                    let b = read_volatile(base.add(src_off + i));
+                    write_volatile(base.add(dst_off + i), b);
+                }
+                i += 1;
+            }
+        } else {
+            let mut rem = len;
+            if aligned8 {
+                while rem > 0 && !(base.addr() + dst_off + rem).is_multiple_of(8) {
+                    rem -= 1;
+                    // SAFETY: both offsets verified within `self.len`.
+                    unsafe {
+                        let b = read_volatile(base.add(src_off + rem));
+                        write_volatile(base.add(dst_off + rem), b);
+                    }
+                }
+                while rem >= 8 {
+                    rem -= 8;
+                    // SAFETY: both pointers are 8-byte aligned and within `self.len`.
+                    unsafe {
+                        let w = read_volatile(base.add(src_off + rem).cast::<u64>());
+                        write_volatile(base.add(dst_off + rem).cast::<u64>(), w);
+                    }
+                }
+            }
+            while rem > 0 {
+                rem -= 1;
+                // SAFETY: both offsets verified within `self.len`.
+                unsafe {
+                    let b = read_volatile(base.add(src_off + rem));
+                    write_volatile(base.add(dst_off + rem), b);
+                }
+            }
+        }
     }
 }
 
@@ -183,6 +417,19 @@ impl IoRemap {
         Some(Self { io })
     }
 
+    /// Write-combining ioremap of `len` bytes at physical `phys`, unmapped on drop.
+    ///
+    /// # Safety
+    /// As [`IoMem::ioremap_wc`].
+    pub unsafe fn new_wc(phys: u64, len: usize) -> Option<Self> {
+        // SAFETY: the caller's MMIO/framebuffer range (this fn's contract)
+        let p = unsafe { ioremap_wc(phys, len as u64) }.ok()?;
+        // SAFETY: ioremap_wc mapped `len` bytes; `drop` unmaps it
+        let io = unsafe { IoMem::new(NonNull::new(p)?, len) };
+        // INVARIANT: the whole mapping, kept private
+        Some(Self { io })
+    }
+
     /// Volatile read of the 32-bit register at `off` (panics outside)
     #[inline]
     pub fn read32(&self, off: usize) -> u32 {
@@ -202,5 +449,65 @@ impl Drop for IoRemap {
         // by this value alone (type invariant): with it dropping, no
         // window into it is left
         unsafe { iounmap(self.io.base.as_ptr(), self.io.len as u64) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_copy_memset_and_fills() {
+        let mut backing = [0u8; 64];
+        // SAFETY: `backing` lives for the duration of this test.
+        let io = unsafe { IoMem::new(NonNull::new(backing.as_mut_ptr()).unwrap(), backing.len()) };
+
+        // Unaligned copy_to + copy_from spanning head, 8-byte body, and tail
+        let src: [u8; 23] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+        io.copy_to(3, &src);
+        let mut out = [0u8; 23];
+        io.copy_from(3, &mut out);
+        assert_eq!(out, src);
+
+        // Unaligned memset
+        io.memset(5, 0xAB, 19);
+        assert_eq!(&backing[5..24], &[0xAB; 19]);
+        assert_eq!(backing[4], src[1]);
+        assert_eq!(backing[24], src[21]);
+
+        // fill16 (unaligned to 8 bytes)
+        io.fill16(2, 0x0720, 11);
+        for k in 0..11 {
+            assert_eq!(io.read16(2 + k * 2), 0x0720);
+        }
+
+        // fill32 (unaligned to 8 bytes)
+        io.fill32(4, 0x1122_3344, 7);
+        for k in 0..7 {
+            assert_eq!(io.read32(4 + k * 4), 0x1122_3344);
+        }
+    }
+
+    #[test]
+    fn copy_within_overlapping_forward_and_backward() {
+        let mut backing = [0u8; 64];
+        for (i, b) in backing.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        // SAFETY: `backing` lives for the duration of this test.
+        let io = unsafe { IoMem::new(NonNull::new(backing.as_mut_ptr()).unwrap(), backing.len()) };
+
+        // Forward overlapping (scroll up), 8-byte aligned delta
+        io.copy_within(16, 8, 32);
+        let expected_fwd: [u8; 32] = core::array::from_fn(|i| (16 + i) as u8);
+        assert_eq!(&backing[8..40], &expected_fwd);
+
+        // Reset and test backward overlapping (scroll down), unaligned delta
+        for (i, b) in backing.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        io.copy_within(5, 10, 29);
+        let expected_bwd: [u8; 29] = core::array::from_fn(|i| (5 + i) as u8);
+        assert_eq!(&backing[10..39], &expected_bwd);
     }
 }

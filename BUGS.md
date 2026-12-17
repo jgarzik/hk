@@ -51,8 +51,8 @@ Most of their blocks belong in a missing wrapper:
 - **DMA:** an owned `DmaBox<T: Pod>` with volatile field access, never
   `&T` into device-written memory: xhci rings and contexts, virtio
   rings and blk, e1000 descriptors, virtio-net buffers.
-- **MMIO:** the remaining raw MMIO users move to `mmio::IoMem`: gfx
-  framebuffer, vgacon, rtc, pci_quirks, aarch64 serial, x86 power.
+- **MMIO:** the remaining raw MMIO users move to `mmio::IoMem`: rtc,
+  pci_quirks, aarch64 serial, x86 power.
 - **Lists:** an intrusive `CursorMut` for the walk-and-remove loops
   (futex, waitqueue, sched, percpu).
 - **Callbacks:** smp calls with a plain `usize` (`smp_call_function_many`
@@ -571,21 +571,14 @@ hub6, where Linux moves the port (uart_change_port).
 
 **Location:** `tty/`, `hw/serial.rs`, `arch/aarch64/serial.rs`.
 
-- **Hangup gaps:** no carrier (DCD) loss hangs a tty up (no modem
-  control). No boot test unbinds the console UART (the test output
-  goes there).
+- **Hangup gaps:** no boot test unbinds the console UART (the test output
+  goes there); carrier (DCD) loss hangup is implemented for 16550A and
+  PL011 (unit-tested in `tty/serial_core.rs`) because QEMU's 16550A
+  loopback does not assert `MSR.DDCD`.
 - **Missing:** TIOCSTI, sending a break (TCSBRK 0), packet mode,
   VLNEXT/VREPRINT/VDISCARD, ECHOPRT, IUCLC/OLCUC, IMAXBEL,
-  PARMRK and parity/break input handling, CRTSCTS (no modem
-  control: IXOFF throttles by STOP/START only).
-- **No driver set_termios:** a termios change never reaches the
-  UART (Linux uart_set_termios -> serial8250_do_set_termios,
-  pl011_set_termios): speed, character size, parity and stop bits stay
-  as booted, and the speed is not clamped to the UART's range and
-  encoded back (uart_get_baud_rate, tty_termios_encode_baud_rate), so
-  a BOTHER speed reads back as BOTHER where Linux reports the nearest
-  Bfoo; locked termios (TIOCGLCKTRMIOS, TIOCSLCKTRMIOS) and the ADDRB
-  reset (tty_set_termios) are missing too.
+  PARMRK and parity/break input handling, hardware CTS TX throttling
+  under CRTSCTS (IXOFF throttles by STOP/START; PL011 sets CR.CTSEN/RTSEN).
 - **Serial ports:** ttyS1 is registered without probing COM2. The
   PL011 has no startup or
   shutdown (Linux pl011_startup/pl011_shutdown): its interrupts stay
@@ -980,9 +973,10 @@ QEMU's xHCI hides all of them.
   usb_stor_invoke_transport's REQUEST SENSE), and past a Bulk-Only
   reset there is no port reset (Linux usb_stor_port_reset,
   usb_reset_device) or SCSI error handler.
-- ftdi_sio: a console only, for the FT232 (0403:6001): no usb-serial
-  bus or ttyUSB0 tty device, no baud rate or modem control requests,
-  the bulk IN endpoint is never read.
+- ftdi_sio: single-port output-only driver for the FT232 (0403:6001):
+  exposes `/dev/ttyUSB0` (major 188, minor 0) and registers as console
+  `ttyUSB0`, but has no usb-serial bus, no baud rate or modem control
+  requests, and the bulk IN endpoint is never read.
 
 ## No DMA for 32-bit devices with RAM above 4GB
 

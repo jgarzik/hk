@@ -153,6 +153,7 @@ pub const AP_EL0_RO: u64 = 0b11 << 6;
 /// Memory attribute index (bits [4:2]) - indexes into MAIR_EL1
 pub const ATTR_IDX_NORMAL: u64 = 0 << 2; // Normal memory (cacheable)
 pub const ATTR_IDX_DEVICE: u64 = 1 << 2; // Device memory (nGnRnE)
+pub const ATTR_IDX_NORMAL_NC: u64 = 2 << 2; // Normal Non-Cacheable (MT_NORMAL_NC, WC)
 
 /// Privileged Execute Never (bit 53)
 pub const PXN: u64 = 1 << 53;
