@@ -3,9 +3,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use hk_syscall::{
-    AF_INET, O_RDONLY, SIGKILL, SOCK_DGRAM, Timespec, UtsName, Zeroable, sys_close, sys_ioctl,
-    sys_kill, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_read, sys_socket, sys_uname,
-    sys_wait4, sys_write,
+    AF_INET, O_RDONLY, SIGKILL, SOCK_DGRAM, Timespec, UtsName, Zeroable, sys_close,
+    sys_finit_module, sys_ioctl, sys_kill, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_read,
+    sys_socket, sys_uname, sys_wait4, sys_write,
 };
 
 pub const STDOUT: u64 = 1;
@@ -61,6 +61,27 @@ pub fn dev_setup() {
         print(b"DEVTMPFS_MOUNT:FAIL ");
         print_num(r);
         println(b"");
+    }
+    // Load reference Linux modules staged by tools/linux-boot-tester.sh
+    // so USB/SCSI/SG/usbfs tests run on Linux too.
+    if host_mode() {
+        for (path, params) in [
+            (
+                b"/lib/modules/xhci-pci-renesas.ko\0".as_slice(),
+                b"\0".as_slice(),
+            ),
+            (b"/lib/modules/xhci-pci.ko\0".as_slice(), b"\0".as_slice()),
+            (
+                b"/lib/modules/usb-storage.ko\0".as_slice(),
+                b"delay_use=0\0".as_slice(),
+            ),
+        ] {
+            let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+            if fd >= 0 {
+                let _ = sys_finit_module(fd as i32, params.as_ptr(), 0);
+                let _ = sys_close(fd as u64);
+            }
+        }
     }
 }
 

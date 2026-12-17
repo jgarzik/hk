@@ -946,7 +946,8 @@ fn finish_reap(as_urb: &AsyncUrb, arg: u64) -> Result<i64, KernelError> {
 
 fn proc_reapurb(ps: &UsbDevState, arg: u64, nonblock: bool) -> Result<i64, KernelError> {
     loop {
-        if let Some(as_urb) = ps.async_state.lock().completed.pop_front() {
+        let next = ps.async_state.lock().completed.pop_front();
+        if let Some(as_urb) = next {
             return finish_reap(&as_urb, arg);
         }
         if ps.is_disconnected() {

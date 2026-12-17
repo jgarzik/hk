@@ -297,24 +297,24 @@ check-arm: $(call nobuild,build-arm modules-arm vfat-image disk-image)
 # Differential test: boot_tester as init on a real Linux kernel (native arch)
 # Bounds hangs only
 LINUX_TEST_TIMEOUT ?= 600
-check-linux: $(call nobuild,disk-image)
+check-linux: $(call nobuild,disk-image vfat-image)
 	./tools/linux-boot-tester.sh -T $(LINUX_TEST_TIMEOUT)
 
 # Same, aarch64 Linux emulated on any host (for local iteration on x86):
 # under TCG the suite takes close to 300 s alone, more in parallel (the
 # gate's boots), so it gets CI's bound
 LINUX_ARM_TEST_TIMEOUT ?= 900
-check-linux-arm: $(call nobuild,disk-image)
+check-linux-arm: $(call nobuild,disk-image vfat-image)
 	./tools/linux-boot-tester.sh -a aarch64 -T $(LINUX_ARM_TEST_TIMEOUT)
 
 # Both, on CI's reference Linux (the runners' Ubuntu release, so its
 # linux-image-generic), beside the host's: behavior that changed between
 # Linux versions shows before CI
 CI_UBUNTU ?= noble
-check-linux-ci: $(call nobuild,disk-image)
+check-linux-ci: $(call nobuild,disk-image vfat-image)
 	LINUX_RELEASE=$(CI_UBUNTU) ./tools/linux-boot-tester.sh -T $(LINUX_TEST_TIMEOUT)
 
-check-linux-arm-ci: $(call nobuild,disk-image)
+check-linux-arm-ci: $(call nobuild,disk-image vfat-image)
 	LINUX_RELEASE=$(CI_UBUNTU) ./tools/linux-boot-tester.sh -a aarch64 -T $(LINUX_ARM_TEST_TIMEOUT)
 
 # Select a lower rung for diagnosis. The gate always runs through L7.

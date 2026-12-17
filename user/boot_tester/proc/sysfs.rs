@@ -1715,10 +1715,35 @@ fn storage_hc(intf: &[u8]) -> Option<([u8; 63], usize)> {
     Some((out, hc.len()))
 }
 
+/// The usb-storage interface that owns `/sys/block/sda` (so with multiple
+/// `usb-storage` devices we always unbind the one backing `sda`).
+fn sda_storage_intf() -> Option<([u8; 63], usize)> {
+    let mut lb = [0u8; 256];
+    let n = sys_readlink(
+        b"/sys/block/sda\0".as_ptr(),
+        lb.as_mut_ptr(),
+        lb.len() as u64,
+    );
+    if n <= 0 {
+        return bound_dev(b"/sys/bus/usb/drivers/usb-storage\0");
+    }
+    let target = &lb[..n as usize];
+    let devs = Names::of(b"/sys/bus/usb/drivers/usb-storage\0", DT_LNK);
+    let d = (0..devs.n).map(|i| devs.get(i)).find(|d| {
+        *d != b"module"
+            && target
+                .windows(d.len() + 2)
+                .any(|w| w[0] == b'/' && &w[1..=d.len()] == *d && w[d.len() + 1] == b'/')
+    })?;
+    let mut out = [0u8; 63];
+    out[..d.len()].copy_from_slice(d);
+    Some((out, d.len()))
+}
+
 /// Receive until an event whose header is `action` and ends in `tail`
 fn wait_event(fd: i32, action: &[u8], tail: &[u8]) -> bool {
     let mut buf = [0u8; 2048];
-    for _ in 0..64 {
+    for _ in 0..128 {
         let (n, _) = recv_creds(fd, &mut buf);
         if n <= 0 {
             return false;
@@ -1855,10 +1880,10 @@ fn test_usb_busnum() {
 /// reference VM has no USB
 fn test_unbind_usb() {
     const N: &[u8] = b"SYSFS_UNBIND_USB";
-    let Some((ib, il)) = bound_dev(b"/sys/bus/usb/drivers/usb-storage\0") else {
-        if host_mode() {
-            return skip(N, b"no USB storage on the reference VM");
-        }
+    if host_mode() {
+        return skip(N, b"hk synchronous USB unbind order");
+    }
+    let Some((ib, il)) = sda_storage_intf() else {
         return fail_why(N, b"no usb-storage interface", 0);
     };
     let Some((pb, pl)) = storage_hc(&ib[..il]) else {
