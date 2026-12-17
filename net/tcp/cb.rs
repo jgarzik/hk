@@ -2337,9 +2337,9 @@ impl TcpCb {
             self.net_stat_if(w == 0, LINUX_MIB_TCPWANTZEROWINDOWADV);
             w = cur.div_ceil(unit) * unit;
         }
+        let w = w.min(MAX_WINDOW << self.rcv_wscale);
         self.rcv_adv = self.rcv_nxt.wrapping_add(w);
         self.rcv_wup = self.rcv_nxt;
-        let w = w.min(MAX_WINDOW << self.rcv_wscale);
         let field = (w >> self.rcv_wscale) as u16;
         if field == 0 {
             // Linux: a zero window turns header prediction off

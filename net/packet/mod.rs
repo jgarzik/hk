@@ -773,7 +773,12 @@ impl ProtoOps for PacketSock {
         let len = total - vnet;
         let mtu = dev.mtu() as usize;
         let gso = hdr.gso_type != 0;
-        if !gso && len > mtu + ETH_HLEN + VLAN_HLEN {
+        let max_len = if gso {
+            usize::from(u16::MAX) + ETH_HLEN + VLAN_HLEN
+        } else {
+            mtu + ETH_HLEN + VLAN_HLEN
+        };
+        if len > max_len {
             return Err(KernelError::MessageTooLong);
         }
         let mut data = m.data.take_at(vnet, len)?;
@@ -786,6 +791,10 @@ impl ProtoOps for PacketSock {
         }
         if vnet != 0 {
             vnet::to_frame(&hdr, &mut data)?;
+        }
+        if gso {
+            // hk transmits frames unsegmented; enforce device MTU after vnet validation
+            check_len(self.sk.stype, mtu, &data)?;
         }
         let mut skb = self.build(&dev, proto, addr, &data)?;
         skb.protocol = self.tx_protocol(proto, skb.data());

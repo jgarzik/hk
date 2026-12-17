@@ -407,6 +407,12 @@ impl SkBuff {
         let tail = self.tail;
         self.mac = self.mac.filter(|&m| m <= tail);
         self.nh = self.nh.filter(|&n| n <= tail);
+        if self.ip_opt.optlen != 0 {
+            let need = crate::net::ipv4::IP_HLEN_MIN + usize::from(self.ip_opt.optlen);
+            if self.nh.is_none_or(|n| tail.saturating_sub(n) < need) {
+                self.ip_opt = Default::default();
+            }
+        }
         Some(())
     }
 
@@ -957,6 +963,17 @@ mod tests {
         assert_eq!(Arc::strong_count(&a), 2);
         drop(q);
         assert_eq!(Arc::strong_count(&a), 1);
+    }
+
+    /// Trimming below the recorded IP header + options clears `ip_opt`
+    #[test]
+    fn trim_clears_truncated_ip_opt() {
+        let mut s = SkBuff::alloc(0, 32, Gfp::ATOMIC).unwrap();
+        s.put(32).unwrap();
+        s.mark_network_header();
+        s.ip_opt.optlen = 12;
+        assert!(s.trim(8).is_some()); // 24 bytes < 20 + 12
+        assert_eq!(s.ip_opt.optlen, 0);
     }
 }
 

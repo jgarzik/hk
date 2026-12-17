@@ -23,7 +23,6 @@ are gated on both architectures against the reference Linux kernel.
 
 | # | Phase | Why here |
 |---|-------|----------|
-| 3 | NW — network sweep close-out | bugs first among the rest |
 | 4 | Y — tty and console core | prerequisite of VT (7) |
 | 5 | J — reclaim and OOM | long Debian runs |
 | 6 | T — device topology | SCSI midlayer for AHCI, USB hubs |
@@ -67,16 +66,25 @@ and Debian L7 (`DEB_SYSTEMD`: full `systemd-sysv` + `udevd` + `dbus` +
 `cgroup2` + interactive `serial-getty` login + clean `systemctl poweroff` +
 host `e2fsck -fn`) gated on x86-64 and arm64.
 
-## 3. NW — network sweep close-out
+## 3. NW — network sweep close-out (done)
 
-The rest of the network sweep, paused unstarted: classic socket
-filters on every socket (SO_ATTACH_FILTER / SO_GET_FILTER beyond
-AF_PACKET: tcp_filter, UDP, raw, ping, unix, netlink); the
-rtnetlink and IP items left in BUGS.md (link rename and netns moves,
-operstate/linkmode, address lifetimes, promote_secondaries,
-`ip route get iif`, multipath and nexthop objects, IP options on
-TCP, mq_notify SIGEV_THREAD); then an audit of the network parsers
-added by the sweep (lengths, panics, copy-outs, per-user limits).
+cBPF and eBPF (`SO_ATTACH_FILTER` / `SO_ATTACH_BPF` / `SO_DETACH_BPF` /
+`SO_GET_FILTER`, `PACKET_FANOUT_EBPF`) socket filters across all socket
+families (TCP, UDP, raw, ping, Unix, netlink, packet); `dummy` and `veth`
+virtual links (`RTM_NEWLINK` / `RTM_DELLINK`); live link rename
+(`SIOCSIFNAME` / `IFLA_IFNAME`) and netns moves (`IFLA_NET_NS_PID` /
+`IFLA_NET_NS_FD`) with `kernfs` rename/move and `"move"` uevents;
+RFC 2863 operational state and link mode (`IFLA_OPERSTATE`,
+`IFLA_LINKMODE`, `/sys/class/net/<dev>/link_mode`); IPv4 address
+lifetimes (`IFA_CACHEINFO`, `IFA_F_DEPRECATED`, timer expiry) and
+`promote_secondaries`; input route simulation (`ip route get ... iif`,
+`RTA_IIF`) with `rtm_tos`/`RTA_MARK`/`RTA_UID`; IPv4 ECMP multipath
+routes (`RTA_MULTIPATH`) and standalone nexthop objects
+(`RTM_NEWNEXTHOP` / `DELNEXTHOP` / `GETNEXTHOP`, `RTA_NH_ID`); IPv4
+`IP_OPTIONS` on TCP (`icsk_ext_hdr_len`, `tcp_v4_save_options`,
+`send_reset` echo); `mq_notify(SIGEV_THREAD)` (`NETLINK_NOTIFY_COOKIE`
++ `NETLINK_USERSOCK`); and security/correctness audit of all network
+parsers.
 
 ## 4. Y — tty and console core
 

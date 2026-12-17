@@ -121,7 +121,11 @@ fn ipv4_thoff(frame: &[u8]) -> Option<(usize, u8)> {
     if frame.get(12..14)? != [0x08, 0x00] || ip.len() < 20 || ip[0] >> 4 != 4 {
         return None;
     }
-    Some((ETH_HLEN + usize::from(ip[0] & 0xf) * 4, ip[9]))
+    let ihl = usize::from(ip[0] & 0xf) * 4;
+    if ihl < 20 || ihl > ip.len() {
+        return None;
+    }
+    Some((ETH_HLEN + ihl, ip[9]))
 }
 
 /// Linux virtio_net_hdr_to_skb on a frame from its link header,

@@ -820,6 +820,25 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         None => None,
     };
     let tgt = link_get_net(&a)?;
+    // Resolve veth peer target namespace before acquiring RTNL so fd/pid
+    // lookups never run under the global RTNL mutex.
+    let veth_peer_tgt = if let Some(li) = &linkinfo
+        && li.str(IFLA_INFO_KIND, 32)? == Some("veth")
+        && let Some(data) = li.get(IFLA_INFO_DATA)
+    {
+        let vd = Attrs::parse(data, VETH_INFO_MAX)?.ext(ext);
+        if let Some(pb) = vd.get(VETH_INFO_PEER) {
+            let _ = ifinfo(pb)?;
+            let pa = Attrs::parse(&pb[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
+            ifla_validate(&pa)?;
+            ensure_unique_netns(&pa, ext)?;
+            link_get_net(&pa)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if a.has(IFLA_LINK_NETNSID) {
         // No namespace ids (Linux get_net_ns_by_id failing)
         ext.msg("Unknown network namespace id");
@@ -898,7 +917,7 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
     let tnet: &NetRef = tgt.as_ref().unwrap_or(net);
     match kind {
         "dummy" => create_dummy(&r, tnet, &ifm, &a, nl, ext)?,
-        "veth" => create_veth(&r, net, tnet, &ifm, &a, li, nl, ext)?,
+        "veth" => create_veth(&r, net, tnet, veth_peer_tgt.as_ref(), &ifm, &a, li, nl, ext)?,
         _ => return Err(KernelError::OperationNotSupported),
     }
     Ok(Done::Ok)
@@ -1085,6 +1104,7 @@ fn create_veth(
     r: &RtnlGuard,
     src_net: &NetRef,
     tnet: &NetRef,
+    peer_tgt: Option<&NetRef>,
     ifm: &IfInfo,
     a: &Attrs<'_>,
     li: &Attrs<'_>,
@@ -1116,11 +1136,7 @@ fn create_veth(
         )
     };
 
-    let peer_tgt = match &peer_attrs {
-        Some(pa) => link_get_net(pa)?,
-        None => None,
-    };
-    let peer_net: &NetRef = peer_tgt.as_ref().unwrap_or(src_net);
+    let peer_net: &NetRef = peer_tgt.unwrap_or(src_net);
 
     let mac = parse_create_mac(a)?;
     let peer_mac = match &peer_attrs {
@@ -2421,7 +2437,9 @@ fn nhmsg(p: &[u8]) -> Result<NhMsg, KernelError> {
 
 /// Parse `NHA_GROUP` array of `struct nexthop_grp`.
 fn parse_nh_group(data: &[u8]) -> Result<Vec<(u32, u32)>, KernelError> {
-    const MAX_NH_GROUP_MEMBERS: usize = 4096;
+    // Bounded so NHA_GROUP and compat RTA_MULTIPATH always fit within DUMP_SIZE
+    // and u16 nla_len without aborting RTM_GETNEXTHOP / RTM_GETROUTE dumps.
+    const MAX_NH_GROUP_MEMBERS: usize = 256;
     if data.is_empty() || !data.len().is_multiple_of(NH_GRP_LEN) {
         return Err(KernelError::InvalidArgument);
     }

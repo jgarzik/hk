@@ -127,19 +127,21 @@ impl Frags {
     /// fragment is freed.
     fn insert(&mut self, mut skb: Box<SkBuff>, ihl: usize, off: usize, more: bool) -> Ins {
         let mut end = off + skb.len() - ihl;
+        let mut new_last_in = self.last_in;
+        let mut new_len = self.len;
         if !more {
-            if end < self.len || (self.last_in && end != self.len) {
+            if end < new_len || (new_last_in && end != new_len) {
                 return Ins::Kill;
             }
-            self.last_in = true;
-            self.len = end;
+            new_last_in = true;
+            new_len = end;
         } else {
             end &= !7;
-            if end > self.len {
-                if self.last_in {
+            if end > new_len {
+                if new_last_in {
                     return Ins::Kill;
                 }
-                self.len = end;
+                new_len = end;
             }
         }
         // The whole datagram, with the first fragment's header, must fit
@@ -149,7 +151,7 @@ impl Frags {
         } else {
             self.first_ihl.unwrap_or(crate::net::ipv4::IP_HLEN_MIN)
         };
-        if end <= off || fihl + self.len > IP_MAX {
+        if end <= off || fihl + new_len > IP_MAX {
             return Ins::Kill;
         }
         match self.place(off, end) {
@@ -160,6 +162,8 @@ impl Frags {
         if self.tree.len() >= MAX_FRAGS {
             return Ins::Kill;
         }
+        self.last_in = new_last_in;
+        self.len = new_len;
         // No device reference while queued (Linux ip_frag_queue keeps
         // the ifindex in qp->iif; skb->dev shares rbnode's storage)
         skb.dev = None;
@@ -733,5 +737,19 @@ mod tests {
         let ts = f.truesize();
         assert_eq!(q.insert(f, 20, 0, true), Ins::More);
         assert_eq!(q.mem, ts);
+    }
+
+    /// A duplicate/overlapping final fragment must not latch `last_in` and wedge
+    /// reassembly of subsequent valid fragments
+    #[test]
+    fn dup_final_does_not_wedge() {
+        let mut q = Frags::default();
+        assert_eq!(ins(&mut q, 0, 16, 1, true), Ins::More);
+        // Duplicate sub-range piece with MF=0 at [8, 16)
+        assert_eq!(ins(&mut q, 8, 8, 2, false), Ins::Dup);
+        assert!(!q.last_in);
+        // Genuine final fragment at [16, 24) still completes the datagram
+        assert_eq!(ins(&mut q, 16, 8, 3, false), Ins::Done);
+        assert_eq!(q.len, 24);
     }
 }

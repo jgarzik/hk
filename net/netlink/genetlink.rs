@@ -237,7 +237,7 @@ fn ctrl_dispatch(
 }
 
 /// Kernel receiver for `NETLINK_GENERIC` (Linux `genl_rcv`)
-pub fn rcv(sk: &Arc<NlSock>, mut data: &[u8], _explicit: bool, _creds: &Creds) {
+pub fn rcv(sk: &Arc<NlSock>, mut data: &[u8], explicit: bool, _creds: &Creds) {
     while data.len() >= NLMSG_HDRLEN {
         let Some(h) = Hdr::parse(data) else {
             return;
@@ -265,7 +265,7 @@ pub fn rcv(sk: &Arc<NlSock>, mut data: &[u8], _explicit: bool, _creds: &Creds) {
                         return Err(KernelError::OperationNotSupported);
                     }
                     if op.flags & GENL_ADMIN_PERM != 0
-                        && !crate::task::capable(crate::task::CAP_NET_ADMIN)
+                        && !sk.net_capable(crate::task::CAP_NET_ADMIN, explicit)
                     {
                         return Err(KernelError::NotPermitted);
                     }

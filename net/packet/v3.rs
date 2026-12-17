@@ -303,7 +303,7 @@ impl PacketSock {
         }
         fence(Ordering::SeqCst);
         let curr = k.nxt_offset;
-        if curr + pkt_len_aligned(len) < k.kblk_size {
+        if curr + pkt_len_aligned(len) <= k.kblk_size {
             self.fill_curr_block(k, ring, curr, len, hash);
             return Some((k.kactive_blk_num, curr));
         }

@@ -363,11 +363,18 @@ impl Checker<'_> {
                 Ok(Val::Scalar(v))
             }
             // A pointer moves only by a known constant, in 64 bits
-            (Val::Ptr(r, o), Val::Scalar(Some(c))) if w64 && op == BPF_ADD => offset(r, o, c),
-            (Val::Ptr(r, o), Val::Scalar(Some(c))) if w64 && op == BPF_SUB => {
-                offset(r, o, c.wrapping_neg())
+            (Val::Ptr(r, o), Val::Scalar(Some(c))) if w64 && op == BPF_ADD => {
+                offset(r, o, c as i64)
             }
-            (Val::Scalar(Some(c)), Val::Ptr(r, o)) if w64 && op == BPF_ADD => offset(r, o, c),
+            (Val::Ptr(r, o), Val::Scalar(Some(c))) if w64 && op == BPF_SUB => {
+                let Some(neg) = (c as i64).checked_neg() else {
+                    return acces();
+                };
+                offset(r, o, neg)
+            }
+            (Val::Scalar(Some(c)), Val::Ptr(r, o)) if w64 && op == BPF_ADD => {
+                offset(r, o, c as i64)
+            }
             (Val::Ptr(r1, _), Val::Ptr(r2, _)) if w64 && op == BPF_SUB && r1 == r2 => Ok(UNKNOWN),
             _ => acces(),
         }
@@ -442,7 +449,11 @@ impl Checker<'_> {
         let size = interp::size_bytes(insn.code);
         let (r, at) = self.place(st.regs[insn.dst_reg() as usize], insn.off, size, true)?;
         let s = insn.src_reg() as usize;
-        if r != Region::Stack || !st.written(at, size) || st.spill[at / 8].is_some() {
+        if r != Region::Stack
+            || !st.written(at, size)
+            || st.spill[at / 8].is_some()
+            || st.spill[(at + size - 1) / 8].is_some()
+        {
             return acces();
         }
         if !matches!(read(st.regs[s])?, Val::Scalar(_)) {
@@ -589,8 +600,10 @@ impl Checker<'_> {
 }
 
 /// `r + o + c` if it stays a sane offset
-fn offset(r: Region, o: i32, c: u64) -> Result<Val, KernelError> {
-    let v = i64::from(o) + c as i64;
+fn offset(r: Region, o: i32, c: i64) -> Result<Val, KernelError> {
+    let Some(v) = i64::from(o).checked_add(c) else {
+        return acces();
+    };
     if (i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&v) {
         Ok(Val::Ptr(r, v as i32))
     } else {

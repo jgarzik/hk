@@ -174,7 +174,7 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
     s.tx_done.store(0, Ordering::Release);
     loop {
         let Some(head) = s.tx_current(&ring, TP_STATUS_SEND_REQUEST) else {
-            if need_wait && skb_made {
+            if need_wait && (skb_made || s.tx_pending.load(Ordering::Acquire) != 0) {
                 // Linux wait_for_completion_interruptible_timeout on
                 // po->skb_completion
                 let timeo = s.sk.snd_timeo(false);
@@ -182,6 +182,7 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
                     s.tx_done
                         .try_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1))
                         .is_ok()
+                        || s.tx_pending.load(Ordering::Acquire) == 0
                 };
                 match crate::net::sock::wait_on(&s.tx_wq, timeo, consume) {
                     Ok(_) => {}

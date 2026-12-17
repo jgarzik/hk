@@ -488,8 +488,19 @@ fn bad_mask(mask: Ipv4Addr, addr: Ipv4Addr) -> Option<u8> {
 fn rt_ioctl(net: &NetNamespace, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     need_admin()?;
     ioctl_write::<RtEntry>(arg, |rt| {
+        // Copy rt_dev from user memory BEFORE acquiring global RTNL so a
+        // slow/faulting user pointer never stalls RTNL (Linux ip_rt_ioctl).
+        let dev_label = if rt.rt_dev != 0 {
+            let raw = strndup_user_bytes(rt.rt_dev, IFNAMSIZ).map_err(|e| match e {
+                UaccessError::TooLong => KernelError::NoDevice,
+                _ => KernelError::BadAddress,
+            })?;
+            Some(raw)
+        } else {
+            None
+        };
         let r = rtnl::lock();
-        let cfg = rtentry_cfg(net, cmd, &rt)?;
+        let cfg = rtentry_cfg(net, cmd, &rt, dev_label.as_deref())?;
         if cmd == SIOCDELRT {
             fib::fib_table_delete(&r, net, &cfg)?;
         } else {
@@ -500,13 +511,17 @@ fn rt_ioctl(net: &NetNamespace, cmd: u32, arg: u64) -> Result<i64, KernelError> 
 }
 
 /// Linux rtentry_to_fib_config
-fn rtentry_cfg(net: &NetNamespace, cmd: u32, rt: &RtEntry) -> Result<FibConfig, KernelError> {
+fn rtentry_cfg(
+    net: &NetNamespace,
+    cmd: u32,
+    rt: &RtEntry,
+    dev_label: Option<&[u8]>,
+) -> Result<FibConfig, KernelError> {
     let (dfam, dst) = rt.rt_dst.ip();
     let (gfam, gw) = rt.rt_gateway.ip();
     let (mfam, mask) = rt.rt_genmask.ip();
     let flags = rt.rt_flags;
     let metric = rt.rt_metric;
-    let devp = rt.rt_dev;
     if dfam != AF_INET {
         return Err(KernelError::AddressFamilyNotSupported);
     }
@@ -535,12 +550,8 @@ fn rtentry_cfg(net: &NetNamespace, cmd: u32, rt: &RtEntry) -> Result<FibConfig, 
     }
     cfg.scope = RT_SCOPE_NOWHERE;
     cfg.rtype = RouteType::Unicast as u8;
-    if devp != 0 {
-        let raw_name = strndup_user_bytes(devp, IFNAMSIZ).map_err(|e| match e {
-            UaccessError::TooLong => KernelError::NoDevice,
-            _ => KernelError::BadAddress,
-        })?;
-        let label = core::str::from_utf8(&raw_name).map_err(|_| KernelError::NoDevice)?;
+    if let Some(raw_name) = dev_label {
+        let label = core::str::from_utf8(raw_name).map_err(|_| KernelError::NoDevice)?;
         let devname = label.split(':').next().unwrap_or("");
         let dev = dev_by_name(net, devname)?;
         cfg.oif = dev.ifindex();

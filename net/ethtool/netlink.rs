@@ -566,7 +566,7 @@ fn fill_for_dev(
 
 struct EthDump {
     req: EthReq,
-    last_ifindex: u32,
+    pos: usize,
     seq: u32,
     pid: u32,
 }
@@ -575,11 +575,7 @@ impl DumpCb for EthDump {
     fn fill(&mut self, sk: &NlSock, buf: &mut Vec<u8>) -> Result<bool, KernelError> {
         let limit = DUMP_SIZE.saturating_sub(NLMSG_HDRLEN + 4);
         let devs = sk.net().devices();
-        for dev in &devs {
-            let idx = dev.ifindex();
-            if idx <= self.last_ifindex {
-                continue;
-            }
+        for dev in devs.iter().skip(self.pos) {
             match fill_for_dev(self.req, dev, NLM_F_MULTI, self.seq, self.pid) {
                 Ok(msg) => {
                     if !buf.is_empty() && buf.len() + msg.len() > limit {
@@ -590,7 +586,7 @@ impl DumpCb for EthDump {
                 Err(KernelError::OperationNotSupported) => {}
                 Err(e) => return Err(e),
             }
-            self.last_ifindex = idx;
+            self.pos += 1;
         }
         Ok(true)
     }
@@ -632,7 +628,7 @@ fn dispatch(
                 }
                 let cb: Box<dyn DumpCb> = try_box(EthDump {
                     req,
-                    last_ifindex: 0,
+                    pos: 0,
                     seq: h.seq,
                     pid: sk.portid(),
                 })?;

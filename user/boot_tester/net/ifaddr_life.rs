@@ -38,7 +38,6 @@ const EINVAL: i64 = -22;
 
 #[derive(Clone, Copy)]
 struct AddrEntry {
-    local: [u8; 4],
     flags: u32,
     pref: u32,
     valid: u32,
@@ -140,12 +139,7 @@ fn find_addr(nl: &mut Nl, idx: u32, ip: [u8; 4]) -> Option<AddrEntry> {
                 })
             })
             .unwrap_or((INFINITY_LIFE_TIME, INFINITY_LIFE_TIME));
-        found = Some(AddrEntry {
-            local,
-            flags,
-            pref,
-            valid,
-        });
+        found = Some(AddrEntry { flags, pref, valid });
     });
     found
 }
