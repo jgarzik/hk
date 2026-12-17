@@ -1,258 +1,215 @@
-//! SCSI Disk Driver (sd)
+//! SCSI Disk Driver (`sd`, Linux `drivers/scsi/sd.c`)
 //!
-//! A bio-based driver: bios become synchronous SCSI READ(10)/WRITE(10)/
-//! SYNCHRONIZE CACHE commands in the submitter's thread context (the
-//! USB transport sleeps and takes the controller mutex). Disks are
-//! sda, sdb, ... on major 8 with 16 minors each (Linux sd).
+//! A `SCSI_BUS` driver matching direct-access block devices (`TYPE_DISK`,
+//! `TYPE_MOD`, `TYPE_RBC`). For each bound `ScsiDevice`, `sd_probe` creates:
+//! - `/sys/class/scsi_disk/H:C:I:L` (`cache_type`, `FUA`, `allow_restart`,
+//!   `manage_start_stop`, `protection_type`), and
+//! - a `gendisk` (`sda`, `sdb`, ... on block major 8, 16 minors each) parented
+//!   under the `ScsiDevice` (`/sys/devices/.../H:C:I:L/block/sda`).
 //!
-//! ## Device States (following Linux kernel scsi_device.h)
-//!
-//! SCSI devices have a state machine for hotplug support:
-//! - `Running` - Device is operational
-//! - `Cancel` - Device is being removed, no new commands accepted
-//! - `Del` - Device deleted, final cleanup
-//! - `Quiesce` - I/O paused (for error recovery)
-//! - `Offline` - Device offline, I/O fails
-//! - `TransportOffline` - Transport layer reports offline
-//! - `Block` - Device blocked for I/O
+//! Bios become synchronous SCSI `READ(10/16)`, `WRITE(10/16)`, and
+//! `SYNCHRONIZE CACHE(10)` commands in the submitter's thread context.
 #![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::any::Any;
+use core::fmt::Write;
+use core::mem::MaybeUninit;
 
-use crate::sync::spin::Mutex;
+use crate::base::{Bound, Device, DeviceInfo, Driver, device_create};
+use crate::fs::kernfs;
+use crate::util::error::KernelError;
+use crate::util::kalloc::{try_arc, try_box};
 
 use super::blkdev::{
     Bio, BioOp, BlockDevice, BlockDriver, Disk, QueueLimits, RequestQueue, SECTOR_SHIFT, bio_endio,
     major, register_blkdev,
 };
 use super::genhd::{add_disk, del_gendisk, disk_name};
-
-use crate::util::error::KernelError;
-use crate::util::kalloc::try_arc;
-
 use super::scsi::{
-    Cdb, ScsiCommand, ScsiError, ScsiHost, ScsiResult, inquiry, read_capacity, test_unit_ready,
+    Capacity, Cdb, ReadCapacityData, ScsiCommand, ScsiError, ScsiResult, capacity_16, device_type,
 };
 pub use super::scsi_midlayer::ScsiDeviceState;
-use super::scsi_midlayer::device_state_legal as legal;
+use super::scsi_midlayer::{SCSI_BUS, SCSI_DISK_CLASS, ScsiDevice, ScsiDriverIds};
 
-/// SCSI Disk device state
+/// Execute `TEST UNIT READY` via `ScsiDevice` with retries (USB MSC devices
+/// often return `UNIT ATTENTION` right after attach).
+fn sdev_test_unit_ready(sdev: &ScsiDevice) -> ScsiResult<()> {
+    const MAX_RETRIES: u32 = 5;
+    let cmd = ScsiCommand::no_data(Cdb::test_unit_ready(), 5000);
+    for attempt in 0..MAX_RETRIES {
+        match sdev.execute(&cmd) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                if attempt + 1 < MAX_RETRIES {
+                    for _ in 0..100 {
+                        for _ in 0..10000 {
+                            core::hint::spin_loop();
+                        }
+                    }
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Execute `READ CAPACITY(10)` (falling back to `READ CAPACITY(16)` when last
+/// LBA is `u32::MAX`) via `ScsiDevice`.
+fn sdev_read_capacity(sdev: &ScsiDevice) -> ScsiResult<Capacity> {
+    let mut data = try_box(ReadCapacityData {
+        last_lba: [0; 4],
+        block_length: [0; 4],
+    })
+    .map_err(|_| ScsiError::NoMemory)?;
+    let cmd = ScsiCommand::read(
+        Cdb::read_capacity_10(),
+        (&raw mut *data).cast::<u8>(),
+        8,
+        5000,
+    );
+    sdev.execute(&cmd)?;
+    if data.last_lba() != u32::MAX {
+        return Ok(Capacity {
+            blocks: data.total_blocks(),
+            block_size: data.block_length(),
+        });
+    }
+    let mut d16 = try_box([0u8; 32]).map_err(|_| ScsiError::NoMemory)?;
+    let cmd = ScsiCommand::read(Cdb::read_capacity_16(), d16.as_mut_ptr(), 32, 5000);
+    sdev.execute(&cmd)?;
+    Ok(capacity_16(&d16))
+}
+
+/// SCSI Disk device state (backed by a midlayer [`ScsiDevice`]).
 pub struct ScsiDisk {
-    /// SCSI host adapter for command execution
-    host: Arc<dyn ScsiHost>,
-    /// Target ID
-    target: u8,
-    /// Logical Unit Number
-    lun: u8,
-    /// Device state (Linux sdev_state under state_mutex): changed only
-    /// by `set_state`'s legal transitions, read by each command (spin
-    /// leaf, never held across I/O)
-    state: Mutex<ScsiDeviceState>,
-    /// Disk capacity in sectors
+    sdev: Arc<ScsiDevice>,
     capacity_sectors: u64,
-    /// Sector size in bytes (typically 512)
     sector_size: u32,
 }
 
 impl ScsiDisk {
-    /// Probe a SCSI target and create disk if present
-    pub fn probe(host: Arc<dyn ScsiHost>, target: u8, lun: u8) -> ScsiResult<Self> {
-        crate::printkln!("SCSI: Probing target={} lun={}", target, lun);
-
-        // Test if device is ready
-        crate::printkln!("SCSI: Calling test_unit_ready");
-        test_unit_ready(&host, target, lun)?;
-        crate::printkln!("SCSI: test_unit_ready OK");
-
-        // Get device identification
-        let inq = inquiry(&host, target, lun)?;
-
-        // Only handle disk devices
-        if !inq.is_disk() {
-            return Err(ScsiError::NotSupported);
-        }
-
-        // Get capacity
-        let cap = read_capacity(&host, target, lun)?;
+    /// Probe capacity/readiness of a midlayer [`ScsiDevice`].
+    pub fn probe(sdev: Arc<ScsiDevice>) -> ScsiResult<Self> {
+        crate::printkln!("sd {}: probing", sdev.name());
+        sdev_test_unit_ready(&sdev)?;
+        let cap = sdev_read_capacity(&sdev)?;
 
         // Device-reported geometry is untrusted (Linux sd_read_capacity):
-        // 512..4096-byte power-of-two sectors only. Past 2^32 blocks
-        // every command is 16-byte (Linux use_16_for_rw)
+        // 512..4096-byte power-of-two sectors only.
         let sector_size = cap.block_size;
         if !(512..=4096).contains(&sector_size) || !sector_size.is_power_of_two() {
-            crate::printkln!("SCSI: unsupported sector size {}", sector_size);
+            crate::printkln!(
+                "sd {}: unsupported sector size {}",
+                sdev.name(),
+                sector_size
+            );
             return Err(ScsiError::NotSupported);
         }
         let capacity_sectors = cap.blocks;
-        // A size in bytes past 2^64 is too big to address (Linux
-        // sd_read_capacity / sd_addressable_capacity: "Too big for this
-        // kernel")
         if capacity_sectors
             .checked_mul(u64::from(sector_size))
             .is_none()
         {
-            crate::printkln!("SCSI: capacity of {} blocks too big", capacity_sectors);
+            crate::printkln!(
+                "sd {}: capacity of {} blocks too big",
+                sdev.name(),
+                capacity_sectors
+            );
             return Err(ScsiError::NotSupported);
         }
 
         Ok(Self {
-            host,
-            target,
-            lun,
-            state: Mutex::new(ScsiDeviceState::Running),
+            sdev,
             capacity_sectors,
             sector_size,
         })
     }
 
-    /// Get current device state
-    pub fn state(&self) -> ScsiDeviceState {
-        *self.state.lock()
+    pub fn sdev(&self) -> &Arc<ScsiDevice> {
+        &self.sdev
     }
 
-    /// Change the state if Linux allows the transition
-    /// (scsi_device_set_state); EINVAL otherwise
-    pub fn set_state(&self, new: ScsiDeviceState) -> Result<(), KernelError> {
-        let mut st = self.state.lock();
-        let ok = legal(*st, new);
-        if !ok {
-            return Err(KernelError::InvalidArgument);
-        }
-        *st = new;
-        Ok(())
-    }
-
-    /// Begin removal (Linux __scsi_remove_device: SDEV_CANCEL, else
-    /// straight to SDEV_DEL where CANCEL is not allowed, e.g. from
-    /// Block); false if neither is (it is already being removed)
-    pub fn cancel(&self) -> bool {
-        let mut st = self.state.lock();
-        for to in [ScsiDeviceState::Cancel, ScsiDeviceState::Del] {
-            if *st != to && legal(*st, to) {
-                *st = to;
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Finish removal (SDEV_DEL)
-    pub fn mark_deleted(&self) {
-        let _ = self.set_state(ScsiDeviceState::Del);
-    }
-
-    /// Check if device accepts I/O
-    pub fn accepts_io(&self) -> bool {
-        self.state().accepts_io()
-    }
-
-    /// Get disk capacity in sectors
     pub fn capacity_sectors(&self) -> u64 {
         self.capacity_sectors
     }
 
-    /// Every command 16-byte: the disk passes READ(10)'s 32-bit LBA
-    /// (Linux use_16_for_rw)
     fn use_16(&self) -> bool {
         self.capacity_sectors > u64::from(u32::MAX)
     }
 
-    /// Get sector size
     pub fn sector_size(&self) -> u32 {
         self.sector_size
     }
 
-    /// Get capacity in bytes (probe refused a disk whose bytes overflow)
     pub fn capacity_bytes(&self) -> u64 {
         self.capacity_sectors
             .saturating_mul(u64::from(self.sector_size))
     }
 
-    /// Run a read or write of `len` bytes: a transfer the device ended
-    /// short (residue, no error status) is an I/O error, not success
-    /// (Linux scsi_io_completion: only good_bytes complete)
     fn rw(&self, cmd: &ScsiCommand, len: usize) -> ScsiResult<usize> {
-        let n = self.host.execute(self.target, self.lun, cmd)?;
+        let n = self.sdev.execute(cmd)?;
         if n < len {
             return Err(ScsiError::IoError);
         }
         Ok(n)
     }
 
-    /// Read sectors from disk
-    ///
-    /// Checks device state before issuing command - returns NoDevice if
-    /// device is not in Running state.
     pub fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> ScsiResult<usize> {
-        // Check device state (like Linux scsi_device_online())
-        if !self.accepts_io() {
+        if !self.sdev.accepts_io() {
             return Err(ScsiError::NoDevice);
         }
-
         let expected_len = count as usize * self.sector_size as usize;
         if buf.len() < expected_len {
             return Err(ScsiError::IllegalRequest);
         }
-
         let cmd = ScsiCommand::read(
             Cdb::rw(false, lba, count, self.use_16()),
             buf.as_mut_ptr(),
             expected_len,
-            30000, // 30 second timeout for I/O
+            30000,
         );
-
         self.rw(&cmd, expected_len)
     }
 
-    /// Write sectors to disk
-    ///
-    /// Checks device state before issuing command - returns NoDevice if
-    /// device is not in Running state.
     pub fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> ScsiResult<usize> {
-        // Check device state
-        if !self.accepts_io() {
+        if !self.sdev.accepts_io() {
             return Err(ScsiError::NoDevice);
         }
-
         let expected_len = count as usize * self.sector_size as usize;
         if buf.len() < expected_len {
             return Err(ScsiError::IllegalRequest);
         }
-
         let cmd = ScsiCommand::write(
             Cdb::rw(true, lba, count, self.use_16()),
             buf.as_ptr().cast_mut(),
             expected_len,
             30000,
         );
-
         self.rw(&cmd, expected_len)
     }
 
-    /// Flush disk cache
-    ///
-    /// Checks device state before issuing command.
     pub fn sync_cache(&self) -> ScsiResult<()> {
-        if !self.accepts_io() {
+        if !self.sdev.accepts_io() {
             return Err(ScsiError::NoDevice);
         }
-
-        let cmd = ScsiCommand::no_data(Cdb::synchronize_cache_10(), 60000); // 60 second timeout
-        self.host.execute(self.target, self.lun, &cmd)?;
+        let cmd = ScsiCommand::no_data(Cdb::synchronize_cache_10(), 60000);
+        self.sdev.execute(&cmd)?;
         Ok(())
     }
 }
 
-/// SCSI disk driver: the bio-based side of a [`ScsiDisk`]
+/// Bio-based `BlockDriver` wrapping a [`ScsiDisk`].
 pub struct ScsiDiskDriver {
     disk: Arc<ScsiDisk>,
-    /// Its disk index, free again with the driver's last reference
+    /// Disk index, freed when the last reference to the driver drops.
     _index: SdIndex,
 }
 
 impl ScsiDiskDriver {
-    /// Run one bio; segments are consecutive on the disk
     fn do_bio(&self, bio: &Bio) -> Result<(), KernelError> {
         let ss = u64::from(self.disk.sector_size());
         if bio.op == BioOp::Flush {
@@ -286,24 +243,18 @@ impl BlockDriver for ScsiDiskDriver {
     }
 }
 
-/// Minors per disk: the disk and 15 partitions (Linux SD_MINORS)
+/// Minors per disk: the disk and 15 partitions (Linux `SD_MINORS`)
 const SD_MINORS: u16 = 16;
 
 /// Disks on major 8 (its 256 minors)
 const SD_MAX: u32 = 16;
 
-/// Disk indexes in use (Linux sd_index_ida); an index is freed when the
-/// disk's last reference drops, in any context
+/// Disk indexes in use (Linux `sd_index_ida`)
 static SD_INDEX: crate::util::ida::Ida = crate::util::ida::Ida::new();
 
-/// A disk index (sda = 0), free again when dropped (Linux
-/// scsi_disk_release's ida_free): a removed disk's name is reused once
-/// nothing holds it open
 struct SdIndex(u32);
 
 impl SdIndex {
-    /// The lowest free index (Linux ida_alloc); ENOSPC past major 8's
-    /// disks
     fn alloc() -> Result<Self, KernelError> {
         let i = SD_INDEX.alloc();
         if i >= SD_MAX {
@@ -320,56 +271,98 @@ impl Drop for SdIndex {
     }
 }
 
-/// A disk `create_scsi_disk` added (Linux struct scsi_disk): its whole
-/// block device and the SCSI device behind it
-pub struct SdDisk {
-    bdev: Arc<BlockDevice>,
-    sdev: Arc<ScsiDisk>,
+// ============================================================================
+// `SCSI_BUS` driver registration (`SD_DRIVER`) and `/sys/class/scsi_disk`
+// ============================================================================
+
+static SD_TYPES: [u8; 3] = [device_type::DISK, device_type::MOD, device_type::RBC];
+static SD_IDS: ScsiDriverIds = ScsiDriverIds::Types(&SD_TYPES);
+
+/// The SCSI Disk Driver on `SCSI_BUS` (Linux `sd_template`).
+pub static SD_DRIVER: Driver = Driver::new("sd", &SCSI_BUS, None, &SD_IDS, sd_probe);
+
+fn scsi_disk_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
+    dev.create_file(
+        b"cache_type",
+        0o444,
+        kernfs::show(|o| {
+            let _ = writeln!(o, "write through");
+        }),
+    )?;
+    dev.create_file(
+        b"FUA",
+        0o444,
+        kernfs::show(|o| {
+            let _ = writeln!(o, "0");
+        }),
+    )?;
+    dev.create_file(
+        b"allow_restart",
+        0o444,
+        kernfs::show(|o| {
+            let _ = writeln!(o, "0");
+        }),
+    )?;
+    dev.create_file(
+        b"manage_start_stop",
+        0o444,
+        kernfs::show(|o| {
+            let _ = writeln!(o, "0");
+        }),
+    )?;
+    dev.create_file(
+        b"protection_type",
+        0o444,
+        kernfs::show(|o| {
+            let _ = writeln!(o, "0");
+        }),
+    )?;
+    Ok(())
 }
 
-impl SdDisk {
-    /// The whole-disk block device
-    pub fn bdev(&self) -> &Arc<BlockDevice> {
-        &self.bdev
+struct BoundSd {
+    bdev: Arc<BlockDevice>,
+    scsi_disk: Arc<ScsiDisk>,
+    disk_cls: Arc<Device>,
+}
+
+impl Bound for BoundSd {
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 
-    /// Remove the disk (Linux __scsi_remove_device, sd_remove): no new
-    /// commands (SDEV_CANCEL), then the disk and its partitions go
-    /// (del_gendisk: sysfs, devtmpfs, cached pages; open files keep a
-    /// dead device), then SDEV_DEL
-    pub fn remove(&self) {
-        // Already being removed: the other remover finishes it
-        if !self.sdev.cancel() {
-            return;
-        }
+    fn shutdown(&self) {
+        let _ = self.scsi_disk.sync_cache();
+    }
+
+    fn remove(&self) {
         let all = self.bdev.disk.bdevs();
         let pages: u64 = all.iter().map(|b| b.bd_inode.i_mapping().nrpages()).sum();
         del_gendisk(&self.bdev.disk);
-        self.sdev.mark_deleted();
+        self.disk_cls.del();
         crate::printkln!(
-            "SCSI: {} removed ({} cached pages freed)",
+            "sd {}: {} removed ({} cached pages freed)",
+            self.scsi_disk.sdev().name(),
             self.bdev.name,
             pages
         );
     }
 }
 
-/// Probe a SCSI target and add it as the lowest free sdX disk
-pub fn create_scsi_disk(
-    host: Arc<dyn ScsiHost>,
-    target: u8,
-    lun: u8,
-) -> Result<SdDisk, KernelError> {
-    let scsi_disk = try_arc(ScsiDisk::probe(host, target, lun).map_err(|e| match e {
+fn sd_probe(dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
+    let sdev = dev.data_arc::<ScsiDevice>().ok_or(KernelError::NoDevice)?;
+    let slot = try_box(MaybeUninit::<BoundSd>::uninit())?;
+
+    let scsi_disk = try_arc(ScsiDisk::probe(sdev.clone()).map_err(|e| match e {
         ScsiError::NoMemory => KernelError::OutOfMemory,
-        _ => KernelError::NotFound,
+        _ => KernelError::NoDevice,
     })?)?;
+
     let index = SdIndex::alloc()?;
     let i = index.0;
     register_blkdev(major::SCSI_DISK, "sd")?;
+
     let ss = scsi_disk.sector_size();
-    // DMA alignment of a sector (Linux libata's ata_scsi_dev_config,
-    // usb-storage's 511)
     let limits = QueueLimits {
         logical_block_size: ss,
         physical_block_size: ss,
@@ -394,22 +387,51 @@ pub fn create_scsi_disk(
         q,
         false,
     )?;
-    let bdev = add_disk(disk, None)?;
+    // Expose `ScsiDevice` on the `Disk` for `SG_IO` / `SG_GET_SCSI_ID` ioctls
+    let priv_sdev = try_box(sdev.clone())?;
+    disk.private.call_once(|| priv_sdev);
+    disk.ioctl.call_once(|| super::sg::sd_ioctl);
+
+    let disk_cls = device_create(DeviceInfo {
+        name: sdev.name(),
+        parent: Some(dev),
+        class: Some(&SCSI_DISK_CLASS),
+        data: Some(sdev.clone()),
+        attrs: Some(scsi_disk_attrs),
+        ..Default::default()
+    })?;
+
+    let bdev = match add_disk(disk, Some(dev)) {
+        Ok(b) => b,
+        Err(e) => {
+            disk_cls.del();
+            return Err(e);
+        }
+    };
+
     crate::printkln!(
-        "SCSI: {} ({} MB, {} byte sectors)",
+        "sd {}: [{}] {} ({} MB, {} byte sectors)",
+        sdev.name(),
         name,
+        core::str::from_utf8(sdev.model_raw()).unwrap_or("").trim(),
         scsi_disk.capacity_bytes() / (1024 * 1024),
         ss
     );
-    Ok(SdDisk {
-        bdev,
-        sdev: scsi_disk,
-    })
+
+    Ok(Box::write(
+        slot,
+        BoundSd {
+            bdev,
+            scsi_disk,
+            disk_cls,
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ScsiDeviceState as S, legal};
+    use super::super::scsi_midlayer::device_state_legal as legal;
+    use super::{ScsiDeviceState as S, *};
 
     #[test]
     fn state_transitions() {
@@ -421,10 +443,6 @@ mod tests {
         assert!(legal(S::Offline, S::Running));
     }
 
-    use super::*;
-
-    /// 16-byte commands where READ(10) cannot address (Linux
-    /// sd_setup_rw_cmnd), and READ CAPACITY(16)'s data
     #[test]
     fn cdbs() {
         use crate::block::scsi::{Cdb, capacity_16, opcode};

@@ -612,7 +612,10 @@ fn blkdev_ioctl(f: &BdevFile, cmd: u32, arg: u64) -> Result<i64, KernelError> {
             invalidate_bdev(b);
             Ok(0)
         }
-        _ => Err(KernelError::NotTty),
+        _ => match b.disk.ioctl.get() {
+            Some(f) => f(&b.disk, cmd, arg),
+            None => Err(KernelError::NotTty),
+        },
     }
 }
 

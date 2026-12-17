@@ -366,6 +366,8 @@ pub(crate) fn kmain() -> ! {
     mm::writeback::default_bdi_init();
     block::genhd::genhd_init();
     block::scsi_init();
+    block::sg_init();
+    block::SD_DRIVER.register();
     CurrentArch::platform_init();
     hw::pci::pci_scan();
     hw::usb::usb_init();

@@ -10,7 +10,11 @@ use crate::sync::Mutex;
 use core::any::Any;
 use core::mem::MaybeUninit;
 
-use crate::block::{DataDirection, ScsiCommand, ScsiError, ScsiHost, ScsiResult, SdDisk};
+use crate::block::scsi::{Cdb, ScsiSense, host_status, opcode, sam_status};
+use crate::block::{
+    DataDirection, ScsiCommand, ScsiCompletion, ScsiError, ScsiHost, ScsiHostDev, ScsiResult,
+    scsi_add_host, scsi_host_alloc, scsi_remove_host, scsi_scan_host,
+};
 use crate::printkln;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -153,7 +157,7 @@ enum Transport {
     /// Done: the bytes of data moved
     Good(usize),
     /// The device failed the command, or (`invalid_cdb`) babbled
-    Failed { invalid_cdb: bool },
+    Failed { invalid_cdb: bool, got: usize },
     /// The protocol broke down: a reset is due (Linux invoke_transport)
     Error(UsbError),
 }
@@ -292,9 +296,15 @@ fn csw_status(
         }
     }
     match csw.status {
-        STAT_OK if fake_sense => Transport::Failed { invalid_cdb: true },
+        STAT_OK if fake_sense => Transport::Failed {
+            invalid_cdb: true,
+            got,
+        },
         STAT_OK => Transport::Good(got),
-        STAT_FAIL => Transport::Failed { invalid_cdb: false },
+        STAT_FAIL => Transport::Failed {
+            invalid_cdb: false,
+            got,
+        },
         _ => Transport::Error(UsbError::BusError),
     }
 }
@@ -314,17 +324,60 @@ fn bulk_reset(io: &impl BotIo) -> Result<(), UsbError> {
 }
 
 /// The SCSI result of a command (Linux usb_stor_invoke_transport): a
-/// broken protocol resets the device first, unless it is going away
-fn invoke_transport(io: &impl BotIo, r: Transport) -> ScsiResult<usize> {
+/// broken protocol resets the device first, unless it is going away.
+/// On `CHECK CONDITION` (`Transport::Failed { invalid_cdb: false }`), issues
+/// automatic `REQUEST SENSE(18)` unless the failed command itself was
+/// `REQUEST SENSE` (Linux auto-sense).
+fn invoke_transport_cmd(
+    io: &impl BotIo,
+    st: &mut UsbMscState,
+    lun: u8,
+    cdb: &[u8],
+    r: Transport,
+) -> ScsiResult<ScsiCompletion> {
     match r {
-        Transport::Good(n) => Ok(n),
-        // Linux usb_stor_sense_invalidCDB: ILLEGAL REQUEST, INVALID
-        // FIELD IN CDB; a failed command's sense is not fetched
-        Transport::Failed { invalid_cdb } => Err(ScsiError::CheckCondition {
-            sense_key: if invalid_cdb { 0x05 } else { 0 },
-            asc: if invalid_cdb { 0x24 } else { 0 },
-            ascq: 0,
+        Transport::Good(n) => Ok(ScsiCompletion::good(n)),
+        // Linux usb_stor_sense_invalidCDB: ILLEGAL REQUEST, INVALID FIELD IN CDB
+        Transport::Failed {
+            invalid_cdb: true,
+            got,
+        } => Ok(ScsiCompletion {
+            transferred: got,
+            sam_status: sam_status::CHECK_CONDITION,
+            host_status: host_status::DID_OK,
+            sense: ScsiSense::fixed(0x05, 0x24, 0x00),
         }),
+        Transport::Failed {
+            invalid_cdb: false,
+            got,
+        } => {
+            let mut sense = ScsiSense::default();
+            if cdb.first() != Some(&opcode::REQUEST_SENSE) {
+                let rs_cdb = Cdb::request_sense(18);
+                let mut sbuf = [0u8; 18];
+                let tag = st.tag;
+                st.tag = st.tag.wrapping_add(1);
+                if let Transport::Good(sn) = bulk_transport(
+                    io,
+                    st,
+                    tag,
+                    lun,
+                    &rs_cdb.bytes[..rs_cdb.len],
+                    DataDirection::FromDevice,
+                    Some(&mut sbuf),
+                ) {
+                    let copy_len = sn.min(18);
+                    sense.buf[..copy_len].copy_from_slice(&sbuf[..copy_len]);
+                    sense.len = copy_len;
+                }
+            }
+            Ok(ScsiCompletion {
+                transferred: got,
+                sam_status: sam_status::CHECK_CONDITION,
+                host_status: host_status::DID_OK,
+                sense,
+            })
+        }
         Transport::Error(UsbError::NoDevice) => Err(ScsiError::NoDevice),
         Transport::Error(e) => {
             if let Err(re) = bulk_reset(io) {
@@ -335,6 +388,27 @@ fn invoke_transport(io: &impl BotIo, r: Transport) -> ScsiResult<usize> {
                 _ => ScsiError::IoError,
             })
         }
+    }
+}
+
+#[cfg(test)]
+fn invoke_transport(io: &impl BotIo, r: Transport) -> ScsiResult<usize> {
+    let mut st = UsbMscState {
+        tag: 100,
+        gone: false,
+        csw_sig: 0,
+        ignore_residue: false,
+    };
+    let comp = invoke_transport_cmd(io, &mut st, 0, &[opcode::REQUEST_SENSE], r)?;
+    if comp.is_good() {
+        Ok(comp.transferred)
+    } else {
+        let (sense_key, asc, ascq) = comp.sense.parse_hdr();
+        Err(ScsiError::CheckCondition {
+            sense_key,
+            asc,
+            ascq,
+        })
     }
 }
 
@@ -354,6 +428,8 @@ pub struct UsbMscDevice {
     bulk_in_ep: u8,
     /// Bulk OUT endpoint address
     bulk_out_ep: u8,
+    /// Number of LUNs reported by `GET MAX LUN` (at least 1)
+    max_lun: u64,
     /// Completed at disconnect: a reset's recovery wait ends (Linux
     /// us->delay_wait with US_FLIDX_DISCONNECTING)
     dying: Completion,
@@ -390,7 +466,7 @@ impl UsbMscDevice {
         }
     }
 
-    fn new(dev: UsbDevice, ifnum: u8, bulk_in_ep: u8, bulk_out_ep: u8) -> Self {
+    fn new(dev: UsbDevice, ifnum: u8, bulk_in_ep: u8, bulk_out_ep: u8, max_lun: u64) -> Self {
         Self {
             state: Mutex::new(UsbMscState {
                 tag: 1,
@@ -402,7 +478,26 @@ impl UsbMscDevice {
             ifnum,
             bulk_in_ep,
             bulk_out_ep,
+            max_lun: max_lun.max(1),
             dying: Completion::new(),
+        }
+    }
+
+    /// Query Bulk-Only Mass Storage `GET MAX LUN` (Linux `usb_stor_Bulk_max_lun`).
+    /// Devices supporting only LUN 0 may stall this request, in which case we
+    /// return 1 LUN.
+    fn query_max_lun(dev: &UsbDevice, ifnum: u8) -> u64 {
+        let setup = SetupPacket {
+            request_type: 0xA1, // Device-to-host | Class | Interface
+            request: 0xFE,      // US_BULK_GET_MAX_LUN
+            value: 0,
+            index: u16::from(ifnum),
+            length: 1,
+        };
+        let mut buf = [0u8; 1];
+        match usb_control_msg(dev, &setup, &mut buf, 1000) {
+            Ok(1) if buf[0] < 16 => u64::from(buf[0]) + 1,
+            _ => 1,
         }
     }
 
@@ -418,13 +513,13 @@ impl UsbMscDevice {
     /// TRB lists) do no reclaim I/O (Linux usb-storage's GFP_NOIO): a
     /// swap or page-cache write to this disk from inside it would wait
     /// for the `state` lock it holds
-    fn bot_transfer(
+    fn bot_transfer_cmd(
         &self,
         lun: u8,
         cdb: &[u8],
         direction: DataDirection,
         data: Option<&mut [u8]>,
-    ) -> ScsiResult<usize> {
+    ) -> ScsiResult<ScsiCompletion> {
         crate::mm::memalloc_scope(crate::task::pf::MEMALLOC_NOIO, || {
             // The whole transaction under the lock: another command's
             // CBW must not come between this one's phases
@@ -435,18 +530,32 @@ impl UsbMscDevice {
             let tag = st.tag;
             st.tag = st.tag.wrapping_add(1);
             let r = bulk_transport(self, &mut st, tag, lun, cdb, direction, data);
-            invoke_transport(self, r)
+            invoke_transport_cmd(self, &mut st, lun, cdb, r)
         })
     }
 }
 
 impl ScsiHost for UsbMscDevice {
-    fn execute(&self, _target: u8, lun: u8, cmd: &ScsiCommand) -> ScsiResult<usize> {
-        // Prepare data buffer reference
+    fn execute(&self, target: u8, lun: u8, cmd: &ScsiCommand) -> ScsiResult<usize> {
+        let comp = self.execute_cmd(target, lun, cmd)?;
+        if comp.is_good() {
+            Ok(comp.transferred)
+        } else if comp.sam_status == sam_status::CHECK_CONDITION {
+            let (sense_key, asc, ascq) = comp.sense.parse_hdr();
+            Err(ScsiError::CheckCondition {
+                sense_key,
+                asc,
+                ascq,
+            })
+        } else {
+            Err(ScsiError::IoError)
+        }
+    }
+
+    fn execute_cmd(&self, _target: u8, lun: u8, cmd: &ScsiCommand) -> ScsiResult<ScsiCompletion> {
         let data_ptr = cmd.data;
         let data_len = cmd.data_len;
 
-        // Create a mutable slice for data transfer
         let data_buf: Option<&mut [u8]> = match cmd.direction {
             DataDirection::None => None,
             DataDirection::FromDevice | DataDirection::ToDevice => {
@@ -459,15 +568,19 @@ impl ScsiHost for UsbMscDevice {
             }
         };
 
-        self.bot_transfer(lun, &cmd.cdb.bytes[..cmd.cdb.len], cmd.direction, data_buf)
+        self.bot_transfer_cmd(lun, &cmd.cdb.bytes[..cmd.cdb.len], cmd.direction, data_buf)
     }
 
     fn name(&self) -> &str {
-        "usb-msc"
+        "usb-storage"
     }
 
     fn num_targets(&self) -> u8 {
-        1 // USB MSC devices typically have 1 target
+        1
+    }
+
+    fn max_lun(&self) -> u64 {
+        self.max_lun
     }
 }
 
@@ -513,29 +626,34 @@ fn usb_storage_probe(
         bulk_in_ep,
         bulk_out_ep
     );
+    let max_lun = UsbMscDevice::query_max_lun(usb_dev, intf.number);
     let msc_dev = try_arc(UsbMscDevice::new(
         usb_dev.clone(),
         intf.number,
         bulk_in_ep,
         bulk_out_ep,
+        max_lun,
     ))?;
-    let disk = crate::block::create_scsi_disk(msc_dev.clone(), 0, 0).inspect_err(|e| {
-        printkln!("usb-storage {}: no disk: {:?}", dev.name(), e);
-    })?;
+    let shost = scsi_host_alloc(msc_dev.clone(), "usb-storage")?;
+    scsi_add_host(&shost, Some(dev))?;
+    if let Err(e) = scsi_scan_host(&shost) {
+        scsi_remove_host(&shost);
+        return Err(e);
+    }
     Ok(Box::write(
         slot,
         UsbStorage {
             device: msc_dev,
-            disk,
+            shost,
         },
     ))
 }
 
 /// A bound mass-storage interface (Linux struct us_data): its
-/// transport and the disk scanned on it
+/// transport and the SCSI host registered on it
 struct UsbStorage {
     device: Arc<UsbMscDevice>,
-    disk: SdDisk,
+    shost: Arc<ScsiHostDev>,
 }
 
 impl crate::base::Bound for UsbStorage {
@@ -543,10 +661,11 @@ impl crate::base::Bound for UsbStorage {
         self
     }
 
-    /// Linux usb_stor_disconnect: the disk goes (scsi_remove_host),
-    /// then the transport stops, after the command in progress
+    /// Linux usb_stor_disconnect: the SCSI host and its targets/disks/sg nodes
+    /// go (`scsi_remove_host`), then the transport stops after any command in
+    /// progress
     fn remove(&self) {
-        self.disk.remove();
+        scsi_remove_host(&self.shost);
         self.device.disconnect();
     }
 }
@@ -660,7 +779,13 @@ mod tests {
     fn data_stall_reads_csw() {
         let d = Dev::new(alloc::vec![cbw(), err(UsbError::Stall), csw(7, 512, 1)]);
         let r = read(&d, &mut state(), 0x28, 512);
-        assert_eq!(r, Transport::Failed { invalid_cdb: false });
+        assert_eq!(
+            r,
+            Transport::Failed {
+                invalid_cdb: false,
+                got: 0,
+            }
+        );
         assert_eq!(
             *d.calls.borrow(),
             [
@@ -751,7 +876,13 @@ mod tests {
     fn babble_fake_sense() {
         let d = Dev::new(alloc::vec![cbw(), err(UsbError::Overflow), csw(7, 0, 0)]);
         let r = read(&d, &mut state(), 0x28, 512);
-        assert_eq!(r, Transport::Failed { invalid_cdb: true });
+        assert_eq!(
+            r,
+            Transport::Failed {
+                invalid_cdb: true,
+                got: 0,
+            }
+        );
         let e = invoke_transport(&d, r);
         assert!(matches!(
             e,

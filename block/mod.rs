@@ -16,6 +16,7 @@ pub mod ramdisk;
 pub mod scsi;
 pub mod scsi_midlayer;
 pub mod sd;
+pub mod sg;
 
 pub use blkdev::{
     Bio, BioOp, BioSeg, BlockDevice, BlockDriver, DevId, DevMajor, DevMinor, Disk, QueueLimits,
@@ -28,4 +29,5 @@ pub use scsi_midlayer::{
     ScsiDeviceState, ScsiDriverIds, ScsiHostDev, ScsiHostState, scsi_add_host, scsi_host_alloc,
     scsi_init, scsi_remove_device, scsi_remove_host, scsi_scan_host,
 };
-pub use sd::{ScsiDisk, SdDisk, create_scsi_disk};
+pub use sd::{SD_DRIVER, ScsiDisk};
+pub use sg::sg_init;

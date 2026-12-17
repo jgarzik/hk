@@ -878,6 +878,10 @@ impl HdGeometry {
 /// in the geometry, `start` already set and the driver's to override
 pub type GetGeo = fn(&Disk, &mut HdGeometry) -> Result<(), KernelError>;
 
+/// A driver's custom block device ioctl handler (Linux
+/// `block_device_operations.ioctl`, e.g. `sd_ioctl` for `SG_IO`).
+pub type DiskIoctl = fn(&Disk, u32, u64) -> Result<i64, KernelError>;
+
 /// Next disk sequence number (Linux diskseq: an atomic64 counter; only
 /// uniqueness matters)
 static DISKSEQ: AtomicU64 = AtomicU64::new(1);
@@ -915,6 +919,9 @@ pub struct Disk {
     /// The driver's HDIO_GETGEO, set before the disk is added; none:
     /// ENOTTY (Linux fops->getgeo)
     pub getgeo: spin::Once<GetGeo>,
+    /// The driver's custom ioctl handler, set before the disk is added;
+    /// none: ENOTTY (Linux fops->ioctl)
+    pub ioctl: spin::Once<DiskIoctl>,
 }
 
 impl Disk {
@@ -950,6 +957,7 @@ impl Disk {
             seq: DISKSEQ.fetch_add(1, Ordering::Relaxed),
             private: spin::Once::new(),
             getgeo: spin::Once::new(),
+            ioctl: spin::Once::new(),
         })
         .inspect_err(|_| bdi_unregister(&wb))
     }
