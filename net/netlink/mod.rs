@@ -79,6 +79,7 @@ use crate::util::error::KernelError;
 
 pub const AF_NETLINK: i32 = 16;
 pub const NETLINK_ROUTE: i32 = 0;
+pub const NETLINK_USERSOCK: i32 = 2;
 pub const NETLINK_SOCK_DIAG: i32 = 4;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 pub const NETLINK_GENERIC: i32 = 16;
@@ -259,6 +260,11 @@ static UEVENT: NlProto = NlProto {
     input: Some(crate::base::uevent::uevent_net_rcv),
 };
 
+static USERSOCK: NlProto = NlProto {
+    ngroups: 32,
+    input: None,
+};
+
 static GENL: NlProto = NlProto {
     ngroups: 64,
     input: Some(genetlink::rcv),
@@ -268,6 +274,7 @@ static GENL: NlProto = NlProto {
 fn proto(protocol: i32) -> Option<&'static NlProto> {
     match protocol {
         NETLINK_ROUTE => Some(&ROUTE),
+        NETLINK_USERSOCK => Some(&USERSOCK),
         NETLINK_SOCK_DIAG => Some(&SOCK_DIAG),
         NETLINK_KOBJECT_UEVENT => Some(&UEVENT),
         NETLINK_GENERIC => Some(&GENL),
@@ -626,6 +633,12 @@ impl NlSock {
         };
         self.push(skb);
         true
+    }
+
+    /// Deliver an mqueue `SIGEV_THREAD` 32-byte notification cookie
+    /// (Linux `netlink_sendskb` from `ipc/mqueue.c`).
+    pub fn send_notify_cookie(&self, cookie: Vec<u8>) {
+        self.queue(kernel_skb(cookie, 0));
     }
 
     /// Linux netlink_overrun: report ENOBUFS once per congestion episode
@@ -1132,6 +1145,19 @@ pub(super) fn walk_diag(net: &NetNamespace, mut f: impl FnMut(sock_diag::NlDiagE
             }
         }
     }
+}
+
+/// Look up an `AF_NETLINK` socket from an open file descriptor
+/// (Linux `netlink_getsockbyfd`): `-EBADF` if bad fd, `-ENOTSOCK` if not
+/// a socket, `-EINVAL` if not `AF_NETLINK`.
+pub fn getsockbyfd(fd: i32) -> Result<Arc<NlSock>, KernelError> {
+    let file = crate::fs::io::fget(fd)?;
+    let sock = crate::net::socket::sock_of(&file).ok_or(KernelError::NotSocket)?;
+    let nl = sock
+        .as_any()
+        .downcast_ref::<NlSock>()
+        .ok_or(KernelError::InvalidArgument)?;
+    Ok(nl.arc())
 }
 
 /// socket(AF_NETLINK, type, protocol)

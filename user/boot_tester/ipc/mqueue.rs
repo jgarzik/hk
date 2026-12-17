@@ -70,6 +70,7 @@ pub fn run_tests() {
     test_mq_attr_limits();
     test_mq_notify_owner_exit();
     test_mq_notify_signo();
+    test_mq_notify_thread();
     test_mq_read_status();
     test_mq_len_unsigned();
     test_mq_rlimit();
@@ -202,6 +203,185 @@ fn test_mq_notify_signo() {
         sys_close(fd as u64);
         sys_mq_unlink(name.as_ptr());
     }
+    t.done();
+}
+
+/// `mq_notify(SIGEV_THREAD)` (`NETLINK_NOTIFY_COOKIE`): error validation
+/// (`EFAULT`, `EBADF`, `ENOTSOCK`, `EINVAL`, `EBUSY`), `NOTIFY_WOKENUP (1)`
+/// on message arrival into empty queue, `NOTIFY_REMOVED (2)` on explicit
+/// unregister and on owner exit, and `NOTIFY:2 SIGNO:0` in queue status read.
+fn test_mq_notify_thread() {
+    use hk_syscall::{
+        AF_INET, SOCK_DGRAM, SOCK_RAW, SigEvent, SigVal, sys_mq_notify, sys_recvfrom, sys_socket,
+    };
+    const AF_NETLINK: i32 = 16;
+    const MSG_DONTWAIT: i32 = 0x40;
+    const SIGEV_THREAD: i32 = 2;
+    const NETLINK_USERSOCK: i32 = 2;
+    const NOTIFY_WOKENUP: u8 = 1;
+    const NOTIFY_REMOVED: u8 = 2;
+    const EFAULT: i64 = -14;
+    const EBUSY: i64 = -16;
+    const ENOTSOCK: i64 = -88;
+
+    let mut t = crate::harness::T::new(b"MQ_NOTIFY_THREAD");
+    let name = b"test_mq_notify_thread\0";
+    let attr = MqAttr::new(4, 64);
+    let fd = sys_mq_open(
+        name.as_ptr(),
+        O_RDWR as i32 | O_CREAT as i32 | O_NONBLOCK as i32,
+        0o600,
+        &attr,
+    ) as i32;
+    let nl = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_USERSOCK) as i32;
+    let udp = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+    if !t.ok(b"open", fd >= 0 && nl >= 0 && udp >= 0, i64::from(nl)) {
+        t.done();
+        return;
+    }
+
+    let mut cookie = *b"hk-mq-notify-cookie-0123456789a\0";
+    let make_sev = |sock_fd: i32, ptr: u64| SigEvent {
+        sigev_value: SigVal { sival_ptr: ptr },
+        sigev_signo: sock_fd,
+        sigev_notify: SIGEV_THREAD,
+        ..SigEvent::default()
+    };
+
+    // Validation error cases (Linux do_mq_notify + netlink_getsockbyfd).
+    t.eq(
+        b"bad cookie ptr",
+        sys_mq_notify(fd, &make_sev(nl, 0)),
+        EFAULT,
+    );
+    t.eq(
+        b"bad nl fd",
+        sys_mq_notify(fd, &make_sev(9999, cookie.as_ptr() as u64)),
+        EBADF,
+    );
+    t.eq(
+        b"non-sock fd",
+        sys_mq_notify(fd, &make_sev(fd, cookie.as_ptr() as u64)),
+        ENOTSOCK,
+    );
+    t.eq(
+        b"non-nl sock",
+        sys_mq_notify(fd, &make_sev(udp, cookie.as_ptr() as u64)),
+        EINVAL,
+    );
+    t.eq(
+        b"bad mqdes",
+        sys_mq_notify(9999, &make_sev(nl, cookie.as_ptr() as u64)),
+        EBADF,
+    );
+
+    // Register SIGEV_THREAD; duplicate registration returns EBUSY.
+    t.eq(
+        b"register",
+        sys_mq_notify(fd, &make_sev(nl, cookie.as_ptr() as u64)),
+        0,
+    );
+    t.eq(
+        b"double register",
+        sys_mq_notify(fd, &make_sev(nl, cookie.as_ptr() as u64)),
+        EBUSY,
+    );
+
+    // Status read reports NOTIFY:2 and SIGNO:0 (Linux mqueue_read_file).
+    let mut sbuf = [0u8; 128];
+    let sn = sys_read(fd as u64, sbuf.as_mut_ptr(), sbuf.len() as u64);
+    let stxt = if sn > 0 { &sbuf[..sn as usize] } else { &[] };
+    t.ok(
+        b"status notify=2",
+        stxt.windows(8).any(|w| w == b"NOTIFY:2") && stxt.windows(7).any(|w| w == b"SIGNO:0"),
+        sn,
+    );
+
+    // Send into empty queue -> netlink receives 32-byte cookie with byte[31] == NOTIFY_WOKENUP.
+    t.eq(
+        b"send msg",
+        sys_mq_timedsend(fd, b"hi".as_ptr(), 2, 0, core::ptr::null()),
+        0,
+    );
+    let mut rbuf = [0u8; 64];
+    let rn = sys_recvfrom(
+        nl,
+        rbuf.as_mut_ptr(),
+        rbuf.len(),
+        MSG_DONTWAIT,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+    t.ok(
+        b"wokenup cookie",
+        rn == 32 && rbuf[..31] == cookie[..31] && rbuf[31] == NOTIFY_WOKENUP,
+        rn,
+    );
+
+    // Drain message so queue is empty again.
+    let mut mbuf = [0u8; 64];
+    t.eq(
+        b"drain",
+        sys_mq_timedreceive(
+            fd,
+            mbuf.as_mut_ptr(),
+            mbuf.len(),
+            core::ptr::null_mut(),
+            core::ptr::null(),
+        ),
+        2,
+    );
+
+    // Register again and explicitly unregister -> NOTIFY_REMOVED (2).
+    cookie[0] = b'R';
+    t.eq(
+        b"re-register",
+        sys_mq_notify(fd, &make_sev(nl, cookie.as_ptr() as u64)),
+        0,
+    );
+    t.eq(b"unregister", sys_mq_notify(fd, core::ptr::null()), 0);
+    let rn2 = sys_recvfrom(
+        nl,
+        rbuf.as_mut_ptr(),
+        rbuf.len(),
+        MSG_DONTWAIT,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+    t.ok(
+        b"removed cookie",
+        rn2 == 32 && rbuf[..31] == cookie[..31] && rbuf[31] == NOTIFY_REMOVED,
+        rn2,
+    );
+
+    // Owner exit delivers NOTIFY_REMOVED (2) via mqueue_flush_file.
+    cookie[0] = b'X';
+    let pid = hk_syscall::sys_fork();
+    if pid == 0 {
+        let r = sys_mq_notify(fd, &make_sev(nl, cookie.as_ptr() as u64));
+        hk_syscall::sys_exit(if r == 0 { 0 } else { 1 });
+    }
+    let mut st = 0i32;
+    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    t.eq(b"child exit", i64::from(st), 0);
+    let rn3 = sys_recvfrom(
+        nl,
+        rbuf.as_mut_ptr(),
+        rbuf.len(),
+        MSG_DONTWAIT,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+    t.ok(
+        b"exit removed cookie",
+        rn3 == 32 && rbuf[..31] == cookie[..31] && rbuf[31] == NOTIFY_REMOVED,
+        rn3,
+    );
+
+    sys_close(udp as u64);
+    sys_close(nl as u64);
+    sys_close(fd as u64);
+    sys_mq_unlink(name.as_ptr());
     t.done();
 }
 

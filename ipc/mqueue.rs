@@ -90,6 +90,11 @@ const SIGEV_NONE: i32 = 1;
 const SIGEV_THREAD: i32 = 2;
 const SIGEV_THREAD_ID: i32 = 4;
 
+/// `SIGEV_THREAD` netlink cookie constants (Linux `include/linux/mqueue.h`).
+const NOTIFY_COOKIE_LEN: usize = 32;
+const NOTIFY_WOKENUP: u8 = 1;
+const NOTIFY_REMOVED: u8 = 2;
+
 // ============================================================================
 // Data Structures
 // ============================================================================
@@ -217,6 +222,19 @@ impl MsgTree {
     }
 }
 
+/// Notification delivery mechanism for [`MqNotify`].
+enum MqNotifyKind {
+    None,
+    Signal {
+        sig: Signal,
+        value: u64,
+    },
+    Thread {
+        sock: Arc<crate::net::netlink::NlSock>,
+        cookie: Vec<u8>,
+    },
+}
+
 /// Notification registration (Linux info->notify_owner, a referenced
 /// struct pid, and notify_self_exec_id): holding the owner's `Pid`
 /// keeps its number from naming another process
@@ -224,9 +242,21 @@ struct MqNotify {
     owner: Arc<crate::task::pid::Pid>,
     /// The owner's exec generation when it registered
     exec_gen: u64,
-    /// SIGEV_SIGNAL's signal; None is SIGEV_NONE
-    sig: Option<Signal>,
-    sigev_value: u64,
+    kind: MqNotifyKind,
+}
+
+impl MqNotify {
+    /// Deliver `NOTIFY_REMOVED` when a `SIGEV_THREAD` registration is cancelled
+    /// or its owner closes the queue (Linux `remove_notification`).
+    /// Must be called outside `MqQueue.notify` spinlock.
+    fn deliver_removed(self) {
+        if let MqNotifyKind::Thread { sock, mut cookie } = self.kind {
+            if cookie.len() == NOTIFY_COOKIE_LEN {
+                cookie[NOTIFY_COOKIE_LEN - 1] = NOTIFY_REMOVED;
+            }
+            sock.send_notify_cookie(cookie);
+        }
+    }
 }
 
 /// Message queue
@@ -252,9 +282,13 @@ pub struct MqQueue {
 }
 
 impl Drop for MqQueue {
-    /// The queue is gone (unlinked, last file closed): its charges go
-    /// (Linux mqueue_evict_inode)
+    /// The queue is gone (unlinked, last file closed): tear down any stale
+    /// notification (Linux `mqueue_evict_inode` -> `remove_notification`)
+    /// and return its charges.
     fn drop(&mut self) {
+        if let Some(n) = self.notify.get_mut().take() {
+            n.deliver_removed();
+        }
         mq_uncharge(&self.charge.0, self.charge.1);
     }
 }
@@ -265,17 +299,16 @@ impl MqQueue {
     fn status(&self) -> alloc::string::String {
         let qsize = self.messages.lock().qsize;
         let (notify, signo, pid) = match self.notify.lock().as_ref() {
-            Some(n) => (
-                if n.sig.is_some() {
-                    SIGEV_SIGNAL
-                } else {
-                    SIGEV_NONE
-                },
-                n.sig.map_or(0, Signal::nr),
+            Some(n) => {
+                let (ntype, sig) = match &n.kind {
+                    MqNotifyKind::Signal { sig, .. } => (SIGEV_SIGNAL, sig.nr()),
+                    MqNotifyKind::None => (SIGEV_NONE, 0),
+                    MqNotifyKind::Thread { .. } => (SIGEV_THREAD, 0),
+                };
                 // In the reader's namespace (Linux mqueue_read_file:
                 // pid_vnr)
-                n.owner.vnr(),
-            ),
+                (ntype, sig, n.owner.vnr())
+            }
             None => (0, 0, 0),
         };
         alloc::format!(
@@ -461,11 +494,21 @@ impl MqQueue {
             // or exec'd (Linux __do_notify: pid_task and self_exec_id;
             // a released process has no task to send to); SIGEV_NONE
             // sends nothing
-            let live = n.owner.exec_gen() == n.exec_gen;
-            if let Some(sig) = n.sig.filter(|_| live) {
-                let info = mesgq_info(sig, n.sigev_value, &n.owner);
-                // To the registrant's struct pid, never its number
-                let _ = crate::signal::kill_pid_info(&n.owner, sig, info, |_, _| Ok(()));
+            match n.kind {
+                MqNotifyKind::None => {}
+                MqNotifyKind::Signal { sig, value } => {
+                    if n.owner.exec_gen() == n.exec_gen {
+                        let info = mesgq_info(sig, value, &n.owner);
+                        // To the registrant's struct pid, never its number
+                        let _ = crate::signal::kill_pid_info(&n.owner, sig, info, |_, _| Ok(()));
+                    }
+                }
+                MqNotifyKind::Thread { sock, mut cookie } => {
+                    if cookie.len() == NOTIFY_COOKIE_LEN {
+                        cookie[NOTIFY_COOKIE_LEN - 1] = NOTIFY_WOKENUP;
+                    }
+                    sock.send_notify_cookie(cookie);
+                }
             }
         }
     }
@@ -549,16 +592,24 @@ impl FileOps for MqFileOps {
     }
 
     /// The owner closing any descriptor of the queue drops its
-    /// registration (Linux mqueue_flush_file)
+    /// registration and notifies `NOTIFY_REMOVED` for `SIGEV_THREAD`
+    /// (Linux mqueue_flush_file)
     fn flush(&self, file: &File) {
         if let Some(mq) = mq_of(file) {
             let me = crate::task::percpu::current_pid();
-            let mut notify = mq.queue.notify.lock();
-            if notify
-                .as_ref()
-                .is_some_and(|n| u64::from(n.owner.nr()) == me)
-            {
-                *notify = None;
+            let removed = {
+                let mut notify = mq.queue.notify.lock();
+                if notify
+                    .as_ref()
+                    .is_some_and(|n| u64::from(n.owner.nr()) == me)
+                {
+                    notify.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(n) = removed {
+                n.deliver_removed();
             }
         }
     }
@@ -898,7 +949,7 @@ pub fn sys_mq_timedreceive(
 pub fn sys_mq_notify(mqdes: i32, sevp_ptr: UserPtr<SigEvent>) -> KernelResult<()> {
     // The sigevent is read and checked before the descriptor is looked
     // up (Linux sys_mq_notify, do_mq_notify)
-    let sev = if sevp_ptr.is_null() {
+    let kind = if sevp_ptr.is_null() {
         None
     } else {
         Some(notify_event(sevp_ptr.read()?)?)
@@ -908,28 +959,32 @@ pub fn sys_mq_notify(mqdes: i32, sevp_ptr: UserPtr<SigEvent>) -> KernelResult<()
 
     let current_pid = crate::task::percpu::current_pid();
 
-    let Some((sev, sig)) = sev else {
+    let Some(kind) = kind else {
         // Remove notification (only if we own it)
-        let mut notify = mq_ops.queue.notify.lock();
-        if notify
-            .as_ref()
-            .is_some_and(|n| u64::from(n.owner.nr()) == current_pid)
-        {
-            *notify = None;
+        let removed = {
+            let mut notify = mq_ops.queue.notify.lock();
+            if notify
+                .as_ref()
+                .is_some_and(|n| u64::from(n.owner.nr()) == current_pid)
+            {
+                notify.take()
+            } else {
+                None
+            }
+        };
+        if let Some(n) = removed {
+            n.deliver_removed();
         }
         return Ok(()); // Not an error to remove non-existent
     };
 
-    // Check if already registered by another process
+    // Check if already registered (Linux do_mq_notify: EBUSY if any owner exists)
     let owner = u32::try_from(current_pid)
         .ok()
         .and_then(|nr| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, nr))
         .ok_or(KernelError::NoProcess)?;
     let mut notify = mq_ops.queue.notify.lock();
-    if notify
-        .as_ref()
-        .is_some_and(|n| u64::from(n.owner.nr()) != current_pid)
-    {
+    if notify.is_some() {
         return Err(KernelError::Busy);
     }
 
@@ -937,25 +992,38 @@ pub fn sys_mq_notify(mqdes: i32, sevp_ptr: UserPtr<SigEvent>) -> KernelResult<()
     *notify = Some(MqNotify {
         exec_gen: owner.exec_gen(),
         owner,
-        sig,
-        sigev_value: sev.sigev_value,
+        kind,
     });
 
     Ok(())
 }
 
-/// mq_notify's sigevent and its signal, or EINVAL (Linux do_mq_notify):
-/// SIGEV_NONE, or SIGEV_SIGNAL with a signal (not 0, not past NSIG)
-fn notify_event(sev: SigEvent) -> KernelResult<(SigEvent, Option<Signal>)> {
+/// mq_notify's sigevent validation (Linux do_mq_notify):
+/// SIGEV_NONE, SIGEV_SIGNAL with valid signal 1.._NSIG, or SIGEV_THREAD with
+/// a 32-byte user cookie (`sigev_value`) and an `AF_NETLINK` fd (`sigev_signo`).
+fn notify_event(sev: SigEvent) -> KernelResult<MqNotifyKind> {
     match sev.sigev_notify {
-        SIGEV_NONE => Ok((sev, None)),
+        SIGEV_NONE => Ok(MqNotifyKind::None),
         SIGEV_SIGNAL => {
-            let sig = Signal::from_int(sev.sigev_signo);
-            Ok((sev, Some(sig.ok_or(KernelError::InvalidArgument)?)))
+            let sig = Signal::from_int(sev.sigev_signo).ok_or(KernelError::InvalidArgument)?;
+            Ok(MqNotifyKind::Signal {
+                sig,
+                value: sev.sigev_value,
+            })
         }
-        // Linux mqueue notify does not take SIGEV_THREAD_ID (only
-        // timers do); SIGEV_THREAD (a netlink notice) is not supported
-        SIGEV_THREAD_ID | SIGEV_THREAD => Err(KernelError::InvalidArgument),
+        SIGEV_THREAD => {
+            let mut cookie = Vec::new();
+            cookie
+                .try_reserve_exact(NOTIFY_COOKIE_LEN)
+                .map_err(|_| KernelError::OutOfMemory)?;
+            let mut raw = [0u8; NOTIFY_COOKIE_LEN];
+            copy_from_user(&mut raw, sev.sigev_value, NOTIFY_COOKIE_LEN)?;
+            cookie.extend_from_slice(&raw);
+            let sock = crate::net::netlink::getsockbyfd(sev.sigev_signo)?;
+            Ok(MqNotifyKind::Thread { sock, cookie })
+        }
+        // Linux mqueue notify does not take SIGEV_THREAD_ID (only timers do)
+        SIGEV_THREAD_ID => Err(KernelError::InvalidArgument),
         _ => Err(KernelError::InvalidArgument),
     }
 }

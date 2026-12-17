@@ -115,7 +115,7 @@ impl NlSock {
         Ok(OptOut::Int(i32::from(self.has_flag(f))))
     }
 
-    fn arc(&self) -> Arc<NlSock> {
+    pub(super) fn arc(&self) -> Arc<NlSock> {
         self.me.upgrade().expect("netlink socket alive")
     }
 }
