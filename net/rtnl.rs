@@ -99,8 +99,17 @@ pub fn dev_change_flags(
 /// Linux __dev_close + NETDEV_DOWN: the driver stops, the device's
 /// routes and ARP entries go, packet sockets on it get ENETDOWN
 fn close(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    let peer = dev.peer_dev();
     dev.close();
+    let _ = dev.take_carrier_down_pending();
     ifaddr::inetdev_down(rtnl, net, dev);
+    if let Some(peer) = peer
+        && !peer.carrier_ok()
+        && let Some(pnet) = peer.net()
+    {
+        let _ = peer.take_carrier_down_pending();
+        crate::net::inet::nexthop::nexthop_flush_dev(rtnl, &pnet, &peer, false);
+    }
     crate::net::packet::netdev_down(net, dev);
 }
 

@@ -239,6 +239,29 @@ impl FibEntry {
         self.nh_obj.as_ref().map(|n| n.id)
     }
 
+    /// Number of nexthops on this route (Linux `fib_info_num_path`).
+    pub fn nh_count(&self) -> usize {
+        if let Some(ref nh) = self.nh_obj {
+            return nh.nh_count();
+        }
+        self.nexthops.len()
+    }
+
+    /// Invoke `f` on every nexthop exception table of this route (Linux
+    /// `__ip_rt_update_pmtu` multipath fan-out).
+    pub fn for_each_nh_exceptions(
+        &self,
+        mut f: impl FnMut(&crate::net::inet::route::NhExceptions),
+    ) {
+        if let Some(ref nh) = self.nh_obj {
+            nh.for_each_exceptions(f);
+            return;
+        }
+        for nh in &self.nexthops {
+            f(&nh.exceptions);
+        }
+    }
+
     /// First live (or first) output device.
     pub fn first_dev(&self) -> Option<Arc<NetDevice>> {
         if let Some(ref nh) = self.nh_obj {
@@ -936,7 +959,10 @@ pub(crate) fn fib_check_nh_gw_for_dev(
     if res.rtype != RouteType::Unicast && res.rtype != RouteType::Local {
         return Err(KernelError::InvalidArgument);
     }
-    let dev = res.first_dev().ok_or(KernelError::InvalidArgument)?;
+    let dev = res
+        .select_nh(&key, net.hash_mix)
+        .map_err(|_| KernelError::InvalidArgument)?
+        .dev;
     if !dev.is_up() {
         return Err(KernelError::NetworkDown);
     }
@@ -1167,15 +1193,23 @@ struct DelScan {
     gone: bool,
 }
 
-/// Linux fib_del_ifaddr's scan of `dev`'s addresses (promote_secondaries
-/// off: no iprim); None if a secondary `ifa` has no primary
-fn del_ifaddr_scan(dev: &NetDevice, ifa: &InIfaddr) -> Option<DelScan> {
+/// Linux fib_del_ifaddr's scan of `dev`'s addresses; when promoting a
+/// secondary, `iprim` is the outgoing primary whose subnet is ignored so
+/// stale broadcast/local routes referencing it are removed. Returns `None`
+/// if a secondary `ifa` has no matching primary.
+fn del_ifaddr_scan(dev: &NetDevice, ifa: &InIfaddr, iprim: Option<&InIfaddr>) -> Option<DelScan> {
     let g = crate::sync::rcu::read_lock();
     let mask = ifa.mask();
     let brd = Ipv4Addr(ifa.address.0 | !mask.0);
     let any = Ipv4Addr(ifa.address.0 & mask.0);
     let prim: &InIfaddr = if ifa.is_secondary() {
-        ifa_byprefix(dev, &g, any, ifa.prefixlen)?
+        let p = ifa_byprefix(dev, &g, any, ifa.prefixlen)?;
+        if let Some(ip) = iprim
+            && !core::ptr::eq(ip, p)
+        {
+            return None;
+        }
+        p
     } else {
         ifa
     };
@@ -1185,6 +1219,13 @@ fn del_ifaddr_scan(dev: &NetDevice, ifa: &InIfaddr) -> Option<DelScan> {
         if core::ptr::eq(ifa1, ifa) {
             // Promotion, keep the IP
             gone = false;
+            continue;
+        }
+        // Ignore IFAs from the outgoing primary's subnet (Linux fib_del_ifaddr)
+        if let Some(ip) = iprim
+            && ifa1.prefixlen == ip.prefixlen
+            && ip.matches(ifa1.address)
+        {
             continue;
         }
         // Ignore an address using another primary IP (prefsrc)
@@ -1255,8 +1296,14 @@ fn del_ifaddr_scan(dev: &NetDevice, ifa: &InIfaddr) -> Option<DelScan> {
 /// fib_del_ifaddr): those another address of the device still implies
 /// stay; once the address is gone from the device, routes preferring
 /// it as source are flushed (fib_sync_down_addr) and announced
-pub fn fib_del_ifaddr(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, ifa: &InIfaddr) {
-    let Some(scan) = del_ifaddr_scan(dev, ifa) else {
+pub fn fib_del_ifaddr(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &NetDevice,
+    ifa: &InIfaddr,
+    iprim: Option<&InIfaddr>,
+) {
+    let Some(scan) = del_ifaddr_scan(dev, ifa, iprim) else {
         return;
     };
     let mask = ifa.mask();
@@ -1389,7 +1436,7 @@ pub fn fib_disable_ip(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, for
 /// An address left `dev` (Linux fib_inetaddr_event NETDEV_DOWN): its
 /// routes go, then every route through `dev` once it has no address
 pub fn fib_inetaddr_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, ifa: &InIfaddr) {
-    fib_del_ifaddr(rtnl, net, dev, ifa);
+    fib_del_ifaddr(rtnl, net, dev, ifa, None);
     if !dev.in_dev().has_addrs() {
         fib_disable_ip(rtnl, net, dev, true);
     }

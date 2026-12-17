@@ -1741,6 +1741,7 @@ impl TcpSock {
             let tx_opt = ipv4::TxOpt::of(ip_opt, daddr);
             let hop = ipv4::TxOpt::first_hop(&tx_opt, daddr);
             let mut k = self.sk.out_key(IPPROTO_TCP, a.sport, dport);
+            k.tos = self.inet.tos() & 0xfc;
             k.anysrc = self.inet.anysrc();
             let rt = route::output_key(&self.sk.net, hop, a.saddr, self.oif(), &k)
                 .inspect_err(|e| self.sk.net.mib.route_err(e))?;

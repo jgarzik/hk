@@ -127,6 +127,30 @@ impl Nexthop {
         self.kind().is_blackhole()
     }
 
+    /// Number of underlying paths (1 for single, `members.len()` for group).
+    pub fn nh_count(&self) -> usize {
+        match self.kind().as_ref() {
+            NhKind::Single(_) => 1,
+            NhKind::Group(g) => g.members.len(),
+        }
+    }
+
+    /// Invoke `f` on every underlying nexthop exception table (Linux
+    /// `__ip_rt_update_pmtu` multipath fan-out across nexthop groups).
+    pub fn for_each_exceptions(&self, mut f: impl FnMut(&NhExceptions)) {
+        let kind = self.kind();
+        match kind.as_ref() {
+            NhKind::Single(e) => f(&e.exceptions),
+            NhKind::Group(g) => {
+                for m in &g.members {
+                    if let NhKind::Single(e) = m.nh.kind().as_ref() {
+                        f(&e.exceptions);
+                    }
+                }
+            }
+        }
+    }
+
     /// Select a concrete nexthop for a flow hash (ECMP weighted selection for
     /// groups; direct return for single; `Err(InvalidArgument)` for blackhole;
     /// `Err(NetworkUnreachable)` if dead or no live path).
@@ -427,6 +451,9 @@ pub fn nexthop_add(
     };
 
     let new_kind = try_arc(build_nh_kind(net, cfg)?)?;
+    // Ensure the carrier-down work item is initialized in thread context so
+    // `netif_carrier_off` from IRQ context never allocates.
+    ensure_carrier_work();
 
     if let Some(existing) = net.nexthops.find(id) {
         if excl || !replace {
@@ -575,21 +602,23 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
 }
 
 /// Flush all nexthop objects bound to `dev` (Linux `nexthop_flush_dev` on
-/// `NETDEV_DOWN`, `NETDEV_UNREGISTER`, or carrier loss).
-pub fn nexthop_flush_dev(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
+/// `NETDEV_DOWN`, `NETDEV_CHANGE` carrier loss, or `NETDEV_UNREGISTER`).
+/// Blackhole nexthops are bound to `lo` and survive `NETDEV_DOWN` / carrier
+/// loss; they are flushed only when `unregister` is true (`NETDEV_UNREGISTER`).
+pub fn nexthop_flush_dev(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, unregister: bool) {
     let idx = dev.ifindex();
+    let matches_nh = |nh: &Nexthop| -> bool {
+        !nh.is_dead()
+            && matches!(
+                *nh.kind(),
+                NhKind::Single(ref e)
+                    if (unregister || !e.blackhole)
+                        && e.dev.as_ref().is_some_and(|d| d.ifindex() == idx)
+            )
+    };
     let count = {
         let g = crate::sync::rcu::read_lock();
-        net.nexthops
-            .iter(&g)
-            .filter(|nh| {
-                !nh.is_dead()
-                    && matches!(
-                        *nh.kind(),
-                        NhKind::Single(ref e) if e.dev.as_ref().is_some_and(|d| d.ifindex() == idx)
-                    )
-            })
-            .count()
+        net.nexthops.iter(&g).filter(|nh| matches_nh(nh)).count()
     };
     let mut doomed: Vec<Arc<Nexthop>> = Vec::new();
     if count > 0 && doomed.try_reserve_exact(count).is_ok() {
@@ -598,11 +627,7 @@ pub fn nexthop_flush_dev(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) 
             if doomed.len() >= doomed.capacity() {
                 break;
             }
-            if nh.is_dead() {
-                continue;
-            }
-            if let NhKind::Single(ref e) = *nh.kind()
-                && e.dev.as_ref().is_some_and(|d| d.ifindex() == idx)
+            if matches_nh(nh)
                 && let Some(a) = net.nexthops.find(nh.id)
             {
                 doomed.push(a);
@@ -611,5 +636,35 @@ pub fn nexthop_flush_dev(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) 
     }
     for nh in doomed {
         remove_nexthop(rtnl, net, &nh, NlInfo::default());
+    }
+}
+
+static CARRIER_WORK: spin::Once<Arc<crate::sync::IrqSpinlock<crate::task::workqueue::Work>>> =
+    spin::Once::new();
+
+fn ensure_carrier_work() {
+    let _ = CARRIER_WORK.call_once(|| {
+        crate::util::kalloc::arc_nofail(crate::sync::IrqSpinlock::new(
+            crate::task::workqueue::Work::new(carrier_down_work),
+        ))
+    });
+}
+
+/// Queue asynchronous RTNL nexthop flush after carrier loss (IRQ-safe, no
+/// allocation; Linux `linkwatch_fire_event` -> `nh_netdev_event NETDEV_CHANGE`).
+pub fn schedule_carrier_down_flush() {
+    if let Some(w) = CARRIER_WORK.get() {
+        crate::task::workqueue::SYSTEM_WQ.queue_work(Arc::clone(w));
+    }
+}
+
+fn carrier_down_work() {
+    let r = crate::net::rtnl::lock();
+    for net in crate::ns::net::all_net_ns() {
+        for dev in net.devices() {
+            if dev.take_carrier_down_pending() && !dev.carrier_ok() {
+                nexthop_flush_dev(&r, &net, &dev, false);
+            }
+        }
     }
 }

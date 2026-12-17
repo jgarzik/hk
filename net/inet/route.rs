@@ -647,9 +647,19 @@ pub fn update_pmtu(net: &NetNamespace, rt: &Rtable, mtu: u32) {
     } else {
         mtu
     };
+    let expires = crate::net::neigh::now_ms() + PMTU_EXPIRES;
+    let genid = fnhe_genid(net);
+    // Linux __ip_rt_update_pmtu: for multipath routes (inline or nexthop
+    // group), record the PMTU exception on every nexthop so flows hashing
+    // to any path observe the smaller MTU.
+    if let Some(fi) = &rt.fi
+        && fi.nh_count() > 1
+    {
+        fi.for_each_nh_exceptions(|ex| ex.update(rt.daddr, mtu, expires, genid));
+        return;
+    }
     if let Some(ex) = &rt.nh_exceptions {
-        let expires = crate::net::neigh::now_ms() + PMTU_EXPIRES;
-        ex.update(rt.daddr, mtu, expires, fnhe_genid(net));
+        ex.update(rt.daddr, mtu, expires, genid);
     }
 }
 

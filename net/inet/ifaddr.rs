@@ -543,6 +543,11 @@ pub fn inet_insert_ifa(
     hash_chain(&ifa).push_back(Arc::clone(&ifa));
     rtnetlink::notify_addr(net, dev, &ifa, rtnetlink::RTM_NEWADDR, nl);
     fib::fib_add_ifaddr(rtnl, net, dev, &ifa);
+    // Linux fib_inetaddr_event NETDEV_UP: recover multipath hops marked dead
+    // when the device lost its last address while staying UP.
+    if dev.is_up() {
+        fib::fib_sync_up(rtnl, net, dev);
+    }
     if let Some(delay) = ifa.next_event_ms(now_ms()) {
         schedule_lifetime_check(delay);
     }
@@ -652,7 +657,10 @@ fn inet_del_ifa_inner(
             .filter(|x| x.is_secondary() && x.same_subnet(ifa))
             .collect();
         for s in &secs {
-            fib::fib_inetaddr_down(rtnl, net, dev, s);
+            // Pass the outgoing primary (`iprim`) so del_ifaddr_scan ignores
+            // addresses in its subnet and removes stale broadcast/local routes
+            // referencing the old primary (Linux __inet_del_ifa).
+            fib::fib_del_ifaddr(rtnl, net, dev, s, Some(ifa));
         }
         inet_unlink_ifa(rtnl, net, dev, |x| core::ptr::eq(x, ifa), nl);
         if let Some(prom) = secs.first() {
@@ -660,6 +668,9 @@ fn inet_del_ifa_inner(
             rtnetlink::notify_addr(net, dev, prom, rtnetlink::RTM_NEWADDR, nl);
             for s in &secs {
                 fib::fib_add_ifaddr(rtnl, net, dev, s);
+            }
+            if dev.is_up() {
+                fib::fib_sync_up(rtnl, net, dev);
             }
         }
         return;
@@ -738,7 +749,7 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 /// Device went down (Linux fib_netdev_event NETDEV_DOWN): routes through
 /// it go, except host-scope (local) ones, and its ARP entries
 pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
-    crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev);
+    crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, false);
     fib::fib_disable_ip(rtnl, net, dev, false);
 }
 
@@ -751,7 +762,7 @@ pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice
     while let Some(ifa) = dev.in_dev().ifa_list.find(|_| true) {
         inet_del_ifa_inner(rtnl, net, dev, &ifa, NlInfo::default(), true);
     }
-    crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev);
+    crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, true);
     fib::fib_disable_ip(rtnl, net, dev, true);
 }
 

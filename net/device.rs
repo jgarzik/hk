@@ -143,6 +143,11 @@ pub trait NetDeviceOps: Send + Sync {
         None
     }
 
+    /// Return any paired virtual peer (e.g. `veth`) without detaching it.
+    fn peer_dev(&self) -> Option<Arc<NetDevice>> {
+        None
+    }
+
     /// Detach and return any paired virtual peer (e.g. `veth`), called once
     /// during unregistration under RTNL.
     fn detach_peer(&self) -> Option<Arc<NetDevice>> {
@@ -339,6 +344,8 @@ pub struct NetDevice {
 
     /// Physical link state (Linux carrier)
     carrier: AtomicBool,
+    /// Carrier-loss nexthop flush pending (cleared by RTNL carrier-down handler)
+    carrier_down_pending: AtomicBool,
 
     /// RFC 2863 operational state (Linux dev->operstate); updated by
     /// `rfc2863_policy` and `set_operstate`.
@@ -420,6 +427,7 @@ impl NetDevice {
             ip_ptr: InDevice::default(),
             net: RwLock::new(Weak::new()),
             carrier: AtomicBool::new(true),
+            carrier_down_pending: AtomicBool::new(false),
             operstate: AtomicU8::new(operstate::IF_OPER_UNKNOWN),
             link_mode: AtomicU8::new(linkmode::IF_LINK_MODE_DEFAULT),
             running: AtomicBool::new(false),
@@ -497,9 +505,19 @@ impl NetDevice {
         }
     }
 
+    /// Return any paired virtual peer link without detaching it.
+    pub(crate) fn peer_dev(&self) -> Option<Arc<NetDevice>> {
+        self.ops().and_then(|o| o.peer_dev())
+    }
+
     /// Detach any virtual peer link before unregistering (RTNL held).
     pub(crate) fn detach_peer(&self) -> Option<Arc<NetDevice>> {
         self.ops().and_then(|o| o.detach_peer())
+    }
+
+    /// Consume a pending carrier-down notification flag.
+    pub(crate) fn take_carrier_down_pending(&self) -> bool {
+        self.carrier_down_pending.swap(false, Ordering::AcqRel)
     }
 
     /// Link came up (Linux netif_carrier_on); callable from any thread
@@ -519,8 +537,10 @@ impl NetDevice {
     pub fn netif_carrier_off(&self) {
         if self.carrier.swap(false, Ordering::AcqRel) {
             self.carrier_changes.fetch_add(1, Ordering::Relaxed);
+            self.carrier_down_pending.store(true, Ordering::Release);
             self.rfc2863_policy();
             self.link_changed();
+            crate::net::inet::nexthop::schedule_carrier_down_flush();
         }
     }
 

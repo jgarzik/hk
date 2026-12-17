@@ -289,11 +289,13 @@ impl UdpSock {
         saddr: Ipv4Addr,
         oif: u32,
         dport: u16,
+        tos: u8,
     ) -> Result<route::Rtable, KernelError> {
         // Linux ip_route_connect / udp_sendmsg's flowi4_init_output
         let mut k = self
             .sk
             .out_key(IPPROTO_UDP as u8, self.inet.get().sport, dport);
+        k.tos = tos & 0xfc;
         k.anysrc = self.inet.anysrc();
         let rt = route::output_key(&self.sk.net, daddr, saddr, oif, &k)
             .inspect_err(|e| self.sk.net.mib.route_err(e))?;
@@ -769,7 +771,13 @@ impl ProtoOps for UdpSock {
         let _g = self.op.lock();
         self.autobind_locked()?;
         let cur = self.inet.get();
-        let rt = self.route(daddr, cur.saddr, self.sk.bound_dev_if(), dport)?;
+        let rt = self.route(
+            daddr,
+            cur.saddr,
+            self.sk.bound_dev_if(),
+            dport,
+            self.inet.tos(),
+        )?;
         // Linux __ip4_datagram_connect: addresses before the rehash
         let mut s = self.inet.addr.lock();
         s.daddr = rt.daddr;
@@ -920,7 +928,13 @@ impl ProtoOps for UdpSock {
         // Linux udp_sendmsg: a source route goes to its first hop
         let opt = c.opt(&self.inet, daddr);
         let hop = ipv4::TxOpt::first_hop(&opt, daddr);
-        let rt = self.route(hop, saddr, oif, dport)?;
+        let rt = self.route(
+            hop,
+            saddr,
+            oif,
+            dport,
+            c.tos.unwrap_or_else(|| self.inet.tos()),
+        )?;
         // Linux udp_sendmsg's do_confirm; then ip_make_skb or
         // ip_append_data send nothing for a probe
         if flags & MSG_CONFIRM != 0 && flags & MSG_PROBE != 0 {

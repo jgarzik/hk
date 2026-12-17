@@ -273,6 +273,42 @@ fn test_multipath(name: &'static [u8]) -> bool {
     t.ok(b"ecmp uses mp0", hits0 > 0, hits0 as i64);
     t.ok(b"ecmp uses mp1", hits1 > 0, hits1 as i64);
 
+    // Deleting mp0's last address while mp0 stays UP marks mp0's hop dead;
+    // re-adding the address while mp0 stays UP recovers the hop (Linux fib_sync_up).
+    t.eq(
+        b"del mp0 addr",
+        i64::from(addr(&mut nl, false, mp0, [10, 220, 0, 1], 24, 0)),
+        0,
+    );
+    for i in 1u8..=8 {
+        match getroute_flow(&mut nl, [198, 51, 100, i], 1500 + u16::from(i), 80) {
+            Ok((oif, _)) => {
+                t.eq(b"addr-del failover", oif as i64, mp1 as i64);
+            }
+            Err(e) => {
+                t.ok(b"addr-del lookup", false, e as i64);
+            }
+        }
+    }
+    t.eq(
+        b"re-add mp0 addr",
+        i64::from(addr(&mut nl, true, mp0, [10, 220, 0, 1], 24, NLM_F_CREATE)),
+        0,
+    );
+    let mut rec_hits0 = 0u32;
+    for i in 1u8..=40 {
+        if let Ok((oif, _)) = getroute_flow(
+            &mut nl,
+            [198, 51, 100, i],
+            1600 + u16::from(i),
+            80 + u16::from(i),
+        ) && oif == mp0
+        {
+            rec_hits0 += 1;
+        }
+    }
+    t.ok(b"addr-readd recovers mp0", rec_hits0 > 0, rec_hits0 as i64);
+
     // Take mp0 down -> 100% failover to mp1.
     t.eq(b"mp0 down", set_link_up(&mut nl, mp0, false), 0);
     for i in 1u8..=12 {
@@ -642,6 +678,16 @@ fn test_nexthop(name: &'static [u8]) -> bool {
         }
     }
 
+    // Taking lo down must NOT delete blackhole nexthop 30 (Linux nexthop_flush_dev
+    // skips reject_nh on NETDEV_DOWN; only NETDEV_UNREGISTER flushes it).
+    t.eq(b"lo down", set_link_up(&mut nl, 1, false), 0);
+    t.ok(
+        b"bh survives lo down",
+        get_nexthop_req(&mut nl, 30).is_ok(),
+        0,
+    );
+    t.eq(b"lo up again", set_link_up(&mut nl, 1, true), 0);
+
     // Bring nh1 down -> cascades to delete nh 20, empty group 100, and route 203.0.113.0/24.
     t.eq(b"nh1 down", set_link_up(&mut nl, nh1, false), 0);
     t.eq(
@@ -667,9 +713,382 @@ fn test_nexthop(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
+/// Encode an 8-byte `rtnexthop` with no gateway (link-scope multipath hop).
+fn encode_rtnh_dev(buf: &mut [u8], pos: usize, oif: u32) -> usize {
+    buf[pos..pos + 2].copy_from_slice(&8u16.to_ne_bytes());
+    buf[pos + 2] = 0;
+    buf[pos + 3] = 0;
+    buf[pos + 4..pos + 8].copy_from_slice(&(oif as i32).to_ne_bytes());
+    pos + 8
+}
+
+/// Create a veth pair (name_a, name_b), returning (idx_a, idx_b).
+fn create_veth_pair(nl: &mut Nl, name_a: &[u8], name_b: &[u8]) -> Option<(u32, u32)> {
+    const IFLA_INFO_DATA: u16 = 2;
+    const VETH_INFO_PEER: u16 = 1;
+    // Build VETH_INFO_PEER: 16-byte ifinfomsg + IFLA_IFNAME(name_b)
+    let mut peer_body = [0u8; 64];
+    let nla_name_len = 4 + name_b.len();
+    peer_body[16..18].copy_from_slice(&(nla_name_len as u16).to_ne_bytes());
+    peer_body[18..20].copy_from_slice(&IFLA_IFNAME.to_ne_bytes());
+    peer_body[20..20 + name_b.len()].copy_from_slice(name_b);
+    let peer_total = 16 + ((nla_name_len + 3) & !3);
+
+    // Build IFLA_INFO_DATA containing VETH_INFO_PEER
+    let mut info_data = [0u8; 80];
+    let vp_len = 4 + peer_total;
+    info_data[0..2].copy_from_slice(&(vp_len as u16).to_ne_bytes());
+    info_data[2..4].copy_from_slice(&VETH_INFO_PEER.to_ne_bytes());
+    info_data[4..4 + peer_total].copy_from_slice(&peer_body[..peer_total]);
+    let id_len = (vp_len + 3) & !3;
+
+    // Build IFLA_LINKINFO: IFLA_INFO_KIND("veth\0") + IFLA_INFO_DATA
+    let mut li = [0u8; 128];
+    let kind_len = 4 + 5;
+    li[0..2].copy_from_slice(&(kind_len as u16).to_ne_bytes());
+    li[2..4].copy_from_slice(&IFLA_INFO_KIND.to_ne_bytes());
+    li[4..9].copy_from_slice(b"veth\0");
+    let pos = (kind_len + 3) & !3;
+    let id_nla_len = 4 + id_len;
+    li[pos..pos + 2].copy_from_slice(&(id_nla_len as u16).to_ne_bytes());
+    li[pos + 2..pos + 4].copy_from_slice(&(IFLA_INFO_DATA | NLA_F_NESTED).to_ne_bytes());
+    li[pos + 4..pos + 4 + id_len].copy_from_slice(&info_data[..id_len]);
+    let li_len = pos + ((id_nla_len + 3) & !3);
+
+    let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, name_a)
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &li[..li_len]);
+    if nl.ack(&mut r) != 0 {
+        return None;
+    }
+    let get_idx = |nl: &mut Nl, nm: &[u8]| -> Option<u32> {
+        let mut g = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
+        g.attr(IFLA_IFNAME, nm);
+        let seq = nl.send(&mut g);
+        let buf = rxbuf();
+        let n = nl.recv(buf, 0);
+        let mut idx = 0u32;
+        if n > 0 {
+            each_msg(&buf[..n as usize], &mut |m| {
+                if m.seq == seq && m.ty == RTM_NEWLINK && m.body.len() >= 16 {
+                    idx = u32::from_ne_bytes([m.body[4], m.body[5], m.body[6], m.body[7]]);
+                }
+            });
+        }
+        (idx != 0).then_some(idx)
+    };
+    Some((get_idx(nl, name_a)?, get_idx(nl, name_b)?))
+}
+
+fn csum16(b: &[u8]) -> u16 {
+    let mut s: u32 = 0;
+    let mut i = 0;
+    while i + 1 < b.len() {
+        s += u32::from(u16::from_be_bytes([b[i], b[i + 1]]));
+        i += 2;
+    }
+    if i < b.len() {
+        s += u32::from(b[i]) << 8;
+    }
+    while s >> 16 != 0 {
+        s = (s & 0xffff) + (s >> 16);
+    }
+    !(s as u16)
+}
+
+/// Edge-case routing/multipath/nexthop tests:
+/// - #8: route with explicit RTA_OIF via multipath link-scope gateway selects matching dev
+/// - #6: TCP/UDP connect routes with socket IP_TOS (matching TOS FIB rule)
+/// - #7: ICMP Frag-Needed PMTU exception recorded on all multipath hops
+/// - #15: veth peer carrier loss flushes nexthop object bound to the peer
+fn test_routing_edges(name: &'static [u8]) -> bool {
+    use hk_syscall::{
+        SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, sys_bind, sys_close, sys_connect,
+        sys_getsockname, sys_getsockopt, sys_sendto, sys_setsockopt, sys_socket,
+    };
+    const SOL_IP: i32 = 0;
+    const IP_TOS: i32 = 1;
+    const IP_MTU: i32 = 14;
+    const IPPROTO_ICMP: i32 = 1;
+    const RTM_NEWRULE: u16 = 32;
+    const FRA_TABLE: u16 = 15;
+    const FR_ACT_TO_TBL: u8 = 1;
+    const RT_SCOPE_LINK: u8 = 253;
+
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+    t.eq(b"lo up", set_link_up(&mut nl, 1, true), 0);
+    let Some(d0) = create_dummy(&mut nl, b"ed0\0") else {
+        t.ok(b"ed0", false, 0);
+        return false;
+    };
+    let Some(d1) = create_dummy(&mut nl, b"ed1\0") else {
+        t.ok(b"ed1", false, 0);
+        return false;
+    };
+    t.eq(b"d0 up", set_link_up(&mut nl, d0, true), 0);
+    t.eq(b"d1 up", set_link_up(&mut nl, d1, true), 0);
+    t.eq(
+        b"d0 addr",
+        i64::from(addr(&mut nl, true, d0, [10, 224, 0, 1], 24, NLM_F_CREATE)),
+        0,
+    );
+    t.eq(
+        b"d1 addr",
+        i64::from(addr(&mut nl, true, d1, [10, 225, 0, 1], 24, NLM_F_CREATE)),
+        0,
+    );
+
+    // #8: multipath link-scope route 10.9.0.0/24 dev d0 + dev d1, then
+    // add 192.0.2.0/24 via 10.9.0.5 dev d1 -> must install on d1 (not d0).
+    let mut mp_link = [0u8; 16];
+    let n = encode_rtnh_dev(&mut mp_link, 0, d0);
+    let n = encode_rtnh_dev(&mut mp_link, n, d1);
+    let rt_link = [
+        AF_INET,
+        24,
+        0,
+        0,
+        254,
+        RTPROT_BOOT,
+        RT_SCOPE_LINK,
+        RTN_UNICAST,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut r_link = Req::new(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &rt_link);
+    r_link
+        .attr(RTA_DST, &[10, 9, 0, 0])
+        .attr(RTA_MULTIPATH, &mp_link[..n]);
+    t.eq(b"add mp link", i64::from(nl.ack(&mut r_link)), 0);
+
+    let rt_uni = [
+        AF_INET,
+        24,
+        0,
+        0,
+        254,
+        RTPROT_BOOT,
+        RT_SCOPE_UNIVERSE,
+        RTN_UNICAST,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut r_via = Req::new(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &rt_uni);
+    r_via
+        .attr(RTA_DST, &[192, 0, 2, 0])
+        .attr(RTA_GATEWAY, &[10, 9, 0, 5])
+        .u32(RTA_OIF, d1);
+    t.eq(b"add via d1", i64::from(nl.ack(&mut r_via)), 0);
+    match getroute_flow(&mut nl, [192, 0, 2, 1], 1000, 80) {
+        Ok((oif, _)) => {
+            t.eq(b"explicit oif d1", i64::from(oif), i64::from(d1));
+        }
+        Err(e) => {
+            t.ok(b"explicit oif lookup", false, i64::from(e));
+        }
+    }
+
+    // #6: ip rule add tos 0x10 table 100 -> TCP and UDP connect with IP_TOS=0x10
+    // must pick source address from d1 (table 100), not d0 (table main).
+    let mut r_main = Req::new(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &rt_uni);
+    r_main.attr(RTA_DST, &[198, 18, 0, 0]).u32(RTA_OIF, d0);
+    t.eq(b"route main d0", i64::from(nl.ack(&mut r_main)), 0);
+
+    let mut rt_t100 = rt_uni;
+    rt_t100[4] = 100;
+    let mut r_t100 = Req::new(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &rt_t100);
+    r_t100.attr(RTA_DST, &[198, 18, 0, 0]).u32(RTA_OIF, d1);
+    t.eq(b"route t100 d1", i64::from(nl.ack(&mut r_t100)), 0);
+
+    // fib_rule_hdr: family=AF_INET, dst_len=0, src_len=0, tos=0x10, table=100, res1, res2, action=1
+    let rule = [AF_INET, 0, 0, 0x10, 100, 0, 0, FR_ACT_TO_TBL, 0, 0, 0, 0];
+    let mut r_rule = Req::new(RTM_NEWRULE, NLM_F_CREATE | NLM_F_EXCL, &rule);
+    r_rule.u32(FRA_TABLE, 100);
+    t.eq(b"rule tos 0x10", i64::from(nl.ack(&mut r_rule)), 0);
+
+    let mk_sa = |ip: [u8; 4], port: u16| -> [u8; 16] {
+        let mut sa = [0u8; 16];
+        sa[0..2].copy_from_slice(&u16::from(AF_INET).to_ne_bytes());
+        sa[2..4].copy_from_slice(&port.to_be_bytes());
+        sa[4..8].copy_from_slice(&ip);
+        sa
+    };
+    let tos_val: i32 = 0x10;
+    let dst_tos = mk_sa([198, 18, 0, 9], 9999);
+    let u = sys_socket(i32::from(AF_INET), SOCK_DGRAM, 0) as i32;
+    t.eq(
+        b"udp setsockopt tos",
+        sys_setsockopt(u, SOL_IP, IP_TOS, &tos_val as *const i32 as *const u8, 4),
+        0,
+    );
+    t.eq(b"udp connect tos", sys_connect(u, dst_tos.as_ptr(), 16), 0);
+    let mut got_sa = [0u8; 16];
+    let mut got_len = 16u32;
+    let _ = sys_getsockname(u, got_sa.as_mut_ptr(), &mut got_len);
+    t.ok(
+        b"udp tos src d1",
+        got_sa[4..8] == [10, 225, 0, 1],
+        i64::from(got_sa[5]),
+    );
+    let _ = sys_close(u as u64);
+
+    let tc = sys_socket(i32::from(AF_INET), SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
+    t.eq(
+        b"tcp setsockopt tos",
+        sys_setsockopt(tc, SOL_IP, IP_TOS, &tos_val as *const i32 as *const u8, 4),
+        0,
+    );
+    let cr = sys_connect(tc, dst_tos.as_ptr(), 16);
+    t.ok(b"tcp connect inprog", cr == 0 || cr == -115, cr);
+    got_len = 16;
+    let _ = sys_getsockname(tc, got_sa.as_mut_ptr(), &mut got_len);
+    t.ok(
+        b"tcp tos src d1",
+        got_sa[4..8] == [10, 225, 0, 1],
+        i64::from(got_sa[5]),
+    );
+    let _ = sys_close(tc as u64);
+
+    // #7: ICMP Frag-Needed PMTU on multipath route must apply to EVERY nexthop.
+    let mut mp_pmtu = [0u8; 32];
+    let n = encode_rtnh_gw(&mut mp_pmtu, 0, d0, [10, 224, 0, 254], 0);
+    let n = encode_rtnh_gw(&mut mp_pmtu, n, d1, [10, 225, 0, 254], 0);
+    let mut r_pmtu = Req::new(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &rt_uni);
+    r_pmtu
+        .attr(RTA_DST, &[198, 19, 0, 0])
+        .attr(RTA_MULTIPATH, &mp_pmtu[..n]);
+    t.eq(b"add mp pmtu", i64::from(nl.ack(&mut r_pmtu)), 0);
+
+    let dst_pmtu = [198, 19, 0, 5];
+    let me_ip = [10, 224, 0, 1];
+    let u0 = sys_socket(i32::from(AF_INET), SOCK_DGRAM, 0) as i32;
+    let bsa = mk_sa(me_ip, 0);
+    let dsa = mk_sa(dst_pmtu, 4000);
+    t.eq(b"pmtu bind", sys_bind(u0, bsa.as_ptr(), 16), 0);
+    t.eq(b"pmtu conn", sys_connect(u0, dsa.as_ptr(), 16), 0);
+    let mut bname = [0u8; 16];
+    let mut blen = 16u32;
+    let _ = sys_getsockname(u0, bname.as_mut_ptr(), &mut blen);
+    let sport0 = u16::from_be_bytes([bname[2], bname[3]]);
+
+    // Inject ICMP Dest Unreach / Frag Needed (MTU=1280) for (me_ip:sport0 -> dst_pmtu:4000).
+    let mut icmp = [0u8; 36];
+    icmp[0] = 3; // DEST_UNREACH
+    icmp[1] = 4; // FRAG_NEEDED
+    icmp[6..8].copy_from_slice(&1280u16.to_be_bytes());
+    // Inner IPv4 header (20 bytes at offset 8)
+    icmp[8] = 0x45;
+    icmp[10..12].copy_from_slice(&28u16.to_be_bytes());
+    icmp[16] = 64;
+    icmp[17] = 17; // UDP
+    icmp[20..24].copy_from_slice(&me_ip);
+    icmp[24..28].copy_from_slice(&dst_pmtu);
+    let ip_cs = csum16(&icmp[8..28]);
+    icmp[18..20].copy_from_slice(&ip_cs.to_be_bytes());
+    // Inner UDP header (8 bytes at offset 28)
+    icmp[28..30].copy_from_slice(&sport0.to_be_bytes());
+    icmp[30..32].copy_from_slice(&4000u16.to_be_bytes());
+    icmp[32..34].copy_from_slice(&8u16.to_be_bytes());
+    let ic_cs = csum16(&icmp);
+    icmp[2..4].copy_from_slice(&ic_cs.to_be_bytes());
+
+    let raw = sys_socket(i32::from(AF_INET), SOCK_RAW, IPPROTO_ICMP) as i32;
+    let me_sa = mk_sa(me_ip, 0);
+    t.eq(
+        b"inject frag_needed",
+        sys_sendto(raw, icmp.as_ptr(), icmp.len(), 0, me_sa.as_ptr(), 16),
+        icmp.len() as i64,
+    );
+    let _ = sys_close(raw as u64);
+
+    // Wait for PMTU to take effect on u0, then verify 20 distinct flows (spanning
+    // both multipath hops) ALL observe MTU == 1280.
+    let get_mtu = |fd: i32| -> i32 {
+        let mut v = 0i32;
+        let mut l = 4u32;
+        let _ = sys_getsockopt(fd, SOL_IP, IP_MTU, &mut v as *mut i32 as *mut u8, &mut l);
+        v
+    };
+    let mut learned = 0;
+    for _ in 0..40 {
+        learned = get_mtu(u0);
+        if learned == 1280 {
+            break;
+        }
+        msleep(20);
+    }
+    t.eq(b"pmtu u0 1280", i64::from(learned), 1280);
+    let _ = sys_close(u0 as u64);
+
+    let mut all_1280 = true;
+    for (idx_s, src) in [[0, 0, 0, 0], [10, 224, 0, 1], [10, 225, 0, 1]]
+        .iter()
+        .enumerate()
+    {
+        for p in 0u16..8 {
+            let ux = sys_socket(i32::from(AF_INET), SOCK_DGRAM, 0) as i32;
+            if *src != [0, 0, 0, 0] {
+                let ssa = mk_sa(*src, 0);
+                let _ = sys_bind(ux, ssa.as_ptr(), 16);
+            }
+            let dx = mk_sa(dst_pmtu, 4001 + (idx_s as u16) * 10 + p);
+            if sys_connect(ux, dx.as_ptr(), 16) == 0 && get_mtu(ux) != 1280 {
+                all_1280 = false;
+            }
+            let _ = sys_close(ux as u64);
+        }
+    }
+    t.ok(b"pmtu all mp hops 1280", all_1280, 0);
+
+    // #15: veth peer carrier loss flushes nexthop object bound to the peer.
+    if let Some((va, vb)) = create_veth_pair(&mut nl, b"vnh0\0", b"vnh1\0") {
+        t.eq(b"va up", set_link_up(&mut nl, va, true), 0);
+        t.eq(b"vb up", set_link_up(&mut nl, vb, true), 0);
+        t.eq(
+            b"va addr",
+            i64::from(addr(&mut nl, true, va, [10, 228, 0, 1], 24, NLM_F_CREATE)),
+            0,
+        );
+        let mut r40 = Req::new(
+            RTM_NEWNEXTHOP,
+            NLM_F_CREATE | NLM_F_EXCL,
+            &nhmsg(AF_INET, RTPROT_BOOT, 0),
+        );
+        r40.u32(NHA_ID, 40)
+            .u32(NHA_OIF, va)
+            .attr(NHA_GATEWAY, &[10, 228, 0, 254]);
+        t.eq(b"add nh 40", i64::from(nl.ack(&mut r40)), 0);
+
+        // Bring vb down -> va stays administratively UP, loses carrier -> nh 40 flushed.
+        t.eq(b"vb down", set_link_up(&mut nl, vb, false), 0);
+        let mut flushed = false;
+        for _ in 0..40 {
+            if get_nexthop_req(&mut nl, 40).err() == Some(ENOENT as i32) {
+                flushed = true;
+                break;
+            }
+            msleep(20);
+        }
+        t.ok(b"carrier loss flushes nh40", flushed, 0);
+    } else {
+        t.ok(b"create veth pair", false, 0);
+    }
+
+    !t.failed()
+}
+
 pub fn run_tests() {
     crate::helpers::println(b"=== Multipath & Nexthop Object Tests ===");
     crate::net::vdev::ensure_vdev_modules();
     in_netns(b"RTNL_MULTIPATH", test_multipath);
     in_netns(b"RTNL_NEXTHOP", test_nexthop);
+    in_netns(b"RTNL_ROUTING_EDGES", test_routing_edges);
 }

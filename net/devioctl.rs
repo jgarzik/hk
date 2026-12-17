@@ -426,6 +426,7 @@ impl Ctx<'_> {
                 let mut n = o.dup();
                 n.broadcast = Ipv4Addr(0);
                 n.scope = RT_SCOPE_UNIVERSE;
+                n.set_lifetime(ifaddr::INFINITY_LIFE_TIME, ifaddr::INFINITY_LIFE_TIME);
                 n
             }
             None => InIfaddr::new(sin, plen, label),

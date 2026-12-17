@@ -10,7 +10,7 @@
 //!   promotes the first secondary (clearing `IFA_F_SECONDARY` and updating
 //!   the subnet route's `RTA_PREFSRC`).
 
-use hk_syscall::{O_WRONLY, sys_close, sys_open, sys_write};
+use hk_syscall::{O_WRONLY, SOCK_DGRAM, sys_close, sys_ioctl, sys_open, sys_socket, sys_write};
 
 use crate::harness::T;
 use crate::net::nl::*;
@@ -23,8 +23,12 @@ const NLA_F_NESTED: u16 = 1 << 15;
 const NLM_F_REPLACE: u16 = 0x100;
 const IFF_UP: u32 = 1 << 0;
 
+const IFA_BROADCAST: u16 = 4;
 const IFA_CACHEINFO: u16 = 6;
 const IFA_FLAGS: u16 = 8;
+const SIOCSIFADDR: u64 = 0x8916;
+const RT_TABLE_LOCAL: u8 = 255;
+const RTN_BROADCAST: u8 = 3;
 
 const IFA_F_SECONDARY: u32 = 0x01;
 const IFA_F_DEPRECATED: u32 = 0x20;
@@ -296,6 +300,49 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
     t.ok(b"temp deprecated", saw_dep, 0);
     t.ok(b"temp expired", expired, 0);
 
+    // SIOCSIFADDR replacing a temporary address resets its lifetime to infinite
+    // (Linux devinet_ioctl: new address must not inherit old DHCP lease).
+    let ip_lease = [10, 203, 2, 1];
+    let ip_static = [10, 203, 2, 5];
+    t.eq(
+        b"add lease",
+        add_addr_lft(&mut nl, idx, ip_lease, 24, NLM_F_CREATE, 10, 20),
+        0,
+    );
+    let ioc = sys_socket(i32::from(AF_INET), SOCK_DGRAM, 0) as i32;
+    t.ok(b"ioctl sock", ioc >= 0, i64::from(ioc));
+    if ioc >= 0 {
+        let mut ifr = [0u8; 40];
+        ifr[0..5].copy_from_slice(b"life0");
+        ifr[16..18].copy_from_slice(&(u16::from(AF_INET)).to_ne_bytes());
+        ifr[20..24].copy_from_slice(&ip_static);
+        t.eq(
+            b"siocsifaddr",
+            sys_ioctl(ioc, SIOCSIFADDR, ifr.as_mut_ptr() as u64),
+            0,
+        );
+        let _ = sys_close(ioc as u64);
+    }
+    if let Some(e) = find_addr(&mut nl, idx, ip_static) {
+        t.ok(
+            b"siocsifaddr perm",
+            (e.flags & IFA_F_PERMANENT) != 0,
+            e.flags as i64,
+        );
+        t.eq(
+            b"siocsifaddr pref inf",
+            e.pref as i64,
+            INFINITY_LIFE_TIME as i64,
+        );
+        t.eq(
+            b"siocsifaddr valid inf",
+            e.valid as i64,
+            INFINITY_LIFE_TIME as i64,
+        );
+    } else {
+        t.ok(b"siocsifaddr found", false, 0);
+    }
+
     !t.failed()
 }
 
@@ -371,19 +418,31 @@ fn test_promote(name: &'static [u8]) -> bool {
         ),
         0,
     );
+    // Add addresses with explicit broadcast so broadcast route promotion is tested too.
+    let add_with_brd = |nl: &mut Nl, ip: [u8; 4], brd: [u8; 4]| -> i64 {
+        let mut ifa = [0u8; 8];
+        ifa[0] = AF_INET;
+        ifa[1] = 24;
+        ifa[4..8].copy_from_slice(&idx.to_ne_bytes());
+        let mut r = Req::new(RTM_NEWADDR, NLM_F_CREATE, &ifa);
+        r.attr(IFA_LOCAL, &ip)
+            .attr(IFA_ADDRESS, &ip)
+            .attr(IFA_BROADCAST, &brd);
+        i64::from(nl.ack(&mut r))
+    };
     t.eq(
         b"add p1",
-        i64::from(addr(&mut nl, true, idx, [10, 204, 1, 1], 24, NLM_F_CREATE)),
+        add_with_brd(&mut nl, [10, 204, 1, 1], [10, 204, 1, 255]),
         0,
     );
     t.eq(
         b"add s1a",
-        i64::from(addr(&mut nl, true, idx, [10, 204, 1, 2], 24, NLM_F_CREATE)),
+        add_with_brd(&mut nl, [10, 204, 1, 2], [10, 204, 1, 255]),
         0,
     );
     t.eq(
         b"add s1b",
-        i64::from(addr(&mut nl, true, idx, [10, 204, 1, 3], 24, NLM_F_CREATE)),
+        add_with_brd(&mut nl, [10, 204, 1, 3], [10, 204, 1, 255]),
         0,
     );
 
@@ -398,6 +457,33 @@ fn test_promote(name: &'static [u8]) -> bool {
         find_addr(&mut nl, idx, [10, 204, 1, 1]).is_none(),
         0,
     );
+    // Stale broadcast route `10.204.1.255 src 10.204.1.1` must be removed and
+    // replaced by `10.204.1.255 src 10.204.1.2` (Linux fib_del_ifaddr with iprim).
+    let mut brd_dump = Req::new(
+        RTM_GETROUTE,
+        NLM_F_DUMP,
+        &[AF_INET, 0, 0, 0, RT_TABLE_LOCAL, 0, 0, 0, 0, 0, 0, 0],
+    );
+    let mut saw_stale_brd = false;
+    let mut saw_new_brd = false;
+    nl.dump(&mut brd_dump, &mut |m| {
+        if m.ty != RTM_NEWROUTE || m.body.len() < 12 {
+            return;
+        }
+        if m.body[7] != RTN_BROADCAST {
+            return;
+        }
+        if m.attr_ip(12, RTA_DST) != Some([10, 204, 1, 255]) {
+            return;
+        }
+        match m.attr_ip(12, RTA_PREFSRC) {
+            Some([10, 204, 1, 1]) => saw_stale_brd = true,
+            Some([10, 204, 1, 2]) => saw_new_brd = true,
+            _ => {}
+        }
+    });
+    t.ok(b"no stale brd src p1", !saw_stale_brd, 0);
+    t.ok(b"brd src promoted s1a", saw_new_brd, 0);
     if let Some(e) = find_addr(&mut nl, idx, [10, 204, 1, 2]) {
         t.ok(
             b"s1a promoted",
