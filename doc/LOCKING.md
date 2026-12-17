@@ -4965,12 +4965,16 @@ their per-console sequence cursors (`ConsoleEntry.seq`), then writes each
 with `CONSOLE_REGISTRY` dropped; the tty console's write waits until the
 transmitter is empty before it returns (Linux `serial8250_console_write`,
 `pl011_console_write`), so nothing else needs to flush a console: the idle
-loop never touches one. `console::register_console()` and
-`console::unregister_console()` likewise run under `OUTPUT_LOCK` (via
-`printk::with_output_lock`), taking `PRINTK` and `CONSOLE_REGISTRY` briefly
-and dropping both before replaying missed ring-buffer chunks (`CON_PRINTBUFFER`)
-or flushing on unregister, then calling `tty::console_active_changed()` after
-`OUTPUT_LOCK` is released.
+loop never touches one. `console::register_console()` and `console::unregister_console()` likewise run
+under `OUTPUT_LOCK` (via `printk::with_output_lock`), taking `PRINTK` and
+`CONSOLE_REGISTRY` briefly and dropping both before console I/O. For
+`CON_PRINTBUFFER` replay, `register_console()` marks the entry `replaying`
+under `OUTPUT_LOCK` (so concurrent live `console_write_at()` skips it and does
+not interleave or overwrite its cursor), releases `OUTPUT_LOCK`, and then
+replays one line/chunk (up to 128 bytes) per `OUTPUT_LOCK` acquisition,
+re-enabling IRQs and calling `cond_resched()` (when in schedulable context)
+between chunks until caught up atomically under `OUTPUT_LOCK`; `tty::console_active_changed()`
+runs after `OUTPUT_LOCK` is released.
 
 A console whose output a thread sends (the USB serial console, 3.10)
 only queues it in its write: printk runs in any context, run-queue

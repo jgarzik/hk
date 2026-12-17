@@ -69,6 +69,13 @@ struct ConsoleEntry {
     flags: ConsoleFlags,
     /// Per-console byte sequence cursor in `printk`'s ring buffer (Linux `con->seq`)
     seq: u64,
+    /// True while `register_console` is replaying `CON_PRINTBUFFER` in chunks.
+    /// Live `console_write_at` skips replaying entries so live writes never
+    /// interleave with or overwrite the replay cursor.
+    replaying: bool,
+    /// Monotonic registration generation to distinguish re-registrations of
+    /// the same console name during chunked replay.
+    generation: u64,
 }
 
 impl ConsoleEntry {
@@ -77,6 +84,8 @@ impl ConsoleEntry {
             console: None,
             flags: ConsoleFlags::empty(),
             seq: 0,
+            replaying: false,
+            generation: 0,
         }
     }
 }
@@ -85,7 +94,9 @@ impl ConsoleEntry {
 struct RegisterOutcome {
     registered: bool,
     became_primary: bool,
+    #[cfg(test)]
     replay_from: Option<u64>,
+    replay_gen: Option<u64>,
     boot_to_unregister: [Option<&'static str>; MAX_CONSOLES],
 }
 
@@ -94,7 +105,9 @@ impl RegisterOutcome {
         Self {
             registered: false,
             became_primary: false,
+            #[cfg(test)]
             replay_from: None,
+            replay_gen: None,
             boot_to_unregister: [None; MAX_CONSOLES],
         }
     }
@@ -108,6 +121,8 @@ pub struct ConsoleRegistry {
     count: usize,
     /// A console was ever registered (early pre-console phase is over)
     registered: bool,
+    /// Next registration generation id
+    next_gen: u64,
 }
 
 impl ConsoleRegistry {
@@ -117,6 +132,7 @@ impl ConsoleRegistry {
             consoles: [ConsoleEntry::empty(); MAX_CONSOLES],
             count: 0,
             registered: false,
+            next_gen: 1,
         }
     }
 
@@ -203,7 +219,7 @@ impl ConsoleRegistry {
         }
 
         let init_seq = if flags.contains(ConsoleFlags::PRINTBUFFER) {
-            // Start at 0 so the first `read_ring_from` detects ring overflow
+            // Start at 0 so the first `read_ring_line_from` detects ring overflow
             // (`0 < oldest_seq`) and emits the overflow notice before clamping
             // to `oldest_seq`.
             0
@@ -211,10 +227,16 @@ impl ConsoleRegistry {
             next_seq
         };
 
+        let will_replay = flags.contains(ConsoleFlags::PRINTBUFFER) && init_seq < next_seq;
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+
         let entry = ConsoleEntry {
             console: Some(console),
             flags,
             seq: init_seq,
+            replaying: will_replay,
+            generation,
         };
 
         if self.count == 0 {
@@ -253,22 +275,44 @@ impl ConsoleRegistry {
         RegisterOutcome {
             registered: true,
             became_primary,
-            replay_from: (flags.contains(ConsoleFlags::PRINTBUFFER) && init_seq < next_seq)
-                .then_some(init_seq),
+            #[cfg(test)]
+            replay_from: will_replay.then_some(init_seq),
+            replay_gen: will_replay.then_some(generation),
             boot_to_unregister,
         }
     }
 
-    /// Update a registered console's sequence cursor
-    fn set_seq(&mut self, name: &str, seq: u64) {
+    /// Return the current replay sequence cursor if `(name, generation)` is
+    /// still registered and actively replaying.
+    fn replay_cursor(&self, name: &str, generation: u64) -> Option<u64> {
+        for entry in &self.consoles[..self.count] {
+            if entry.generation == generation
+                && entry.replaying
+                && let Some(c) = entry.console
+                && c.name() == name
+            {
+                return Some(entry.seq);
+            }
+        }
+        None
+    }
+
+    /// Advance a replaying console's sequence cursor (and clear `replaying`
+    /// once caught up). Returns true if `(name, generation)` is still registered.
+    fn advance_replay(&mut self, name: &str, generation: u64, seq: u64, done: bool) -> bool {
         for entry in &mut self.consoles[..self.count] {
-            if let Some(c) = entry.console
+            if entry.generation == generation
+                && let Some(c) = entry.console
                 && c.name() == name
             {
                 entry.seq = seq;
-                break;
+                if done {
+                    entry.replaying = false;
+                }
+                return true;
             }
         }
+        false
     }
 
     /// Find a console by name
@@ -354,14 +398,21 @@ impl ConsoleRegistry {
         snapshot
     }
 
-    /// Snapshot enabled consoles and advance each one's `seq` to `next_seq`
+    /// Snapshot enabled consoles and advance each one's `seq` to `next_seq`.
+    /// Consoles actively replaying `CON_PRINTBUFFER` are skipped during normal
+    /// output so live writes do not interleave with or overwrite their replay
+    /// cursor (during an oops, `include_replaying` is true so panic output is
+    /// still delivered immediately).
     fn snapshot_and_advance(
         &mut self,
         next_seq: u64,
+        include_replaying: bool,
     ) -> [Option<&'static dyn ConsoleDriver>; MAX_CONSOLES] {
         let mut snapshot = [None; MAX_CONSOLES];
         for (i, entry) in self.consoles.iter_mut().take(self.count).enumerate() {
-            if entry.flags.contains(ConsoleFlags::ENABLED) {
+            if entry.flags.contains(ConsoleFlags::ENABLED)
+                && (!entry.replaying || include_replaying)
+            {
                 entry.seq = next_seq;
                 snapshot[i] = entry.console;
             }
@@ -373,11 +424,89 @@ impl ConsoleRegistry {
 /// Global console registry
 static CONSOLE_REGISTRY: IrqSpinlock<ConsoleRegistry> = IrqSpinlock::new(ConsoleRegistry::new());
 
+/// Maximum bytes replayed per `OUTPUT_LOCK` hold (at most one line)
+const REPLAY_CHUNK_BYTES: usize = 128;
+
+/// Replay missed `printk` ring bytes to `console` one line/chunk at a time,
+/// releasing `OUTPUT_LOCK` (and re-enabling IRQs) between chunks so slow
+/// consoles (e.g. 115200 baud UART, WC framebuffer scroll) cannot starve timer
+/// ticks, IPIs, or other CPUs' `printk` calls.
+fn replay_console(console: &'static dyn ConsoleDriver, replay_gen: u64) {
+    enum Step {
+        More(usize),
+        Done,
+    }
+
+    let mut replayed_bytes = 0usize;
+    let mut chunk = [0u8; REPLAY_CHUNK_BYTES];
+
+    loop {
+        let step = crate::printk::with_output_lock(|| {
+            let Some(mut seq) = CONSOLE_REGISTRY
+                .lock()
+                .replay_cursor(console.name(), replay_gen)
+            else {
+                return Step::Done;
+            };
+
+            if replayed_bytes >= crate::printk::REPLAY_MAX_BYTES {
+                let cur = crate::printk::next_seq();
+                console.write(b"\n*** printk replay throttled - some messages skipped ***\n");
+                CONSOLE_REGISTRY
+                    .lock()
+                    .advance_replay(console.name(), replay_gen, cur, true);
+                return Step::Done;
+            }
+
+            let (n, dropped) = crate::printk::read_ring_line_from(&mut seq, &mut chunk);
+            if dropped {
+                console.write(b"\n*** printk buffer overflow - some messages lost ***\n");
+            }
+            if n == 0 {
+                // Caught up atomically under OUTPUT_LOCK: clear `replaying`
+                // so the very next live `printk` delivers straight to `console`.
+                CONSOLE_REGISTRY
+                    .lock()
+                    .advance_replay(console.name(), replay_gen, seq, true);
+                return Step::Done;
+            }
+
+            console.write(&chunk[..n]);
+            if CONSOLE_REGISTRY
+                .lock()
+                .advance_replay(console.name(), replay_gen, seq, false)
+            {
+                Step::More(n)
+            } else {
+                Step::Done
+            }
+        });
+
+        match step {
+            Some(Step::More(n)) => {
+                replayed_bytes += n;
+                // OUTPUT_LOCK is dropped and IRQs are restored; give pending
+                // interrupts and other CPUs a window before the next chunk.
+                core::hint::spin_loop();
+                #[cfg(not(test))]
+                if crate::task::percpu::can_sleep()
+                    && !crate::sync::in_atomic()
+                    && !crate::sync::irqs_disabled()
+                {
+                    crate::task::percpu::cond_resched();
+                }
+            }
+            Some(Step::Done) | None => break,
+        }
+    }
+}
+
 /// Register a console driver globally (Linux `register_console`).
 ///
 /// Selection and ordering follow `console=` / DT `stdout-path` rules:
 /// - Returns true if this console became the primary (`CON_CONSDEV`) console.
-/// - Replays missed `printk` buffer bytes if `CON_PRINTBUFFER` remains set.
+/// - Replays missed `printk` buffer bytes in bounded line chunks if
+///   `CON_PRINTBUFFER` remains set, releasing `OUTPUT_LOCK` between chunks.
 /// - Automatically unregisters `CON_BOOT` consoles when a real `CON_CONSDEV`
 ///   registers (unless `keep_bootcon` was passed).
 pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags) -> bool {
@@ -389,23 +518,6 @@ pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags
         let outcome = CONSOLE_REGISTRY
             .lock()
             .register(console, flags, match_res, next_seq, keep);
-
-        if let Some(mut seq) = outcome.replay_from {
-            let mut chunk = [0u8; 256];
-            let mut first = true;
-            loop {
-                let (n, dropped) = crate::printk::read_ring_from(&mut seq, &mut chunk);
-                if first && dropped {
-                    console.write(b"\n*** printk buffer overflow - some messages lost ***\n");
-                }
-                first = false;
-                if n == 0 {
-                    break;
-                }
-                console.write(&chunk[..n]);
-            }
-            CONSOLE_REGISTRY.lock().set_seq(console.name(), seq);
-        }
 
         // Unregister superseded CON_BOOT consoles while still holding OUTPUT_LOCK
         // so no concurrent printk or IRQ sees both boot and real consoles enabled.
@@ -420,6 +532,10 @@ pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags
         outcome
     })
     .unwrap_or_else(RegisterOutcome::rejected);
+
+    if let Some(replay_gen) = outcome.replay_gen {
+        replay_console(console, replay_gen);
+    }
 
     if outcome.registered {
         crate::tty::console_active_changed();
@@ -458,7 +574,8 @@ pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
             }
             return;
         }
-        registry.snapshot_and_advance(next_seq)
+        let include_replaying = crate::printk::oops_in_progress();
+        registry.snapshot_and_advance(next_seq, include_replaying)
     };
 
     for console in snapshot.into_iter().flatten() {
@@ -847,5 +964,70 @@ mod tests {
         assert!(rs.registered && rs.became_primary);
         assert_eq!(rs.replay_from, None);
         assert_eq!(rs.boot_to_unregister[0], Some("earlycon0"));
+    }
+
+    #[test]
+    fn replaying_console_skipped_until_caught_up_and_gen_guards_unregister() {
+        let mut reg = ConsoleRegistry::new();
+        // Register ttyS0 with no replay (already caught up at seq 50)
+        let r0 = reg.register(
+            &TTY0,
+            ConsoleFlags::empty(),
+            ConsoleMatch::NoPreference,
+            50,
+            false,
+        );
+        assert!(r0.registered && r0.replay_gen.is_none());
+
+        // Register vga0 with PRINTBUFFER at seq 50 -> starts replaying from 0
+        let rv = reg.register(
+            &VGA,
+            ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
+            ConsoleMatch::NoPreference,
+            50,
+            false,
+        );
+        let gen1 = rv.replay_gen.expect("vga0 should enter replay");
+        assert_eq!(reg.replay_cursor("vga0", gen1), Some(0));
+
+        // Normal live snapshot skips vga0 (keeps its replay cursor intact) while
+        // still advancing ttyS0; enabled_consoles_snapshot still includes both.
+        let live = reg.snapshot_and_advance(60, false);
+        assert_eq!(live[0].map(|c| c.name()), Some("ttyS0"));
+        assert!(live[1].is_none());
+        assert_eq!(reg.replay_cursor("vga0", gen1), Some(0));
+        let all = reg.enabled_consoles_snapshot();
+        assert_eq!(all[0].map(|c| c.name()), Some("ttyS0"));
+        assert_eq!(all[1].map(|c| c.name()), Some("vga0"));
+
+        // Oops snapshot includes replaying consoles so panic messages still emit
+        let oops = reg.snapshot_and_advance(65, true);
+        assert_eq!(oops[1].map(|c| c.name()), Some("vga0"));
+
+        // Advance chunk and complete replay
+        assert!(reg.advance_replay("vga0", gen1, 30, false));
+        assert_eq!(reg.replay_cursor("vga0", gen1), Some(30));
+        assert!(reg.advance_replay("vga0", gen1, 65, true));
+        assert_eq!(reg.replay_cursor("vga0", gen1), None);
+
+        // Once caught up, live snapshot includes vga0 again
+        let live2 = reg.snapshot_and_advance(70, false);
+        assert_eq!(live2[0].map(|c| c.name()), Some("ttyS0"));
+        assert_eq!(live2[1].map(|c| c.name()), Some("vga0"));
+
+        // Unregister + re-register gets a new generation so stale gen1 cannot touch it
+        assert!(reg.unregister("vga0"));
+        let rv2 = reg.register(
+            &VGA,
+            ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
+            ConsoleMatch::NoPreference,
+            70,
+            false,
+        );
+        let gen2 = rv2.replay_gen.expect("vga0 re-register should replay");
+        assert_ne!(gen1, gen2);
+        assert_eq!(reg.replay_cursor("vga0", gen1), None);
+        assert!(!reg.advance_replay("vga0", gen1, 70, true));
+        assert_eq!(reg.replay_cursor("vga0", gen2), Some(0));
     }
 }

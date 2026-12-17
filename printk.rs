@@ -96,6 +96,9 @@ pub fn oops_in_progress() -> bool {
 /// Ring buffer size (must be power of 2)
 const PRINTK_BUFFER_SIZE: usize = 32768; // 32 KiB
 const PRINTK_BUFFER_MASK: usize = PRINTK_BUFFER_SIZE - 1;
+/// Upper bound on bytes replayed in one `register_console` call before snapping
+/// to `next_seq`, preventing livelock under a continuous concurrent printk flood.
+pub(crate) const REPLAY_MAX_BYTES: usize = PRINTK_BUFFER_SIZE * 4;
 
 /// Non-destructive monotonic ring buffer for printk messages.
 ///
@@ -143,6 +146,7 @@ impl RingBuffer {
     /// Read bytes starting at `*seq` into `buf`, advancing `*seq`.
     /// Returns `(count, dropped)` where `dropped` is true if `*seq` had fallen
     /// behind `oldest_seq()`.
+    #[cfg(test)]
     fn read_from(&self, seq: &mut u64, buf: &mut [u8]) -> (usize, bool) {
         let oldest = self.oldest_seq();
         let dropped = *seq < oldest;
@@ -154,6 +158,31 @@ impl RingBuffer {
         for (i, slot) in buf[..n].iter_mut().enumerate() {
             let idx = ((*seq as usize).wrapping_add(i)) & PRINTK_BUFFER_MASK;
             *slot = self.data[idx];
+        }
+        *seq = seq.wrapping_add(n as u64);
+        (n, dropped)
+    }
+
+    /// Read up to one line (ending at and including `'\n'`, capped at `buf.len()`)
+    /// starting at `*seq`, advancing `*seq`. Used by chunked `CON_PRINTBUFFER`
+    /// replay so `OUTPUT_LOCK` is dropped between lines.
+    fn read_line_from(&self, seq: &mut u64, buf: &mut [u8]) -> (usize, bool) {
+        let oldest = self.oldest_seq();
+        let dropped = *seq < oldest;
+        if dropped {
+            *seq = oldest;
+        }
+        let avail = self.next_seq.saturating_sub(*seq) as usize;
+        let max_n = avail.min(buf.len());
+        let mut n = 0;
+        while n < max_n {
+            let idx = ((*seq as usize).wrapping_add(n)) & PRINTK_BUFFER_MASK;
+            let b = self.data[idx];
+            buf[n] = b;
+            n += 1;
+            if b == b'\n' {
+                break;
+            }
         }
         *seq = seq.wrapping_add(n as u64);
         (n, dropped)
@@ -178,9 +207,9 @@ pub(crate) fn next_seq() -> u64 {
     PRINTK.lock().next_seq()
 }
 
-/// Read up to `out.len()` bytes starting at `*seq`, advancing `*seq`
-pub(crate) fn read_ring_from(seq: &mut u64, out: &mut [u8]) -> (usize, bool) {
-    PRINTK.lock().read_from(seq, out)
+/// Read up to one line (capped at `out.len()`) starting at `*seq`, advancing `*seq`
+pub(crate) fn read_ring_line_from(seq: &mut u64, out: &mut [u8]) -> (usize, bool) {
+    PRINTK.lock().read_line_from(seq, out)
 }
 
 /// Write bytes to printk (internal) - must be called with OUTPUT_LOCK held
@@ -343,5 +372,29 @@ mod tests {
         assert!(d3);
         assert_eq!(n3, out.len());
         assert_eq!(stale, ring.oldest_seq() + out.len() as u64);
+    }
+
+    #[test]
+    fn ring_read_line_from_splits_at_newline_and_cap() {
+        let mut ring = RingBuffer::new();
+        ring.write_bytes(b"first line\nsecond\n0123456789abcdef\n");
+        let mut seq = 0u64;
+        let mut out = [0u8; 12];
+
+        let (n, d) = ring.read_line_from(&mut seq, &mut out);
+        assert!(!d && &out[..n] == b"first line\n");
+
+        let (n, d) = ring.read_line_from(&mut seq, &mut out);
+        assert!(!d && &out[..n] == b"second\n");
+
+        // Long line is split at buffer cap without losing bytes
+        let (n, d) = ring.read_line_from(&mut seq, &mut out);
+        assert!(!d && &out[..n] == b"0123456789ab");
+
+        let (n, d) = ring.read_line_from(&mut seq, &mut out);
+        assert!(!d && &out[..n] == b"cdef\n");
+
+        let (n, d) = ring.read_line_from(&mut seq, &mut out);
+        assert!(!d && n == 0 && seq == ring.next_seq());
     }
 }
