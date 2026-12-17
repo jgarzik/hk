@@ -9,10 +9,11 @@
 use core::mem::size_of;
 
 use hk_syscall::{
-    AF_INET, AF_UNIX, BPF_PROG_LOAD, BPF_PROG_TYPE_SOCKET_FILTER, SOCK_DGRAM, SOCK_RAW,
-    SOCK_STREAM, Timespec, sys_accept, sys_bind, sys_bpf, sys_close, sys_connect, sys_getsockname,
-    sys_getsockopt, sys_listen, sys_nanosleep, sys_recvfrom, sys_sendto, sys_setsockopt,
-    sys_socket, sys_socketpair,
+    AF_INET, AF_UNIX, BPF_PROG_LOAD, BPF_PROG_TYPE_SOCKET_FILTER, IoVec, MsgHdr, SOCK_DGRAM,
+    SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, Timespec, sys_accept, sys_accept4, sys_bind, sys_bpf,
+    sys_close, sys_connect, sys_exit, sys_fork, sys_getsockname, sys_getsockopt, sys_listen,
+    sys_nanosleep, sys_recvfrom, sys_recvmsg, sys_rename, sys_sendto, sys_setsockopt, sys_socket,
+    sys_socketpair, sys_unlink, sys_wait4,
 };
 
 use crate::harness::T;
@@ -25,6 +26,7 @@ const SO_ATTACH_FILTER: i32 = 26;
 const SO_GET_FILTER: i32 = 26;
 const SO_DETACH_FILTER: i32 = 27;
 const SO_DETACH_BPF: i32 = 27;
+const SO_RXQ_OVFL: i32 = 40;
 const SO_LOCK_FILTER: i32 = 44;
 const SO_ATTACH_BPF: i32 = 50;
 const SOL_PACKET: i32 = 263;
@@ -43,7 +45,11 @@ const EINVAL: i64 = -22;
 
 // Classic BPF opcodes
 const LD_W_LEN: u16 = 0x80;
+const LD_W_ABS: u16 = 0x20;
 const LD_B_ABS: u16 = 0x30;
+const SKF_AD_IFINDEX: u32 = 0xffff_f000 + 8;
+const SKF_AD_HATYPE: u32 = 0xffff_f000 + 28;
+const ARPHRD_LOOPBACK: u32 = 772;
 const LD_B_IND: u16 = 0x50;
 const LDX_B_MSH: u16 = 0xb1;
 const ALU_SUB_X: u16 = 0x1c;
@@ -323,6 +329,9 @@ fn test_udp_filter() {
         SockFilter::stmt(RET_K, 0),
     ];
     t.eq(b"attach", attach_cbpf(rx, &prog), 0);
+    // Enable SO_RXQ_OVFL so the next received datagram reports filter drops
+    // (Linux udp_queue_rcv_one_skb -> drop: increments sk_drops & UDP_MIB_INERRORS).
+    t.eq(b"rxq_ovfl", set_int(rx, SOL_SOCKET, SO_RXQ_OVFL, 1), 0);
 
     // Send dropped datagram first, then accepted ones.
     t.eq(
@@ -347,16 +356,32 @@ fn test_udp_filter() {
     );
 
     let mut rbuf = [0u8; 32];
-    let n1 = sys_recvfrom(
-        rx,
-        rbuf.as_mut_ptr(),
-        rbuf.len(),
-        MSG_DONTWAIT,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    );
+    let mut cbuf = [0u8; 64];
+    let mut iov = IoVec {
+        iov_base: rbuf.as_ptr(),
+        iov_len: rbuf.len(),
+    };
+    let mut msg = MsgHdr::new(&mut iov, 1);
+    msg.msg_control = cbuf.as_mut_ptr();
+    msg.msg_controllen = cbuf.len();
+    let n1 = sys_recvmsg(rx, &mut msg, MSG_DONTWAIT);
     t.eq(b"trim len", n1, 4);
     t.ok(b"trim data", &rbuf[..4] == b"Trim", n1);
+    let mut ovfl_drops: i64 = -1;
+    let mut off = 0usize;
+    while off + 16 <= msg.msg_controllen {
+        let clen = usize::from_ne_bytes(cbuf[off..off + 8].try_into().unwrap());
+        let clevel = i32::from_ne_bytes(cbuf[off + 8..off + 12].try_into().unwrap());
+        let ctype = i32::from_ne_bytes(cbuf[off + 12..off + 16].try_into().unwrap());
+        if clen < 16 || off + clen > msg.msg_controllen {
+            break;
+        }
+        if clevel == SOL_SOCKET && ctype == SO_RXQ_OVFL && clen >= 20 {
+            ovfl_drops = u32::from_ne_bytes(cbuf[off + 16..off + 20].try_into().unwrap()) as i64;
+        }
+        off += (clen + 7) & !7;
+    }
+    t.eq(b"udp filter drop counted", ovfl_drops, 1);
 
     let n2 = sys_recvfrom(
         rx,
@@ -413,13 +438,91 @@ fn test_tcp_filter() {
     t.eq(b"bind", sys_bind(srv, sa.as_ptr(), 16), 0);
     t.eq(b"listen", sys_listen(srv, 4), 0);
     let port = bound_port(srv);
+    let dst = lo_addr(port);
+    let lo_idx = crate::net::packet::ifindex(b"lo\0") as u32;
+
+    // 1) Listener drop-all filter must drop incoming SYNs (Linux tcp_v4_rcv -> tcp_filter).
+    // Use a non-blocking listener so accept() returns EAGAIN immediately when no SYN passed.
+    let srv_nb = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
+    t.eq(b"nb bind", sys_bind(srv_nb, sa.as_ptr(), 16), 0);
+    t.eq(b"nb listen", sys_listen(srv_nb, 4), 0);
+    let dst_nb = lo_addr(bound_port(srv_nb));
+
+    let drop_all = [SockFilter::stmt(RET_K, 0)];
+    t.eq(b"srv drop attach", attach_cbpf(srv_nb, &drop_all), 0);
+    let cli_drop = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
+    let _ = sys_connect(cli_drop, dst_nb.as_ptr(), 16);
+    sleep_ms(30);
+    t.eq(
+        b"srv drop no accept",
+        sys_accept4(srv_nb, core::ptr::null_mut(), core::ptr::null_mut(), 0),
+        EAGAIN,
+    );
+    close_fd(cli_drop);
+
+    // 2) Listener filter checking SKF_AD_IFINDEX and SKF_AD_HATYPE (must see lo, not 0).
+    let wrong_if = [
+        SockFilter::stmt(LD_W_ABS, SKF_AD_IFINDEX),
+        SockFilter::jmp(JMP_JEQ_K, 9999, 0, 1),
+        SockFilter::stmt(RET_K, 0xffff),
+        SockFilter::stmt(RET_K, 0),
+    ];
+    t.eq(b"srv wrong_if attach", attach_cbpf(srv_nb, &wrong_if), 0);
+    let cli_wif = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
+    let _ = sys_connect(cli_wif, dst_nb.as_ptr(), 16);
+    sleep_ms(30);
+    t.eq(
+        b"srv wrong_if no accept",
+        sys_accept4(srv_nb, core::ptr::null_mut(), core::ptr::null_mut(), 0),
+        EAGAIN,
+    );
+    close_fd(cli_wif);
+    close_fd(srv_nb);
+
+    let lo_check = [
+        SockFilter::stmt(LD_W_ABS, SKF_AD_IFINDEX),
+        SockFilter::jmp(JMP_JEQ_K, lo_idx, 0, 3),
+        SockFilter::stmt(LD_W_ABS, SKF_AD_HATYPE),
+        SockFilter::jmp(JMP_JEQ_K, ARPHRD_LOOPBACK, 0, 1),
+        SockFilter::stmt(RET_K, 0xffff),
+        SockFilter::stmt(RET_K, 0),
+    ];
+    t.eq(b"srv lo_check attach", attach_cbpf(srv, &lo_check), 0);
+    let cli_ok = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
+    t.eq(
+        b"srv lo_check connect",
+        sys_connect(cli_ok, dst.as_ptr(), 16),
+        0,
+    );
+    let acc_ok = sys_accept(srv, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    t.ok(b"srv lo_check accept", acc_ok >= 0, acc_ok as i64);
+    // Established child also sees real ifindex/hatype (inherited lo_check filter).
+    t.eq(
+        b"est lo_check send",
+        sys_sendto(cli_ok, b"LoOk".as_ptr(), 4, 0, core::ptr::null(), 0),
+        4,
+    );
+    let mut lbuf = [0u8; 8];
+    t.eq(
+        b"est lo_check recv",
+        sys_recvfrom(
+            acc_ok,
+            lbuf.as_mut_ptr(),
+            4,
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        ),
+        4,
+    );
+    close_fd(cli_ok);
+    close_fd(acc_ok);
 
     // Listener filter: pass all segments (verified via SO_GET_FILTER on child).
     let pass_all = [SockFilter::stmt(LD_W_LEN, 0), SockFilter::stmt(RET_A, 0)];
     t.eq(b"srv attach", attach_cbpf(srv, &pass_all), 0);
 
     let cli = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
-    let dst = lo_addr(port);
     t.eq(b"connect", sys_connect(cli, dst.as_ptr(), 16), 0);
     let acc = sys_accept(srv, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
     t.ok(b"accept", acc >= 0, acc as i64);
@@ -573,6 +676,74 @@ fn test_unix_filter() {
 
     close_fd(tx);
     close_fd(rx);
+
+    // Re-filter on Tx::Dead peer replacement: fill rx1's recvq, block a sender
+    // targeting path1, atomically rename rx2 (with drop-all filter) over path1,
+    // then close rx1 so the sender retries against rx2.
+    let p1 = b"/tmp/hk_uf_rebind1\0";
+    let p2 = b"/tmp/hk_uf_rebind2\0";
+    let _ = sys_unlink(p1.as_ptr());
+    let _ = sys_unlink(p2.as_ptr());
+    let mk_un = |p: &[u8]| -> ([u8; 110], u32) {
+        let mut sa = [0u8; 110];
+        sa[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
+        let n = p.len().min(108);
+        sa[2..2 + n].copy_from_slice(&p[..n]);
+        (sa, (2 + n) as u32)
+    };
+    let (sa1, sl1) = mk_un(p1);
+    let (sa2, sl2) = mk_un(p2);
+    let rx1 = sys_socket(AF_UNIX, SOCK_DGRAM, 0) as i32;
+    let rx2 = sys_socket(AF_UNIX, SOCK_DGRAM, 0) as i32;
+    let fill = sys_socket(AF_UNIX, SOCK_DGRAM, 0) as i32;
+    t.eq(b"rebind rx1", sys_bind(rx1, sa1.as_ptr(), sl1), 0);
+    t.eq(b"rebind rx2", sys_bind(rx2, sa2.as_ptr(), sl2), 0);
+    let drop_all = [SockFilter::stmt(RET_K, 0)];
+    t.eq(b"rebind rx2 drop", attach_cbpf(rx2, &drop_all), 0);
+
+    // Fill rx1's receive queue until EAGAIN.
+    let mut filled = 0usize;
+    for _ in 0..2048 {
+        let r = sys_sendto(fill, b"x".as_ptr(), 1, MSG_DONTWAIT, sa1.as_ptr(), sl1);
+        if r == EAGAIN {
+            break;
+        }
+        filled += 1;
+    }
+    t.ok(b"rebind filled", filled > 0 && filled < 2048, filled as i64);
+
+    let pid = sys_fork();
+    if pid == 0 {
+        // Close inherited copies of rx1/rx2/fill so parent's close(rx1) truly kills rx1.
+        close_fd(rx1);
+        close_fd(rx2);
+        close_fd(fill);
+        let snd = sys_socket(AF_UNIX, SOCK_DGRAM, 0) as i32;
+        let r = sys_sendto(snd, b"Bypass?".as_ptr(), 7, 0, sa1.as_ptr(), sl1);
+        close_fd(snd);
+        sys_exit(if r == 7 { 0 } else { 1 });
+    }
+    sleep_ms(30);
+    t.eq(b"rebind rename", sys_rename(p2.as_ptr(), p1.as_ptr()), 0);
+    close_fd(rx1);
+    let mut st = 0i32;
+    let _ = sys_wait4(pid, &mut st, 0, 0);
+    t.eq(b"rebind child", i64::from(st), 0);
+
+    let nr = sys_recvfrom(
+        rx2,
+        rbuf.as_mut_ptr(),
+        rbuf.len(),
+        MSG_DONTWAIT,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+    t.eq(b"rebind filtered", nr, EAGAIN);
+
+    close_fd(fill);
+    close_fd(rx2);
+    let _ = sys_unlink(p1.as_ptr());
+    let _ = sys_unlink(p2.as_ptr());
     t.done();
 }
 

@@ -1072,13 +1072,17 @@ pub fn udp_rcv(mut skb: SkBuff) {
 fn queue_rcv(net: &crate::net::NetNamespace, s: &UdpSock, mut skb: SkBuff) {
     // Linux udp_queue_rcv_one_skb -> sk_filter_trim_cap(sk, skb, sizeof(udphdr)):
     // filter sees the UDP header at offset 0 and never trims below UDP_HLEN;
-    // drops silently without bumping RcvbufErrors/InErrors.
+    // drops jump to `drop:` which increments UDP_MIB_INERRORS and sk_drops.
     if s.sk.filter.read().is_some() {
         if skb.push(UDP_HLEN).is_none() {
+            net.mib.udp.inc(UDP_MIB_INERRORS);
+            s.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let keep = s.sk.filter_trim_cap(&mut skb, UDP_HLEN, 0x0800);
         if !keep || skb.pull(UDP_HLEN).is_none() {
+            net.mib.udp.inc(UDP_MIB_INERRORS);
+            s.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
         }
     }

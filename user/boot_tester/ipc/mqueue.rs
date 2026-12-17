@@ -378,6 +378,171 @@ fn test_mq_notify_thread() {
         rn3,
     );
 
+    // Attached socket filter must NOT drop SIGEV_THREAD notifications (Linux netlink_sendskb).
+    #[repr(C)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        _pad: [u8; 6],
+        filter: *const SockFilter,
+    }
+    const SOL_SOCKET: i32 = 1;
+    const SO_RCVBUF: i32 = 8;
+    const SO_ATTACH_FILTER: i32 = 26;
+    const SO_DETACH_FILTER: i32 = 27;
+    let drop_insn = [SockFilter {
+        code: 0x06, // RET_K
+        jt: 0,
+        jf: 0,
+        k: 0,
+    }];
+    let fp = SockFprog {
+        len: 1,
+        _pad: [0; 6],
+        filter: drop_insn.as_ptr(),
+    };
+    t.eq(
+        b"nl attach drop",
+        hk_syscall::sys_setsockopt(
+            nl,
+            SOL_SOCKET,
+            SO_ATTACH_FILTER,
+            &fp as *const _ as *const u8,
+            core::mem::size_of::<SockFprog>() as u32,
+        ),
+        0,
+    );
+    cookie[0] = b'F';
+    t.eq(
+        b"reg with filter",
+        sys_mq_notify(fd, &make_sev(nl, cookie.as_ptr() as u64)),
+        0,
+    );
+    t.eq(
+        b"send with filter",
+        sys_mq_timedsend(fd, b"go".as_ptr(), 2, 0, core::ptr::null()),
+        0,
+    );
+    let rnf = sys_recvfrom(
+        nl,
+        rbuf.as_mut_ptr(),
+        rbuf.len(),
+        MSG_DONTWAIT,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+    t.ok(
+        b"filter bypassed",
+        rnf == 32 && rbuf[..31] == cookie[..31] && rbuf[31] == NOTIFY_WOKENUP,
+        rnf,
+    );
+    let zero = 0i32;
+    let _ = hk_syscall::sys_setsockopt(
+        nl,
+        SOL_SOCKET,
+        SO_DETACH_FILTER,
+        &zero as *const i32 as *const u8,
+        4,
+    );
+    let _ = sys_mq_timedreceive(
+        fd,
+        mbuf.as_mut_ptr(),
+        mbuf.len(),
+        core::ptr::null_mut(),
+        core::ptr::null(),
+    );
+
+    // Full netlink buffer at registration time blocks until room is freed
+    // (Linux do_mq_notify -> netlink_attachskb), never losing the cookie.
+    let nl2 = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_USERSOCK) as i32;
+    let nl_tx = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_USERSOCK) as i32;
+    let rcvbuf: i32 = 4096;
+    let _ = hk_syscall::sys_setsockopt(
+        nl2,
+        SOL_SOCKET,
+        SO_RCVBUF,
+        &rcvbuf as *const i32 as *const u8,
+        4,
+    );
+    let mut sa = [0u8; 12];
+    sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
+    t.eq(b"nl2 bind", hk_syscall::sys_bind(nl2, sa.as_ptr(), 12), 0);
+    let mut salen = 12u32;
+    let _ = hk_syscall::sys_getsockname(nl2, sa.as_mut_ptr(), &mut salen);
+    let filler = [0x55u8; 512];
+    let mut filled = 0usize;
+    for _ in 0..256 {
+        let r = hk_syscall::sys_sendto(
+            nl_tx,
+            filler.as_ptr(),
+            filler.len(),
+            MSG_DONTWAIT,
+            sa.as_ptr(),
+            12,
+        );
+        if r == EAGAIN {
+            break;
+        }
+        filled += 1;
+    }
+    t.ok(b"nl2 filled", filled > 0 && filled < 256, filled as i64);
+
+    // Child sleeps briefly then drains nl2; parent blocks in mq_notify until drained.
+    let dpid = hk_syscall::sys_fork();
+    if dpid == 0 {
+        let ts = hk_syscall::Timespec {
+            tv_sec: 0,
+            tv_nsec: 30_000_000,
+        };
+        let _ = hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        let mut dbuf = [0u8; 512];
+        while sys_recvfrom(
+            nl2,
+            dbuf.as_mut_ptr(),
+            dbuf.len(),
+            MSG_DONTWAIT,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        ) > 0
+        {}
+        hk_syscall::sys_exit(0);
+    }
+    cookie[0] = b'B';
+    t.eq(
+        b"reg after drain",
+        sys_mq_notify(fd, &make_sev(nl2, cookie.as_ptr() as u64)),
+        0,
+    );
+    let mut dst = 0i32;
+    hk_syscall::sys_wait4(dpid, &mut dst, 0, 0);
+    t.eq(b"drain child", i64::from(dst), 0);
+    t.eq(
+        b"send after full",
+        sys_mq_timedsend(fd, b"ok".as_ptr(), 2, 0, core::ptr::null()),
+        0,
+    );
+    let rnb = sys_recvfrom(
+        nl2,
+        rbuf.as_mut_ptr(),
+        rbuf.len(),
+        MSG_DONTWAIT,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+    t.ok(
+        b"full-buf cookie",
+        rnb == 32 && rbuf[..31] == cookie[..31] && rbuf[31] == NOTIFY_WOKENUP,
+        rnb,
+    );
+    sys_close(nl_tx as u64);
+    sys_close(nl2 as u64);
+
     sys_close(udp as u64);
     sys_close(nl as u64);
     sys_close(fd as u64);

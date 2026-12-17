@@ -942,6 +942,25 @@ impl TcpSock {
 
     // --- segment input --------------------------------------------------------
 
+    /// Run attached cBPF/eBPF filter on a TCP segment with `dev` visible to
+    /// `SKF_AD_IFINDEX` / `__sk_buff.ifindex` (Linux `tcp_v4_rcv` -> `tcp_filter()`).
+    fn tcp_filter(
+        &self,
+        skb: &mut SkBuff,
+        dev: Option<&Arc<crate::net::device::NetDevice>>,
+    ) -> bool {
+        if self.sk.filter.read().is_none() || skb.len() < 20 {
+            return true;
+        }
+        let doff = (((skb.data()[12] >> 4) as usize) * 4)
+            .max(20)
+            .min(skb.len());
+        skb.dev = dev.cloned();
+        let keep = self.sk.filter_trim_cap(skb, doff, 0x0800);
+        skb.dev = None;
+        keep
+    }
+
     /// A segment found for this socket under `t` in ehash or lhash
     /// (Linux tcp_v4_rcv's socket part): processed at once unless the
     /// socket is owned, else queued to the backlog for the owner.
@@ -949,17 +968,14 @@ impl TcpSock {
     /// A request whose listener stopped listening is dropped and the
     /// segment handed back to be looked up again (Linux tcp_v4_rcv:
     /// inet_csk_reqsk_queue_drop_and_put, goto lookup).
-    fn rcv(&self, mut skb: Box<SkBuff>, t: Tuple) -> Option<Box<SkBuff>> {
-        // Linux tcp_v4_rcv -> tcp_filter(): run attached cBPF/eBPF filter on
-        // the TCP segment (header + payload) before locking the socket; never
-        // trims below the TCP header length `doff`.
-        if skb.len() >= 20 {
-            let doff = (((skb.data()[12] >> 4) as usize) * 4)
-                .max(20)
-                .min(skb.len());
-            if !self.sk.filter_trim_cap(&mut skb, doff, 0x0800) {
-                return None;
-            }
+    fn rcv(
+        &self,
+        mut skb: Box<SkBuff>,
+        t: Tuple,
+        dev: Option<&Arc<crate::net::device::NetDevice>>,
+    ) -> Option<Box<SkBuff>> {
+        if !self.tcp_filter(&mut skb, dev) {
+            return None;
         }
         let mut b = self.lock.bh_lock();
         match self.bh_get(&mut b) {
@@ -1113,14 +1129,22 @@ impl TcpSock {
     /// A segment for this listener (Linux tcp_v4_rcv's TCP_LISTEN
     /// case): handled with no socket lock, as Linux; a socket that left
     /// LISTEN meanwhile takes the locked path
-    fn listen_rcv(&self, skb: Box<SkBuff>, t: Tuple) {
+    fn listen_rcv(
+        &self,
+        mut skb: Box<SkBuff>,
+        t: Tuple,
+        dev: Option<&Arc<crate::net::device::NetDevice>>,
+    ) {
         if self.state() != TcpState::Listen {
             // Not a request: nothing comes back
-            drop(self.rcv(skb, t));
+            drop(self.rcv(skb, t, dev));
+            return;
+        }
+        // Linux tcp_v4_rcv runs tcp_filter() before its TCP_LISTEN case too.
+        if !self.tcp_filter(&mut skb, dev) {
             return;
         }
         // The header, then the payload alone (Linux __skb_pull)
-        let mut skb = skb;
         let Some((s, doff)) = output::parse(skb.data()) else {
             return;
         };
@@ -2315,7 +2339,7 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     let skb = loop {
         match net.tcp.lookup(&t) {
             // A dead request hands the segment back, dropped from ehash
-            Some(Ent::Sk(sk)) => match sk.rcv(skb, t) {
+            Some(Ent::Sk(sk)) => match sk.rcv(skb, t, dev.as_ref()) {
                 Some(again) => skb = again,
                 None => return,
             },
@@ -2326,7 +2350,7 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
                 Some(skb) => match net.tcp.listener(daddr, t.lport, dif) {
                     Some(l) => {
                         tw.kill();
-                        return l.listen_rcv(skb, t);
+                        return l.listen_rcv(skb, t, dev.as_ref());
                     }
                     None => {
                         tw.syn_ack(now);
@@ -2339,7 +2363,7 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
         }
     };
     if let Some(l) = net.tcp.listener(daddr, t.lport, dif) {
-        return l.listen_rcv(skb, t);
+        return l.listen_rcv(skb, t, dev.as_ref());
     }
     // No socket: reset (never answer a RST)
     if let Some(r) = output::reset_for(&s) {

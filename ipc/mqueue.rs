@@ -225,14 +225,8 @@ impl MsgTree {
 /// Notification delivery mechanism for [`MqNotify`].
 enum MqNotifyKind {
     None,
-    Signal {
-        sig: Signal,
-        value: u64,
-    },
-    Thread {
-        sock: Arc<crate::net::netlink::NlSock>,
-        cookie: Vec<u8>,
-    },
+    Signal { sig: Signal, value: u64 },
+    Thread(crate::net::netlink::AttachedCookie),
 }
 
 /// Notification registration (Linux info->notify_owner, a referenced
@@ -250,11 +244,8 @@ impl MqNotify {
     /// or its owner closes the queue (Linux `remove_notification`).
     /// Must be called outside `MqQueue.notify` spinlock.
     fn deliver_removed(self) {
-        if let MqNotifyKind::Thread { sock, mut cookie } = self.kind {
-            if cookie.len() == NOTIFY_COOKIE_LEN {
-                cookie[NOTIFY_COOKIE_LEN - 1] = NOTIFY_REMOVED;
-            }
-            sock.send_notify_cookie(cookie);
+        if let MqNotifyKind::Thread(attached) = self.kind {
+            attached.deliver(NOTIFY_REMOVED);
         }
     }
 }
@@ -503,11 +494,8 @@ impl MqQueue {
                         let _ = crate::signal::kill_pid_info(&n.owner, sig, info, |_, _| Ok(()));
                     }
                 }
-                MqNotifyKind::Thread { sock, mut cookie } => {
-                    if cookie.len() == NOTIFY_COOKIE_LEN {
-                        cookie[NOTIFY_COOKIE_LEN - 1] = NOTIFY_WOKENUP;
-                    }
-                    sock.send_notify_cookie(cookie);
+                MqNotifyKind::Thread(attached) => {
+                    attached.deliver(NOTIFY_WOKENUP);
                 }
             }
         }
@@ -1020,7 +1008,8 @@ fn notify_event(sev: SigEvent) -> KernelResult<MqNotifyKind> {
             copy_from_user(&mut raw, sev.sigev_value, NOTIFY_COOKIE_LEN)?;
             cookie.extend_from_slice(&raw);
             let sock = crate::net::netlink::getsockbyfd(sev.sigev_signo)?;
-            Ok(MqNotifyKind::Thread { sock, cookie })
+            let attached = sock.attach_notify_cookie(cookie)?;
+            Ok(MqNotifyKind::Thread(attached))
         }
         // Linux mqueue notify does not take SIGEV_THREAD_ID (only timers do)
         SIGEV_THREAD_ID => Err(KernelError::InvalidArgument),

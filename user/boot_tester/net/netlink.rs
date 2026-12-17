@@ -83,6 +83,7 @@ pub fn run_tests() {
     test_dead_receiver();
     test_passcred();
     test_uevent_bpf();
+    test_usersock_perms();
 }
 
 /// Check `got == want`, printing a failure; returns success
@@ -1731,6 +1732,109 @@ fn test_uevent_bpf() {
     sys_close(tx as u64);
     if r != 0 || r2 != EPERM || r3 != 0 || got_lock != 1 {
         return fail_why(N, b"lock_filter", r2 as i64);
+    }
+    pass(N);
+}
+
+/// Unprivileged NETLINK_USERSOCK permissions (Linux NL_CFG_F_NONROOT_SEND only,
+/// no NL_CFG_F_NONROOT_RECV) vs NETLINK_ROUTE (NL_CFG_F_NONROOT_RECV only).
+fn test_usersock_perms() {
+    const N: &[u8] = b"NL_USERSOCK_PERMS";
+    const NETLINK_USERSOCK: i32 = 2;
+    let pid = sys_fork();
+    if pid == 0 {
+        if !drop_caps() {
+            sys_exit(2);
+        }
+        let a = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_USERSOCK) as i32;
+        let b = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_USERSOCK) as i32;
+        if a < 0 || b < 0 {
+            sys_exit(3);
+        }
+        let z = nladdr(0, 0);
+        if sys_bind(a, z.as_ptr(), z.len() as u32) != 0 {
+            sys_exit(4);
+        }
+        let (_, pid_a, _) = sockname(a);
+        // Unprivileged multicast bind & ADD_MEMBERSHIP on USERSOCK -> EPERM.
+        let g1 = nladdr(0, 1);
+        if sys_bind(b, g1.as_ptr(), g1.len() as u32) as i32 != EPERM {
+            sys_exit(5);
+        }
+        let grp: u32 = 1;
+        if sys_setsockopt(
+            b,
+            SOL_NETLINK,
+            NETLINK_ADD_MEMBERSHIP,
+            &grp as *const u32 as *const u8,
+            4,
+        ) as i32
+            != EPERM
+        {
+            sys_exit(6);
+        }
+        // Unprivileged unicast send & connect on USERSOCK -> allowed!
+        if sys_bind(b, z.as_ptr(), z.len() as u32) != 0 {
+            sys_exit(7);
+        }
+        let dst = nladdr(pid_a, 0);
+        let msg = b"hello-usersock";
+        if sys_sendto(
+            b,
+            msg.as_ptr(),
+            msg.len(),
+            0,
+            dst.as_ptr(),
+            dst.len() as u32,
+        ) != msg.len() as i64
+        {
+            sys_exit(8);
+        }
+        let mut buf = [0u8; 32];
+        let n = sys_recvfrom(
+            a,
+            buf.as_mut_ptr(),
+            buf.len(),
+            MSG_DONTWAIT,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        if n != msg.len() as i64 || &buf[..msg.len()] != msg {
+            sys_exit(9);
+        }
+        if hk_syscall::sys_connect(b, dst.as_ptr(), dst.len() as u32) != 0 {
+            sys_exit(10);
+        }
+        // Contrast: NETLINK_ROUTE allows non-root multicast bind, refuses non-root unicast send.
+        let r1 = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) as i32;
+        let r2 = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) as i32;
+        if r1 < 0 || r2 < 0 {
+            sys_exit(11);
+        }
+        if sys_bind(r1, g1.as_ptr(), g1.len() as u32) != 0 {
+            sys_exit(12);
+        }
+        let (_, pid_r1, _) = sockname(r1);
+        let rdst = nladdr(pid_r1, 0);
+        if sys_sendto(
+            r2,
+            msg.as_ptr(),
+            msg.len(),
+            0,
+            rdst.as_ptr(),
+            rdst.len() as u32,
+        ) as i32
+            != EPERM
+        {
+            sys_exit(13);
+        }
+        sys_exit(0);
+    }
+    let mut st = 0;
+    sys_wait4(pid, &mut st, 0, 0);
+    let code = (st >> 8) & 0xff;
+    if st & 0x7f != 0 || code != 0 {
+        return fail_why(N, b"child code", code as i64);
     }
     pass(N);
 }
