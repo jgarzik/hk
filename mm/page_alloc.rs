@@ -130,15 +130,15 @@ pub fn min_free_kbytes(managed: usize) -> usize {
 
 /// The watermark an allocation must leave free, in pages (Linux
 /// gfp_to_alloc_flags + __zone_watermark_ok):
-/// - Fastpath (`slowpath == false`): user data stops at `Wmark::Low` so
-///   `kswapd0` is woken early and keeps a cushion above `Min`.
-/// - Slowpath (`slowpath == true`, after waking `kswapd0` / direct reclaim):
-///   user data and `GFP_KERNEL` stop at `Wmark::Min` (exact Linux
-///   `ALLOC_WMARK_MIN`).
+/// - User data (`gfp.user()`) stops at `Wmark::Low` (fastpath and slowpath),
+///   leaving `Low - Min` exclusively for `GFP_KERNEL` allocations (such as
+///   `/proc/meminfo` reads or OOM unwind) whose Rust heap cannot trigger OOM
+///   inside `kmalloc` (matching `OOM_PIPE_RESERVE`).
+/// - `GFP_KERNEL` stops at `Wmark::Min` (`min_free_kbytes`).
 /// - `__GFP_HIGH` stops at half of `Min`, atomic (`__GFP_HIGH` without
 ///   `RECLAIM`) a quarter lower still.
-fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp, slowpath: bool) -> usize {
-    if gfp.user() && !slowpath {
+fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp) -> usize {
+    if gfp.user() {
         return wmark[Wmark::Low as usize].load(Ordering::Relaxed);
     }
     let mut min = wmark[Wmark::Min as usize].load(Ordering::Relaxed);
@@ -1004,7 +1004,7 @@ impl Zone {
         let mark = if slowpath && memalloc_bypass() {
             0
         } else {
-            alloc_mark(&self.wmark, gfp, slowpath)
+            alloc_mark(&self.wmark, gfp)
         };
         free > mark as isize
     }
@@ -1281,7 +1281,7 @@ pub(crate) mod tests {
         assert!(t.z.alloc_pages(5, Gfp::KERNEL).is_some());
     }
 
-    /// User data stops at low on fastpath (waking kswapd0), min on slowpath;
+    /// User data stops at low (leaving low - min for GFP_KERNEL);
     /// kernel allocations stop at min
     #[test]
     fn user_marks() {
@@ -1290,10 +1290,8 @@ pub(crate) mod tests {
             AtomicUsize::new(20),
             AtomicUsize::new(30),
         ];
-        assert_eq!(alloc_mark(&w, Gfp::HIGHUSER_MOVABLE, false), 20);
-        assert_eq!(alloc_mark(&w, Gfp::HIGHUSER_MOVABLE, true), 10);
-        assert_eq!(alloc_mark(&w, Gfp::KERNEL, false), 10);
-        assert_eq!(alloc_mark(&w, Gfp::KERNEL, true), 10);
+        assert_eq!(alloc_mark(&w, Gfp::HIGHUSER_MOVABLE), 20);
+        assert_eq!(alloc_mark(&w, Gfp::KERNEL), 10);
     }
 
     /// Pages a refill moved to this CPU's list still count toward its
@@ -1428,21 +1426,20 @@ pub(crate) mod tests {
             t.z.wmark(Wmark::High),
         );
         assert!(min > 0 && min < low && low < high);
-        // Drain to just above low: non-reclaiming user allocations stop at low,
-        // reclaiming user & kernel allocations proceed down to min
+        // Drain to just above low: user allocations stop at low,
+        // kernel allocations proceed down to min
         let mut held = Vec::new();
         while t.z.nr_free() > low + 1 {
             held.push(t.z.alloc_pages(0, Gfp::KERNEL).unwrap());
         }
-        let mut user_nowait = 0;
-        let gfp_user_nowait = Gfp::NOWAIT.with(Gfp::HARDWALL);
-        while t.z.alloc_pages(0, gfp_user_nowait).is_some() {
-            user_nowait += 1;
+        let mut user = 0;
+        while t.z.alloc_pages(0, Gfp::HIGHUSER_MOVABLE).is_some() {
+            user += 1;
         }
-        assert!(user_nowait < 64, "{user_nowait}");
+        assert!(user < 64, "{user}");
         assert!(t.z.nr_free() >= low - 1);
         let mut kernel = 0;
-        while t.z.alloc_pages(0, Gfp::HIGHUSER_MOVABLE).is_some() {
+        while t.z.alloc_pages(0, Gfp::KERNEL).is_some() {
             kernel += 1;
         }
         assert!(t.z.nr_free() <= min + 1 && kernel > 0);

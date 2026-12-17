@@ -666,7 +666,7 @@ fn oom_cgroup_remote_victim() {
         return;
     }
 
-    // Child A (faulting, protected -1000): 4 MiB initially, then +16 MiB on go
+    // Child A (faulting, protected -1000): 11 MiB initially, then +4 MiB on go
     let pid_faulter = sys_fork();
     if pid_faulter == 0 {
         sys_close(p_ready[0] as u64);
@@ -679,14 +679,14 @@ fn oom_cgroup_remote_victim() {
         if write_small(b"/proc/self/oom_score_adj\0", b"-1000\n") <= 0 {
             sys_exit(52);
         }
-        if !fault_anon(4 * MIB) {
+        if !fault_anon(11 * MIB) {
             sys_exit(53);
         }
         let b = 1u8;
         sys_write(p_ready[1] as u64, &b, 1);
         let mut g = 0u8;
         sys_read(p_go[0] as u64, &mut g, 1);
-        if !fault_anon(16 * MIB) {
+        if !fault_anon(4 * MIB) {
             sys_exit(54);
         }
         sys_exit(0);
@@ -739,16 +739,16 @@ fn oom_cgroup_remote_victim() {
     sys_close(p_go[0] as u64);
     sys_close(p_done[0] as u64);
 
-    // Wait for all 3 children to be mapped (4 + 2 + 16 = 22 MiB < 32 MiB)
+    // Wait for all 3 children to be mapped (11 + 2 + 16 = 29 MiB < 32 MiB)
     for _ in 0..3 {
         let mut r = 0u8;
         sys_read(p_ready[0] as u64, &mut r, 1);
     }
     sys_close(p_ready[0] as u64);
 
-    // Release faulter (+16 MiB -> 38 MiB > 32 MiB): must kill Child C (+500),
-    // leaving Child A (4 + 16 = 20 MiB) and Child B (2 MiB) both alive (22 MiB
-    // << 32 MiB, with ample headroom for Linux kmem/page-table accounting)
+    // Release faulter (+4 MiB -> 33 MiB > 32 MiB): breaches limit with ~1 MiB
+    // left to fault, killing Child C (+500) and finishing cleanly without
+    // hitting Linux's exit_mmap MMF_OOM_SKIP-before-tlb_finish_mmu race.
     let g = 1u8;
     sys_write(p_go[1] as u64, &g, 1);
     sys_close(p_go[1] as u64);
