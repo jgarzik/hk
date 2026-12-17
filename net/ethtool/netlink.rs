@@ -263,7 +263,7 @@ fn resolve_dev(sk: &NlSock, rh: &ReqHdr<'_>) -> Result<Arc<NetDevice>, KernelErr
     if let Some(idx) = rh.dev_index {
         let dev = net.dev_get_by_index(idx).ok_or(KernelError::NoDevice)?;
         if let Some(name) = rh.dev_name
-            && dev.name() != name
+            && !dev.name_eq(name)
         {
             return Err(KernelError::NoDevice);
         }
@@ -278,7 +278,7 @@ fn resolve_dev(sk: &NlSock, rh: &ReqHdr<'_>) -> Result<Arc<NetDevice>, KernelErr
 fn put_reply_hdr(m: &mut Msg, attr_id: u16, dev: &NetDevice) {
     let n = m.nest_start(attr_id | NLA_F_NESTED);
     m.u32(ETHTOOL_A_HEADER_DEV_INDEX, dev.ifindex());
-    m.str(ETHTOOL_A_HEADER_DEV_NAME, dev.name());
+    m.str(ETHTOOL_A_HEADER_DEV_NAME, &dev.name());
     let _ = m.nest_end(n);
 }
 
@@ -566,7 +566,7 @@ fn fill_for_dev(
 
 struct EthDump {
     req: EthReq,
-    last_ifindex: u32,
+    pos: usize,
     seq: u32,
     pid: u32,
 }
@@ -575,11 +575,7 @@ impl DumpCb for EthDump {
     fn fill(&mut self, sk: &NlSock, buf: &mut Vec<u8>) -> Result<bool, KernelError> {
         let limit = DUMP_SIZE.saturating_sub(NLMSG_HDRLEN + 4);
         let devs = sk.net().devices();
-        for dev in &devs {
-            let idx = dev.ifindex();
-            if idx <= self.last_ifindex {
-                continue;
-            }
+        for dev in devs.iter().skip(self.pos) {
             match fill_for_dev(self.req, dev, NLM_F_MULTI, self.seq, self.pid) {
                 Ok(msg) => {
                     if !buf.is_empty() && buf.len() + msg.len() > limit {
@@ -590,7 +586,7 @@ impl DumpCb for EthDump {
                 Err(KernelError::OperationNotSupported) => {}
                 Err(e) => return Err(e),
             }
-            self.last_ifindex = idx;
+            self.pos += 1;
         }
         Ok(true)
     }
@@ -632,7 +628,7 @@ fn dispatch(
                 }
                 let cb: Box<dyn DumpCb> = try_box(EthDump {
                     req,
-                    last_ifindex: 0,
+                    pos: 0,
                     seq: h.seq,
                     pid: sk.portid(),
                 })?;

@@ -46,7 +46,7 @@ pub(super) fn flow_hash(frame: &[u8], symmetric: bool) -> u32 {
     let proto = ip[9];
     let frag = u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0;
     let ihl = usize::from(ip[0] & 0xf) * 4;
-    let (mut sp, mut dp) = match (proto, ip.get(ihl..ihl + 4)) {
+    let (mut sp, mut dp) = match (proto, (ihl >= 20).then(|| ip.get(ihl..ihl + 4)).flatten()) {
         (6 | 17 | 132, Some(p)) if !frag => (
             u16::from_be_bytes([p[0], p[1]]),
             u16::from_be_bytes([p[2], p[3]]),

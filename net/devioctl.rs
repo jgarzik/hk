@@ -37,6 +37,7 @@ pub const SIOCGIFNETMASK: u32 = 0x891B;
 pub const SIOCSIFNETMASK: u32 = 0x891C;
 pub const SIOCGIFMTU: u32 = 0x8921;
 pub const SIOCSIFMTU: u32 = 0x8922;
+pub const SIOCSIFNAME: u32 = 0x8923;
 pub const SIOCGIFHWADDR: u32 = 0x8927;
 pub const SIOCGIFINDEX: u32 = 0x8933;
 pub const SIOCGIFTXQLEN: u32 = 0x8942;
@@ -230,7 +231,7 @@ pub fn ioctl(net: &NetNamespace, inet: bool, cmd: u32, arg: u64) -> Result<i64, 
         SIOCGIFNAME | SIOCGIFINDEX | SIOCGIFFLAGS | SIOCGIFMTU | SIOCGIFHWADDR | SIOCGIFTXQLEN => {
             ioctl_rw::<Ifreq>(arg, |ifr| dev_ifreq(net, cmd, ifr))
         }
-        SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFTXQLEN => {
+        SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFNAME | SIOCSIFTXQLEN => {
             ioctl_write::<Ifreq>(arg, |mut ifr| dev_ifreq(net, cmd, &mut ifr))
         }
         SIOCGIFADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK if inet => {
@@ -250,12 +251,12 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
         let dev = net
             .dev_get_by_index(ifr.i32() as u32)
             .ok_or(KernelError::NoDevice)?;
-        ifr.set_name(dev.name());
+        ifr.set_name(&dev.name());
         return Ok(());
     }
     // Changes look the device up under RTNL (Linux dev_ifsioc runs
     // under rtnl_lock): an unregistered device is never found
-    let r = if matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFTXQLEN) {
+    let r = if matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFNAME | SIOCSIFTXQLEN) {
         need_admin()?;
         Some(rtnl::lock())
     } else {
@@ -275,6 +276,16 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
         SIOCSIFMTU => {
             let r = r.as_ref().ok_or(KernelError::InvalidArgument)?;
             rtnl::dev_set_mtu(r, net, &dev, ifr.i32(), NlInfo::default())?;
+        }
+        SIOCSIFNAME => {
+            let r = r.as_ref().ok_or(KernelError::InvalidArgument)?;
+            let n = ifr.data[..IFNAMSIZ - 1]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(IFNAMSIZ - 1);
+            let new_name =
+                core::str::from_utf8(&ifr.data[..n]).map_err(|_| KernelError::InvalidArgument)?;
+            rtnl::dev_change_name(r, net, &dev, new_name, NlInfo::default())?;
         }
         SIOCSIFTXQLEN => {
             let q = ifr.i32();
@@ -309,7 +320,7 @@ fn ifconf(net: &NetNamespace, arg: u64) -> Result<i64, KernelError> {
             }
             if !dst.is_null() {
                 let mut r = Ifreq::zeroed();
-                r.set_name(ifa.label.as_str());
+                r.set_name(ifa.label().as_str());
                 r.set_sin(ifa.local);
                 dst.offset(count)
                     .ok_or(KernelError::BadAddress)?
@@ -358,8 +369,8 @@ fn devinet(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), KernelEr
     let dev = dev_by_name(net, label.split(':').next().unwrap_or(""))?;
     let addrs = &dev.in_dev().ifa_list;
     let found = addrs
-        .find(|a| family == AF_INET && a.label.as_str() == label && a.local == sin)
-        .or_else(|| addrs.find(|a| a.label.as_str() == label));
+        .find(|a| family == AF_INET && a.label().as_str() == label && a.local == sin)
+        .or_else(|| addrs.find(|a| a.label().as_str() == label));
     let ctx = Ctx {
         r: &r,
         net,
@@ -415,6 +426,7 @@ impl Ctx<'_> {
                 let mut n = o.dup();
                 n.broadcast = Ipv4Addr(0);
                 n.scope = RT_SCOPE_UNIVERSE;
+                n.set_lifetime(ifaddr::INFINITY_LIFE_TIME, ifaddr::INFINITY_LIFE_TIME);
                 n
             }
             None => InIfaddr::new(sin, plen, label),
@@ -477,8 +489,19 @@ fn bad_mask(mask: Ipv4Addr, addr: Ipv4Addr) -> Option<u8> {
 fn rt_ioctl(net: &NetNamespace, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     need_admin()?;
     ioctl_write::<RtEntry>(arg, |rt| {
+        // Copy rt_dev from user memory BEFORE acquiring global RTNL so a
+        // slow/faulting user pointer never stalls RTNL (Linux ip_rt_ioctl).
+        let dev_label = if rt.rt_dev != 0 {
+            let raw = strndup_user_bytes(rt.rt_dev, IFNAMSIZ).map_err(|e| match e {
+                UaccessError::TooLong => KernelError::NoDevice,
+                _ => KernelError::BadAddress,
+            })?;
+            Some(raw)
+        } else {
+            None
+        };
         let r = rtnl::lock();
-        let cfg = rtentry_cfg(net, cmd, &rt)?;
+        let cfg = rtentry_cfg(net, cmd, &rt, dev_label.as_deref())?;
         if cmd == SIOCDELRT {
             fib::fib_table_delete(&r, net, &cfg)?;
         } else {
@@ -489,13 +512,17 @@ fn rt_ioctl(net: &NetNamespace, cmd: u32, arg: u64) -> Result<i64, KernelError> 
 }
 
 /// Linux rtentry_to_fib_config
-fn rtentry_cfg(net: &NetNamespace, cmd: u32, rt: &RtEntry) -> Result<FibConfig, KernelError> {
+fn rtentry_cfg(
+    net: &NetNamespace,
+    cmd: u32,
+    rt: &RtEntry,
+    dev_label: Option<&[u8]>,
+) -> Result<FibConfig, KernelError> {
     let (dfam, dst) = rt.rt_dst.ip();
     let (gfam, gw) = rt.rt_gateway.ip();
     let (mfam, mask) = rt.rt_genmask.ip();
     let flags = rt.rt_flags;
     let metric = rt.rt_metric;
-    let devp = rt.rt_dev;
     if dfam != AF_INET {
         return Err(KernelError::AddressFamilyNotSupported);
     }
@@ -524,12 +551,8 @@ fn rtentry_cfg(net: &NetNamespace, cmd: u32, rt: &RtEntry) -> Result<FibConfig, 
     }
     cfg.scope = RT_SCOPE_NOWHERE;
     cfg.rtype = RouteType::Unicast as u8;
-    if devp != 0 {
-        let raw_name = strndup_user_bytes(devp, IFNAMSIZ).map_err(|e| match e {
-            UaccessError::TooLong => KernelError::NoDevice,
-            _ => KernelError::BadAddress,
-        })?;
-        let label = core::str::from_utf8(&raw_name).map_err(|_| KernelError::NoDevice)?;
+    if let Some(raw_name) = dev_label {
+        let label = core::str::from_utf8(raw_name).map_err(|_| KernelError::NoDevice)?;
         let devname = label.split(':').next().unwrap_or("");
         let dev = dev_by_name(net, devname)?;
         cfg.oif = dev.ifindex();
@@ -537,7 +560,7 @@ fn rtentry_cfg(net: &NetNamespace, cmd: u32, rt: &RtEntry) -> Result<FibConfig, 
             let ifa = dev
                 .in_dev()
                 .ifa_list
-                .find(|a| a.label.as_str() == label)
+                .find(|a| a.label().as_str() == label)
                 .ok_or(KernelError::NoDevice)?;
             cfg.prefsrc = Some(ifa.local);
         }

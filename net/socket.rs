@@ -516,7 +516,10 @@ pub const SO_RCVTIMEO_OLD: i32 = 20;
 pub const SO_SNDTIMEO_OLD: i32 = 21;
 pub const SO_BINDTODEVICE: i32 = 25;
 pub const SO_ATTACH_FILTER: i32 = 26;
+pub const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
 pub const SO_DETACH_FILTER: i32 = 27;
+pub const SO_DETACH_BPF: i32 = SO_DETACH_FILTER;
+pub const SO_ATTACH_BPF: i32 = 50;
 pub const SO_TIMESTAMP_OLD: i32 = 29;
 pub const SO_ACCEPTCONN: i32 = 30;
 pub const SO_SNDBUFFORCE: i32 = 32;
@@ -576,16 +579,6 @@ fn prio_allowed(val: i32) -> bool {
     (0..=6).contains(&val) || cap(crate::task::CAP_NET_RAW) || cap(crate::task::CAP_NET_ADMIN)
 }
 
-/// Families whose receive path currently enforces `Sock.filter` (Phase 3 NW
-/// extends classic socket filters to TCP/UDP/raw/ping/unix).
-fn filter_supported(family: u16) -> Result<(), KernelError> {
-    if family == AF_PACKET || family == AF_NETLINK {
-        Ok(())
-    } else {
-        Err(KernelError::NoProtocolOption)
-    }
-}
-
 /// setsockopt(SOL_SOCKET)
 pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), KernelError> {
     let sk = s.sk();
@@ -593,7 +586,6 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         return bindtodevice(sk, v);
     }
     if opt == SO_ATTACH_FILTER {
-        filter_supported(sk.family)?;
         let locked = sk.flag(sf::FILTER_LOCKED);
         let f = try_arc(crate::net::filter::read_fprog(v, locked)?)?;
         let old = {
@@ -609,7 +601,6 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         return Ok(());
     }
     if opt == SO_DETACH_FILTER {
-        filter_supported(sk.family)?;
         let _ = v.int()?;
         let old = {
             let mut slot = sk.filter.write();
@@ -626,8 +617,30 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
     }
     let val = v.int()?;
     match opt {
+        SO_ATTACH_BPF => {
+            if v.len != 4 {
+                return Err(KernelError::InvalidArgument);
+            }
+            if sk.flag(sf::FILTER_LOCKED) {
+                return Err(KernelError::NotPermitted);
+            }
+            let (prog, prog_type) = crate::bpf::fd::get_bpf_prog_info_from_fd(val)?;
+            if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
+                return Err(KernelError::InvalidArgument);
+            }
+            let f = try_arc(crate::net::filter::Filter::from_ebpf(prog))?;
+            let old = {
+                let mut slot = sk.filter.write();
+                if sk.flag(sf::FILTER_LOCKED) {
+                    drop(slot);
+                    drop(f);
+                    return Err(KernelError::NotPermitted);
+                }
+                slot.replace(f)
+            };
+            drop(old);
+        }
         SO_LOCK_FILTER => {
-            filter_supported(sk.family)?;
             if val == 0 && sk.flag(sf::FILTER_LOCKED) {
                 return Err(KernelError::NotPermitted);
             }
@@ -768,6 +781,45 @@ fn bind_ifindex(sk: &Sock, idx: i32) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// getsockopt(SOL_SOCKET, SO_GET_FILTER) (Linux `sk_get_filter`):
+/// `in_len` and the returned count are in `struct sock_filter` blocks (8 bytes
+/// each), not bytes. Returns 0 when no filter is attached, `EACCES` for an
+/// eBPF filter (`SO_ATTACH_BPF`), `orig.len()` without copying when `in_len == 0`,
+/// `EINVAL` when `0 < in_len < orig.len()`, or copies the classic instructions
+/// and returns `orig.len()`.
+pub fn sock_get_filter(
+    s: &dyn ProtoOps,
+    val: crate::uaccess::UserPtr<u8>,
+    in_len: usize,
+) -> Result<usize, KernelError> {
+    let filter = s.sk().filter.read().clone();
+    let Some(f) = filter else {
+        return Ok(0);
+    };
+    let Some(orig) = f.orig_insns() else {
+        return Err(KernelError::PermissionDenied);
+    };
+    let n = orig.len();
+    if in_len == 0 {
+        return Ok(n);
+    }
+    if in_len < n {
+        return Err(KernelError::InvalidArgument);
+    }
+    let byte_len = n * 8;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(byte_len)
+        .map_err(|_| KernelError::OutOfMemory)?;
+    for insn in orig {
+        raw.extend_from_slice(&insn.code.to_ne_bytes());
+        raw.push(insn.jt);
+        raw.push(insn.jf);
+        raw.extend_from_slice(&insn.k.to_ne_bytes());
+    }
+    crate::uaccess::copy_to_user(val.addr(), &raw).map_err(|_| KernelError::BadAddress)?;
+    Ok(n)
+}
+
 /// getsockopt(SOL_SOCKET)
 pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError> {
     let sk = s.sk();
@@ -794,10 +846,7 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
         // Linux sock_getsockopt: only with a set_peek_off
         SO_PEEK_OFF if s.has_set_peek_off() => int(sk.peek_off.load(Ordering::Relaxed)),
         SO_PEEK_OFF => Err(KernelError::OperationNotSupported),
-        SO_LOCK_FILTER => {
-            filter_supported(sk.family)?;
-            int(i32::from(sk.flag(sf::FILTER_LOCKED)))
-        }
+        SO_LOCK_FILTER => int(i32::from(sk.flag(sf::FILTER_LOCKED))),
         SO_COOKIE => Ok(OptOut::Bytes(
             sk.ino.load(Ordering::Acquire).to_ne_bytes().to_vec(),
         )),

@@ -85,19 +85,21 @@ fn route_seq_show(m: &mut crate::fs::proc::seq::SeqBuf, e: &crate::net::inet::fi
     if matches!(e.rtype, RouteType::Unreachable | RouteType::Prohibit) {
         flags |= RTF_REJECT;
     }
-    if e.gateway.is_some() {
+    let gw = e.first_gateway();
+    if gw.is_some() {
         flags |= RTF_GATEWAY;
     }
     if e.dst_len == 32 {
         flags |= RTF_HOST;
     }
     m.setwidth(127);
+    let dev_name = e.first_dev().map(|d| d.name());
     let _ = write!(
         m,
         "{}\t{:08X}\t{:08X}\t{:04X}\t{}\t{}\t{}\t{:08X}\t{}\t{}\t{}",
-        e.dev.as_ref().map_or("*", |d| d.name()),
+        dev_name.as_deref().unwrap_or("*"),
         raw(e.dst),
-        raw(e.gateway.unwrap_or_default()),
+        raw(gw.unwrap_or_default()),
         flags,
         0,
         0,

@@ -22,6 +22,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use spin::Once;
 
@@ -140,7 +141,7 @@ static DEVICES_LIST: SpinMutex<crate::util::list::ArcList<DevKset>> =
 
 /// A device (Linux struct device)
 pub struct Device {
-    name: String,
+    name: RwLock<Arc<str>>,
     parent: Option<Arc<Device>>,
     pub bus: Option<&'static BusType>,
     pub class: Option<&'static Class>,
@@ -148,8 +149,8 @@ pub struct Device {
     pub devtype: Option<&'static str>,
     data: Option<DevData>,
     attrs: Option<AttrsFn>,
-    /// Network namespace tag (0: none)
-    pub ns: u64,
+    /// Network namespace tag (0: none); updated on `rename_ns`
+    ns: AtomicU64,
     /// Explicit directory to go in (no parent device)
     dir: Option<Arc<KNode>>,
     kobj: Once<Arc<KNode>>,
@@ -194,8 +195,58 @@ impl Attr for UeventAttr {
 }
 
 impl Device {
-    pub fn name(&self) -> &str {
-        &self.name
+    pub fn name(&self) -> Arc<str> {
+        self.name.read().clone()
+    }
+
+    pub fn ns(&self) -> u64 {
+        self.ns.load(Ordering::Acquire)
+    }
+
+    /// Emit a `"remove"` uevent in `self`'s current namespace (Linux
+    /// `kobject_uevent(KOBJ_REMOVE)` prior to cross-namespace move).
+    pub fn uevent_remove(self: &Arc<Self>) {
+        if self.kobj.get().is_some() {
+            super::uevent::uevent(self, super::uevent::Action::Remove);
+        }
+    }
+
+    /// Rename `self` and/or move it to namespace tag `new_ns` (Linux
+    /// `device_rename` + `kobject_move`): renames the sysfs directory and
+    /// class symlink and updates `name`/`ns`. Same-namespace renames send
+    /// `"move"` with `DEVPATH_OLD`; cross-namespace moves send `"add"` in
+    /// the target namespace (the caller emits `"remove"` in the old
+    /// namespace first via [`uevent_remove`](Self::uevent_remove)).
+    pub fn rename_ns(self: &Arc<Self>, new_name: &str, new_ns: u64) -> Result<(), KernelError> {
+        let Some(dir) = self.kobj.get() else {
+            return Err(KernelError::NoDevice);
+        };
+        let old_name = self.name();
+        let old_ns = self.ns();
+        let old_path = dir.path();
+
+        dir.rename_ns(new_name.as_bytes(), new_ns)?;
+
+        if let Some(c) = self.class
+            && let Some(link) = c.dir().find_ns(old_name.as_bytes(), old_ns)
+            && let Err(e) = link.rename_ns(new_name.as_bytes(), new_ns)
+        {
+            let _ = dir.rename_ns(old_name.as_bytes(), old_ns);
+            return Err(e);
+        }
+
+        let new_arc: Arc<str> = Arc::from(new_name);
+        let prev = core::mem::replace(&mut *self.name.write(), new_arc);
+        self.ns.store(new_ns, Ordering::Release);
+        drop(prev);
+
+        if new_ns != old_ns {
+            super::uevent::uevent(self, super::uevent::Action::Add);
+        } else {
+            let devpath_old = [b"DEVPATH_OLD=".as_slice(), &old_path].concat();
+            super::uevent::uevent_env(self, super::uevent::Action::Move, &[devpath_old]);
+        }
+        Ok(())
     }
 
     pub fn parent(&self) -> Option<&Arc<Device>> {
@@ -220,7 +271,7 @@ impl Device {
             return n;
         }
         DevNode {
-            name: self.name.replace('!', "/"),
+            name: self.name().replace('!', "/"),
             mode: 0,
         }
     }
@@ -329,12 +380,14 @@ impl Device {
     /// Linux device_add: each step it completes is recorded, so a
     /// failure undoes exactly those (Linux's error unwinding)
     fn add(&self) -> Result<(), KernelError> {
+        let name = self.name();
+        let ns = self.ns();
         let dir = {
             // Glue directories are found or made, and the device's made
             // in one, under GLUE (Linux gdp_mutex)
             let _g = GLUE.lock();
             self.parent_dir()?
-                .create_dir_ns(self.name.as_bytes(), 0o755, self.ns)?
+                .create_dir_ns(name.as_bytes(), 0o755, ns)?
         };
         self.kobj.call_once(|| dir.clone());
         self.added.lock().dir = true;
@@ -343,7 +396,7 @@ impl Device {
         if let Some(c) = self.class {
             let cdir = c.dir();
             dir.create_link(b"subsystem", cdir)?;
-            cdir.create_link_ns(self.name.as_bytes(), &dir, self.ns)?;
+            cdir.create_link_ns(name.as_bytes(), &dir, ns)?;
             self.added.lock().class_link = true;
             if let Some(p) = &self.parent {
                 dir.create_link(b"device", p.kobj())?;
@@ -432,7 +485,7 @@ impl Device {
         if let Some(c) = self.class
             && a.class_link
         {
-            c.dir().remove_child_ns(self.name.as_bytes(), self.ns);
+            c.dir().remove_child_ns(self.name().as_bytes(), self.ns());
         }
         if !a.dir {
             return;
@@ -454,7 +507,7 @@ impl Device {
 /// Create and register a device (Linux device_create)
 pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
     let d = try_arc_cyclic(|me| Device {
-        name: info.name,
+        name: RwLock::new(Arc::from(info.name.as_str())),
         parent: info.parent.cloned(),
         bus: info.bus,
         class: info.class,
@@ -462,7 +515,7 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
         devtype: info.devtype,
         data: info.data,
         attrs: info.attrs,
-        ns: info.ns,
+        ns: AtomicU64::new(info.ns),
         dir: info.dir,
         kobj: Once::new(),
         lock: Mutex::new(false),

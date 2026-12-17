@@ -45,6 +45,8 @@ pub struct Rtable {
     /// The route it came from (Linux the fib_info its nexthop is in),
     /// for a unicast route out of the FIB
     pub fi: Option<Arc<FibEntry>>,
+    /// Exception table of the selected nexthop (PMTU)
+    pub nh_exceptions: Option<Arc<NhExceptions>>,
 }
 
 impl Rtable {
@@ -91,7 +93,7 @@ pub fn input_fwd(net: &NetNamespace, daddr: Ipv4Addr) -> Option<Arc<NetDevice>> 
     if e.rtype != RouteType::Unicast {
         return None;
     }
-    e.dev.clone()
+    e.select_nh(&key, net.hash_mix).ok().map(|nh| nh.dev)
 }
 
 /// lo's index (Linux LOOPBACK_IFINDEX): the input interface of an
@@ -108,6 +110,7 @@ fn zeronet(a: Ipv4Addr) -> bool {
 /// socket (Linux sock_net_uid(net, NULL): the namespace's root, 0 here)
 #[derive(Clone, Copy, Default)]
 pub struct OutKey {
+    pub tos: u8,
     pub mark: u32,
     pub uid: u32,
     pub proto: u8,
@@ -146,9 +149,9 @@ pub fn output_key(
     let genid = fnhe_genid(net);
     if rt.rtype == RouteType::Unicast
         && let Some(m) = rt
-            .fi
+            .nh_exceptions
             .as_ref()
-            .and_then(|fi| fi.exceptions.find(rt.daddr, genid))
+            .and_then(|ex| ex.find(rt.daddr, genid))
     {
         rt.mtu = rt.mtu.min(m);
     }
@@ -205,6 +208,7 @@ fn output_fib(
         saddr,
         oif,
         iif: LOOPBACK_IFINDEX,
+        tos: k.tos,
         mark: k.mark,
         uid: k.uid,
         proto: k.proto,
@@ -233,25 +237,149 @@ fn output_fib(
         rt.rtype = RouteType::Local;
         return Ok(rt);
     }
-    let dev = res.dev.clone().ok_or(KernelError::NetworkUnreachable)?;
+    let nh = res.select_nh(&key, net.hash_mix)?;
     if saddr.is_unspecified() {
         saddr = match res.prefsrc {
             Some(p) => p,
-            None => inet_select_addr(net, &dev, res.gateway.unwrap_or_default(), res.scope)
+            None => inet_select_addr(net, &nh.dev, nh.gateway.unwrap_or_default(), res.scope)
                 .unwrap_or_default(),
         };
     }
     let gw = if res.rtype == RouteType::Broadcast {
         None
     } else {
-        res.gateway
+        nh.gateway
     };
-    let mut rt = make(dev, daddr, saddr, gw, res.table)?;
+    let mut rt = make(nh.dev, daddr, saddr, gw, res.table)?;
     if res.rtype == RouteType::Broadcast {
         rt.rtype = RouteType::Broadcast;
     }
     rt.fi = Some(res);
+    rt.nh_exceptions = Some(nh.exceptions);
     Ok(rt)
+}
+
+/// Simulate an incoming packet route lookup (`ip route get ... iif <dev>`,
+/// Linux `ip_route_input_slow` called from `inet_rtm_getroute`).
+pub fn input_key(
+    net: &NetNamespace,
+    daddr: Ipv4Addr,
+    saddr: Ipv4Addr,
+    iif: u32,
+    k: &OutKey,
+) -> Result<Rtable, KernelError> {
+    use crate::net::inet::devconf::ci;
+
+    let in_dev = net.dev_get_by_index(iif).ok_or(KernelError::NoDevice)?;
+    let lo = || net.loopback().ok_or(KernelError::NetworkUnreachable);
+
+    // Martian source / destination checks (Linux ip_route_input_slow).
+    if saddr.is_multicast() || saddr.is_broadcast() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if daddr.is_broadcast() {
+        let dev = lo()?;
+        let mtu = dev.mtu();
+        return Ok(Rtable {
+            dev,
+            rtype: RouteType::Broadcast,
+            saddr: Ipv4Addr(0),
+            daddr,
+            gateway: None,
+            table: crate::net::inet::fib::RT_TABLE_LOCAL,
+            mtu,
+            fi: None,
+            nh_exceptions: None,
+        });
+    }
+    if zeronet(saddr) || zeronet(daddr) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let route_localnet = in_dev.in_dev().cnf.get(ci::ROUTE_LOCALNET) != 0;
+    if !in_dev.is_loopback() && !route_localnet && (saddr.is_loopback() || daddr.is_loopback()) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if daddr.is_multicast() {
+        let dev = lo()?;
+        let mtu = dev.mtu();
+        return Ok(Rtable {
+            dev,
+            rtype: RouteType::Multicast,
+            saddr: Ipv4Addr(0),
+            daddr,
+            gateway: None,
+            table: 0,
+            mtu,
+            fi: None,
+            nh_exceptions: None,
+        });
+    }
+
+    let fwd = in_dev.in_dev().cnf.get(ci::FORWARDING) != 0;
+    let key = FlowKey {
+        daddr,
+        saddr,
+        oif: 0,
+        iif,
+        tos: k.tos,
+        mark: k.mark,
+        uid: k.uid,
+        proto: k.proto,
+        sport: k.sport,
+        dport: k.dport,
+        ..Default::default()
+    };
+    let e = match net.fib.lookup(&key) {
+        Ok(e) => e,
+        Err(err) => {
+            if !fwd {
+                return Err(KernelError::HostUnreachable);
+            }
+            return Err(err);
+        }
+    };
+
+    match e.rtype {
+        RouteType::Local | RouteType::Broadcast => {
+            // Linux ip_rt_get_dev: VRF master if any, else loopback_dev (lo).
+            let dev = lo()?;
+            let mtu = dev.mtu();
+            Ok(Rtable {
+                dev,
+                rtype: e.rtype,
+                saddr: Ipv4Addr(0),
+                daddr,
+                gateway: None,
+                table: e.table,
+                mtu,
+                fi: Some(e),
+                nh_exceptions: None,
+            })
+        }
+        RouteType::Unicast => {
+            if !fwd {
+                return Err(KernelError::HostUnreachable);
+            }
+            let nh = e.select_nh(&key, net.hash_mix)?;
+            let mut mtu = nh.dev.mtu();
+            let genid = fnhe_genid(net);
+            if let Some(m) = nh.exceptions.find(daddr, genid) {
+                mtu = mtu.min(m);
+            }
+            Ok(Rtable {
+                dev: nh.dev,
+                rtype: RouteType::Unicast,
+                saddr: Ipv4Addr(0),
+                daddr,
+                gateway: nh.gateway,
+                table: e.table,
+                mtu,
+                fi: Some(e),
+                nh_exceptions: Some(nh.exceptions),
+            })
+        }
+        _ => Err(KernelError::InvalidArgument),
+    }
 }
 
 /// Validate a caller-chosen source address (Linux
@@ -309,6 +437,7 @@ fn make(
         table,
         mtu,
         fi: None,
+        nh_exceptions: None,
     })
 }
 
@@ -509,6 +638,27 @@ fn fnhe_remove_oldest(chain: &FnheChain, o: &mut FnheLock) {
 /// never below ip_rt_min_pmtu, as an exception on its nexthop (Linux
 /// __ip_rt_update_pmtu -> update_or_create_fnhe)
 pub fn update_pmtu(net: &NetNamespace, rt: &Rtable, mtu: u32) {
+    let expires = crate::net::neigh::now_ms() + PMTU_EXPIRES;
+    let genid = fnhe_genid(net);
+    // Linux __ip_rt_update_pmtu: for multipath routes (inline or nexthop
+    // group), evaluate each hop's own MTU so a smaller-MTU sibling hop does
+    // not suppress updates on higher-MTU hops.
+    if let Some(fi) = &rt.fi
+        && fi.nh_count() > 1
+    {
+        fi.for_each_nh_exceptions(|hop_mtu, ex| {
+            let cur = ex.find(rt.daddr, genid).map_or(hop_mtu, |p| p.min(hop_mtu));
+            if mtu < cur {
+                let clamped = if mtu < MIN_PMTU {
+                    cur.min(MIN_PMTU)
+                } else {
+                    mtu
+                };
+                ex.update(rt.daddr, clamped, expires, genid);
+            }
+        });
+        return;
+    }
     let cur = rt.mtu;
     if mtu >= cur {
         return;
@@ -518,10 +668,8 @@ pub fn update_pmtu(net: &NetNamespace, rt: &Rtable, mtu: u32) {
     } else {
         mtu
     };
-    if let Some(fi) = &rt.fi {
-        let expires = crate::net::neigh::now_ms() + PMTU_EXPIRES;
-        fi.exceptions
-            .update(rt.daddr, mtu, expires, fnhe_genid(net));
+    if let Some(ex) = &rt.nh_exceptions {
+        ex.update(rt.daddr, mtu, expires, genid);
     }
 }
 

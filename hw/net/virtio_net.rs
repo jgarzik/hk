@@ -395,7 +395,7 @@ impl NetDeviceOps for VirtioNetOps {
     }
 
     /// NAPI off (waits for a running poll), then suppress RX interrupts
-    fn stop(&self) -> Result<(), KernelError> {
+    fn stop(&self, _dev: &NetDevice) -> Result<(), KernelError> {
         napi_disable(&self.device.napi);
         let mut rx = self.device.rx.lock();
         if let Some(rx) = rx.as_mut() {

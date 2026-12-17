@@ -8,6 +8,7 @@ pub mod fib;
 pub mod fib_rules;
 pub mod frag;
 pub mod ifaddr;
+pub mod nexthop;
 pub mod options;
 pub mod peer;
 pub mod port;

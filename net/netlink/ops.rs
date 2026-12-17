@@ -41,10 +41,10 @@ fn group_mask(group: u32) -> u32 {
     }
 }
 
-/// Sending to a port or group needs CAP_NET_ADMIN for NETLINK_ROUTE
-/// (Linux netlink_allowed(NL_CFG_F_NONROOT_SEND))
-fn may_send_to(pid: u32, group: u32) -> Result<(), KernelError> {
-    if (pid != 0 || group != 0) && !crate::task::capable(crate::task::CAP_NET_ADMIN) {
+/// Sending to a port or group needs `NL_CFG_F_NONROOT_SEND` or `CAP_NET_ADMIN`
+/// (Linux `netlink_allowed(sock, NL_CFG_F_NONROOT_SEND)`).
+fn may_send_to(sk: &NlSock, pid: u32, group: u32) -> Result<(), KernelError> {
+    if (pid != 0 || group != 0) && !sk.may_send_nonroot() {
         return Err(KernelError::NotPermitted);
     }
     Ok(())
@@ -67,7 +67,7 @@ impl NlSock {
         } else {
             groups.trailing_zeros() + 1
         };
-        may_send_to(pid, group)?;
+        may_send_to(self, pid, group)?;
         Ok(NlDst {
             portid: pid,
             group,
@@ -115,7 +115,7 @@ impl NlSock {
         Ok(OptOut::Int(i32::from(self.has_flag(f))))
     }
 
-    fn arc(&self) -> Arc<NlSock> {
+    pub(super) fn arc(&self) -> Arc<NlSock> {
         self.me.upgrade().expect("netlink socket alive")
     }
 }
@@ -145,7 +145,7 @@ impl ProtoOps for NlSock {
             return Ok(());
         }
         let (pid, groups) = nladdr(a)?;
-        may_send_to(pid, groups)?;
+        may_send_to(self, pid, groups)?;
         NlSock::connect(&self.arc(), pid, groups)
     }
 

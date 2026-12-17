@@ -73,6 +73,9 @@ pub struct NetNamespace {
     /// IPv4 routing tables
     pub fib: Fib,
 
+    /// Nexthop objects (`RTM_*NEXTHOP`, `RTA_NH_ID`)
+    pub nexthops: crate::net::inet::nexthop::NhTable,
+
     /// Generation of path MTU exceptions (Linux net->fnhe_genid): one
     /// learned under an older generation counts as reset. Bumped by a
     /// write to net.ipv4.route.flush (`route::fnhe_genid_bump`), read by
@@ -246,6 +249,7 @@ impl NetNamespace {
             devices: RcuList::new(),
             next_ifindex: AtomicU32::new(1),
             fib: Fib::new()?,
+            nexthops: crate::net::inet::nexthop::NhTable::new(),
             fnhe_genid: AtomicU32::new(0),
             nl: Default::default(),
             tcp: Default::default(),
@@ -326,7 +330,7 @@ impl NetNamespace {
 
     /// Get a network device by name in this namespace
     pub fn get_device(&self, name: &str) -> Option<Arc<NetDevice>> {
-        self.devices.find(|d| d.name() == name)
+        self.devices.find(|d| d.name_eq(name))
     }
 
     /// Device with interface index `ifindex`
@@ -345,7 +349,7 @@ impl NetNamespace {
         let devs = self.devices();
         (0..)
             .map(|i| alloc::format!("{}{}{}", pre, i, post))
-            .find(|n| devs.iter().all(|d| d.name() != n))
+            .find(|n| devs.iter().all(|d| !d.name_eq(n)))
             .unwrap()
     }
 
@@ -378,17 +382,69 @@ impl NetNamespace {
     /// ifindex and set the device's netns (Linux register_netdevice:
     /// RTNL held, or the namespace not yet listed); readers see it at
     /// once (list_add_tail_rcu)
-    pub fn register_device(self: &Arc<Self>, dev: Arc<NetDevice>) {
-        let idx = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+    /// Register a network device in this namespace, honoring an optional
+    /// requested `want_idx` (`0` = allocate next unused in `1..=i32::MAX`;
+    /// non-zero returns `-EINVAL` if `> i32::MAX` or `-EBUSY` if already in
+    /// use, matching Linux `register_netdevice`).
+    pub fn register_device_at(
+        self: &Arc<Self>,
+        dev: Arc<NetDevice>,
+        want_idx: u32,
+    ) -> Result<(), KernelError> {
+        let idx = if want_idx != 0 {
+            if want_idx > i32::MAX as u32 {
+                return Err(KernelError::InvalidArgument);
+            }
+            if self.dev_get_by_index(want_idx).is_some() {
+                return Err(KernelError::Busy);
+            }
+            want_idx
+        } else {
+            loop {
+                let raw = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+                let candidate = raw & (i32::MAX as u32);
+                if candidate > 0 && self.dev_get_by_index(candidate).is_none() {
+                    break candidate;
+                }
+            }
+        };
         dev.set_net(self, idx);
         // Linux inetdev_init from the NETDEV_REGISTER notifier
-        dev.in_dev().init(self, dev.name());
+        dev.in_dev().init(self, &dev.name());
         self.devices.push_back(dev.clone());
         // NETDEV_REGISTER: rules naming it take its index (Linux
         // fib_rules_event's attach_rules)
         self.fib.rules.attach(&dev);
+        // Linux linkwatch_init_dev: reconcile pre-registration carrier state
+        dev.linkwatch_init();
         // Sleeping sysfs work
         crate::net::sysfs::netdev_register_kobject(&dev);
+        Ok(())
+    }
+
+    pub fn register_device(self: &Arc<Self>, dev: Arc<NetDevice>) {
+        let _ = self.register_device_at(dev, 0);
+    }
+
+    /// Reserve `prefer` ifindex in this namespace if free, otherwise allocate
+    /// the next unused ifindex in `1..=i32::MAX` (Linux `dev_index_reserve`).
+    pub fn alloc_ifindex_prefer(&self, prefer: u32) -> u32 {
+        if prefer > 0 && prefer <= i32::MAX as u32 && self.dev_get_by_index(prefer).is_none() {
+            return prefer;
+        }
+        loop {
+            let raw = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+            let idx = raw & (i32::MAX as u32);
+            if idx > 0 && self.dev_get_by_index(idx).is_none() {
+                return idx;
+            }
+        }
+    }
+
+    /// Link an already-created device into this namespace's device list
+    /// (used by `dev_change_net_namespace` under RTNL).
+    pub fn list_device(&self, dev: Arc<NetDevice>) {
+        self.devices.push_back(dev);
     }
 
     /// Take a device off this namespace's list (Linux

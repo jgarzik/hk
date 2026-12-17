@@ -423,6 +423,10 @@ pub fn run_all_tests() {
     net::rtnl_ack::run_tests();
     net::rtnl_link::run_tests();
     net::rtnl_link_set::run_tests();
+    net::vdev::run_tests();
+    net::ifaddr_life::run_tests();
+    net::route_iif::run_tests();
+    net::multipath::run_tests();
     net::fib_rules::run_tests();
     net::netdev_ioctl::run_tests();
     net::ethtool::run_tests();
@@ -442,6 +446,7 @@ pub fn run_all_tests() {
     net::packet_fanout::run_tests();
     net::packet_vnet::run_tests();
     net::packet_spkt::run_tests();
+    net::sock_filter::run_tests();
     net::fasync_tap::run_tests();
     net::tcp_xfer::run_tests();
     net::tcp_conn::run_tests();

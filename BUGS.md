@@ -169,21 +169,19 @@ No IP forwarding: net.ipv4.conf.*.forwarding
 (and ip_forward) is kept and propagated as Linux, but packets for other
 hosts are still dropped (no ip_forward / ip_route_input forwarding
 path). Of the net.ipv4.conf.* attributes (`net/inet/devconf.rs`) only
-forwarding, proxy_arp, proxy_arp_pvlan and medium_id act; the rest are
-kept and shown only (rp_filter, accept/send/secure_redirects, accept_source_route,
-accept_local, route_localnet, log_martians, arp_filter / announce /
-ignore / accept / notify / evict_nocarrier, shared_media, bootp_relay,
-tag, src_valid_mark, bc_forwarding, the IGMP knobs,
-drop_*, disable_xfrm / disable_policy, promote_secondaries), and a
-change sends no RTM_NEWNETCONF (hk has no netconf messages). Of the
+forwarding, proxy_arp, proxy_arp_pvlan, medium_id, route_localnet (in
+input-route checks) and promote_secondaries act; the rest are kept and
+shown only (rp_filter, accept/send/secure_redirects, accept_source_route,
+accept_local, log_martians, arp_filter / announce / ignore / accept /
+notify / evict_nocarrier, shared_media, bootp_relay, tag, src_valid_mark,
+bc_forwarding, the IGMP knobs, drop_*, disable_xfrm / disable_policy),
+and a change sends no RTM_NEWNETCONF (hk has no netconf messages). Of the
 neighbour sysctls (`net/core/neigh_sysctl.rs`) anycast_delay,
 interval_probe_time_ms and gc_interval are kept only.
-IP options (`net/inet/options.rs`): UDP, raw and ping sockets send
-IP_OPTIONS / IP_RETOPTS, ICMP replies and errors echo a packet's, but
-TCP keeps IP_OPTIONS without sending them (no icsk_ext_hdr_len in its
-MSS, no echo in SYN-ACKs, resets and accepted children: Linux
-tcp_v4_save_options, ip_send_unicast_reply); a received source route
-with hops left is dropped (no forwarding: ip_options_rcv_srr,
+IP options (`net/inet/options.rs`): UDP, raw, ping and TCP sockets send
+IP_OPTIONS / IP_RETOPTS, and ICMP replies, errors, TCP SYN-ACKs, accepted
+children and stateless resets echo incoming options; a received source
+route with hops left is dropped (no forwarding: ip_options_rcv_srr,
 ip_forward_options), and CIPSO is always refused (no DOI support).
 IP_TRANSPARENT binds and sends from foreign addresses, but nothing
 steers foreign traffic to a transparent socket (no netfilter TPROXY;
@@ -333,9 +331,7 @@ without it).
 
 **Location**: `net/packet/`
 
-Not implemented: SO_ATTACH_BPF, SO_GET_FILTER, and
-socket filters on non-packet sockets (ENOPROTOOPT; Linux runs them on
-every socket). Memberships only count promiscuity/allmulti users (the
+Memberships only count promiscuity/allmulti users (the
 drivers have no promiscuous or multicast filtering; set_promisc is a
 no-op on e1000 and virtio-net, which has no control queue: QEMU then
 delivers all frames).
@@ -349,10 +345,8 @@ prb_calc_retire_blk_tmo derives it from the block size on links of
 1 Gb/s and up, e.g. e1000, r8169). tp_rxhash (TP_FT_REQ_FILL_RXHASH) is a jhash of the flow, not
 Linux's siphash flow-dissector hash.
 Fanout: PACKET_FANOUT_FLAG_DEFRAG is kept but IPv4 fragments are not
-reassembled before hashing (Linux ip_check_defrag); PACKET_FANOUT_EBPF
-groups take no program (hk has no bpf(2): PACKET_FANOUT_DATA is EBADF
-or EINVAL, frames go to member 0); the flow hash is a jhash of the
-IPv4 5-tuple, not Linux's siphash flow dissector.
+reassembled before hashing (Linux ip_check_defrag); the flow hash is a
+jhash of the IPv4 5-tuple, not Linux's siphash flow dissector.
 PACKET_VNET_HDR: no GSO, so a send whose virtio_net_hdr asks for
 segmentation (longer than gso_size) is EINVAL where Linux segments it,
 and a NEEDS_CSUM checksum is completed in software before transmit
@@ -525,9 +519,6 @@ table, so they cannot be listed or read as files under /dev/mqueue
 (Linux mqueue_fs_type), and an mq_open descriptor does not open again
 through /proc/<pid>/fd or O_EMPTYPATH (ENXIO; Linux opens the queue
 through the mqueue mount).
-mq_notify with SIGEV_THREAD is EINVAL: Linux delivers that notice as
-a message on a netlink socket the caller names (NETLINK_NOTIFY_COOKIE,
-glibc's helper thread), and hk has no such path.
 
 ## Resource tree gaps
 
@@ -564,9 +555,7 @@ hub6, where Linux moves the port (uart_change_port).
 - cpu: no cpuN/topology, cache/ or online files and no MODALIAS
   (CONFIG_GENERIC_CPU_AUTOPROBE); node: no meminfo/numastat/vmstat.
 - net: no queues/, phys_port_*, speed/duplex or gro files; ifalias
-  is read-only (Linux ifalias_store under rtnl_trylock);
-  interfaces cannot be renamed or moved between namespaces, so no
-  "move" uevents.
+  is read-only (Linux ifalias_store under rtnl_trylock).
 - /sys/module lists built-in modules with drivers only; no parameters
   or version files (hk has no module parameters).
 
@@ -687,37 +676,26 @@ NTF_MANAGED and NTF_EXT_VALIDATED of RTM_NEWNEIGH are ignored (Linux
 stores and reports them, and probes managed entries periodically);
 ndm_type is always RTN_UNICAST (Linux arp_constructor types local and
 broadcast keys) and nda_cacheinfo.ndm_refcnt 0.
-Missing, each answered with a Linux errno rather than silently: link
-creation and rename (EOPNOTSUPP), multipath routes and nexthop objects
-(EOPNOTSUPP), input-route simulation `ip route get ... iif` (EOPNOTSUPP),
-address lifetimes are always infinite, promote_secondaries is off.
 Attribute policies are checked as attributes are read, not all at
 parse time (Linux nla_parse validates every one first, so with several
 bad attributes another may be named), and extended ACKs never carry
 NLMSGERR_ATTR_POLICY (Linux netlink_policy_dump_write_attr).
-Routing rules (`net/core/fib_rules.rs`): output lookups carry the
-socket's SO_MARK, owner uid, protocol and ports for UDP, TCP connect
-and data, raw and ping sockets, but never the TOS (rules on tos/dscp
-see 0), and TCP segments sent without the socket lock's send path
-(retransmit timers, TIME_WAIT, resets, SYN-ACKs) and ICMP replies carry
-no mark or uid (Linux: the connect-time flow, the skb's mark); `ip
-route get` passes no RTA_MARK/RTA_UID/RTA_IP_PROTO/ports. Rule dumps of
+Routing rules (`net/core/fib_rules.rs`): output lookups and `ip route get`
+carry TOS/DSCP, SO_MARK, owner uid, protocol and ports, while TCP
+segments sent without the socket lock's send path (retransmit timers,
+TIME_WAIT, resets, SYN-ACKs) and ICMP replies carry no mark or uid
+(Linux: the connect-time flow, the skb's mark). Rule dumps of
 other families are EAFNOSUPPORT (Linux lists the IPv6 and IPv4/IPv6
 multicast-routing defaults; hk registers no rules for them). Rule
 changes take RTNL (current Linux: RTNL only for the first custom rule,
 ops->lock after). No FIB notifier chain (call_fib_rule_notifiers).
-RTM_NEWLINK/RTM_SETLINK apply MTU, flags, group, alias, broadcast
-address, txqlen and GSO/GRO limits; the rest is refused with the errno
-Linux gives a device or driver lacking it, never ignored: moving a
-device to another namespace (IFLA_NET_NS_PID/FD; EOPNOTSUPP, lo EINVAL
-as Linux), renaming (EOPNOTSUPP: kernfs has no rename, Linux
-kernfs_rename_ns/device_rename and the "move" uevent, and device names
-are immutable), MAC address, carrier, master, VF, proto_down, XDP and
-per-family (IFLA_AF_SPEC) settings are EOPNOTSUPP. Operational state
-and link mode are EOPNOTSUPP unless the request leaves them as they are
-(hk derives operstate from the carrier: no stored dev->operstate,
-linkwatch rfc2863_policy or IF_LINK_MODE_DORMANT). GSO/GRO limits are
-kept and reported but bound nothing (no GSO/GRO). IFLA_TARGET_NETNSID /
+RTM_NEWLINK/RTM_SETLINK create `dummy` and `veth` links and apply MTU,
+flags, group, alias, broadcast address, txqlen, GSO/GRO limits, rename
+(`IFLA_IFNAME`), netns moves (`IFLA_NET_NS_PID`/`FD`), operational state
+(`IFLA_OPERSTATE`), and link mode (`IFLA_LINKMODE`); other link kinds,
+MAC address, carrier, master, VF, proto_down, XDP and per-family
+(`IFLA_AF_SPEC`) settings return EOPNOTSUPP. GSO/GRO limits are kept and
+reported but bound nothing (no GSO/GRO). IFLA_TARGET_NETNSID /
 IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 ## Ethtool, sock_diag and genetlink gaps
@@ -1305,7 +1283,3 @@ systemd degrades around cleanly:
 - **`autofs4` idle expiry (`fs/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
   `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
   time-based idle-timeout expiry returns `EAGAIN` (nothing expired).
-- **Classic socket filters outside `AF_PACKET` and `AF_NETLINK` (`net/socket.rs`)**:
-  `SO_ATTACH_FILTER`, `SO_DETACH_FILTER`, and `SO_LOCK_FILTER` currently
-  return `ENOPROTOOPT` on TCP/UDP/raw/ping/unix sockets until Phase 3
-  (`NW`) wires `Sock.filter` into their receive paths.

@@ -72,7 +72,7 @@ impl PacketSock {
         let mut b = alloc::vec![0u8; SA_LEN];
         b[0..2].copy_from_slice(&AF_PACKET.to_ne_bytes());
         if let Some(d) = self.dev(self.bound().1) {
-            b[2..2 + DEV_LEN].copy_from_slice(&dev_name(d.name()));
+            b[2..2 + DEV_LEN].copy_from_slice(&dev_name(&d.name()));
         }
         Ok(b)
     }
@@ -105,7 +105,7 @@ impl PacketSock {
         let cb = PktCb::spkt(
             t.dev.link().dev_type,
             proto,
-            dev_name(t.dev.name()),
+            dev_name(&t.dev.name()),
             t.frame.len(),
         );
         let Some(skb) = frame_skb(&t.frame[..snap], cb, self.sk.drops.load(Ordering::Relaxed))

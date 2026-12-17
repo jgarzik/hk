@@ -79,6 +79,7 @@ use crate::util::error::KernelError;
 
 pub const AF_NETLINK: i32 = 16;
 pub const NETLINK_ROUTE: i32 = 0;
+pub const NETLINK_USERSOCK: i32 = 2;
 pub const NETLINK_SOCK_DIAG: i32 = 4;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 pub const NETLINK_GENERIC: i32 = 16;
@@ -239,16 +240,24 @@ pub type NlInput = fn(&Arc<NlSock>, &[u8], bool, &Creds);
 pub struct NlProto {
     /// Multicast groups 1..=ngroups
     pub ngroups: u32,
+    /// Unprivileged sockets may send to non-zero portid/group (`NL_CFG_F_NONROOT_SEND`)
+    pub nonroot_send: bool,
+    /// Unprivileged sockets may subscribe to multicast groups (`NL_CFG_F_NONROOT_RECV`)
+    pub nonroot_recv: bool,
     pub input: Option<NlInput>,
 }
 
 static ROUTE: NlProto = NlProto {
     ngroups: RTNL_NGROUPS,
+    nonroot_send: false,
+    nonroot_recv: true,
     input: Some(rtnetlink::rcv),
 };
 
 static SOCK_DIAG: NlProto = NlProto {
     ngroups: 0,
+    nonroot_send: false,
+    nonroot_recv: true,
     input: Some(sock_diag::rcv),
 };
 
@@ -256,11 +265,22 @@ static UEVENT: NlProto = NlProto {
     // Linux __netlink_kernel_create clamps groups < 32 to 32; udev uses
     // group 1 (kernel uevents) and group 2 (udevd userspace uevents).
     ngroups: 32,
+    nonroot_send: false,
+    nonroot_recv: true,
     input: Some(crate::base::uevent::uevent_net_rcv),
+};
+
+static USERSOCK: NlProto = NlProto {
+    ngroups: 32,
+    nonroot_send: true,
+    nonroot_recv: false,
+    input: None,
 };
 
 static GENL: NlProto = NlProto {
     ngroups: 64,
+    nonroot_send: false,
+    nonroot_recv: true,
     input: Some(genetlink::rcv),
 };
 
@@ -268,6 +288,7 @@ static GENL: NlProto = NlProto {
 fn proto(protocol: i32) -> Option<&'static NlProto> {
     match protocol {
         NETLINK_ROUTE => Some(&ROUTE),
+        NETLINK_USERSOCK => Some(&USERSOCK),
         NETLINK_SOCK_DIAG => Some(&SOCK_DIAG),
         NETLINK_KOBJECT_UEVENT => Some(&UEVENT),
         NETLINK_GENERIC => Some(&GENL),
@@ -432,9 +453,22 @@ impl NlSock {
         *self.dst.lock()
     }
 
+    /// Linux `netlink_allowed(sock, NL_CFG_F_NONROOT_SEND)`.
+    pub fn may_send_nonroot(&self) -> bool {
+        self.proto.nonroot_send || self.net_capable(crate::task::CAP_NET_ADMIN, true)
+    }
+
+    /// Linux `netlink_allowed(sock, NL_CFG_F_NONROOT_RECV)`.
+    pub fn may_recv_mc(&self) -> bool {
+        self.proto.nonroot_recv || self.net_capable(crate::task::CAP_NET_ADMIN, true)
+    }
+
     /// Bind to `portid` or autobind (0); EINVAL if already bound to
     /// another port id, EADDRINUSE if taken
     pub fn bind(self: &Arc<Self>, portid: u32, groups: u32) -> Result<(), KernelError> {
+        if groups != 0 && !self.may_recv_mc() {
+            return Err(KernelError::NotPermitted);
+        }
         if self.bound.load(Ordering::Acquire) {
             if portid != self.portid() {
                 return Err(KernelError::InvalidArgument);
@@ -554,6 +588,9 @@ impl NlSock {
 
     /// Join (`on`) or leave a group (NETLINK_ADD/DROP_MEMBERSHIP)
     pub fn membership(self: &Arc<Self>, group: u32, on: bool) -> Result<(), KernelError> {
+        if !self.may_recv_mc() {
+            return Err(KernelError::NotPermitted);
+        }
         if group == 0 || group > self.proto.ngroups {
             return Err(KernelError::InvalidArgument);
         }
@@ -598,29 +635,11 @@ impl NlSock {
         self.rxq.lock().push_back(skb);
     }
 
-    /// Run the socket's attached cBPF filter (Linux sk_filter_trim_cap(..., 1)
-    /// in do_one_broadcast): returns false to drop, otherwise trims `skb` to
-    /// `max(1, res)` when smaller than the message length.
+    /// Run the socket's attached cBPF/eBPF filter (Linux sk_filter_trim_cap(..., 1)):
+    /// returns false to drop, otherwise trims `skb` to `max(1, res)` when smaller
+    /// than the message length.
     fn run_filter(&self, skb: &mut SkBuff) -> bool {
-        let filter = self.sk.filter.read().clone();
-        let Some(f) = filter else {
-            return true;
-        };
-        let data = skb.data();
-        let res = f.run(&crate::net::filter::Ctx {
-            data,
-            frame: data,
-            mark: self.sk.mark.load(Ordering::Relaxed),
-            ..Default::default()
-        });
-        if res == 0 {
-            return false;
-        }
-        let keep = (res as usize).max(1);
-        if keep < data.len() {
-            skb.set_len(keep);
-        }
-        true
+        self.sk.filter_trim_cap(skb, 1, 0)
     }
 
     /// Queue a kernel message (reply, ACK, notification, broadcast): runs any
@@ -644,6 +663,43 @@ impl NlSock {
         };
         self.push(skb);
         true
+    }
+
+    /// Attach and charge an mqueue `SIGEV_THREAD` 32-byte cookie to `self`
+    /// at registration time, waiting for receive-buffer room if full (Linux
+    /// `netlink_attachskb` called from `do_mq_notify`).
+    pub fn attach_notify_cookie(
+        self: &Arc<Self>,
+        cookie: Vec<u8>,
+    ) -> Result<AttachedCookie, KernelError> {
+        let skb = try_arc_gfp(kernel_skb(cookie, 0), Gfp::KERNEL)?;
+        let ts = skb.truesize();
+        let mut timeo = crate::net::sock::TIMEO_FOREVER;
+        loop {
+            if self.dead.load(Ordering::Acquire) {
+                return Err(KernelError::ConnectionRefused);
+            }
+            if self.charge(ts) {
+                return Ok(AttachedCookie {
+                    sock: Arc::clone(self),
+                    skb: Some(skb),
+                    ts,
+                });
+            }
+            timeo = wait_on(&self.wait, timeo, || {
+                self.has_room(ts) || self.dead.load(Ordering::Acquire)
+            })?;
+        }
+    }
+
+    /// Refund rmem charged by `attach_notify_cookie` when a registration is
+    /// aborted before delivery (Linux `netlink_detachskb`).
+    fn detach_rmem(&self, ts: usize) {
+        let prev = self.rmem.fetch_sub(ts, Ordering::AcqRel);
+        if prev == ts {
+            self.congested.store(false, Ordering::Release);
+        }
+        self.wait.wake_all();
     }
 
     /// Linux netlink_overrun: report ENOBUFS once per congestion episode
@@ -1150,6 +1206,57 @@ pub(super) fn walk_diag(net: &NetNamespace, mut f: impl FnMut(sock_diag::NlDiagE
             }
         }
     }
+}
+
+/// An mqueue `SIGEV_THREAD` cookie pre-charged to a netlink socket's receive
+/// buffer (Linux `netlink_attachskb` / `netlink_sendskb` / `netlink_detachskb`).
+/// Dropping without calling [`deliver`](Self::deliver) refunds the charge.
+pub struct AttachedCookie {
+    sock: Arc<NlSock>,
+    skb: Option<Arc<SkBuff>>,
+    ts: usize,
+}
+
+impl AttachedCookie {
+    /// Set `cookie[31] = status` and deliver directly to the socket's receive
+    /// queue without re-checking rcvbuf or running socket filters (Linux
+    /// `netlink_sendskb`).
+    pub fn deliver(mut self, status: u8) {
+        let Some(mut arc_skb) = self.skb.take() else {
+            return;
+        };
+        if self.sock.dead.load(Ordering::Acquire) {
+            self.sock.detach_rmem(self.ts);
+            return;
+        }
+        if let Some(skb) = Arc::get_mut(&mut arc_skb)
+            && let Some(last) = skb.data_mut().last_mut()
+        {
+            *last = status;
+        }
+        self.sock.push(arc_skb);
+    }
+}
+
+impl Drop for AttachedCookie {
+    fn drop(&mut self) {
+        if self.skb.take().is_some() {
+            self.sock.detach_rmem(self.ts);
+        }
+    }
+}
+
+/// Look up an `AF_NETLINK` socket from an open file descriptor
+/// (Linux `netlink_getsockbyfd`): `-EBADF` if bad fd, `-ENOTSOCK` if not
+/// a socket, `-EINVAL` if not `AF_NETLINK`.
+pub fn getsockbyfd(fd: i32) -> Result<Arc<NlSock>, KernelError> {
+    let file = crate::fs::io::fget(fd)?;
+    let sock = crate::net::socket::sock_of(&file).ok_or(KernelError::NotSocket)?;
+    let nl = sock
+        .as_any()
+        .downcast_ref::<NlSock>()
+        .ok_or(KernelError::InvalidArgument)?;
+    Ok(nl.arc())
 }
 
 /// socket(AF_NETLINK, type, protocol)

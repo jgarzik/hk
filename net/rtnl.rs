@@ -99,8 +99,17 @@ pub fn dev_change_flags(
 /// Linux __dev_close + NETDEV_DOWN: the driver stops, the device's
 /// routes and ARP entries go, packet sockets on it get ENETDOWN
 fn close(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    let peer = dev.peer_dev();
     dev.close();
+    let _ = dev.take_carrier_down_pending();
     ifaddr::inetdev_down(rtnl, net, dev);
+    if let Some(peer) = peer
+        && !peer.carrier_ok()
+        && let Some(pnet) = peer.net()
+    {
+        let _ = peer.take_carrier_down_pending();
+        crate::net::inet::nexthop::nexthop_flush_dev(rtnl, &pnet, &peer, false);
+    }
     crate::net::packet::netdev_down(net, dev);
 }
 
@@ -125,6 +134,7 @@ pub fn unregister_netdevice(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
     if dev.is_gone() {
         return;
     }
+    let peer = dev.detach_peer();
     dev_close(rtnl, &net, dev);
     net.unlist_device(dev);
     dev.detach_ops(rtnl);
@@ -132,6 +142,10 @@ pub fn unregister_netdevice(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
     rtnetlink::notify_dellink(&net, dev);
     crate::net::sysfs::netdev_unregister_kobject(dev);
     NET_TODO.lock().push_back(Arc::clone(dev));
+    if let Some(p) = peer {
+        let _ = p.detach_peer();
+        unregister_netdevice(rtnl, &p);
+    }
 }
 
 /// NETDEV_UNREGISTER (Linux call_netdevice_notifiers): every holder of
@@ -270,8 +284,19 @@ pub fn netns_exit(net: &Arc<crate::net::NetNamespace>) {
     let mut devs = net.devices();
     // Registration order puts lo first; it goes last
     devs.sort_by_key(|d| d.is_loopback());
+    let init_net = &crate::net::INIT_NET_NS;
     let r = lock();
     for dev in devs {
+        // Linux default_device_exit_batch: non-virtual, non-loopback devices
+        // (e.g. hardware NICs moved into this netns) return to init_net rather
+        // than being permanently unregistered.
+        if dev.link_kind().is_none()
+            && !dev.is_loopback()
+            && net.id != init_net.id
+            && dev_change_net_namespace(&r, &dev, init_net.passive(), Some("dev%d")).is_ok()
+        {
+            continue;
+        }
         unregister_netdevice(&r, &dev);
     }
     // Device-less proxy entries go with their namespace (Linux keeps
@@ -300,6 +325,129 @@ pub fn dev_set_mtu(
         dev.store_mtu(mtu);
         rtnetlink::notify_link(net, dev, nl);
     }
+    Ok(())
+}
+
+/// Rename a network interface (Linux `netif_change_name` / `dev_change_name`,
+/// RTNL held): validates the name (expanding `%d` templates), enforces
+/// uniqueness (`EEXIST`), renames its sysfs directory/symlink (emitting a
+/// `"move"` uevent with `DEVPATH_OLD`), updates IPv4 sysctl directories and
+/// FIB rules, and announces `RTM_NEWLINK`. As in Linux 6.8+, renaming is
+/// permitted while the interface is up (`IFF_UP`).
+pub fn dev_change_name(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    new_name: &str,
+    nl: NlInfo,
+) -> Result<(), KernelError> {
+    use crate::net::vdev::dev_valid_name;
+
+    if dev.is_gone() {
+        return Err(KernelError::NoDevice);
+    }
+    let resolved = if new_name.contains("%d") {
+        let allocated = net.dev_alloc_name(new_name);
+        if !dev_valid_name(&allocated) {
+            return Err(KernelError::InvalidArgument);
+        }
+        allocated
+    } else {
+        if !dev_valid_name(new_name) {
+            return Err(KernelError::InvalidArgument);
+        }
+        alloc::string::String::from(new_name)
+    };
+    if dev.name_eq(&resolved) {
+        return Ok(());
+    }
+    if net.get_device(&resolved).is_some() {
+        return Err(KernelError::AlreadyExists);
+    }
+
+    let old_name = dev.name();
+    // Update stored name before sysfs rename so the "move" uevent carries
+    // INTERFACE=<new_name> (Linux netdev_uevent).
+    dev.set_name(rtnl, &resolved);
+    if let Err(e) = crate::net::sysfs::netdev_rename_kobject(dev, &resolved, net.id) {
+        dev.set_name(rtnl, &old_name);
+        return Err(e);
+    }
+    ifaddr::inetdev_changename(rtnl, net, dev);
+    net.fib.rules.detach(dev);
+    net.fib.rules.attach(dev);
+    rtnetlink::notify_link(net, dev, nl);
+    Ok(())
+}
+
+/// Move a network interface to another network namespace (Linux
+/// `__dev_change_net_namespace`, RTNL held): refuses netns-immutable devices
+/// (`lo` -> `EINVAL`), resolves name conflicts via `pat` (or `EEXIST`), closes
+/// and flushes old-netns addresses/routes/ARP/packet-sockets, moves the device
+/// and sysfs entries (emitting `RTM_DELLINK` in old netns, `"move"` uevent and
+/// `RTM_NEWLINK` in target netns).
+pub fn dev_change_net_namespace(
+    rtnl: &RtnlGuard,
+    dev: &Arc<NetDevice>,
+    target: &Arc<NetNamespace>,
+    pat: Option<&str>,
+) -> Result<(), KernelError> {
+    use crate::net::vdev::dev_valid_name;
+
+    if dev.is_loopback() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if dev.is_gone() {
+        return Err(KernelError::NoDevice);
+    }
+    let Some(old_net) = dev.net() else {
+        return Err(KernelError::NoDevice);
+    };
+    if core::ptr::eq(old_net.as_ref(), target.as_ref()) {
+        return Ok(());
+    }
+
+    let old_name = dev.name();
+    let new_name = if target.get_device(&old_name).is_none() {
+        alloc::string::String::from(&*old_name)
+    } else if let Some(p) = pat.filter(|s| !s.is_empty()) {
+        let resolved = if p.contains("%d") {
+            target.dev_alloc_name(p)
+        } else {
+            alloc::string::String::from(p)
+        };
+        if !dev_valid_name(&resolved) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if target.get_device(&resolved).is_some() {
+            return Err(KernelError::AlreadyExists);
+        }
+        resolved
+    } else {
+        return Err(KernelError::AlreadyExists);
+    };
+
+    let new_ifindex = target.alloc_ifindex_prefer(dev.ifindex());
+
+    // Close device and flush all old-namespace state.
+    dev_close(rtnl, &old_net, dev);
+    old_net.unlist_device(dev);
+    netdev_unregister_notify(rtnl, &old_net, dev);
+    rtnetlink::notify_dellink(&old_net, dev);
+
+    // Emit "remove" uevent while old name, ifindex, and namespace tag are intact
+    // (Linux __dev_change_net_namespace -> kobject_uevent(KOBJ_REMOVE)).
+    crate::net::sysfs::netdev_uevent_remove(dev);
+
+    // Move identity to target namespace and re-register protocol & sysfs state.
+    dev.set_name(rtnl, &new_name);
+    dev.set_net(target, new_ifindex);
+    dev.in_dev().init(target, &new_name);
+    target.list_device(Arc::clone(dev));
+    target.fib.rules.attach(dev);
+    // Retag sysfs entries and emit "add" uevent in the target namespace.
+    let _ = crate::net::sysfs::netdev_rename_kobject(dev, &new_name, target.id);
+    rtnetlink::notify_link(target, dev, NlInfo::default());
     Ok(())
 }
 

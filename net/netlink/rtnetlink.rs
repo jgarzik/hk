@@ -20,14 +20,13 @@ use super::attr::{
 };
 use super::*;
 use crate::net::NetNamespace;
-use crate::net::device::{NetDevice, flags as dflags, operstate};
+use crate::net::device::{NetDevice, flags as dflags};
 use crate::net::inet::fib::{
-    self, FibConfig, FibEntry, FlowKey, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN,
-    RTNH_F_DEAD, RTNH_F_LINKDOWN, RouteType,
+    self, FibConfig, FibEntry, FibNhCfg, FlowKey, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
+    RT_TABLE_MAIN, RTNH_F_DEAD, RTNH_F_LINKDOWN, RTNH_F_ONLINK, RouteType,
 };
-use crate::net::inet::ifaddr::{
-    self, IFA_F_PERMANENT, IFNAMSIZ, INFINITY_LIFE_TIME, IfaLabel, InIfaddr,
-};
+use crate::net::inet::ifaddr::{self, IFNAMSIZ, INFINITY_LIFE_TIME, IfaLabel, InIfaddr};
+use crate::net::inet::nexthop::{self, NEXTHOP_GRP_TYPE_MPATH, Nexthop, NhConfig, NhKind};
 use crate::net::inet::route;
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::neigh_nl::{self, NeighFilter};
@@ -51,12 +50,16 @@ pub use crate::net::neigh_nl::{RTM_DELNEIGH, RTM_NEWNEIGH};
 pub const RTM_GETNEIGH: u16 = 30;
 pub use crate::net::fib_rules::{RTM_DELRULE, RTM_NEWRULE};
 pub const RTM_GETRULE: u16 = 34;
+pub const RTM_NEWNEXTHOP: u16 = 104;
+pub const RTM_DELNEXTHOP: u16 = 105;
+pub const RTM_GETNEXTHOP: u16 = 106;
 const RTM_MAX: u16 = 123;
 
 // Multicast groups (Linux RTNLGRP_*)
 pub const RTNLGRP_LINK: u32 = 1;
 pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
 pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
+pub const RTNLGRP_NEXTHOP: u32 = 32;
 
 const AF_UNSPEC: u8 = 0;
 const AF_INET: u8 = 2;
@@ -67,6 +70,7 @@ const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
+const IFLA_LINK: u16 = 5;
 const IFLA_QDISC: u16 = 6;
 const IFLA_STATS: u16 = 7;
 const IFLA_MASTER: u16 = 10;
@@ -111,9 +115,13 @@ const IFLA_HEADROOM: u16 = 68;
 const IFLA_TAILROOM: u16 = 69;
 const IFLA_MAX: u16 = 69;
 // IFLA_INFO_* (nested in IFLA_LINKINFO)
+const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
 const IFLA_INFO_SLAVE_DATA: u16 = 5;
 const IFLA_INFO_MAX: u16 = 5;
+// VETH_INFO_* (nested in IFLA_INFO_DATA for kind "veth")
+const VETH_INFO_PEER: u16 = 1;
+const VETH_INFO_MAX: u16 = 1;
 // IFLA_VF_INFO (nested in IFLA_VFINFO_LIST)
 const IFLA_VF_INFO: u16 = 1;
 // IFLA_XDP_* (nested in IFLA_XDP) and XDP_FLAGS_*
@@ -126,9 +134,6 @@ const IFLA_XDP_MAX: u16 = 8;
 const XDP_FLAGS_MODES: u32 = 0xe;
 const XDP_FLAGS_REPLACE: u32 = 0x10;
 const XDP_FLAGS_MASK: u32 = 0x1f;
-/// IF_OPER_* the device module has no use for
-const IF_OPER_TESTING: u8 = 4;
-const IF_OPER_DORMANT: u8 = 5;
 /// Linux IFALIASZ, ETH_ALEN
 const IFALIASZ: usize = 256;
 const ETH_ALEN: usize = 6;
@@ -172,6 +177,25 @@ const RT_TABLE_COMPAT: u8 = 252;
 const IFINFOMSG_LEN: usize = 16;
 const IFADDRMSG_LEN: usize = 8;
 const RTMSG_LEN: usize = 12;
+const NHMSG_LEN: usize = 8;
+/// sizeof(struct rtnexthop)
+const RTNH_LEN: usize = 8;
+/// sizeof(struct nexthop_grp)
+const NH_GRP_LEN: usize = 8;
+
+// NHA_* (Linux include/uapi/linux/nexthop.h)
+const NHA_ID: u16 = 1;
+const NHA_GROUP: u16 = 2;
+const NHA_GROUP_TYPE: u16 = 3;
+const NHA_BLACKHOLE: u16 = 4;
+const NHA_OIF: u16 = 5;
+const NHA_GATEWAY: u16 = 6;
+const NHA_GROUPS: u16 = 9;
+const NHA_MASTER: u16 = 10;
+const NHA_FDB: u16 = 11;
+const NHA_OP_FLAGS: u16 = 14;
+const NHA_MAX: u16 = 14;
+const NHA_OP_FLAG_RESP_GRP_RESVD_0: u32 = 1 << 1;
 
 /// Largest dump datagram
 pub const DUMP_SIZE: usize = 8192;
@@ -352,7 +376,7 @@ fn rcv_msg(
     if kind == KIND_GET && h.flags & NLM_F_DUMP != 0 {
         if !matches!(
             h.ty,
-            RTM_GETLINK | RTM_GETADDR | RTM_GETROUTE | RTM_GETNEIGH | RTM_GETRULE
+            RTM_GETLINK | RTM_GETADDR | RTM_GETROUTE | RTM_GETNEIGH | RTM_GETRULE | RTM_GETNEXTHOP
         ) {
             crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
             return Err(KernelError::OperationNotSupported);
@@ -391,8 +415,12 @@ fn rcv_msg(
             Ok(Done::Ok)
         }
         RTM_NEWLINK => newlink(sk, h, p, nl, ext),
+        RTM_DELLINK => dellink(sk, p, ext),
         RTM_SETLINK => setlink(sk, p, nl, ext),
         RTM_GETLINK => getlink(sk, h, p, ext),
+        RTM_NEWNEXTHOP => newnexthop(sk, h, p, nl, ext),
+        RTM_DELNEXTHOP => delnexthop(sk, p, nl, ext),
+        RTM_GETNEXTHOP => getnexthop(sk, h, p, ext),
         RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE | RTM_GETROUTE => match family {
             AF_INET => match h.ty {
                 RTM_NEWADDR => newaddr(sk, h, p, nl, ext),
@@ -425,6 +453,8 @@ enum DumpKind {
     Neigh(NeighFilter),
     /// IPv4 routing rules
     Rule,
+    /// Nexthop objects (filtered by family, oif, groups_only)
+    Nexthop(NhFilter),
     /// Nothing (other families, RTM_F_CLONED)
     Empty,
     /// Request rejected by strict checking: DONE carries the error and
@@ -460,6 +490,7 @@ impl RtDump {
             RTM_GETROUTE if inet => route_dump_kind(p, strict, &mut flags),
             RTM_GETNEIGH if inet => neigh_dump_kind(p, strict, &mut flags),
             RTM_GETRULE => rule_dump_kind(sk.net(), p, strict),
+            RTM_GETNEXTHOP => nexthop_dump_kind(p, family, &mut flags),
             _ => DumpKind::Empty,
         };
         Self {
@@ -571,6 +602,14 @@ impl DumpCb for RtDump {
                 let mut nb = NlBuf::new(buf, DUMP_SIZE);
                 self.take_nl(&mut nb, rules.iter(&g), |nb, r| {
                     crate::net::fib_rules::fill_rule(nb, rules, &g, r, RTM_NEWRULE, f, seq, pid)
+                })
+            }
+            DumpKind::Nexthop(nf) => {
+                let g = crate::sync::rcu::read_lock();
+                let nhs = net.nexthops.iter(&g).filter(|n| nf.matches(n));
+                let mut nb = NlBuf::new(buf, DUMP_SIZE);
+                self.take_nl(&mut nb, nhs, |nb, n| {
+                    fill_nexthop(nb, n, RTM_NEWNEXTHOP, f, seq, pid)
                 })
             }
         }
@@ -756,7 +795,16 @@ fn setlink(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, Kern
     // The lookup under RTNL too: an unregistered device is never found
     let r = rtnl::lock();
     let dev = link_dev(net, &ifm, &a)?.ok_or(KernelError::NoDevice)?;
-    do_setlink(&r, net, &dev, tgt.as_deref(), &ifm, &a, nl, ext)?;
+    do_setlink(
+        &r,
+        net,
+        &dev,
+        tgt.as_ref().map(NetRef::passive),
+        &ifm,
+        &a,
+        nl,
+        ext,
+    )?;
     Ok(Done::Ok)
 }
 
@@ -772,6 +820,25 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         None => None,
     };
     let tgt = link_get_net(&a)?;
+    // Resolve veth peer target namespace before acquiring RTNL so fd/pid
+    // lookups never run under the global RTNL mutex.
+    let veth_peer_tgt = if let Some(li) = &linkinfo
+        && li.str(IFLA_INFO_KIND, 32)? == Some("veth")
+        && let Some(data) = li.get(IFLA_INFO_DATA)
+    {
+        let vd = Attrs::parse(data, VETH_INFO_MAX)?.ext(ext);
+        if let Some(pb) = vd.get(VETH_INFO_PEER) {
+            let _ = ifinfo(pb)?;
+            let pa = Attrs::parse(&pb[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
+            ifla_validate(&pa)?;
+            ensure_unique_netns(&pa, ext)?;
+            link_get_net(&pa)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if a.has(IFLA_LINK_NETNSID) {
         // No namespace ids (Linux get_net_ns_by_id failing)
         ext.msg("Unknown network namespace id");
@@ -810,7 +877,16 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         {
             return Err(KernelError::OperationNotSupported);
         }
-        do_setlink(&r, net, &dev, tgt.as_deref(), &ifm, &a, nl, ext)?;
+        do_setlink(
+            &r,
+            net,
+            &dev,
+            tgt.as_ref().map(NetRef::passive),
+            &ifm,
+            &a,
+            nl,
+            ext,
+        )?;
         return Ok(Done::Ok);
     }
     if !create {
@@ -819,12 +895,362 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         };
         // Linux rtnl_group_changelink: each device of the group
         for dev in net.devices().iter().filter(|d| d.group() == group) {
-            do_setlink(&r, net, dev, tgt.as_deref(), &ifm, &a, nl, ext)?;
+            do_setlink(
+                &r,
+                net,
+                dev,
+                tgt.as_ref().map(NetRef::passive),
+                &ifm,
+                &a,
+                nl,
+                ext,
+            )?;
         }
         return Ok(Done::Ok);
     }
-    // Creating links (veth, bridge, ...) needs link kinds
-    Err(KernelError::OperationNotSupported)
+    let Some(li) = &linkinfo else {
+        return Err(KernelError::OperationNotSupported);
+    };
+    let Some(kind) = li.str(IFLA_INFO_KIND, 32)? else {
+        return Err(KernelError::OperationNotSupported);
+    };
+    let tnet: &NetRef = tgt.as_ref().unwrap_or(net);
+    match kind {
+        "dummy" => create_dummy(&r, tnet, &ifm, &a, nl, ext)?,
+        "veth" => create_veth(&r, net, tnet, veth_peer_tgt.as_ref(), &ifm, &a, li, nl, ext)?,
+        _ => return Err(KernelError::OperationNotSupported),
+    }
+    Ok(Done::Ok)
+}
+
+/// RTM_DELLINK (Linux rtnl_dellink): delete virtual link(s) (`dummy`, `veth`).
+/// Non-virtual devices (`lo`, hardware NICs) return `EOPNOTSUPP`.
+fn dellink(sk: &NlSock, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
+    let ifm = ifinfo(p)?;
+    let a = Attrs::parse(&p[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
+    ensure_unique_netns(&a, ext)?;
+    let tgt = link_get_net(&a)?;
+    let net: &NetNamespace = tgt.as_deref().unwrap_or(sk.net());
+    if ifm.index.cast_signed() < 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let specified = ifm.index != 0 || a.has(IFLA_IFNAME) || a.has(IFLA_ALT_IFNAME);
+    let r = rtnl::lock();
+    if specified {
+        let dev = link_dev(net, &ifm, &a)?.ok_or(KernelError::NoDevice)?;
+        if dev.link_kind().is_none() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        rtnl::unregister_netdevice(&r, &dev);
+        drop(dev);
+        return Ok(Done::Ok);
+    }
+    let Some(group) = a.u32(IFLA_GROUP)? else {
+        return Err(KernelError::NoDevice);
+    };
+    // Linux rtnl_group_dellink: group 0 is the default group and cannot be
+    // bulk-deleted; if any member in the group is non-deletable (no link_kind),
+    // return EOPNOTSUPP without deleting any device.
+    if group == 0 {
+        return Err(KernelError::NotPermitted);
+    }
+    let devs: Vec<Arc<NetDevice>> = net
+        .devices()
+        .into_iter()
+        .filter(|d| d.group() == group)
+        .collect();
+    if devs.is_empty() {
+        return Err(KernelError::NoDevice);
+    }
+    if devs.iter().any(|d| d.link_kind().is_none()) {
+        return Err(KernelError::OperationNotSupported);
+    }
+    for dev in devs {
+        rtnl::unregister_netdevice(&r, &dev);
+    }
+    Ok(Done::Ok)
+}
+
+/// Resolve and validate the name of a newly created link in `net`.
+fn resolve_new_name(
+    net: &NetNamespace,
+    req: Option<&str>,
+    default_tmpl: &str,
+) -> Result<alloc::string::String, KernelError> {
+    use crate::net::vdev::dev_valid_name;
+    let tmpl = match req {
+        Some(n) if !n.is_empty() => n,
+        _ => default_tmpl,
+    };
+    let name = if tmpl.contains("%d") {
+        let allocated = net.dev_alloc_name(tmpl);
+        if !dev_valid_name(&allocated) {
+            return Err(KernelError::InvalidArgument);
+        }
+        allocated
+    } else {
+        if !dev_valid_name(tmpl) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if net.get_device(tmpl).is_some() {
+            return Err(KernelError::AlreadyExists);
+        }
+        alloc::string::String::from(tmpl)
+    };
+    Ok(name)
+}
+
+/// Extract and validate `IFLA_ADDRESS` for link creation, or generate a random
+/// locally-administered unicast Ethernet MAC address.
+fn parse_create_mac(a: &Attrs<'_>) -> Result<[u8; 6], KernelError> {
+    use crate::net::vdev::{eth_hw_addr_random, is_valid_ether_addr};
+    let Some(b) = a.get(IFLA_ADDRESS) else {
+        return Ok(eth_hw_addr_random());
+    };
+    if b.len() != ETH_ALEN {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mac = [b[0], b[1], b[2], b[3], b[4], b[5]];
+    if !is_valid_ether_addr(&mac) {
+        return Err(KernelError::AddressNotAvailable);
+    }
+    Ok(mac)
+}
+
+/// Validate and apply creation-time link attributes before registering `dev`.
+fn apply_create_attrs(
+    r: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &NetDevice,
+    a: &Attrs<'_>,
+    ext: &ExtAck,
+) -> Result<(), KernelError> {
+    validate_linkmsg(dev, a, ext)?;
+    // Reject unsupported attributes matching do_setlink BEFORE registering,
+    // so failed creation leaves no device behind (Linux rtnl_newlink_create).
+    if let Some(m) = a.u32(IFLA_MASTER)?
+        && m != 0
+    {
+        return Err(match net.dev_get_by_index(m) {
+            Some(_) => KernelError::OperationNotSupported,
+            None => KernelError::InvalidArgument,
+        });
+    }
+    if a.u8(IFLA_CARRIER)?.is_some() {
+        return Err(KernelError::OperationNotSupported);
+    }
+    if let Some(mtu) = a.u32(IFLA_MTU)? {
+        let mtu = u32::try_from(mtu.cast_signed()).map_err(|_| KernelError::InvalidArgument)?;
+        let (min, max) = dev.mtu_range();
+        if mtu < min || (max != 0 && mtu > max) {
+            return Err(KernelError::InvalidArgument);
+        }
+        dev.store_mtu(mtu);
+    }
+    if let Some(g) = a.u32(IFLA_GROUP)? {
+        dev.set_group(r, g);
+    }
+    if let Some(al) = a.get(IFLA_IFALIAS) {
+        dev_set_alias(r, dev, al)?;
+    }
+    if let Some(b) = a.get(IFLA_BROADCAST) {
+        let mut bc = [0u8; ETH_ALEN];
+        bc.copy_from_slice(b.get(..ETH_ALEN).ok_or(KernelError::InvalidArgument)?);
+        dev.store_broadcast(&bc);
+    }
+    if let Some(q) = a.u32(IFLA_TXQLEN)? {
+        dev.store_txqlen(q);
+    }
+    if let Some(t) = a.u8(IFLA_OPERSTATE)? {
+        dev.set_operstate(t);
+    }
+    if let Some(m) = a.u8(IFLA_LINKMODE)? {
+        dev.set_link_mode(m);
+    }
+    {
+        use crate::net::device::gso;
+        for (t, i) in [
+            (IFLA_GSO_MAX_SIZE, gso::GSO_MAX_SIZE_I),
+            (IFLA_GSO_MAX_SEGS, gso::GSO_MAX_SEGS_I),
+            (IFLA_GRO_MAX_SIZE, gso::GRO_MAX_SIZE_I),
+            (IFLA_GSO_IPV4_MAX_SIZE, gso::GSO_IPV4_MAX_SIZE_I),
+            (IFLA_GRO_IPV4_MAX_SIZE, gso::GRO_IPV4_MAX_SIZE_I),
+        ] {
+            if let Some(v) = a.u32(t)? {
+                gso_set(dev, i, v);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply creation-time flags (such as `IFF_UP`) after registration.
+fn configure_created_link(
+    r: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ifm: &IfInfo,
+    nl: NlInfo,
+) -> Result<(), KernelError> {
+    let data = fill_link(dev, RTM_NEWLINK, 0, nl.seq, nl.portid, !0);
+    rtnl_notify(net, data, RTNLGRP_LINK, nl);
+    if ifm.flags != 0 || ifm.change != 0 {
+        let mut f = ifm.flags;
+        if ifm.change != 0 {
+            f = (f & ifm.change) | (dev.get_flags() & !ifm.change);
+        }
+        rtnl::dev_change_flags(r, net, dev, f, NlInfo::default())?;
+    }
+    Ok(())
+}
+
+/// Create and register a `dummy` link (Linux `dummy_link_ops`).
+fn create_dummy(
+    r: &RtnlGuard,
+    tnet: &NetRef,
+    ifm: &IfInfo,
+    a: &Attrs<'_>,
+    nl: NlInfo,
+    ext: &ExtAck,
+) -> Result<(), KernelError> {
+    let mac = parse_create_mac(a)?;
+    let name = resolve_new_name(tnet, a.str(IFLA_IFNAME, IFNAMSIZ)?, "dummy%d")?;
+    let dev = crate::net::vdev::new_dummy(name, mac)?;
+    apply_create_attrs(r, tnet, &dev, a, ext)?;
+    tnet.passive()
+        .register_device_at(Arc::clone(&dev), ifm.index)?;
+    configure_created_link(r, tnet, &dev, ifm, nl)
+}
+
+/// Create and register a `veth` pair (Linux `veth_newlink`).
+#[allow(clippy::too_many_arguments)]
+fn create_veth(
+    r: &RtnlGuard,
+    src_net: &NetRef,
+    tnet: &NetRef,
+    peer_tgt: Option<&NetRef>,
+    ifm: &IfInfo,
+    a: &Attrs<'_>,
+    li: &Attrs<'_>,
+    nl: NlInfo,
+    ext: &ExtAck,
+) -> Result<(), KernelError> {
+    // Parse optional IFLA_INFO_DATA -> VETH_INFO_PEER (ifinfomsg + IFLA_*).
+    let peer_raw: Option<&[u8]> = if let Some(data_bytes) = li.get(IFLA_INFO_DATA) {
+        let data = Attrs::parse(data_bytes, VETH_INFO_MAX)?.ext(ext);
+        data.get(VETH_INFO_PEER)
+    } else {
+        None
+    };
+
+    let (peer_ifm, peer_attrs) = if let Some(pr) = peer_raw {
+        let pifm = ifinfo(pr)?;
+        if pifm.index.cast_signed() < 0 {
+            ext.msg("ifindex can't be negative");
+            return Err(KernelError::InvalidArgument);
+        }
+        let pa = Attrs::parse(&pr[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
+        ifla_validate(&pa)?;
+        ensure_unique_netns(&pa, ext)?;
+        (pifm, Some(pa))
+    } else {
+        (
+            IfInfo {
+                index: 0,
+                flags: 0,
+                change: 0,
+            },
+            None,
+        )
+    };
+
+    // Linux rtnl_newlink_peer_net: when VETH_INFO_PEER is absent, the unnamed
+    // peer inherits the primary's target namespace (`tnet`) and main link
+    // attributes (except name and MAC); when VETH_INFO_PEER is present, the
+    // peer defaults to `src_net` unless its own netns attribute is given.
+    let peer_net: &NetRef = match (&peer_attrs, peer_tgt) {
+        (Some(_), Some(pt)) => pt,
+        (Some(_), None) => src_net,
+        (None, _) => tnet,
+    };
+
+    let mac = parse_create_mac(a)?;
+    let peer_mac = match &peer_attrs {
+        Some(pa) => parse_create_mac(pa)?,
+        None => crate::net::vdev::eth_hw_addr_random(),
+    };
+
+    let peer_req_name = match &peer_attrs {
+        Some(pa) => pa.str(IFLA_IFNAME, IFNAMSIZ)?,
+        None => None,
+    };
+    let peer_name = resolve_new_name(peer_net, peer_req_name, "veth%d")?;
+
+    // Resolve primary name; if both ends share a namespace, avoid colliding
+    // with the peer's chosen name (including when both use `veth%d`).
+    let req_name = a.str(IFLA_IFNAME, IFNAMSIZ)?;
+    let same_ns = core::ptr::eq(tnet.passive().as_ref(), peer_net.passive().as_ref());
+    let name = {
+        let candidate = resolve_new_name(tnet, req_name, "veth%d")?;
+        if same_ns && candidate == peer_name {
+            let tmpl = match req_name {
+                Some(n) if !n.is_empty() => n,
+                _ => "veth%d",
+            };
+            if let Some((pre, post)) = tmpl.split_once("%d") {
+                let devs = tnet.devices();
+                let alt = (0u32..)
+                    .map(|i| alloc::format!("{}{}{}", pre, i, post))
+                    .find(|n| n != &peer_name && devs.iter().all(|d| !d.name_eq(n)))
+                    .ok_or(KernelError::AlreadyExists)?;
+                if !crate::net::vdev::dev_valid_name(&alt) {
+                    return Err(KernelError::InvalidArgument);
+                }
+                alt
+            } else {
+                return Err(KernelError::AlreadyExists);
+            }
+        } else {
+            candidate
+        }
+    };
+
+    // Validate requested ifindexes before registering either side so a busy
+    // index leaves no orphaned device behind.
+    if peer_ifm.index != 0 && peer_net.dev_get_by_index(peer_ifm.index).is_some() {
+        return Err(KernelError::Busy);
+    }
+    if ifm.index != 0
+        && (tnet.dev_get_by_index(ifm.index).is_some() || (same_ns && ifm.index == peer_ifm.index))
+    {
+        return Err(KernelError::Busy);
+    }
+
+    let (dev, peer) = crate::net::vdev::new_veth_pair(name, mac, peer_name, peer_mac)?;
+    apply_create_attrs(r, tnet, &dev, a, ext)?;
+    let peer_attr_src = peer_attrs.as_ref().unwrap_or(a);
+    apply_create_attrs(r, peer_net, &peer, peer_attr_src, ext)?;
+
+    // Register peer first, then primary (matching Linux veth_newlink), rolling
+    // back peer cleanly if primary registration fails (e.g. peer auto-allocated
+    // primary's requested ifindex -> EBUSY, Linux veth_newlink err_register_dev).
+    peer_net
+        .passive()
+        .register_device_at(Arc::clone(&peer), peer_ifm.index)?;
+    if let Err(e) = tnet
+        .passive()
+        .register_device_at(Arc::clone(&dev), ifm.index)
+    {
+        let _ = dev.detach_peer();
+        let _ = peer.detach_peer();
+        rtnl::unregister_netdevice(r, &peer);
+        return Err(e);
+    }
+    peer.linkwatch_init();
+    dev.linkwatch_init();
+
+    configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default())?;
+    configure_created_link(r, tnet, &dev, ifm, nl)
 }
 
 /// Linux validate_linkmsg: hardware addresses at least the device's
@@ -891,24 +1317,6 @@ fn nested(mut b: &[u8]) -> Result<Vec<(u16, &[u8])>, KernelError> {
     Ok(v)
 }
 
-/// The operational state IFLA_OPERSTATE `transition` would leave
-/// (Linux set_operstate; hk devices are never dormant or testing)
-fn set_operstate(cur: u8, transition: u8) -> u8 {
-    let oper_up = cur == operstate::IF_OPER_UP || cur == operstate::IF_OPER_UNKNOWN;
-    match transition {
-        operstate::IF_OPER_UP
-            if matches!(
-                cur,
-                IF_OPER_DORMANT | IF_OPER_TESTING | operstate::IF_OPER_UNKNOWN
-            ) =>
-        {
-            operstate::IF_OPER_UP
-        }
-        IF_OPER_TESTING | IF_OPER_DORMANT if oper_up => transition,
-        _ => cur,
-    }
-}
-
 /// Change device `dev` as link request `a` asks (Linux do_setlink), in
 /// Linux's order, each attribute applied or refused: an earlier one
 /// stays applied when a later one fails, as in Linux. What hk devices
@@ -919,7 +1327,7 @@ fn do_setlink(
     r: &RtnlGuard,
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
-    tgt: Option<&NetNamespace>,
+    tgt: Option<&Arc<NetNamespace>>,
     ifm: &IfInfo,
     a: &Attrs<'_>,
     nl: NlInfo,
@@ -927,16 +1335,13 @@ fn do_setlink(
 ) -> Result<(), KernelError> {
     use KernelError::{InvalidArgument, OperationNotSupported};
     validate_linkmsg(dev, a, ext)?;
+    let mut active_net: &NetNamespace = net;
     if let Some(t) = tgt
         && !dev.net_is(t)
     {
-        // Linux __dev_change_net_namespace: a netns-immutable device
-        // (lo) stays
-        if dev.is_loopback() {
-            return Err(InvalidArgument);
-        }
-        // Moving a device between namespaces is not supported yet
-        return Err(OperationNotSupported);
+        let pat = a.str(IFLA_IFNAME, IFNAMSIZ)?;
+        rtnl::dev_change_net_namespace(r, dev, t, pat)?;
+        active_net = t;
     }
     // No ndo_set_config, no ndo_set_mac_address in hk drivers
     if a.has(IFLA_MAP) || a.has(IFLA_ADDRESS) {
@@ -945,7 +1350,7 @@ fn do_setlink(
     if let Some(mtu) = a.u32(IFLA_MTU)? {
         // Linux do_setlink hands the u32 to an int parameter: above
         // INT_MAX it is negative and dev_set_mtu refuses it
-        rtnl::dev_set_mtu(r, net, dev, mtu.cast_signed(), nl)?;
+        rtnl::dev_set_mtu(r, active_net, dev, mtu.cast_signed(), nl)?;
     }
     // Changes Linux announces once at the end (DO_SETLINK_NOTIFY ->
     // netdev_state_change)
@@ -957,10 +1362,9 @@ fn do_setlink(
     if ifm.index.cast_signed() > 0
         && let Some(n) = a.str(IFLA_IFNAME, IFNAMSIZ)?
         && !n.is_empty()
-        && n != dev.name()
+        && !dev.name_eq(n)
     {
-        // Renaming is not supported
-        return Err(OperationNotSupported);
+        rtnl::dev_change_name(r, active_net, dev, n, nl)?;
     }
     if let Some(al) = a.get(IFLA_IFALIAS) {
         dev_set_alias(r, dev, al)?;
@@ -971,21 +1375,21 @@ fn do_setlink(
         let mut bc = [0u8; ETH_ALEN];
         bc.copy_from_slice(b.get(..ETH_ALEN).ok_or(InvalidArgument)?);
         dev.store_broadcast(&bc);
-        notify_link(net, dev, nl);
+        notify_link(active_net, dev, nl);
     }
     if ifm.flags != 0 || ifm.change != 0 {
         let mut f = ifm.flags;
         if ifm.change != 0 {
             f = (f & ifm.change) | (dev.get_flags() & !ifm.change);
         }
-        rtnl::dev_change_flags(r, net, dev, f, nl)?;
+        rtnl::dev_change_flags(r, active_net, dev, f, nl)?;
     }
     // Linux do_set_master: no device has a master; one named must
     // exist and take slaves (ndo_add_slave)
     if let Some(m) = a.u32(IFLA_MASTER)?
         && m != 0
     {
-        return Err(match net.dev_get_by_index(m) {
+        return Err(match active_net.dev_get_by_index(m) {
             Some(_) => OperationNotSupported,
             None => InvalidArgument,
         });
@@ -998,7 +1402,7 @@ fn do_setlink(
         // Linux dev_change_tx_queue_len: NETDEV_CHANGE_TX_QUEUE_LEN
         if q != dev.txqlen() {
             dev.store_txqlen(q);
-            notify_link(net, dev, nl);
+            notify_link(active_net, dev, nl);
         }
     }
     {
@@ -1015,15 +1419,16 @@ fn do_setlink(
             }
         }
     }
-    // Operational state and link mode follow the carrier only
-    if let Some(t) = a.u8(IFLA_OPERSTATE)? {
-        let cur = dev.operstate();
-        if set_operstate(cur, t) != cur {
-            return Err(OperationNotSupported);
-        }
+    // Operational state and link mode (Linux do_setlink: set_operstate + link_mode)
+    if let Some(t) = a.u8(IFLA_OPERSTATE)?
+        && dev.set_operstate(t)
+    {
+        notify = true;
     }
-    if a.u8(IFLA_LINKMODE)?.is_some_and(|m| m != 0) {
-        return Err(OperationNotSupported);
+    if let Some(m) = a.u8(IFLA_LINKMODE)?
+        && dev.set_link_mode(m)
+    {
+        notify = true;
     }
     // The first VF entry decides (Linux do_setvfinfo: nothing to set is
     // EINVAL, anything needs an ndo_set_vf_*: no SR-IOV)
@@ -1057,7 +1462,7 @@ fn do_setlink(
         setlink_xdp(b)?;
     }
     if notify {
-        notify_link(net, dev, nl);
+        notify_link(active_net, dev, nl);
     }
     Ok(())
 }
@@ -1139,10 +1544,10 @@ pub fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, chang
     let (min_mtu, max_mtu) = dev.mtu_range();
     let promisc = u32::from(dev.admin_flags() & dflags::IFF_PROMISC != 0);
     m.put(&h)
-        .str(IFLA_IFNAME, dev.name())
+        .str(IFLA_IFNAME, &dev.name())
         .u32(IFLA_TXQLEN, dev.txqlen())
         .u8(IFLA_OPERSTATE, dev.operstate())
-        .u8(IFLA_LINKMODE, 0)
+        .u8(IFLA_LINKMODE, dev.link_mode())
         .u32(IFLA_MTU, dev.mtu())
         .u32(IFLA_MIN_MTU, min_mtu)
         .u32(IFLA_MAX_MTU, max_mtu)
@@ -1167,6 +1572,15 @@ pub fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, chang
         .attr(IFLA_STATS, &stats32(dev));
     if let Some(al) = dev.ifalias() {
         m.str(IFLA_IFALIAS, &al);
+    }
+    let iflink = dev.iflink();
+    if iflink != dev.ifindex() {
+        m.u32(IFLA_LINK, iflink);
+    }
+    if let Some(kind) = dev.link_kind() {
+        let off = m.nest_start(IFLA_LINKINFO);
+        m.str(IFLA_INFO_KIND, kind);
+        let _ = m.nest_end(off);
     }
     m.finish()
 }
@@ -1326,7 +1740,8 @@ fn addr_attrs(nb: &mut NlBuf<'_>, ifa: &InIfaddr, flags: u32) -> Result<(), Kern
         nb.put(IFA_BROADCAST, &ifa.broadcast.to_be_bytes())?;
     }
     // NUL-terminated (nla_put_string)
-    let label = ifa.label.as_str().as_bytes();
+    let label_val = ifa.label();
+    let label = label_val.as_str().as_bytes();
     let mut l = [0u8; IFNAMSIZ];
     l[..label.len()].copy_from_slice(label);
     nb.put(IFA_LABEL, &l[..=label.len()])?;
@@ -1340,9 +1755,12 @@ fn addr_attrs(nb: &mut NlBuf<'_>, ifa: &InIfaddr, flags: u32) -> Result<(), Kern
         nb.put_u32(IFA_RT_PRIORITY, prio)?;
     }
     // struct ifa_cacheinfo: preferred, valid, cstamp, tstamp
+    let (pref, valid, cstamp, tstamp) = ifa.cacheinfo();
     let mut ci = [0u8; 16];
-    ci[0..4].copy_from_slice(&INFINITY_LIFE_TIME.to_ne_bytes());
-    ci[4..8].copy_from_slice(&INFINITY_LIFE_TIME.to_ne_bytes());
+    ci[0..4].copy_from_slice(&pref.to_ne_bytes());
+    ci[4..8].copy_from_slice(&valid.to_ne_bytes());
+    ci[8..12].copy_from_slice(&cstamp.to_ne_bytes());
+    ci[12..16].copy_from_slice(&tstamp.to_ne_bytes());
     nb.put(IFA_CACHEINFO, &ci)
 }
 
@@ -1418,15 +1836,19 @@ fn newaddr(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         return Err(KernelError::NoDevice);
     };
     ifaddr::devconf_setall(&dev);
-    let mut ifa = InIfaddr::new(local, ifm.prefixlen, dev.name());
+    let mut ifa = InIfaddr::new(local, ifm.prefixlen, &dev.name());
     ifa.address = at.address.unwrap_or(local);
-    ifa.set_flags(at.flags.unwrap_or(u32::from(ifm.flags)) | IFA_F_PERMANENT);
+    ifa.set_flags(at.flags.unwrap_or(u32::from(ifm.flags)));
+    let (pref, valid) = at
+        .cacheinfo
+        .unwrap_or((INFINITY_LIFE_TIME, INFINITY_LIFE_TIME));
+    ifa.set_lifetime(pref, valid);
     ifa.scope = ifm.scope;
     if let Some(b) = at.broadcast {
         ifa.broadcast = b;
     }
     if let Some(l) = at.label {
-        ifa.label = IfaLabel::new(l);
+        ifa.init_label(IfaLabel::new(l));
     }
     ifa.set_rt_priority(at.rt_priority.unwrap_or(0));
     ifa.set_proto(at.proto.unwrap_or(0));
@@ -1455,7 +1877,7 @@ fn deladdr(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, Kern
     };
     let victim = dev.in_dev().ifa_list.find(|x| {
         local.is_none_or(|l| l == x.local)
-            && label.is_none_or(|l| l == x.label.as_str())
+            && label.is_none_or(|l| l == x.label().as_str())
             && address.is_none_or(|ad| ifm.prefixlen == x.prefixlen && x.matches(ad))
     });
     let Some(ifa) = victim else {
@@ -1496,10 +1918,71 @@ fn rtmsg(p: &[u8]) -> Result<RtMsg, KernelError> {
     })
 }
 
+/// Parse an `RTA_MULTIPATH` attribute payload into hop configs (Linux
+/// `fib_get_nhs` / `fib_count_nexthops`).
+fn parse_multipath(mut mp: &[u8], ext: &ExtAck) -> Result<Vec<FibNhCfg>, KernelError> {
+    const MAX_MP_HOPS: usize = 256;
+    if mp.len() < RTNH_LEN {
+        ext.msg("Invalid multipath nexthop configuration");
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut hops = Vec::new();
+    while mp.len() >= RTNH_LEN {
+        if hops.len() >= MAX_MP_HOPS {
+            ext.msg("Too many multipath nexthops");
+            return Err(KernelError::InvalidArgument);
+        }
+        let rtnh_len = u16::from_ne_bytes([mp[0], mp[1]]) as usize;
+        if rtnh_len < RTNH_LEN || rtnh_len > mp.len() {
+            ext.msg("Invalid nexthop length in RTA_MULTIPATH");
+            return Err(KernelError::InvalidArgument);
+        }
+        let flags = u32::from(mp[2]);
+        let weight = u16::from(mp[3]) + 1;
+        let ifindex = i32::from_ne_bytes([mp[4], mp[5], mp[6], mp[7]]);
+        if ifindex < 0 {
+            ext.msg("Invalid device index in RTA_MULTIPATH");
+            return Err(KernelError::InvalidArgument);
+        }
+        let na = Attrs::parse(&mp[RTNH_LEN..rtnh_len], RTA_MAX)?.ext(ext);
+        if na.has(RTA_MULTIPATH) || na.has(RTA_NH_ID) {
+            ext.msg("Unsupported nested attribute in RTA_MULTIPATH");
+            return Err(KernelError::InvalidArgument);
+        }
+        let gateway = na.in_addr(RTA_GATEWAY)?.filter(|g| !g.is_unspecified());
+        hops.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+        hops.push(FibNhCfg {
+            oif: ifindex as u32,
+            gateway,
+            weight,
+            flags,
+        });
+        let step = align(rtnh_len);
+        if step <= mp.len() {
+            mp = &mp[step..];
+        } else if rtnh_len == mp.len() {
+            mp = &[];
+        } else {
+            ext.msg("Invalid nexthop alignment in RTA_MULTIPATH");
+            return Err(KernelError::InvalidArgument);
+        }
+    }
+    if !mp.is_empty() || hops.is_empty() {
+        ext.msg("Invalid nexthop configuration - extra data after nexthops");
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(hops)
+}
+
 /// Request -> fib config (Linux rtm_to_fib_config)
 fn fib_config(h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<FibConfig, KernelError> {
     let rtm = rtmsg(p)?;
     let a = Attrs::parse(&p[RTMSG_LEN..], RTA_MAX)?.ext(ext);
+    let nh_id = a.u32(RTA_NH_ID)?.unwrap_or(0);
+    let multipath = match a.get(RTA_MULTIPATH) {
+        Some(mp) => parse_multipath(mp, ext)?,
+        None => Vec::new(),
+    };
     let cfg = FibConfig {
         table: a.u32(RTA_TABLE)?.unwrap_or(u32::from(rtm.table)),
         dst: a.in_addr(RTA_DST)?.unwrap_or_default(),
@@ -1512,6 +1995,8 @@ fn fib_config(h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<FibConfig, 
         prefsrc: a.in_addr(RTA_PREFSRC)?,
         gateway: a.in_addr(RTA_GATEWAY)?.filter(|g| !g.is_unspecified()),
         oif: a.u32(RTA_OIF)?.unwrap_or(0),
+        nh_id,
+        multipath,
         flags: rtm.flags & 0xff,
         nlflags: h.flags,
         nl,
@@ -1527,9 +2012,6 @@ fn fib_config(h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<FibConfig, 
     if cfg.dst.0 & !ifaddr::inet_make_mask(cfg.dst_len).0 != 0 {
         ext.msg("Invalid prefix for given prefix length");
         return Err(KernelError::InvalidArgument);
-    }
-    if a.has(RTA_MULTIPATH) || a.has(RTA_NH_ID) {
-        return Err(KernelError::OperationNotSupported);
     }
     Ok(cfg)
 }
@@ -1576,9 +2058,25 @@ fn route_dump_kind(p: &[u8], strict: bool, flags: &mut u16) -> DumpKind {
     }
 }
 
-/// Largest route message (Linux fib_nlmsg_size, one nexthop, no
-/// metrics)
-const ROUTE_NLMSG_SIZE: usize = msg_size(RTMSG_LEN) + attr_size(4) * 6; // RTA_TABLE, _DST, _PRIORITY, _PREFSRC, _GATEWAY, _OIF
+/// Compute buffer size for one route message (Linux `fib_nlmsg_size`).
+fn route_nlmsg_size(e: &FibEntry) -> usize {
+    // RTA_TABLE, _DST, _PRIORITY, _PREFSRC, _GATEWAY, _OIF, _NH_ID
+    let base = msg_size(RTMSG_LEN) + attr_size(4) * 7;
+    let nh_count = if let Some(ref nh) = e.nh_obj {
+        match nh.kind().as_ref() {
+            NhKind::Single(_) => 1,
+            NhKind::Group(g) => g.members.len(),
+        }
+    } else {
+        e.nexthops.len()
+    };
+    if nh_count > 1 {
+        let per_hop = RTNH_LEN + attr_size(4); // rtnexthop + optional RTA_GATEWAY
+        base.saturating_add(attr_size(nh_count.saturating_mul(per_hop)))
+    } else {
+        base
+    }
+}
 
 /// An RTM_NEWROUTE/DELROUTE message for a FIB entry in `nb` (Linux
 /// fib_dump_info): EMSGSIZE, nothing left behind, if it does not fit
@@ -1607,8 +2105,26 @@ fn fill_route_tb(
     if e.dead() {
         rflags |= RTNH_F_DEAD;
     }
-    if e.dev.as_ref().is_some_and(|d| !d.carrier_ok()) && e.rtype == RouteType::Unicast {
-        rflags |= RTNH_F_LINKDOWN;
+    let mut rtype = e.rtype as u8;
+    if let Some(ref nh) = e.nh_obj {
+        if nh.is_blackhole() {
+            rtype = RouteType::Blackhole as u8;
+        }
+        if let NhKind::Single(ref s) = *nh.kind() {
+            rflags |= nh.flags();
+            if s.dev.as_ref().is_some_and(|d| !d.carrier_ok()) && e.rtype == RouteType::Unicast {
+                rflags |= RTNH_F_LINKDOWN;
+            }
+        }
+    } else if e.nexthops.len() == 1 {
+        let nh = &e.nexthops[0];
+        rflags |= nh.flags;
+        if nh.is_dead() {
+            rflags |= RTNH_F_DEAD;
+        }
+        if !nh.dev.carrier_ok() && e.rtype == RouteType::Unicast {
+            rflags |= RTNH_F_LINKDOWN;
+        }
     }
     let table8 = u8::try_from(tb).unwrap_or(RT_TABLE_COMPAT);
     let mut h = [0u8; RTMSG_LEN];
@@ -1618,7 +2134,7 @@ fn fill_route_tb(
     h[4] = table8;
     h[5] = e.protocol;
     h[6] = e.scope;
-    h[7] = e.rtype as u8;
+    h[7] = rtype;
     h[8..12].copy_from_slice(&rflags.to_ne_bytes());
     let m = nb.msg_put(ty, flags, seq, pid, &h)?;
     match route_attrs(nb, e, tb) {
@@ -1633,6 +2149,28 @@ fn fill_route_tb(
     }
 }
 
+/// Append one `struct rtnexthop` (plus optional nested `RTA_GATEWAY`) to `nb`.
+fn put_rtnh(
+    nb: &mut NlBuf<'_>,
+    oif: u32,
+    gw: Option<Ipv4Addr>,
+    weight: u32,
+    flags: u32,
+) -> Result<(), KernelError> {
+    let rtnh_len = (RTNH_LEN + if gw.is_some() { attr_size(4) } else { 0 }) as u16;
+    let hops = weight.saturating_sub(1).min(255) as u8;
+    let mut hd = [0u8; RTNH_LEN];
+    hd[0..2].copy_from_slice(&rtnh_len.to_ne_bytes());
+    hd[2] = flags as u8;
+    hd[3] = hops;
+    hd[4..8].copy_from_slice(&(oif as i32).to_ne_bytes());
+    nb.put_raw(&hd)?;
+    if let Some(g) = gw {
+        nb.put(RTA_GATEWAY, &g.to_be_bytes())?;
+    }
+    Ok(())
+}
+
 /// A route's attributes (fib_dump_info's nla_puts)
 fn route_attrs(nb: &mut NlBuf<'_>, e: &FibEntry, tb: u32) -> Result<(), KernelError> {
     nb.put_u32(RTA_TABLE, tb)?;
@@ -1645,11 +2183,75 @@ fn route_attrs(nb: &mut NlBuf<'_>, e: &FibEntry, tb: u32) -> Result<(), KernelEr
     if let Some(s) = e.prefsrc {
         nb.put(RTA_PREFSRC, &s.to_be_bytes())?;
     }
-    if let Some(g) = e.gateway {
-        nb.put(RTA_GATEWAY, &g.to_be_bytes())?;
+    if let Some(ref nh) = e.nh_obj {
+        nb.put_u32(RTA_NH_ID, nh.id)?;
+        // Linux default `sysctl_nexthop_compat_mode = 1`: emit resolved
+        // oif/gateway or RTA_MULTIPATH alongside RTA_NH_ID.
+        let kind = nh.kind();
+        match kind.as_ref() {
+            NhKind::Single(s) => {
+                if !s.blackhole {
+                    if let Some(g) = s.gateway {
+                        nb.put(RTA_GATEWAY, &g.to_be_bytes())?;
+                    }
+                    if let Some(ref dev) = s.dev {
+                        nb.put_u32(RTA_OIF, dev.ifindex())?;
+                    }
+                }
+            }
+            NhKind::Group(grp) => {
+                if grp.members.len() == 1 {
+                    let m = &grp.members[0];
+                    if let NhKind::Single(ref s) = *m.nh.kind()
+                        && !s.blackhole
+                    {
+                        if let Some(g) = s.gateway {
+                            nb.put(RTA_GATEWAY, &g.to_be_bytes())?;
+                        }
+                        if let Some(ref dev) = s.dev {
+                            nb.put_u32(RTA_OIF, dev.ifindex())?;
+                        }
+                    }
+                } else if grp.members.len() > 1 {
+                    let nest = nb.nest_start(RTA_MULTIPATH)?;
+                    for m in &grp.members {
+                        if let NhKind::Single(ref s) = *m.nh.kind()
+                            && let Some(ref dev) = s.dev
+                        {
+                            let mut mf = m.nh.flags();
+                            if m.nh.is_dead() {
+                                mf |= RTNH_F_DEAD;
+                            }
+                            if !dev.carrier_ok() {
+                                mf |= RTNH_F_LINKDOWN;
+                            }
+                            put_rtnh(nb, dev.ifindex(), s.gateway, m.weight, mf)?;
+                        }
+                    }
+                    nb.nest_end(nest)?;
+                }
+            }
+        }
+        return Ok(());
     }
-    if e.dev.is_some() {
-        nb.put_u32(RTA_OIF, e.oif())?;
+    if e.nexthops.len() > 1 {
+        let nest = nb.nest_start(RTA_MULTIPATH)?;
+        for nh in &e.nexthops {
+            let mut nf = nh.flags;
+            if nh.is_dead() {
+                nf |= RTNH_F_DEAD;
+            }
+            if !nh.dev.carrier_ok() {
+                nf |= RTNH_F_LINKDOWN;
+            }
+            put_rtnh(nb, nh.oif(), nh.gateway, u32::from(nh.weight), nf)?;
+        }
+        nb.nest_end(nest)?;
+    } else if let Some(nh) = e.nexthops.first() {
+        if let Some(g) = nh.gateway {
+            nb.put(RTA_GATEWAY, &g.to_be_bytes())?;
+        }
+        nb.put_u32(RTA_OIF, nh.oif())?;
     }
     Ok(())
 }
@@ -1657,8 +2259,9 @@ fn route_attrs(nb: &mut NlBuf<'_>, e: &FibEntry, tb: u32) -> Result<(), KernelEr
 /// A route as one message in a buffer of its own (sized first, Linux
 /// nlmsg_new(fib_nlmsg_size)); None if no memory
 fn route_msg(e: &FibEntry, ty: u16, seq: u32, pid: u32) -> Option<Vec<u8>> {
-    let mut v = nlmsg_new(ROUTE_NLMSG_SIZE).ok()?;
-    let mut nb = NlBuf::new(&mut v, ROUTE_NLMSG_SIZE);
+    let sz = route_nlmsg_size(e);
+    let mut v = nlmsg_new(sz).ok()?;
+    let mut nb = NlBuf::new(&mut v, sz);
     fill_route(&mut nb, e, ty, 0, seq, pid).ok()?;
     Some(v)
 }
@@ -1671,13 +2274,23 @@ pub fn notify_route(net: &NetNamespace, e: &FibEntry, ty: u16, nl: NlInfo) {
     }
 }
 
+/// Linux `INVALID_UID`: default UID for input route lookups (`RTA_IIF != 0`)
+/// when `RTA_UID` is omitted (Linux `inet_rtm_getroute`).
+const INVALID_UID: u32 = u32::MAX;
+
 /// The flow of a route get request (Linux inet_rtm_getroute's fl4):
-/// mark, uid (the caller's unless given), protocol (UDP unless given;
-/// only TCP, UDP, ICMP) and ports
-fn getroute_key(a: &Attrs<'_>, ext: &ExtAck) -> Result<route::OutKey, KernelError> {
+/// tos/dscp, mark, uid (the caller's for output or INVALID_UID for input
+/// unless given), protocol (UDP unless given; only TCP, UDP, ICMP) and ports
+fn getroute_key(
+    rtm: &RtMsg,
+    a: &Attrs<'_>,
+    iif: u32,
+    ext: &ExtAck,
+) -> Result<route::OutKey, KernelError> {
     const IPPROTO_ICMP: u8 = 1;
     const IPPROTO_TCP: u8 = 6;
     const IPPROTO_UDP: u8 = 17;
+    const INET_DSCP_MASK: u8 = 0xfc;
     let proto = a.u8(RTA_IP_PROTO)?.unwrap_or(IPPROTO_UDP);
     if !matches!(proto, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_ICMP) {
         // Linux rtm_getroute_parse_ip_proto
@@ -1688,9 +2301,11 @@ fn getroute_key(a: &Attrs<'_>, ext: &ExtAck) -> Result<route::OutKey, KernelErro
         Ok(a.min(t, 2)?.map_or(0, |p| u16::from_be_bytes([p[0], p[1]])))
     };
     Ok(route::OutKey {
+        tos: rtm.tos & INET_DSCP_MASK,
         mark: a.u32(RTA_MARK)?.unwrap_or(0),
         uid: match a.u32(RTA_UID)? {
             Some(u) => u,
+            None if iif != 0 => INVALID_UID,
             None => crate::task::percpu::current_cred().uid,
         },
         proto,
@@ -1710,20 +2325,36 @@ fn lookup_table(flags: u32, hit: u32) -> u32 {
     }
 }
 
-/// RTM_GETROUTE for one destination ("ip route get"; Linux
-/// inet_rtm_getroute, output routes only)
+/// RTM_GETROUTE for one destination ("ip route get"; Linux inet_rtm_getroute,
+/// supporting both output routes and `RTA_IIF` input route simulation)
 fn getroute(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
     let rtm = rtmsg(p)?;
     let a = Attrs::parse(&p[RTMSG_LEN..], RTA_MAX)?.ext(ext);
-    if a.u32(RTA_IIF)?.unwrap_or(0) != 0 {
-        // Input route simulation
-        return Err(KernelError::OperationNotSupported);
-    }
+    let iif = a.u32(RTA_IIF)?.unwrap_or(0);
     let dst = a.in_addr(RTA_DST)?.unwrap_or_default();
     let src = a.in_addr(RTA_SRC)?.unwrap_or_default();
     let oif = a.u32(RTA_OIF)?.unwrap_or(0);
-    let k = getroute_key(&a, ext)?;
+    let k = getroute_key(&rtm, &a, iif, ext)?;
     let net = sk.net();
+    if iif != 0 {
+        let rt = route::input_key(net, dst, src, iif, &k)?;
+        let tb = lookup_table(rtm.flags, rt.table);
+        if rtm.flags & RTM_F_FIB_MATCH != 0 {
+            let e = rt.fi.ok_or(KernelError::HostUnreachable)?;
+            let sz = route_nlmsg_size(&e);
+            let mut v = nlmsg_new(sz)?;
+            let mut nb = NlBuf::new(&mut v, sz);
+            fill_route_tb(&mut nb, &e, tb, RTM_NEWROUTE, 0, h.seq, sk.portid())?;
+            reply(sk, v);
+            return Ok(Done::Ok);
+        }
+        let tos = rt.fi.as_ref().map_or(0, |e| e.tos);
+        reply(
+            sk,
+            fill_rt(&rt, tb, src, tos, k.mark, iif, k.uid, h.seq, sk.portid()),
+        );
+        return Ok(Done::Ok);
+    }
     if rtm.flags & RTM_F_FIB_MATCH != 0 {
         // The flow the output lookup sees (Linux the same fl4)
         let key = FlowKey {
@@ -1731,6 +2362,7 @@ fn getroute(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, Kernel
             saddr: src,
             oif,
             iif: route::LOOPBACK_IFINDEX,
+            tos: k.tos,
             mark: k.mark,
             uid: k.uid,
             proto: k.proto,
@@ -1740,26 +2372,43 @@ fn getroute(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, Kernel
         };
         let e = net.fib.lookup(&key)?;
         let tb = lookup_table(rtm.flags, e.table);
-        let mut v = nlmsg_new(ROUTE_NLMSG_SIZE)?;
-        let mut nb = NlBuf::new(&mut v, ROUTE_NLMSG_SIZE);
+        let sz = route_nlmsg_size(&e);
+        let mut v = nlmsg_new(sz)?;
+        let mut nb = NlBuf::new(&mut v, sz);
         fill_route_tb(&mut nb, &e, tb, RTM_NEWROUTE, 0, h.seq, sk.portid())?;
         reply(sk, v);
         return Ok(Done::Ok);
     }
     let rt = route::output_key(net, dst, src, oif, &k)?;
     let table = lookup_table(rtm.flags, rt.table);
-    reply(sk, fill_rt(&rt, table, src, k.uid, h.seq, sk.portid()));
+    let tos = rt.fi.as_ref().map_or(0, |e| e.tos);
+    reply(
+        sk,
+        fill_rt(&rt, table, src, tos, k.mark, 0, k.uid, h.seq, sk.portid()),
+    );
     Ok(Done::Ok)
 }
 
-/// RTM_NEWROUTE answer for an output route, reporting `table` and the
-/// flow's `uid` (Linux rt_fill_info)
-fn fill_rt(rt: &route::Rtable, table: u32, src: Ipv4Addr, uid: u32, seq: u32, pid: u32) -> Vec<u8> {
+/// RTM_NEWROUTE answer for a route lookup, reporting `table`, `tos`, `mark`,
+/// `iif` (for input routes), and `uid` (Linux `rt_fill_info`)
+#[allow(clippy::too_many_arguments)]
+fn fill_rt(
+    rt: &route::Rtable,
+    table: u32,
+    src: Ipv4Addr,
+    tos: u8,
+    mark: u32,
+    iif: u32,
+    uid: u32,
+    seq: u32,
+    pid: u32,
+) -> Vec<u8> {
     let mut m = Msg::new(RTM_NEWROUTE, 0, seq, pid);
     let mut hd = [0u8; RTMSG_LEN];
     hd[0] = AF_INET;
     hd[1] = 32;
     hd[2] = if src.is_unspecified() { 0 } else { 32 };
+    hd[3] = tos;
     hd[4] = u8::try_from(table).unwrap_or(RT_TABLE_COMPAT);
     hd[7] = rt.rtype as u8;
     hd[8..12].copy_from_slice(&RTM_F_CLONED.to_ne_bytes());
@@ -1770,14 +2419,398 @@ fn fill_rt(rt: &route::Rtable, table: u32, src: Ipv4Addr, uid: u32, seq: u32, pi
         m.attr(RTA_SRC, &src.to_be_bytes());
     }
     m.u32(RTA_OIF, rt.dev.ifindex());
-    if !rt.saddr.is_unspecified() {
+    if iif == 0 && !rt.saddr.is_unspecified() && rt.saddr != src {
         m.attr(RTA_PREFSRC, &rt.saddr.to_be_bytes());
     }
     if let Some(g) = rt.gateway {
         m.attr(RTA_GATEWAY, &g.to_be_bytes());
     }
-    m.u32(RTA_UID, uid).attr(RTA_CACHEINFO, &[0u8; 32]);
+    if mark != 0 {
+        m.u32(RTA_MARK, mark);
+    }
+    if uid != INVALID_UID {
+        m.u32(RTA_UID, uid);
+    }
+    if iif != 0 {
+        m.u32(RTA_IIF, iif);
+    }
+    m.attr(RTA_CACHEINFO, &[0u8; 32]);
     m.finish()
+}
+
+// ============================================================================
+// Nexthop objects (RTM_NEWNEXTHOP / DELNEXTHOP / GETNEXTHOP)
+// ============================================================================
+
+/// Dump filter for `RTM_GETNEXTHOP` (`NLM_F_DUMP`).
+#[derive(Clone, Copy, Default)]
+struct NhFilter {
+    family: u8,
+    oif: u32,
+    groups_only: bool,
+}
+
+impl NhFilter {
+    fn matches(&self, nh: &Nexthop) -> bool {
+        let kind = nh.kind();
+        if self.groups_only && !kind.is_group() {
+            return false;
+        }
+        match kind.as_ref() {
+            NhKind::Group(_) => self.family == AF_UNSPEC && self.oif == 0,
+            NhKind::Single(e) => {
+                if self.family != AF_UNSPEC && e.family != self.family {
+                    return false;
+                }
+                if self.oif != 0 && e.dev.as_ref().is_none_or(|d| d.ifindex() != self.oif) {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Decoded `struct nhmsg`.
+struct NhMsg {
+    family: u8,
+    scope: u8,
+    protocol: u8,
+    resvd: u8,
+    flags: u32,
+}
+
+fn nhmsg(p: &[u8]) -> Result<NhMsg, KernelError> {
+    if p.len() < NHMSG_LEN {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(NhMsg {
+        family: p[0],
+        scope: p[1],
+        protocol: p[2],
+        resvd: p[3],
+        flags: u32::from_ne_bytes([p[4], p[5], p[6], p[7]]),
+    })
+}
+
+/// Parse `NHA_GROUP` array of `struct nexthop_grp`.
+fn parse_nh_group(data: &[u8]) -> Result<Vec<(u32, u32)>, KernelError> {
+    // Bounded so NHA_GROUP and compat RTA_MULTIPATH always fit within DUMP_SIZE
+    // and u16 nla_len without aborting RTM_GETNEXTHOP / RTM_GETROUTE dumps.
+    const MAX_NH_GROUP_MEMBERS: usize = 256;
+    if data.is_empty() || !data.len().is_multiple_of(NH_GRP_LEN) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let count = data.len() / NH_GRP_LEN;
+    if count > MAX_NH_GROUP_MEMBERS {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| KernelError::OutOfMemory)?;
+    for chunk in data.as_chunks::<NH_GRP_LEN>().0 {
+        let id = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let w_lo = u32::from(chunk[4]);
+        let w_hi = u32::from(chunk[5]);
+        let resvd2 = u16::from_ne_bytes([chunk[6], chunk[7]]);
+        if id == 0 || resvd2 != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let weight = ((w_hi << 8) | w_lo) + 1;
+        out.push((id, weight));
+    }
+    Ok(out)
+}
+
+/// `RTM_NEWNEXTHOP` (Linux `rtm_new_nexthop`).
+fn newnexthop(
+    sk: &NlSock,
+    h: &Hdr,
+    p: &[u8],
+    nl: NlInfo,
+    ext: &ExtAck,
+) -> Result<Done, KernelError> {
+    let nhm = nhmsg(p)?;
+    if nhm.resvd != 0 || nhm.scope != 0 {
+        ext.msg("Invalid values in ancillary header");
+        return Err(KernelError::InvalidArgument);
+    }
+    if nhm.flags & !RTNH_F_ONLINK != 0 {
+        ext.msg("Invalid nexthop flags in ancillary header");
+        return Err(KernelError::InvalidArgument);
+    }
+    let a = Attrs::parse(&p[NHMSG_LEN..], NHA_MAX)?.ext(ext);
+    let id = a.u32(NHA_ID)?.unwrap_or(0);
+
+    if a.has(NHA_FDB) {
+        ext.msg("FDB nexthops are not supported");
+        return Err(KernelError::OperationNotSupported);
+    }
+
+    let cfg = if let Some(grp_data) = a.get(NHA_GROUP) {
+        if nhm.family != AF_UNSPEC {
+            ext.msg("Invalid family for group");
+            return Err(KernelError::InvalidArgument);
+        }
+        if a.has(NHA_BLACKHOLE) || a.has(NHA_OIF) || a.has(NHA_GATEWAY) || nhm.flags != 0 {
+            ext.msg("Invalid attributes for nexthop group");
+            return Err(KernelError::InvalidArgument);
+        }
+        let grp_type = a.u16(NHA_GROUP_TYPE)?.unwrap_or(NEXTHOP_GRP_TYPE_MPATH);
+        if grp_type != NEXTHOP_GRP_TYPE_MPATH {
+            ext.msg("Unsupported nexthop group type");
+            return Err(KernelError::OperationNotSupported);
+        }
+        let members = parse_nh_group(grp_data)?;
+        NhConfig {
+            id,
+            family: AF_UNSPEC,
+            protocol: nhm.protocol,
+            flags: 0,
+            nlflags: h.flags,
+            oif: None,
+            gateway: None,
+            blackhole: false,
+            group: Some(members),
+            nl,
+        }
+    } else if a.has(NHA_BLACKHOLE) {
+        match nhm.family {
+            AF_INET => {}
+            AF_INET6 => return Err(KernelError::AddressFamilyNotSupported),
+            _ => {
+                ext.msg("Invalid address family");
+                return Err(KernelError::InvalidArgument);
+            }
+        }
+        if a.has(NHA_OIF) || a.has(NHA_GATEWAY) || a.has(NHA_GROUP_TYPE) {
+            ext.msg("Blackhole attribute can not be used with gateway or oif");
+            return Err(KernelError::InvalidArgument);
+        }
+        NhConfig {
+            id,
+            family: nhm.family,
+            protocol: nhm.protocol,
+            flags: nhm.flags,
+            nlflags: h.flags,
+            oif: None,
+            gateway: None,
+            blackhole: true,
+            group: None,
+            nl,
+        }
+    } else {
+        match nhm.family {
+            AF_INET => {}
+            AF_INET6 => return Err(KernelError::AddressFamilyNotSupported),
+            _ => {
+                ext.msg("Invalid address family");
+                return Err(KernelError::InvalidArgument);
+            }
+        }
+        if a.has(NHA_GROUP_TYPE) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let Some(oif) = a.u32(NHA_OIF)? else {
+            ext.msg("Device attribute required for non-blackhole nexthops");
+            return Err(KernelError::InvalidArgument);
+        };
+        let gateway = match a.get(NHA_GATEWAY) {
+            Some(b) => {
+                if b.len() != 4 {
+                    ext.msg("Invalid gateway");
+                    return Err(KernelError::InvalidArgument);
+                }
+                Some(Ipv4Addr::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            }
+            None => None,
+        };
+        if gateway.is_none() && nhm.flags & RTNH_F_ONLINK != 0 {
+            ext.msg("ONLINK flag can not be set for nexthop without a gateway");
+            return Err(KernelError::InvalidArgument);
+        }
+        NhConfig {
+            id,
+            family: AF_INET,
+            protocol: nhm.protocol,
+            flags: nhm.flags,
+            nlflags: h.flags,
+            oif: Some(oif),
+            gateway,
+            blackhole: false,
+            group: None,
+            nl,
+        }
+    };
+
+    let r = rtnl::lock();
+    nexthop::nexthop_add(&r, sk.net(), &cfg)?;
+    Ok(Done::Ok)
+}
+
+/// Validate `RTM_DELNEXTHOP` / single `RTM_GETNEXTHOP` header and `NHA_ID`.
+fn nh_valid_get_del(p: &[u8], ext: &ExtAck) -> Result<u32, KernelError> {
+    let nhm = nhmsg(p)?;
+    if nhm.protocol != 0 || nhm.resvd != 0 || nhm.scope != 0 || nhm.flags != 0 {
+        ext.msg("Invalid values in header");
+        return Err(KernelError::InvalidArgument);
+    }
+    let a = Attrs::parse(&p[NHMSG_LEN..], NHA_MAX)?.ext(ext);
+    let id = match a.u32(NHA_ID)? {
+        Some(id) if id != 0 => id,
+        _ => {
+            ext.msg("Invalid nexthop id");
+            return Err(KernelError::InvalidArgument);
+        }
+    };
+    Ok(id)
+}
+
+/// `RTM_DELNEXTHOP` (Linux `rtm_del_nexthop`).
+fn delnexthop(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, KernelError> {
+    let id = nh_valid_get_del(p, ext)?;
+    let r = rtnl::lock();
+    nexthop::nexthop_del(&r, sk.net(), id, nl)?;
+    Ok(Done::Ok)
+}
+
+/// Single `RTM_GETNEXTHOP` (Linux `rtm_get_nexthop`).
+fn getnexthop(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
+    let id = nh_valid_get_del(p, ext)?;
+    let nh = sk.net().nexthops.find(id).ok_or(KernelError::NotFound)?;
+    let sz = nexthop_nlmsg_size(&nh);
+    let mut v = nlmsg_new(sz)?;
+    let mut nb = NlBuf::new(&mut v, sz);
+    fill_nexthop(&mut nb, &nh, RTM_NEWNEXTHOP, 0, h.seq, sk.portid())?;
+    reply(sk, v);
+    Ok(Done::Ok)
+}
+
+/// `RTM_GETNEXTHOP` dump filter (Linux `rtm_dump_nexthop`).
+fn nexthop_dump_kind(p: &[u8], family: u8, flags: &mut u16) -> DumpKind {
+    if p.len() < NHMSG_LEN {
+        return DumpKind::Nexthop(NhFilter {
+            family,
+            oif: 0,
+            groups_only: false,
+        });
+    }
+    let parse = || -> Result<NhFilter, KernelError> {
+        let nhm = nhmsg(p)?;
+        if nhm.protocol != 0 || nhm.resvd != 0 || nhm.scope != 0 || nhm.flags != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let a = Attrs::parse(&p[NHMSG_LEN..], NHA_MAX)?;
+        if a.has(NHA_MASTER) {
+            return Ok(NhFilter {
+                family: 255, // no VRF masters -> empty dump
+                oif: 0,
+                groups_only: false,
+            });
+        }
+        Ok(NhFilter {
+            family: nhm.family,
+            oif: a.u32(NHA_OIF)?.unwrap_or(0),
+            groups_only: a.has(NHA_GROUPS),
+        })
+    };
+    match parse() {
+        Ok(nf) => {
+            if nf.oif != 0 || nf.groups_only || nf.family != AF_UNSPEC {
+                *flags |= NLM_F_DUMP_FILTERED;
+            }
+            DumpKind::Nexthop(nf)
+        }
+        Err(e) => DumpKind::Bad(e, None),
+    }
+}
+
+/// Size of one `RTM_NEWNEXTHOP` / `RTM_DELNEXTHOP` message.
+fn nexthop_nlmsg_size(nh: &Nexthop) -> usize {
+    let base = msg_size(NHMSG_LEN) + attr_size(4) * 4;
+    match nh.kind().as_ref() {
+        NhKind::Single(_) => base,
+        NhKind::Group(g) => base
+            .saturating_add(attr_size(2))
+            .saturating_add(attr_size(g.members.len().saturating_mul(NH_GRP_LEN))),
+    }
+}
+
+/// Serialize one nexthop object into `nb` (Linux `nh_fill_node`).
+fn fill_nexthop(
+    nb: &mut NlBuf<'_>,
+    nh: &Nexthop,
+    ty: u16,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+) -> Result<(), KernelError> {
+    let kind = nh.kind();
+    let (family, scope) = match kind.as_ref() {
+        NhKind::Group(_) => (AF_UNSPEC, 0),
+        NhKind::Single(e) => (e.family, if e.blackhole { 0 } else { e.scope }),
+    };
+    let mut h = [0u8; NHMSG_LEN];
+    h[0] = family;
+    h[1] = scope;
+    h[2] = nh.protocol();
+    h[3] = 0;
+    h[4..8].copy_from_slice(&nh.flags().to_ne_bytes());
+    let m = nb.msg_put(ty, flags, seq, pid, &h)?;
+    let res = (|| -> Result<(), KernelError> {
+        nb.put_u32(NHA_ID, nh.id)?;
+        match kind.as_ref() {
+            NhKind::Group(g) => {
+                nb.put_u16(NHA_GROUP_TYPE, NEXTHOP_GRP_TYPE_MPATH)?;
+                let nest = nb.nest_start(NHA_GROUP)?;
+                for mem in &g.members {
+                    let w = mem.weight.saturating_sub(1);
+                    let mut rec = [0u8; NH_GRP_LEN];
+                    rec[0..4].copy_from_slice(&mem.nh.id.to_ne_bytes());
+                    rec[4] = (w & 0xff) as u8;
+                    rec[5] = ((w >> 8) & 0xff) as u8;
+                    nb.put_raw(&rec)?;
+                }
+                nb.nest_end(nest)?;
+                nb.put_u32(NHA_OP_FLAGS, NHA_OP_FLAG_RESP_GRP_RESVD_0)?;
+            }
+            NhKind::Single(e) => {
+                if e.blackhole {
+                    nb.put(NHA_BLACKHOLE, &[])?;
+                } else {
+                    if let Some(ref dev) = e.dev {
+                        nb.put_u32(NHA_OIF, dev.ifindex())?;
+                    }
+                    if let Some(gw) = e.gateway {
+                        nb.put(NHA_GATEWAY, &gw.to_be_bytes())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            nb.msg_end(m);
+            Ok(())
+        }
+        Err(err) => {
+            nb.msg_cancel(m);
+            Err(err)
+        }
+    }
+}
+
+/// Announce a nexthop change to `RTNLGRP_NEXTHOP` (Linux `nexthop_notify`).
+pub fn notify_nexthop(net: &NetNamespace, nh: &Nexthop, ty: u16, nl: NlInfo) {
+    let sz = nexthop_nlmsg_size(nh);
+    let Ok(mut v) = nlmsg_new(sz) else {
+        return;
+    };
+    let mut nb = NlBuf::new(&mut v, sz);
+    if fill_nexthop(&mut nb, nh, ty, 0, nl.seq, nl.portid).is_ok() {
+        rtnl_notify(net, v, RTNLGRP_NEXTHOP, nl);
+    }
 }
 
 #[cfg(test)]

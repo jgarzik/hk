@@ -467,7 +467,7 @@ impl TimeWait {
                 // Linux do_time_wait's TCP_TW_RST: tcp_v4_send_reset,
                 // inet_twsk_deschedule_put
                 if let Some(r) = super::output::reset_for(&s) {
-                    super::send_reset(&self.net, &self.tuple, &r);
+                    super::send_reset(&self.net, &self.tuple, &r, &skb);
                 }
                 self.kill();
             }

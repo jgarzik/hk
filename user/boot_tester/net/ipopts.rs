@@ -9,17 +9,20 @@ use hk_syscall::{AF_INET, SOCK_RAW, sys_getsockopt, sys_setsockopt, sys_socket};
 
 use crate::harness::T;
 use crate::net::sk::*;
+use crate::net::tcp_xfer::{accept, listener};
 
 const IP_OPTIONS: i32 = 4;
 const IP_RECVOPTS: i32 = 6;
 const IP_RETOPTS: i32 = 7;
 const IPOPT_RR: u8 = 7;
+const TCP_MAXSEG: i32 = 2;
 
 pub fn run_tests() {
     crate::helpers::println(b"=== IP Options Tests ===");
     test_sockopt();
     test_datagram();
     test_echo();
+    test_tcp();
 }
 
 fn set_opts(fd: i32, o: &[u8]) -> i64 {
@@ -144,5 +147,101 @@ fn test_echo() {
         got.map_or(-1, |i| i as i64),
     );
     close(fd);
+    t.done();
+}
+
+/// IP_OPTIONS on TCP (Linux `tcp_v4_save_options`, `icsk_ext_hdr_len`,
+/// `do_ip_setsockopt(IP_OPTIONS)` -> `icsk_sync_mss`, and `tcp_v4_send_reset`):
+/// client sets 12-byte Record Route, connects with TCP_MAXSEG=1000, both ends
+/// see MSS reduced by 12 (976), accepted child inherits echoed IP_OPTIONS,
+/// segments carry IHL=8 on the wire, data flows bidirectionally, and dynamic
+/// IP_OPTIONS changes update TCP_MAXSEG immediately.
+fn test_tcp() {
+    let mut t = T::new(b"IPOPT_TCP");
+    let raw = sys_socket(AF_INET, SOCK_RAW, 6) as i32;
+    let (l, p) = listener(4);
+    let c = tcp();
+    let rr12 = [IPOPT_RR, 11, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+    t.eq(
+        b"client set maxseg",
+        setint(c, IPPROTO_TCP, TCP_MAXSEG, 1000),
+        0,
+    );
+    t.eq(b"client set opts", set_opts(c, &rr12), 0);
+    t.eq(b"connect", connect(c, LO, p), 0);
+    let s = accept(l);
+
+    // Both client and accepted child must account for the 12-byte IP options
+    // on top of the 12-byte TCP timestamp option: 1000 - 12 - 12 = 976.
+    t.eq(
+        b"client mss",
+        getint(c, IPPROTO_TCP, TCP_MAXSEG).1 as i64,
+        976,
+    );
+    t.eq(
+        b"server mss",
+        getint(s, IPPROTO_TCP, TCP_MAXSEG).1 as i64,
+        976,
+    );
+
+    // Accepted child inherits the echoed Record Route from the SYN.
+    let want = [IPOPT_RR, 11, 12, 127, 0, 0, 1, 127, 0, 0, 1, 0];
+    let mut ob = [0u8; 40];
+    let (gr, gn) = get_opts(s, &mut ob);
+    t.ok(
+        b"child IP_OPTIONS",
+        gr == 0 && gn == 12 && ob[..12] == want,
+        gn as i64,
+    );
+
+    // Bidirectional data transfer with IP options attached.
+    t.eq(b"c->s send", send(c, b"hello-ipopt", 0), 11);
+    let mut rb = [0u8; 32];
+    let rn = recv(s, &mut rb, 0);
+    t.ok(b"c->s recv", rn == 11 && &rb[..11] == b"hello-ipopt", rn);
+    t.eq(b"s->c send", send(s, b"world-ipopt", 0), 11);
+    let rn2 = recv(c, &mut rb, 0);
+    t.ok(b"s->c recv", rn2 == 11 && &rb[..11] == b"world-ipopt", rn2);
+
+    // Verify wire TCP packets carried the 12-byte RR IP option (IHL=8, 0x48).
+    let mut seen_syn_or_data = false;
+    let mut pkt = [0u8; 128];
+    for _ in 0..64 {
+        let n = recv(raw, &mut pkt, MSG_DONTWAIT);
+        if n < 0 {
+            break;
+        }
+        if n >= 52
+            && pkt[0] == 0x48
+            && pkt[20..32] == want
+            && (pkt[32..34] == p.to_be_bytes() || pkt[34..36] == p.to_be_bytes())
+        {
+            seen_syn_or_data = true;
+            break;
+        }
+    }
+    t.ok(b"wire tcp ipopt", seen_syn_or_data, 0);
+
+    // Dynamic IP_OPTIONS update on established socket updates TCP_MAXSEG.
+    t.eq(b"clear opts", set_opts(c, &[]), 0);
+    t.eq(b"cleared len", get_opts(c, &mut ob).1 as i64, 0);
+    t.eq(
+        b"mss restored",
+        getint(c, IPPROTO_TCP, TCP_MAXSEG).1 as i64,
+        988,
+    );
+
+    let rr16 = [IPOPT_RR, 15, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    t.eq(b"set 16b opts", set_opts(c, &rr16), 0);
+    t.eq(
+        b"mss shrunk 16",
+        getint(c, IPPROTO_TCP, TCP_MAXSEG).1 as i64,
+        972,
+    );
+
+    close(c);
+    close(s);
+    close(l);
+    close(raw);
     t.done();
 }

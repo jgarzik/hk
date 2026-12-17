@@ -493,7 +493,7 @@ pub fn fragment(h: &mut [u8], m: &mut OptMeta) {
     let end = IPH + usize::from(m.optlen);
     while i < end {
         match h[i] {
-            IPOPT_END => return,
+            IPOPT_END => break,
             IPOPT_NOOP => {
                 i += 1;
                 continue;
@@ -634,5 +634,19 @@ mod tests {
         fragment(&mut h, &mut m);
         assert_eq!(&h[20..27], &[IPOPT_NOOP; 7]);
         assert_eq!(m.rr, 0);
+
+        // IPOPT_END padding must still clear OptMeta flags.
+        let mut h2 = [0u8; 28];
+        h2[20..28].copy_from_slice(&[IPOPT_RR, 7, 4, 0, 0, 0, 0, IPOPT_END]);
+        let mut m2 = OptMeta {
+            optlen: 8,
+            rr: 20,
+            rr_needaddr: true,
+            ..Default::default()
+        };
+        fragment(&mut h2, &mut m2);
+        assert_eq!(&h2[20..27], &[IPOPT_NOOP; 7]);
+        assert_eq!(m2.rr, 0);
+        assert!(!m2.rr_needaddr);
     }
 }

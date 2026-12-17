@@ -148,11 +148,13 @@ impl RawSock {
         daddr: Ipv4Addr,
         saddr: Ipv4Addr,
         oif: u32,
+        tos: u8,
     ) -> Result<route::Rtable, KernelError> {
         // Linux raw_sendmsg's flowi4_init_output: the socket's
         // protocol, no ports
         let proto = u8::try_from(self.sk.protocol).unwrap_or(0);
         let mut k = self.sk.out_key(proto, 0, 0);
+        k.tos = tos & 0xfc;
         k.anysrc = self.inet.anysrc();
         let rt = route::output_key(&self.sk.net, daddr, saddr, oif, &k)?;
         if rt.rtype == RouteType::Broadcast && !self.sk.flag(sf::BROADCAST) {
@@ -294,7 +296,12 @@ impl ProtoOps for RawSock {
             return Ok(());
         }
         let (daddr, dport) = af_inet::sin_parse(a, false)?;
-        let rt = self.route(daddr, self.inet.get().saddr, self.sk.bound_dev_if())?;
+        let rt = self.route(
+            daddr,
+            self.inet.get().saddr,
+            self.sk.bound_dev_if(),
+            self.inet.tos(),
+        )?;
         let mut s = self.inet.addr.lock();
         if s.saddr.is_unspecified() {
             s.saddr = rt.saddr;
@@ -416,7 +423,7 @@ impl ProtoOps for RawSock {
         }
         let opt = c.opt(&self.inet, daddr);
         let hop = ipv4::TxOpt::first_hop(&opt, daddr);
-        let rt = self.route(hop, saddr, oif)?;
+        let rt = self.route(hop, saddr, oif, c.tos.unwrap_or_else(|| self.inet.tos()))?;
         // Linux raw_sendmsg's do_confirm: fl4.daddr, the first hop
         if flags & MSG_CONFIRM != 0 && flags & MSG_PROBE != 0 {
             route::confirm_neigh(&rt, hop);
@@ -684,6 +691,9 @@ pub fn raw_deliver(net: &NetNamespace, skb: &SkBuff) -> bool {
             return;
         };
         if c.push(nhoff).is_none() {
+            return;
+        }
+        if !s.sk.filter_trim_cap(&mut c, 1, 0x0800) {
             return;
         }
         dgram::prepare(&mut c, info, 0);

@@ -445,11 +445,12 @@ impl FibRules {
     pub fn attach(&self, dev: &NetDevice) {
         let g = crate::sync::rcu::read_lock();
         let idx = dev.ifindex() as i32;
+        let name = dev.name();
         for r in self.iter(&g) {
-            if r.iifindex() == -1 && name_is(&r.iifname, dev.name()) {
+            if r.iifindex() == -1 && name_is(&r.iifname, &name) {
                 r.iifindex.store(idx, Relaxed);
             }
-            if r.oifindex() == -1 && name_is(&r.oifname, dev.name()) {
+            if r.oifindex() == -1 && name_is(&r.oifname, &name) {
                 r.oifindex.store(idx, Relaxed);
             }
         }
@@ -713,10 +714,11 @@ fn nl2rule_locked(
         return Err(KernelError::InvalidArgument);
     }
     for d in net.devices_rcu(&g) {
-        if r.iifname[0] != 0 && name_is(&r.iifname, d.name()) {
+        let name = d.name();
+        if r.iifname[0] != 0 && name_is(&r.iifname, &name) {
             r.iifindex.store(d.ifindex() as i32, Relaxed);
         }
-        if r.oifname[0] != 0 && name_is(&r.oifname, d.name()) {
+        if r.oifname[0] != 0 && name_is(&r.oifname, &name) {
             r.oifindex.store(d.ifindex() as i32, Relaxed);
         }
     }

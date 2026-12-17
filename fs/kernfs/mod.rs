@@ -29,9 +29,9 @@
 //! - `KNode.children` (sleeping `RwSem`; Linux keeps the children's
 //!   rbtree under kernfs_rwsem): taken alone for lookups and listings,
 //!   or under `KERNFS_RWSEM` for changes; thread context only.
-//! - `KNode.parent` (spin `RwLock`, leaf): set when linked, cleared when
-//!   unlinked. `KNode.name` never changes (no rename), so it has no
-//!   lock.
+//! - `KNode.parent` and `KNode.name` (spin `RwLock`, leaf): written only
+//!   under `KERNFS_RWSEM` (write) when linked, unlinked, or renamed. `KNode.ns`
+//!   is an `AtomicU64` updated under `KERNFS_RWSEM` (write) on `rename_ns`.
 //! - `AttrNode.ops` (spin `RwLock`, leaf): read to clone the operations
 //!   under an active reference; cleared once, after the drain.
 //! - `KNode.active`: incremented lock-free by `get_active` (CAS, refused
@@ -179,14 +179,17 @@ pub struct Iattr {
 
 /// A kernfs node (Linux struct kernfs_node)
 pub struct KNode {
-    /// Fixed at creation (Linux changes kn->name only on rename)
-    name: Vec<u8>,
+    /// Node name; written only under `KERNFS_RWSEM` (write) on `rename_ns`.
+    /// Stored as `Arc<[u8]>` so readers clone the handle under the spin lock
+    /// without allocating.
+    name: RwLock<Arc<[u8]>>,
     parent: RwLock<Weak<KNode>>,
     /// Permission bits
     pub mode: u16,
     pub ino: u64,
-    /// Namespace tag (0: untagged, visible in every mount)
-    pub ns: u64,
+    /// Namespace tag (0: untagged, visible in every mount); updated only under
+    /// `KERNFS_RWSEM` (write) on `rename_ns`
+    ns: AtomicU64,
     pub kind: Kind,
     /// A permanently empty directory, something mounts on (Linux
     /// KERNFS_EMPTY_DIR): nothing is added under it
@@ -243,11 +246,11 @@ impl KNode {
 
     fn new_ns(name: &[u8], mode: u16, kind: Kind, ns: u64) -> Self {
         Self {
-            name: name.to_vec(),
+            name: RwLock::new(Arc::from(name)),
             parent: RwLock::new(Weak::new()),
             mode,
             ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
-            ns,
+            ns: AtomicU64::new(ns),
             kind,
             empty: false,
             active: AtomicI32::new(0),
@@ -267,12 +270,23 @@ impl KNode {
     }
 
     pub fn name(&self) -> Vec<u8> {
-        self.name.clone()
+        let n = self.name_arc();
+        n.to_vec()
     }
 
-    /// The name, borrowed (fixed at creation)
-    pub fn name_bytes(&self) -> &[u8] {
-        &self.name
+    /// Cheap lock-free-allocation handle to the current node name
+    pub fn name_arc(&self) -> Arc<[u8]> {
+        self.name.read().clone()
+    }
+
+    /// Compare node name against `other` without allocating
+    pub fn name_eq(&self, other: &[u8]) -> bool {
+        &**self.name.read() == other
+    }
+
+    /// Namespace tag (0: untagged, visible in every mount)
+    pub fn ns(&self) -> u64 {
+        self.ns.load(Ordering::Acquire)
     }
 
     pub fn parent(&self) -> Option<Arc<KNode>> {
@@ -359,7 +373,10 @@ impl KNode {
         };
         c.read()
             .range((pos, 0, Vec::new())..)
-            .filter(|(_, n)| n.ns == 0 || n.ns == ns)
+            .filter(|(_, n)| {
+                let nns = n.ns();
+                nns == 0 || nns == ns
+            })
             .map(|((h, _, _), n)| (*h, n.clone()))
             .collect()
     }
@@ -374,7 +391,10 @@ impl KNode {
         self.children().map_or(0, |c| {
             c.read()
                 .values()
-                .filter(|n| n.is_dir() && (n.ns == 0 || n.ns == ns))
+                .filter(|n| {
+                    let nns = n.ns();
+                    n.is_dir() && (nns == 0 || nns == ns)
+                })
                 .count() as u32
         })
     }
@@ -388,7 +408,8 @@ impl KNode {
             return Err(KernelError::InvalidArgument);
         }
         let c = self.children().ok_or(KernelError::NotDirectory)?;
-        let k = key(&child.name, child.ns);
+        let cname = child.name_arc();
+        let k = key(&cname, child.ns());
         let mut map = c.write();
         if map.contains_key(&k) {
             return Err(KernelError::AlreadyExists);
@@ -517,7 +538,8 @@ impl KNode {
         let _w = KERNFS_RWSEM.write();
         let Some(p) = self.parent() else { return };
         if let Some(c) = p.children() {
-            let k = key(&self.name, self.ns);
+            let sname = self.name_arc();
+            let k = key(&sname, self.ns());
             let mut map = c.write();
             if map.get(&k).is_some_and(|n| Arc::ptr_eq(n, self)) {
                 map.remove(&k);
@@ -526,6 +548,39 @@ impl KNode {
             }
         }
         *self.parent.write() = Weak::new();
+    }
+
+    /// Rename `self` and/or change its namespace tag within its parent
+    /// directory (Linux `kernfs_rename_ns`).
+    pub fn rename_ns(self: &Arc<Self>, new_name: &[u8], new_ns: u64) -> Result<(), KernelError> {
+        let _w = KERNFS_RWSEM.write();
+        if self.removed() {
+            return Err(KernelError::NotFound);
+        }
+        let parent = self.parent().ok_or(KernelError::InvalidArgument)?;
+        let c = parent.children().ok_or(KernelError::NotDirectory)?;
+        let old_name = self.name_arc();
+        let old_k = key(&old_name, self.ns());
+        let new_k = key(new_name, new_ns);
+        if old_k == new_k {
+            return Ok(());
+        }
+        let new_arc: Arc<[u8]> = Arc::from(new_name);
+        let mut map = c.write();
+        if map.contains_key(&new_k) {
+            return Err(KernelError::AlreadyExists);
+        }
+        if !map.get(&old_k).is_some_and(|n| Arc::ptr_eq(n, self)) {
+            return Err(KernelError::NotFound);
+        }
+        map.remove(&old_k);
+        let old_arc = core::mem::replace(&mut *self.name.write(), new_arc);
+        self.ns.store(new_ns, Ordering::Release);
+        map.insert(new_k, Arc::clone(self));
+        parent.inc_rev();
+        drop(map);
+        drop(old_arc);
+        Ok(())
     }
 
     /// Remove child `name` if present (Linux kernfs_remove_by_name)
@@ -562,7 +617,8 @@ impl KNode {
         let mut p = Vec::new();
         for n in self.chain() {
             p.push(b'/');
-            p.extend_from_slice(&n.name);
+            let nname = n.name_arc();
+            p.extend_from_slice(&nname);
         }
         p
     }
@@ -590,7 +646,8 @@ impl KNode {
             if i > 0 {
                 p.push(b'/');
             }
-            p.extend_from_slice(&n.name);
+            let nname = n.name_arc();
+            p.extend_from_slice(&nname);
         }
         p
     }

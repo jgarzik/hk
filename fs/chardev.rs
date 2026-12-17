@@ -502,7 +502,7 @@ fn misc_devnode(d: &Device) -> Option<DevNode> {
         _ => 0o660,
     };
     Some(DevNode {
-        name: d.name().into(),
+        name: alloc::string::String::from(&*d.name()),
         mode,
     })
 }

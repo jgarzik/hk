@@ -61,7 +61,7 @@ pub fn uevent_env(dev: &Device, action: Action, ext: &[Vec<u8>]) {
         action,
         ext,
         dev.uevent_env(),
-        dev.ns,
+        dev.ns(),
     );
 }
 

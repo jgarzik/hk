@@ -71,7 +71,7 @@ fn operstate_name(s: u8) -> &'static str {
 /// An attribute: its name and its value, from the interface
 type NAttr = (&'static [u8], fn(&NetDevice) -> Result<String, KernelError>);
 
-const ATTRS: [NAttr; 16] = [
+const ATTRS: [NAttr; 17] = [
     (b"address", |n| Ok(format!("{}\n", mac_str(&n.mac())))),
     (b"broadcast", |n| {
         Ok(format!("{}\n", mac_str(&n.broadcast())))
@@ -81,7 +81,7 @@ const ATTRS: [NAttr; 16] = [
     (b"addr_assign_type", |_| Ok(String::from("0\n"))),
     (b"type", |n| Ok(format!("{}\n", n.link().dev_type))),
     (b"ifindex", |n| Ok(format!("{}\n", n.ifindex()))),
-    (b"iflink", |n| Ok(format!("{}\n", n.ifindex()))),
+    (b"iflink", |n| Ok(format!("{}\n", n.iflink()))),
     (b"flags", |n| Ok(format!("{:#x}\n", n.get_flags()))),
     (b"mtu", |n| Ok(format!("{}\n", n.mtu()))),
     (b"tx_queue_len", |n| Ok(format!("{}\n", n.txqlen()))),
@@ -93,6 +93,7 @@ const ATTRS: [NAttr; 16] = [
     (b"operstate", |n| {
         Ok(format!("{}\n", operstate_name(n.operstate())))
     }),
+    (b"link_mode", |n| Ok(format!("{}\n", n.link_mode()))),
     // Linux carrier_show: EINVAL while the interface is down
     (b"carrier", |n| {
         if !n.is_up() {
@@ -201,7 +202,7 @@ pub fn netdev_register_kobject(n: &Arc<NetDevice>) {
             data: Some(data),
             attrs: Some(net_attrs),
             ns: net.id,
-            ..DeviceInfo::named(n.name())
+            ..DeviceInfo::named(&n.name())
         })
     });
     match r {
@@ -217,6 +218,28 @@ pub fn netdev_unregister_kobject(n: &NetDevice) {
     if let Some(d) = n.kdev.get() {
         d.del();
     }
+}
+
+/// Emit a `"remove"` uevent for `n` in its current namespace before a
+/// cross-namespace move (Linux `__dev_change_net_namespace` ->
+/// `kobject_uevent(KOBJ_REMOVE)`).
+pub fn netdev_uevent_remove(n: &NetDevice) {
+    if let Some(d) = n.kdev.get() {
+        d.uevent_remove();
+    }
+}
+
+/// Rename `n`'s sysfs device and/or move it to namespace tag `new_ns`
+/// (Linux `device_rename` / `netdev_change_net_namespace`).
+pub fn netdev_rename_kobject(
+    n: &NetDevice,
+    new_name: &str,
+    new_ns: u64,
+) -> Result<(), KernelError> {
+    if let Some(d) = n.kdev.get() {
+        d.rename_ns(new_name, new_ns)?;
+    }
+    Ok(())
 }
 
 /// Linux netdev_kobject_init: the class, then the devices already

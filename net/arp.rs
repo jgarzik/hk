@@ -466,12 +466,13 @@ fn arp_format_pneigh_entry(m: &mut crate::fs::proc::seq::SeqBuf, n: &PneighEntry
     m.setwidth(16);
     let _ = write!(m, "{}", ip);
     m.pad(' ');
+    let dev_name = n.dev.as_ref().map(|d| d.name());
     let _ = writeln!(
         m,
         "0x{:<10x}0x{:<10x}00:00:00:00:00:00     *        {}",
         hatype,
         ATF_PUBL | ATF_PERM,
-        n.dev.as_ref().map_or("*", |d| d.name())
+        dev_name.as_deref().unwrap_or("*")
     );
 }
 

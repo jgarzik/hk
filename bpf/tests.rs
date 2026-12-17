@@ -831,3 +831,46 @@ fn convert_udhcpc() {
     assert_eq!(convert::run(&e, &[], &pkt(68, 1, 28)), 0);
     assert_eq!(convert::run(&e, &[], &pkt(68, 0, 21)), 0);
 }
+
+/// Verifier rejects overflowing signed pointer arithmetic without panicking
+/// under overflow checks, and rejects cross-slot atomics touching a spilled ptr
+#[test]
+fn verifier_ptr_overflow_and_cross_slot_atomic() {
+    let kind = super::verifier::Kind {
+        ctx_size: 64,
+        helpers: &[],
+        unreachable_ok: false,
+    };
+    // R1 += 1; R2 = i64::MAX; R1 += R2; R0 = 0; EXIT
+    let add_ovf = [
+        BpfInsn::new(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, 1),
+        BpfInsn::new(BPF_LD | BPF_IMM | BPF_DW, 2, 0, 0, -1),
+        BpfInsn::new(0, 0, 0, 0, 0x7fff_ffff),
+        BpfInsn::new(BPF_ALU64 | BPF_ADD | BPF_X, 1, 2, 0, 0),
+        BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+        BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    assert!(super::verifier::verify(&add_ovf, &kind, 64).is_err());
+
+    // R1 -= i64::MIN; R0 = 0; EXIT
+    let sub_min = [
+        BpfInsn::new(BPF_LD | BPF_IMM | BPF_DW, 2, 0, 0, 0),
+        BpfInsn::new(0, 0, 0, 0, i32::MIN),
+        BpfInsn::new(BPF_ALU64 | BPF_SUB | BPF_X, 1, 2, 0, 0),
+        BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+        BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    assert!(super::verifier::verify(&sub_min, &kind, 64).is_err());
+
+    // Spill ctx pointer at [fp-8], init [fp-16] = 0, then 8-byte atomic at [fp-12]
+    // spanning slots -16..-8 and -8..0 must be rejected.
+    let cross_atomic = [
+        BpfInsn::new(BPF_STX | BPF_MEM | BPF_DW, 10, 1, -8, 0),
+        BpfInsn::new(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -16, 0),
+        BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 1),
+        BpfInsn::new(BPF_STX | BPF_ATOMIC | BPF_DW, 10, 2, -12, BPF_ADD as i32),
+        BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+        BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    assert!(super::verifier::verify(&cross_atomic, &kind, 64).is_err());
+}

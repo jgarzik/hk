@@ -165,13 +165,29 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
         Some(a) => find_other(&s.sk.net, a, s.sk.stype)?,
         None => s.peer().ok_or(KernelError::NotConnected)?,
     };
+    // Linux unix_dgram_sendmsg: run receiver's socket filter; drop silently
+    // returning `len` to the sender.
+    if !other.sk.filter_trim_cap(&mut skb, 1, 0) {
+        return Ok(len);
+    }
     add_creds(&mut skb, s, &other);
     // Its Arc before any lock (Linux: the skb is allocated first)
     let mut skb = Some(try_arc_gfp(skb, Gfp::KERNEL)?);
     loop {
         match try_send(s, &other, &mut skb)? {
             Tx::Sent => return Ok(len),
-            Tx::Dead => other = peer_died(s, &other, m.addr.as_deref())?,
+            Tx::Dead => {
+                other = peer_died(s, &other, m.addr.as_deref())?;
+                // Re-run the replacement receiver's socket filter & cred check
+                // (Linux unix_dgram_sendmsg restart_locked -> sk_filter).
+                if let Some(mut raw) = skb.take().and_then(Arc::into_inner) {
+                    if !other.sk.filter_trim_cap(&mut raw, 1, 0) {
+                        return Ok(len);
+                    }
+                    add_creds(&mut raw, s, &other);
+                    skb = Some(try_arc_gfp(raw, Gfp::KERNEL)?);
+                }
+            }
             Tx::Full if timeo > 0 => {
                 match crate::net::sock::wait_on(&other.peer_wait, timeo, || {
                     other.is_dead() || rcv_shut(&other) || !other.recvq_full()

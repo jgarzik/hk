@@ -160,11 +160,13 @@ impl PingSock {
         daddr: Ipv4Addr,
         saddr: Ipv4Addr,
         oif: u32,
+        tos: u8,
     ) -> Result<route::Rtable, KernelError> {
         // Linux ping_v4_sendmsg's flowi4_init_output: the socket's
         // protocol, no ports
         let proto = u8::try_from(self.sk.protocol).unwrap_or(0);
         let mut k = self.sk.out_key(proto, 0, 0);
+        k.tos = tos & 0xfc;
         k.anysrc = self.inet.anysrc();
         let rt = route::output_key(&self.sk.net, daddr, saddr, oif, &k)
             .inspect_err(|e| self.sk.net.mib.route_err(e))?;
@@ -277,7 +279,12 @@ impl ProtoOps for PingSock {
         let (daddr, dport) = af_inet::sin_parse(a, false)?;
         let _g = self.op.lock();
         self.autobind_locked()?;
-        let rt = self.route(daddr, self.inet.get().saddr, self.sk.bound_dev_if())?;
+        let rt = self.route(
+            daddr,
+            self.inet.get().saddr,
+            self.sk.bound_dev_if(),
+            self.inet.tos(),
+        )?;
         let mut s = self.inet.addr.lock();
         if s.saddr.is_unspecified() {
             s.saddr = rt.saddr;
@@ -369,7 +376,7 @@ impl ProtoOps for PingSock {
         // Linux ping_v4_sendmsg: a source route goes to its first hop
         let opt = c.opt(&self.inet, daddr);
         let hop = ipv4::TxOpt::first_hop(&opt, daddr);
-        let rt = self.route(hop, saddr, oif)?;
+        let rt = self.route(hop, saddr, oif, c.tos.unwrap_or_else(|| self.inet.tos()))?;
         // Linux ping_v4_sendmsg's do_confirm (len is never 0); then
         // ip_append_data sends nothing for a probe
         if flags & MSG_PROBE != 0 {
@@ -598,6 +605,9 @@ pub fn ping_rcv(net: &NetNamespace, skb: &SkBuff) {
     // A clone that cannot be allocated drops the reply (Linux ping_rcv:
     // skb_clone(GFP_ATOMIC) failure)
     if let Some(mut c) = skb.clone_gfp(Gfp::ATOMIC) {
+        if !s.sk.filter_trim_cap(&mut c, 1, 0x0800) {
+            return;
+        }
         dgram::prepare(&mut c, info, 0);
         let _ = s.rxq.enqueue(&s.sk, c);
     }
