@@ -21,6 +21,35 @@ use crate::util::kalloc::{arc_nofail, try_arc};
 /// worker not yet run) is dropped
 const FLIP_SIZE: usize = 1024;
 
+/// Scratch buffer owned by `Tty.buf_lock` so `flush_to_ldisc` and
+/// `lookahead_bufs` drain up to a full `FLIP_SIZE` burst in one
+/// `n_tty::receive_buf` call without placing 1 KiB on the kernel stack.
+pub struct DrainBuf {
+    buf: [u8; FLIP_SIZE],
+}
+
+impl DrainBuf {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; FLIP_SIZE],
+        }
+    }
+
+    /// Initialize a `DrainBuf` in place at `p` without putting 1 KiB on the stack.
+    ///
+    /// # Safety
+    /// `p` must be valid for writes and unshared.
+    pub unsafe fn init_at(p: *mut Self) {
+        let _ = |d: &Self| {
+            let Self { buf: _ } = d;
+        };
+        // SAFETY: `DrainBuf` is a plain `[u8; FLIP_SIZE]`.
+        unsafe {
+            core::ptr::write_bytes(p, 0, 1);
+        }
+    }
+}
+
 /// A tty's received bytes not yet given to the line discipline
 pub struct Flip {
     buf: [u8; FLIP_SIZE],
@@ -193,16 +222,17 @@ pub fn flip_empty(tty: &Tty) -> bool {
 /// Feed `tty`'s flip buffer to the line discipline (Linux
 /// flush_to_ldisc); returns true if any bytes were consumed.
 fn flush_to_ldisc(tty: &Tty) -> bool {
-    let mut chunk = [0u8; 256];
     let mut consumed = false;
-    // Held from peek to consume, so a flush_input cannot slip between
-    let _b = tty.buf_lock.lock();
+    // Held from peek to consume, so a flush_input cannot slip between;
+    // draining up to a full FLIP_SIZE (1024 B) in one receive_buf avoids
+    // splitting writes >256 B across premature read_wait wakeups.
+    let mut drain = tty.buf_lock.lock();
     loop {
-        let n = tty.flip.lock().peek(&mut chunk);
+        let n = tty.flip.lock().peek(&mut drain.buf);
         if n == 0 {
             return consumed;
         }
-        let taken = n_tty::receive_buf(tty, &chunk[..n]);
+        let taken = n_tty::receive_buf(tty, &drain.buf[..n]);
         tty.flip.lock().consume(taken);
         if taken > 0 {
             consumed = true;
@@ -210,7 +240,7 @@ fn flush_to_ldisc(tty: &Tty) -> bool {
         if taken < n {
             // The line discipline is full: a read kicks it on; flow
             // control in what waits acts now (Linux lookahead_bufs)
-            lookahead_bufs(tty);
+            lookahead_bufs(tty, &mut drain.buf);
             return consumed;
         }
     }
@@ -226,12 +256,11 @@ pub fn flush_now(tty: &Tty) {
 
 /// Show the line discipline the bytes past its last look, for their
 /// flow control characters (Linux lookahead_bufs), under buf_lock
-fn lookahead_bufs(tty: &Tty) {
-    let mut chunk = [0u8; 256];
+fn lookahead_bufs(tty: &Tty, chunk: &mut [u8]) {
     loop {
         let n = {
             let mut f = tty.flip.lock();
-            let n = f.peek_at(f.lookahead, &mut chunk);
+            let n = f.peek_at(f.lookahead, chunk);
             f.lookahead += n;
             n
         };

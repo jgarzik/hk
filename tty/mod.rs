@@ -436,8 +436,9 @@ pub struct Tty {
     /// Per-port flip work item on `SYSTEM_WQ` (Linux `tty_bufhead.work`)
     pub(super) flip_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
     /// Serializes feeding the flip buffer to the line discipline with
-    /// input flushes (Linux tty_bufhead.lock, a mutex)
-    buf_lock: crate::sync::Mutex<()>,
+    /// input flushes (Linux tty_bufhead.lock, a mutex) and owns the
+    /// `FLIP_SIZE` drain scratch buffer off the kernel stack.
+    buf_lock: crate::sync::Mutex<flip::DrainBuf>,
     /// Readers and pollers wait here for input (Linux read_wait)
     read_wait: WaitQueue,
     /// Writers, pollers and tcdrain wait here for the driver's room
@@ -543,7 +544,9 @@ impl Tty {
                 flip::Flip::init_at(d);
             });
             (&raw mut (*p).flip_work).write(spin::Once::new());
-            (&raw mut (*p).buf_lock).write(crate::sync::Mutex::new(()));
+            crate::sync::Mutex::init_at(&raw mut (*p).buf_lock, |d| {
+                flip::DrainBuf::init_at(d);
+            });
             (&raw mut (*p).read_wait).write(WaitQueue::new());
             (&raw mut (*p).write_wait).write(WaitQueue::new());
             (&raw mut (*p).read_lock).write(crate::sync::Mutex::new(()));
@@ -624,7 +627,7 @@ impl Tty {
             avail: n_tty::Avail::new(),
             flip: IrqSpinlock::new(flip::Flip::new()),
             flip_work: spin::Once::new(),
-            buf_lock: crate::sync::Mutex::new(()),
+            buf_lock: crate::sync::Mutex::new(flip::DrainBuf::new()),
             read_lock: crate::sync::Mutex::new(()),
             write_lock: crate::sync::Mutex::new(()),
             output_lock: crate::sync::Mutex::new(()),
