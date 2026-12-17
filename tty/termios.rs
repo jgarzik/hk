@@ -77,6 +77,26 @@ impl Termios {
         t
     }
 
+    /// Initial termios for a serial UART tty (Linux serial_core init_termios:
+    /// cooked mode with HUPCL | CLOCAL so carrier-loss hangup is opt-in)
+    pub const fn serial() -> Self {
+        let mut t = Self::cooked();
+        t.c_cflag |= HUPCL | CLOCAL;
+        t
+    }
+
+    /// All-zero termios (initial `termios_locked` mask: nothing locked)
+    pub const fn zero() -> Self {
+        Self {
+            c_iflag: 0,
+            c_oflag: 0,
+            c_cflag: 0,
+            c_lflag: 0,
+            c_line: 0,
+            c_cc: [0; NCCS],
+        }
+    }
+
     /// Initial termios for a Unix98 pty master (Linux ptm_driver init_termios:
     /// raw pass-through, no input/output/local processing)
     pub const fn pty_master() -> Self {
@@ -226,6 +246,86 @@ impl KTermios {
             b => baud_rate(b),
         }
     }
+
+    /// Encode input/output baud rates into `c_cflag` and `c_ispeed`/`c_ospeed`
+    /// (Linux `tty_termios_encode_baud_rate` in `drivers/tty/tty_baudrate.c`).
+    pub fn encode_baud_rate(&mut self, mut ibaud: u32, obaud: u32) {
+        if obaud == 0 {
+            ibaud = 0;
+        }
+
+        self.c_ispeed = ibaud;
+        self.c_ospeed = obaud;
+
+        let ibinput = ((self.c_cflag >> IBSHIFT) & CBAUD) != B0;
+        let mut iclose = ibaud / 50;
+        let mut oclose = obaud / 50;
+
+        if (self.c_cflag & CBAUD) == BOTHER {
+            oclose = 0;
+            if !ibinput {
+                iclose = 0;
+            }
+        }
+        if ((self.c_cflag >> IBSHIFT) & CBAUD) == BOTHER {
+            iclose = 0;
+        }
+
+        self.c_cflag &= !CBAUD;
+        self.c_cflag &= !(CBAUD << IBSHIFT);
+
+        let mut ofound: Option<usize> = None;
+        let mut ifound: Option<usize> = None;
+
+        for i in 0..BAUD_TABLE.len() {
+            let b = BAUD_TABLE[i];
+            if obaud.saturating_sub(oclose) <= b && obaud.saturating_add(oclose) >= b {
+                self.c_cflag |= BAUD_BITS[i];
+                ofound = Some(i);
+            }
+            if ibaud.saturating_sub(iclose) <= b && ibaud.saturating_add(iclose) >= b {
+                if ofound == Some(i) && !ibinput {
+                    ifound = Some(i);
+                } else {
+                    ifound = Some(i);
+                    self.c_cflag |= BAUD_BITS[i] << IBSHIFT;
+                }
+            }
+        }
+
+        if ofound.is_none() {
+            self.c_cflag |= BOTHER;
+        }
+        if ifound.is_none() && (ibaud != obaud || ibinput) {
+            self.c_cflag |= BOTHER << IBSHIFT;
+        }
+    }
+
+    /// Propagate hardware-specific settings from `old` into `self` for drivers
+    /// without a custom `set_termios` (Linux `tty_termios_copy_hw`).
+    pub const fn copy_hw(&mut self, old: &Self) {
+        self.c_cflag &= HUPCL | CREAD | CLOCAL;
+        self.c_cflag |= old.c_cflag & !(HUPCL | CREAD | CLOCAL);
+        self.c_ispeed = old.c_ispeed;
+        self.c_ospeed = old.c_ospeed;
+    }
+
+    /// Preserve bits locked by `TIOCSLCKTRMIOS` from `old` (Linux
+    /// `unset_locked_termios`).
+    pub fn unset_locked(&mut self, old: &Self, locked: &Termios) {
+        self.c_iflag = (self.c_iflag & !locked.c_iflag) | (old.c_iflag & locked.c_iflag);
+        self.c_oflag = (self.c_oflag & !locked.c_oflag) | (old.c_oflag & locked.c_oflag);
+        self.c_cflag = (self.c_cflag & !locked.c_cflag) | (old.c_cflag & locked.c_cflag);
+        self.c_lflag = (self.c_lflag & !locked.c_lflag) | (old.c_lflag & locked.c_lflag);
+        if locked.c_line != 0 {
+            self.c_line = old.c_line;
+        }
+        for i in 0..NCCS {
+            if locked.c_cc[i] != 0 {
+                self.c_cc[i] = old.c_cc[i];
+            }
+        }
+    }
 }
 
 /// `old` with its low half replaced by `new`
@@ -238,6 +338,13 @@ const BAUD_TABLE: [u32; 31] = [
     0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600,
     115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000,
     3000000, 3500000, 4000000,
+];
+
+/// Matching `Bfoo` c_cflag bits (Linux `baud_bits`)
+const BAUD_BITS: [u32; 31] = [
+    B0, B50, B75, B110, B134, B150, B200, B300, B600, B1200, B1800, B2400, B4800, B9600, B19200,
+    B38400, B57600, B115200, B230400, B460800, B500000, B576000, B921600, B1000000, B1152000,
+    B1500000, B2000000, B2500000, B3000000, B3500000, B4000000,
 ];
 
 /// The speed a Bfoo value names, 0 for none (Linux
@@ -577,9 +684,47 @@ pub const CIBAUD: u32 = 0x100f0000;
 /// Shift from CBAUD to CIBAUD
 pub const IBSHIFT: u32 = 16;
 /// Mark or space (stick) parity
+/// Address bit (RS-485 9-bit addressing; reset in `tty_set_termios`)
+pub const ADDRB: u32 = 0x20000000;
+/// Stick (mark/space) parity
 pub const CMSPAR: u32 = 0x40000000;
 /// Enable RTS/CTS flow control
 pub const CRTSCTS: u32 = 0x80000000;
+
+// =============================================================================
+// Modem control/status lines (include/uapi/asm-generic/termios.h)
+// =============================================================================
+
+/// Line Enable
+pub const TIOCM_LE: u32 = 0x001;
+/// Data Terminal Ready
+pub const TIOCM_DTR: u32 = 0x002;
+/// Request To Send
+pub const TIOCM_RTS: u32 = 0x004;
+/// Secondary TXD
+pub const TIOCM_ST: u32 = 0x008;
+/// Secondary RXD
+pub const TIOCM_SR: u32 = 0x010;
+/// Clear To Send
+pub const TIOCM_CTS: u32 = 0x020;
+/// Data Carrier Detect (DCD)
+pub const TIOCM_CAR: u32 = 0x040;
+/// Ring Indicator
+pub const TIOCM_RNG: u32 = 0x080;
+/// Data Set Ready
+pub const TIOCM_DSR: u32 = 0x100;
+/// Alias for TIOCM_CAR
+pub const TIOCM_CD: u32 = TIOCM_CAR;
+/// Alias for TIOCM_RNG
+pub const TIOCM_RI: u32 = TIOCM_RNG;
+/// Auxiliary output 1
+pub const TIOCM_OUT1: u32 = 0x2000;
+/// Auxiliary output 2
+pub const TIOCM_OUT2: u32 = 0x4000;
+/// Loopback mode
+pub const TIOCM_LOOP: u32 = 0x8000;
+/// Modem lines writable via TIOCMBIS/TIOCMBIC/TIOCMSET (Linux tty_tiocmset)
+pub const TIOCM_WRITABLE: u32 = TIOCM_DTR | TIOCM_RTS | TIOCM_OUT1 | TIOCM_OUT2 | TIOCM_LOOP;
 
 // =============================================================================
 // c_lflag bits (local modes)
@@ -706,5 +851,46 @@ mod tests {
         k.set_termio(&v);
         assert_eq!(k.c_lflag & (EXTPROC | ECHO), EXTPROC);
         assert_eq!((k.c_cc[VSWTC], k.c_line), (7, 3));
+    }
+
+    #[test]
+    fn encode_baud_and_locked() {
+        let mut k = KTermios::from_termios(Termios::serial());
+        // Exact standard speed encodes as B9600
+        k.encode_baud_rate(9600, 9600);
+        assert_eq!(k.c_cflag & CBAUD, B9600);
+        assert_eq!((k.c_ispeed, k.c_ospeed), (9600, 9600));
+        assert_eq!((k.c_cflag >> IBSHIFT) & CBAUD, B0);
+
+        // Non-standard speed under BOTHER stays BOTHER with exact speeds
+        k.c_cflag = (k.c_cflag & !CBAUD) | BOTHER;
+        k.encode_baud_rate(50_000, 50_000);
+        assert_eq!(k.c_cflag & CBAUD, BOTHER);
+        assert_eq!((k.c_ispeed, k.c_ospeed), (50_000, 50_000));
+
+        // BOTHER requesting an exact standard speed snaps to Bfoo
+        k.c_cflag = (k.c_cflag & !CBAUD) | BOTHER;
+        k.encode_baud_rate(115_200, 115_200);
+        assert_eq!(k.c_cflag & CBAUD, B115200);
+
+        // B0 clears ibaud too
+        k.encode_baud_rate(9600, 0);
+        assert_eq!(k.c_cflag & CBAUD, B0);
+        assert_eq!((k.c_ispeed, k.c_ospeed), (0, 0));
+
+        // Locked termios preserves locked bits while allowing unlocked ones
+        let old = KTermios::from_termios(Termios::serial());
+        let mut new = old;
+        new.c_lflag &= !(ECHO | ICANON);
+        new.c_cc[VINTR] = 0x05;
+        new.c_cc[VEOF] = 0x06;
+        let mut locked = Termios::zero();
+        locked.c_lflag = ECHO;
+        locked.c_cc[VINTR] = 1;
+        new.unset_locked(&old, &locked);
+        assert_ne!(new.c_lflag & ECHO, 0);
+        assert_eq!(new.c_lflag & ICANON, 0);
+        assert_eq!(new.c_cc[VINTR], old.c_cc[VINTR]);
+        assert_eq!(new.c_cc[VEOF], 0x06);
     }
 }

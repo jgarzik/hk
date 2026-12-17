@@ -19,6 +19,10 @@ use crate::tty::serial_core::{
     PORT_16550A, PORT_CIRRUS, PORT_STARTECH, PORT_UNKNOWN, UPF_BOOT_AUTOCONF, UPF_SKIP_TEST,
     UPIO_PORT, UartCfg, UartDesc, UartOps, UartPort,
 };
+use crate::tty::termios::{
+    CMSPAR, CS5, CS6, CS7, CSIZE, CSTOPB, KTermios, PARENB, PARODD, TIOCM_CAR, TIOCM_CTS,
+    TIOCM_DSR, TIOCM_DTR, TIOCM_LOOP, TIOCM_OUT1, TIOCM_OUT2, TIOCM_RNG, TIOCM_RTS, Termios,
+};
 use crate::tty::{Tty, TtyDriver};
 
 /// NS16550A register offsets
@@ -42,6 +46,8 @@ mod regs {
     pub const MCR: u16 = 4;
     /// Line Status Register
     pub const LSR: u16 = 5;
+    /// Modem Status Register
+    pub const MSR: u16 = 6;
 }
 
 /// Line Status Register bits
@@ -74,10 +80,23 @@ mod iir {
 
 /// Line Control Register bits
 mod lcr {
+    /// Word length: 5, 6, 7, 8 bits
+    pub const WLEN_5: u8 = 0x00;
+    pub const WLEN_6: u8 = 0x01;
+    pub const WLEN_7: u8 = 0x02;
+    pub const WLEN_8: u8 = 0x03;
+    /// 2 stop bits (1.5 for 5-bit)
+    pub const STOP: u8 = 0x04;
+    /// Enable parity
+    pub const PARITY: u8 = 0x08;
+    /// Even parity select
+    pub const EPAR: u8 = 0x10;
+    /// Stick parity
+    pub const SPAR: u8 = 0x20;
     /// Divisor Latch Access Bit
     pub const DLAB: u8 = 0x80;
     /// 8 data bits, no parity, 1 stop bit
-    pub const MODE_8N1: u8 = 0x03;
+    pub const MODE_8N1: u8 = WLEN_8;
 }
 
 /// Modem Control Register bits
@@ -86,8 +105,24 @@ mod mcr {
     pub const DTR: u8 = 0x01;
     /// Request To Send
     pub const RTS: u8 = 0x02;
+    /// Auxiliary Output 1
+    pub const OUT1: u8 = 0x04;
     /// Auxiliary Output 2 (enables interrupts on PC)
     pub const OUT2: u8 = 0x08;
+    /// Loopback mode
+    pub const LOOP: u8 = 0x10;
+}
+
+/// Modem Status Register bits
+mod msr {
+    /// Clear To Send
+    pub const CTS: u8 = 0x10;
+    /// Data Set Ready
+    pub const DSR: u8 = 0x20;
+    /// Ring Indicator
+    pub const RI: u8 = 0x40;
+    /// Data Carrier Detect
+    pub const DCD: u8 = 0x80;
 }
 
 /// FIFO Control Register bits
@@ -98,6 +133,8 @@ mod fcr {
     pub const CLEAR_RX: u8 = 0x02;
     /// Clear transmit FIFO
     pub const CLEAR_TX: u8 = 0x04;
+    /// 1-byte trigger level (for slow speeds < 2400 baud)
+    pub const TRIGGER_1: u8 = 0x00;
     /// 14-byte trigger level
     pub const TRIGGER_14: u8 = 0xC0;
 }
@@ -362,10 +399,9 @@ impl UartOps for SerialTty {
             let reg = crate::irq::request_irq(irq as u32, h)?;
             *self.irq.lock() = Some(reg);
             self.uart.set_irq(self, true);
+            // Linux serial8250_do_startup: PC 8250 routes IRQs via MCR.OUT2
+            self.uart.set_mctrl_bits(TIOCM_OUT2);
         }
-        // Linux serial8250_do_set_termios: under the port lock, so a
-        // console write's THR byte never lands in the divisor latch
-        self.uart.locked(|| self.init_hardware(115200));
         if irq > 0 {
             self.enable_rx_irq();
         }
@@ -377,6 +413,7 @@ impl UartOps for SerialTty {
     /// free_irq waits out a running handler) and the transmitter back
     /// on its poll timer. The caller holds no port lock
     fn shutdown(&self) {
+        self.uart.clear_mctrl_bits(TIOCM_OUT2);
         self.uart.locked(|| {
             self.set_ier(0);
             // SAFETY: MCR is a register of this UART
@@ -430,6 +467,102 @@ impl UartOps for SerialTty {
             return Err(KernelError::InvalidArgument);
         }
         Ok(())
+    }
+
+    /// Linux `serial8250_do_get_mctrl`: read MSR modem status bits
+    fn get_mctrl(&self) -> u32 {
+        // SAFETY: MSR is a register of this UART
+        let status = unsafe { self.inb(regs::MSR) };
+        let mut val = 0u32;
+        if status & msr::DCD != 0 {
+            val |= TIOCM_CAR;
+        }
+        if status & msr::RI != 0 {
+            val |= TIOCM_RNG;
+        }
+        if status & msr::DSR != 0 {
+            val |= TIOCM_DSR;
+        }
+        if status & msr::CTS != 0 {
+            val |= TIOCM_CTS;
+        }
+        val
+    }
+
+    /// Linux `serial8250_do_set_mctrl`: program MCR modem control bits
+    fn set_mctrl(&self, mctrl: u32) {
+        let mut mcr = 0u8;
+        if mctrl & TIOCM_RTS != 0 {
+            mcr |= mcr::RTS;
+        }
+        if mctrl & TIOCM_DTR != 0 {
+            mcr |= mcr::DTR;
+        }
+        if mctrl & TIOCM_OUT1 != 0 {
+            mcr |= mcr::OUT1;
+        }
+        if mctrl & TIOCM_OUT2 != 0 {
+            mcr |= mcr::OUT2;
+        }
+        if mctrl & TIOCM_LOOP != 0 {
+            mcr |= mcr::LOOP;
+        }
+        // SAFETY: MCR is a register of this UART
+        unsafe { self.outb(regs::MCR, mcr) };
+    }
+
+    /// Linux `serial8250_do_set_termios`: program divisor, LCR, FCR, and MCR
+    /// under the port lock, then encode the actual baud rate into `termios`.
+    fn set_termios(&self, termios: &mut KTermios, old: Option<&KTermios>) {
+        let mut lcr = match termios.c_cflag & CSIZE {
+            CS5 => lcr::WLEN_5,
+            CS6 => lcr::WLEN_6,
+            CS7 => lcr::WLEN_7,
+            _ => lcr::WLEN_8,
+        };
+        if termios.c_cflag & CSTOPB != 0 {
+            lcr |= lcr::STOP;
+        }
+        if termios.c_cflag & PARENB != 0 {
+            lcr |= lcr::PARITY;
+            if termios.c_cflag & PARODD == 0 {
+                lcr |= lcr::EPAR;
+            }
+            if termios.c_cflag & CMSPAR != 0 {
+                lcr |= lcr::SPAR;
+            }
+        }
+
+        let uartclk = self.uart.uartclk();
+        let min = uartclk / 16 / 65535;
+        let max = (uartclk + uartclk / 100) / 16;
+        let baud = self.uart.get_baud_rate(termios, old, min, max);
+        let quot = ((u64::from(uartclk) + u64::from(baud) * 8) / (u64::from(baud) * 16))
+            .clamp(1, 0xffff) as u16;
+        let fcr = fcr::ENABLE
+            | if baud < 2400 {
+                fcr::TRIGGER_1
+            } else {
+                fcr::TRIGGER_14
+            };
+        let mctrl = self.uart.mctrl();
+
+        self.uart.locked(|| {
+            // SAFETY: LCR, DLL, DLH, FCR, MCR are registers of this UART
+            unsafe {
+                self.outb(regs::LCR, lcr | lcr::DLAB);
+                self.outb(regs::DLL, (quot & 0xff) as u8);
+                self.outb(regs::DLH, ((quot >> 8) & 0xff) as u8);
+                self.outb(regs::LCR, lcr);
+                self.outb(regs::FCR, fcr);
+            }
+            self.set_mctrl(mctrl);
+        });
+
+        // Linux serial8250_do_set_termios: don't rewrite B0
+        if termios.baud() != 0 {
+            termios.encode_baud_rate(baud, baud);
+        }
     }
 }
 
@@ -492,8 +625,36 @@ impl TtyDriver for SerialTty {
     }
 
     /// Linux uart_port_activate
-    fn activate(&self, admin: bool) -> Result<bool, KernelError> {
-        self.uart.activate(self, admin)
+    fn activate(&self, tty: &Tty, admin: bool) -> Result<bool, KernelError> {
+        self.uart.activate(self, tty, admin)
+    }
+
+    fn init_termios(&self) -> Termios {
+        Termios::serial()
+    }
+
+    /// Linux uart_set_termios
+    fn set_termios(&self, tty: &Tty, new: &mut KTermios, old: &KTermios) {
+        self.uart.set_termios(self, tty, new, old);
+    }
+
+    fn has_modem(&self) -> bool {
+        true
+    }
+
+    /// Linux uart_tiocmget
+    fn tiocmget(&self, tty: &Tty) -> Result<i32, KernelError> {
+        self.uart.tiocmget(self, tty)
+    }
+
+    /// Linux uart_tiocmset
+    fn tiocmset(&self, tty: &Tty, set: u32, clear: u32) -> Result<(), KernelError> {
+        self.uart.tiocmset(self, tty, set, clear)
+    }
+
+    /// Linux uart_carrier_raised
+    fn carrier_raised(&self) -> bool {
+        self.uart.carrier_raised(self)
     }
 
     /// Linux uart_state.uart_port, set and cleared

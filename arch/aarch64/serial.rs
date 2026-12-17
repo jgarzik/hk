@@ -15,6 +15,10 @@ use crate::time::timer::{TIMER_HARD, TimerList};
 use crate::tty::serial_core::{
     PORT_AMBA, PORT_UNKNOWN, UPF_BOOT_AUTOCONF, UPIO_MEM, UartCfg, UartDesc, UartOps, UartPort,
 };
+use crate::tty::termios::{
+    CMSPAR, CRTSCTS, CS5, CS6, CS7, CSIZE, CSTOPB, KTermios, PARENB, PARODD, TIOCM_CAR, TIOCM_CTS,
+    TIOCM_DSR, TIOCM_DTR, TIOCM_LOOP, TIOCM_OUT1, TIOCM_OUT2, TIOCM_RNG, TIOCM_RTS, Termios,
+};
 use crate::tty::{Tty, TtyDriver};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -47,12 +51,20 @@ mod regs {
 
 /// Flag Register bits
 mod fr {
+    /// Clear To Send
+    pub const CTS: u32 = 1 << 0;
+    /// Data Set Ready
+    pub const DSR: u32 = 1 << 1;
+    /// Data Carrier Detect
+    pub const DCD: u32 = 1 << 2;
+    /// UART busy
+    pub const BUSY: u32 = 1 << 3;
     /// Receive FIFO empty
     pub const RXFE: u32 = 1 << 4;
     /// Transmit FIFO full
     pub const TXFF: u32 = 1 << 5;
-    /// UART busy
-    pub const BUSY: u32 = 1 << 3;
+    /// Ring Indicator
+    pub const RI: u32 = 1 << 8;
 }
 
 /// Interrupt bits (IMSC, MIS)
@@ -71,20 +83,45 @@ const TX_BURST: usize = 8;
 
 /// Line Control Register bits
 mod lcr {
+    /// Parity enable
+    pub const PEN: u32 = 1 << 1;
+    /// Even parity select
+    pub const EPS: u32 = 1 << 2;
+    /// Two stop bits select
+    pub const STP2: u32 = 1 << 3;
     /// Enable FIFOs
     pub const FEN: u32 = 1 << 4;
-    /// Word length 8 bits
+    /// Word length 5/6/7/8 bits
+    pub const WLEN_5: u32 = 0b00 << 5;
+    pub const WLEN_6: u32 = 0b01 << 5;
+    pub const WLEN_7: u32 = 0b10 << 5;
     pub const WLEN_8: u32 = 0b11 << 5;
+    /// Stick parity select
+    pub const SPS: u32 = 1 << 7;
 }
 
 /// Control Register bits
 mod cr {
     /// UART enable
     pub const UARTEN: u32 = 1 << 0;
+    /// Loopback enable
+    pub const LBE: u32 = 1 << 7;
     /// Transmit enable
     pub const TXE: u32 = 1 << 8;
     /// Receive enable
     pub const RXE: u32 = 1 << 9;
+    /// Data Terminal Ready
+    pub const DTR: u32 = 1 << 10;
+    /// Request To Send
+    pub const RTS: u32 = 1 << 11;
+    /// Auxiliary Output 1
+    pub const OUT1: u32 = 1 << 12;
+    /// Auxiliary Output 2
+    pub const OUT2: u32 = 1 << 13;
+    /// RTS hardware flow control enable
+    pub const RTSEN: u32 = 1 << 14;
+    /// CTS hardware flow control enable
+    pub const CTSEN: u32 = 1 << 15;
 }
 
 /// PL011 UART driver
@@ -271,6 +308,94 @@ impl UartOps for Pl011 {
         }
         Ok(())
     }
+
+    /// Linux `pl011_get_mctrl`: read UARTFR modem status bits
+    fn get_mctrl(&self) -> u32 {
+        let status = self.read_reg(regs::FR);
+        let mut val = 0u32;
+        if status & fr::DCD != 0 {
+            val |= TIOCM_CAR;
+        }
+        if status & fr::DSR != 0 {
+            val |= TIOCM_DSR;
+        }
+        if status & fr::CTS != 0 {
+            val |= TIOCM_CTS;
+        }
+        if status & fr::RI != 0 {
+            val |= TIOCM_RNG;
+        }
+        val
+    }
+
+    /// Linux `pl011_set_mctrl`: update UARTCR modem control bits
+    fn set_mctrl(&self, mctrl: u32) {
+        let mut cr_val = self.read_reg(regs::CR);
+        let assign = |cond: bool, ptr: &mut u32, mask: u32| {
+            if cond {
+                *ptr |= mask;
+            } else {
+                *ptr &= !mask;
+            }
+        };
+        assign(mctrl & TIOCM_RTS != 0, &mut cr_val, cr::RTS);
+        assign(mctrl & TIOCM_DTR != 0, &mut cr_val, cr::DTR);
+        assign(mctrl & TIOCM_OUT1 != 0, &mut cr_val, cr::OUT1);
+        assign(mctrl & TIOCM_OUT2 != 0, &mut cr_val, cr::OUT2);
+        assign(mctrl & TIOCM_LOOP != 0, &mut cr_val, cr::LBE);
+        self.write_reg(regs::CR, cr_val);
+    }
+
+    /// Linux `pl011_set_termios`: program IBRD/FBRD, LCR_H, and CR under the
+    /// port lock.
+    fn set_termios(&self, termios: &mut KTermios, old: Option<&KTermios>) {
+        let uartclk = self.uart.uartclk();
+        let max_baud = uartclk / 16;
+        let baud = self.uart.get_baud_rate(termios, old, 0, max_baud);
+
+        let mut lcr_h = match termios.c_cflag & CSIZE {
+            CS5 => lcr::WLEN_5,
+            CS6 => lcr::WLEN_6,
+            CS7 => lcr::WLEN_7,
+            _ => lcr::WLEN_8,
+        };
+        if termios.c_cflag & CSTOPB != 0 {
+            lcr_h |= lcr::STP2;
+        }
+        if termios.c_cflag & PARENB != 0 {
+            lcr_h |= lcr::PEN;
+            if termios.c_cflag & PARODD == 0 {
+                lcr_h |= lcr::EPS;
+            }
+            if termios.c_cflag & CMSPAR != 0 {
+                lcr_h |= lcr::SPS;
+            }
+        }
+        lcr_h |= lcr::FEN;
+
+        let quot = (u64::from(uartclk) * 4 + u64::from(baud) / 2) / u64::from(baud);
+        let fbrd = (quot & 0x3f) as u32;
+        let ibrd = ((quot >> 6) as u32).clamp(1, 0xffff);
+        let crtscts = termios.c_cflag & CRTSCTS != 0;
+
+        self.uart.locked(|| {
+            let mut old_cr = self.read_reg(regs::CR);
+            if crtscts {
+                if old_cr & cr::RTS != 0 {
+                    old_cr |= cr::RTSEN;
+                }
+                old_cr |= cr::CTSEN;
+            } else {
+                old_cr &= !(cr::CTSEN | cr::RTSEN);
+            }
+            self.write_reg(regs::FBRD, fbrd);
+            self.write_reg(regs::IBRD, ibrd);
+            // LCR_H must be written after FBRD/IBRD to latch the divisor
+            self.write_reg(regs::LCR_H, lcr_h);
+            old_cr |= cr::UARTEN | cr::TXE | cr::RXE;
+            self.write_reg(regs::CR, old_cr);
+        });
+    }
 }
 
 impl TtyDriver for Pl011 {
@@ -334,8 +459,36 @@ impl TtyDriver for Pl011 {
     }
 
     /// Linux uart_port_activate
-    fn activate(&self, admin: bool) -> Result<bool, KernelError> {
-        self.uart.activate(self, admin)
+    fn activate(&self, tty: &Tty, admin: bool) -> Result<bool, KernelError> {
+        self.uart.activate(self, tty, admin)
+    }
+
+    fn init_termios(&self) -> Termios {
+        Termios::serial()
+    }
+
+    /// Linux uart_set_termios
+    fn set_termios(&self, tty: &Tty, new: &mut KTermios, old: &KTermios) {
+        self.uart.set_termios(self, tty, new, old);
+    }
+
+    fn has_modem(&self) -> bool {
+        true
+    }
+
+    /// Linux uart_tiocmget
+    fn tiocmget(&self, tty: &Tty) -> Result<i32, KernelError> {
+        self.uart.tiocmget(self, tty)
+    }
+
+    /// Linux uart_tiocmset
+    fn tiocmset(&self, tty: &Tty, set: u32, clear: u32) -> Result<(), KernelError> {
+        self.uart.tiocmset(self, tty, set, clear)
+    }
+
+    /// Linux uart_carrier_raised
+    fn carrier_raised(&self) -> bool {
+        self.uart.carrier_raised(self)
     }
 
     /// Linux uart_state.uart_port, set and cleared

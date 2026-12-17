@@ -175,9 +175,67 @@ pub trait TtyDriver: Send + Sync {
     /// tty's I/O failing (Linux's 1: a port of unknown type, or one
     /// that did not start for CAP_SYS_ADMIN, `admin`); else the error
     /// the open fails with
-    fn activate(&self, admin: bool) -> Result<bool, KernelError> {
-        let _ = admin;
+    fn activate(&self, tty: &Tty, admin: bool) -> Result<bool, KernelError> {
+        let _ = (tty, admin);
         Ok(true)
+    }
+
+    /// Driver-specific first-open installation (Linux tty_operations.install),
+    /// called under `files` when opening a tty with no existing opens.
+    fn install(&self, tty: &Tty) -> Result<(), KernelError> {
+        let _ = tty;
+        Ok(())
+    }
+
+    /// Driver-specific ioctl fall-through after core TTY ioctls (Linux
+    /// tty_operations.ioctl); default returns ENOTTY.
+    fn ioctl(&self, tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+        let _ = (tty, file, cmd, arg);
+        Err(KernelError::NotTty)
+    }
+
+    /// Resize hook called from TIOCSWINSZ (Linux tty_operations.resize).
+    /// Default updates `ctrl.winsize` and sends SIGWINCH.
+    fn resize(&self, tty: &Tty, ws: Winsize) -> Result<(), KernelError> {
+        tty.do_resize(ws);
+        Ok(())
+    }
+
+    /// Initial termios for a freshly initialized tty (Linux
+    /// tty_driver.init_termios).
+    fn init_termios(&self) -> Termios {
+        Termios::cooked()
+    }
+
+    /// Apply termios changes to hardware (Linux tty_operations.set_termios).
+    /// Called under `ldata` (Linux `termios_rwsem`); `new` may be modified in
+    /// place to reflect actual hardware capabilities. Default preserves
+    /// hardware bits from `old` (`tty_termios_copy_hw`).
+    fn set_termios(&self, tty: &Tty, new: &mut KTermios, old: &KTermios) {
+        let _ = tty;
+        new.copy_hw(old);
+    }
+
+    /// True if this driver supports modem control lines (`TIOCMGET`/`TIOCMSET`).
+    fn has_modem(&self) -> bool {
+        false
+    }
+
+    /// Read modem control and status lines (Linux tty_operations.tiocmget).
+    fn tiocmget(&self, tty: &Tty) -> Result<i32, KernelError> {
+        let _ = tty;
+        Err(KernelError::NotTty)
+    }
+
+    /// Set/clear modem control lines (Linux tty_operations.tiocmset).
+    fn tiocmset(&self, tty: &Tty, set: u32, clear: u32) -> Result<(), KernelError> {
+        let _ = (tty, set, clear);
+        Err(KernelError::NotTty)
+    }
+
+    /// True if carrier (DCD) is raised (Linux tty_port_operations.carrier_raised).
+    fn carrier_raised(&self) -> bool {
+        true
     }
 
     /// A hangup with no /dev/console file open (Linux uart_hangup,
@@ -364,6 +422,8 @@ pub struct Tty {
     dev: DevId,
     /// Terminal settings
     pub termios: Mutex<KTermios>,
+    /// Locked termios bitmask (Linux `tty->termios_locked`, TIOCGLCKTRMIOS/TIOCSLCKTRMIOS)
+    termios_locked: Mutex<Termios>,
     /// Hardware or virtual driver
     driver: TtyDriverRef,
     /// N_TTY input state (sleeping: Linux termios_rwsem's role for the
@@ -469,6 +529,7 @@ impl Tty {
             (&raw mut (*p).name).write(name);
             (&raw mut (*p).dev).write(dev);
             (&raw mut (*p).termios).write(Mutex::new(KTermios::from_termios(termios)));
+            (&raw mut (*p).termios_locked).write(Mutex::new(Termios::zero()));
             (&raw mut (*p).driver).write(TtyDriverRef::Dyn(driver));
             crate::sync::Mutex::init_at(&raw mut (*p).ldata, |d| {
                 n_tty::NTtyData::init_at(d, icanon);
@@ -507,6 +568,7 @@ impl Tty {
                     name: _,
                     dev: _,
                     termios: _,
+                    termios_locked: _,
                     driver: _,
                     ldata: _,
                     avail: _,
@@ -550,6 +612,7 @@ impl Tty {
             name,
             dev,
             termios: Mutex::new(KTermios::from_termios(termios)),
+            termios_locked: Mutex::new(Termios::zero()),
             driver,
             ldata: crate::sync::Mutex::new(n_tty::NTtyData::new()),
             avail: n_tty::Avail::new(),
@@ -707,6 +770,11 @@ impl Tty {
         }
     }
 
+    /// True if the driver is currently throttled
+    pub(crate) fn is_throttled(&self) -> bool {
+        *self.throttle.lock()
+    }
+
     /// Unthrottle a throttled driver (Linux tty_unthrottle_safe)
     pub(crate) fn unthrottle(&self) {
         let mut th = self.throttle.lock();
@@ -830,15 +898,76 @@ impl Tty {
         *self.termios.lock()
     }
 
-    /// Set the termios structure
-    pub fn set_termios(&self, termios: KTermios) {
-        self.update_termios(|t| *t = termios);
+    /// Overwrite `termios` directly (leaf spinlock; used by `UartPort::port_startup`
+    /// under `port` mutex, where `ldata` must not be taken)
+    pub(crate) fn store_termios_raw(&self, termios: KTermios) {
+        *self.termios.lock() = termios;
     }
 
-    /// Change termios in place (Linux: under termios_rwsem). Under
-    /// ldata, so input, reads and polls see the old settings or the new
-    /// ones with the ICANON change applied, never half; readers and
-    /// pollers are woken (VMIN, VTIME or ICANON may make input readable)
+    /// Apply `driver.init_termios()` to a static tty during boot registration
+    pub(crate) fn init_driver_termios(&self) {
+        let t = KTermios::from_termios(self.driver.init_termios());
+        let icanon = t.c_lflag & termios::ICANON != 0;
+        let mut ld = n_tty::ldata(self);
+        *self.termios.lock() = t;
+        ld.set_icanon(icanon);
+    }
+
+    /// Get the locked termios bitmask (Linux `copy_termios_locked`)
+    pub fn get_termios_locked(&self) -> Termios {
+        *self.termios_locked.lock()
+    }
+
+    /// Set the locked termios bitmask (Linux `TIOCSLCKTRMIOS` under `termios_rwsem`)
+    pub fn set_termios_locked(&self, locked: Termios) {
+        let _ld = n_tty::ldata(self);
+        *self.termios_locked.lock() = locked;
+    }
+
+    /// Set the termios structure (Linux `tty_set_termios`): enforces
+    /// `termios_locked`, resets any `ADDRB` change, invokes
+    /// `driver.set_termios`, and applies N_TTY `ICANON`/`IXON` changes.
+    pub fn set_termios(&self, mut new: KTermios) {
+        let mut ld = n_tty::ldata(self);
+        let old = *self.termios.lock();
+        let locked = *self.termios_locked.lock();
+        new.unset_locked(&old, &locked);
+        // Linux tty_set_termios: ADDRB is changed only through rs485_config()
+        new.c_cflag ^= (new.c_cflag ^ old.c_cflag) & termios::ADDRB;
+        self.driver.set_termios(self, &mut new, &old);
+        *self.termios.lock() = new;
+        let canon = new.c_lflag & termios::ICANON != 0;
+        let ixon_off = old.c_iflag & IXON != 0 && new.c_iflag & IXON == 0;
+        ld.set_icanon(canon);
+        // Linux n_tty_set_termios: output stopped by STOP restarts once
+        // IXON is cleared (not output stopped by TCOOFF)
+        if ixon_off && !self.flow.lock().tco_stopped {
+            self.start_tty();
+            n_tty::process_echoes(self, &mut ld);
+        }
+        drop(ld);
+        self.read_wait.wake_all();
+    }
+
+    /// Change CLOCAL soft-carrier flag and notify the driver (Linux
+    /// `tty_change_softcar`)
+    pub fn change_softcar(&self, enable: bool) -> Result<(), KernelError> {
+        let bit = if enable { termios::CLOCAL } else { 0 };
+        let _ld = n_tty::ldata(self);
+        let old = *self.termios.lock();
+        let mut new = old;
+        new.c_cflag = (new.c_cflag & !termios::CLOCAL) | bit;
+        self.driver.set_termios(self, &mut new, &old);
+        *self.termios.lock() = new;
+        if new.c_cflag & termios::CLOCAL != bit {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(())
+    }
+
+    /// Change termios in place (used by unit tests). Under ldata, so
+    /// input, reads and polls see the old settings or the new ones with
+    /// the ICANON change applied, never half; readers and pollers are woken.
     pub fn update_termios(&self, f: impl FnOnce(&mut KTermios)) {
         let mut ld = n_tty::ldata(self);
         let (canon, ixon_off) = {
@@ -867,7 +996,8 @@ impl Tty {
     }
 
     /// Update this tty's own window size and signal its foreground pgrp
-    fn resize_local(&self, ws: Winsize) {
+    /// (Linux `tty_do_resize`)
+    pub fn do_resize(&self, ws: Winsize) {
         let pgrp = {
             let mut c = self.ctrl.lock();
             if c.winsize == ws {
@@ -881,14 +1011,10 @@ impl Tty {
         }
     }
 
-    /// Set the window size; a new one signals the foreground process
-    /// group with SIGWINCH (Linux tty_do_resize). For a pty, both master
-    /// and slave share the window size (with `ctrl` never nested).
-    pub fn resize(&self, ws: Winsize) {
-        self.resize_local(ws);
-        if let Some(peer) = self.pty.as_ref().and_then(|e| e.peer()) {
-            peer.resize_local(ws);
-        }
+    /// Set the window size through the driver's resize hook (Linux
+    /// `tiocswinsz` -> `tty->ops->resize` / `tty_do_resize`).
+    pub fn resize(&self, ws: Winsize) -> Result<(), KernelError> {
+        self.driver.resize(self, ws)
     }
 
     /// Bytes a read can return (TIOCINQ)
@@ -971,6 +1097,9 @@ impl Tty {
         {
             return Err(KernelError::Busy);
         }
+        if f.list.is_empty() {
+            self.driver.install(self)?;
+        }
         let any: Arc<dyn core::any::Any + Send + Sync> = r.clone();
         file.private.call_once(|| any);
         f.list.push(r);
@@ -993,7 +1122,7 @@ impl Tty {
         }
         self.set_io_error(false);
         let admin = crate::task::capable(crate::task::CAP_SYS_ADMIN);
-        match self.driver.activate(admin) {
+        match self.driver.activate(self, admin) {
             Ok(true) => {
                 port.initialized = true;
                 Ok(())
@@ -1459,6 +1588,7 @@ pub fn init_tty_chardevs() {
     // work on SYSTEM_WQ
     flip::init();
     for &tty in crate::arch::serial_ttys() {
+        tty.init_driver_termios();
         let _ = register_chardev(tty.dev, arc_nofail(TtyChar(tty)));
     }
 

@@ -42,14 +42,41 @@ const TIOCNXCL: u64 = 0x540D;
 const TIOCGEXCL: u64 = 0x8004_5440;
 const TIOCNOTTY: u64 = 0x5422;
 const TCSBRK: u64 = 0x5409;
+const TIOCMGET: u64 = 0x5415;
+const TIOCMBIS: u64 = 0x5416;
+const TIOCMBIC: u64 = 0x5417;
+const TIOCMSET: u64 = 0x5418;
+const TIOCGLCKTRMIOS: u64 = 0x5456;
+const TIOCSLCKTRMIOS: u64 = 0x5457;
+const EPERM: i64 = -1;
 const EBUSY: i64 = -16;
+const ENOTTY: i64 = -25;
 const CAP_SYS_ADMIN: u32 = 21;
+const CAP_CHECKPOINT_RESTORE: u32 = 40;
+
+const TIOCM_DTR: u32 = 0x002;
+const TIOCM_RTS: u32 = 0x004;
+#[cfg(not(target_arch = "aarch64"))]
+const TIOCM_CTS: u32 = 0x020;
+#[cfg(not(target_arch = "aarch64"))]
+const TIOCM_CAR: u32 = 0x040;
+#[cfg(not(target_arch = "aarch64"))]
+const TIOCM_RI: u32 = 0x080;
+#[cfg(not(target_arch = "aarch64"))]
+const TIOCM_DSR: u32 = 0x100;
+#[cfg(not(target_arch = "aarch64"))]
+const TIOCM_OUT1: u32 = 0x2000;
+#[cfg(not(target_arch = "aarch64"))]
+const TIOCM_OUT2: u32 = 0x4000;
+#[cfg(not(target_arch = "aarch64"))]
+const TIOCM_LOOP: u32 = 0x8000;
 
 /// struct termios, termios2 and termio sizes; offsets in them
 const T_SIZE: usize = 36;
 const T2_SIZE: usize = 44;
 const TIO_SIZE: usize = 18;
 const C_CFLAG: usize = 8;
+const C_LFLAG: usize = 12;
 const C_LINE: usize = 16;
 const C_CC: usize = 17;
 const C_ISPEED: usize = 36;
@@ -57,11 +84,27 @@ const C_OSPEED: usize = 40;
 const TIO_LINE: usize = 8;
 const TIO_CC: usize = 9;
 const NCC: usize = 8;
+const VINTR: usize = 0;
+const VEOF: usize = 4;
 const VSWTC: usize = 7;
 const VEOL2: usize = 16;
 const CBAUD: u32 = 0x100f;
 const CBAUDEX: u32 = 0x1000;
+const B9600: u32 = 0x000d;
+const B115200: u32 = 0x1002;
+#[cfg(not(target_arch = "aarch64"))]
+const B230400: u32 = 0x1003;
+#[cfg(target_arch = "aarch64")]
+const B2000000: u32 = 0x100b;
 const BOTHER: u32 = 0x1000;
+const CSIZE: u32 = 0x0030;
+const CS7: u32 = 0x0020;
+const CSTOPB: u32 = 0x0040;
+const PARENB: u32 = 0x0100;
+const PARODD: u32 = 0x0200;
+const ADDRB: u32 = 0x2000_0000;
+const ICANON: u32 = 0x0002;
+const ECHO: u32 = 0x0008;
 const IBSHIFT: u32 = 16;
 
 /// Run the tty mode ioctl tests
@@ -70,6 +113,9 @@ pub fn run_tests() {
     test_termio();
     test_excl();
     test_excl_ctty();
+    test_lcktrmios();
+    test_uart_termios();
+    test_modem();
 }
 
 fn u32_at(b: &[u8], off: usize) -> u32 {
@@ -346,4 +392,358 @@ fn excl_ctty_child() -> i32 {
         (1, a, _) => 40 - a as i32,
         (b, _, _) => 10 + b as i32,
     }
+}
+
+fn open_uart() -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    let path = b"/dev/ttyAMA0\0";
+    #[cfg(not(target_arch = "aarch64"))]
+    let path = b"/dev/ttyS1\0";
+    sys_open(path.as_ptr(), O_RDWR | O_NOCTTY, 0) as i32
+}
+
+/// Drop CAP_SYS_ADMIN and CAP_CHECKPOINT_RESTORE from effective set
+fn drop_lck_caps() -> i32 {
+    let mut h = CapUserHeader {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    let mut d = [CapUserData::default(); 2];
+    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+        return 1;
+    }
+    d[0].effective &= !(1 << CAP_SYS_ADMIN);
+    d[1].effective &= !(1 << (CAP_CHECKPOINT_RESTORE - 32));
+    if sys_capset(&h, d.as_ptr()) != 0 {
+        return 2;
+    }
+    0
+}
+
+fn test_lcktrmios() {
+    const NAME: &[u8] = b"TTY_LCKTRMIOS";
+    let fd = open_console();
+    if fd < 0 {
+        return report_r(NAME, Err((b"open", i64::from(fd))));
+    }
+    let mut orig = [0u8; T2_SIZE];
+    let zero = [0u8; T_SIZE];
+    let r = get(fd, TCGETS2, &mut orig);
+    let res = check(b"tcgets2", r == 0, r).and_then(|()| lcktrmios_steps(fd, &orig));
+    let _ = set(fd, TIOCSLCKTRMIOS, &zero);
+    let _ = set(fd, TCSETS2, &orig);
+    sys_close(fd as u64);
+    report_r(NAME, res);
+}
+
+fn lcktrmios_steps(fd: i32, orig: &[u8; T2_SIZE]) -> R {
+    let mut lck = [0xaau8; T_SIZE];
+    let g = get(fd, TIOCGLCKTRMIOS, &mut lck);
+    check(b"glck initial", g == 0, g)?;
+    check(b"glck zero", lck == [0u8; T_SIZE], 0)?;
+
+    // Unprivileged TIOCSLCKTRMIOS must fail with EPERM
+    let perm_rc = in_child(|| {
+        if drop_lck_caps() != 0 {
+            return 2;
+        }
+        let cfd = open_console();
+        if cfd < 0 {
+            return 3;
+        }
+        let z = [0u8; T_SIZE];
+        let rc = match set(cfd, TIOCSLCKTRMIOS, &z) {
+            EPERM => 0,
+            _ => 1,
+        };
+        sys_close(cfd as u64);
+        rc
+    });
+    check(b"unpriv eperm", perm_rc == 0, perm_rc)?;
+
+    // Lock ECHO in c_lflag and VINTR in c_cc
+    let mut mask = [0u8; T_SIZE];
+    set_u32(&mut mask, C_LFLAG, ECHO);
+    mask[C_CC + VINTR] = 1;
+    let s = set(fd, TIOCSLCKTRMIOS, &mask);
+    check(b"slck", s == 0, s)?;
+    let g = get(fd, TIOCGLCKTRMIOS, &mut lck);
+    check(b"glck readback", g == 0 && lck == mask, g)?;
+
+    // Try to flip ECHO, ICANON, VINTR, VEOF, and set ADDRB
+    let mut want = [0u8; T_SIZE];
+    want.copy_from_slice(&orig[..T_SIZE]);
+    let orig_lflag = u32_at(orig, C_LFLAG);
+    let orig_cflag = u32_at(orig, C_CFLAG);
+    set_u32(&mut want, C_LFLAG, orig_lflag ^ (ECHO | ICANON));
+    set_u32(&mut want, C_CFLAG, orig_cflag | ADDRB);
+    want[C_CC + VINTR] = orig[C_CC + VINTR].wrapping_add(1);
+    want[C_CC + VEOF] = orig[C_CC + VEOF].wrapping_add(1);
+    let s = set(fd, TCSETS, &want);
+    check(b"tcsets locked", s == 0, s)?;
+
+    let mut got = [0u8; T_SIZE];
+    let g = get(fd, TCGETS, &mut got);
+    check(b"tcgets after", g == 0, g)?;
+    let got_lflag = u32_at(&got, C_LFLAG);
+    let got_cflag = u32_at(&got, C_CFLAG);
+    check(
+        b"echo locked",
+        (got_lflag & ECHO) == (orig_lflag & ECHO),
+        i64::from(got_lflag),
+    )?;
+    check(
+        b"icanon changed",
+        (got_lflag & ICANON) != (orig_lflag & ICANON),
+        i64::from(got_lflag),
+    )?;
+    check(
+        b"vintr locked",
+        got[C_CC + VINTR] == orig[C_CC + VINTR],
+        i64::from(got[C_CC + VINTR]),
+    )?;
+    check(
+        b"veof changed",
+        got[C_CC + VEOF] == want[C_CC + VEOF],
+        i64::from(got[C_CC + VEOF]),
+    )?;
+    check(
+        b"addrb reset",
+        (got_cflag & ADDRB) == (orig_cflag & ADDRB),
+        i64::from(got_cflag),
+    )?;
+    Ok(())
+}
+
+fn test_uart_termios() {
+    const NAME: &[u8] = b"TTY_UART_TERMIOS";
+    let fd = open_uart();
+    if fd < 0 {
+        return report_r(NAME, Err((b"open", i64::from(fd))));
+    }
+    let mut orig = [0u8; T2_SIZE];
+    let g = get(fd, TCGETS2, &mut orig);
+    let res = check(b"tcgets2", g == 0, g).and_then(|()| uart_termios_steps(fd, &orig));
+    let _ = set(fd, TCSETS2, &orig);
+    sys_close(fd as u64);
+    report_r(NAME, res);
+}
+
+fn uart_termios_steps(fd: i32, orig: &[u8; T2_SIZE]) -> R {
+    let mut w = *orig;
+    let base_cflag =
+        u32_at(orig, C_CFLAG) & !(CBAUD | (CBAUD << IBSHIFT) | CSIZE | CSTOPB | PARENB | PARODD);
+    // Program B9600 7O2
+    set_u32(
+        &mut w,
+        C_CFLAG,
+        base_cflag | B9600 | CS7 | PARENB | PARODD | CSTOPB,
+    );
+    let s = set(fd, TCSETS2, &w);
+    check(b"set 9600 7o2", s == 0, s)?;
+    let mut got = [0u8; T2_SIZE];
+    get(fd, TCGETS2, &mut got);
+    let gc = u32_at(&got, C_CFLAG);
+    check(b"b9600", (gc & CBAUD) == B9600, i64::from(gc))?;
+    check(
+        b"ospeed 9600",
+        u32_at(&got, C_OSPEED) == 9600,
+        i64::from(u32_at(&got, C_OSPEED)),
+    )?;
+    check(
+        b"7o2 bits",
+        (gc & (CSIZE | PARENB | PARODD | CSTOPB)) == (CS7 | PARENB | PARODD | CSTOPB),
+        i64::from(gc),
+    )?;
+
+    // Set B115200 first, then request an out-of-range baud -> must fall back to B115200
+    set_u32(&mut w, C_CFLAG, base_cflag | B115200 | CSIZE);
+    let s = set(fd, TCSETS2, &w);
+    check(b"set 115200", s == 0, s)?;
+    #[cfg(target_arch = "aarch64")]
+    let too_fast = B2000000; // > 24 MHz / 16 = 1.5 Mbps
+    #[cfg(not(target_arch = "aarch64"))]
+    let too_fast = B230400; // > 1.8432 MHz / 16 = 115200 bps
+    set_u32(&mut w, C_CFLAG, base_cflag | too_fast | CSIZE);
+    let s = set(fd, TCSETS2, &w);
+    check(b"set too fast", s == 0, s)?;
+    get(fd, TCGETS2, &mut got);
+    check(
+        b"clamped to old 115200",
+        (u32_at(&got, C_CFLAG) & CBAUD) == B115200 && u32_at(&got, C_OSPEED) == 115200,
+        i64::from(u32_at(&got, C_OSPEED)),
+    )?;
+
+    // On x86 16550A, test BOTHER custom speed & BOTHER -> exact Bfoo encoding
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        set_u32(&mut w, C_CFLAG, base_cflag | BOTHER | CSIZE);
+        set_u32(&mut w, C_OSPEED, 50_000);
+        set_u32(&mut w, C_ISPEED, 50_000);
+        let s = set(fd, TCSETS2, &w);
+        check(b"set bother 50000", s == 0, s)?;
+        get(fd, TCGETS2, &mut got);
+        check(
+            b"bother 50000",
+            (u32_at(&got, C_CFLAG) & CBAUD) == BOTHER && u32_at(&got, C_OSPEED) == 50_000,
+            i64::from(u32_at(&got, C_OSPEED)),
+        )?;
+
+        set_u32(&mut w, C_CFLAG, base_cflag | BOTHER | CSIZE);
+        set_u32(&mut w, C_OSPEED, 115_200);
+        set_u32(&mut w, C_ISPEED, 115_200);
+        let s = set(fd, TCSETS2, &w);
+        check(b"set bother 115200", s == 0, s)?;
+        get(fd, TCGETS2, &mut got);
+        check(
+            b"bother snaps to b115200",
+            (u32_at(&got, C_CFLAG) & CBAUD) == B115200 && u32_at(&got, C_OSPEED) == 115_200,
+            i64::from(u32_at(&got, C_CFLAG)),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn test_modem() {
+    const NAME: &[u8] = b"TTY_MODEM";
+    // 1. PTY (master and slave) must return ENOTTY for TIOCMGET and TIOCMSET
+    if let Err(e) = super::pty::ensure_devpts() {
+        return report_r(NAME, Err((b"ensure devpts", e)));
+    }
+    let (ptm, pts, _) = match super::pty::open_pty_pair() {
+        Ok(p) => p,
+        Err(e) => return report_r(NAME, Err((b"open pty", e))),
+    };
+    let mut m: u32 = 0;
+    let m_get = sys_ioctl(ptm as i32, TIOCMGET, (&raw mut m) as u64);
+    let m_set = sys_ioctl(ptm as i32, TIOCMSET, (&raw const m) as u64);
+    let s_get = sys_ioctl(pts as i32, TIOCMGET, (&raw mut m) as u64);
+    let s_set = sys_ioctl(pts as i32, TIOCMSET, (&raw const m) as u64);
+    sys_close(pts);
+    sys_close(ptm);
+    if m_get != ENOTTY {
+        return report_r(NAME, Err((b"ptm tiocmget enotty", m_get)));
+    }
+    if m_set != ENOTTY {
+        return report_r(NAME, Err((b"ptm tiocmset enotty", m_set)));
+    }
+    if s_get != ENOTTY {
+        return report_r(NAME, Err((b"pts tiocmget enotty", s_get)));
+    }
+    if s_set != ENOTTY {
+        return report_r(NAME, Err((b"pts tiocmset enotty", s_set)));
+    }
+
+    // 2. Hardware UART modem lines
+    let fd = open_uart();
+    if fd < 0 {
+        return report_r(NAME, Err((b"open uart", i64::from(fd))));
+    }
+    let mut orig_m: u32 = 0;
+    let g = sys_ioctl(fd, TIOCMGET, (&raw mut orig_m) as u64);
+    let mut orig_t = [0u8; T2_SIZE];
+    let gt = get(fd, TCGETS2, &mut orig_t);
+    let res = check(b"tiocmget", g == 0, g)
+        .and_then(|()| check(b"tcgets2", gt == 0, gt))
+        .and_then(|()| modem_steps(fd, orig_m, &orig_t));
+    let _ = set(fd, TCSETS2, &orig_t);
+    let _ = sys_ioctl(fd, TIOCMSET, (&raw const orig_m) as u64);
+    sys_close(fd as u64);
+    report_r(NAME, res);
+}
+
+fn modem_steps(fd: i32, orig_m: u32, orig_t: &[u8; T2_SIZE]) -> R {
+    check(
+        b"dtr+rts raised on open",
+        (orig_m & (TIOCM_DTR | TIOCM_RTS)) == (TIOCM_DTR | TIOCM_RTS),
+        i64::from(orig_m),
+    )?;
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // 16550A loopback: DTR->DSR, RTS->CTS, OUT1->RI, OUT2->CAR
+        let all = TIOCM_LOOP | TIOCM_DTR | TIOCM_RTS | TIOCM_OUT1 | TIOCM_OUT2;
+        let s = sys_ioctl(fd, TIOCMSET, (&raw const all) as u64);
+        check(b"tiocmset loop all", s == 0, s)?;
+        let mut got: u32 = 0;
+        let g = sys_ioctl(fd, TIOCMGET, (&raw mut got) as u64);
+        let want_in = TIOCM_DSR | TIOCM_CTS | TIOCM_RI | TIOCM_CAR;
+        check(
+            b"loop all high",
+            g == 0 && (got & (all | want_in)) == (all | want_in),
+            i64::from(got),
+        )?;
+
+        let clr = TIOCM_RTS | TIOCM_OUT2;
+        let s = sys_ioctl(fd, TIOCMBIC, (&raw const clr) as u64);
+        check(b"tiocmbic rts+out2", s == 0, s)?;
+        let g = sys_ioctl(fd, TIOCMGET, (&raw mut got) as u64);
+        check(
+            b"loop rts+car cleared",
+            g == 0
+                && (got & (TIOCM_RTS | TIOCM_CTS | TIOCM_OUT2 | TIOCM_CAR)) == 0
+                && (got & (TIOCM_DTR | TIOCM_DSR)) == (TIOCM_DTR | TIOCM_DSR),
+            i64::from(got),
+        )?;
+
+        let s = sys_ioctl(fd, TIOCMBIS, (&raw const clr) as u64);
+        check(b"tiocmbis rts+out2", s == 0, s)?;
+        let g = sys_ioctl(fd, TIOCMGET, (&raw mut got) as u64);
+        check(
+            b"loop rts+car restored",
+            g == 0
+                && (got & (TIOCM_RTS | TIOCM_CTS | TIOCM_OUT2 | TIOCM_CAR))
+                    == (TIOCM_RTS | TIOCM_CTS | TIOCM_OUT2 | TIOCM_CAR),
+            i64::from(got),
+        )?;
+
+        // Turn loopback off before testing B0
+        let _ = sys_ioctl(fd, TIOCMSET, (&raw const orig_m) as u64);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let clr = TIOCM_DTR;
+        let s = sys_ioctl(fd, TIOCMBIC, (&raw const clr) as u64);
+        check(b"tiocmbic dtr", s == 0, s)?;
+        let mut got: u32 = 0;
+        let g = sys_ioctl(fd, TIOCMGET, (&raw mut got) as u64);
+        check(
+            b"dtr cleared",
+            g == 0 && (got & TIOCM_DTR) == 0 && (got & TIOCM_RTS) != 0,
+            i64::from(got),
+        )?;
+        let s = sys_ioctl(fd, TIOCMBIS, (&raw const clr) as u64);
+        check(b"tiocmbis dtr", s == 0, s)?;
+        let g = sys_ioctl(fd, TIOCMGET, (&raw mut got) as u64);
+        check(
+            b"dtr restored",
+            g == 0 && (got & (TIOCM_DTR | TIOCM_RTS)) == (TIOCM_DTR | TIOCM_RTS),
+            i64::from(got),
+        )?;
+    }
+
+    // B0 transition clears DTR/RTS; restoring non-B0 re-raises them
+    let mut b0 = *orig_t;
+    set_u32(&mut b0, C_CFLAG, u32_at(orig_t, C_CFLAG) & !CBAUD);
+    set_u32(&mut b0, C_OSPEED, 0);
+    let s = set(fd, TCSETS2, &b0);
+    check(b"set b0", s == 0, s)?;
+    let mut got: u32 = 0;
+    let g = sys_ioctl(fd, TIOCMGET, (&raw mut got) as u64);
+    check(
+        b"b0 clears dtr+rts",
+        g == 0 && (got & (TIOCM_DTR | TIOCM_RTS)) == 0,
+        i64::from(got),
+    )?;
+    let s = set(fd, TCSETS2, orig_t);
+    check(b"restore from b0", s == 0, s)?;
+    let g = sys_ioctl(fd, TIOCMGET, (&raw mut got) as u64);
+    check(
+        b"non-b0 raises dtr+rts",
+        g == 0 && (got & (TIOCM_DTR | TIOCM_RTS)) == (TIOCM_DTR | TIOCM_RTS),
+        i64::from(got),
+    )?;
+    Ok(())
 }
