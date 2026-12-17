@@ -231,7 +231,7 @@ fn kernfs_revalidate(
         (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
         (a, b) => a.is_none() && b.is_none(),
     };
-    Ok(same_parent && *d.name() == *kn.name_bytes())
+    Ok(same_parent && kn.name_eq(&d.name()))
 }
 
 /// show() output of an open file and where the last read ended (Linux
@@ -546,7 +546,7 @@ impl FileOps for KernfsFops {
             if let Some((lh, ln)) = &last
                 && h == *lh
             {
-                if (n.ns, n.name_bytes()) <= (ln.ns, ln.name_bytes()) {
+                if (n.ns(), n.name()) <= (ln.ns(), ln.name()) {
                     continue;
                 }
                 ctx.pos = u64::from(h);

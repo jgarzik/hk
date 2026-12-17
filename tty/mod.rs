@@ -1529,7 +1529,7 @@ fn tty_devnode(d: &Device) -> Option<DevNode> {
     let dt = d.devt?;
     if dt.major == crate::fs::chardev::major::TTYAUX && (dt.minor == 0 || dt.minor == 2) {
         return Some(DevNode {
-            name: d.name().into(),
+            name: alloc::string::String::from(&*d.name()),
             mode: 0o666,
         });
     }

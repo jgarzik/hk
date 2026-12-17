@@ -172,7 +172,7 @@ fn selftest_thread(_arg: usize) {
                     NlInfo::default(),
                 );
                 check("netns_lo_up", up.is_ok(), 0);
-                let ifa = InIfaddr::new(extra, 24, lo.name());
+                let ifa = InIfaddr::new(extra, 24, &lo.name());
                 check(
                     "netns_lo_addr",
                     inet_insert_ifa(&r, &net, &lo, ifa, NlInfo::default(), None).is_ok(),

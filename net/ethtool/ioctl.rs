@@ -358,7 +358,7 @@ fn build_drvinfo(dev: &NetDevice) -> Result<EthtoolDrvInfo, KernelError> {
     copy_cstr(&mut out.driver, driver);
     copy_cstr(&mut out.version, crate::ns::uts::UTS_RELEASE);
     if let Some(p) = dev.parent.get() {
-        copy_cstr(&mut out.bus_info, p.name());
+        copy_cstr(&mut out.bus_info, &p.name());
     }
     out.n_stats = stats_count(dev) as u32;
     Ok(out)

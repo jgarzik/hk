@@ -279,8 +279,9 @@ impl LinkInfo {
 /// serialized by RTNL (`net::rtnl`); the fields are atomics or leaf
 /// `RwLock`s so the receive path reads them without RTNL.
 pub struct NetDevice {
-    /// Interface name (e.g., "eth0")
-    name: String,
+    /// Interface name (e.g., "eth0"); leaf spin RwLock, written only under RTNL
+    /// (`dev_change_name` / `dev_change_net_namespace`).
+    name: RwLock<Arc<str>>,
 
     /// Interface index, unique per network namespace (lo = 1); 0 until
     /// registered
@@ -388,7 +389,7 @@ impl NetDevice {
         let flags = link.flags;
         let (txqlen, bcast) = (link.txqlen, mac_word(&link.broadcast));
         Self {
-            name,
+            name: RwLock::new(Arc::from(name.as_str())),
             ifindex: AtomicU32::new(0),
             link,
             mac,
@@ -568,8 +569,20 @@ impl NetDevice {
     }
 
     /// Get interface name
-    pub fn name(&self) -> &str {
-        &self.name
+    pub fn name(&self) -> Arc<str> {
+        self.name.read().clone()
+    }
+
+    /// Compare interface name without cloning
+    pub fn name_eq(&self, other: &str) -> bool {
+        &**self.name.read() == other
+    }
+
+    /// Update interface name (RTNL held; drops old name outside lock)
+    pub(crate) fn set_name(&self, _rtnl: &crate::net::rtnl::RtnlGuard, new: &str) {
+        let new_arc: Arc<str> = Arc::from(new);
+        let old = core::mem::replace(&mut *self.name.write(), new_arc);
+        drop(old);
     }
 
     /// Ethtool metadata for this device

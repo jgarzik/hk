@@ -326,7 +326,7 @@ impl NetNamespace {
 
     /// Get a network device by name in this namespace
     pub fn get_device(&self, name: &str) -> Option<Arc<NetDevice>> {
-        self.devices.find(|d| d.name() == name)
+        self.devices.find(|d| d.name_eq(name))
     }
 
     /// Device with interface index `ifindex`
@@ -345,7 +345,7 @@ impl NetNamespace {
         let devs = self.devices();
         (0..)
             .map(|i| alloc::format!("{}{}{}", pre, i, post))
-            .find(|n| devs.iter().all(|d| d.name() != n))
+            .find(|n| devs.iter().all(|d| !d.name_eq(n)))
             .unwrap()
     }
 
@@ -382,13 +382,45 @@ impl NetNamespace {
         let idx = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
         dev.set_net(self, idx);
         // Linux inetdev_init from the NETDEV_REGISTER notifier
-        dev.in_dev().init(self, dev.name());
+        dev.in_dev().init(self, &dev.name());
         self.devices.push_back(dev.clone());
         // NETDEV_REGISTER: rules naming it take its index (Linux
         // fib_rules_event's attach_rules)
         self.fib.rules.attach(&dev);
         // Sleeping sysfs work
         crate::net::sysfs::netdev_register_kobject(&dev);
+    }
+
+    /// Reserve `prefer` ifindex in this namespace if free, otherwise allocate
+    /// the next unused ifindex (Linux `dev_index_reserve`).
+    pub fn alloc_ifindex_prefer(&self, prefer: u32) -> u32 {
+        if prefer > 0 && self.dev_get_by_index(prefer).is_none() {
+            let mut cur = self.next_ifindex.load(Ordering::Relaxed);
+            while cur <= prefer {
+                match self.next_ifindex.compare_exchange_weak(
+                    cur,
+                    prefer + 1,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(v) => cur = v,
+                }
+            }
+            return prefer;
+        }
+        loop {
+            let idx = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+            if idx > 0 && self.dev_get_by_index(idx).is_none() {
+                return idx;
+            }
+        }
+    }
+
+    /// Link an already-created device into this namespace's device list
+    /// (used by `dev_change_net_namespace` under RTNL).
+    pub fn list_device(&self, dev: Arc<NetDevice>) {
+        self.devices.push_back(dev);
     }
 
     /// Take a device off this namespace's list (Linux

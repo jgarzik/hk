@@ -92,10 +92,11 @@ fn route_seq_show(m: &mut crate::fs::proc::seq::SeqBuf, e: &crate::net::inet::fi
         flags |= RTF_HOST;
     }
     m.setwidth(127);
+    let dev_name = e.dev.as_ref().map(|d| d.name());
     let _ = write!(
         m,
         "{}\t{:08X}\t{:08X}\t{:04X}\t{}\t{}\t{}\t{:08X}\t{}\t{}\t{}",
-        e.dev.as_ref().map_or("*", |d| d.name()),
+        dev_name.as_deref().unwrap_or("*"),
         raw(e.dst),
         raw(e.gateway.unwrap_or_default()),
         flags,

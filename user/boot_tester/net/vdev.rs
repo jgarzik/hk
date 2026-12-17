@@ -12,8 +12,8 @@
 
 use hk_syscall::{
     AF_INET, CLONE_NEWNET, O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_accept, sys_bind, sys_close,
-    sys_connect, sys_exit, sys_finit_module, sys_fork, sys_listen, sys_open, sys_pipe2, sys_read,
-    sys_recvfrom, sys_sendto, sys_socket, sys_unshare, sys_wait4, sys_write,
+    sys_connect, sys_exit, sys_finit_module, sys_fork, sys_ioctl, sys_listen, sys_open, sys_pipe2,
+    sys_read, sys_recvfrom, sys_sendto, sys_socket, sys_unshare, sys_wait4, sys_write,
 };
 
 use crate::harness::T;
@@ -27,6 +27,11 @@ const IFLA_ADDRESS: u16 = 1;
 const IFLA_LINK: u16 = 5;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_NET_NS_PID: u16 = 19;
+const IFLA_NET_NS_FD: u16 = 28;
+const SIOCSIFNAME: u64 = 0x8923;
+const AF_NETLINK: i32 = 16;
+const NETLINK_KOBJECT_UEVENT: i32 = 15;
+const MSG_DONTWAIT: i32 = 0x40;
 
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
@@ -660,6 +665,460 @@ fn test_veth_sysfs() {
     t.done();
 }
 
+fn create_dummy_req(nl: &mut Nl, name_nul: &[u8]) -> i64 {
+    let mut li = [0u8; 256];
+    let li_len = build_linkinfo(&mut li, b"dummy\0", None);
+    let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, name_nul)
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &li[..li_len]);
+    i64::from(nl.ack(&mut r))
+}
+
+fn rename_link_nl(nl: &mut Nl, idx: u32, new_name_nul: &[u8]) -> i64 {
+    let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(idx, 0, 0));
+    r.attr(IFLA_IFNAME, new_name_nul);
+    i64::from(nl.ack(&mut r))
+}
+
+fn rename_link_ioctl(old_name: &[u8], new_name: &[u8]) -> i64 {
+    let s = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+    if s < 0 {
+        return s as i64;
+    }
+    let mut ifr = [0u8; 40];
+    let on = old_name.len().min(15);
+    ifr[..on].copy_from_slice(&old_name[..on]);
+    let nn = new_name.len().min(15);
+    ifr[16..16 + nn].copy_from_slice(&new_name[..nn]);
+    let ret = sys_ioctl(s, SIOCSIFNAME, ifr.as_mut_ptr() as u64);
+    let _ = sys_close(s as u64);
+    ret
+}
+
+fn path_exists(path_nul: &[u8]) -> bool {
+    let fd = sys_open(path_nul.as_ptr(), O_RDONLY, 0);
+    if fd >= 0 {
+        let _ = sys_close(fd as u64);
+        true
+    } else {
+        false
+    }
+}
+
+/// Link rename via `RTM_SETLINK` (`IFLA_IFNAME`) and `SIOCSIFNAME`: preserves
+/// `ifindex`, works both while down and while up (Linux 6.8+ `netif_change_name`),
+/// updates `/proc/sys` devconf directories, rejects collisions (`EEXIST`) and
+/// bad names (`EINVAL`).
+fn test_rename(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+    t.eq(b"create", create_dummy_req(&mut nl, b"dum_ren0\0"), 0);
+    let Ok(q0) = get_link_by_name(&mut nl, b"dum_ren0\0") else {
+        t.ok(b"get0", false, 0);
+        return false;
+    };
+
+    // Rename while DOWN via RTM_SETLINK.
+    t.eq(
+        b"nl rename down",
+        rename_link_nl(&mut nl, q0.ifindex, b"dum_ren1\0"),
+        0,
+    );
+    t.eq(
+        b"old gone",
+        i64::from(get_link_by_name(&mut nl, b"dum_ren0\0").err().unwrap_or(0)),
+        ENODEV,
+    );
+    if let Ok(q1) = get_link_by_name(&mut nl, b"dum_ren1\0") {
+        t.eq(b"same ifindex", q1.ifindex as i64, q0.ifindex as i64);
+    } else {
+        t.ok(b"get1", false, 0);
+    }
+    t.ok(
+        b"proc old gone",
+        !path_exists(b"/proc/sys/net/ipv4/conf/dum_ren0/forwarding\0"),
+        0,
+    );
+    t.ok(
+        b"proc new exists",
+        path_exists(b"/proc/sys/net/ipv4/conf/dum_ren1/forwarding\0"),
+        0,
+    );
+
+    // Rename while UP via RTM_SETLINK (supported since Linux 6.8+).
+    t.eq(b"up", set_link_up(&mut nl, q0.ifindex, true), 0);
+    t.eq(
+        b"nl rename up",
+        rename_link_nl(&mut nl, q0.ifindex, b"dum_ren2\0"),
+        0,
+    );
+    if let Ok(q2) = get_link_by_name(&mut nl, b"dum_ren2\0") {
+        t.eq(b"up same ifindex", q2.ifindex as i64, q0.ifindex as i64);
+        t.ok(b"still up", (q2.flags & IFF_UP) != 0, q2.flags as i64);
+    } else {
+        t.ok(b"get2", false, 0);
+    }
+
+    // Rename via SIOCSIFNAME ioctl (while down).
+    t.eq(b"down", set_link_up(&mut nl, q0.ifindex, false), 0);
+    t.eq(
+        b"ioctl rename",
+        rename_link_ioctl(b"dum_ren2", b"dum_ren3"),
+        0,
+    );
+    if let Ok(q3) = get_link_by_name(&mut nl, b"dum_ren3\0") {
+        t.eq(b"ioctl same ifindex", q3.ifindex as i64, q0.ifindex as i64);
+    } else {
+        t.ok(b"get3", false, 0);
+    }
+
+    // Error cases: collision with lo -> EEXIST, invalid name -> EINVAL.
+    t.eq(
+        b"eexist",
+        rename_link_nl(&mut nl, q0.ifindex, b"lo\0"),
+        EEXIST,
+    );
+    t.eq(
+        b"einval",
+        rename_link_nl(&mut nl, q0.ifindex, b"bad/name\0"),
+        EINVAL,
+    );
+
+    t.eq(b"del", del_link_by_index(&mut nl, q0.ifindex), 0);
+    !t.failed()
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Rename in root netns updates `/sys/class/net/<name>` and emits a `"move"`
+/// uevent carrying `DEVPATH_OLD=` and `INTERFACE=<new>`.
+fn test_rename_sysfs_uevent() {
+    let mut t = T::new(b"VDEV_RENAME_UEVENT");
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return t.done();
+    };
+    let uev = sys_socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT) as i32;
+    t.ok(b"uev sock", uev >= 0, uev as i64);
+    let mut sa = [0u8; 12];
+    sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
+    sa[8..12].copy_from_slice(&1u32.to_ne_bytes()); // group 1
+    t.eq(b"uev bind", sys_bind(uev, sa.as_ptr(), 12), 0);
+
+    t.eq(b"create", create_dummy_req(&mut nl, b"dumsys0\0"), 0);
+    if let Ok(q0) = get_link_by_name(&mut nl, b"dumsys0\0") {
+        t.eq(
+            b"sysfs old",
+            read_sysfs_u32(b"/sys/class/net/dumsys0/ifindex\0").map_or(-1, i64::from),
+            q0.ifindex as i64,
+        );
+        // Drain any "add" uevents before renaming.
+        let mut ubuf = [0u8; 2048];
+        while sys_recvfrom(
+            uev,
+            ubuf.as_mut_ptr(),
+            ubuf.len(),
+            MSG_DONTWAIT,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        ) > 0
+        {}
+
+        t.eq(
+            b"rename",
+            rename_link_nl(&mut nl, q0.ifindex, b"dumsys1\0"),
+            0,
+        );
+        t.ok(
+            b"sysfs old gone",
+            !path_exists(b"/sys/class/net/dumsys0/ifindex\0"),
+            0,
+        );
+        t.eq(
+            b"sysfs new",
+            read_sysfs_u32(b"/sys/class/net/dumsys1/ifindex\0").map_or(-1, i64::from),
+            q0.ifindex as i64,
+        );
+
+        let mut saw_move = false;
+        for _ in 0..16 {
+            let n = sys_recvfrom(
+                uev,
+                ubuf.as_mut_ptr(),
+                ubuf.len(),
+                MSG_DONTWAIT,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
+            if n <= 0 {
+                break;
+            }
+            let msg = &ubuf[..n as usize];
+            if contains_bytes(msg, b"ACTION=move\0")
+                && contains_bytes(msg, b"DEVPATH_OLD=")
+                && contains_bytes(msg, b"dumsys0")
+                && contains_bytes(msg, b"INTERFACE=dumsys1\0")
+            {
+                saw_move = true;
+                break;
+            }
+        }
+        t.ok(b"move uevent", saw_move, 0);
+        t.eq(b"del", del_link_by_index(&mut nl, q0.ifindex), 0);
+    } else {
+        t.ok(b"get", false, 0);
+    }
+    if uev >= 0 {
+        let _ = sys_close(uev as u64);
+    }
+    t.done();
+}
+
+fn fmt_ns_path(buf: &mut [u8; 32], pid: i64) -> &[u8] {
+    let mut digits = [0u8; 20];
+    let mut n = 0;
+    let mut v = pid as u64;
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut len = 0;
+    for &b in b"/proc/" {
+        buf[len] = b;
+        len += 1;
+    }
+    for i in (0..n).rev() {
+        buf[len] = digits[i];
+        len += 1;
+    }
+    for &b in b"/ns/net\0" {
+        buf[len] = b;
+        len += 1;
+    }
+    &buf[..len]
+}
+
+/// Move an existing `veth` end into a child netns via `IFLA_NET_NS_FD` +
+/// simultaneous rename (`IFLA_IFNAME`), verify old addresses/flags are cleared,
+/// and exchange IPv4 UDP packets across the moved pair; also test
+/// `IFLA_NET_NS_PID` move and collision (`EEXIST`).
+fn test_move_netns(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let mut p_ready = [0i32; 2];
+    let mut p_moved = [0i32; 2];
+    let mut p_srv = [0i32; 2];
+    let mut p_done = [0i32; 2];
+    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0
+        || sys_pipe2(p_moved.as_mut_ptr(), 0) != 0
+        || sys_pipe2(p_srv.as_mut_ptr(), 0) != 0
+        || sys_pipe2(p_done.as_mut_ptr(), 0) != 0
+    {
+        t.ok(b"pipe", false, 0);
+        return false;
+    }
+
+    let pid = sys_fork();
+    if pid == 0 {
+        let ok = sys_unshare(CLONE_NEWNET) == 0;
+        // Pre-create a colliding dummy device named "clash0" in child netns.
+        let ok2 = if ok {
+            Nl::open().is_some_and(|mut nl| create_dummy_req(&mut nl, b"clash0\0") == 0)
+        } else {
+            false
+        };
+        let _ = sys_write(p_ready[1] as u64, [u8::from(ok && ok2)].as_ptr(), 1);
+        let mut b = [0u8; 1];
+        if sys_read(p_moved[0] as u64, b.as_mut_ptr(), 1) != 1 || b[0] != 1 {
+            sys_exit(1);
+        }
+        let Some(mut nl) = Nl::open() else {
+            sys_exit(2);
+        };
+        // peer0 must exist and be DOWN after the netns move.
+        let Ok(q) = get_link_by_name(&mut nl, b"peer0\0") else {
+            sys_exit(3);
+        };
+        if q.flags & IFF_UP != 0 {
+            sys_exit(4);
+        }
+        // dpid0 moved via IFLA_NET_NS_PID must also exist here.
+        if get_link_by_name(&mut nl, b"dpid0\0").is_err() {
+            sys_exit(5);
+        }
+        if set_link_up(&mut nl, q.ifindex, true) != 0 {
+            sys_exit(6);
+        }
+        if addr(&mut nl, true, q.ifindex, [10, 202, 0, 2], 24, NLM_F_CREATE) != 0 {
+            sys_exit(7);
+        }
+        let us = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+        let usa = ipv4_sa([10, 202, 0, 2], 7780);
+        if us < 0 || sys_bind(us, usa.as_ptr(), 16) != 0 {
+            sys_exit(8);
+        }
+        let _ = sys_write(p_srv[1] as u64, b"R".as_ptr(), 1);
+
+        let mut ubuf = [0u8; 32];
+        let mut psa = [0u8; 16];
+        let mut plen = 16u32;
+        let un = sys_recvfrom(
+            us,
+            ubuf.as_mut_ptr(),
+            ubuf.len(),
+            0,
+            psa.as_mut_ptr(),
+            &mut plen,
+        );
+        if un != 9 || &ubuf[..9] != b"moved-pkt" {
+            sys_exit(9);
+        }
+        let _ = sys_sendto(us, b"moved-ack".as_ptr(), 9, 0, psa.as_ptr(), plen);
+        let _ = sys_read(p_done[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_close(us as u64);
+        sys_exit(0);
+    }
+
+    let mut b = [0u8; 1];
+    let nr = sys_read(p_ready[0] as u64, b.as_mut_ptr(), 1);
+    t.ok(b"child ready", nr == 1 && b[0] == 1, nr);
+
+    if let Some(mut nl) = Nl::open() {
+        // Create pair in parent netns; bring mv1 UP with a temporary address.
+        t.eq(
+            b"create veth",
+            create_veth_req(&mut nl, b"mv0\0", b"mv1\0", None),
+            0,
+        );
+        t.eq(b"create dpid0", create_dummy_req(&mut nl, b"dpid0\0"), 0);
+        t.eq(b"create clash0", create_dummy_req(&mut nl, b"clash0\0"), 0);
+
+        let mut nsp = [0u8; 32];
+        let nsfd = sys_open(fmt_ns_path(&mut nsp, pid).as_ptr(), O_RDONLY, 0) as i32;
+        t.ok(b"open nsfd", nsfd >= 0, nsfd as i64);
+
+        if let (Ok(q0), Ok(q1), Ok(qd), Ok(qc)) = (
+            get_link_by_name(&mut nl, b"mv0\0"),
+            get_link_by_name(&mut nl, b"mv1\0"),
+            get_link_by_name(&mut nl, b"dpid0\0"),
+            get_link_by_name(&mut nl, b"clash0\0"),
+        ) {
+            t.eq(b"mv1 up pre", set_link_up(&mut nl, q1.ifindex, true), 0);
+            t.eq(
+                b"mv1 addr pre",
+                i64::from(addr(
+                    &mut nl,
+                    true,
+                    q1.ifindex,
+                    [10, 202, 0, 99],
+                    24,
+                    NLM_F_CREATE,
+                )),
+                0,
+            );
+
+            // Moving clash0 into child without alternate name -> EEXIST.
+            let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(qc.ifindex, 0, 0));
+            r.u32(IFLA_NET_NS_PID, pid as u32);
+            t.eq(b"move clash eexist", i64::from(nl.ack(&mut r)), EEXIST);
+
+            // Move dpid0 via IFLA_NET_NS_PID.
+            let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(qd.ifindex, 0, 0));
+            r.u32(IFLA_NET_NS_PID, pid as u32);
+            t.eq(b"move dpid0 pid", i64::from(nl.ack(&mut r)), 0);
+            t.eq(
+                b"dpid0 gone",
+                i64::from(get_link_by_name(&mut nl, b"dpid0\0").err().unwrap_or(0)),
+                ENODEV,
+            );
+
+            // Move mv1 via IFLA_NET_NS_FD and rename simultaneously to peer0.
+            let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(q1.ifindex, 0, 0));
+            r.u32(IFLA_NET_NS_FD, nsfd as u32)
+                .attr(IFLA_IFNAME, b"peer0\0");
+            t.eq(b"move mv1 fd+rename", i64::from(nl.ack(&mut r)), 0);
+            t.eq(
+                b"mv1 gone",
+                i64::from(get_link_by_name(&mut nl, b"mv1\0").err().unwrap_or(0)),
+                ENODEV,
+            );
+
+            // Configure mv0 in parent netns.
+            t.eq(b"mv0 up", set_link_up(&mut nl, q0.ifindex, true), 0);
+            t.eq(
+                b"mv0 addr",
+                i64::from(addr(
+                    &mut nl,
+                    true,
+                    q0.ifindex,
+                    [10, 202, 0, 1],
+                    24,
+                    NLM_F_CREATE,
+                )),
+                0,
+            );
+            let _ = sys_write(p_moved[1] as u64, &[1u8] as *const u8, 1);
+
+            let sr = sys_read(p_srv[0] as u64, b.as_mut_ptr(), 1);
+            t.ok(b"child srv", sr == 1 && b[0] == b'R', sr);
+
+            let ucli = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+            let dst = ipv4_sa([10, 202, 0, 2], 7780);
+            t.eq(
+                b"udp send",
+                sys_sendto(ucli, b"moved-pkt".as_ptr(), 9, 0, dst.as_ptr(), 16),
+                9,
+            );
+            let mut rbuf = [0u8; 32];
+            let rn = sys_recvfrom(
+                ucli,
+                rbuf.as_mut_ptr(),
+                rbuf.len(),
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
+            t.eq(b"udp ack len", rn, 9);
+            t.ok(b"udp ack data", rn == 9 && &rbuf[..9] == b"moved-ack", rn);
+            let _ = sys_close(ucli as u64);
+
+            t.eq(b"del clash0", del_link_by_index(&mut nl, qc.ifindex), 0);
+        } else {
+            t.ok(b"get links", false, 0);
+            let _ = sys_write(p_moved[1] as u64, &[0u8] as *const u8, 1);
+        }
+        if nsfd >= 0 {
+            let _ = sys_close(nsfd as u64);
+        }
+    } else {
+        let _ = sys_write(p_moved[1] as u64, &[0u8] as *const u8, 1);
+        t.ok(b"nl open", false, 0);
+    }
+
+    let _ = sys_write(p_done[1] as u64, b"D".as_ptr(), 1);
+    let mut st = 0i32;
+    let _ = sys_wait4(pid, &mut st, 0, 0);
+    t.eq(b"child exit", st as i64, 0);
+
+    for f in [
+        p_ready[0], p_ready[1], p_moved[0], p_moved[1], p_srv[0], p_srv[1], p_done[0], p_done[1],
+    ] {
+        let _ = sys_close(f as u64);
+    }
+    !t.failed()
+}
+
 pub fn run_tests() {
     crate::helpers::println(b"=== Virtual Link (dummy/veth) Tests ===");
     ensure_vdev_modules();
@@ -667,4 +1126,7 @@ pub fn run_tests() {
     in_netns(b"VDEV_VETH_BASIC", test_veth_basic);
     in_netns(b"VDEV_VETH_XFER", test_veth_xfer);
     test_veth_sysfs();
+    in_netns(b"VDEV_RENAME", test_rename);
+    test_rename_sysfs_uevent();
+    in_netns(b"VDEV_MOVE_NETNS", test_move_netns);
 }

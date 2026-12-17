@@ -201,7 +201,7 @@ pub fn netdev_register_kobject(n: &Arc<NetDevice>) {
             data: Some(data),
             attrs: Some(net_attrs),
             ns: net.id,
-            ..DeviceInfo::named(n.name())
+            ..DeviceInfo::named(&n.name())
         })
     });
     match r {
@@ -217,6 +217,19 @@ pub fn netdev_unregister_kobject(n: &NetDevice) {
     if let Some(d) = n.kdev.get() {
         d.del();
     }
+}
+
+/// Rename `n`'s sysfs device and/or move it to namespace tag `new_ns`
+/// (Linux `device_rename` / `netdev_change_net_namespace`).
+pub fn netdev_rename_kobject(
+    n: &NetDevice,
+    new_name: &str,
+    new_ns: u64,
+) -> Result<(), KernelError> {
+    if let Some(d) = n.kdev.get() {
+        d.rename_ns(new_name, new_ns)?;
+    }
+    Ok(())
 }
 
 /// Linux netdev_kobject_init: the class, then the devices already

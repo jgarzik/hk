@@ -762,7 +762,16 @@ fn setlink(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, Kern
     // The lookup under RTNL too: an unregistered device is never found
     let r = rtnl::lock();
     let dev = link_dev(net, &ifm, &a)?.ok_or(KernelError::NoDevice)?;
-    do_setlink(&r, net, &dev, tgt.as_deref(), &ifm, &a, nl, ext)?;
+    do_setlink(
+        &r,
+        net,
+        &dev,
+        tgt.as_ref().map(NetRef::passive),
+        &ifm,
+        &a,
+        nl,
+        ext,
+    )?;
     Ok(Done::Ok)
 }
 
@@ -816,7 +825,16 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         {
             return Err(KernelError::OperationNotSupported);
         }
-        do_setlink(&r, net, &dev, tgt.as_deref(), &ifm, &a, nl, ext)?;
+        do_setlink(
+            &r,
+            net,
+            &dev,
+            tgt.as_ref().map(NetRef::passive),
+            &ifm,
+            &a,
+            nl,
+            ext,
+        )?;
         return Ok(Done::Ok);
     }
     if !create {
@@ -825,7 +843,16 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         };
         // Linux rtnl_group_changelink: each device of the group
         for dev in net.devices().iter().filter(|d| d.group() == group) {
-            do_setlink(&r, net, dev, tgt.as_deref(), &ifm, &a, nl, ext)?;
+            do_setlink(
+                &r,
+                net,
+                dev,
+                tgt.as_ref().map(NetRef::passive),
+                &ifm,
+                &a,
+                nl,
+                ext,
+            )?;
         }
         return Ok(Done::Ok);
     }
@@ -1083,7 +1110,7 @@ fn create_veth(
                 let devs = tnet.devices();
                 let alt = (0u32..)
                     .map(|i| alloc::format!("{}{}{}", pre, i, post))
-                    .find(|n| n != &peer_name && devs.iter().all(|d| d.name() != n))
+                    .find(|n| n != &peer_name && devs.iter().all(|d| !d.name_eq(n)))
                     .ok_or(KernelError::AlreadyExists)?;
                 if !crate::net::vdev::dev_valid_name(&alt) {
                     return Err(KernelError::InvalidArgument);
@@ -1203,7 +1230,7 @@ fn do_setlink(
     r: &RtnlGuard,
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
-    tgt: Option<&NetNamespace>,
+    tgt: Option<&Arc<NetNamespace>>,
     ifm: &IfInfo,
     a: &Attrs<'_>,
     nl: NlInfo,
@@ -1211,16 +1238,13 @@ fn do_setlink(
 ) -> Result<(), KernelError> {
     use KernelError::{InvalidArgument, OperationNotSupported};
     validate_linkmsg(dev, a, ext)?;
+    let mut active_net: &NetNamespace = net;
     if let Some(t) = tgt
         && !dev.net_is(t)
     {
-        // Linux __dev_change_net_namespace: a netns-immutable device
-        // (lo) stays
-        if dev.is_loopback() {
-            return Err(InvalidArgument);
-        }
-        // Moving a device between namespaces is not supported yet
-        return Err(OperationNotSupported);
+        let pat = a.str(IFLA_IFNAME, IFNAMSIZ)?;
+        rtnl::dev_change_net_namespace(r, dev, t, pat)?;
+        active_net = t;
     }
     // No ndo_set_config, no ndo_set_mac_address in hk drivers
     if a.has(IFLA_MAP) || a.has(IFLA_ADDRESS) {
@@ -1229,7 +1253,7 @@ fn do_setlink(
     if let Some(mtu) = a.u32(IFLA_MTU)? {
         // Linux do_setlink hands the u32 to an int parameter: above
         // INT_MAX it is negative and dev_set_mtu refuses it
-        rtnl::dev_set_mtu(r, net, dev, mtu.cast_signed(), nl)?;
+        rtnl::dev_set_mtu(r, active_net, dev, mtu.cast_signed(), nl)?;
     }
     // Changes Linux announces once at the end (DO_SETLINK_NOTIFY ->
     // netdev_state_change)
@@ -1241,10 +1265,9 @@ fn do_setlink(
     if ifm.index.cast_signed() > 0
         && let Some(n) = a.str(IFLA_IFNAME, IFNAMSIZ)?
         && !n.is_empty()
-        && n != dev.name()
+        && !dev.name_eq(n)
     {
-        // Renaming is not supported
-        return Err(OperationNotSupported);
+        rtnl::dev_change_name(r, active_net, dev, n, nl)?;
     }
     if let Some(al) = a.get(IFLA_IFALIAS) {
         dev_set_alias(r, dev, al)?;
@@ -1255,21 +1278,21 @@ fn do_setlink(
         let mut bc = [0u8; ETH_ALEN];
         bc.copy_from_slice(b.get(..ETH_ALEN).ok_or(InvalidArgument)?);
         dev.store_broadcast(&bc);
-        notify_link(net, dev, nl);
+        notify_link(active_net, dev, nl);
     }
     if ifm.flags != 0 || ifm.change != 0 {
         let mut f = ifm.flags;
         if ifm.change != 0 {
             f = (f & ifm.change) | (dev.get_flags() & !ifm.change);
         }
-        rtnl::dev_change_flags(r, net, dev, f, nl)?;
+        rtnl::dev_change_flags(r, active_net, dev, f, nl)?;
     }
     // Linux do_set_master: no device has a master; one named must
     // exist and take slaves (ndo_add_slave)
     if let Some(m) = a.u32(IFLA_MASTER)?
         && m != 0
     {
-        return Err(match net.dev_get_by_index(m) {
+        return Err(match active_net.dev_get_by_index(m) {
             Some(_) => OperationNotSupported,
             None => InvalidArgument,
         });
@@ -1282,7 +1305,7 @@ fn do_setlink(
         // Linux dev_change_tx_queue_len: NETDEV_CHANGE_TX_QUEUE_LEN
         if q != dev.txqlen() {
             dev.store_txqlen(q);
-            notify_link(net, dev, nl);
+            notify_link(active_net, dev, nl);
         }
     }
     {
@@ -1341,7 +1364,7 @@ fn do_setlink(
         setlink_xdp(b)?;
     }
     if notify {
-        notify_link(net, dev, nl);
+        notify_link(active_net, dev, nl);
     }
     Ok(())
 }
@@ -1423,7 +1446,7 @@ pub fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, chang
     let (min_mtu, max_mtu) = dev.mtu_range();
     let promisc = u32::from(dev.admin_flags() & dflags::IFF_PROMISC != 0);
     m.put(&h)
-        .str(IFLA_IFNAME, dev.name())
+        .str(IFLA_IFNAME, &dev.name())
         .u32(IFLA_TXQLEN, dev.txqlen())
         .u8(IFLA_OPERSTATE, dev.operstate())
         .u8(IFLA_LINKMODE, 0)
@@ -1711,7 +1734,7 @@ fn newaddr(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         return Err(KernelError::NoDevice);
     };
     ifaddr::devconf_setall(&dev);
-    let mut ifa = InIfaddr::new(local, ifm.prefixlen, dev.name());
+    let mut ifa = InIfaddr::new(local, ifm.prefixlen, &dev.name());
     ifa.address = at.address.unwrap_or(local);
     ifa.set_flags(at.flags.unwrap_or(u32::from(ifm.flags)) | IFA_F_PERMANENT);
     ifa.scope = ifm.scope;

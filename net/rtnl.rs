@@ -308,6 +308,124 @@ pub fn dev_set_mtu(
     Ok(())
 }
 
+/// Rename a network interface (Linux `netif_change_name` / `dev_change_name`,
+/// RTNL held): validates the name (expanding `%d` templates), enforces
+/// uniqueness (`EEXIST`), renames its sysfs directory/symlink (emitting a
+/// `"move"` uevent with `DEVPATH_OLD`), updates IPv4 sysctl directories and
+/// FIB rules, and announces `RTM_NEWLINK`. As in Linux 6.8+, renaming is
+/// permitted while the interface is up (`IFF_UP`).
+pub fn dev_change_name(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    new_name: &str,
+    nl: NlInfo,
+) -> Result<(), KernelError> {
+    use crate::net::vdev::dev_valid_name;
+
+    if dev.is_gone() {
+        return Err(KernelError::NoDevice);
+    }
+    let resolved = if new_name.contains("%d") {
+        let allocated = net.dev_alloc_name(new_name);
+        if !dev_valid_name(&allocated) {
+            return Err(KernelError::InvalidArgument);
+        }
+        allocated
+    } else {
+        if !dev_valid_name(new_name) {
+            return Err(KernelError::InvalidArgument);
+        }
+        alloc::string::String::from(new_name)
+    };
+    if dev.name_eq(&resolved) {
+        return Ok(());
+    }
+    if net.get_device(&resolved).is_some() {
+        return Err(KernelError::AlreadyExists);
+    }
+
+    let old_name = dev.name();
+    // Update stored name before sysfs rename so the "move" uevent carries
+    // INTERFACE=<new_name> (Linux netdev_uevent).
+    dev.set_name(rtnl, &resolved);
+    if let Err(e) = crate::net::sysfs::netdev_rename_kobject(dev, &resolved, net.id) {
+        dev.set_name(rtnl, &old_name);
+        return Err(e);
+    }
+    ifaddr::inetdev_changename(rtnl, dev);
+    net.fib.rules.detach(dev);
+    net.fib.rules.attach(dev);
+    rtnetlink::notify_link(net, dev, nl);
+    Ok(())
+}
+
+/// Move a network interface to another network namespace (Linux
+/// `__dev_change_net_namespace`, RTNL held): refuses netns-immutable devices
+/// (`lo` -> `EINVAL`), resolves name conflicts via `pat` (or `EEXIST`), closes
+/// and flushes old-netns addresses/routes/ARP/packet-sockets, moves the device
+/// and sysfs entries (emitting `RTM_DELLINK` in old netns, `"move"` uevent and
+/// `RTM_NEWLINK` in target netns).
+pub fn dev_change_net_namespace(
+    rtnl: &RtnlGuard,
+    dev: &Arc<NetDevice>,
+    target: &Arc<NetNamespace>,
+    pat: Option<&str>,
+) -> Result<(), KernelError> {
+    use crate::net::vdev::dev_valid_name;
+
+    if dev.is_loopback() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if dev.is_gone() {
+        return Err(KernelError::NoDevice);
+    }
+    let Some(old_net) = dev.net() else {
+        return Err(KernelError::NoDevice);
+    };
+    if core::ptr::eq(old_net.as_ref(), target.as_ref()) {
+        return Ok(());
+    }
+
+    let old_name = dev.name();
+    let new_name = if target.get_device(&old_name).is_none() {
+        alloc::string::String::from(&*old_name)
+    } else if let Some(p) = pat.filter(|s| !s.is_empty()) {
+        let resolved = if p.contains("%d") {
+            target.dev_alloc_name(p)
+        } else {
+            alloc::string::String::from(p)
+        };
+        if !dev_valid_name(&resolved) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if target.get_device(&resolved).is_some() {
+            return Err(KernelError::AlreadyExists);
+        }
+        resolved
+    } else {
+        return Err(KernelError::AlreadyExists);
+    };
+
+    let new_ifindex = target.alloc_ifindex_prefer(dev.ifindex());
+
+    // Close device and flush all old-namespace state.
+    dev_close(rtnl, &old_net, dev);
+    old_net.unlist_device(dev);
+    netdev_unregister_notify(rtnl, &old_net, dev);
+    rtnetlink::notify_dellink(&old_net, dev);
+
+    // Move identity to target namespace and re-register protocol & sysfs state.
+    dev.set_name(rtnl, &new_name);
+    dev.set_net(target, new_ifindex);
+    dev.in_dev().init(target, &new_name);
+    target.list_device(Arc::clone(dev));
+    target.fib.rules.attach(dev);
+    let _ = crate::net::sysfs::netdev_rename_kobject(dev, &new_name, target.id);
+    rtnetlink::notify_link(target, dev, NlInfo::default());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

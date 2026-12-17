@@ -22,7 +22,8 @@ pub fn driver_probe_device(drv: &'static Driver, dev: &Arc<Device>) -> Result<()
     if dev.driver().is_some() {
         return Err(KernelError::Busy);
     }
-    let name = dev.name().as_bytes();
+    let name = dev.name();
+    let name = name.as_bytes();
     drv.dir().create_link(name, dev.kobj())?;
     if let Err(e) = dev.kobj().create_link(b"driver", drv.dir()) {
         drv.dir().remove_child(name);

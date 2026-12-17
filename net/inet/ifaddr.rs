@@ -562,7 +562,7 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
         devconf_setall(dev);
     }
     if dev.is_loopback() && !dev.in_dev().has_addrs() {
-        let mut ifa = InIfaddr::new(Ipv4Addr::new(127, 0, 0, 1), 8, dev.name());
+        let mut ifa = InIfaddr::new(Ipv4Addr::new(127, 0, 0, 1), 8, &dev.name());
         ifa.scope = RT_SCOPE_HOST;
         let _ = inet_insert_ifa(rtnl, net, dev, ifa, NlInfo::default(), None);
     }
@@ -597,7 +597,7 @@ pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice
 pub fn inetdev_changename(_rtnl: &RtnlGuard, dev: &NetDevice) {
     let i = dev.in_dev();
     i.sysctl_unregister();
-    i.sysctl_register(dev.name());
+    i.sysctl_register(&dev.name());
 }
 
 /// Type of `addr` in the namespace (Linux inet_addr_type)

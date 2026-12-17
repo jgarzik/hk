@@ -263,7 +263,7 @@ fn resolve_dev(sk: &NlSock, rh: &ReqHdr<'_>) -> Result<Arc<NetDevice>, KernelErr
     if let Some(idx) = rh.dev_index {
         let dev = net.dev_get_by_index(idx).ok_or(KernelError::NoDevice)?;
         if let Some(name) = rh.dev_name
-            && dev.name() != name
+            && !dev.name_eq(name)
         {
             return Err(KernelError::NoDevice);
         }
@@ -278,7 +278,7 @@ fn resolve_dev(sk: &NlSock, rh: &ReqHdr<'_>) -> Result<Arc<NetDevice>, KernelErr
 fn put_reply_hdr(m: &mut Msg, attr_id: u16, dev: &NetDevice) {
     let n = m.nest_start(attr_id | NLA_F_NESTED);
     m.u32(ETHTOOL_A_HEADER_DEV_INDEX, dev.ifindex());
-    m.str(ETHTOOL_A_HEADER_DEV_NAME, dev.name());
+    m.str(ETHTOOL_A_HEADER_DEV_NAME, &dev.name());
     let _ = m.nest_end(n);
 }
 
