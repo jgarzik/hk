@@ -69,11 +69,25 @@ fn shrink_folio_list_opts(pages: Vec<u64>, ignore_references: bool) -> usize {
     let io = may_io();
     let mut freed = 0;
     for phys in pages {
-        let is_anon = phys_to_page(phys).is_some_and(|p| p.is_anon());
+        let (is_anon, is_shmem) = phys_to_page(phys)
+            .map(|p| (p.is_anon(), p.is_swapbacked()))
+            .unwrap_or((false, false));
         if is_anon {
             match shrink_anon_page(phys, io, ignore_references) {
                 Fate::Freed => freed += 1,
                 Fate::Keep { active } => {
+                    let l = if active {
+                        Lru::ActiveAnon
+                    } else {
+                        Lru::InactiveAnon
+                    };
+                    lru::putback(phys, l, false);
+                }
+            }
+        } else if is_shmem {
+            match crate::mm::filemap::reclaim_shmem_page(phys, io, ignore_references) {
+                FileReclaim::Freed => freed += 1,
+                FileReclaim::Keep { active } => {
                     let l = if active {
                         Lru::ActiveAnon
                     } else {
@@ -214,8 +228,12 @@ fn shrink_active_list(active_list: Lru, nr: usize) {
     for phys in pages {
         let keep_active = match active_list {
             Lru::ActiveAnon => {
-                let (refs, locked) = crate::mm::rmap::folio_referenced_anon(phys);
-                locked || refs > 0
+                if phys_to_page(phys).is_some_and(|p| p.is_anon()) {
+                    let (refs, locked) = crate::mm::rmap::folio_referenced_anon(phys);
+                    locked || refs > 0
+                } else {
+                    crate::mm::filemap::active_file_referenced(phys)
+                }
             }
             Lru::ActiveFile => crate::mm::filemap::active_file_referenced(phys),
             _ => false,

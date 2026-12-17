@@ -194,6 +194,11 @@ impl ShmemSb {
         self.acct.clone()
     }
 
+    /// True if mounted with `noswap` (pages stay unevictable in RAM)
+    pub fn is_noswap(&self) -> bool {
+        self.acct.stat.lock().noswap
+    }
+
     /// Where its xattrs are counted (None: no inode limit, so not
     /// counted; Linux shmem_xattr_handler_set)
     pub fn xattr_pool(&self) -> Option<Arc<Acct>> {

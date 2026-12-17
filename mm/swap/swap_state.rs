@@ -234,6 +234,7 @@ fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
 pub fn try_to_unuse(si: &Arc<SwapInfo>) -> Result<(), KernelError> {
     for _ in 0..16 {
         unuse_mms(si.swap_type)?;
+        crate::mm::filemap::unuse_shmem(si.swap_type)?;
         drop_cache(si);
         if si.inuse.load(Ordering::Acquire) == 0 {
             return Ok(());

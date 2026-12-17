@@ -78,8 +78,13 @@ fn page(pfn: u64) -> &'static Page {
     pfn_to_page(pfn)
 }
 
+#[inline]
+fn is_anon_lru(pg: &Page) -> bool {
+    pg.is_anon() || pg.is_swapbacked()
+}
+
 fn list_of(pg: &Page) -> Lru {
-    match (pg.is_anon(), pg.is_active()) {
+    match (is_anon_lru(pg), pg.is_active()) {
         (true, true) => Lru::ActiveAnon,
         (true, false) => Lru::InactiveAnon,
         (false, true) => Lru::ActiveFile,
@@ -186,7 +191,7 @@ fn add_all(pfns: &[u64]) {
             // Never freed meanwhile (the batch holds a reference); one
             // already on a list (added twice) stays where it is
             if !pg.is_on_lru() {
-                let l = if pg.is_anon() {
+                let l = if is_anon_lru(pg) {
                     Lru::InactiveAnon
                 } else {
                     Lru::InactiveFile
@@ -247,7 +252,7 @@ pub fn mark_page_accessed(phys: u64) {
     if !pg.is_active() {
         if pg.test_clear_referenced() {
             if isolate(phys) {
-                let target = if pg.is_anon() {
+                let target = if is_anon_lru(pg) {
                     Lru::ActiveAnon
                 } else {
                     Lru::ActiveFile
@@ -355,7 +360,7 @@ pub fn deactivate(phys: u64) {
         return;
     };
     if isolate(phys) {
-        let target = if pg.is_anon() {
+        let target = if is_anon_lru(pg) {
             Lru::InactiveAnon
         } else {
             Lru::InactiveFile

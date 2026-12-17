@@ -227,6 +227,7 @@ pub fn try_to_unmap_file(m: &crate::mm::filemap::AddressSpace, index: u64, phys:
         return false;
     };
     let mut dirtied = false;
+    let mut ok = true;
     for (avc, tables) in chain.entries() {
         let Some(addr) = avc.address(index) else {
             continue;
@@ -237,6 +238,7 @@ pub fn try_to_unmap_file(m: &crate::mm::filemap::AddressSpace, index: u64, phys:
         let Some(ptep) = tables.pte(addr) else {
             continue;
         };
+        let mut decref = false;
         let t = ptep.lock();
         let p = t.entry(addr);
         let mut cur = p.load(Ordering::Acquire);
@@ -245,11 +247,8 @@ pub fn try_to_unmap_file(m: &crate::mm::filemap::AddressSpace, index: u64, phys:
                 break;
             }
             if avc.locked || crate::mm::gup::maybe_dma_pinned(phys) {
-                drop(t);
-                if dirtied {
-                    crate::mm::filemap::dirty_page(m, phys);
-                }
-                return false;
+                ok = false;
+                break;
             }
             match p.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(old) => {
@@ -257,18 +256,25 @@ pub fn try_to_unmap_file(m: &crate::mm::filemap::AddressSpace, index: u64, phys:
                         dirtied = true;
                     }
                     crate::mm::tlb::flush_tlb_page(&mm, addr);
-                    crate::FRAME_ALLOCATOR.decref(phys);
+                    decref = true;
                     break;
                 }
                 Err(now) => cur = now,
             }
+        }
+        drop(t);
+        if decref {
+            crate::FRAME_ALLOCATOR.decref(phys);
+        }
+        if !ok {
+            break;
         }
     }
     drop(chain);
     if dirtied {
         crate::mm::filemap::dirty_page(m, phys);
     }
-    true
+    ok
 }
 
 /// Swap the entry `p` (last seen as `pte`) from mapping `phys` to the

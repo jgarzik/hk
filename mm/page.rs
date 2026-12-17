@@ -82,6 +82,11 @@ pub const PG_PRIVATE: u32 = 1 << 15;
 /// Page was recently accessed (Linux PG_referenced, second-chance LRU aging)
 pub const PG_REFERENCED: u32 = 1 << 16;
 
+/// Page is backed by swap (anonymous or tmpfs/shmem; Linux PG_swapbacked).
+/// Places the page on the anonymous LRU (`InactiveAnon`/`ActiveAnon`) even
+/// when its `mapping` points to a shmem `AddressSpace` rather than `AnonVma`.
+pub const PG_SWAPBACKED: u32 = 1 << 17;
+
 /// Page frame size
 pub const PAGE_SHIFT: u32 = 12;
 
@@ -217,6 +222,12 @@ impl Page {
     #[inline]
     pub fn is_dirty(&self) -> bool {
         self.has(PG_DIRTY)
+    }
+
+    /// Check if page is swap-backed (anon or shmem/tmpfs)
+    #[inline]
+    pub fn is_swapbacked(&self) -> bool {
+        self.has(PG_SWAPBACKED)
     }
 
     /// Check if page is in swap cache

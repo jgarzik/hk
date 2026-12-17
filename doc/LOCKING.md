@@ -2449,6 +2449,21 @@ pub struct Zone {
     erase under `i_pages.lock()`. `s_umount` and the `InodeRef` are
     always dropped AFTER releasing the page lock so a final `iput`
     never nests under a page lock.
+  - Shmem/tmpfs page (`filemap::reclaim_shmem_page`, `PG_SWAPBACKED` on
+    `InactiveAnon`/`ActiveAnon` for `AS_SHMEM` mappings; `noswap` tmpfs
+    keeps `AS_UNEVICTABLE`): page lock by trylock -> `host_igrab` ->
+    `folio_referenced_file` / `try_to_unmap_file` (`i_mmap` read -> PTE
+    lock, clearing PTEs to 0) -> `get_swap_page` + `swap_write_page`
+    (only page lock held during I/O) -> `swap_duplicate` -> refcount
+    freeze (`2 -> 0`) + replace `i_pages[index]` with `xa_mk_swap(e)`
+    under `i_pages.lock()` -> `swapcache_clear(e)` outside `i_pages` ->
+    drop `InodeRef` after unlocking. Swap-in (`shmem_swapin`) installs a
+    locked `!PG_UPTODATE` page into `i_pages` under `i_pages.lock()`
+    (under `invalidate_lock` read on read/fault/unuse), performs
+    `swap_read_page` under the page lock, marks uptodate, and calls
+    `swap_free(e)`. `swapoff` (`filemap::unuse_shmem`) iterates
+    superblocks (`s_umount` read) and `s_inodes` to swap back entries
+    belonging to the deactivated swap device.
   - Neither path ever takes an `mmap_lock` (callers may hold one for
     reading: `MADV_PAGEOUT`, a fault's direct reclaim), and neither
     holds any spinlock across I/O or a sleeping lock.

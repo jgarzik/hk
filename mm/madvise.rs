@@ -226,7 +226,13 @@ fn lru_ok(vma: &Vma) -> Result<(), KernelError> {
 /// writes sleep), one table's worth at a time like Linux's per-PMD
 /// reclaim_pages. Without swap, PAGEOUT leaves anonymous memory alone.
 fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64, pageout: bool) {
-    if vma.anon_vma.is_none() || (pageout && super::swap::swapfile::swap_totals().0 == 0) {
+    let is_shmem = vma.file.as_ref().is_some_and(|f| {
+        f.get_inode()
+            .is_some_and(|i| i.i_mapping().has_flag(super::filemap::AS_SHMEM))
+    });
+    if (vma.anon_vma.is_none() && !is_shmem)
+        || (pageout && super::swap::swapfile::swap_totals().0 == 0)
+    {
         return;
     }
     super::swap::lru::lru_add_drain_all();
@@ -292,8 +298,8 @@ impl super::pagewalk::PteWalk for Cold<'_> {
     }
 }
 
-/// The anonymous page the entry `e` maps, if no other PTE maps it (Linux
-/// skips shared folios: folio_maybe_mapped_shared), PTE lock held
+/// The anonymous or shmem page the entry `e` maps, if no other PTE maps it
+/// (Linux skips shared folios: folio_maybe_mapped_shared), PTE lock held
 fn own_page(e: &AtomicU64) -> Option<u64> {
     use crate::arch::paging;
     let pte = e.load(Ordering::Acquire);
@@ -302,7 +308,10 @@ fn own_page(e: &AtomicU64) -> Option<u64> {
     }
     let phys = paging::pte_addr(pte);
     super::page::phys_to_page(phys)
-        .filter(|pg| pg.is_anon() && pg.mapcount() == 1)
+        .filter(|pg| {
+            (pg.is_anon() && pg.mapcount() == 1)
+                || (pg.is_swapbacked() && pg.refcount.load(Ordering::Relaxed) <= 2)
+        })
         .map(|_| phys)
 }
 

@@ -123,14 +123,17 @@ impl Aops for TmpfsAops {
 
 static TMPFS_AOPS: TmpfsAops = TmpfsAops;
 
-/// A new regular file's mapping: ramfs operations, never evicted (the
-/// cache is the only copy; Linux ramfs mapping_set_unevictable and
-/// tmpfs, which has no swap here)
-fn file_mapping(sb: &SuperBlock, inode: &Inode) {
-    inode.i_mapping().set_flags(filemap::AS_UNEVICTABLE);
+/// A new regular file's mapping: ramfs is always unevictable (`AS_UNEVICTABLE`),
+/// while tmpfs is swappable (`AS_SHMEM`) unless mounted with `noswap`.
+fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
     // tmpfs charges its pages (Linux shmem_inode_acct_blocks)
-    if let Some(a) = tmpfs::with(sb, |t| t.page_acct()) {
-        inode.i_mapping().set_aops(&TMPFS_AOPS, None);
+    if let Some((a, noswap)) = tmpfs::with(sb, |t| (t.page_acct(), t.is_noswap())) {
+        if noswap {
+            inode.i_mapping().set_flags(filemap::AS_UNEVICTABLE);
+        } else {
+            inode.i_mapping().set_flags(filemap::AS_SHMEM);
+        }
+        inode.i_mapping().set_aops(&TMPFS_AOPS, Some(inode));
         inode.i_mapping().set_acct(a);
         // Every tmpfs file starts sealed against sealing (Linux
         // shmem_get_inode); memfd_create may clear it
@@ -139,6 +142,7 @@ fn file_mapping(sb: &SuperBlock, inode: &Inode) {
             .seals
             .store(crate::mm::memfd::F_SEAL_SEAL, Ordering::Relaxed);
     } else {
+        inode.i_mapping().set_flags(filemap::AS_UNEVICTABLE);
         inode.i_mapping().set_aops(&RAMFS_AOPS, None);
     }
 }
