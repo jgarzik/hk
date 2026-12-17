@@ -347,6 +347,7 @@ fn user_abort(frame: &UserFrame, esr: u64, far: u64, fsc: u64, res: Result<(), V
     if res == Err(VmFault::Oom) {
         super::cpu::enable_interrupts();
         crate::mm::fault::pagefault_out_of_memory();
+        return;
     }
     let (sig, code) = match fsc {
         _ if res == Err(VmFault::Bus) => (SIGBUS, si_code::BUS_ADRERR),

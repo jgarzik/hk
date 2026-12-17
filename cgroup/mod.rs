@@ -343,6 +343,17 @@ impl Cgroup {
         }
     }
 
+    /// All thread-group IDs in this cgroup and its descendant cgroups
+    /// (used by memcg OOM victim selection). Takes `children` and `tasks`
+    /// locks sequentially (never nested).
+    pub fn subtree_tgids(&self) -> Vec<Pid> {
+        let mut out = self.task_tgids();
+        for child in self.children() {
+            out.extend(child.subtree_tgids());
+        }
+        out
+    }
+
     /// Check if cgroup is empty (no tasks, no children)
     pub fn is_empty(&self) -> bool {
         // The sleeping lock first, never under the spin one
@@ -640,6 +651,9 @@ pub fn cgroup_init() {
             && let Ok(css) = CgroupSubsysState::new(&root_cg, controller, 1, None)
         {
             css.set_private(private);
+            if controller == ControllerType::Memory {
+                memory::bind_cgroup(&css, &root_cg);
+            }
             root_cg.set_css(controller, css);
         }
     }
@@ -804,6 +818,9 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
             let css_id = root.alloc_cg_id(); // Reuse cg_id allocator for css_id
             let css = CgroupSubsysState::new(&new_cg, controller, css_id, parent_css.as_ref())?;
             css.set_private(private);
+            if controller == ControllerType::Memory {
+                memory::bind_cgroup(&css, &new_cg);
+            }
             new_cg.set_css(controller, css);
         }
     }

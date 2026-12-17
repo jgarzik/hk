@@ -66,6 +66,8 @@ pub(super) fn zap_leaf(leaf: Leaf) {
 /// flushed (paging-structure caches included) before anything is
 /// freed (Linux tlb_gather_mmu_fullmm).
 pub(super) fn exit_mmap(mm: &Mm) {
+    // Mark MMF_OOM_SKIP so concurrent OOM selection skips this dying mm
+    mm.set_oom_skip();
     // Out of their reverse-map chains first (Linux free_pgtables
     // unlinks each VMA): a walk holding a chain never meets the tables
     // freed below. The tables go with the mmap_lock held for writing
@@ -78,6 +80,7 @@ pub(super) fn exit_mmap(mm: &Mm) {
     let mut tlb = Gather::new_full(mm);
     tlb.free_tables(super::pgtable::detach_user(mm, &mut map));
     drop(tlb);
+    mm.clear_rss_counters();
     drop(map);
     // VMAs go last, outside any lock: they may hold the last reference
     // to a mapped file
@@ -115,6 +118,7 @@ impl PteWalk for Zap<'_, '_> {
         if addr == base && end == base + HUGE_PAGE_SIZE {
             if let Some(phys) = take_huge_pmd(mm, pmd) {
                 self.tlb.remove_huge(base, phys);
+                mm.add_rss(-((HUGE_PAGE_SIZE / PAGE_SIZE) as i64));
                 return Ok(true);
             }
             // Split (or zapped) under us: clear the 4KB entries
@@ -130,8 +134,10 @@ impl PteWalk for Zap<'_, '_> {
     fn pte(&mut self, e: &AtomicU64, addr: u64) -> Result<(), Self::Err> {
         let pte = e.swap(0, Ordering::AcqRel);
         if paging::pte_present(pte) {
+            self.tlb.mm().add_rss(-1);
             self.tlb.remove_page(addr, paging::pte_addr(pte));
         } else if SwapEntry::is_swap_pte(pte) {
+            self.tlb.mm().add_swap(-1);
             super::swap::swapfile::free_swap_and_cache(SwapEntry::from_pte(pte));
         }
         Ok(())
@@ -336,6 +342,7 @@ impl PteWalk for CopyRange<'_> {
             if self.cow && needs_cow_for_dma(se.load(Ordering::Acquire)) {
                 let new = self.spare.take().ok_or(CopyErr::Page(a))?;
                 copy_pinned(d.entry(a), se, new, a, self.vma);
+                self.dst_mm.add_rss(1);
                 continue;
             }
             // A swap entry makes the child one swapoff must visit
@@ -343,7 +350,7 @@ impl PteWalk for CopyRange<'_> {
             if SwapEntry::is_swap_pte(se.load(Ordering::Acquire)) {
                 super::prepare_for_swap_entries(self.dst_mm);
             }
-            self.wp |= copy_pte(d.entry(a), se, self.cow).map_err(|_| CopyErr::Oom)?;
+            self.wp |= copy_pte(self.dst_mm, d.entry(a), se, self.cow).map_err(|_| CopyErr::Oom)?;
         }
         Ok(())
     }
@@ -392,7 +399,7 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
 /// Copy the parent PTE `sp` into the child's `dp` (Linux
 /// copy_present_pte / copy_nonpresent_pte), both PTE locks held; true
 /// if the parent's entry was write-protected
-fn copy_pte(dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelResult<bool> {
+fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelResult<bool> {
     let mut pte = sp.load(Ordering::Acquire);
     if pte == 0 {
         return Ok(false);
@@ -406,6 +413,7 @@ fn copy_pte(dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelResult<bool> {
                 return Err(KernelError::OutOfMemory);
             }
             dp.store(pte, Ordering::Release);
+            dst_mm.add_swap(1);
         }
         return Ok(false);
     }
@@ -438,5 +446,6 @@ fn copy_pte(dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelResult<bool> {
         pg.inc_mapcount();
     }
     dp.store(child, Ordering::Release);
+    dst_mm.add_rss(1);
     Ok(child != pte && paging::pte_write(pte))
 }

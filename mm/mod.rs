@@ -12,7 +12,9 @@ extern crate alloc;
 use crate::util::kalloc::{arc_cyclic_nofail, box_nofail};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use crate::sync::spin::Mutex;
 use crate::sync::{RwSem, RwSemReadGuard, RwSemWriteGuard};
@@ -35,6 +37,7 @@ pub mod memory;
 pub mod mempolicy;
 pub mod mprotect;
 pub mod mremap;
+pub mod oom_kill;
 pub mod page;
 pub mod page_alloc;
 pub mod pagewalk;
@@ -929,6 +932,15 @@ pub struct Mm {
     /// Its place on `MMLIST` (Linux mm->mmlist) and that list's mark
     mmlist: crate::util::list::Link,
     mmlist_owner: crate::util::list::Owner,
+    /// Resident 4 KiB pages mapped in user page tables (Linux mm->rss_stat)
+    rss_pages: AtomicI64,
+    /// Swap PTEs in user page tables (Linux MM_SWAPENTS)
+    swap_ents: AtomicI64,
+    /// User page-table pages (Linux mm->pgtables_bytes / PAGE_SIZE)
+    pgtables: AtomicI64,
+    /// Skip this mm in OOM selection (Linux MMF_OOM_SKIP): set once killed
+    /// by the OOM killer or once `exit_mmap` begins tearing down its mappings
+    oom_skip: AtomicBool,
 }
 
 crate::owned_adapter!(pub MmlistLink, Mm, mmlist, mmlist_owner);
@@ -1047,6 +1059,69 @@ impl Mm {
     pub fn users(&self) -> usize {
         self.users.load(Ordering::Relaxed)
     }
+
+    /// Adjust mapped resident 4 KiB page count (lock-free, Linux add_mm_counter)
+    #[inline]
+    pub fn add_rss(&self, delta: i64) {
+        self.rss_pages.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Adjust swap PTE count (lock-free, Linux add_mm_counter(MM_SWAPENTS))
+    #[inline]
+    pub fn add_swap(&self, delta: i64) {
+        self.swap_ents.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Adjust user page-table page count
+    #[inline]
+    pub fn add_pgtables(&self, delta: i64) {
+        self.pgtables.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Resident 4 KiB pages (clamped >= 0 against cross-CPU races)
+    #[inline]
+    pub fn rss_pages(&self) -> u64 {
+        self.rss_pages.load(Ordering::Relaxed).max(0) as u64
+    }
+
+    /// Swap PTE entries (clamped >= 0)
+    #[inline]
+    pub fn swap_ents(&self) -> u64 {
+        self.swap_ents.load(Ordering::Relaxed).max(0) as u64
+    }
+
+    /// User page-table pages (clamped >= 0)
+    #[inline]
+    pub fn pgtables(&self) -> u64 {
+        self.pgtables.load(Ordering::Relaxed).max(0) as u64
+    }
+
+    /// Total memory footprint in pages for OOM badness scoring
+    #[inline]
+    pub fn oom_points(&self) -> u64 {
+        self.rss_pages()
+            .saturating_add(self.swap_ents())
+            .saturating_add(self.pgtables())
+    }
+
+    /// Reset accounting when `exit_mmap` tears down all user tables
+    pub(crate) fn clear_rss_counters(&self) {
+        self.rss_pages.store(0, Ordering::Relaxed);
+        self.swap_ents.store(0, Ordering::Relaxed);
+        self.pgtables.store(0, Ordering::Relaxed);
+    }
+
+    /// True if `MMF_OOM_SKIP` is set (already OOM-killed or exiting)
+    #[inline]
+    pub fn oom_skip(&self) -> bool {
+        self.oom_skip.load(Ordering::Acquire)
+    }
+
+    /// Mark `MMF_OOM_SKIP` so OOM selection skips this address space
+    #[inline]
+    pub fn set_oom_skip(&self) {
+        self.oom_skip.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for Mm {
@@ -1079,6 +1154,10 @@ impl MmRef {
                 ioctx: crate::io::aio::IoctxTable::new(),
                 mmlist: crate::util::list::Link::new(),
                 mmlist_owner: crate::util::list::Owner::new(),
+                rss_pages: AtomicI64::new(0),
+                swap_ents: AtomicI64::new(0),
+                pgtables: AtomicI64::new(0),
+                oom_skip: AtomicBool::new(false),
             }
         }))
     }

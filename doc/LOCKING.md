@@ -2472,6 +2472,23 @@ pub struct Zone {
   below `Wmark::Low`; runs `balance_pgdat` with `PF_MEMALLOC` set to
   reclaim up to `Wmark::High` across `DEF_PRIORITY` (12..=0).
 
+#### OOM Killer and Memory Cgroup Charging (`mm/oom_kill.rs`, `cgroup/memory.rs`)
+
+- `OOM_LOCK` (`sync::Mutex<()>`, Linux `oom_lock`): serializes system-wide
+  and memcg OOM victim selection and killing. Victim scoring
+  (`oom_badness`) reads only lock-free atomic counters on `Mm`
+  (`rss_pages`, `swap_ents`, `pgtables`, `oom_skip`) and
+  `SignalStruct.oom_score_adj`, NEVER taking any task's `mmap_lock`.
+  Order: caller's `mmap_lock` (optional, e.g. from memcg charge in a
+  fault) -> `OOM_LOCK` -> `Cgroup.children` / `Cgroup.tasks` (dropped) ->
+  `TASKLIST.read()` (dropped) -> `send_group_sig_info`.
+- `MEMCG_TABLE` (`IrqRwLock<Vec<Option<Arc<MemoryState>>>>`): maps
+  non-root memory cgroup slot IDs (`Page.memcg_id`) to `Arc<MemoryState>`.
+  Write lock is taken only in `css_alloc` (process context). Read lock
+  is taken in `uncharge_page_tag()` from `page_alloc::release` outside
+  all allocator locks (IRQ-safe, lock-free atomic decrements only, never
+  drops an `Arc` or allocates).
+
 #### TLB Flushing (mm/tlb.rs; arch/{x86_64,aarch64}/tlb.rs)
 
 No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).

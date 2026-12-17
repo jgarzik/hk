@@ -456,6 +456,7 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
             enable();
             if err == VmFault::Oom {
                 crate::mm::fault::pagefault_out_of_memory();
+                return;
             }
             let (sig, code) = if bus {
                 (crate::signal::SIGBUS, si_code::BUS_ADRERR)

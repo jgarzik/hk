@@ -1696,6 +1696,12 @@ pub fn send_sig_info(t: &Task, sig: Signal, info: SendInfo) -> KernelResult<()> 
     send_task(t, sig, info, PidType::Pid, false)
 }
 
+/// Send `sig` with `info` to task `t`'s entire thread group (Linux
+/// do_send_sig_info with PIDTYPE_TGID, e.g. OOM killer SIGKILL)
+pub fn send_group_sig_info(t: &Task, sig: Signal, info: SendInfo) -> KernelResult<()> {
+    send_task(t, sig, info, PidType::Tgid, false)
+}
+
 /// Whom a signal is for (Linux enum pid_type, as a send uses it)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PidType {

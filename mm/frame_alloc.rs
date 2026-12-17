@@ -106,7 +106,7 @@ impl FrameAllocator {
         let p = self.ours(frame)?;
         let pg = self.zone.page(p);
         let head = pg.flags.load(Relaxed) & crate::mm::page::PG_HEAD != 0;
-        (head && pg.order.load(Relaxed) == HUGE_ORDER).then_some(p)
+        (head && u32::from(pg.order.load(Relaxed)) == HUGE_ORDER).then_some(p)
     }
 
     /// Allocate a frame with `gfp`

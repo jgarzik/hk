@@ -129,14 +129,16 @@ pub fn min_free_kbytes(managed: usize) -> usize {
 }
 
 /// The watermark an allocation must leave free, in pages (Linux
-/// gfp_to_alloc_flags + __zone_watermark_ok): user data stops at the low
-/// watermark, reclaim or not: until the OOM killer (P6) user data
-/// stops at low (then Linux's min), leaving low - min to the kernel,
-/// whose heap cannot fail gracefully. Kernel allocations stop at min,
-/// __GFP_HIGH ones at half
-/// of it, atomic (non-sleeping, __GFP_HIGH) ones a quarter lower still
-fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp) -> usize {
-    if gfp.user() {
+/// gfp_to_alloc_flags + __zone_watermark_ok):
+/// - Fastpath (`slowpath == false`): user data stops at `Wmark::Low` so
+///   `kswapd0` is woken early and keeps a cushion above `Min`.
+/// - Slowpath (`slowpath == true`, after waking `kswapd0` / direct reclaim):
+///   user data and `GFP_KERNEL` stop at `Wmark::Min` (exact Linux
+///   `ALLOC_WMARK_MIN`).
+/// - `__GFP_HIGH` stops at half of `Min`, atomic (`__GFP_HIGH` without
+///   `RECLAIM`) a quarter lower still.
+fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp, slowpath: bool) -> usize {
+    if gfp.user() && !slowpath {
         return wmark[Wmark::Low as usize].load(Ordering::Relaxed);
     }
     let mut min = wmark[Wmark::Min as usize].load(Ordering::Relaxed);
@@ -147,6 +149,19 @@ fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp) -> usize {
         }
     }
     min
+}
+
+/// True if the current task has `PF_MEMALLOC` (reclaim, `kswapd0`, or a dying
+/// OOM victim exiting), granting `ALLOC_NO_WATERMARKS` reserve access.
+fn memalloc_bypass() -> bool {
+    #[cfg(not(test))]
+    {
+        !in_interrupt()
+            && crate::task::percpu::can_sleep()
+            && crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
+    }
+    #[cfg(test)]
+    false
 }
 
 // ============================================================================
@@ -399,7 +414,7 @@ impl Zone {
         }
         fa.head[o] = pfn + 1;
         fa.nr[o] += 1;
-        pg.order.store(order, Ordering::Relaxed);
+        pg.order.store(order as u16, Ordering::Relaxed);
         pg.flags.store(PG_BUDDY, Ordering::Relaxed);
     }
 
@@ -436,7 +451,7 @@ impl Zone {
             }
             let b = self.page(buddy);
             if b.flags.load(Ordering::Relaxed) != PG_BUDDY
-                || b.order.load(Ordering::Relaxed) != order
+                || u32::from(b.order.load(Ordering::Relaxed)) != order
             {
                 break;
             }
@@ -581,7 +596,7 @@ impl Zone {
             return None;
         }
         let pfn = self
-            .try_alloc(order, gfp)
+            .try_alloc(order, gfp, false)
             .or_else(|| self.slowpath(order, gfp));
         // Wake kswapd0 in background whenever free pages drop to/below low
         // watermark (outside allocator locks, non-atomic context only).
@@ -608,18 +623,22 @@ impl Zone {
         }
         if !may_direct_reclaim() {
             // A drain already running elsewhere is making progress:
-            // retry once either way
+            // retry once either way (at Wmark::Min / PF_MEMALLOC bypass)
             self.drain_all();
-            return self.try_alloc(order, gfp);
+            return self.try_alloc(order, gfp, true);
+        }
+        // Try down to Wmark::Min once after waking kswapd0 (Linux
+        // __alloc_pages_slowpath tries ALLOC_WMARK_MIN before direct reclaim)
+        if let Some(p) = self.try_alloc(order, gfp, true) {
+            return Some(p);
         }
         // Linux order: reclaim, drain, retry; again only while a pass
         // frees at least the allocation's size (should_reclaim_retry),
-        // at most MAX_RECLAIM_RETRIES times. User data stays above low
-        // (`alloc_mark`): no OOM killer before P6
+        // at most MAX_RECLAIM_RETRIES times.
         for _ in 0..MAX_RECLAIM_RETRIES {
             let freed = direct_reclaim();
             self.drain_all();
-            if let Some(p) = self.try_alloc(order, gfp) {
+            if let Some(p) = self.try_alloc(order, gfp, true) {
                 return Some(p);
             }
             if freed < 1 << order {
@@ -631,8 +650,8 @@ impl Zone {
 
     /// One allocation attempt from the per-CPU and buddy lists (Linux
     /// get_page_from_freelist)
-    fn try_alloc(&self, order: u32, gfp: Gfp) -> Option<u64> {
-        if !self.watermark_ok(order, gfp) {
+    fn try_alloc(&self, order: u32, gfp: Gfp, slowpath: bool) -> Option<u64> {
+        if !self.watermark_ok_mode(order, gfp, slowpath) {
             return None;
         }
         loop {
@@ -658,7 +677,7 @@ impl Zone {
         let head = self.page(pfn);
         head.refcount.store(1, Ordering::Relaxed);
         if gfp.has(Gfp::COMP) && order > 0 {
-            head.order.store(order, Ordering::Relaxed);
+            head.order.store(order as u16, Ordering::Relaxed);
             head.flags.store(PG_HEAD, Ordering::Relaxed);
             for i in 1..1u64 << order {
                 let t = self.page(pfn + i);
@@ -713,10 +732,22 @@ impl Zone {
         if order == 0 && self.span().sections {
             crate::mm::swap::lru::page_freed(pfn);
         }
+        // Uncharge memcg before returning frames to the buddy/pcp lists
+        // (no allocator lock held; IRQ-safe lock-free atomic decrement).
+        let head_memcg = self.page(pfn).memcg_id.swap(0, Ordering::AcqRel);
+        if head_memcg != 0 {
+            crate::cgroup::memory::uncharge_page_tag(head_memcg, 1u64 << order);
+        }
         for i in 0..1u64 << order {
             let pg = self.page(pfn + i);
             pg.refcount.store(0, Ordering::Relaxed);
             pg.private.store(0, Ordering::Relaxed);
+            if i > 0 {
+                let tail_memcg = pg.memcg_id.swap(0, Ordering::AcqRel);
+                if tail_memcg != 0 {
+                    crate::cgroup::memory::uncharge_page_tag(tail_memcg, 1);
+                }
+            }
             put_mapping(pg.free_prepare());
         }
         if order == 0 {
@@ -731,7 +762,7 @@ impl Zone {
     fn order_of(&self, pfn: u64) -> u32 {
         let pg = self.page(pfn);
         if pg.flags.load(Ordering::Relaxed) & PG_HEAD != 0 {
-            pg.order.load(Ordering::Relaxed)
+            u32::from(pg.order.load(Ordering::Relaxed))
         } else {
             0
         }
@@ -834,13 +865,15 @@ impl Zone {
         if head.flags.load(Ordering::Relaxed) & PG_HEAD == 0 {
             return;
         }
-        let order = head.order.load(Ordering::Relaxed);
+        let order = u32::from(head.order.load(Ordering::Relaxed));
         let count = head.refcount.load(Ordering::Relaxed);
+        let head_memcg = head.memcg_id.load(Ordering::Relaxed);
         for i in 1..1u64 << order {
             let t = self.page(pfn + i);
             t.flags.store(0, Ordering::Relaxed);
             t.private.store(0, Ordering::Relaxed);
             t.refcount.store(count, Ordering::Relaxed);
+            t.memcg_id.store(head_memcg, Ordering::Relaxed);
         }
         head.clear_flag(PG_HEAD);
         head.order.store(0, Ordering::Relaxed);
@@ -954,11 +987,20 @@ impl Zone {
     /// at once; not counting them failed the next 30 allocations, each
     /// then reclaiming); other CPUs' lists are not counted, as in Linux
     pub fn watermark_ok(&self, order: u32, gfp: Gfp) -> bool {
+        self.watermark_ok_mode(order, gfp, false)
+    }
+
+    fn watermark_ok_mode(&self, order: u32, gfp: Gfp, slowpath: bool) -> bool {
         let local = self
             .pcp()
             .map_or(0, |(p, _)| p.count.load(Ordering::Relaxed));
         let free = (self.nr_free() + local) as isize - (1isize << order) + 1;
-        free > alloc_mark(&self.wmark, gfp) as isize
+        let mark = if slowpath && memalloc_bypass() {
+            0
+        } else {
+            alloc_mark(&self.wmark, gfp, slowpath)
+        };
+        free > mark as isize
     }
 
     /// Free memory is at or below a watermark
@@ -1233,7 +1275,8 @@ pub(crate) mod tests {
         assert!(t.z.alloc_pages(5, Gfp::KERNEL).is_some());
     }
 
-    /// User data stops at low, reclaiming or not; the kernel at min
+    /// User data stops at low on fastpath (waking kswapd0), min on slowpath;
+    /// kernel allocations stop at min
     #[test]
     fn user_marks() {
         let w = [
@@ -1241,9 +1284,10 @@ pub(crate) mod tests {
             AtomicUsize::new(20),
             AtomicUsize::new(30),
         ];
-        assert_eq!(alloc_mark(&w, Gfp::HIGHUSER_MOVABLE), 20);
-        assert_eq!(alloc_mark(&w, Gfp::HIGHUSER_MOVABLE), 20);
-        assert_eq!(alloc_mark(&w, Gfp::KERNEL), 10);
+        assert_eq!(alloc_mark(&w, Gfp::HIGHUSER_MOVABLE, false), 20);
+        assert_eq!(alloc_mark(&w, Gfp::HIGHUSER_MOVABLE, true), 10);
+        assert_eq!(alloc_mark(&w, Gfp::KERNEL, false), 10);
+        assert_eq!(alloc_mark(&w, Gfp::KERNEL, true), 10);
     }
 
     /// Pages a refill moved to this CPU's list still count toward its
@@ -1378,18 +1422,21 @@ pub(crate) mod tests {
             t.z.wmark(Wmark::High),
         );
         assert!(min > 0 && min < low && low < high);
-        // Drain to just above low: user allocations stop first
+        // Drain to just above low: non-reclaiming user allocations stop at low,
+        // reclaiming user & kernel allocations proceed down to min
         let mut held = Vec::new();
         while t.z.nr_free() > low + 1 {
             held.push(t.z.alloc_pages(0, Gfp::KERNEL).unwrap());
         }
-        let mut user = 0;
-        while t.z.alloc_pages(0, Gfp::HIGHUSER_MOVABLE).is_some() {
-            user += 1;
+        let mut user_nowait = 0;
+        let gfp_user_nowait = Gfp::NOWAIT.with(Gfp::HARDWALL);
+        while t.z.alloc_pages(0, gfp_user_nowait).is_some() {
+            user_nowait += 1;
         }
-        assert!(user < 64, "{user}");
+        assert!(user_nowait < 64, "{user_nowait}");
+        assert!(t.z.nr_free() >= low - 1);
         let mut kernel = 0;
-        while t.z.alloc_pages(0, Gfp::KERNEL).is_some() {
+        while t.z.alloc_pages(0, Gfp::HIGHUSER_MOVABLE).is_some() {
             kernel += 1;
         }
         assert!(t.z.nr_free() <= min + 1 && kernel > 0);

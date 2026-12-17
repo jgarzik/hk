@@ -203,7 +203,8 @@ fn settled(e: SwapEntry) -> bool {
 /// Read `e`, whose slot this task claimed (SWAP_HAS_CACHE), into a new
 /// locked swap-cache page
 fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
-    let Some(phys) = crate::mm::fault::alloc_user() else {
+    let Some(phys) = crate::mm::fault::alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon)
+    else {
         swapcache_clear(e);
         return Err(VmFault::Oom);
     };

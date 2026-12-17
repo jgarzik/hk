@@ -666,7 +666,12 @@ fn shmem_swapin(
     e: SwapEntry,
     keep_locked: bool,
 ) -> Result<Option<u64>, KernelError> {
-    let phys = crate::mm::fault::alloc_user().ok_or(KernelError::OutOfMemory)?;
+    let kind = if m.has_flag(AS_SHMEM) {
+        crate::cgroup::memory::ChargeKind::Shmem
+    } else {
+        crate::cgroup::memory::ChargeKind::File
+    };
+    let phys = crate::mm::fault::alloc_user_charged(kind).ok_or(KernelError::OutOfMemory)?;
     let pg = page(phys);
     pg.flags
         .fetch_or(PG_LOCKED | PG_SWAPBACKED, Ordering::Acquire);
@@ -838,7 +843,12 @@ pub fn grab(m: &AddressSpace, index: u64) -> Result<u64, KernelError> {
 /// (Linux filemap_alloc_folio + filemap_add_folio); None if one is
 /// there already (Linux EEXIST)
 fn add_new(m: &AddressSpace, index: u64) -> Result<Option<u64>, KernelError> {
-    let phys = crate::mm::fault::alloc_user().ok_or(KernelError::OutOfMemory)?;
+    let kind = if m.has_flag(AS_SHMEM) {
+        crate::cgroup::memory::ChargeKind::Shmem
+    } else {
+        crate::cgroup::memory::ChargeKind::File
+    };
+    let phys = crate::mm::fault::alloc_user_charged(kind).ok_or(KernelError::OutOfMemory)?;
     let pg = page(phys);
     pg.flags.fetch_or(PG_LOCKED, Ordering::Acquire);
     match add(m, phys, index) {

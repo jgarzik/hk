@@ -106,6 +106,8 @@ pub fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> bool {
             pg.clear_flag(crate::mm::page::PG_ANON_EXCL);
         }
         crate::mm::tlb::flush_tlb_page(mm, addr);
+        mm.add_rss(-1);
+        mm.add_swap(1);
         page_remove_rmap(phys);
         crate::FRAME_ALLOCATOR.decref(phys);
         true
@@ -256,6 +258,7 @@ pub fn try_to_unmap_file(m: &crate::mm::filemap::AddressSpace, index: u64, phys:
                         dirtied = true;
                     }
                     crate::mm::tlb::flush_tlb_page(&mm, addr);
+                    mm.add_rss(-1);
                     decref = true;
                     break;
                 }

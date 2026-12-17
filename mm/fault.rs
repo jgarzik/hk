@@ -154,12 +154,23 @@ pub fn insert_driver_pages(mm: &Mm, map: &MmStruct, vma: &super::Vma) -> Result<
     Ok(())
 }
 
-/// A frame for user data: below the low watermark it reclaims (swaps
-/// pages out) where the caller may sleep, else none (the kernel's
-/// allocations may go on to min; see `page_alloc::alloc_mark`)
+/// A frame for user data: below the low watermark it wakes kswapd0 and
+/// reclaims on the slowpath down to min (Linux GFP_HIGHUSER_MOVABLE)
 #[track_caller]
 pub(crate) fn alloc_user() -> Option<u64> {
     FRAME_ALLOCATOR.alloc_gfp(Gfp::HIGHUSER_MOVABLE)
+}
+
+/// Allocate a user page and charge it to the current task's memory cgroup
+/// (`memory.max` enforcement). Frees the frame and returns `None` on OOM.
+#[track_caller]
+pub(crate) fn alloc_user_charged(kind: crate::cgroup::memory::ChargeKind) -> Option<u64> {
+    let phys = alloc_user()?;
+    if crate::cgroup::memory::try_charge_current(phys, 1, kind).is_err() {
+        FRAME_ALLOCATOR.free(phys);
+        return None;
+    }
+    Some(phys)
 }
 
 /// Replace the present entry `old` for `addr` in the locked table `t`
@@ -352,6 +363,16 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     let Some(frame) = FRAME_ALLOCATOR.alloc_huge() else {
         return false;
     };
+    if crate::cgroup::memory::try_charge_current(
+        frame,
+        HUGE_PAGE_SIZE / PAGE_SIZE,
+        crate::cgroup::memory::ChargeKind::Anon,
+    )
+    .is_err()
+    {
+        FRAME_ALLOCATOR.free_huge(frame);
+        return false;
+    }
     // The table its split will need, kept with it (Linux
     // pte_alloc_one + pgtable_trans_huge_deposit)
     let Some(pt) = FRAME_ALLOCATOR.alloc() else {
@@ -383,6 +404,7 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     };
     super::huge_page::deposit(&pmd, &l, pt);
     add_anon(frame, area, base);
+    mm.add_rss((HUGE_PAGE_SIZE / PAGE_SIZE) as i64);
     increment_min_flt();
     true
 }
@@ -408,7 +430,7 @@ fn fault_page(addr: u64, area: &Area, access: Access) -> Result<(u64, bool, bool
     {
         return r;
     }
-    let frame = alloc_user().ok_or(VmFault::Oom)?;
+    let frame = alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon).ok_or(VmFault::Oom)?;
     // SAFETY: a fresh frame, ours alone
     let buf = unsafe { super::page::frame_bytes(frame) };
     buf.fill(0);
@@ -475,7 +497,7 @@ fn file_page(
     if access != Access::Write {
         return Some(Ok((page, true, true)));
     }
-    let copy = alloc_user();
+    let copy = alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon);
     if let Some(new) = copy {
         // The cache page is locked and referenced, the new one ours
         // SAFETY: the new frame is ours; the cache page is locked
@@ -523,6 +545,7 @@ fn do_fault(
     }
     flush_tlb_page(mm, addr);
     drop(l);
+    mm.add_rss(1);
     increment_min_flt();
     Ok(())
 }
@@ -605,6 +628,8 @@ fn map_swap_page(
         super::rmap::page_add_anon_rmap(page, av, area.index(addr));
     }
     flush_tlb_page(mm, addr);
+    mm.add_rss(1);
+    mm.add_swap(-1);
     increment_maj_flt();
     Ok(())
 }
@@ -663,7 +688,12 @@ fn do_wp_page(mm: &Mm, ptep: Pte<'_>, pte: u64, addr: u64, area: &Area) -> Resul
             // A copy needs a page: allocated without the PTE lock, then
             // the entry is checked again (Linux do_wp_page unlocks, and
             // wp_page_copy allocates before taking it again)
-            Err(VmFault::Retry) => spare = Some(alloc_user().ok_or(VmFault::Oom)?),
+            Err(VmFault::Retry) => {
+                spare = Some(
+                    alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon)
+                        .ok_or(VmFault::Oom)?,
+                )
+            }
             r => {
                 if let Some(p) = spare {
                     FRAME_ALLOCATOR.free(p);
@@ -765,28 +795,37 @@ fn drain_for_reuse(phys: u64) {
     }
 }
 
-/// A user-mode fault found no memory (Linux pagefault_out_of_memory).
-/// hk has no OOM killer to choose a victim: the faulting process is the
-/// one killed, as the OOM killer would kill it (SIGKILL to every
-/// thread, logged like oom_kill_process), so the fault is never retried
-/// in a loop and the kernel keeps its reserve. Interrupts enabled.
-pub fn pagefault_out_of_memory() -> ! {
+/// A user-mode fault found no memory (Linux `pagefault_out_of_memory`).
+///
+/// If a fatal signal is already pending (e.g., memcg OOM killed current),
+/// simply return so the arch return-to-user path delivers `SIGKILL`.
+/// Otherwise invoke the system OOM killer (`mm::oom_kill::out_of_memory`):
+/// - If another victim was killed (or is exiting), return so the faulting
+///   instruction retries once memory is freed.
+/// - If no killable victim exists (e.g. every task has `oom_score_adj == -1000`),
+///   fall back to terminating `current` with `SIGKILL` to prevent a livelock.
+pub fn pagefault_out_of_memory() {
+    use crate::mm::oom_kill::{OomResult, OomScope, out_of_memory};
     use crate::signal::SIGKILL;
 
-    let me = crate::task::percpu::current();
-    let (pid, name) = (me.pid, me.comm());
-    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    let exe = crate::task::percpu::current()
-        .mm()
-        .and_then(|mm| mm.mmap_read().exe())
-        .map(|p| p.dentry.name());
-    let comm: &[u8] = match &name[..len] {
-        n if !n.is_empty() => n,
-        _ => exe.as_deref().unwrap_or(b"?"),
-    };
-    let comm = crate::fs::name::Escaped(comm);
-    crate::printkln!("Out of memory: Killed process {} ({})", pid, comm);
-    crate::signal::do_group_exit(i32::from(SIGKILL))
+    if crate::signal::fatal_signal_pending() {
+        return;
+    }
+    match out_of_memory(OomScope::System) {
+        OomResult::Killed | OomResult::InProgress => {}
+        OomResult::NoVictim => {
+            let me = crate::task::percpu::current();
+            let (pid, name) = (me.pid, me.comm());
+            let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            let comm = crate::fs::name::Escaped(&name[..len]);
+            crate::printkln!(
+                "Out of memory: Killed process {} ({}) (no other killable victim)",
+                pid,
+                comm
+            );
+            crate::signal::do_group_exit(i32::from(SIGKILL));
+        }
+    }
 }
 
 /// Before a write into another process's private page by the kernel

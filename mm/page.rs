@@ -14,7 +14,7 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::mm::anon_vma::AnonVma;
 use crate::sync::rcu::RcuHead;
@@ -99,8 +99,11 @@ pub const PAGE_SHIFT: u32 = 12;
 pub struct Page {
     /// Page flags (atomic for lock-free flag checks)
     pub flags: AtomicU32,
-    /// Buddy block or compound page order
-    pub order: AtomicU32,
+    /// Buddy block or compound page order (0..=MAX_ORDER)
+    pub order: AtomicU16,
+    /// Owning memcg charge tag: bits 0..14 = memcg slot id (0 = uncharged),
+    /// bits 14..16 = ChargeKind (Anon/File/Shmem/Kernel)
+    pub memcg_id: AtomicU16,
     /// References (Linux _refcount): 0 = free
     pub refcount: AtomicU32,
     /// Page table entries mapping an anonymous page (Linux _mapcount)
@@ -148,7 +151,8 @@ impl Page {
     pub const fn new() -> Self {
         Self {
             flags: AtomicU32::new(PG_RESERVED),
-            order: AtomicU32::new(0),
+            order: AtomicU16::new(0),
+            memcg_id: AtomicU16::new(0),
             refcount: AtomicU32::new(0),
             mapcount: AtomicU32::new(0),
             mapping: AtomicU64::new(0),

@@ -1453,6 +1453,12 @@ fn ns_file(pid: ProcPid, ns_type: NamespaceType) -> Result<crate::fs::Path, Kern
     crate::fs::pseudo::nsfs::ns_get_path(task_ns(&pid, ns_type)?)
 }
 
+/// Generate `/proc/<pid>/oom_score` (`0..=1000`, Linux `proc_oom_score`)
+fn gen_oom_score(t: &TaskRef) -> Vec<u8> {
+    let score = crate::mm::oom_kill::proc_oom_score(t);
+    alloc::format!("{score}\n").into_bytes()
+}
+
 /// Generate content for /proc/<pid>/cgroup
 ///
 /// Returns the cgroup membership for the process.
@@ -1637,6 +1643,7 @@ const PID_FILES: &[(&str, u64, u16, PidGen)] = &[
     ("environ", 108, 0o400, PidGen::Mm(array::gen_environ)),
     ("mounts", 109, 0o444, PidGen::Mnt(mounts::show_mounts)),
     ("mountinfo", 110, 0o444, PidGen::Mnt(mounts::show_mountinfo)),
+    ("oom_score", 111, 0o444, PidGen::Pub(gen_oom_score)),
 ];
 
 /// How a /proc file polls (Linux: which fops it has)
