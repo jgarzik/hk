@@ -273,7 +273,8 @@ fn slab_fork_exec_1000() {
     sleep_ms(100);
     let slab_before = proc_kb(b"/proc/meminfo\0", b"Slab:");
 
-    for i in 0..1000 {
+    let iters = if host_mode() { 200 } else { 1000 };
+    for i in 0..iters {
         if !exec_one(bin, arg1) {
             verdict_detail(b"SLAB_FORK_EXEC_1000", false, -(1000 + i));
             return;

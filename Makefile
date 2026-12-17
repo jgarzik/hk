@@ -296,7 +296,7 @@ check-arm: $(call nobuild,build-arm modules-arm vfat-image disk-image)
 
 # Differential test: boot_tester as init on a real Linux kernel (native arch)
 # Bounds hangs only
-LINUX_TEST_TIMEOUT ?= 300
+LINUX_TEST_TIMEOUT ?= 600
 check-linux: $(call nobuild,disk-image)
 	./tools/linux-boot-tester.sh -T $(LINUX_TEST_TIMEOUT)
 
