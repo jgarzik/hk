@@ -24,7 +24,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::FRAME_ALLOCATOR;
-use crate::mm::page::{PG_ACTIVE, PG_LRU, Page, pfn_to_page, phys_to_page};
+use crate::mm::page::{PG_ACTIVE, PG_LRU, PG_LRU_ANON, Page, pfn_to_page, phys_to_page};
 use crate::sync::IrqSpinlock;
 
 /// The four reclaimable LRU lists (Linux enum lru_list)
@@ -84,7 +84,10 @@ fn is_anon_lru(pg: &Page) -> bool {
 }
 
 fn list_of(pg: &Page) -> Lru {
-    match (is_anon_lru(pg), pg.is_active()) {
+    match (
+        pg.flags.load(Ordering::Relaxed) & PG_LRU_ANON != 0,
+        pg.is_active(),
+    ) {
         (true, true) => Lru::ActiveAnon,
         (true, false) => Lru::InactiveAnon,
         (false, true) => Lru::ActiveFile,
@@ -116,6 +119,11 @@ impl Lruvec {
             ls.head[i] = pfn + 1;
         }
         pg.set_flag(PG_LRU);
+        if l.is_anon() {
+            pg.set_flag(PG_LRU_ANON);
+        } else {
+            pg.clear_flag(PG_LRU_ANON);
+        }
         if l.is_active() {
             pg.set_flag(PG_ACTIVE);
         } else {
@@ -142,7 +150,7 @@ impl Lruvec {
         }
         pg.next.store(0, Ordering::Relaxed);
         pg.prev.store(0, Ordering::Relaxed);
-        pg.clear_flag(PG_LRU | PG_ACTIVE);
+        pg.clear_flag(PG_LRU | PG_ACTIVE | PG_LRU_ANON);
         self.nr[i].fetch_sub(1, Ordering::Relaxed);
     }
 

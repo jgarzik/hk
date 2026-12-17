@@ -140,9 +140,16 @@ fn shrink_anon_page(phys: u64, io: bool, ignore_references: bool) -> Fate {
     }
     if !ignore_references {
         let (refs, vm_locked) = crate::mm::rmap::folio_referenced_anon(phys);
-        if vm_locked || refs > 0 {
-            unlock_page(phys);
-            return Fate::Keep { active: true };
+        match crate::mm::rmap::check_references(pg, refs, vm_locked) {
+            crate::mm::rmap::FolioRef::Activate => {
+                unlock_page(phys);
+                return Fate::Keep { active: true };
+            }
+            crate::mm::rmap::FolioRef::Keep => {
+                unlock_page(phys);
+                return Fate::Keep { active: false };
+            }
+            crate::mm::rmap::FolioRef::Reclaim => {}
         }
     }
     let fate = pageout(phys, io);
@@ -228,9 +235,11 @@ fn shrink_active_list(active_list: Lru, nr: usize) {
     for phys in pages {
         let keep_active = match active_list {
             Lru::ActiveAnon => {
-                if phys_to_page(phys).is_some_and(|p| p.is_anon()) {
+                if let Some(pg) = phys_to_page(phys)
+                    && pg.is_anon()
+                {
                     let (refs, locked) = crate::mm::rmap::folio_referenced_anon(phys);
-                    locked || refs > 0
+                    locked || refs > 0 || pg.test_clear_referenced()
                 } else {
                     crate::mm::filemap::active_file_referenced(phys)
                 }
@@ -257,7 +266,9 @@ fn shrink_inactive_list(inactive_list: Lru, nr: usize) -> usize {
         Lru::InactiveFile => Lru::ActiveFile,
         _ => return 0,
     };
-    if lru::LRUVEC.len(inactive_list) < nr && lru::LRUVEC.len(active_list) > 0 {
+    let inactive_len = lru::LRUVEC.len(inactive_list);
+    let active_len = lru::LRUVEC.len(active_list);
+    if active_len > 0 && (inactive_len < nr || inactive_len * 2 < active_len) {
         shrink_active_list(active_list, nr);
     }
     let mut pages = Vec::new();
@@ -297,6 +308,11 @@ fn scan_targets(priority: usize, can_swap: bool) -> (usize, usize) {
     }
     if file_len == 0 {
         return (0, scale(anon_len));
+    }
+    // Emergency full scan at priority 0: never let swappiness throttle
+    // anon scanning below a full pass of the list before OOM.
+    if priority == 0 {
+        return (scale(file_len), scale(anon_len));
     }
     if swappiness == 0 && priority > 2 {
         return (scale(file_len), 0);
@@ -357,6 +373,12 @@ pub fn try_to_free_pages(nr: usize) -> usize {
         if total_freed >= nr {
             break;
         }
+    }
+    // If all inactive pages had fresh initial-fault accessed bits cleared on
+    // the first pass (second-chance rotation), run one more priority-0 pass
+    // to reclaim the newly aged pages before giving up to OOM.
+    if total_freed == 0 {
+        total_freed += shrink_at_priority(0, nr, io);
     }
     // Fallback: if priority reclaim freed nothing, drop any remaining clean
     // unmapped file-cache pages not yet drained from per-CPU batches.

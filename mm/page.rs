@@ -87,6 +87,11 @@ pub const PG_REFERENCED: u32 = 1 << 16;
 /// when its `mapping` points to a shmem `AddressSpace` rather than `AnonVma`.
 pub const PG_SWAPBACKED: u32 = 1 << 17;
 
+/// Internal LRU-membership tag: set/cleared ONLY under `LRUVEC.lock` by
+/// `Lruvec::add`/`del` so `del` always unlinks from the exact list `add`
+/// linked the page onto, regardless of any subsequent flag changes.
+pub const PG_LRU_ANON: u32 = 1 << 18;
+
 /// Page frame size
 pub const PAGE_SHIFT: u32 = 12;
 

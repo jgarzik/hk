@@ -650,7 +650,10 @@ impl SlabPages for KernelPages {
 
     fn page(&self, base: usize) -> &Page {
         let pa = crate::arch::virt_to_phys(base as u64);
-        crate::mm::page::phys_to_page(pa).expect("slab: no struct page")
+        match crate::mm::page::phys_to_page(pa) {
+            Some(pg) => pg,
+            None => panic!("slab: no struct page (base={base:#x}, pa={pa:#x})"),
+        }
     }
 
     fn base(&self, pg: &Page) -> usize {

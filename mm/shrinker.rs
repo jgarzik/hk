@@ -15,7 +15,7 @@
 //! `scan_objects()`, so callbacks may sleep and take subsystem locks
 //! freely. Per-shrinker `nr_deferred` is updated lock-free via atomics.
 
-use alloc::vec::Vec;
+use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use crate::sync::spin::RwLock;
@@ -75,29 +75,52 @@ struct Entry {
     nr_deferred: AtomicI64,
 }
 
-/// Global shrinker registry (Linux `shrinker_list`)
-static SHRINKERS: RwLock<Vec<&'static Entry>> = RwLock::new(Vec::new());
+/// Maximum number of globally registered shrinkers
+const MAX_SHRINKERS: usize = 32;
+
+/// Global shrinker registry (Linux `shrinker_list`), fixed-capacity so
+/// registration never allocates under the spin lock.
+static SHRINKERS: RwLock<([Option<&'static Entry>; MAX_SHRINKERS], usize)> =
+    RwLock::new(([None; MAX_SHRINKERS], 0));
 
 /// Register a shrinker globally (Linux `register_shrinker`).
 /// Idempotent by pointer equality so repeated calls or tests never duplicate.
 pub fn register_shrinker(shrinker: &'static dyn Shrinker) {
-    let mut list = SHRINKERS.write();
     let target = core::ptr::from_ref::<dyn Shrinker>(shrinker).cast::<()>();
-    if list.iter().any(|e| {
+    {
+        let (list, len) = &*SHRINKERS.read();
+        if list[..*len].iter().flatten().any(|e| {
+            core::ptr::eq(
+                core::ptr::from_ref::<dyn Shrinker>(e.shrinker).cast::<()>(),
+                target,
+            )
+        }) {
+            return;
+        }
+    }
+    // Allocate outside the spin lock so `might_alloc` never fires in atomic context
+    let Ok(boxed) = crate::util::kalloc::try_box(Entry {
+        shrinker,
+        nr_deferred: AtomicI64::new(0),
+    }) else {
+        return;
+    };
+    let mut guard = SHRINKERS.write();
+    let (list, len) = &mut *guard;
+    if list[..*len].iter().flatten().any(|e| {
         core::ptr::eq(
             core::ptr::from_ref::<dyn Shrinker>(e.shrinker).cast::<()>(),
             target,
         )
-    }) {
+    }) || *len >= MAX_SHRINKERS
+    {
+        drop(guard);
+        drop(boxed);
         return;
     }
-    if let Ok(boxed) = crate::util::kalloc::try_box(Entry {
-        shrinker,
-        nr_deferred: AtomicI64::new(0),
-    }) {
-        let entry: &'static Entry = alloc::boxed::Box::leak(boxed);
-        list.push(entry);
-    }
+    let entry: &'static Entry = Box::leak(boxed);
+    list[*len] = Some(entry);
+    *len += 1;
 }
 
 /// Register the built-in kernel shrinkers (called once during boot).
@@ -184,14 +207,9 @@ fn do_shrink_slab(entry: &Entry, priority: usize, may_io: bool) -> usize {
 /// aggressive; Linux `shrink_slab`). Returns total objects freed.
 pub fn shrink_slab(priority: usize, may_io: bool) -> usize {
     // Snapshot entries under read lock so callbacks never run with SHRINKERS held.
-    let mut snap: [Option<&'static Entry>; 32] = [None; 32];
-    let n = {
-        let list = SHRINKERS.read();
-        let n = list.len().min(snap.len());
-        for (dst, &src) in snap.iter_mut().zip(list.iter()).take(n) {
-            *dst = Some(src);
-        }
-        n
+    let (snap, n) = {
+        let guard = SHRINKERS.read();
+        (guard.0, guard.1)
     };
 
     let mut freed = 0usize;

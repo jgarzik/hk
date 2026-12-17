@@ -224,6 +224,12 @@ fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
         FRAME_ALLOCATOR.decref(phys);
         return Err(VmFault::Bus);
     }
+    // Mark swap-backed BEFORE adding to the LRU (Linux folio_set_swapbacked in
+    // __read_swap_cache_async): `PG_ANON` is not set until `map_swap_page` runs,
+    // so without `PG_SWAPBACKED` this page would land on `InactiveFile`.
+    if let Some(pg) = phys_to_page(phys) {
+        pg.set_flag(crate::mm::page::PG_SWAPBACKED);
+    }
     super::lru::lru_add(phys);
     Ok(phys)
 }

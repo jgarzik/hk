@@ -41,8 +41,9 @@ pub const MEMORY_MAX_UNLIMITED: u64 = u64::MAX;
 /// Page size in bytes
 const PAGE_BYTES: u64 = 4096;
 
-/// Maximum concurrent non-root memory cgroup slots (fits in low 14 bits of u16)
-const MAX_MEMCG_SLOTS: usize = 4096;
+/// Maximum concurrent non-root memory cgroup slots (fits in low 14 bits of u16;
+/// fixed-size table in BSS so `register_memcg_slot` never allocates under `IrqRwLock`)
+const MAX_MEMCG_SLOTS: usize = 512;
 const SLOT_MASK: u16 = 0x3FFF;
 const KIND_SHIFT: u32 = 14;
 
@@ -74,40 +75,37 @@ fn make_tag(kind: ChargeKind, slot_id: u16) -> u16 {
     ((kind as u16) << KIND_SHIFT) | (slot_id & SLOT_MASK)
 }
 
-/// Global lookup table from `slot_id` (1..) to `Arc<MemoryState>` so page free
-/// can uncharge in any context without holding a raw pointer or dropping an Arc.
-static MEMCG_TABLE: IrqRwLock<Vec<Option<Arc<MemoryState>>>> = IrqRwLock::new(Vec::new());
+/// Global lookup table from `slot_id` (1..MAX_MEMCG_SLOTS) to `Arc<MemoryState>`
+/// so page free can uncharge in any context without allocating or dropping an Arc.
+static MEMCG_TABLE: IrqRwLock<[Option<Arc<MemoryState>>; MAX_MEMCG_SLOTS]> =
+    IrqRwLock::new([const { None }; MAX_MEMCG_SLOTS]);
 
 fn register_memcg_slot(state: &Arc<MemoryState>) -> Result<u16, KernelError> {
-    let mut tbl = MEMCG_TABLE.write();
-    if tbl.is_empty() {
-        // Slot 0 is reserved for root / uncharged
-        tbl.try_reserve(16).map_err(|_| KernelError::OutOfMemory)?;
-        tbl.push(None);
-    }
-    // Reuse a free slot or a dead cgroup slot whose usage has drained to 0
-    for (idx, entry) in tbl.iter_mut().enumerate().skip(1) {
-        let reusable = match entry {
-            None => true,
-            Some(old) => {
-                old.dead.load(Ordering::Acquire) && old.current.load(Ordering::Acquire) <= 0
+    let mut replaced: Option<Arc<MemoryState>> = None;
+    let id = {
+        let mut tbl = MEMCG_TABLE.write();
+        // Slot 0 is reserved for root / uncharged; reuse any empty or drained dead slot.
+        let mut chosen = None;
+        for (idx, entry) in tbl.iter_mut().enumerate().skip(1) {
+            let reusable = match entry {
+                None => true,
+                Some(old) => {
+                    old.dead.load(Ordering::Acquire) && old.current.load(Ordering::Acquire) <= 0
+                }
+            };
+            if reusable {
+                let id = idx as u16;
+                state.slot_id.store(id, Ordering::Release);
+                replaced = entry.replace(state.clone());
+                chosen = Some(id);
+                break;
             }
-        };
-        if reusable {
-            let id = idx as u16;
-            state.slot_id.store(id, Ordering::Release);
-            *entry = Some(state.clone());
-            return Ok(id);
         }
-    }
-    if tbl.len() >= MAX_MEMCG_SLOTS {
-        return Err(KernelError::OutOfMemory);
-    }
-    let id = tbl.len() as u16;
-    tbl.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
-    state.slot_id.store(id, Ordering::Release);
-    tbl.push(Some(state.clone()));
-    Ok(id)
+        chosen
+    };
+    // Drop any recycled Arc outside the IrqRwLock
+    drop(replaced);
+    id.ok_or(KernelError::OutOfMemory)
 }
 
 /// Per-cgroup memory state (Linux `struct mem_cgroup` / `page_counter`).

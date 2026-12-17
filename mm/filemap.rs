@@ -2018,7 +2018,7 @@ pub fn active_file_referenced(phys: u64) -> bool {
             } else {
                 let index = pg.index.load(Ordering::Relaxed);
                 let (refs, locked) = super::rmap::folio_referenced_file(m, index, phys);
-                locked || refs > 0
+                locked || refs > 0 || pg.test_clear_referenced()
             }
         }
         None => pg.test_clear_referenced(),
@@ -2076,11 +2076,20 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
     let m = inode.i_mapping();
     let index = pg.index.load(Ordering::Relaxed);
     let (refs, locked) = super::rmap::folio_referenced_file(m, index, phys);
-    if locked || refs > 0 {
-        unlock_page(phys);
-        drop(umount);
-        drop(inode);
-        return FileReclaim::Keep { active: true };
+    match super::rmap::check_references(pg, refs, locked) {
+        super::rmap::FolioRef::Activate => {
+            unlock_page(phys);
+            drop(umount);
+            drop(inode);
+            return FileReclaim::Keep { active: true };
+        }
+        super::rmap::FolioRef::Keep => {
+            unlock_page(phys);
+            drop(umount);
+            drop(inode);
+            return FileReclaim::Keep { active: false };
+        }
+        super::rmap::FolioRef::Reclaim => {}
     }
 
     if !super::rmap::try_to_unmap_file(m, index, phys) {
@@ -2203,10 +2212,18 @@ pub fn reclaim_shmem_page(phys: u64, io: bool, ignore_references: bool) -> FileR
 
     if !ignore_references {
         let (refs, locked) = super::rmap::folio_referenced_file(m, index, phys);
-        if locked || refs > 0 {
-            unlock_page(phys);
-            drop(inode);
-            return FileReclaim::Keep { active: true };
+        match super::rmap::check_references(pg, refs, locked) {
+            super::rmap::FolioRef::Activate => {
+                unlock_page(phys);
+                drop(inode);
+                return FileReclaim::Keep { active: true };
+            }
+            super::rmap::FolioRef::Keep => {
+                unlock_page(phys);
+                drop(inode);
+                return FileReclaim::Keep { active: false };
+            }
+            super::rmap::FolioRef::Reclaim => {}
         }
     }
 

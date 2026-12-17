@@ -225,13 +225,21 @@ fn oom_kill_process(victim: &TaskRef, mm: &Arc<Mm>, adj: i16, scope: &OomScope) 
         OomScope::System => "Out of memory",
         OomScope::Memcg { .. } => "Memory cgroup out of memory",
     };
+    let (sw_tot, sw_free) = crate::mm::swap::swapfile::swap_totals();
+    let lru = crate::mm::swap::lru::LRUVEC.counts();
     crate::printkln!(
-        "{}: Killed process {} ({}) anon-rss:{}kB, oom_score_adj:{}",
+        "{}: Killed process {} ({}) anon-rss:{}kB, oom_score_adj:{} [swap:{}/{}kB lru:ia={},aa={},if={},af={}]",
         prefix,
         victim.pid,
         comm,
         rss_kb,
-        adj
+        adj,
+        sw_free * 4,
+        sw_tot * 4,
+        lru[0],
+        lru[1],
+        lru[2],
+        lru[3],
     );
     let _ = crate::signal::send_group_sig_info(
         victim,

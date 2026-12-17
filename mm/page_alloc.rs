@@ -632,9 +632,10 @@ impl Zone {
         if let Some(p) = self.try_alloc(order, gfp, true) {
             return Some(p);
         }
-        // Linux order: reclaim, drain, retry; again only while a pass
-        // frees at least the allocation's size (should_reclaim_retry),
-        // at most MAX_RECLAIM_RETRIES times.
+        // Linux order: reclaim, drain, retry (should_reclaim_retry): allow up
+        // to 2 zero-progress rounds while aging clears initial PTE accessed
+        // bits before giving up, at most MAX_RECLAIM_RETRIES total rounds.
+        let mut no_progress = 0usize;
         for _ in 0..MAX_RECLAIM_RETRIES {
             let freed = direct_reclaim();
             self.drain_all();
@@ -642,7 +643,12 @@ impl Zone {
                 return Some(p);
             }
             if freed < 1 << order {
-                break;
+                no_progress += 1;
+                if no_progress >= 2 {
+                    break;
+                }
+            } else {
+                no_progress = 0;
             }
         }
         None
@@ -956,7 +962,7 @@ impl Zone {
         let managed = self.managed();
         let kb = kb.unwrap_or_else(|| min_free_kbytes(managed));
         self.min_kb.store(kb, Ordering::Relaxed);
-        let min = kb / 4;
+        let min = kb.div_ceil(4);
         let step = (min / 4).max(managed * 10 / 10_000);
         for (w, v) in self.wmark.iter().zip([min, min + step, min + 2 * step]) {
             w.store(v, Ordering::Relaxed);

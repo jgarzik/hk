@@ -136,16 +136,45 @@ fn clear_young_one(p: &core::sync::atomic::AtomicU64, pte: u64, phys: u64) -> bo
     }
 }
 
+/// Outcome of checking PTE + page reference history (Linux `enum folio_references`)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FolioRef {
+    /// No recent PTE access: eligible for immediate reclaim
+    Reclaim,
+    /// First PTE access (e.g. instantiating fault): clear young, mark
+    /// `PG_REFERENCED`, and rotate on the inactive list for a second chance
+    Keep,
+    /// Accessed more than once or in a `VM_LOCKED` VMA: promote to active list
+    Activate,
+}
+
+/// Linux `folio_check_references`: distinguish one-shot instantiating faults
+/// (rotate on inactive with `PG_REFERENCED` set) from genuinely hot pages
+/// (second access promotes to active) and cold pages (no PTE refs -> reclaim).
+pub fn check_references(
+    pg: &crate::mm::page::Page,
+    referenced_ptes: usize,
+    vm_locked: bool,
+) -> FolioRef {
+    if vm_locked {
+        return FolioRef::Activate;
+    }
+    let referenced_folio = pg.test_clear_referenced();
+    if referenced_ptes > 0 {
+        pg.set_referenced();
+        if referenced_folio || referenced_ptes > 1 {
+            return FolioRef::Activate;
+        }
+        return FolioRef::Keep;
+    }
+    FolioRef::Reclaim
+}
+
 /// Test and clear accessed bits across all PTEs mapping anonymous page `phys`
-/// (Linux `folio_referenced` for anon pages). Returns `(referenced_count, vm_locked)`.
+/// (Linux `folio_referenced` for anon pages). Returns `(referenced_ptes, vm_locked)`.
 pub fn folio_referenced_anon(phys: u64) -> (usize, bool) {
     let mut referenced = 0usize;
     let mut locked = false;
-    if let Some(pg) = phys_to_page(phys)
-        && pg.test_clear_referenced()
-    {
-        referenced += 1;
-    }
     let walked = rmap_walk(phys, &mut |mm, avc, addr, t, pte| {
         if avc.locked {
             locked = true;
@@ -167,7 +196,7 @@ pub fn folio_referenced_anon(phys: u64) -> (usize, bool) {
 
 /// Test and clear accessed bits across all PTEs mapping page-cache page
 /// `(m, index, phys)` via `m.i_mmap` (Linux `folio_referenced` for file pages).
-/// Returns `(referenced_count, vm_locked)`.
+/// Returns `(referenced_ptes, vm_locked)`.
 pub fn folio_referenced_file(
     m: &crate::mm::filemap::AddressSpace,
     index: u64,
@@ -176,17 +205,12 @@ pub fn folio_referenced_file(
     use crate::arch::paging;
     let mut referenced = 0usize;
     let mut locked = false;
-    if let Some(pg) = phys_to_page(phys)
-        && pg.test_clear_referenced()
-    {
-        referenced += 1;
-    }
     if m.i_mmap.is_empty() {
-        return (referenced, false);
+        return (0, false);
     }
     let reclaiming = crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC);
     let Some(chain) = m.i_mmap.read_for(reclaiming) else {
-        return (referenced + 1, false);
+        return (1, false);
     };
     for (avc, tables) in chain.entries() {
         let Some(addr) = avc.address(index) else {
