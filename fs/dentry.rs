@@ -2226,6 +2226,10 @@ mod tests {
     use super::*;
     use crate::fs::inode::{InodeMode, NULL_INODE_OPS, Timespec};
 
+    /// Serializes unit tests that rely on refcount-0 dentries staying cached
+    /// against `dcache_lru_order_and_second_chance` draining global `DENTRY_LRU`.
+    static LRU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn inode() -> InodeRef {
         Inode::alloc(Inode::new(
             1,
@@ -2353,6 +2357,7 @@ mod tests {
     /// leave empty, and keeps what someone holds
     #[test]
     fn prune_keeps_held() {
+        let _guard = LRU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let r = crate::fs::DentryRef::new(Dentry::new_root(inode(), Weak::new())).unwrap();
         let a = Dentry::alloc(&r, b"a", Some(inode())).unwrap();
         for n in [b"x", b"y"] {
@@ -2372,6 +2377,7 @@ mod tests {
     /// negative ones go
     #[test]
     fn prune_keeps_persistent() {
+        let _guard = LRU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let r = crate::fs::DentryRef::new(Dentry::new_root(inode(), Weak::new())).unwrap();
         let a = Dentry::alloc(&r, b"a", Some(inode())).unwrap();
         for n in [b"x", b"y"] {
@@ -2387,6 +2393,7 @@ mod tests {
     /// empty parent onto the LRU too.
     #[test]
     fn dcache_lru_order_and_second_chance() {
+        let _guard = LRU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let r = crate::fs::DentryRef::new(Dentry::new_root(inode(), Weak::new())).unwrap();
         let a = Dentry::alloc(&r, b"lru_a", Some(inode())).unwrap();
         let b = Dentry::alloc(&r, b"lru_b", Some(inode())).unwrap();
