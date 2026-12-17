@@ -186,3 +186,519 @@ pub fn capable(cap: u32) -> bool {
     // SAFETY: kernel export with no preconditions.
     unsafe { hk_capable(cap) }
 }
+
+// ============================================================================
+// Driver synchronization & timing primitives
+// ============================================================================
+
+use core::ffi::c_void;
+
+use crate::drv_abi::{
+    HkCompletion, HkIda, HkIrqSpinLock, HkModWeak, HkRwSem, HkWaitQueue, hk_comp_complete,
+    hk_comp_complete_all, hk_comp_free, hk_comp_is_done, hk_comp_new, hk_comp_reinit, hk_comp_wait,
+    hk_comp_wait_timeout_ms, hk_ida_alloc, hk_ida_destroy, hk_ida_free_id, hk_ida_new,
+    hk_irq_lock_acquire, hk_irq_lock_free, hk_irq_lock_new, hk_irq_lock_release, hk_mdelay,
+    hk_might_sleep, hk_module_weak_free, hk_monotonic_ns, hk_rwsem_down_read, hk_rwsem_down_write,
+    hk_rwsem_free, hk_rwsem_new, hk_rwsem_up_read, hk_rwsem_up_write, hk_this_module_weak,
+    hk_udelay, hk_with_gfp_atomic, hk_with_memalloc_noio, hk_wq_free, hk_wq_new, hk_wq_wait_event,
+    hk_wq_wait_event_interruptible, hk_wq_wait_event_timeout_ms, hk_wq_wake_all, hk_wq_wake_one,
+};
+
+/// Weak handle to the owning `.ko` module, captured during `mod_init()` and
+/// passed to `chardev` / `gendisk` / `tty` registrations so `open()` pins the
+/// module without keeping `refcnt > 0` while idle.
+pub struct ModuleOwner {
+    raw: *mut HkModWeak,
+}
+
+// SAFETY: `HkModWeak` is a heap-allocated `Weak<Module>` (`Send + Sync`).
+unsafe impl Send for ModuleOwner {}
+// SAFETY: `HkModWeak` is read-only across threads until `Drop`.
+unsafe impl Sync for ModuleOwner {}
+
+impl ModuleOwner {
+    /// Capture a weak reference to the currently loading module (`mod_init()`).
+    pub fn capture() -> Self {
+        // SAFETY: `hk_this_module_weak` is safe to call from `mod_init`.
+        let raw = unsafe { hk_this_module_weak() };
+        Self { raw }
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const HkModWeak {
+        self.raw.cast_const()
+    }
+}
+
+impl Drop for ModuleOwner {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` came from `hk_this_module_weak` and is freed once.
+            unsafe { hk_module_weak_free(self.raw) };
+        }
+    }
+}
+
+/// Kernel IRQ-safe spinlock (`IrqSpinlock<T>`), safe in hardirq & thread context.
+pub struct IrqSpinlock<T> {
+    raw: *mut HkIrqSpinLock,
+    val: UnsafeCell<T>,
+}
+
+// SAFETY: mutual exclusion provided by the kernel IRQ-safe spinlock.
+unsafe impl<T: Send> Send for IrqSpinlock<T> {}
+// SAFETY: mutual exclusion provided by the kernel IRQ-safe spinlock.
+unsafe impl<T: Send> Sync for IrqSpinlock<T> {}
+
+impl<T> IrqSpinlock<T> {
+    /// Allocate an IRQ-safe spinlock with lockdep class `class_id` (0..7).
+    pub fn try_new(val: T, class_id: u32) -> ModResult<Self> {
+        // SAFETY: `hk_irq_lock_new` is safe for any `class_id`.
+        let raw = unsafe { hk_irq_lock_new(class_id) };
+        if raw.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(Self {
+            raw,
+            val: UnsafeCell::new(val),
+        })
+    }
+
+    pub fn lock(&self) -> IrqSpinlockGuard<'_, T> {
+        // SAFETY: `self.raw` is a live kernel IRQ spinlock.
+        let irq_flags = unsafe { hk_irq_lock_acquire(self.raw) };
+        IrqSpinlockGuard {
+            l: self,
+            irq_flags,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl<T> Drop for IrqSpinlock<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` came from `hk_irq_lock_new` and is now unshared.
+        unsafe { hk_irq_lock_free(self.raw) };
+    }
+}
+
+pub struct IrqSpinlockGuard<'a, T> {
+    l: &'a IrqSpinlock<T>,
+    irq_flags: u64,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl<T> Deref for IrqSpinlockGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: lock is held exclusively.
+        unsafe { &*self.l.val.get() }
+    }
+}
+
+impl<T> DerefMut for IrqSpinlockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: lock is held exclusively.
+        unsafe { &mut *self.l.val.get() }
+    }
+}
+
+impl<T> Drop for IrqSpinlockGuard<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: lock is currently held on this CPU with `self.irq_flags`.
+        unsafe { hk_irq_lock_release(self.l.raw, self.irq_flags) };
+    }
+}
+
+/// Sleeping reader/writer semaphore (`RwSem<T>`).
+pub struct RwSem<T> {
+    raw: *mut HkRwSem,
+    val: UnsafeCell<T>,
+}
+
+// SAFETY: `RwSem` serializes exclusive writes and shared reads.
+unsafe impl<T: Send> Send for RwSem<T> {}
+// SAFETY: readers share `&T` (`T: Sync`), writers get `&mut T`.
+unsafe impl<T: Send + Sync> Sync for RwSem<T> {}
+
+impl<T> RwSem<T> {
+    pub fn try_new(val: T, class_id: u32) -> ModResult<Self> {
+        // SAFETY: `hk_rwsem_new` is safe for any `class_id`.
+        let raw = unsafe { hk_rwsem_new(class_id) };
+        if raw.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(Self {
+            raw,
+            val: UnsafeCell::new(val),
+        })
+    }
+
+    pub fn read(&self) -> RwSemReadGuard<'_, T> {
+        // SAFETY: `self.raw` is a live kernel `RwSem`.
+        unsafe { hk_rwsem_down_read(self.raw) };
+        RwSemReadGuard {
+            r: self,
+            _not_send: PhantomData,
+        }
+    }
+
+    pub fn write(&self) -> RwSemWriteGuard<'_, T> {
+        // SAFETY: `self.raw` is a live kernel `RwSem`.
+        unsafe { hk_rwsem_down_write(self.raw) };
+        RwSemWriteGuard {
+            r: self,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl<T> Drop for RwSem<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` came from `hk_rwsem_new` and is now unshared.
+        unsafe { hk_rwsem_free(self.raw) };
+    }
+}
+
+pub struct RwSemReadGuard<'a, T> {
+    r: &'a RwSem<T>,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl<T> Deref for RwSemReadGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: shared read lock held.
+        unsafe { &*self.r.val.get() }
+    }
+}
+
+impl<T> Drop for RwSemReadGuard<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: read lock held by this guard.
+        unsafe { hk_rwsem_up_read(self.r.raw) };
+    }
+}
+
+pub struct RwSemWriteGuard<'a, T> {
+    r: &'a RwSem<T>,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl<T> Deref for RwSemWriteGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: exclusive write lock held.
+        unsafe { &*self.r.val.get() }
+    }
+}
+
+impl<T> DerefMut for RwSemWriteGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: exclusive write lock held.
+        unsafe { &mut *self.r.val.get() }
+    }
+}
+
+impl<T> Drop for RwSemWriteGuard<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: write lock held by this guard.
+        unsafe { hk_rwsem_up_write(self.r.raw) };
+    }
+}
+
+/// Kernel `WaitQueue`.
+pub struct WaitQueue {
+    raw: *mut HkWaitQueue,
+}
+
+// SAFETY: `WaitQueue` is internally IRQ-spinlock synchronized in the kernel.
+unsafe impl Send for WaitQueue {}
+// SAFETY: `WaitQueue` is internally IRQ-spinlock synchronized in the kernel.
+unsafe impl Sync for WaitQueue {}
+
+impl WaitQueue {
+    pub fn try_new() -> ModResult<Self> {
+        // SAFETY: `hk_wq_new` has no preconditions.
+        let raw = unsafe { hk_wq_new() };
+        if raw.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(Self { raw })
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const HkWaitQueue {
+        self.raw.cast_const()
+    }
+
+    pub fn wake_one(&self) {
+        // SAFETY: `self.raw` is a live `WaitQueue`.
+        unsafe { hk_wq_wake_one(self.raw) };
+    }
+
+    pub fn wake_all(&self) {
+        // SAFETY: `self.raw` is a live `WaitQueue`.
+        unsafe { hk_wq_wake_all(self.raw) };
+    }
+
+    pub fn wait_event<F: FnMut() -> bool>(&self, mut pred: F) {
+        /// # Safety
+        /// Invoked by `hk_wq_wait_event` with `ctx` pointing to live stack `pred`.
+        unsafe extern "C" fn tramp<F: FnMut() -> bool>(ctx: *mut c_void) -> bool {
+            // SAFETY: `ctx` points to the caller's live stack closure `pred`.
+            unsafe { (&mut *ctx.cast::<F>())() }
+        }
+        // SAFETY: `self.raw` is live; `pred` lives for the entire call.
+        unsafe {
+            hk_wq_wait_event(
+                self.raw,
+                tramp::<F>,
+                core::ptr::from_mut(&mut pred).cast::<c_void>(),
+            );
+        }
+    }
+
+    pub fn wait_event_interruptible<F: FnMut() -> bool>(&self, mut pred: F) -> ModResult<()> {
+        /// # Safety
+        /// Invoked by `hk_wq_wait_event_interruptible` with `ctx` pointing to live stack `pred`.
+        unsafe extern "C" fn tramp<F: FnMut() -> bool>(ctx: *mut c_void) -> bool {
+            // SAFETY: `ctx` points to the caller's live stack closure `pred`.
+            unsafe { (&mut *ctx.cast::<F>())() }
+        }
+        // SAFETY: `self.raw` is live; `pred` lives for the entire call.
+        let rc = unsafe {
+            hk_wq_wait_event_interruptible(
+                self.raw,
+                tramp::<F>,
+                core::ptr::from_mut(&mut pred).cast::<c_void>(),
+            )
+        };
+        crate::err::check(rc)
+    }
+
+    pub fn wait_event_timeout_ms<F: FnMut() -> bool>(&self, mut pred: F, timeout_ms: u64) -> bool {
+        /// # Safety
+        /// Invoked by `hk_wq_wait_event_timeout_ms` with `ctx` pointing to live stack `pred`.
+        unsafe extern "C" fn tramp<F: FnMut() -> bool>(ctx: *mut c_void) -> bool {
+            // SAFETY: `ctx` points to the caller's live stack closure `pred`.
+            unsafe { (&mut *ctx.cast::<F>())() }
+        }
+        // SAFETY: `self.raw` is live; `pred` lives for the entire call.
+        unsafe {
+            hk_wq_wait_event_timeout_ms(
+                self.raw,
+                tramp::<F>,
+                core::ptr::from_mut(&mut pred).cast::<c_void>(),
+                timeout_ms,
+            )
+        }
+    }
+}
+
+impl Drop for WaitQueue {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` came from `hk_wq_new` and has no waiters.
+        unsafe { hk_wq_free(self.raw) };
+    }
+}
+
+/// Kernel `Completion`.
+pub struct Completion {
+    raw: *mut HkCompletion,
+}
+
+// SAFETY: `Completion` is internally IRQ-spinlock synchronized in the kernel.
+unsafe impl Send for Completion {}
+// SAFETY: `Completion` is internally IRQ-spinlock synchronized in the kernel.
+unsafe impl Sync for Completion {}
+
+impl Completion {
+    pub fn try_new() -> ModResult<Self> {
+        // SAFETY: `hk_comp_new` has no preconditions.
+        let raw = unsafe { hk_comp_new() };
+        if raw.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(Self { raw })
+    }
+
+    pub fn complete(&self) {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_comp_complete(self.raw) };
+    }
+
+    pub fn complete_all(&self) {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_comp_complete_all(self.raw) };
+    }
+
+    pub fn reinit(&self) {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_comp_reinit(self.raw) };
+    }
+
+    pub fn wait(&self) {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_comp_wait(self.raw) };
+    }
+
+    pub fn wait_timeout_ms(&self, timeout_ms: u64) -> bool {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_comp_wait_timeout_ms(self.raw, timeout_ms) }
+    }
+
+    pub fn is_done(&self) -> bool {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_comp_is_done(self.raw) }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` came from `hk_comp_new` and is unshared.
+        unsafe { hk_comp_free(self.raw) };
+    }
+}
+
+/// Kernel ID allocator (`Ida`).
+pub struct Ida {
+    raw: *mut HkIda,
+}
+
+// SAFETY: `Ida` is internally synchronized in the kernel.
+unsafe impl Send for Ida {}
+// SAFETY: `Ida` is internally synchronized in the kernel.
+unsafe impl Sync for Ida {}
+
+impl Ida {
+    pub fn try_new() -> ModResult<Self> {
+        // SAFETY: `hk_ida_new` has no preconditions.
+        let raw = unsafe { hk_ida_new() };
+        if raw.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(Self { raw })
+    }
+
+    pub fn alloc(&self) -> u32 {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_ida_alloc(self.raw) }
+    }
+
+    pub fn free(&self, id: u32) {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_ida_free_id(self.raw, id) };
+    }
+}
+
+impl Drop for Ida {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` came from `hk_ida_new` and is unshared.
+        unsafe { hk_ida_destroy(self.raw) };
+    }
+}
+
+#[inline]
+pub fn monotonic_ns() -> u64 {
+    // SAFETY: kernel export with no preconditions.
+    unsafe { hk_monotonic_ns() }
+}
+
+#[inline]
+pub fn mdelay(ms: u64) {
+    // SAFETY: kernel export with no preconditions.
+    unsafe { hk_mdelay(ms) };
+}
+
+#[inline]
+pub fn udelay(us: u64) {
+    // SAFETY: kernel export with no preconditions.
+    unsafe { hk_udelay(us) };
+}
+
+#[inline]
+pub fn might_sleep() {
+    // SAFETY: kernel export with no preconditions.
+    unsafe { hk_might_sleep() };
+}
+
+/// Poll `cond` every `step_us` microseconds up to `timeout_us` (Linux `readl_poll_timeout_atomic`).
+pub fn poll_timeout<T>(
+    mut read: impl FnMut() -> T,
+    mut done: impl FnMut(&T) -> bool,
+    step_us: u64,
+    timeout_us: u64,
+) -> Result<T, T> {
+    let deadline = monotonic_ns().saturating_add(timeout_us.saturating_mul(1000));
+    loop {
+        let v = read();
+        if done(&v) {
+            return Ok(v);
+        }
+        if monotonic_ns() >= deadline {
+            let v = read();
+            return if done(&v) { Ok(v) } else { Err(v) };
+        }
+        if step_us > 0 {
+            udelay(step_us);
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Execute `f` with `Gfp::ATOMIC` named on the current CPU (for allocations inside
+/// atomic/bottom-half callbacks).
+pub fn with_gfp_atomic<R, F: FnOnce() -> R>(f: F) -> R {
+    struct State<R, F> {
+        f: Option<F>,
+        out: Option<R>,
+    }
+    /// # Safety
+    /// Invoked synchronously by the kernel with `ctx` pointing to live stack `State<R, F>`.
+    unsafe extern "C" fn tramp<R, F: FnOnce() -> R>(ctx: *mut c_void) -> isize {
+        // SAFETY: `ctx` points to live stack `State<R, F>`.
+        let st = unsafe { &mut *ctx.cast::<State<R, F>>() };
+        if let Some(func) = st.f.take() {
+            st.out = Some(func());
+        }
+        0
+    }
+    let mut st = State {
+        f: Some(f),
+        out: None,
+    };
+    // SAFETY: `st` lives for the duration of `hk_with_gfp_atomic`.
+    unsafe {
+        hk_with_gfp_atomic(tramp::<R, F>, core::ptr::from_mut(&mut st).cast::<c_void>());
+    }
+    st.out.expect("with_gfp_atomic: callback ran")
+}
+
+/// Execute `f` inside a `PF_MEMALLOC_NOIO` scope (Linux `memalloc_noio_save/restore`).
+pub fn with_memalloc_noio<R, F: FnOnce() -> R>(f: F) -> R {
+    struct State<R, F> {
+        f: Option<F>,
+        out: Option<R>,
+    }
+    /// # Safety
+    /// Invoked synchronously by the kernel with `ctx` pointing to live stack `State<R, F>`.
+    unsafe extern "C" fn tramp<R, F: FnOnce() -> R>(ctx: *mut c_void) -> isize {
+        // SAFETY: `ctx` points to live stack `State<R, F>`.
+        let st = unsafe { &mut *ctx.cast::<State<R, F>>() };
+        if let Some(func) = st.f.take() {
+            st.out = Some(func());
+        }
+        0
+    }
+    let mut st = State {
+        f: Some(f),
+        out: None,
+    };
+    // SAFETY: `st` lives for the duration of `hk_with_memalloc_noio`.
+    unsafe {
+        hk_with_memalloc_noio(tramp::<R, F>, core::ptr::from_mut(&mut st).cast::<c_void>());
+    }
+    st.out.expect("with_memalloc_noio: callback ran")
+}

@@ -20,7 +20,8 @@
 use crate::arch::{CurrentArch, EarlyConOps};
 use crate::cmdline::{self, ConsoleMatch};
 use crate::sync::IrqSpinlock;
-use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Maximum number of console drivers that can be registered
 const MAX_CONSOLES: usize = 8;
@@ -45,6 +46,17 @@ pub trait ConsoleDriver: Send + Sync {
     fn tty(&'static self) -> Option<&'static crate::tty::Tty> {
         None
     }
+
+    /// Dynamic or static tty reference behind the console (used for loadable
+    /// module ttys such as `ttyUSB0`).
+    fn tty_ref(&self) -> Option<crate::tty::TtyRef> {
+        None
+    }
+}
+
+fn entry_tty(c: &'static dyn ConsoleDriver) -> Option<crate::tty::TtyRef> {
+    c.tty_ref()
+        .or_else(|| c.tty().map(crate::tty::TtyRef::Static))
 }
 
 bitflags::bitflags! {
@@ -185,12 +197,12 @@ impl ConsoleRegistry {
                 // Linux: enable by default if list is empty, head has no tty
                 // binding, or head is a CON_BOOT console
                 let head_has_tty =
-                    self.count > 0 && self.consoles[0].console.and_then(|c| c.tty()).is_some();
+                    self.count > 0 && self.consoles[0].console.and_then(entry_tty).is_some();
                 let head_is_boot =
                     self.count > 0 && self.consoles[0].flags.contains(ConsoleFlags::BOOT);
                 if self.count == 0 || !head_has_tty || head_is_boot {
                     flags |= ConsoleFlags::ENABLED;
-                    if console.tty().is_some() {
+                    if entry_tty(console).is_some() {
                         flags |= ConsoleFlags::CONSDEV;
                     }
                 }
@@ -544,6 +556,10 @@ pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags
     outcome.became_primary
 }
 
+/// Active `tick()` invocations holding a console snapshot (drained before
+/// freeing a dynamically unregistered console).
+static IN_TICK: AtomicUsize = AtomicUsize::new(0);
+
 /// Unregister a console driver by name (Linux `unregister_console`).
 /// Flushes the console before removal and notifies `console/active`.
 pub fn unregister_console(name: &str) -> bool {
@@ -557,9 +573,39 @@ pub fn unregister_console(name: &str) -> bool {
     .unwrap_or(false);
 
     if removed {
+        // Wait for any in-flight `tick()` IRQ holding a snapshot pointer to finish.
+        while IN_TICK.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
         crate::tty::console_active_changed();
     }
     removed
+}
+
+/// Register a heap-allocated console driver (for loadable `.ko` modules).
+/// Returns `(raw_ptr, became_primary)`. Pass `raw_ptr` to
+/// [`unregister_dynamic_console`] on teardown.
+pub fn register_dynamic_console(
+    console: Box<dyn ConsoleDriver>,
+    flags: ConsoleFlags,
+) -> (*const dyn ConsoleDriver, bool) {
+    let leaked: &'static dyn ConsoleDriver = Box::leak(console);
+    let became_primary = register_console(leaked, flags);
+    (core::ptr::from_ref(leaked), became_primary)
+}
+
+/// Unregister and free a console registered by [`register_dynamic_console`].
+///
+/// # Safety
+/// `ptr` must have been returned by [`register_dynamic_console`] and not yet
+/// freed.
+pub unsafe fn unregister_dynamic_console(ptr: *const dyn ConsoleDriver) {
+    // SAFETY: `ptr` is live until reclaimed below.
+    let name = unsafe { (*ptr).name() };
+    let _ = unregister_console(name);
+    // SAFETY: `unregister_console` removed `ptr` under `OUTPUT_LOCK` +
+    // `CONSOLE_REGISTRY` and drained all in-flight `tick()` snapshots.
+    unsafe { drop(Box::from_raw(ptr.cast_mut())) };
 }
 
 /// Write `data` (at ring position `next_seq`) to all enabled consoles.
@@ -601,20 +647,25 @@ pub fn tick() {
     if !(KICK_PENDING.load(Ordering::Relaxed) && KICK_PENDING.swap(false, Ordering::AcqRel)) {
         return;
     }
+    IN_TICK.fetch_add(1, Ordering::AcqRel);
     let snapshot = CONSOLE_REGISTRY.lock().enabled_consoles_snapshot();
     for console in snapshot.into_iter().flatten() {
         console.kick();
     }
+    IN_TICK.fetch_sub(1, Ordering::Release);
 }
 
 /// The ttys of the enabled consoles, in `CON_CONSDEV`-first list order
 /// (Linux `show_cons_active` reverses this so the preferred console is last).
-pub fn console_ttys() -> [Option<&'static crate::tty::Tty>; MAX_CONSOLES] {
-    let snapshot = CONSOLE_REGISTRY.lock().enabled_consoles_snapshot();
-    let mut out = [None; MAX_CONSOLES];
+pub fn console_ttys() -> [Option<crate::tty::TtyRef>; MAX_CONSOLES] {
+    let reg = CONSOLE_REGISTRY.lock();
+    let mut out = [const { None }; MAX_CONSOLES];
     let mut idx = 0;
-    for c in snapshot.into_iter().flatten() {
-        if let Some(tty) = c.tty() {
+    for entry in reg.consoles.iter().take(reg.count) {
+        if entry.flags.contains(ConsoleFlags::ENABLED)
+            && let Some(c) = entry.console
+            && let Some(tty) = entry_tty(c)
+        {
             out[idx] = Some(tty);
             idx += 1;
         }
@@ -624,13 +675,21 @@ pub fn console_ttys() -> [Option<&'static crate::tty::Tty>; MAX_CONSOLES] {
 
 /// The tty of the first enabled console with a tty binding: `/dev/console`'s
 /// target (Linux `console_device`).
-pub fn console_device() -> Option<&'static crate::tty::Tty> {
-    let snapshot = CONSOLE_REGISTRY.lock().enabled_consoles_snapshot();
-    snapshot.into_iter().flatten().find_map(|c| c.tty())
+pub fn console_device() -> Option<crate::tty::TtyRef> {
+    let reg = CONSOLE_REGISTRY.lock();
+    for entry in reg.consoles.iter().take(reg.count) {
+        if entry.flags.contains(ConsoleFlags::ENABLED)
+            && let Some(c) = entry.console
+            && let Some(tty) = entry_tty(c)
+        {
+            return Some(tty);
+        }
+    }
+    None
 }
 
 /// Alias for [`console_device`]
-pub fn console_tty() -> Option<&'static crate::tty::Tty> {
+pub fn console_tty() -> Option<crate::tty::TtyRef> {
     console_device()
 }
 
@@ -686,24 +745,38 @@ pub fn init_null_console() {
 /// Format `/proc/consoles` (Linux fs/proc/consoles.c `show_console_dev`)
 pub fn proc_consoles() -> alloc::vec::Vec<u8> {
     use core::fmt::Write;
-    let mut snap: [Option<(
-        &'static str,
-        ConsoleFlags,
-        Option<crate::fs::chardev::DevId>,
-    )>; MAX_CONSOLES] = [None; MAX_CONSOLES];
+    #[derive(Clone, Copy)]
+    struct Snap {
+        name: [u8; 32],
+        name_len: usize,
+        flags: ConsoleFlags,
+        dev: Option<crate::fs::chardev::DevId>,
+    }
+    let mut snap: [Option<Snap>; MAX_CONSOLES] = [None; MAX_CONSOLES];
     let mut n = 0usize;
     {
         let reg = CONSOLE_REGISTRY.lock();
         for entry in &reg.consoles[..reg.count] {
             if let Some(con) = entry.console {
-                snap[n] = Some((con.name(), entry.flags, con.tty().map(|t| t.dev())));
+                let bytes = con.name().as_bytes();
+                let mut name = [0u8; 32];
+                let name_len = bytes.len().min(name.len());
+                name[..name_len].copy_from_slice(&bytes[..name_len]);
+                snap[n] = Some(Snap {
+                    name,
+                    name_len,
+                    flags: entry.flags,
+                    dev: entry_tty(con).map(|t| t.dev()),
+                });
                 n += 1;
             }
         }
     }
     let mut out = alloc::string::String::new();
     for item in snap[..n].iter().flatten() {
-        let (name, flags, dev) = *item;
+        let name = core::str::from_utf8(&item.name[..item.name_len]).unwrap_or("?");
+        let flags = item.flags;
+        let dev = item.dev;
         let f_en = if flags.contains(ConsoleFlags::ENABLED) {
             'E'
         } else {

@@ -141,6 +141,36 @@ impl<T> IrqSpinlock<T> {
             _not_send: PhantomData,
         }
     }
+
+    /// Acquire the lock without returning a guard (for FFI / `.ko` modules).
+    /// Returns the saved CPU IRQ flags to pass back to [`unlock_raw`](Self::unlock_raw).
+    #[inline]
+    #[cfg_attr(feature = "lockdep", track_caller)]
+    pub fn lock_raw(&self) -> u64 {
+        let irq_state = irqflags::save();
+        percpu::preempt_disable();
+        self.lock.lock();
+        crate::sync::lockdep::irqsafe_acquire(::core::panic::Location::caller());
+        irqflags::raw_to_u64(irq_state)
+    }
+
+    /// Release a lock previously acquired with [`lock_raw`](Self::lock_raw).
+    ///
+    /// # Safety
+    /// Must be called on the same CPU that acquired `self` via `lock_raw`
+    /// with the exact `irq_state` returned by that `lock_raw` call.
+    #[inline]
+    pub unsafe fn unlock_raw(&self, irq_state: u64) {
+        let raw = irqflags::raw_from_u64(irq_state);
+        // SAFETY: caller holds this lock via `lock_raw`.
+        unsafe { self.lock.unlock() };
+        percpu::preempt_enable();
+        crate::sync::lockdep::irqsafe_release(
+            core::ptr::from_ref(self).cast::<u8>() as usize,
+            irqflags::enabled(raw),
+        );
+        irqflags::restore(raw);
+    }
 }
 
 /// RAII guard for IrqSpinlock

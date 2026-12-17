@@ -1,0 +1,487 @@
+//! `#[repr(C)]` ABI types shared across the kernel / driver `.ko` boundary.
+//!
+//! Every exported `hk_*` driver primitive taking pointers to these types is
+//! hashed recursively from DWARF by `tools/genmodcrc.py`, so any field/size/
+//! offset mismatch rejects incompatible `.ko` modules at load time with
+//! `-ENOEXEC`.
+//!
+//! Strictly generic kernel-wide primitives only — zero subsystem-specific
+//! (SCSI, USB, etc.) types live here.
+
+use core::ffi::c_void;
+
+use super::fs_abi::HkFile;
+
+// ============================================================================
+// Opaque kernel handles
+// ============================================================================
+
+/// Opaque weak reference to a loadable module (`Box<Weak<Module>>`).
+/// Does NOT increment `Module.refcnt`; used to pin owning modules on `open()`.
+#[repr(C)]
+pub struct HkModWeak {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel IRQ-safe spinlock (`sync::IrqSpinlock<()>`).
+#[repr(C)]
+pub struct HkIrqSpinLock {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel reader/writer semaphore (`sync::RwSem<()>`).
+#[repr(C)]
+pub struct HkRwSem {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel wait queue (`sync::waitqueue::WaitQueue`).
+#[repr(C)]
+pub struct HkWaitQueue {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel poll table (`&mut PollTable`).
+#[repr(C)]
+pub struct HkPollTable {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel completion (`sync::completion::Completion`).
+#[repr(C)]
+pub struct HkCompletion {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel workqueue (`&'static Workqueue`).
+#[repr(C)]
+pub struct HkWorkqueue {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel work item (`Arc<IrqSpinlock<Work>>`).
+#[repr(C)]
+pub struct HkWork {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel delayed work item (`Arc<IrqSpinlock<DelayedWork>>`).
+#[repr(C)]
+pub struct HkDelayedWork {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel timer (`TimerList`).
+#[repr(C)]
+pub struct HkTimer {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel IDA allocator (`util::ida::Ida`).
+#[repr(C)]
+pub struct HkIda {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel device-model bus (`&'static BusType`).
+#[repr(C)]
+pub struct HkBus {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel device-model class (`&'static Class`).
+#[repr(C)]
+pub struct HkClass {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel device-model driver (`&'static Driver`).
+#[repr(C)]
+pub struct HkDriver {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernel device (`Device`, owned `Arc` or borrowed per API).
+#[repr(C)]
+pub struct HkDevice {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernfs node (`&KNode`).
+#[repr(C)]
+pub struct HkKNode {
+    _opaque: [u8; 0],
+}
+
+/// Opaque sysfs text output buffer (`&mut SysBuf`).
+#[repr(C)]
+pub struct HkSysBuf {
+    _opaque: [u8; 0],
+}
+
+/// Opaque uevent environment collector (`&mut Vec<Vec<u8>>`).
+#[repr(C)]
+pub struct HkUeventEnv {
+    _opaque: [u8; 0],
+}
+
+/// Opaque kernfs active-protection break guard (`ActiveBreak`).
+#[repr(C)]
+pub struct HkActiveBreak {
+    _opaque: [u8; 0],
+}
+
+/// Opaque IRQ registration handle.
+#[repr(C)]
+pub struct HkIrqHandle {
+    _opaque: [u8; 0],
+}
+
+/// Opaque `IovDest` cursor (`&mut IovDest`).
+#[repr(C)]
+pub struct HkIovDest {
+    _opaque: [u8; 0],
+}
+
+/// Opaque `IovSource` cursor (`&mut IovSource`).
+#[repr(C)]
+pub struct HkIovSource {
+    _opaque: [u8; 0],
+}
+
+/// Opaque bio (`Box<Bio>`).
+#[repr(C)]
+pub struct HkBio {
+    _opaque: [u8; 0],
+}
+
+/// Opaque registered gendisk handle.
+#[repr(C)]
+pub struct HkDiskHandle {
+    _opaque: [u8; 0],
+}
+
+/// Opaque dynamic TTY handle.
+#[repr(C)]
+pub struct HkTtyHandle {
+    _opaque: [u8; 0],
+}
+
+/// Opaque dynamic console handle.
+#[repr(C)]
+pub struct HkConsoleHandle {
+    _opaque: [u8; 0],
+}
+
+/// Opaque registered trace system (`&'static TraceSystem`).
+#[repr(C)]
+pub struct HkTraceSystem {
+    _opaque: [u8; 0],
+}
+
+/// Opaque registered trace event (`&'static TraceEvent`).
+#[repr(C)]
+pub struct HkTraceEvent {
+    _opaque: [u8; 0],
+}
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+/// Workqueue flags (match `task::workqueue::wq_flags`).
+pub const HK_WQ_MEM_RECLAIM: u32 = 1 << 0;
+pub const HK_WQ_UNBOUND: u32 = 1 << 1;
+pub const HK_WQ_HIGHPRI: u32 = 1 << 2;
+
+/// DMA transfer direction (match `hw::dma::DmaDirection`).
+pub const HK_DMA_TO_DEVICE: u32 = 0;
+pub const HK_DMA_FROM_DEVICE: u32 = 1;
+pub const HK_DMA_BIDIRECTIONAL: u32 = 2;
+
+/// IRQ handler return values (match `irq::IrqReturn`).
+pub const HK_IRQ_NONE: i32 = 0;
+pub const HK_IRQ_HANDLED: i32 = 1;
+
+/// Bio operation codes (match `block::blkdev::BioOp`).
+pub const HK_BIO_READ: u32 = 0;
+pub const HK_BIO_WRITE: u32 = 1;
+pub const HK_BIO_FLUSH: u32 = 2;
+
+/// Console flags (match `console::ConsoleFlags`).
+pub const HK_CON_ENABLED: u16 = 1 << 0;
+pub const HK_CON_BOOT: u16 = 1 << 1;
+pub const HK_CON_PRINTBUFFER: u16 = 1 << 2;
+pub const HK_CON_CONSDEV: u16 = 1 << 3;
+
+/// PCI wildcard ID (match `hw::pci::driver::PCI_ANY_ID`).
+pub const HK_PCI_ANY_ID: u32 = !0;
+
+// ============================================================================
+// Device model & sysfs ops tables
+// ============================================================================
+
+/// Operations table for a dynamically registered `BusType`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkBusOps {
+    pub ctx: *mut c_void,
+    pub matches:
+        unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkDevice, drv: *const HkDriver) -> bool,
+    pub uevent:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkDevice, env: *mut HkUeventEnv)>,
+    pub drv_attrs:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, drv: *const HkDriver, dir: *const HkKNode)>,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+/// Devnode naming callback signature for classes and individual devices.
+pub type HkDevnodeFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    dev: *const HkDevice,
+    buf: *mut u8,
+    cap: usize,
+    len_out: *mut usize,
+    mode_out: *mut u16,
+) -> bool;
+
+/// Operations table for a dynamically registered `Class`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkClassOps {
+    pub ctx: *mut c_void,
+    pub devnode: Option<HkDevnodeFn>,
+    pub uevent:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkDevice, env: *mut HkUeventEnv)>,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub is_block: bool,
+    pub _pad: [u8; 7],
+}
+
+/// Operations table for a dynamically registered `Driver`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkDriverOps {
+    pub ctx: *mut c_void,
+    pub probe: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        dev: *const HkDevice,
+        bound_out: *mut *mut c_void,
+    ) -> i32,
+    pub remove: Option<unsafe extern "C" fn(bound: *mut c_void)>,
+    pub shutdown: Option<unsafe extern "C" fn(bound: *mut c_void)>,
+    pub drop_bound: Option<unsafe extern "C" fn(bound: *mut c_void)>,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+/// Arguments for `hk_device_create`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkDeviceCreateArgs {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub parent: *const HkDevice,
+    pub bus: *const HkBus,
+    pub class: *const HkClass,
+    pub devtype: *const u8,
+    pub devtype_len: usize,
+    pub data: *mut c_void,
+    pub drop_data: Option<unsafe extern "C" fn(data: *mut c_void)>,
+    pub devnode: Option<HkDevnodeFn>,
+    pub devnode_ctx: *mut c_void,
+    pub drop_devnode_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub attrs: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkDevice) -> i32>,
+    pub attrs_ctx: *mut c_void,
+    pub major: u16,
+    pub minor: u16,
+    pub has_devt: bool,
+    pub _pad: [u8; 3],
+}
+
+/// Operations table for a sysfs text attribute (`kernfs::Attr`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkAttrOps {
+    pub ctx: *mut c_void,
+    pub show: Option<unsafe extern "C" fn(ctx: *mut c_void, out: *mut HkSysBuf) -> i32>,
+    pub store: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            accepted_out: *mut usize,
+        ) -> i32,
+    >,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+/// Operations table for a sysfs binary attribute (`kernfs::BinAttr`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkBinAttrOps {
+    pub ctx: *mut c_void,
+    pub size: unsafe extern "C" fn(ctx: *mut c_void) -> u64,
+    pub read: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            off: u64,
+            buf: *mut u8,
+            len: usize,
+            read_out: *mut usize,
+        ) -> i32,
+    >,
+    pub write: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            off: u64,
+            data: *const u8,
+            len: usize,
+            written_out: *mut usize,
+        ) -> i32,
+    >,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+// ============================================================================
+// PCI, CharDev, GenDisk, TTY ops tables
+// ============================================================================
+
+/// One PCI device ID match entry (matches `hw::pci::driver::PciDeviceId`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HkPciId {
+    pub vendor: u32,
+    pub device: u32,
+    pub subvendor: u32,
+    pub subdevice: u32,
+    pub class: u32,
+    pub class_mask: u32,
+}
+
+/// Operations table for a dynamically registered character device.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkCharDevOps {
+    pub ctx: *mut c_void,
+    pub open: Option<unsafe extern "C" fn(ctx: *mut c_void, file: *const HkFile) -> i32>,
+    pub release: Option<unsafe extern "C" fn(ctx: *mut c_void, file: *const HkFile)>,
+    pub read: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            file: *const HkFile,
+            dst: *mut HkIovDest,
+            has_pos: bool,
+            pos: u64,
+            read_out: *mut usize,
+        ) -> i32,
+    >,
+    pub write: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            file: *const HkFile,
+            src: *mut HkIovSource,
+            has_pos: bool,
+            pos: u64,
+            written_out: *mut usize,
+        ) -> i32,
+    >,
+    pub llseek: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            file: *const HkFile,
+            offset: i64,
+            whence: i32,
+            new_pos_out: *mut u64,
+        ) -> i32,
+    >,
+    pub ioctl: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            file: *const HkFile,
+            cmd: u32,
+            arg: u64,
+            ret_out: *mut i64,
+        ) -> i32,
+    >,
+    pub poll: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, file: *const HkFile, pt: *mut HkPollTable) -> u16,
+    >,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub can_poll: bool,
+    pub positional: bool,
+    pub _pad: [u8; 6],
+}
+
+/// Queue limits passed to `hk_disk_add`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HkQueueLimits {
+    pub logical_block_size: u32,
+    pub physical_block_size: u32,
+    pub dma_alignment: u32,
+    pub rotational: bool,
+    pub _pad: [u8; 3],
+}
+
+/// Operations table for a dynamically registered bio-based `Disk`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkDiskOps {
+    pub ctx: *mut c_void,
+    pub submit_bio: unsafe extern "C" fn(ctx: *mut c_void, bio: *mut HkBio),
+    pub ioctl: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
+    >,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+/// Operations table for a dynamically registered TTY / console driver.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkTtyOps {
+    pub ctx: *mut c_void,
+    pub write: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        data: *const u8,
+        len: usize,
+        written_out: *mut usize,
+    ) -> i32,
+    pub stop: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub start: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub send_xchar: Option<unsafe extern "C" fn(ctx: *mut c_void, ch: u8)>,
+    pub write_room: Option<unsafe extern "C" fn(ctx: *mut c_void) -> usize>,
+    pub chars_in_buffer: Option<unsafe extern "C" fn(ctx: *mut c_void) -> usize>,
+    pub flush_buffer: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub shutdown: Option<unsafe extern "C" fn(ctx: *mut c_void, down: bool, drop_dtr: bool)>,
+    pub activate:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, admin: bool, up_out: *mut bool) -> i32>,
+    pub console_write: Option<unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize)>,
+    pub console_kick: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn drv_abi_layouts() {
+        assert_eq!(size_of::<HkBusOps>(), 40);
+        assert_eq!(size_of::<HkClassOps>(), 40);
+        assert_eq!(offset_of!(HkClassOps, is_block), 32);
+        assert_eq!(size_of::<HkDriverOps>(), 48);
+        assert_eq!(size_of::<HkDeviceCreateArgs>(), 120);
+        assert_eq!(offset_of!(HkDeviceCreateArgs, major), 112);
+        assert_eq!(offset_of!(HkDeviceCreateArgs, has_devt), 116);
+        assert_eq!(size_of::<HkAttrOps>(), 32);
+        assert_eq!(size_of::<HkBinAttrOps>(), 40);
+        assert_eq!(size_of::<HkPciId>(), 24);
+        assert_eq!(size_of::<HkCharDevOps>(), 80);
+        assert_eq!(offset_of!(HkCharDevOps, can_poll), 72);
+        assert_eq!(offset_of!(HkCharDevOps, positional), 73);
+        assert_eq!(size_of::<HkQueueLimits>(), 16);
+        assert_eq!(size_of::<HkDiskOps>(), 32);
+        assert_eq!(size_of::<HkTtyOps>(), 104);
+    }
+}

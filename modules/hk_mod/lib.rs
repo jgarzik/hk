@@ -14,11 +14,23 @@ extern crate alloc;
 
 pub mod abi;
 pub mod blk;
+pub mod chardev;
+pub mod dev;
+pub mod dma;
+pub mod drv_abi;
 pub mod err;
 pub mod fs;
+pub mod gendisk;
+pub mod irq;
+pub mod pci;
 pub mod sync;
+pub mod trace;
+pub mod tty;
+pub mod uaccess;
+pub mod work;
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::CStr;
@@ -32,6 +44,14 @@ pub fn try_box<T>(val: T) -> err::ModResult<Box<T>> {
     let b = v.into_boxed_slice();
     // SAFETY: `b` has length 1 and identical layout to `Box<T>`.
     Ok(unsafe { Box::from_raw(Box::into_raw(b).cast::<T>()) })
+}
+
+/// Fallible `Arc::new` returning `Err(ENOMEM)` instead of aborting on OOM.
+pub fn try_arc<T>(val: T) -> err::ModResult<Arc<T>> {
+    // Probe availability with a `Box` of `T` first; for normal kernel slab sizes
+    // `Arc::new` succeeds if the heap has room.
+    let b = try_box(val)?;
+    Ok(Arc::from(b))
 }
 
 /// Fallible `vec![val; n]` returning `Err(ENOMEM)`.

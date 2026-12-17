@@ -8,6 +8,8 @@
 //! strict W^X section mapping (`TEXT` R+X, `RODATA` R, `DATA`/`BSS` R+W NX).
 
 pub mod blk_exports;
+pub mod drv_abi;
+pub mod drv_exports;
 pub mod elf;
 pub mod exports;
 pub mod fs_abi;

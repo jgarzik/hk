@@ -85,24 +85,32 @@ const DYN_MAJOR_MAX: DevMajor = 254;
 
 /// Block majors in use (Linux major_names, under the major_names_lock
 /// mutex)
-static MAJORS: crate::sync::Mutex<BTreeMap<DevMajor, &'static str>> =
+static MAJORS: crate::sync::Mutex<BTreeMap<DevMajor, alloc::borrow::Cow<'static, str>>> =
     crate::sync::Mutex::new(BTreeMap::new());
 
 /// Register block major `major` for `name`; 0 picks the highest free
 /// one (Linux register_blkdev). Returns the major.
 pub fn register_blkdev(major: DevMajor, name: &'static str) -> Result<DevMajor, KernelError> {
+    register_blkdev_dyn(major, alloc::borrow::Cow::Borrowed(name))
+}
+
+/// Register block major `major` with an owned or static name (for loadable `.ko` modules).
+pub fn register_blkdev_dyn(
+    major: DevMajor,
+    name: alloc::borrow::Cow<'static, str>,
+) -> Result<DevMajor, KernelError> {
     let mut m = MAJORS.lock();
     let major = if major == 0 {
         (1..=DYN_MAJOR_MAX)
             .rev()
             .find(|n| !m.contains_key(n))
             .ok_or(KernelError::Busy)?
-    } else if m.get(&major).is_some_and(|n| *n != name) {
+    } else if m.get(&major).is_some_and(|n| n.as_ref() != name.as_ref()) {
         return Err(KernelError::Busy);
     } else {
         major
     };
-    m.insert(major, name);
+    m.entry(major).or_insert(name);
     Ok(major)
 }
 

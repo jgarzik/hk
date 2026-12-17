@@ -37,7 +37,8 @@ pub mod serial_core;
 pub mod termios;
 pub mod tty_dev;
 
-use alloc::sync::Arc;
+use alloc::borrow::Cow;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
@@ -423,7 +424,7 @@ impl core::ops::Deref for TtyDriverRef {
 /// device that can be accessed via the character device interface.
 pub struct Tty {
     /// Device name (e.g., "ttyS0", "ttyUSB0")
-    name: &'static str,
+    name: Cow<'static, str>,
     /// Device number (/dev node)
     dev: DevId,
     /// Terminal settings
@@ -502,6 +503,8 @@ pub struct Tty {
     other_closed: AtomicBool,
     /// Unix98 pty end descriptor (None for hardware ttys)
     pty: Option<Arc<pty::PtyEnd>>,
+    /// Owning loadable module (for dynamically registered module ttys such as `ftdi_sio`)
+    owner: Option<Weak<crate::module::Module>>,
 }
 
 impl Tty {
@@ -527,13 +530,56 @@ impl Tty {
         termios: Termios,
         end: Arc<pty::PtyEnd>,
     ) -> Result<Arc<Self>, KernelError> {
-        let mut arc = crate::util::kalloc::try_arc_uninit::<Self>()?;
-        let p = Arc::get_mut(&mut arc)
-            .expect("alloc_pty: fresh Arc is unshared")
-            .as_mut_ptr();
-        let icanon = termios.c_lflag & termios::ICANON != 0;
         let mut port = TtyPort::new();
         port.closing_wait = u32::from(serial_core::ASYNC_CLOSING_WAIT_NONE);
+        Self::alloc_in_place(
+            Cow::Borrowed(name),
+            dev,
+            driver,
+            termios,
+            Some(end),
+            port,
+            None,
+        )
+    }
+
+    /// Allocate a dynamically registered hardware/module TTY (e.g. `ttyUSB0`
+    /// from `ftdi_sio.ko`) directly on the heap without placing ~14 KiB on the
+    /// stack, and initialize its per-port flip work item.
+    pub fn alloc_dyn(
+        name: alloc::string::String,
+        dev: DevId,
+        driver: Arc<dyn TtyDriver>,
+        owner: Option<Weak<crate::module::Module>>,
+    ) -> Result<Arc<Self>, KernelError> {
+        let termios = driver.init_termios();
+        let tty = Self::alloc_in_place(
+            Cow::Owned(name),
+            dev,
+            driver,
+            termios,
+            None,
+            TtyPort::new(),
+            owner,
+        )?;
+        flip::register_dyn(&tty)?;
+        Ok(tty)
+    }
+
+    fn alloc_in_place(
+        name: Cow<'static, str>,
+        dev: DevId,
+        driver: Arc<dyn TtyDriver>,
+        termios: Termios,
+        pty: Option<Arc<pty::PtyEnd>>,
+        port: TtyPort,
+        owner: Option<Weak<crate::module::Module>>,
+    ) -> Result<Arc<Self>, KernelError> {
+        let mut arc = crate::util::kalloc::try_arc_uninit::<Self>()?;
+        let p = Arc::get_mut(&mut arc)
+            .expect("alloc_in_place: fresh Arc is unshared")
+            .as_mut_ptr();
+        let icanon = termios.c_lflag & termios::ICANON != 0;
         // SAFETY: `p` is an unshared, writable allocation of `Tty`. Every field
         // is initialized below (verified exhaustively by the destructuring check).
         unsafe {
@@ -575,7 +621,8 @@ impl Tty {
             (&raw mut (*p).io_error).write(AtomicBool::new(false));
             (&raw mut (*p).port).write(crate::sync::Mutex::new(port));
             (&raw mut (*p).other_closed).write(AtomicBool::new(false));
-            (&raw mut (*p).pty).write(Some(end));
+            (&raw mut (*p).pty).write(pty);
+            (&raw mut (*p).owner).write(owner);
             // Compile-time check that every field of `Tty` was initialized above.
             let _ = |t: &Self| {
                 let Self {
@@ -609,6 +656,7 @@ impl Tty {
                     port: _,
                     other_closed: _,
                     pty: _,
+                    owner: _,
                 } = t;
             };
             Ok(arc.assume_init())
@@ -624,7 +672,7 @@ impl Tty {
         port: TtyPort,
     ) -> Self {
         Self {
-            name,
+            name: Cow::Borrowed(name),
             dev,
             termios: Mutex::new(KTermios::from_termios(termios)),
             termios_locked: Mutex::new(Termios::zero()),
@@ -657,7 +705,13 @@ impl Tty {
             port: crate::sync::Mutex::new(port),
             other_closed: AtomicBool::new(false),
             pty,
+            owner: None,
         }
+    }
+
+    /// Owning loadable module, if this tty was created by a `.ko` driver.
+    pub fn owner(&self) -> Option<Arc<crate::module::Module>> {
+        self.owner.as_ref().and_then(Weak::upgrade)
     }
 
     /// Unix98 pty end info, if this tty is a pty master or slave
@@ -707,8 +761,8 @@ impl Tty {
     }
 
     /// Device name (/dev node)
-    pub fn name(&self) -> &'static str {
-        self.name
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Device number
@@ -1238,7 +1292,7 @@ impl Tty {
         let console = crate::console::console_ttys()
             .iter()
             .flatten()
-            .any(|t| core::ptr::eq(*t, self));
+            .any(|t| core::ptr::eq(t.as_ptr(), self));
         let mut port = self.port.lock();
         let down = !console && port.initialized;
         if down {
@@ -1379,7 +1433,7 @@ impl Tty {
 // Implement CharDevice for Tty
 impl CharDevice for Tty {
     fn name(&self) -> &str {
-        self.name
+        &self.name
     }
 
     /// tty_fops has tty_poll
@@ -1467,7 +1521,7 @@ impl CharDevice for Tty {
 // This allows a TTY to be used as a kernel console
 impl ConsoleDriver for Tty {
     fn name(&self) -> &str {
-        self.name
+        &self.name
     }
 
     /// Bytes straight to the hardware (no line discipline), LF as CR LF,
@@ -1525,6 +1579,9 @@ pub(crate) struct Redirect {
     /// final place by then), for a hangup to take it off the O_ASYNC
     /// list; null if it never armed
     file: AtomicPtr<File>,
+    /// Pins the owning `.ko` module while this tty file stays open (including
+    /// opens via `/dev/console` or `/dev/tty`).
+    _mod_ref: Option<crate::module::ModuleRef>,
 }
 
 impl Redirect {
@@ -1541,11 +1598,16 @@ impl Redirect {
     /// open failed before it was listed finds nothing to drop; one
     /// that failed later drops it as any release
     pub(crate) fn open(file: &File, tty: TtyRef, via: Via) -> Result<(), KernelError> {
+        let mod_ref = match tty.owner() {
+            Some(m) => Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDevice)?),
+            None => None,
+        };
         let r = try_arc(Redirect {
             tty: tty.clone(),
             console: via == Via::Console,
             hung: AtomicBool::new(false),
             file: AtomicPtr::new(core::ptr::null_mut()),
+            _mod_ref: mod_ref,
         })?;
         tty.opened(r, file, via)
     }
@@ -1585,7 +1647,7 @@ struct TtyChar(&'static Tty);
 
 impl CharDevice for TtyChar {
     fn name(&self) -> &str {
-        self.0.name
+        &self.0.name
     }
 
     fn can_poll(&self) -> bool {
@@ -1691,6 +1753,87 @@ pub fn console_active_changed() {
     if let Some(a) = CONS_ACTIVE.get() {
         a.notify();
     }
+}
+
+/// A dynamically allocated tty (`Arc<Tty>`) as a registered character device.
+pub struct TtyCharDyn(pub Arc<Tty>);
+
+impl CharDevice for TtyCharDyn {
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    fn can_poll(&self) -> bool {
+        true
+    }
+
+    fn owner(&self) -> Option<Arc<crate::module::Module>> {
+        self.0.owner()
+    }
+
+    fn open(&self, file: &File) -> Result<(), KernelError> {
+        Redirect::open(file, TtyRef::Dyn(self.0.clone()), Via::Node)
+    }
+
+    fn release(&self, file: &File) {
+        Redirect::release(file);
+    }
+
+    fn read(&self, file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
+        CharDevice::read(&*self.0, file, to)
+    }
+
+    fn write(&self, file: &File, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
+        CharDevice::write(&*self.0, file, from)
+    }
+
+    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+        CharDevice::ioctl(&*self.0, file, cmd, arg)
+    }
+
+    fn fasync(&self, file: &File, fd: i32, on: bool) -> Option<Result<(), KernelError>> {
+        CharDevice::fasync(&*self.0, file, fd, on)
+    }
+
+    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+        CharDevice::poll(&*self.0, file, pt)
+    }
+}
+
+/// Wrapper implementing [`ConsoleDriver`] for a dynamically allocated [`Arc<Tty>`].
+pub struct DynTtyConsole(pub Arc<Tty>);
+
+impl ConsoleDriver for DynTtyConsole {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn write(&self, data: &[u8]) {
+        self.0.driver.console_write(data);
+    }
+
+    fn flush(&self) {
+        self.0.driver.flush();
+    }
+
+    fn kick(&self) {
+        self.0.driver.console_kick();
+    }
+
+    fn tty_ref(&self) -> Option<TtyRef> {
+        Some(TtyRef::Dyn(self.0.clone()))
+    }
+}
+
+/// The class device of a dynamically allocated port's tty, below the port's device.
+pub fn tty_register_device_dyn(tty: &Arc<Tty>, parent: &Arc<Device>) -> Option<Arc<Device>> {
+    device_create(DeviceInfo {
+        parent: Some(parent),
+        class: Some(&TTY_CLASS),
+        devt: Some(tty.dev),
+        ..DeviceInfo::named(tty.name())
+    })
+    .ok()
 }
 
 /// Initialize a dynamically-bound tty's termios and register its character

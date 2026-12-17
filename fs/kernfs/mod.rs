@@ -251,6 +251,16 @@ impl Drop for ActiveBreak<'_> {
     }
 }
 
+/// Owned variant of [`ActiveBreak`] holding an `Arc<KNode>` (for FFI / `.ko`
+/// modules that return an opaque break guard across the C ABI).
+pub struct OwnedActiveBreak(Arc<KNode>);
+
+impl Drop for OwnedActiveBreak {
+    fn drop(&mut self) {
+        self.0.active.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 impl KNode {
     /// Break active protection for the current thread (caller must already hold
     /// an [`Active`] reference via a kernfs `show`/`store` callback).
@@ -260,6 +270,15 @@ impl KNode {
             self.drain.wake_all();
         }
         ActiveBreak(self)
+    }
+
+    /// Owned variant of [`break_active_protection`](Self::break_active_protection).
+    pub fn break_active_protection_owned(self: &Arc<Self>) -> OwnedActiveBreak {
+        let v = self.active.fetch_sub(1, Ordering::AcqRel) - 1;
+        if v == DEACTIVATED {
+            self.drain.wake_all();
+        }
+        OwnedActiveBreak(self.clone())
     }
 }
 
