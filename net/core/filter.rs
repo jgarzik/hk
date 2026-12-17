@@ -12,12 +12,12 @@
 //!
 //! No locks: a `Filter` is immutable and shared by `Arc`.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::bpf::BpfInsn;
 use crate::bpf::classic::{self, SKF_AD_OFF, SKF_LL_OFF, SKF_NET_OFF, ad};
 pub use crate::bpf::classic::{BPF_MAXINSNS, Insn};
-use crate::bpf::convert;
+use crate::bpf::{BpfInsn, BpfProg, convert, interp};
 use crate::util::error::KernelError;
 
 /// What a program may inspect besides the packet bytes
@@ -79,24 +79,83 @@ impl classic::Env for Ctx<'_> {
     }
 }
 
-/// A socket filter: a checked classic program, converted to eBPF
+/// 64-byte prefix of Linux `struct __sk_buff` passed as `R1` to native
+/// `BPF_PROG_TYPE_SOCKET_FILTER` eBPF programs (`SO_ATTACH_BPF`).
+struct SkBuffEnv([u8; 64]);
+
+impl SkBuffEnv {
+    fn from_ctx(c: &Ctx<'_>) -> Self {
+        let mut b = [0u8; 64];
+        b[0..4].copy_from_slice(&(c.data.len() as u32).to_ne_bytes()); // len
+        b[4..8].copy_from_slice(&u32::from(c.pkt_type).to_ne_bytes()); // pkt_type
+        b[8..12].copy_from_slice(&c.mark.to_ne_bytes()); // mark
+        // Linux __sk_buff.protocol is network-byte-order __be16 zero-extended to u32.
+        b[16..20].copy_from_slice(&u32::from(c.protocol.to_be()).to_ne_bytes());
+        b[36..40].copy_from_slice(&c.ifindex.to_ne_bytes()); // ingress_ifindex
+        b[40..44].copy_from_slice(&c.ifindex.to_ne_bytes()); // ifindex
+        Self(b)
+    }
+}
+
+impl interp::Env for SkBuffEnv {
+    fn ctx(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[derive(Debug)]
+enum FilterProg {
+    /// Classic BPF converted to eBPF (`SO_ATTACH_FILTER`), retaining the
+    /// original classic instructions for `SO_GET_FILTER`.
+    Classic { prog: Vec<BpfInsn>, orig: Vec<Insn> },
+    /// Native verified eBPF `BPF_PROG_TYPE_SOCKET_FILTER` (`SO_ATTACH_BPF`).
+    Ebpf(Arc<BpfProg>),
+}
+
+/// A socket filter: either a classic BPF program (`SO_ATTACH_FILTER`) or a
+/// native eBPF socket filter (`SO_ATTACH_BPF`).
 #[derive(Debug)]
 pub struct Filter {
-    prog: Vec<BpfInsn>,
+    inner: FilterProg,
 }
 
 impl Filter {
-    /// Check a program (Linux bpf_check_basics_ok + bpf_check_classic)
-    /// and convert it (bpf_migrate_filter)
+    /// Check a classic program (Linux bpf_check_basics_ok + bpf_check_classic)
+    /// and convert it (bpf_migrate_filter), keeping the original instructions
+    /// for `SO_GET_FILTER`.
     pub fn new(insns: Vec<Insn>) -> Result<Self, KernelError> {
         classic::check(&insns)?;
         let prog = convert::convert(&insns, &convert::SOCKET)?;
-        Ok(Self { prog })
+        Ok(Self {
+            inner: FilterProg::Classic { prog, orig: insns },
+        })
+    }
+
+    /// Wrap a verified `BPF_PROG_TYPE_SOCKET_FILTER` eBPF program (`SO_ATTACH_BPF`).
+    pub fn from_ebpf(prog: Arc<BpfProg>) -> Self {
+        Self {
+            inner: FilterProg::Ebpf(prog),
+        }
+    }
+
+    /// Original classic BPF instructions for `SO_GET_FILTER` (`None` for eBPF,
+    /// which returns `-EACCES` matching Linux `sk_get_filter`).
+    pub fn orig_insns(&self) -> Option<&[Insn]> {
+        match &self.inner {
+            FilterProg::Classic { orig, .. } => Some(orig),
+            FilterProg::Ebpf(_) => None,
+        }
     }
 
     /// Run the program: bytes of the packet to keep (0 = drop)
     pub fn run(&self, c: &Ctx<'_>) -> u32 {
-        convert::run(&self.prog, &[], c)
+        match &self.inner {
+            FilterProg::Classic { prog, .. } => convert::run(prog, &[], c),
+            FilterProg::Ebpf(prog) => {
+                let mut env = SkBuffEnv::from_ctx(c);
+                interp::run(prog.insns(), &mut env).unwrap_or(0) as u32
+            }
+        }
     }
 }
 

@@ -306,7 +306,50 @@ impl Sock {
         s.bound_dev_if.store(p.bound_dev_if(), Ordering::Relaxed);
         s.peek_off
             .store(p.peek_off.load(Ordering::Relaxed), Ordering::Relaxed);
+        // Linux sk_clone_lock: accepted child inherits listener's socket filter.
+        *s.filter.get_mut() = p.filter.read().clone();
         s
+    }
+
+    /// Run any attached classic or eBPF socket filter (`SO_ATTACH_FILTER` /
+    /// `SO_ATTACH_BPF`) against `skb` (Linux `sk_filter_trim_cap`): returns
+    /// `false` to drop (`res == 0`), otherwise trims `skb` to `max(cap, res)`
+    /// when smaller than `skb.len()`.
+    pub fn filter_trim_cap(
+        &self,
+        skb: &mut crate::net::skb::SkBuff,
+        cap: usize,
+        protocol: u16,
+    ) -> bool {
+        let filter = self.filter.read().clone();
+        let Some(f) = filter else {
+            return true;
+        };
+        let data = skb.data();
+        let (frame, net_off) = match (skb.frame_from_mac(), skb.network_packet()) {
+            (Some(mac), Some(nh)) => (mac, mac.len().saturating_sub(nh.len())),
+            (Some(mac), None) => (mac, 0),
+            (None, Some(nh)) => (nh, 0),
+            (None, None) => (data, 0),
+        };
+        let res = f.run(&crate::net::filter::Ctx {
+            data,
+            frame,
+            net_off,
+            protocol,
+            pkt_type: skb.pkt_type.num(),
+            ifindex: skb.dev.as_ref().map_or(0, |d| d.ifindex()),
+            hatype: skb.dev.as_ref().map_or(0, |d| d.link().dev_type),
+            mark: 0,
+        });
+        if res == 0 {
+            return false;
+        }
+        let keep = (res as usize).max(cap);
+        if keep < data.len() {
+            skb.set_len(keep);
+        }
+        true
     }
 
     // --- flags -----------------------------------------------------------

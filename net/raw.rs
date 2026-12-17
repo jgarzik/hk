@@ -686,6 +686,9 @@ pub fn raw_deliver(net: &NetNamespace, skb: &SkBuff) -> bool {
         if c.push(nhoff).is_none() {
             return;
         }
+        if !s.sk.filter_trim_cap(&mut c, 1, 0x0800) {
+            return;
+        }
         dgram::prepare(&mut c, info, 0);
         let _ = s.rxq.enqueue(&s.sk, c);
     })

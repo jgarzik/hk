@@ -598,29 +598,11 @@ impl NlSock {
         self.rxq.lock().push_back(skb);
     }
 
-    /// Run the socket's attached cBPF filter (Linux sk_filter_trim_cap(..., 1)
-    /// in do_one_broadcast): returns false to drop, otherwise trims `skb` to
-    /// `max(1, res)` when smaller than the message length.
+    /// Run the socket's attached cBPF/eBPF filter (Linux sk_filter_trim_cap(..., 1)):
+    /// returns false to drop, otherwise trims `skb` to `max(1, res)` when smaller
+    /// than the message length.
     fn run_filter(&self, skb: &mut SkBuff) -> bool {
-        let filter = self.sk.filter.read().clone();
-        let Some(f) = filter else {
-            return true;
-        };
-        let data = skb.data();
-        let res = f.run(&crate::net::filter::Ctx {
-            data,
-            frame: data,
-            mark: self.sk.mark.load(Ordering::Relaxed),
-            ..Default::default()
-        });
-        if res == 0 {
-            return false;
-        }
-        let keep = (res as usize).max(1);
-        if keep < data.len() {
-            skb.set_len(keep);
-        }
-        true
+        self.sk.filter_trim_cap(skb, 1, 0)
     }
 
     /// Queue a kernel message (reply, ACK, notification, broadcast): runs any

@@ -598,6 +598,9 @@ pub fn ping_rcv(net: &NetNamespace, skb: &SkBuff) {
     // A clone that cannot be allocated drops the reply (Linux ping_rcv:
     // skb_clone(GFP_ATOMIC) failure)
     if let Some(mut c) = skb.clone_gfp(Gfp::ATOMIC) {
+        if !s.sk.filter_trim_cap(&mut c, 1, 0x0800) {
+            return;
+        }
         dgram::prepare(&mut c, info, 0);
         let _ = s.rxq.enqueue(&s.sk, c);
     }

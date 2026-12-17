@@ -29,6 +29,7 @@ pub mod rtnl_link_set;
 pub mod sk;
 pub mod snmp;
 pub mod sock_diag;
+pub mod sock_filter;
 pub mod sockcore;
 pub mod sockets;
 pub mod sockopts;

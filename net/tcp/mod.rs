@@ -933,7 +933,18 @@ impl TcpSock {
     /// A request whose listener stopped listening is dropped and the
     /// segment handed back to be looked up again (Linux tcp_v4_rcv:
     /// inet_csk_reqsk_queue_drop_and_put, goto lookup).
-    fn rcv(&self, skb: Box<SkBuff>, t: Tuple) -> Option<Box<SkBuff>> {
+    fn rcv(&self, mut skb: Box<SkBuff>, t: Tuple) -> Option<Box<SkBuff>> {
+        // Linux tcp_v4_rcv -> tcp_filter(): run attached cBPF/eBPF filter on
+        // the TCP segment (header + payload) before locking the socket; never
+        // trims below the TCP header length `doff`.
+        if skb.len() >= 20 {
+            let doff = (((skb.data()[12] >> 4) as usize) * 4)
+                .max(20)
+                .min(skb.len());
+            if !self.sk.filter_trim_cap(&mut skb, doff, 0x0800) {
+                return None;
+            }
+        }
         let mut b = self.lock.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {

@@ -333,9 +333,7 @@ without it).
 
 **Location**: `net/packet/`
 
-Not implemented: SO_ATTACH_BPF, SO_GET_FILTER, and
-socket filters on non-packet sockets (ENOPROTOOPT; Linux runs them on
-every socket). Memberships only count promiscuity/allmulti users (the
+Memberships only count promiscuity/allmulti users (the
 drivers have no promiscuous or multicast filtering; set_promisc is a
 no-op on e1000 and virtio-net, which has no control queue: QEMU then
 delivers all frames).
@@ -349,10 +347,8 @@ prb_calc_retire_blk_tmo derives it from the block size on links of
 1 Gb/s and up, e.g. e1000, r8169). tp_rxhash (TP_FT_REQ_FILL_RXHASH) is a jhash of the flow, not
 Linux's siphash flow-dissector hash.
 Fanout: PACKET_FANOUT_FLAG_DEFRAG is kept but IPv4 fragments are not
-reassembled before hashing (Linux ip_check_defrag); PACKET_FANOUT_EBPF
-groups take no program (hk has no bpf(2): PACKET_FANOUT_DATA is EBADF
-or EINVAL, frames go to member 0); the flow hash is a jhash of the
-IPv4 5-tuple, not Linux's siphash flow dissector.
+reassembled before hashing (Linux ip_check_defrag); the flow hash is a
+jhash of the IPv4 5-tuple, not Linux's siphash flow dissector.
 PACKET_VNET_HDR: no GSO, so a send whose virtio_net_hdr asks for
 segmentation (longer than gso_size) is EINVAL where Linux segments it,
 and a NEEDS_CSUM checksum is completed in software before transmit
@@ -1305,7 +1301,3 @@ systemd degrades around cleanly:
 - **`autofs4` idle expiry (`fs/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
   `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
   time-based idle-timeout expiry returns `EAGAIN` (nothing expired).
-- **Classic socket filters outside `AF_PACKET` and `AF_NETLINK` (`net/socket.rs`)**:
-  `SO_ATTACH_FILTER`, `SO_DETACH_FILTER`, and `SO_LOCK_FILTER` currently
-  return `ENOPROTOOPT` on TCP/UDP/raw/ping/unix sockets until Phase 3
-  (`NW`) wires `Sock.filter` into their receive paths.

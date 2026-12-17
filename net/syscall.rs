@@ -223,6 +223,11 @@ pub fn sys_getsockopt(
     if len < 0 {
         return Err(KernelError::InvalidArgument);
     }
+    if level == SOL_SOCKET && opt == crate::net::socket::SO_GET_FILTER {
+        let n = crate::net::socket::sock_get_filter(&*s, val, len as usize)?;
+        lenp.write(&(n as u32))?;
+        return Ok(());
+    }
     let v = OptIn {
         ptr: val.addr(),
         len: len as usize,

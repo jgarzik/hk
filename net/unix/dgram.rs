@@ -165,6 +165,11 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
         Some(a) => find_other(&s.sk.net, a, s.sk.stype)?,
         None => s.peer().ok_or(KernelError::NotConnected)?,
     };
+    // Linux unix_dgram_sendmsg: run receiver's socket filter; drop silently
+    // returning `len` to the sender.
+    if !other.sk.filter_trim_cap(&mut skb, 1, 0) {
+        return Ok(len);
+    }
     add_creds(&mut skb, s, &other);
     // Its Arc before any lock (Linux: the skb is allocated first)
     let mut skb = Some(try_arc_gfp(skb, Gfp::KERNEL)?);

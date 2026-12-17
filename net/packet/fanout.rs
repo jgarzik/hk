@@ -497,8 +497,14 @@ pub fn set_data(s: &PacketSock, v: OptIn) -> Result<(), KernelError> {
                 return Err(KernelError::InvalidArgument);
             }
             let fd = v.int()?;
-            crate::fs::io::fget(fd).map_err(|_| KernelError::BadFd)?;
-            Err(KernelError::InvalidArgument)
+            let (prog, prog_type) = crate::bpf::fd::get_bpf_prog_info_from_fd(fd)?;
+            if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
+                return Err(KernelError::InvalidArgument);
+            }
+            let filter = try_arc(Filter::from_ebpf(prog))?;
+            let old = f.bpf.write().replace(filter);
+            drop(old);
+            Ok(())
         }
         _ => Err(KernelError::InvalidArgument),
     }

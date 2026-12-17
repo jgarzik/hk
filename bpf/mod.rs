@@ -13,7 +13,7 @@
 
 pub mod classic;
 pub mod convert;
-mod fd;
+pub(crate) mod fd;
 mod insn;
 pub mod interp;
 mod map;
