@@ -890,8 +890,8 @@ TTYs (3.9): jobctrl CTTY_LOCK (spin) → TASKLIST (read) → Tty.ctrl
     the SIGTTOU send (the TOSTOP check): held by a writer across the
     whole write(2) and its driver writes; never nested with read_lock or
     buf_lock; Tty.buf_lock (sleeping Mutex, Linux
-    tty_bufhead.lock) → Tty.ldata: held by the flip thread across
-    feeding input and by flush_input; Tty.flip (IrqSpinlock leaf,
+    tty_bufhead.lock) → Tty.ldata: held by the port's flip work on SYSTEM_WQ
+    across feeding input and by flush_input; Tty.flip (IrqSpinlock leaf,
     also under IrqDesc.lock in the UART handler). No tty spin lock is held
     across a signal, a sleep or a driver write; Tty.buf_lock and
     Tty.ldata are. Tty.files (sleeping, Linux tty_lock; outermost) →
@@ -5448,7 +5448,7 @@ context. Per-TTY locks use Mutex and are accessed from process context only.
 | `PRINTK` | `printk.rs` | `IrqSpinlock<PrintkState>` | Protects ring buffer state |
 | `CONSOLE_REGISTRY` | `console.rs` | `IrqSpinlock<ConsoleRegistry>` | Protects console driver list |
 | `UartPort.cfg` (8250 `SerialTty`, PL011) | `tty/serial_core.rs` | spin `Mutex<UartCfg>`, thread context | What TIOCSSERIAL changes of a port (Linux uart_port's irq, flags, uartclk, custom_divisor, fifosize under port->mutex): taken under the tty's `port` mutex by TIOC[GS]SERIAL, alone by probe (the interrupt number). A leaf |
-| `UartPort.xmit` (8250 `SerialTty`, PL011) | `tty/serial_core.rs` | `IrqSpinlock<Xmit>` | A UART's port lock (Linux uart_port.lock) and its transmit buffer (4 KiB, Linux xmit_fifo). A tty write (under the tty's `write_lock`, or N_TTY echo from the flip thread) copies into it and starts the transmitter under it (Linux uart_write); the TX interrupt (8250 THRE, PL011 TXIS) or, for a port without one, its HARD poll timer refills the transmitter under it (Linux serial8250_tx_chars, pl011_tx_chars, serial8250_timeout); the driver's interrupt-enable shadow (8250 IER, PL011 IMSC), the stopped flag (Linux tty->flow.stopped as uart_tx_stopped reads it; uart_stop, uart_start) and the pending flow control character (Linux x_char, uart_send_xchar) change under it. A console write holds it for the whole message (under `OUTPUT_LOCK`, any context; only tried during an oops, as Linux), so console output never interleaves with a tty write's bytes. Order: -> the timer wheel lock (arming the poll timer); nothing else. Writers are woken (`Tty.write_wait`) after it is released: a wakeup takes run-queue locks, and printk, so the console write, may run under one; the interrupt handler reads input (the flip buffer) before taking it |
+| `UartPort.xmit` (8250 `SerialTty`, PL011) | `tty/serial_core.rs` | `IrqSpinlock<Xmit>` | A UART's port lock (Linux uart_port.lock) and its transmit buffer (4 KiB, Linux xmit_fifo). A tty write (under the tty's `write_lock`, or N_TTY echo from flip work) copies into it and starts the transmitter under it (Linux uart_write); the TX interrupt (8250 THRE, PL011 TXIS) or, for a port without one, its HARD poll timer refills the transmitter under it (Linux serial8250_tx_chars, pl011_tx_chars, serial8250_timeout); the driver's interrupt-enable shadow (8250 IER, PL011 IMSC), the stopped flag (Linux tty->flow.stopped as uart_tx_stopped reads it; uart_stop, uart_start) and the pending flow control character (Linux x_char, uart_send_xchar) change under it. A console write holds it for the whole message (under `OUTPUT_LOCK`, any context; only tried during an oops, as Linux), so console output never interleaves with a tty write's bytes. Order: -> the timer wheel lock (arming the poll timer); nothing else. Writers are woken (`Tty.write_wait`) after it is released: a wakeup takes run-queue locks, and printk, so the console write, may run under one; the interrupt handler reads input (the flip buffer) before taking it |
 
 All three use `IrqSpinlock` for IRQ safety - see Section 3.6 for details.
 
@@ -5477,14 +5477,14 @@ Each `Tty` struct contains:
 | `flow` | `Mutex<Flow>` (spin, thread context) | Output flow control (Linux `tty->flow` under `flow.lock`): stopped, and stopped by TCOOFF. TCXONC stops and restarts output under it, calling the driver's stop/start (→ `UartPort.xmit`); writers are woken after it is released (Linux `__start_tty`'s tty_wakeup runs under flow.lock) |
 | `throttle` | `sync::Mutex<bool>` (sleeping) | The driver is throttled (Linux `TTY_THROTTLED` under `throttle_mutex`): N_TTY throttles it under `ldata` when the read ring nearly fills and unthrottles it under `ldata` when a read has emptied it (Linux n_tty_check_throttle, n_tty_check_unthrottle; both run under `ldata`, so Linux's flow_change protocol for concurrent producer and reader is not needed); the driver's throttle (a UART: STOP under IXOFF) runs under it → `termios`, the port lock |
 | `closing` | `AtomicBool` | A last close is draining output (Linux `tty->closing`): input does only flow control meanwhile |
-| `fasync` | `FasyncList` (RCU, 3.11) | O_ASYNC files (Linux `tty->fasync`): N_TTY input sends their SIGIO under `ldata` (Linux: under termios_rwsem), at each canonical line end, or after non-canonical input, then wakes `read_wait`. A write stopped short with files listening sets `do_write_wakeup` (atomic, Linux TTY_DO_WRITE_WAKEUP); the next `write_wakeup` clears it and sends SIGIO POLL_OUT (Linux n_tty_write_wakeup) with no lock held, or under `ldata` from the echo's driver write. Deviation: Linux sends it from the TX interrupt (uart_write_wakeup -> tty_wakeup); hk's signal locks are thread context only (3.7), so a wakeup in an interrupt handler sets `wakeup_due` and the flip thread sends it |
+| `fasync` | `FasyncList` (RCU, 3.11) | O_ASYNC files (Linux `tty->fasync`): N_TTY input sends their SIGIO under `ldata` (Linux: under termios_rwsem), at each canonical line end, or after non-canonical input, then wakes `read_wait`. A write stopped short with files listening sets `do_write_wakeup` (atomic, Linux TTY_DO_WRITE_WAKEUP); the next `write_wakeup` clears it and sends SIGIO POLL_OUT (Linux n_tty_write_wakeup) with no lock held, or under `ldata` from the echo's driver write. Deviation: Linux sends it from the TX interrupt (uart_write_wakeup -> tty_wakeup); hk's signal locks are thread context only (3.7), so a wakeup in an interrupt handler sets `wakeup_due` and queues `Tty.flip_work` on `SYSTEM_WQ` |
 
 `termios` and `ctrl` are spin locks taken in thread context only,
 briefly, never across a signal, a sleep or a driver write: the SIGWINCH
 of TIOCSWINSZ and the SIGHUP/SIGCONT of giving up a controlling tty are
-sent after `ctrl` is dropped. `ldata` (sleeping, thread context: the
-flip thread, readers, TIOCINQ, input flushes and termios changes from
-ioctl) is taken with no spin lock held and orders above `termios`
+sent after `ctrl` is dropped. `ldata` (sleeping, thread context: flip
+work on `SYSTEM_WQ`, readers, TIOCINQ, input flushes and termios changes
+from ioctl) is taken with no spin lock held and orders above `termios`
 (input processing reads termios and set_termios swaps it under `ldata`,
 so an ICANON change is applied atomically, as Linux's `termios_rwsem`).
 Under `ldata` N_TTY queues echo in its ring and writes it to the driver
@@ -5499,22 +5499,24 @@ a pty master drains its flip buffer after `other_closed` is observed in
 `n_tty::read`).
 
 Input (`tty/flip.rs`, Linux tty_buffer.c): the UART handler (IRQ
-context, under its line's `IrqDesc.lock`) drains its FIFO into `Tty.flip` (leaf), sets
-`flip::PENDING` and wakes `flip::FLIP_WAIT`; the `ttyflip` kernel thread
-takes the bytes out (`flip`, released before the line discipline runs)
-and feeds them to N_TTY, which wakes `read_wait` under `ldata`. Order:
-`IrqDesc.lock` → `Tty.flip`; `IrqDesc.lock` → wait queue head (the wakeup).
+context, under its line's `IrqDesc.lock`) drains its FIFO into `Tty.flip`
+(leaf) and queues the port's `Tty.flip_work` (`spin::Once<Arc<IrqSpinlock<Work>>>`,
+Linux `tty_bufhead.work`) on `SYSTEM_WQ` (IRQ-safe, no allocation). The
+`kworker/system` worker runs `deferred_wakeup` and `flush_to_ldisc`
+(taking `buf_lock`, peeking/consuming `Tty.flip`, and feeding N_TTY,
+which wakes `read_wait` under `ldata`). Driver `remove()` calls
+`flip::flush_work` (sleeping, no lock held) after freeing the port's IRQ.
+Order: `IrqDesc.lock` → `Tty.flip` (released) → `Work` lock → `SYSTEM_WQ.inner`
+→ wait queue head.
 
 Unix98 ptys and `devpts` (`tty/pty.rs`, `fs/devpts.rs`):
-- `tty::flip::DYN_TTYS` (`sync::Mutex<Vec<Weak<Tty>>>`, sleeping leaf): tracks
-  dynamically allocated pty `Tty` instances for `flip_thread`; locked only on
-  pty creation (`register_dyn`) and by `flip_thread` to snapshot live `Arc<Tty>`
-  references before dropping it and calling `flush_to_ldisc`. Never nested with
-  any `Tty` lock.
+- Each pty master and slave initializes its own `Tty.flip_work` on creation
+  (`flip::register_dyn`) with a `Weak<Tty>` callback (no global dynamic tty
+  list and no reference cycle on teardown).
 - `fs::devpts::PtsFsInfo.opts` (`sync::Mutex<PtsOpts>`, sleeping leaf):
   protects each devpts mount's mount options; released before
   `libfs::simple_create` / `simple_recursive_removal` (`i_rwsem`) and never
-  nested with any `Tty` lock or `DYN_TTYS`. `PtsFsInfo.ida` (`Ida` leaf
+  nested with any `Tty` lock. `PtsFsInfo.ida` (`Ida` leaf
   `IrqSpinlock`) and `PtsFsInfo.count` (`AtomicU32`) live outside `opts` so
   `PtyPair::drop` (`pty_free_index`) never takes a sleeping lock.
 - `tty::pty::PtyPair.peer_path` (`sync::Mutex<Option<Path>>`, sleeping

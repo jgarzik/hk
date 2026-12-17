@@ -2,24 +2,23 @@
 //!
 //! A UART interrupt handler queues received bytes in its tty's flip
 //! buffer (`Tty.flip`, an IrqSpinlock ring) and pushes them
-//! (`tty_flip_buffer_push`): the `ttyflip` kernel thread then feeds them
-//! to the line discipline in thread context, where echo may write the
-//! UART and signals may be sent (neither is possible in the handler).
-//! The thread also sends the SIGIO of a write wakeup that came from a
-//! TX interrupt (`Tty::write_wakeup`).
-//! Linux queues per-port work on a workqueue instead; hk's queue_work
-//! is not IRQ-safe and one thread serves the few serial ports.
+//! (`tty_flip_buffer_push`): the port's work item (`Tty.flip_work`,
+//! Linux `tty_bufhead.work`) runs on `SYSTEM_WQ` in thread context and
+//! feeds them to the line discipline, where echo may write the UART and
+//! signals may be sent (neither is possible in the handler). The same
+//! work item sends the SIGIO of a write wakeup that came from a TX
+//! interrupt (`Tty::write_wakeup`).
 
-use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::sync::Arc;
 
 use super::{Tty, n_tty};
-use crate::sync::Mutex;
-use crate::sync::waitqueue::WaitQueue;
+use crate::sync::IrqSpinlock;
+use crate::task::workqueue::{self, SYSTEM_WQ, Work};
+use crate::util::error::KernelError;
+use crate::util::kalloc::{arc_nofail, try_arc};
 
 /// Flip ring size; input beyond it (the line discipline full, or the
-/// thread not yet run) is dropped
+/// worker not yet run) is dropped
 const FLIP_SIZE: usize = 1024;
 
 /// A tty's received bytes not yet given to the line discipline
@@ -115,20 +114,41 @@ impl Flip {
     }
 }
 
-/// Some flip buffer has input (set by handlers, cleared by the thread)
-static PENDING: AtomicBool = AtomicBool::new(false);
+/// Queue `tty`'s flip work item on `SYSTEM_WQ` (IRQ-safe, no allocation).
+#[inline]
+fn schedule(tty: &Tty) {
+    if let Some(work) = tty.flip_work.get() {
+        SYSTEM_WQ.queue_work(Arc::clone(work));
+    }
+}
 
-/// The flip thread sleeps here
-static FLIP_WAIT: WaitQueue = WaitQueue::new();
+/// Wait for any queued or running flip work on `tty` to finish (Linux
+/// `tty_buffer_cancel_work` / `flush_work(&buf->work)`). Sleeps; no lock held.
+pub fn flush_work(tty: &Tty) {
+    if let Some(work) = tty.flip_work.get() {
+        let _ = workqueue::flush_work(work);
+    }
+}
 
-/// Dynamically allocated ttys (Unix98 ptys) polled by `flip_thread`
-static DYN_TTYS: Mutex<Vec<Weak<Tty>>> = Mutex::new(Vec::new());
-
-/// Register a dynamic tty (pty master/slave) with the flip thread
-pub fn register_dyn(tty: &Arc<Tty>) {
-    let mut list = DYN_TTYS.lock();
-    list.retain(|w| w.strong_count() > 0);
-    list.push(Arc::downgrade(tty));
+/// Initialize the per-port flip work item for a dynamically allocated tty
+/// (Unix98 pty master/slave). Captures only a `Weak<Tty>` so dropping the
+/// tty never leaks or forms a reference cycle.
+pub fn register_dyn(tty: &Arc<Tty>) -> Result<(), KernelError> {
+    let weak = Arc::downgrade(tty);
+    let work = try_arc(IrqSpinlock::new(Work::try_new(move || {
+        let Some(tty) = weak.upgrade() else {
+            return;
+        };
+        tty.deferred_wakeup();
+        if flush_to_ldisc(&tty) {
+            tty.driver.unthrottle(&tty);
+        }
+    })?))?;
+    tty.flip_work.call_once(|| work);
+    if !flip_empty(tty) || tty.has_wakeup_due() {
+        schedule(tty);
+    }
+    Ok(())
 }
 
 /// Bytes the driver received, from its interrupt handler (Linux
@@ -138,11 +158,10 @@ pub fn receive(tty: &Tty, bytes: &[u8]) {
         return;
     }
     tty.flip.lock().insert(bytes);
-    PENDING.store(true, Ordering::Release);
-    FLIP_WAIT.wake_all();
+    schedule(tty);
 }
 
-/// Insert up to available flip space and push to the flip thread (for ptys):
+/// Insert up to available flip space and push to `SYSTEM_WQ` (for ptys):
 /// returns the count inserted.
 pub fn receive_partial(tty: &Tty, bytes: &[u8]) -> usize {
     if bytes.is_empty() {
@@ -150,8 +169,7 @@ pub fn receive_partial(tty: &Tty, bytes: &[u8]) -> usize {
     }
     let n = tty.flip.lock().insert_partial(bytes);
     if n > 0 {
-        PENDING.store(true, Ordering::Release);
-        FLIP_WAIT.wake_all();
+        schedule(tty);
     }
     n
 }
@@ -200,7 +218,7 @@ fn flush_to_ldisc(tty: &Tty) -> bool {
 /// Synchronously flush `tty`'s flip buffer into its line discipline in thread
 /// context (used by pty slave close / master drain).
 pub fn flush_now(tty: &Tty) {
-    if flush_to_ldisc(tty) {
+    if flush_to_ldisc(tty) && tty.pty().is_some() {
         tty.driver.unthrottle(tty);
     }
 }
@@ -227,53 +245,27 @@ fn lookahead_bufs(tty: &Tty) {
 /// buffer holds (Linux n_tty_kick_worker)
 pub fn kick(tty: &Tty) {
     if tty.flip.lock().len != 0 {
-        PENDING.store(true, Ordering::Release);
-        FLIP_WAIT.wake_all();
+        schedule(tty);
     }
 }
 
 /// A tty's write wakeup is due from an interrupt handler
-/// (`Tty::write_wakeup`): the thread sends its SIGIO
-pub fn kick_wakeup() {
-    PENDING.store(true, Ordering::Release);
-    FLIP_WAIT.wake_all();
+/// (`Tty::write_wakeup`): its flip work sends the SIGIO
+pub fn kick_wakeup(tty: &Tty) {
+    schedule(tty);
 }
 
-fn flip_thread(_: usize) {
-    let mut live: Vec<Arc<Tty>> = Vec::new();
-    loop {
-        // Kernel threads get no signals: this only returns on input or
-        // a due write wakeup
-        let _ = FLIP_WAIT.wait_event_interruptible(|| PENDING.load(Ordering::Acquire));
-        PENDING.store(false, Ordering::Release);
-        for &tty in super::all() {
-            tty.deferred_wakeup();
-            let _ = flush_to_ldisc(tty);
-        }
-        live.clear();
-        {
-            let mut dyn_list = DYN_TTYS.lock();
-            dyn_list.retain(|w| {
-                if let Some(t) = w.upgrade() {
-                    live.push(t);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        for tty in live.drain(..) {
-            tty.deferred_wakeup();
-            if flush_to_ldisc(&tty) {
-                tty.driver.unthrottle(&tty);
-            }
-        }
-    }
-}
-
-/// Start the flip thread
+/// Initialize per-port flip work items for all static serial ttys.
 pub fn init() {
-    if let Err(e) = crate::task::kthread::kthread_run("ttyflip", flip_thread, 0, None) {
-        crate::printkln!("tty: no flip thread: {:?}", e);
+    for &tty in super::all() {
+        tty.flip_work.call_once(|| {
+            arc_nofail(IrqSpinlock::new(Work::new(move || {
+                tty.deferred_wakeup();
+                let _ = flush_to_ldisc(tty);
+            })))
+        });
+        if !flip_empty(tty) || tty.has_wakeup_due() {
+            schedule(tty);
+        }
     }
 }

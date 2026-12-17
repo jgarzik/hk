@@ -154,6 +154,20 @@ impl Work {
         }
     }
 
+    /// Fallible variant of [`Work::new`] for dynamically allocated objects.
+    pub fn try_new<F: FnMut() + Send + 'static>(
+        func: F,
+    ) -> Result<Self, crate::util::error::KernelError> {
+        let f: WorkFn = crate::util::kalloc::try_box(func)?;
+        Ok(Self {
+            func: Some(f),
+            state: 0,
+            next: None,
+            wq: None,
+            run_wq: None,
+        })
+    }
+
     /// Check if work is pending execution
     pub fn is_pending(&self) -> bool {
         self.state & work_flags::WORK_PENDING != 0

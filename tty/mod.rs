@@ -373,6 +373,8 @@ pub struct Tty {
     avail: n_tty::Avail,
     /// Bytes from the driver's interrupt handler
     flip: IrqSpinlock<flip::Flip>,
+    /// Per-port flip work item on `SYSTEM_WQ` (Linux `tty_bufhead.work`)
+    pub(super) flip_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
     /// Serializes feeding the flip buffer to the line discipline with
     /// input flushes (Linux tty_bufhead.lock, a mutex)
     buf_lock: crate::sync::Mutex<()>,
@@ -406,8 +408,7 @@ pub struct Tty {
     /// A write could not finish with O_ASYNC files listening: the next
     /// wakeup sends them SIGIO (Linux TTY_DO_WRITE_WAKEUP)
     do_write_wakeup: AtomicBool,
-    /// That SIGIO is due from an interrupt handler: the flip thread
-    /// sends it
+    /// That SIGIO is due from an interrupt handler: the flip work sends it
     wakeup_due: AtomicBool,
     /// Open files and the port's opens (Linux tty_lock: tty->count,
     /// tty_files, port->count): held across an open, a release (the
@@ -476,6 +477,7 @@ impl Tty {
             IrqSpinlock::init_at(&raw mut (*p).flip, |d| {
                 flip::Flip::init_at(d);
             });
+            (&raw mut (*p).flip_work).write(spin::Once::new());
             (&raw mut (*p).buf_lock).write(crate::sync::Mutex::new(()));
             (&raw mut (*p).read_wait).write(WaitQueue::new());
             (&raw mut (*p).write_wait).write(WaitQueue::new());
@@ -509,6 +511,7 @@ impl Tty {
                     ldata: _,
                     avail: _,
                     flip: _,
+                    flip_work: _,
                     buf_lock: _,
                     read_wait: _,
                     write_wait: _,
@@ -551,6 +554,7 @@ impl Tty {
             ldata: crate::sync::Mutex::new(n_tty::NTtyData::new()),
             avail: n_tty::Avail::new(),
             flip: IrqSpinlock::new(flip::Flip::new()),
+            flip_work: spin::Once::new(),
             buf_lock: crate::sync::Mutex::new(()),
             read_lock: crate::sync::Mutex::new(()),
             write_lock: crate::sync::Mutex::new(()),
@@ -752,12 +756,12 @@ impl Tty {
     /// the line discipline's write wakeup if a write asked for it, then
     /// writers, pollers and tcdrain woken; any context, no port lock
     /// held. Signals cannot be sent from an interrupt handler (3.7), so
-    /// there the flip thread sends the SIGIO
+    /// there the port's flip work sends the SIGIO
     pub fn write_wakeup(&self) {
         if self.do_write_wakeup.load(Ordering::Acquire) {
             if crate::sync::in_interrupt() {
                 self.wakeup_due.store(true, Ordering::Release);
-                flip::kick_wakeup();
+                flip::kick_wakeup(self);
             } else {
                 self.ldisc_write_wakeup();
             }
@@ -772,13 +776,17 @@ impl Tty {
         kill_fasync(&self.fasync, crate::signal::SIGIO, POLL_OUT);
     }
 
-    /// The flip thread: a write wakeup due from an interrupt handler
+    /// Flip work: a write wakeup due from an interrupt handler
     pub(crate) fn deferred_wakeup(&self) {
         if self.wakeup_due.swap(false, Ordering::AcqRel)
             && self.do_write_wakeup.load(Ordering::Acquire)
         {
             self.ldisc_write_wakeup();
         }
+    }
+
+    pub(super) fn has_wakeup_due(&self) -> bool {
+        self.wakeup_due.load(Ordering::Acquire)
     }
 
     /// A write stopped short (Linux n_tty_write's break_out): with
@@ -1447,8 +1455,8 @@ impl CharDevice for TtyChar {
 pub fn init_tty_chardevs() {
     use crate::fs::chardev::{major, register_chardev};
 
-    // The serial ports (Linux uart_register_driver), fed by the flip
-    // thread
+    // The serial ports (Linux uart_register_driver), fed by per-port flip
+    // work on SYSTEM_WQ
     flip::init();
     for &tty in crate::arch::serial_ttys() {
         let _ = register_chardev(tty.dev, arc_nofail(TtyChar(tty)));

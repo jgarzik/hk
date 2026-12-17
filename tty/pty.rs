@@ -7,7 +7,8 @@
 //!
 //! Data written to either side is pushed into the peer's flip buffer
 //! (`tty::flip::receive_partial`), avoiding any cross-tty mutex nesting under
-//! `output_lock`. The flip thread feeds the peer's `N_TTY` line discipline and
+//! `output_lock`. The port's flip work on `SYSTEM_WQ` feeds the peer's `N_TTY`
+//! line discipline and
 //! wakes writers via `unthrottle` -> `peer.write_wakeup()`.
 //!
 //! Closing the last master fd marks `master_closed` under `files`/`port`, then
@@ -326,11 +327,11 @@ impl CharDevice for PtmxCharDevice {
         pair.master.call_once(|| Arc::downgrade(&master));
         pair.slave.call_once(|| Arc::downgrade(&slave));
 
+        flip::register_dyn(&master)?;
+        flip::register_dyn(&slave)?;
+
         let dentry = crate::fs::devpts::pty_create_node(&sb, idx, &pair, &slave)?;
         *pair.peer_path.lock() = Some(Path::new(mnt, dentry));
-
-        flip::register_dyn(&master);
-        flip::register_dyn(&slave);
 
         if let Err(e) = Redirect::open(file, TtyRef::Dyn(master), Via::Master) {
             pair.master_closed.store(true, Ordering::Release);
