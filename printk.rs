@@ -173,10 +173,9 @@ impl RingBuffer {
 /// Global printk ring buffer
 static PRINTK: IrqSpinlock<RingBuffer> = IrqSpinlock::new(RingBuffer::new());
 
-/// Current `(oldest_seq, next_seq)` bounds of the printk ring buffer
-pub(crate) fn seq_bounds() -> (u64, u64) {
-    let buf = PRINTK.lock();
-    (buf.oldest_seq(), buf.next_seq())
+/// Current monotonic `next_seq` of the printk ring buffer
+pub(crate) fn next_seq() -> u64 {
+    PRINTK.lock().next_seq()
 }
 
 /// Read up to `out.len()` bytes starting at `*seq`, advancing `*seq`

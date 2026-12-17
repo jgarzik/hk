@@ -87,9 +87,11 @@ impl ConsoleCmdline {
         }
     }
 
-    /// Add or update a preferred console entry (Linux `__add_preferred_console`)
+    /// Add or update a preferred console entry (Linux `__add_preferred_console`).
+    /// Firmware defaults (`user_specified = false`) never override or hijack
+    /// user-specified `console=` entries.
     pub fn add(&mut self, name: &str, options: Option<&str>, user_specified: bool) {
-        if name.is_empty() {
+        if name.is_empty() || (!user_specified && self.has_user_specified()) {
             return;
         }
         for i in 0..self.count {
@@ -357,5 +359,13 @@ mod tests {
             list.match_console("ttyS1"),
             ConsoleMatch::Matched { preferred: false }
         );
+
+        // Late firmware default after user console= must not hijack preferred
+        list.add("ttyAMA0", None, false);
+        assert_eq!(
+            list.match_console("ttyS0"),
+            ConsoleMatch::Matched { preferred: true }
+        );
+        assert_eq!(list.match_console("ttyAMA0"), ConsoleMatch::NotMatched);
     }
 }

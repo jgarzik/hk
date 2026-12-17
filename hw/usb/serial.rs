@@ -273,8 +273,7 @@ impl ConsoleDriver for UsbSerialConsole {
     }
 }
 
-/// Make the port the console (`ttyUSB0`) if there is none: Normal
-/// priority, above legacy serial's Fallback, no special flags
+/// Register the USB serial console (`ttyUSB0`) with the console subsystem.
 fn register_usb_serial_console(serial: &UsbSerial, dev: &UsbDevice, urb: Arc<Urb>) {
     use crate::console::ConsoleFlags;
 

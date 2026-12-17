@@ -386,10 +386,10 @@ pub unsafe fn init_graphics_console() -> bool {
     true
 }
 
-/// Register the graphics console with the console subsystem
+/// Register the graphics console with the console subsystem.
 ///
-/// Should be called after init_graphics_console().
-/// Registered with CONSDEV flag indicating this is the primary interactive console.
+/// Should be called after `init_graphics_console()`. Enabled alongside serial
+/// when no explicit `console=` was given on the command line.
 pub fn register_graphics_console() {
     use crate::console::ConsoleFlags;
 

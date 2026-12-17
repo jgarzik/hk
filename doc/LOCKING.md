@@ -5520,8 +5520,9 @@ lock held), `deferred_wakeup`, and `flush_to_ldisc` (taking `buf_lock`,
 peeking/consuming `Tty.flip`, and feeding N_TTY, which wakes `read_wait`
 under `ldata`). Driver `remove()` calls `flip::flush_work` (sleeping, no
 lock held) after freeing the port's IRQ.
-Order: `IrqDesc.lock` → `Tty.flip` (released) → `Work` lock → `SYSTEM_WQ.inner`
-→ wait queue head. `UartPort.xmit` is never held across `SYSTEM_WQ.queue_work`.
+Order: `IrqDesc.lock` → `Tty.flip` (released) → `Work` lock (released) →
+`SYSTEM_WQ.inner` → `Work` lock / wait queue head. `UartPort.xmit` is never
+held across `SYSTEM_WQ.queue_work`.
 
 Unix98 ptys and `devpts` (`tty/pty.rs`, `fs/devpts.rs`):
 - Each pty master and slave initializes its own `Tty.flip_work` on creation

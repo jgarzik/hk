@@ -335,11 +335,19 @@ pub fn tty_ioctl(tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, Kern
                 .tiocmset(tty, set & TIOCM_WRITABLE, clear & TIOCM_WRITABLE)?;
             Ok(0)
         }
-        // Soft carrier is CLOCAL (Linux tty_change_softcar)
-        TIOCGSOFTCAR => ioctl_read(arg, || {
-            Ok(i32::from(tty.get_termios().c_cflag & CLOCAL != 0))
-        }),
-        TIOCSSOFTCAR => ioctl_write::<i32>(arg, |v| tty.change_softcar(v != 0)),
+        // Soft carrier is CLOCAL (Linux tty_mode_ioctl -> tty_change_softcar)
+        TIOCGSOFTCAR => {
+            let peer = pty_real_tty(tty);
+            let real = peer.as_deref().unwrap_or(tty);
+            ioctl_read(arg, || {
+                Ok(i32::from(real.get_termios().c_cflag & CLOCAL != 0))
+            })
+        }
+        TIOCSSOFTCAR => {
+            let peer = pty_real_tty(tty);
+            let real = peer.as_deref().unwrap_or(tty);
+            ioctl_write::<i32>(arg, |v| real.change_softcar(v != 0))
+        }
         _ => tty.driver.ioctl(tty, file, cmd, arg),
     }
 }

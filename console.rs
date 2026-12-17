@@ -135,7 +135,6 @@ impl ConsoleRegistry {
         console: &'static dyn ConsoleDriver,
         req_flags: ConsoleFlags,
         match_res: ConsoleMatch,
-        oldest_seq: u64,
         next_seq: u64,
         keep_bootcon: bool,
     ) -> RegisterOutcome {
@@ -174,7 +173,10 @@ impl ConsoleRegistry {
                 let head_is_boot =
                     self.count > 0 && self.consoles[0].flags.contains(ConsoleFlags::BOOT);
                 if self.count == 0 || !head_has_tty || head_is_boot {
-                    flags |= ConsoleFlags::ENABLED | ConsoleFlags::CONSDEV;
+                    flags |= ConsoleFlags::ENABLED;
+                    if console.tty().is_some() {
+                        flags |= ConsoleFlags::CONSDEV;
+                    }
                 }
             }
             ConsoleMatch::Matched { preferred } => {
@@ -201,7 +203,10 @@ impl ConsoleRegistry {
         }
 
         let init_seq = if flags.contains(ConsoleFlags::PRINTBUFFER) {
-            oldest_seq
+            // Start at 0 so the first `read_ring_from` detects ring overflow
+            // (`0 < oldest_seq`) and emits the overflow notice before clamping
+            // to `oldest_seq`.
+            0
         } else {
             next_seq
         };
@@ -380,10 +385,10 @@ pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags
     let keep = cmdline::keep_bootcon();
 
     let outcome = crate::printk::with_output_lock(|| {
-        let (oldest_seq, next_seq) = crate::printk::seq_bounds();
+        let next_seq = crate::printk::next_seq();
         let outcome = CONSOLE_REGISTRY
             .lock()
-            .register(console, flags, match_res, oldest_seq, next_seq, keep);
+            .register(console, flags, match_res, next_seq, keep);
 
         if let Some(mut seq) = outcome.replay_from {
             let mut chunk = [0u8; 256];
@@ -402,13 +407,20 @@ pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags
             CONSOLE_REGISTRY.lock().set_seq(console.name(), seq);
         }
 
+        // Unregister superseded CON_BOOT consoles while still holding OUTPUT_LOCK
+        // so no concurrent printk or IRQ sees both boot and real consoles enabled.
+        for name in outcome.boot_to_unregister.into_iter().flatten() {
+            let con = CONSOLE_REGISTRY.lock().find(name);
+            if let Some(c) = con {
+                c.flush();
+            }
+            CONSOLE_REGISTRY.lock().unregister(name);
+        }
+
         outcome
     })
     .unwrap_or_else(RegisterOutcome::rejected);
 
-    for name in outcome.boot_to_unregister.into_iter().flatten() {
-        unregister_console(name);
-    }
     if outcome.registered {
         crate::tty::console_active_changed();
     }
@@ -531,8 +543,7 @@ impl ConsoleDriver for EarlyConsole {
 
 static EARLY_CONSOLE: EarlyConsole = EarlyConsole;
 
-/// Register `CON_BOOT` early console if `earlycon`/`earlyprintk` was passed,
-/// and register `ttynull` if `console=null` / `console=` was passed.
+/// Register `CON_BOOT` early console if `earlycon`/`earlyprintk` was passed.
 /// Call immediately after `cmdline::parse_cmdline()`.
 pub fn init_earlycon() {
     if cmdline::earlycon_requested() {
@@ -541,6 +552,12 @@ pub fn init_earlycon() {
             ConsoleFlags::BOOT | ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
         );
     }
+}
+
+/// Register `ttynull` if `console=null` or `console=` was passed on the command
+/// line (Linux `ttynull_init`). Called after early boot so `earlycon console=null`
+/// keeps `earlycon0` alive until real console initialization finishes.
+pub fn init_null_console() {
     if matches!(
         cmdline::match_console(NULL_CONSOLE.name()),
         ConsoleMatch::Matched { .. }
@@ -664,7 +681,6 @@ mod tests {
             &VGA,
             ConsoleFlags::PRINTBUFFER,
             cmd.match_console(VGA.name()),
-            0,
             100,
             false,
         );
@@ -675,7 +691,6 @@ mod tests {
             &TTY0,
             ConsoleFlags::PRINTBUFFER,
             cmd.match_console(TTY0.name()),
-            0,
             100,
             false,
         );
@@ -689,7 +704,6 @@ mod tests {
             &TTY1,
             ConsoleFlags::PRINTBUFFER,
             cmd.match_console(TTY1.name()),
-            0,
             150,
             false,
         );
@@ -718,7 +732,6 @@ mod tests {
             &BOOT,
             ConsoleFlags::BOOT | ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
             cmd.match_console(BOOT.name()),
-            0,
             50,
             false,
         );
@@ -731,7 +744,6 @@ mod tests {
             &TTY0,
             ConsoleFlags::PRINTBUFFER,
             cmd.match_console(TTY0.name()),
-            0,
             120,
             false,
         );
@@ -745,7 +757,6 @@ mod tests {
             &BOOT,
             ConsoleFlags::BOOT | ConsoleFlags::ENABLED,
             ConsoleMatch::NoPreference,
-            0,
             130,
             false,
         );
@@ -761,7 +772,6 @@ mod tests {
             &VGA,
             ConsoleFlags::PRINTBUFFER,
             ConsoleMatch::NoPreference,
-            0,
             10,
             true,
         );
@@ -770,7 +780,6 @@ mod tests {
             &TTY0,
             ConsoleFlags::PRINTBUFFER,
             ConsoleMatch::NoPreference,
-            0,
             20,
             true,
         );
@@ -784,7 +793,6 @@ mod tests {
             &BOOT,
             ConsoleFlags::BOOT | ConsoleFlags::ENABLED,
             ConsoleMatch::NoPreference,
-            0,
             10,
             true,
         );
@@ -792,11 +800,52 @@ mod tests {
             &TTY0,
             ConsoleFlags::PRINTBUFFER,
             ConsoleMatch::NoPreference,
-            0,
             20,
             true,
         );
         assert!(r.registered);
         assert!(r.boot_to_unregister[0].is_none());
+    }
+
+    #[test]
+    fn earlycon_vga_ttys0_no_duplicate_replay() {
+        // Boot with `earlycon` and NO `console=`:
+        // 1. earlycon0 (CON_BOOT) registers at head
+        // 2. vga0 (no tty) registers behind head (keeps PRINTBUFFER, does NOT
+        //    unregister earlycon0 because it has no tty binding)
+        // 3. ttyS0 (has tty) registers at head as real CON_CONSDEV, clears
+        //    PRINTBUFFER (no duplicate COM1 replay), and unregisters earlycon0
+        let mut reg = ConsoleRegistry::new();
+        let rb = reg.register(
+            &BOOT,
+            ConsoleFlags::BOOT | ConsoleFlags::ENABLED | ConsoleFlags::PRINTBUFFER,
+            ConsoleMatch::NoPreference,
+            40,
+            false,
+        );
+        assert!(rb.registered && rb.became_primary);
+        assert_eq!(rb.replay_from, Some(0));
+
+        let rv = reg.register(
+            &VGA,
+            ConsoleFlags::PRINTBUFFER,
+            ConsoleMatch::NoPreference,
+            80,
+            false,
+        );
+        assert!(rv.registered && !rv.became_primary);
+        assert_eq!(rv.replay_from, Some(0));
+        assert!(rv.boot_to_unregister[0].is_none());
+
+        let rs = reg.register(
+            &TTY0,
+            ConsoleFlags::PRINTBUFFER,
+            ConsoleMatch::NoPreference,
+            120,
+            false,
+        );
+        assert!(rs.registered && rs.became_primary);
+        assert_eq!(rs.replay_from, None);
+        assert_eq!(rs.boot_to_unregister[0], Some("earlycon0"));
     }
 }

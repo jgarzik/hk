@@ -92,12 +92,15 @@ impl IoMem {
     #[inline]
     fn reg<T>(&self, off: usize) -> *mut T {
         let size = core::mem::size_of::<T>();
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
         assert!(
-            off.is_multiple_of(size) && off.checked_add(size).is_some_and(|e| e <= self.len),
-            "IoMem: register {off:#x} (width {size}) outside a {:#x}-byte window",
+            addr.is_multiple_of(core::mem::align_of::<T>())
+                && off.is_multiple_of(size)
+                && off.checked_add(size).is_some_and(|e| e <= self.len),
+            "IoMem: register {off:#x} (addr {addr:#x}, width {size}) outside or misaligned in {:#x}-byte window",
             self.len
         );
-        // SAFETY: inside the window (checked)
+        // SAFETY: inside the window and aligned (checked)
         unsafe { self.base.as_ptr().add(off) }.cast::<T>()
     }
 
@@ -105,8 +108,11 @@ impl IoMem {
     #[inline]
     fn try_reg<T>(&self, off: usize) -> Option<*mut T> {
         let size = core::mem::size_of::<T>();
-        (off.is_multiple_of(size) && off.checked_add(size).is_some_and(|e| e <= self.len))
-            .then(|| self.reg::<T>(off))
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        (addr.is_multiple_of(core::mem::align_of::<T>())
+            && off.is_multiple_of(size)
+            && off.checked_add(size).is_some_and(|e| e <= self.len))
+        .then(|| self.reg::<T>(off))
     }
 
     /// A sub-window [off, off + len); None if it does not fit
@@ -208,7 +214,11 @@ impl IoMem {
     /// (for VGA text cells and RGB565 scanlines).
     pub fn fill16(&self, off: usize, val: u16, count: usize) {
         let len = count.checked_mul(2).expect("IoMem::fill16 overflow");
-        assert!(off.is_multiple_of(2), "IoMem::fill16 misaligned {off:#x}");
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        assert!(
+            addr.is_multiple_of(2),
+            "IoMem::fill16 misaligned addr {addr:#x} (off {off:#x})"
+        );
         self.check_range(off, len);
         let word = u64::from(val)
             | (u64::from(val) << 16)
@@ -237,7 +247,11 @@ impl IoMem {
     /// (for XRGB8888/XBGR8888 scanlines).
     pub fn fill32(&self, off: usize, val: u32, count: usize) {
         let len = count.checked_mul(4).expect("IoMem::fill32 overflow");
-        assert!(off.is_multiple_of(4), "IoMem::fill32 misaligned {off:#x}");
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        assert!(
+            addr.is_multiple_of(4),
+            "IoMem::fill32 misaligned addr {addr:#x} (off {off:#x})"
+        );
         self.check_range(off, len);
         let word = u64::from(val) | (u64::from(val) << 32);
         let mut i = 0;

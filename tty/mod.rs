@@ -1615,6 +1615,7 @@ pub fn init_tty_chardevs() {
     // The serial ports (Linux uart_register_driver), fed by per-port flip
     // work on SYSTEM_WQ
     flip::init();
+    crate::console::init_null_console();
     for &tty in crate::arch::serial_ttys() {
         tty.init_driver_termios();
         let _ = register_chardev(tty.dev, arc_nofail(TtyChar(tty)));

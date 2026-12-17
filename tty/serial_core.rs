@@ -513,6 +513,9 @@ impl UartPort {
             return;
         }
 
+        // Set dcd_enable before ops.set_termios enables hardware MSI/DCD IRQ
+        // so an immediate DCD drop interrupt cannot miss it.
+        self.xmit.lock().dcd_enable = (new.c_cflag & CLOCAL) == 0;
         ops.set_termios(new, Some(old));
 
         let cflag = new.c_cflag;
@@ -728,6 +731,7 @@ impl UartPort {
                 // Linux uart_port_startup: apply current termios to hardware
                 // and assert DTR/RTS when baud != B0.
                 let mut k = tty.get_termios();
+                self.xmit.lock().dcd_enable = (k.c_cflag & CLOCAL) == 0;
                 ops.set_termios(&mut k, None);
                 tty.store_termios_raw(k);
                 self.xmit.lock().dcd_enable = (k.c_cflag & CLOCAL) == 0;

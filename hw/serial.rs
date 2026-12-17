@@ -448,10 +448,10 @@ impl UartOps for SerialTty {
     /// on its poll timer. The caller holds no port lock
     fn shutdown(&self) {
         self.uart.clear_mctrl_bits(TIOCM_OUT2);
+        let mctrl = self.uart.mctrl();
         self.uart.locked(|| {
             self.set_ier(0);
-            // SAFETY: MCR is a register of this UART
-            unsafe { self.outb(regs::MCR, mcr::DTR | mcr::RTS) };
+            self.set_mctrl(mctrl);
         });
         // SAFETY: FCR and RBR are registers of this UART
         unsafe {
@@ -871,7 +871,9 @@ impl crate::base::Bound for Serial8250 {
         for tty in serial_ttys().iter().rev() {
             tty.hangup(false);
         }
-        crate::console::unregister_console(SERIAL_TTY_S0.name());
+        for tty in serial_ttys().iter().rev() {
+            crate::console::unregister_console(tty.name());
+        }
         for tty in serial_ttys() {
             tty.port_remove();
             crate::tty::flip::flush_work(tty);

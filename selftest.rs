@@ -517,10 +517,26 @@ fn ioremap_wc_selftest() -> Result<(), (&'static str, u64)> {
     let frame = crate::FRAME_ALLOCATOR
         .alloc()
         .ok_or(("ioremap_wc_alloc", 0))?;
-    // SAFETY: `frame` is freshly allocated and exclusively owned by this test;
-    // it is not accessed through the direct map while the WC mapping exists.
-    let ptr = unsafe { crate::mm::ioremap::ioremap_wc(frame, 4096) }
-        .map_err(|_| ("ioremap_wc_map", 0))?;
+    let direct_va = crate::arch::phys_to_virt(frame).cast_const();
+    // Clean+invalidate any dirty WB cache lines from prior direct-map use
+    // before establishing a WC / Normal-NC alias (arm64 cache coherency).
+    <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_map(
+        direct_va,
+        4096,
+        crate::hw::dma::DmaDirection::Bidirectional,
+    );
+    // SAFETY: `frame` is freshly allocated, cache-cleaned, and exclusively
+    // owned by this test; it is not accessed through the direct map while the
+    // WC mapping exists.
+    let Ok(ptr) = (unsafe { crate::mm::ioremap::ioremap_wc(frame, 4096) }) else {
+        <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
+            direct_va,
+            4096,
+            crate::hw::dma::DmaDirection::Bidirectional,
+        );
+        crate::FRAME_ALLOCATOR.free_pages(frame, 0);
+        return Err(("ioremap_wc_map", 0));
+    };
     let r = (|| {
         let base = core::ptr::NonNull::new(ptr).ok_or(("ioremap_wc_null", 0))?;
         // SAFETY: `ptr` maps 4096 bytes of `frame`, unmapped below after `io` drops.
@@ -551,6 +567,12 @@ fn ioremap_wc_selftest() -> Result<(), (&'static str, u64)> {
     })();
     // SAFETY: `ptr` was returned by `ioremap_wc(frame, 4096)` and `io` is gone.
     unsafe { crate::mm::ioremap::iounmap(ptr, 4096) };
+    // Invalidate direct-map cache lines before returning `frame` to WB pool.
+    <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
+        direct_va,
+        4096,
+        crate::hw::dma::DmaDirection::Bidirectional,
+    );
     crate::FRAME_ALLOCATOR.free_pages(frame, 0);
     r
 }
