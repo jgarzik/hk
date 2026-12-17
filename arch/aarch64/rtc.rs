@@ -1,70 +1,113 @@
-//! ARM PL031 Real-Time Clock (RTC) driver
+//! ARM PL031 Real-Time Clock (RTC) AMBA PrimeCell Driver (Linux `rtc-pl031`)
 //!
-//! The PL031 is a simple RTC that stores time as seconds since the Unix epoch.
-//! On QEMU virt, it's located at 0x0901_0000.
-//!
-//! Register map:
-//! - RTCDR (0x000): Data Register - read returns current time in seconds
-//! - RTCMR (0x004): Match Register - for alarms (not used)
-//! - RTCCR (0x00C): Control Register - bit 0 enables the RTC
-//! - RTCIMSC (0x010): Interrupt Mask Set/Clear
-//! - RTCRIS (0x014): Raw Interrupt Status
-//! - RTCMIS (0x018): Masked Interrupt Status
-//! - RTCICR (0x01C): Interrupt Clear Register
+//! The PL031 stores wall-clock time as seconds since the Unix epoch.
+//! - Early boot reads from QEMU virt's fixed IO mapping (`0x0901_0000`) to seed
+//!   kernel wall-clock time before `ioremap` / AMBA bus exist.
+//! - Once `AMBA_BUS` probes `PL031_DRIVER` (`0x00041031`), it maps the device's
+//!   DT-discovered `base` and registers `/sys/class/rtc/rtc0` + `/dev/rtc0`
+//!   supporting both `RTC_RD_TIME` (`RTCDR`) and `RTC_SET_TIME` (`RTCLR`).
 #![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::any::Any;
 use core::ptr;
 
-/// PL031 base address on QEMU virt platform
+use crate::base::amba::{AMBA_BUS, AmbaId, AmbaIds, adev};
+use crate::base::{Bound, Device, Driver};
+use crate::hw::rtc::{RtcDevice, RtcOps, rtc_device_register};
+use crate::util::error::KernelError;
+use crate::util::kalloc::{try_arc, try_box};
+
+/// PL031 base address on QEMU virt platform (early boot before DT/AMBA probe)
 const PL031_BASE: usize = super::paging::io_va(0x0901_0000) as usize;
 
 /// Register offsets
 const RTCDR: usize = 0x000; // Data Register (read-only current time)
+const RTCLR: usize = 0x008; // Load Register (write to set current time)
 const RTCCR: usize = 0x00C; // Control Register
 
-/// Read the current time from the PL031 RTC
-///
-/// Returns seconds since Unix epoch (1970-01-01 00:00:00 UTC)
+/// Read the current time from the PL031 RTC (early boot)
 pub fn read_rtc() -> i64 {
-    // The PL031 data register directly contains Unix time in seconds
     let time = unsafe { ptr::read_volatile((PL031_BASE + RTCDR) as *const u32) };
     i64::from(time)
 }
 
-/// Initialize the PL031 RTC
-///
-/// Ensures the RTC is enabled. The RTC should already be running from QEMU,
-/// but we enable it explicitly to be safe.
+/// Initialize the PL031 RTC (ensure bit 0 in RTCCR is set)
 pub fn init() {
     unsafe {
-        // Read current control register
         let ctrl = ptr::read_volatile((PL031_BASE + RTCCR) as *const u32);
-        // Enable RTC if not already enabled (bit 0)
         if ctrl & 1 == 0 {
             ptr::write_volatile((PL031_BASE + RTCCR) as *mut u32, ctrl | 1);
         }
     }
 }
 
-/// The PL031 driver (Linux rtc-pl031); the RTC is set up at boot
-pub static PL031_DRIVER: crate::base::Driver = crate::base::Driver::new(
+static PL031_AMBA_IDS: [AmbaId; 1] = [AmbaId {
+    id: 0x0004_1031,
+    mask: 0x000f_ffff,
+}];
+
+/// The PL031 AMBA driver (Linux `rtc-pl031`)
+pub static PL031_DRIVER: Driver = Driver::new(
     "rtc-pl031",
-    &crate::base::platform::PLATFORM_BUS,
+    &AMBA_BUS,
     None,
-    &crate::base::platform::Names(&["arm,pl031"]),
+    &AmbaIds(&PL031_AMBA_IDS),
     pl031_probe,
 );
 
-struct Pl031;
+struct Pl031Ops {
+    virt: usize,
+    size: u64,
+}
 
-impl crate::base::Bound for Pl031 {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
+impl Drop for Pl031Ops {
+    fn drop(&mut self) {
+        unsafe { crate::mm::ioremap::iounmap(self.virt as *mut u8, self.size) };
     }
 }
 
-fn pl031_probe(
-    _dev: &alloc::sync::Arc<crate::base::Device>,
-) -> Result<alloc::boxed::Box<dyn crate::base::Bound>, crate::util::error::KernelError> {
-    Ok(crate::util::kalloc::try_box(Pl031)?)
+impl RtcOps for Pl031Ops {
+    fn read_time(&self) -> Result<i64, KernelError> {
+        let secs = unsafe { ptr::read_volatile((self.virt + RTCDR) as *const u32) };
+        Ok(i64::from(secs))
+    }
+
+    fn set_time(&self, secs: i64) -> Result<(), KernelError> {
+        let v = u32::try_from(secs).map_err(|_| KernelError::InvalidArgument)?;
+        unsafe {
+            ptr::write_volatile((self.virt + RTCLR) as *mut u32, v);
+        }
+        Ok(())
+    }
+}
+
+struct Pl031Bound {
+    rtc: RtcDevice,
+}
+
+impl Bound for Pl031Bound {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn remove(&self) {
+        self.rtc.remove();
+    }
+}
+
+fn pl031_probe(dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
+    let a = adev(dev).ok_or(KernelError::NoDevice)?;
+    let size = a.size.max(0x1000);
+    let virt = unsafe { crate::mm::ioremap::ioremap(a.base, size) }? as usize;
+    unsafe {
+        let ctrl = ptr::read_volatile((virt + RTCCR) as *const u32);
+        if ctrl & 1 == 0 {
+            ptr::write_volatile((virt + RTCCR) as *mut u32, ctrl | 1);
+        }
+    }
+    let ops = try_arc(Pl031Ops { virt, size })?;
+    let rtc = rtc_device_register(dev, "rtc-pl031", ops)?;
+    Ok(try_box(Pl031Bound { rtc })?)
 }

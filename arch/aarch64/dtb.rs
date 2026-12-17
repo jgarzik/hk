@@ -536,6 +536,159 @@ pub fn init_numa_topology() -> bool {
     true
 }
 
+/// PCI host bridge ECAM and MMIO window discovered from DT
+/// `pci-host-ecam-generic`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciEcamInfo {
+    pub ecam_phys: u64,
+    pub ecam_size: u64,
+    pub mmio_start: u64,
+    pub mmio_end: u64,
+}
+
+/// Extract PCI ECAM base/size and 32-bit MMIO BAR window from the live DTB's
+/// `pci-host-ecam-generic` node (`reg`, `bus-range`, `ranges`).
+pub fn extract_pci_ecam() -> Option<PciEcamInfo> {
+    let dtb_data = blob()?;
+    let dt = DeviceTree::from_fdt(dtb_data).ok()?;
+    let nodes = dt.find_compatible("pci-host-ecam-generic");
+    let pci = nodes.first()?;
+    let (Some(ecam_phys), Some(raw_size)) = pci.reg()? else {
+        return None;
+    };
+
+    // Cap ECAM mapping to bus-range (at least 1 bus = 1 MiB, at most 16 buses
+    // = 16 MiB so we don't map 256 MiB of unused buses).
+    let mut bus_count = 1u64;
+    if let Some(br) = pci.property("bus-range") {
+        let d = br.data();
+        if d.len() >= 8 {
+            let start = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+            let end = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+            if end >= start {
+                bus_count = (u64::from(end - start) + 1).clamp(1, 16);
+            }
+        }
+    }
+    let ecam_size = raw_size.min(bus_count * 0x10_0000).max(0x10_0000);
+
+    // Parse 7-cell (28-byte) Open Firmware PCI `ranges`:
+    //   cell 0: phys.hi (bits 25:24 = space code: 01=I/O, 10=32-bit MMIO, 11=64-bit MMIO; bit 30=prefetch)
+    //   cells 1..3: 64-bit PCI bus address
+    //   cells 3..5: 64-bit CPU physical address
+    //   cells 5..7: 64-bit size
+    let mut mmio = None;
+    if let Some(ranges) = pci.property("ranges") {
+        let d = ranges.data();
+        let mut off = 0usize;
+        while off + 28 <= d.len() {
+            let phys_hi = u32::from_be_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]]);
+            let cpu_addr = u64::from_be_bytes([
+                d[off + 12],
+                d[off + 13],
+                d[off + 14],
+                d[off + 15],
+                d[off + 16],
+                d[off + 17],
+                d[off + 18],
+                d[off + 19],
+            ]);
+            let size = u64::from_be_bytes([
+                d[off + 20],
+                d[off + 21],
+                d[off + 22],
+                d[off + 23],
+                d[off + 24],
+                d[off + 25],
+                d[off + 26],
+                d[off + 27],
+            ]);
+            let space = (phys_hi >> 24) & 0x3;
+            let prefetch = (phys_hi >> 30) & 0x1 != 0;
+            // Prefer non-prefetchable 32-bit MMIO window (space == 2)
+            if space == 2
+                && !prefetch
+                && size > 0
+                && let Some(end) = cpu_addr.checked_add(size)
+            {
+                mmio = Some((cpu_addr, end));
+                break;
+            }
+            off += 28;
+        }
+    }
+
+    let (mmio_start, mmio_end) = mmio.unwrap_or((0x1000_0000, 0x3F00_0000));
+    Some(PciEcamInfo {
+        ecam_phys,
+        ecam_size,
+        mmio_start,
+        mmio_end,
+    })
+}
+
+/// AMBA PrimeCell peripheral discovered from DT (`compatible = "arm,primecell"`).
+#[derive(Debug, Clone)]
+pub struct PrimeCellDt {
+    /// Linux `of_device_make_bus_id` name (e.g. `9000000.pl011`, `9010000.pl031`)
+    pub name: alloc::string::String,
+    pub base: u64,
+    pub size: u64,
+    /// Translated GIC INTID (`GIC_SPI=0` -> `irq + 32`, `GIC_PPI=1` -> `irq + 16`)
+    pub irq: Option<u32>,
+    /// Optional `arm,primecell-periphid` override from DT
+    pub periphid_override: Option<u32>,
+}
+
+/// Extract all enabled `"arm,primecell"` nodes from the live DTB.
+/// Returns `None` if no valid DTB is present (caller may use QEMU virt defaults).
+pub fn extract_primecell_devices() -> Option<Vec<PrimeCellDt>> {
+    let dtb_data = blob()?;
+    let dt = DeviceTree::from_fdt(dtb_data).ok()?;
+    let nodes = dt.find_compatible("arm,primecell");
+    let mut out = Vec::new();
+    for node in nodes {
+        if node.property("status").and_then(|p| p.as_str()) == Some("disabled") {
+            continue;
+        }
+        let Some((Some(base), size_opt)) = node.reg() else {
+            continue;
+        };
+        let size = size_opt.unwrap_or(0x1000).max(0x1000);
+        let short = node.name().split('@').next().unwrap_or(node.name());
+        let name = alloc::format!("{base:x}.{short}");
+
+        // Decode standard 3-cell ARM GIC interrupt specifier: <type irq flags>
+        let irq = node.property("interrupts").and_then(|p| {
+            let d = p.data();
+            if d.len() < 12 {
+                return None;
+            }
+            let ty = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+            let num = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+            match ty {
+                0 => num.checked_add(32), // GIC_SPI
+                1 => num.checked_add(16), // GIC_PPI
+                _ => None,
+            }
+        });
+
+        let periphid_override = node
+            .property("arm,primecell-periphid")
+            .and_then(|p| p.as_u32())
+            .filter(|&v| v != 0);
+
+        out.push(PrimeCellDt {
+            name,
+            base,
+            size,
+            irq,
+            periphid_override,
+        });
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     // Tests would go here, but require std for the test framework

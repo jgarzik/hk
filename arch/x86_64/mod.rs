@@ -429,8 +429,8 @@ fn reserve_standard_io_resources() {
 }
 
 impl ArchBusOps for X86_64Arch {
-    /// The legacy 8250 ports (Linux serial8250 platform device; the
-    /// PIC and PIT are set up at boot, not devices)
+    /// The legacy 8250 ports and CMOS RTC (Linux serial8250 and rtc_cmos
+    /// platform devices; the PIC and PIT are set up at boot, not devices)
     fn platform_init() {
         use crate::base::platform::{PlatformDevice, platform_device_register};
         reserve_standard_io_resources();
@@ -440,11 +440,20 @@ impl ArchBusOps for X86_64Arch {
             base: Some(0x3f8),
             irq: Some(4),
         });
+        let _ = platform_device_register(PlatformDevice {
+            name: "rtc_cmos",
+            compatible: &[],
+            base: Some(0x70),
+            irq: Some(8),
+        });
         crate::hw::serial::SERIAL8250_DRIVER.register();
+        rtc::RTC_CMOS_DRIVER.register();
     }
 
     // Below the LAPIC/IOAPIC region, before typical BIOS allocations
-    const PCI_MMIO: (u64, u64) = (0xE000_0000, 0xFEB0_0000);
+    fn pci_mmio() -> (u64, u64) {
+        (0xE000_0000, 0xFEB0_0000)
+    }
 
     /// Configuration mechanism #1 (ports 0xCF8/0xCFC)
     fn pci_config_init() {

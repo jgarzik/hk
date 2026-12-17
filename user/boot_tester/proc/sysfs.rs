@@ -605,10 +605,14 @@ fn test_bus_platform() {
             bound += 1;
         }
     }
-    // hk binds its console UART; the Linux reference may use other buses
+    // On x86_64 hk binds its console UART and CMOS RTC on platform; on
+    // aarch64 PL011 and PL031 live on /sys/bus/amba (tested by SYSFS_BUS_AMBA).
+    #[cfg(target_arch = "x86_64")]
     if bound == 0 && !host_mode() {
         return fail_why(N, b"no bound device", 0);
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = bound;
     pass(N);
 }
 

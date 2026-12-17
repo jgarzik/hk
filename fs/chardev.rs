@@ -108,6 +108,8 @@ pub mod major {
     pub const USB_DEVICE: DevMajor = 189;
     /// AMBA serial ports (ttyAMA*, the arm64 PL011)
     pub const AMBA: DevMajor = 204;
+    /// Real-Time Clocks (/dev/rtc*, Linux dynamic RTC major)
+    pub const RTC: DevMajor = 254;
     /// Block device placeholder (for future)
     pub const BLOCK: DevMajor = 0;
 }

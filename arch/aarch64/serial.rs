@@ -684,13 +684,18 @@ macro_rules! early_println {
     }};
 }
 
+static PL011_AMBA_IDS: [crate::base::amba::AmbaId; 1] = [crate::base::amba::AmbaId {
+    id: 0x0004_1011,
+    mask: 0x000f_ffff,
+}];
+
 /// The PL011 driver (Linux amba-pl011 "uart-pl011"): the UART is set up
 /// at boot; probing makes its tty a console and takes input by IRQ
 pub static PL011_DRIVER: crate::base::Driver = crate::base::Driver::new(
     "uart-pl011",
-    &crate::base::platform::PLATFORM_BUS,
+    &crate::base::amba::AMBA_BUS,
     None,
-    &crate::base::platform::Names(&["arm,pl011"]),
+    &crate::base::amba::AmbaIds(&PL011_AMBA_IDS),
     pl011_probe,
 );
 
@@ -732,7 +737,7 @@ fn pl011_probe(
         tty: None,
     })?;
     register_console();
-    let irq = crate::base::platform::pdev(dev).and_then(|p| p.irq);
+    let irq = crate::base::amba::adev(dev).and_then(|a| a.irq);
     *port.irq.get_mut() = irq.and_then(rx_irq_init);
     port.tty = crate::tty::tty_register_device(&TTY_AMA0, dev);
     Ok(port)

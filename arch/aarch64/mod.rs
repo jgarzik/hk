@@ -396,41 +396,72 @@ impl PowerOps for Aarch64Arch {
 // ArchBusOps trait implementation
 // ============================================================================
 
-impl ArchBusOps for Aarch64Arch {
-    // The QEMU virt PCI MMIO window
-    const PCI_MMIO: (u64, u64) = (0x1000_0000, 0x3F00_0000);
+/// DT-discovered PCI MMIO window `[start, end)`, set by `pci_config_init`
+static PCI_MMIO_WINDOW: spin::Once<(u64, u64)> = spin::Once::new();
 
-    /// QEMU virt's PL011 and PL031 (the GIC is an irqchip set up at
-    /// boot, not a device: Linux IRQCHIP_DECLARE)
+/// QEMU virt fallback PCI MMIO window when no DTB is present
+const FALLBACK_PCI_MMIO: (u64, u64) = (0x1000_0000, 0x3F00_0000);
+
+impl ArchBusOps for Aarch64Arch {
+    fn pci_mmio() -> (u64, u64) {
+        *PCI_MMIO_WINDOW.get().unwrap_or(&FALLBACK_PCI_MMIO)
+    }
+
+    /// Populate `/sys/bus/amba` from live DT `"arm,primecell"` nodes (falling
+    /// back to QEMU virt PL011 + PL031 only when DTB is absent), then register
+    /// the AMBA drivers (`uart-pl011`, `rtc-pl031`).
     fn platform_init() {
-        use crate::base::platform::{PlatformDevice, platform_device_register};
-        let devs = [
-            PlatformDevice {
-                name: "pl011",
-                compatible: &["arm,pl011", "arm,primecell"],
-                base: Some(0x0900_0000),
-                irq: Some(33),
-            },
-            PlatformDevice {
-                name: "pl031",
-                compatible: &["arm,pl031", "arm,primecell"],
-                base: Some(0x0901_0000),
-                irq: None,
-            },
-        ];
-        for d in devs {
-            let _ = platform_device_register(d);
+        use crate::base::amba::amba_device_register;
+        match dtb::extract_primecell_devices() {
+            Some(devs) if !devs.is_empty() => {
+                for d in devs {
+                    if let Err(e) = amba_device_register(
+                        d.name.clone(),
+                        d.base,
+                        d.size,
+                        d.irq,
+                        d.periphid_override,
+                    ) {
+                        crate::printkln!("amba {}: register failed: {:?}", d.name, e);
+                    }
+                }
+            }
+            _ => {
+                // Fallback when booted without a DTB (QEMU virt defaults)
+                let _ = amba_device_register(
+                    alloc::string::String::from("9000000.pl011"),
+                    0x0900_0000,
+                    0x1000,
+                    Some(33),
+                    None,
+                );
+                let _ = amba_device_register(
+                    alloc::string::String::from("9010000.pl031"),
+                    0x0901_0000,
+                    0x1000,
+                    Some(34),
+                    None,
+                );
+            }
         }
         serial::PL011_DRIVER.register();
         rtc::PL031_DRIVER.register();
     }
 
-    /// QEMU virt's high ECAM window (DT reg <0x40 0x10000000 ...>), 1 MB
-    /// for bus 0 (32 devices x 8 functions x 4 KB)
+    /// Discover PCI ECAM (`reg`/`bus-range`) and 32-bit MMIO window (`ranges`)
+    /// from the live DTB's `pci-host-ecam-generic` node, falling back to QEMU
+    /// virt defaults only if DTB is absent.
     fn pci_config_init() {
-        let ecam_phys = 0x40_1000_0000u64;
-        let ecam_size = 0x10_0000u64;
-        // SAFETY: QEMU virt's ECAM window, device memory
+        let (ecam_phys, ecam_size, mmio) = match dtb::extract_pci_ecam() {
+            Some(info) => (
+                info.ecam_phys,
+                info.ecam_size,
+                (info.mmio_start, info.mmio_end),
+            ),
+            None => (0x40_1000_0000u64, 0x10_0000u64, FALLBACK_PCI_MMIO),
+        };
+        PCI_MMIO_WINDOW.call_once(|| mmio);
+        // SAFETY: DT-discovered (or QEMU virt fallback) ECAM device memory
         let ecam_virt = unsafe { crate::mm::ioremap::ioremap(ecam_phys, ecam_size) }
             .expect("PCI: Failed to ioremap ECAM region");
         // SAFETY: ecam_size bytes just mapped, never unmapped
@@ -438,9 +469,12 @@ impl ArchBusOps for Aarch64Arch {
             crate::hw::pci::init_ecam(ecam_virt, ecam_size as usize);
         }
         crate::printkln!(
-            "PCI: Using ECAM config access at phys {:#x} -> virt {:p}",
+            "PCI: Using ECAM config access at phys {:#x} (size {:#x}) -> virt {:p}, MMIO [{:#x}, {:#x})",
             ecam_phys,
-            ecam_virt
+            ecam_size,
+            ecam_virt,
+            mmio.0,
+            mmio.1
         );
     }
 }

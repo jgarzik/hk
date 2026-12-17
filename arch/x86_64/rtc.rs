@@ -163,6 +163,46 @@ fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
+/// Platform driver exposing the x86 CMOS RTC via `/sys/class/rtc/rtc0` and
+/// `/dev/rtc0` (Linux `rtc_cmos`).
+pub static RTC_CMOS_DRIVER: crate::base::Driver = crate::base::Driver::new(
+    "rtc_cmos",
+    &crate::base::platform::PLATFORM_BUS,
+    None,
+    &crate::base::platform::Names(&["rtc_cmos"]),
+    rtc_cmos_probe,
+);
+
+struct CmosRtcOps;
+
+impl crate::hw::rtc::RtcOps for CmosRtcOps {
+    fn read_time(&self) -> Result<i64, crate::util::error::KernelError> {
+        Ok(read_rtc())
+    }
+}
+
+struct CmosRtcBound {
+    rtc: crate::hw::rtc::RtcDevice,
+}
+
+impl crate::base::Bound for CmosRtcBound {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn remove(&self) {
+        self.rtc.remove();
+    }
+}
+
+fn rtc_cmos_probe(
+    dev: &alloc::sync::Arc<crate::base::Device>,
+) -> Result<alloc::boxed::Box<dyn crate::base::Bound>, crate::util::error::KernelError> {
+    let ops = crate::util::kalloc::try_arc(CmosRtcOps)?;
+    let rtc = crate::hw::rtc::rtc_device_register(dev, "rtc_cmos", ops)?;
+    Ok(crate::util::kalloc::try_box(CmosRtcBound { rtc })?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

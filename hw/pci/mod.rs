@@ -39,21 +39,18 @@ mod bar_alloc {
 
     use crate::arch::{ArchBusOps, CurrentArch};
 
-    // The platform's MMIO window for BARs (must not overlap other
-    // mappings)
-    const MMIO_START: u64 = CurrentArch::PCI_MMIO.0;
-    const MMIO_END: u64 = CurrentArch::PCI_MMIO.1;
-
-    /// Current allocation pointer (atomic for thread-safety)
-    static NEXT_ADDR: AtomicU64 = AtomicU64::new(MMIO_START);
+    /// Current allocation pointer (`0` = not yet seeded from `pci_mmio()`).
+    static NEXT_ADDR: AtomicU64 = AtomicU64::new(0);
 
     /// Allocate a BAR address with the given size and alignment
     ///
     /// Returns None if the MMIO space is exhausted.
     pub fn allocate(size: u64) -> Option<u64> {
+        let (start, end) = CurrentArch::pci_mmio();
+        let _ = NEXT_ADDR.compare_exchange(0, start, Ordering::SeqCst, Ordering::Relaxed);
         loop {
             let current = NEXT_ADDR.load(Ordering::Relaxed);
-            let (aligned, next) = place(current, size)?;
+            let (aligned, next) = place_in(current, size, end)?;
 
             // Try to update atomically
             match NEXT_ADDR.compare_exchange(current, next, Ordering::SeqCst, Ordering::Relaxed) {
@@ -64,17 +61,20 @@ mod bar_alloc {
     }
 
     /// Where a BAR of `size` goes with the window's free space starting
-    /// at `current`: (its address, the new start). BARs are naturally
-    /// aligned powers of two; a size the device reports that is not one,
-    /// or that would run past the window (or past 2^64, which a 64-bit
-    /// BAR can claim), gets None (Linux pci_assign_resource fails).
-    pub(super) fn place(current: u64, size: u64) -> Option<(u64, u64)> {
+    /// at `current` and ending at `end`: (its address, the new start).
+    pub(super) fn place_in(current: u64, size: u64, end: u64) -> Option<(u64, u64)> {
         if !size.is_power_of_two() {
             return None;
         }
         let aligned = current.checked_next_multiple_of(size)?;
         let next = aligned.checked_add(size)?;
-        (next <= MMIO_END).then_some((aligned, next))
+        (next <= end).then_some((aligned, next))
+    }
+
+    #[cfg(test)]
+    pub(super) fn place(current: u64, size: u64) -> Option<(u64, u64)> {
+        let (_, end) = CurrentArch::pci_mmio();
+        place_in(current, size, end)
     }
 }
 

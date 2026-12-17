@@ -368,6 +368,8 @@ pub(crate) fn kmain() -> ! {
     block::scsi_init();
     block::sg_init();
     block::SD_DRIVER.register();
+    base::amba::amba_init();
+    hw::rtc::rtc_init();
     CurrentArch::platform_init();
     hw::pci::pci_scan();
     hw::usb::usb_init();
