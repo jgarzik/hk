@@ -79,6 +79,15 @@ impl UsbDeviceId {
         }
     }
 
+    /// Match any interface of class `cl` (Linux `USB_DEVICE_ID_MATCH_INT_CLASS`)
+    pub const fn interface_class(cl: u8) -> Self {
+        Self {
+            match_flags: id_match::INT_CLASS,
+            b_interface_class: cl,
+            ..Self::NONE
+        }
+    }
+
     fn has(&self, f: u16) -> bool {
         self.match_flags & f != 0
     }

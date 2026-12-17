@@ -64,6 +64,22 @@ impl Pipe {
         }
     }
 
+    /// Interrupt IN endpoint `ep` (Linux usb_rcvintpipe)
+    pub const fn interrupt_in(ep: u8) -> Self {
+        Self {
+            ty: EndpointType::Interrupt,
+            ep: ep | 0x80,
+        }
+    }
+
+    /// Interrupt OUT endpoint `ep` (Linux usb_sndintpipe)
+    pub const fn interrupt_out(ep: u8) -> Self {
+        Self {
+            ty: EndpointType::Interrupt,
+            ep: ep & 0x0f,
+        }
+    }
+
     /// Device to host (Linux usb_pipein)
     pub fn is_in(&self) -> bool {
         self.ep & 0x80 != 0

@@ -11,6 +11,7 @@ pub mod context;
 pub mod driver;
 pub mod ext_caps;
 pub mod hcd;
+pub mod hub;
 pub mod message;
 pub mod msc;
 pub mod pci_quirks;
@@ -29,7 +30,7 @@ pub use urb::{Pipe, Urb, usb_kill_urb, usb_poison_urb, usb_submit_urb, usb_unlin
 pub use serial::{USB_SERIAL_DRIVER, UsbSerial};
 
 pub use driver::{UsbDeviceId, UsbIds};
-pub use usbcore::{USB_BUS, usb_dev, usb_init, usb_intf, usb_register_devices};
+pub use usbcore::{USB_BUS, usb_dev, usb_init, usb_intf};
 
 use alloc::vec::Vec;
 
@@ -159,6 +160,8 @@ pub mod descriptor_type {
     pub const STRING: u8 = 0x03;
     pub const INTERFACE: u8 = 0x04;
     pub const ENDPOINT: u8 = 0x05;
+    pub const HUB: u8 = 0x29;
+    pub const SS_HUB: u8 = 0x2A;
     pub const SS_ENDPOINT_COMP: u8 = 0x30;
 }
 
@@ -290,6 +293,10 @@ pub struct UsbDevice {
     pub config: UsbConfig,
     /// The active configuration's interface settings
     pub interfaces: Vec<UsbInterface>,
+    /// Raw 18-byte USB device descriptor (used by `usbfs` `read()`)
+    pub raw_device_desc: [u8; 18],
+    /// Raw active configuration descriptor bytes (used by `usbfs` `read()`)
+    pub raw_config_desc: Vec<u8>,
 }
 
 impl UsbDevice {
@@ -311,6 +318,8 @@ impl UsbDevice {
             num_configurations: 0,
             config: UsbConfig::default(),
             interfaces: Vec::new(),
+            raw_device_desc: [0u8; 18],
+            raw_config_desc: Vec::new(),
         }
     }
 }

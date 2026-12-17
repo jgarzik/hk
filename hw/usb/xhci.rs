@@ -40,7 +40,8 @@ use crate::trace::{TraceEvent, TraceSystem};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
-use super::context::{EpParams, InputContext, OutputDeviceContext, endpoint_to_dci};
+use super::context::{EpParams, InputContext, OutputDeviceContext, SlotTopology, endpoint_to_dci};
+use super::ext_caps::{Mmio, parse_supported_protocols};
 use super::hcd::{GivebackBh, Hcd, HcdRef};
 use super::message::{USB_CTRL_GET_TIMEOUT, USB_CTRL_SET_TIMEOUT, usb_control_msg};
 use super::transfer::{TransferRing, Trb};
@@ -207,9 +208,17 @@ fn xhci_probe(
             return Err(KernelError::Io);
         }
     };
-    printkln!("xHCI: Controller initialized and running");
-    let usb_devices = xhci.enumerate();
-    let usb = match super::usb_register_devices(dev, usb_devices) {
+    printkln!(
+        "xHCI: Controller initialized and running (USB2 ports: {}, USB3 ports: {})",
+        xhci.usb2_ports.len(),
+        xhci.usb3_ports.len()
+    );
+    let usb2 = match super::usbcore::usb_register_root_hub(
+        dev,
+        xhci.clone(),
+        false,
+        xhci.usb2_ports.clone(),
+    ) {
         Ok(u) => u,
         Err(e) => {
             xhci.stop();
@@ -218,23 +227,44 @@ fn xhci_probe(
             return Err(e);
         }
     };
+    let usb3 = if !xhci.usb3_ports.is_empty() {
+        match super::usbcore::usb_register_root_hub(
+            dev,
+            xhci.clone(),
+            true,
+            xhci.usb3_ports.clone(),
+        ) {
+            Ok(u) => Some(u),
+            Err(e) => {
+                super::usbcore::usb_unregister_root_hub(&usb2);
+                xhci.stop();
+                drop(irq);
+                pci_dev.disable_device();
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     Ok(Box::write(
         slot,
         XhciDeviceHandle {
             xhci,
             irq: crate::sync::spin::Mutex::new(Some(irq)),
-            usb,
+            usb2,
+            usb3,
         },
     ))
 }
 
-/// A bound xHCI: the controller, its interrupt handler and its USB
-/// devices (the root hub last)
+/// A bound xHCI: the controller, its interrupt handler and its USB 2.0
+/// (primary) and USB 3.0 (shared) root hubs
 struct XhciDeviceHandle {
     xhci: Arc<Xhci>,
     /// The handler (Linux hcd->irq); taken at remove
     irq: crate::sync::spin::Mutex<Option<IrqRegistration<Xhci>>>,
-    usb: super::usbcore::UsbBus,
+    usb2: super::usbcore::UsbRootHub,
+    usb3: Option<super::usbcore::UsbRootHub>,
 }
 
 impl crate::base::Bound for XhciDeviceHandle {
@@ -242,15 +272,17 @@ impl crate::base::Bound for XhciDeviceHandle {
         self
     }
 
-    /// Linux xhci_pci_remove, usb_remove_hcd: the root hub disconnects
-    /// (its devices and their interfaces unbind and go, bottom-up),
-    /// then the controller is stopped: slots disabled, halted and
-    /// reset, what is still queued given back, its IRQ freed (which
-    /// waits out a running handler) and bus mastering turned off. Its
-    /// memory goes with the last reference (URBs a driver still holds
-    /// keep it)
+    /// Linux xhci_pci_remove, usb_remove_hcd: shared (USB 3.0) root hub
+    /// disconnects first, then primary (USB 2.0) root hub (each recursively
+    /// unbinds its hub, ports, child devices, and interfaces), then the
+    /// controller is stopped: slots disabled, halted and reset, what is still
+    /// queued given back, its IRQ freed (which waits out a running handler)
+    /// and bus mastering turned off.
     fn remove(&self) {
-        super::usbcore::usb_unregister_devices(&self.usb);
+        if let Some(u3) = &self.usb3 {
+            super::usbcore::usb_unregister_root_hub(u3);
+        }
+        super::usbcore::usb_unregister_root_hub(&self.usb2);
         self.xhci.stop();
         let irq = self.irq.lock().take();
         drop(irq);
@@ -305,11 +337,19 @@ pub(super) mod ir {
 
 /// Port status register bits
 mod portsc {
+    #[cfg(test)]
     pub const CCS: u32 = 1 << 0; // Current Connect Status
     pub const PED: u32 = 1 << 1; // Port Enabled/Disabled
     pub const PR: u32 = 1 << 4; // Port Reset
+    pub const PP: u32 = 1 << 9; // Port Power
     pub const CSC: u32 = 1 << 17; // Connect Status Change
+    pub const PEC: u32 = 1 << 18; // Port Enabled/Disabled Change
+    pub const WRC: u32 = 1 << 19; // Warm Port Reset Change
+    pub const OCC: u32 = 1 << 20; // Over-current Change
     pub const PRC: u32 = 1 << 21; // Port Reset Change
+    pub const PLC: u32 = 1 << 22; // Port Link State Change
+    pub const CEC: u32 = 1 << 23; // Port Config Error Change
+    pub const ALL_CHANGES: u32 = CSC | PEC | WRC | OCC | PRC | PLC | CEC;
 
     pub fn speed(portsc: u32) -> u8 {
         ((portsc >> 10) & 0xF) as u8
@@ -818,7 +858,9 @@ pub(super) struct VirtDev {
     /// By DCI - 1 (Linux ep_index)
     pub(super) eps: Vec<VirtEp>,
     speed: UsbSpeed,
-    port: u8,
+    topo: SlotTopology,
+    /// Hub slot parameters `(num_ports, ttt, mtt)` once configured by hub driver
+    hub_info: Option<(u8, u8, bool)>,
 }
 
 /// What `Xhci.lock` guards (Linux the xhci_hcd fields under xhci->lock)
@@ -832,6 +874,8 @@ pub(super) struct XhciState {
     pub(super) event_ring: EventRing,
     /// By slot id (Linux xhci->devs)
     pub(super) devs: Vec<Option<Box<VirtDev>>>,
+    /// Root hub status-change callbacks (`[0]` = USB 2.0, `[1]` = USB 3.0)
+    pub(super) rh_notify: [Option<Arc<dyn Fn() + Send + Sync>>; 2],
 }
 
 impl XhciState {
@@ -854,7 +898,8 @@ pub struct Xhci {
     pub(super) quirks: u32,
     pub(super) hci_version: u16,
     max_slots: u8,
-    max_ports: u8,
+    pub(super) usb2_ports: Vec<u8>,
+    pub(super) usb3_ports: Vec<u8>,
     pub(super) ctx_size: usize,
     dcbaa_phys: u64,
     #[expect(dead_code, reason = "owns the mapping and frames, freed on drop")]
@@ -892,7 +937,26 @@ impl Xhci {
         // at `virt`, unmapped only when `mem` (owned with the windows by
         // the controller) goes
         let bar = NonNull::new(virt).map(|p| unsafe { IoMem::new(p, len) });
-        let Some(regs) = bar.and_then(Regs::map) else {
+        let Some(bar) = bar else {
+            return Err(UsbError::NoResources);
+        };
+        let max_ports = ((bar.read32(0x04) >> 24) & 0xFF) as u8;
+        let (usb2_ports, usb3_ports) = {
+            struct BarMmio<'a>(&'a IoMem);
+            impl Mmio for BarMmio<'_> {
+                fn read32(&self, off: u32) -> u32 {
+                    self.0.try_read32(off as usize).unwrap_or(!0)
+                }
+                fn write32(&self, off: u32, val: u32) {
+                    self.0.try_write32(off as usize, val);
+                }
+                fn len(&self) -> u32 {
+                    self.0.len().min(u32::MAX as usize) as u32
+                }
+            }
+            parse_supported_protocols(&BarMmio(&bar), max_ports)
+        };
+        let Some(regs) = Regs::map(bar) else {
             printkln!(
                 "xHCI: register offsets outside the {:#x}-byte BAR0",
                 bar_size
@@ -903,7 +967,6 @@ impl Xhci {
         let hcsparams1 = regs.cap.read32(0x04);
         let hccparams1 = regs.cap.read32(0x10);
         let max_slots = (hcsparams1 & 0xFF) as u8;
-        let max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
         let ctx_size = super::context::ctx_size(hccparams1);
         // Contexts, transfer rings and bulk buffers may sit above 4GB:
         // under the default 32-bit mask their DMA mapping fails
@@ -939,7 +1002,8 @@ impl Xhci {
             quirks,
             hci_version: hciversion as u16,
             max_slots,
-            max_ports,
+            usb2_ports,
+            usb3_ports,
             ctx_size,
             dcbaa_phys,
             mem,
@@ -950,6 +1014,7 @@ impl Xhci {
                 cmd_list,
                 event_ring,
                 devs,
+                rh_notify: [None, None],
             }),
             mutex: crate::sync::Mutex::new(()),
             bh,
@@ -1129,29 +1194,9 @@ impl Xhci {
         Ok(slot_id)
     }
 
-    /// Scan ports for connected devices
-    fn scan_ports(&self) -> Vec<(u8, UsbSpeed)> {
-        let mut found = Vec::new();
-        for port in 1..=self.max_ports {
-            let portsc = self.read_port(port, 0);
-            if (portsc & portsc::CCS) != 0
-                && let Some(usb_speed) = UsbSpeed::from_xhci_speed(portsc::speed(portsc))
-            {
-                printkln!(
-                    "xHCI: Port {} connected, speed={:?}, portsc=0x{:08x}",
-                    port,
-                    usb_speed,
-                    portsc
-                );
-                found.push((port, usb_speed));
-            }
-        }
-        found
-    }
-
     /// Reset a root port (Linux hub_port_reset through xhci_hub_control:
-    /// PORTSC written under the lock)
-    fn reset_port(&self, port: u8) -> Result<(), UsbError> {
+    /// PORTSC written under the lock) and return the negotiated speed.
+    fn reset_port(&self, port: u8) -> Result<UsbSpeed, UsbError> {
         {
             let _st = self.lock.lock();
             let portsc = self.read_port(port, 0);
@@ -1165,19 +1210,27 @@ impl Xhci {
         };
         poll_timeout(PORT_RESET_US, 100, done).map_err(|_| UsbError::Timeout)?;
         // Acknowledge the connect and reset changes (write 1 to clear)
-        let _st = self.lock.lock();
-        let portsc = self.read_port(port, 0);
-        self.write_port(
-            port,
-            0,
-            portsc::to_neutral(portsc) | portsc::CSC | portsc::PRC,
-        );
-        Ok(())
+        let speed_val = {
+            let _st = self.lock.lock();
+            let portsc = self.read_port(port, 0);
+            self.write_port(
+                port,
+                0,
+                portsc::to_neutral(portsc) | portsc::CSC | portsc::PRC | portsc::WRC,
+            );
+            portsc::speed(portsc)
+        };
+        UsbSpeed::from_xhci_speed(speed_val).ok_or(UsbError::NoDevice)
     }
 
     /// Address a device: its contexts and EP0 ring set up, then Address
     /// Device (Linux xhci_alloc_virt_device, xhci_setup_device)
-    fn address_device(&self, slot_id: u8, port: u8, speed: UsbSpeed) -> Result<(), UsbError> {
+    fn address_device(
+        &self,
+        slot_id: u8,
+        topo: &SlotTopology,
+        speed: UsbSpeed,
+    ) -> Result<(), UsbError> {
         let out_ctx = OutputDeviceContext::new(&self.pci_dev).ok_or(UsbError::NoResources)?;
         let mut in_ctx =
             InputContext::new(&self.pci_dev, self.ctx_size).ok_or(UsbError::NoResources)?;
@@ -1185,7 +1238,7 @@ impl Xhci {
         in_ctx.clear();
         in_ctx.control_mut().add_slot();
         in_ctx.control_mut().add_endpoint(1);
-        fill_slot(in_ctx.slot_mut(), speed, port, 1);
+        fill_slot(in_ctx.slot_mut(), speed, topo, None, 1);
         let max_packet = speed.default_max_packet_size();
         in_ctx
             .endpoint_mut(1)
@@ -1204,7 +1257,8 @@ impl Xhci {
             in_ctx,
             eps,
             speed,
-            port,
+            topo: *topo,
+            hub_info: None,
         })
         .map_err(|_| UsbError::NoResources)?;
         {
@@ -1323,7 +1377,7 @@ impl Xhci {
                     .configure(*ty, p, ring);
                 last = last.max(*dci);
             }
-            fill_slot(ctx.slot_mut(), dev.speed, dev.port, last);
+            fill_slot(ctx.slot_mut(), dev.speed, &dev.topo, dev.hub_info, last);
             Ok(())
         })?;
         self.command(
@@ -1472,6 +1526,9 @@ impl Xhci {
         if !config::parse_device(dev, &d) {
             return Err(UsbError::BufferError);
         }
+        if d.len() >= 18 {
+            dev.raw_device_desc.copy_from_slice(&d[..18]);
+        }
         if dev.num_configurations == 0 {
             return Ok(());
         }
@@ -1487,6 +1544,7 @@ impl Xhci {
             total.max(config::USB_DT_CONFIG_SIZE),
         )?;
         let (cfg, intfs) = config::parse_config(&c).ok_or(UsbError::BufferError)?;
+        dev.raw_config_desc = c;
         if let Err(e) = self.set_configuration(dev, cfg.value, &intfs) {
             // Registered unconfigured, as Linux after a failed
             // usb_set_configuration
@@ -1523,56 +1581,86 @@ impl Xhci {
         usb_control_msg(dev, &setup, &mut [], USB_CTRL_SET_TIMEOUT).map(|_| ())
     }
 
-    /// Enumerate the devices on the root ports (Linux hub_event's
-    /// hub_port_connect: port reset, slot, address, descriptors)
-    #[inline(never)] // its frame stays off the device registration's stack (Linux noinline_for_stack)
-    fn enumerate(self: &Arc<Self>) -> Vec<UsbDevice> {
-        let mut devices = Vec::new();
-        for (port, speed) in self.scan_ports() {
-            if let Err(e) = self.reset_port(port) {
-                printkln!("xHCI: Failed to reset port {}: {:?}", port, e);
-                continue;
+    /// Program an external hub's Slot Context fields (`Hub=1`, `NumPorts`,
+    /// `TTT`, `MTT`; Linux `xhci_update_hub_device`).
+    fn xhci_update_hub_device(
+        &self,
+        slot_id: u8,
+        speed: UsbSpeed,
+        num_ports: u8,
+        ttt: u8,
+        mtt: bool,
+    ) -> Result<(), UsbError> {
+        let _m = self.mutex.lock();
+        let ctx_size = self.ctx_size;
+        let hci_version = self.hci_version;
+        let addr = self.fill_input_ctx(slot_id, |dev| {
+            dev.hub_info = Some((num_ports, ttt, mtt));
+            dev.out_ctx.copy_slot_to(ctx_size, &mut dev.in_ctx);
+            dev.in_ctx.control_mut().add_slot();
+            let slot = dev.in_ctx.slot_mut();
+            slot.set_hub(true);
+            if mtt {
+                slot.set_mtt(true);
+            } else if speed == UsbSpeed::Full {
+                slot.set_mtt(false);
             }
-            let slot_id = {
-                let _m = self.mutex.lock();
-                let slot = match self.enable_slot() {
-                    Ok(id) => id,
-                    Err(e) => {
-                        printkln!("xHCI: Failed to enable slot for port {}: {:?}", port, e);
-                        continue;
-                    }
-                };
-                if let Err(e) = self.address_device(slot, port, speed) {
-                    printkln!("xHCI: Failed to address device on port {}: {:?}", port, e);
-                    drop(_m);
-                    self.free_dev(slot);
-                    continue;
+            if hci_version > 0x95 {
+                slot.set_num_ports(num_ports);
+                if hci_version < 0x100 || speed == UsbSpeed::High {
+                    slot.set_tt_think_time(ttt);
                 }
-                slot
-            };
-            let mut device = UsbDevice::new(slot_id, port, speed);
-            let hcd: Arc<dyn Hcd> = self.clone();
-            device.bus = HcdRef::new(hcd);
-            if let Err(e) = self.describe(&mut device) {
-                // Linux: "unable to enumerate USB device"
-                printkln!("xHCI: port {}: unable to enumerate: {:?}", port, e);
-                self.free_dev(slot_id);
-                continue;
             }
-            printkln!(
-                "xHCI: port {} slot {} {:?}: {:04x}:{:04x} class {:02x}, configuration {}, {} interfaces",
-                port,
-                slot_id,
-                speed,
-                device.vendor_id,
-                device.product_id,
-                device.device_class,
-                device.config.value,
-                device.interfaces.len()
-            );
-            devices.push(device);
+            Ok(())
+        })?;
+        let trb_ty = if hci_version > 0x95 {
+            trb_type::CONFIGURE_ENDPOINT
+        } else {
+            trb_type::EVALUATE_CONTEXT
+        };
+        self.command(slot_trb(trb_ty, slot_id, 0, addr), "Update Hub Device")
+            .map(|_| ())
+    }
+
+    /// Enable slot, address device at `topo` with `speed`, read descriptors,
+    /// and configure its active configuration (Linux `hub_port_init` +
+    /// `usb_new_device` hardware half).
+    #[inline(never)]
+    fn xhci_enumerate_device(
+        self: Arc<Self>,
+        topo: &SlotTopology,
+        speed: UsbSpeed,
+    ) -> Result<UsbDevice, UsbError> {
+        let slot_id = {
+            let _m = self.mutex.lock();
+            let slot = self.enable_slot()?;
+            if let Err(e) = self.address_device(slot, topo, speed) {
+                drop(_m);
+                self.free_dev(slot);
+                return Err(e);
+            }
+            slot
+        };
+        let mut device = UsbDevice::new(slot_id, topo.root_hub_port, speed);
+        let hcd: Arc<dyn Hcd> = self.clone();
+        device.bus = HcdRef::new(hcd);
+        if let Err(e) = self.describe(&mut device) {
+            self.free_dev(slot_id);
+            return Err(e);
         }
-        devices
+        printkln!(
+            "xHCI: rh_port {} route {:#x} slot {} {:?}: {:04x}:{:04x} class {:02x}, cfg {}, {} intfs",
+            topo.root_hub_port,
+            topo.route_string,
+            slot_id,
+            speed,
+            device.vendor_id,
+            device.product_id,
+            device.device_class,
+            device.config.value,
+            device.interfaces.len()
+        );
+        Ok(device)
     }
 }
 
@@ -1606,6 +1694,83 @@ impl Hcd for Xhci {
     unsafe fn buffer_free(&self, buf: DmaCoherent) {
         // SAFETY: the caller's: the device is done with it
         unsafe { crate::hw::dma::dma_free_coherent(&self.pci_dev, buf) };
+    }
+
+    fn root_port_status(&self, hw_port: u8) -> u32 {
+        self.read_port(hw_port, 0)
+    }
+
+    fn root_port_reset(&self, hw_port: u8) -> Result<UsbSpeed, UsbError> {
+        self.reset_port(hw_port)
+    }
+
+    fn root_port_clear_changes(&self, hw_port: u8) {
+        let _st = self.lock.lock();
+        let ps = self.read_port(hw_port, 0);
+        self.write_port(hw_port, 0, portsc::to_neutral(ps) | portsc::ALL_CHANGES);
+    }
+
+    fn root_port_power(&self, hw_port: u8, on: bool) {
+        let _st = self.lock.lock();
+        let ps = self.read_port(hw_port, 0);
+        let neutral = portsc::to_neutral(ps);
+        let next = if on {
+            neutral | portsc::PP
+        } else {
+            neutral & !portsc::PP
+        };
+        if next != neutral {
+            self.write_port(hw_port, 0, next);
+        }
+    }
+
+    fn register_rh_notify(&self, super_speed: bool, cb: Arc<dyn Fn() + Send + Sync>) {
+        let old = self.lock.lock().rh_notify[usize::from(super_speed)].replace(cb);
+        drop(old);
+    }
+
+    fn unregister_rh_notify(&self, super_speed: bool) {
+        let old = self.lock.lock().rh_notify[usize::from(super_speed)].take();
+        drop(old);
+    }
+
+    fn enumerate_device(
+        self: Arc<Self>,
+        topo: &SlotTopology,
+        speed: UsbSpeed,
+    ) -> Result<UsbDevice, UsbError> {
+        self.xhci_enumerate_device(topo, speed)
+    }
+
+    fn free_device(&self, slot_id: u8) {
+        if slot_id != 0 {
+            self.free_dev(slot_id);
+        }
+    }
+
+    fn update_hub_device(
+        &self,
+        slot_id: u8,
+        speed: UsbSpeed,
+        num_ports: u8,
+        ttt: u8,
+        mtt: bool,
+    ) -> Result<(), UsbError> {
+        self.xhci_update_hub_device(slot_id, speed, num_ports, ttt, mtt)
+    }
+
+    fn configure_eps(&self, slot_id: u8, eps: &[UsbEndpoint]) -> Result<(), UsbError> {
+        let _m = self.mutex.lock();
+        self.configure_endpoints(slot_id, eps)
+    }
+
+    fn set_configuration(
+        &self,
+        dev: &UsbDevice,
+        value: u8,
+        intfs: &[super::UsbInterface],
+    ) -> Result<(), UsbError> {
+        Xhci::set_configuration(self, dev, value, intfs)
     }
 }
 
@@ -1695,12 +1860,31 @@ pub(super) fn slot_trb(ty: u8, slot: u8, dci: u8, parameter: u64) -> Trb {
     trb
 }
 
-/// A root-port device's slot context (route string 0)
-fn fill_slot(slot: &mut super::context::SlotContext, speed: UsbSpeed, port: u8, entries: u8) {
-    slot.set_route_string(0);
+/// Populate a device's Slot Context (route string, speed, root hub port, TT,
+/// and optional hub fields; xHCI 1.2 §6.2.2)
+fn fill_slot(
+    slot: &mut super::context::SlotContext,
+    speed: UsbSpeed,
+    topo: &SlotTopology,
+    hub_info: Option<(u8, u8, bool)>,
+    entries: u8,
+) {
+    slot.set_route_string(topo.route_string);
     slot.set_speed(speed as u8);
     slot.set_context_entries(entries);
-    slot.set_root_hub_port(port);
+    slot.set_root_hub_port(topo.root_hub_port);
+    if topo.tt_hub_slot != 0 {
+        slot.set_tt_hub_slot_id(topo.tt_hub_slot);
+        slot.set_tt_port_number(topo.tt_port);
+    }
+    if let Some((num_ports, ttt, mtt)) = hub_info {
+        slot.set_hub(true);
+        slot.set_mtt(mtt);
+        slot.set_num_ports(num_ports);
+        if speed == UsbSpeed::High {
+            slot.set_tt_think_time(ttt);
+        }
+    }
 }
 
 /// An endpoint's context type, if supported (bulk, interrupt)

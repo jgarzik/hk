@@ -66,6 +66,76 @@ pub fn find_ext_cap(regs: &impl Mmio, start: u32, id: u8) -> u32 {
     0
 }
 
+/// Parsed xHCI Supported Protocol Extended Capability (xHCI 1.2 §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupportedProtocol {
+    /// USB major revision (2 = USB 2.0, 3 = USB 3.x)
+    pub major: u8,
+    /// USB minor revision
+    pub minor: u8,
+    /// 1-based starting hardware port index
+    pub port_offset: u8,
+    /// Number of consecutive ports covered by this capability
+    pub port_count: u8,
+}
+
+/// Walk all `CAP_PROTOCOL` extended capabilities and partition hardware ports
+/// (1..=`max_ports`) into `(usb2_ports, usb3_ports)` (Linux
+/// `xhci_setup_port_arrays`). Falls back to placing all ports on USB 2.0 if no
+/// valid protocol capabilities are present.
+pub fn parse_supported_protocols(
+    regs: &impl Mmio,
+    max_ports: u8,
+) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<u8>) {
+    let mut usb2 = alloc::vec::Vec::new();
+    let mut usb3 = alloc::vec::Vec::new();
+    let mut seen = alloc::vec![false; usize::from(max_ports) + 1];
+    let mut off = find_ext_cap(regs, 0, CAP_PROTOCOL);
+    while off != 0 {
+        if off.saturating_add(12) <= regs.len() {
+            let dw0 = regs.read32(off);
+            let dw1 = regs.read32(off + 4);
+            let dw2 = regs.read32(off + 8);
+            // Name string "USB " (0x20425355)
+            if dw1 == 0x2042_5355 {
+                let major = ((dw0 >> 24) & 0xff) as u8;
+                let port_offset = (dw2 & 0xff) as u8;
+                let port_count = ((dw2 >> 8) & 0xff) as u8;
+                let dst = if major >= 3 {
+                    Some(&mut usb3)
+                } else if major == 2 {
+                    Some(&mut usb2)
+                } else {
+                    None
+                };
+                if let Some(dst) = dst
+                    && port_offset >= 1
+                {
+                    for i in 0..port_count {
+                        let Some(p) = port_offset.checked_add(i) else {
+                            break;
+                        };
+                        if p > max_ports {
+                            break;
+                        }
+                        if !seen[usize::from(p)] {
+                            seen[usize::from(p)] = true;
+                            dst.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        off = find_ext_cap(regs, off, CAP_PROTOCOL);
+    }
+    if usb2.is_empty() && usb3.is_empty() {
+        for p in 1..=max_ports {
+            usb2.push(p);
+        }
+    }
+    (usb2, usb3)
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -149,5 +219,28 @@ pub mod tests {
         let r = chain();
         r.set(0x540, 7); // ends the list before 0x560
         assert_eq!(find_ext_cap(&r, 0x500, CAP_PROTOCOL), 0);
+    }
+
+    #[test]
+    fn supported_protocol_port_split() {
+        let r = FakeRegs::new(0x1000);
+        r.set(HCC_PARAMS1, (0x500 / 4) << 16);
+        // USB 2.0: ports 1..=4
+        r.set(0x500, (2 << 24) | (0x08 << 8) | u32::from(CAP_PROTOCOL));
+        r.set(0x504, 0x2042_5355); // "USB "
+        r.set(0x508, (4 << 8) | 1);
+        // USB 3.0: ports 5..=8
+        r.set(0x520, (3 << 24) | u32::from(CAP_PROTOCOL));
+        r.set(0x524, 0x2042_5355);
+        r.set(0x528, (4 << 8) | 5);
+        let (u2, u3) = parse_supported_protocols(&r, 8);
+        assert_eq!(u2, alloc::vec![1, 2, 3, 4]);
+        assert_eq!(u3, alloc::vec![5, 6, 7, 8]);
+
+        // Fallback when no caps exist
+        let empty = FakeRegs::new(0x1000);
+        let (u2, u3) = parse_supported_protocols(&empty, 4);
+        assert_eq!(u2, alloc::vec![1, 2, 3, 4]);
+        assert!(u3.is_empty());
     }
 }

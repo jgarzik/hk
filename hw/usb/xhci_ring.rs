@@ -216,8 +216,13 @@ impl Xhci {
         match ty {
             trb_type::TRANSFER_EVENT => self.handle_tx_event(st, ev),
             trb_type::COMMAND_COMPLETION => self.handle_cmd_completion(st, ev),
-            // No hub driver yet (BUGS.md): connect changes are ignored
-            trb_type::PORT_STATUS_CHANGE => {}
+            trb_type::PORT_STATUS_CHANGE => {
+                let hw_port = ((ev.parameter >> 24) & 0xFF) as u8;
+                let idx = usize::from(self.usb3_ports.contains(&hw_port));
+                if let Some(cb) = &st.rh_notify[idx] {
+                    cb();
+                }
+            }
             _ => {}
         }
     }

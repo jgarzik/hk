@@ -16,8 +16,9 @@
 
 use alloc::sync::Arc;
 
-use super::UsbError;
+use super::context::SlotTopology;
 use super::urb::{Urb, UrbBhLink};
+use super::{UsbDevice, UsbEndpoint, UsbError, UsbInterface, UsbSpeed};
 use crate::hw::dma::DmaCoherent;
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{Work, Workqueue, wq_flags};
@@ -53,6 +54,73 @@ pub trait Hcd: Send + Sync {
     /// # Safety
     /// The device no longer accesses it.
     unsafe fn buffer_free(&self, buf: DmaCoherent);
+
+    /// Read raw root hub port status register (PORTSC) for 1-based `hw_port`.
+    fn root_port_status(&self, _hw_port: u8) -> u32 {
+        0
+    }
+
+    /// Reset root hub 1-based `hw_port`, clear status changes, and return the
+    /// negotiated device speed.
+    fn root_port_reset(&self, _hw_port: u8) -> Result<UsbSpeed, UsbError> {
+        Err(UsbError::InvalidParam)
+    }
+
+    /// Clear RW1C change bits on root hub 1-based `hw_port`.
+    fn root_port_clear_changes(&self, _hw_port: u8) {}
+
+    /// Power a root hub port on or off.
+    fn root_port_power(&self, _hw_port: u8, _on: bool) {}
+
+    /// Register a callback invoked from xHCI's event handler when a root hub
+    /// Port Status Change Event arrives for the USB 2.0 (`false`) or USB 3.0
+    /// (`true`) root hub. Must be IRQ-safe (e.g. `USB_HUB_WQ.queue_work`).
+    fn register_rh_notify(&self, _super_speed: bool, _cb: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Unregister the root hub status-change callback.
+    fn unregister_rh_notify(&self, _super_speed: bool) {}
+
+    /// Allocate a slot, address the device at `topo` with `speed`, read its
+    /// descriptors, and select its default configuration.
+    fn enumerate_device(
+        self: Arc<Self>,
+        _topo: &SlotTopology,
+        _speed: UsbSpeed,
+    ) -> Result<UsbDevice, UsbError> {
+        Err(UsbError::InvalidParam)
+    }
+
+    /// Disable and free a device slot (Linux `xhci_free_dev`).
+    fn free_device(&self, _slot_id: u8) {}
+
+    /// Update an external hub's Slot Context (`Hub=1`, `NumPorts`, `TTT`, `MTT`,
+    /// Linux `xhci_update_hub_device`).
+    fn update_hub_device(
+        &self,
+        _slot_id: u8,
+        _speed: UsbSpeed,
+        _num_ports: u8,
+        _ttt: u8,
+        _mtt: bool,
+    ) -> Result<(), UsbError> {
+        Ok(())
+    }
+
+    /// Configure endpoints for an active alternate setting or configuration
+    /// (used by `usbfs` `USBDEVFS_SETINTERFACE` / `SETCONFIGURATION`).
+    fn configure_eps(&self, _slot_id: u8, _eps: &[UsbEndpoint]) -> Result<(), UsbError> {
+        Ok(())
+    }
+
+    /// Re-apply `SET_CONFIGURATION` on an existing device.
+    fn set_configuration(
+        &self,
+        _dev: &UsbDevice,
+        _value: u8,
+        _intfs: &[UsbInterface],
+    ) -> Result<(), UsbError> {
+        Err(UsbError::InvalidParam)
+    }
 }
 
 /// A device's host controller (Linux usb_device.bus); none for the
@@ -81,10 +149,16 @@ impl core::fmt::Debug for HcdRef {
 /// one worker serves every host controller
 pub static USB_BH_WQ: Workqueue = Workqueue::new("usb_bh", wq_flags::WQ_HIGHPRI);
 
-/// Start the bottom half's worker (usb_init)
+/// Dedicated workqueue for USB hub hotplug events (Linux `hub_wq`).
+pub static USB_HUB_WQ: Workqueue = Workqueue::new("usb_hub_wq", 0);
+
+/// Start the bottom half's worker and the hub workqueue (usb_init)
 pub fn usb_bh_init() {
     if let Err(e) = USB_BH_WQ.start(None) {
         crate::printkln!("usb: no giveback worker: {:?}", e);
+    }
+    if let Err(e) = USB_HUB_WQ.start(None) {
+        crate::printkln!("usb: no hub worker: {:?}", e);
     }
 }
 

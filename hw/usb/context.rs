@@ -12,6 +12,78 @@
 
 use crate::hw::dma::{DmaBox, DmaDevice};
 
+use super::UsbSpeed;
+
+/// USB topology coordinates for xHCI Slot Context programming (xHCI 1.2 §6.2.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlotTopology {
+    /// 1-based xHCI hardware root hub port number
+    pub root_hub_port: u8,
+    /// 20-bit xHCI Route String (0 for tier-1 devices directly on a root hub)
+    pub route_string: u32,
+    /// Topology tier (0 = root hub, 1 = root-port device, 2..=6 = behind hub(s))
+    pub tier: u8,
+    /// Parent High-Speed hub slot ID (for LS/FS devices behind a HS hub)
+    pub tt_hub_slot: u8,
+    /// 1-based port number on the parent HS hub (for LS/FS devices behind a HS hub)
+    pub tt_port: u8,
+}
+
+impl SlotTopology {
+    /// Maximum USB topology tier allowed by USB 2.0 / 3.0 (root hub is tier 0,
+    /// up to 5 external hubs + 1 leaf = tier 6).
+    pub const MAX_TIER: u8 = 6;
+
+    /// Topology of a tier-1 device directly attached to xHCI hardware port `hw_port`.
+    pub const fn root_child(hw_port: u8) -> Self {
+        Self {
+            root_hub_port: hw_port,
+            route_string: 0,
+            tier: 1,
+            tt_hub_slot: 0,
+            tt_port: 0,
+        }
+    }
+
+    /// Derive the topology of a device on 1-based `port` of an external hub
+    /// whose own topology is `self` (`tier >= 1`). Returns `None` past
+    /// [`Self::MAX_TIER`].
+    pub fn hub_child(
+        &self,
+        port: u8,
+        hub_slot_id: u8,
+        hub_speed: UsbSpeed,
+        child_speed: UsbSpeed,
+    ) -> Option<Self> {
+        let next_tier = self.tier.checked_add(1)?;
+        if !(2..=Self::MAX_TIER).contains(&next_tier) || port == 0 {
+            return None;
+        }
+        let shift = 4 * u32::from(next_tier - 2);
+        let nibble = u32::from(port.min(15)) << shift;
+        let route_string = (self.route_string | nibble) & 0xFFFFF;
+
+        // xHCI §6.2.2: TT fields are set ONLY for LS/FS devices behind a HS hub
+        let (tt_hub_slot, tt_port) = if matches!(child_speed, UsbSpeed::Low | UsbSpeed::Full) {
+            if hub_speed == UsbSpeed::High {
+                (hub_slot_id, port)
+            } else {
+                (self.tt_hub_slot, self.tt_port)
+            }
+        } else {
+            (0, 0)
+        };
+
+        Some(Self {
+            root_hub_port: self.root_hub_port,
+            route_string,
+            tier: next_tier,
+            tt_hub_slot,
+            tt_port,
+        })
+    }
+}
+
 /// Slot Context (32 bytes)
 ///
 /// Contains device-level information like speed, route string, and port number.
@@ -55,6 +127,24 @@ impl SlotContext {
         self.dword0 = (self.dword0 & !(0xF << 20)) | ((u32::from(speed) & 0xF) << 20);
     }
 
+    /// Set Multi-TT (bit 25)
+    pub fn set_mtt(&mut self, mtt: bool) {
+        if mtt {
+            self.dword0 |= 1 << 25;
+        } else {
+            self.dword0 &= !(1 << 25);
+        }
+    }
+
+    /// Set Hub flag (bit 26)
+    pub fn set_hub(&mut self, hub: bool) {
+        if hub {
+            self.dword0 |= 1 << 26;
+        } else {
+            self.dword0 &= !(1 << 26);
+        }
+    }
+
     /// Set Context Entries (5 bits) - indicates highest valid endpoint context
     pub fn set_context_entries(&mut self, entries: u8) {
         self.dword0 = (self.dword0 & !(0x1F << 27)) | ((u32::from(entries) & 0x1F) << 27);
@@ -63,6 +153,26 @@ impl SlotContext {
     /// Set Root Hub Port Number (8 bits)
     pub fn set_root_hub_port(&mut self, port: u8) {
         self.dword1 = (self.dword1 & !(0xFF << 16)) | ((u32::from(port) & 0xFF) << 16);
+    }
+
+    /// Set Number of Ports (8 bits, hubs only)
+    pub fn set_num_ports(&mut self, num_ports: u8) {
+        self.dword1 = (self.dword1 & !(0xFF << 24)) | ((u32::from(num_ports) & 0xFF) << 24);
+    }
+
+    /// Set TT Hub Slot ID (bits 7:0)
+    pub fn set_tt_hub_slot_id(&mut self, slot: u8) {
+        self.dword2 = (self.dword2 & !0xFF) | u32::from(slot);
+    }
+
+    /// Set TT Port Number (bits 15:8)
+    pub fn set_tt_port_number(&mut self, port: u8) {
+        self.dword2 = (self.dword2 & !(0xFF << 8)) | (u32::from(port) << 8);
+    }
+
+    /// Set TT Think Time (bits 17:16; 0=8, 1=16, 2=24, 3=32 FS bit times)
+    pub fn set_tt_think_time(&mut self, ttt: u8) {
+        self.dword2 = (self.dword2 & !(0x3 << 16)) | ((u32::from(ttt) & 0x3) << 16);
     }
 
     /// Set Max Exit Latency (16 bits)
@@ -490,6 +600,16 @@ impl OutputDeviceContext {
         input.control_mut().add_slot();
     }
 
+    /// Copy the controller's current Output Slot Context into `input`'s Slot
+    /// Context (clearing `dev_state` in dword 3 as required by xHCI 1.2 §6.2.2
+    /// and Linux `xhci_slot_copy` + `slot_ctx->dev_state = 0`).
+    pub fn copy_slot_to(&self, ctx_size: usize, input: &mut InputContext) {
+        for i in 0..3 {
+            input.put_dword(ctx_size + i * 4, self.dword(i * 4));
+        }
+        input.put_dword(ctx_size + 12, 0);
+    }
+
     /// Endpoint `dci`'s state (Linux GET_EP_CTX_STATE)
     pub fn ep_state(&self, ctx_size: usize, dci: u8) -> u8 {
         (self.ep_dword(ctx_size, dci, 0) & 0x7) as u8
@@ -525,5 +645,52 @@ mod tests {
         assert_eq!(input_ep_offset(64, 1), 0x80);
         // the last endpoint still fits the 4 KiB allocation
         assert!(input_ep_offset(64, 31) + 64 <= InputContext::SIZE);
+    }
+
+    #[test]
+    fn slot_topology_route_and_tt() {
+        let root_hub_port = 2;
+        let hub1 = SlotTopology::root_child(root_hub_port);
+        assert_eq!(
+            (hub1.tier, hub1.route_string, hub1.root_hub_port),
+            (1, 0, 2)
+        );
+
+        // FS device on port 3 of a HS hub (slot 5) -> sets TT fields
+        let fs_dev = hub1
+            .hub_child(3, 5, UsbSpeed::High, UsbSpeed::Full)
+            .unwrap();
+        assert_eq!(fs_dev.tier, 2);
+        assert_eq!(fs_dev.route_string, 0x3);
+        assert_eq!(fs_dev.root_hub_port, 2);
+        assert_eq!((fs_dev.tt_hub_slot, fs_dev.tt_port), (5, 3));
+
+        // Grandchild behind a FS hub behind that HS hub inherits the HS hub TT
+        let fs_hub = hub1
+            .hub_child(1, 5, UsbSpeed::High, UsbSpeed::Full)
+            .unwrap();
+        let ls_leaf = fs_hub
+            .hub_child(4, 9, UsbSpeed::Full, UsbSpeed::Low)
+            .unwrap();
+        assert_eq!(ls_leaf.tier, 3);
+        assert_eq!(ls_leaf.route_string, 0x41);
+        assert_eq!((ls_leaf.tt_hub_slot, ls_leaf.tt_port), (5, 1));
+
+        // HS device behind HS hub does not set TT fields
+        let hs_dev = hub1
+            .hub_child(2, 5, UsbSpeed::High, UsbSpeed::High)
+            .unwrap();
+        assert_eq!((hs_dev.tt_hub_slot, hs_dev.tt_port), (0, 0));
+
+        // Tier > 6 rejected
+        let mut cur = hub1;
+        for p in 1..=5 {
+            cur = cur.hub_child(p, p, UsbSpeed::High, UsbSpeed::High).unwrap();
+        }
+        assert_eq!(cur.tier, 6);
+        assert!(
+            cur.hub_child(1, 7, UsbSpeed::High, UsbSpeed::High)
+                .is_none()
+        );
     }
 }

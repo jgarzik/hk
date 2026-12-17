@@ -10,8 +10,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write;
+use core::sync::atomic::{AtomicU8, Ordering};
 
+use super::context::SlotTopology;
 use super::driver::{UsbDeviceId, UsbIds, modalias, product_env, usb_match_id};
+use super::hcd::{Hcd, HcdRef};
 use super::{EndpointType, UsbConfig, UsbDevice, UsbEndpoint, UsbInterface, UsbSpeed, class};
 use crate::base::bus::BusType;
 use crate::base::{Bound, Device, DeviceInfo, Driver, device_create};
@@ -111,12 +115,52 @@ fn usb_drv_attrs(drv: &'static Driver, dir: &Arc<crate::fs::kernfs::KNode>) {
 pub static USB_GENERIC_DRIVER: Driver =
     Driver::new("usb", &USB_BUS, None, &UsbIds::Device, generic_probe);
 
-/// Linux usb_init: the giveback bottom half's worker, the bus and the
-/// generic driver
+/// Linux usb_init: the giveback bottom half's worker, hub workqueue, bus,
+/// generic device driver, and hub interface driver
 pub fn usb_init() {
     super::hcd::usb_bh_init();
     USB_BUS.register();
     USB_GENERIC_DRIVER.register();
+    super::hub::USB_HUB_DRIVER.register();
+}
+
+/// Per-bus USB device address allocator (2..=127; devnum 1 is the root hub).
+pub struct UsbDevnumAlloc {
+    ida: crate::util::ida::Ida,
+}
+
+impl UsbDevnumAlloc {
+    fn new() -> Self {
+        Self {
+            ida: crate::util::ida::Ida::new(),
+        }
+    }
+
+    fn alloc(&self) -> Result<u8, KernelError> {
+        let n = self.ida.try_alloc_min(2)?;
+        if n > 127 {
+            self.ida.free(n);
+            return Err(KernelError::NoSpace);
+        }
+        Ok(n as u8)
+    }
+
+    fn free(&self, devnum: u8) {
+        if devnum >= 2 {
+            self.ida.free(u32::from(devnum));
+        }
+    }
+}
+
+struct UsbDevnumGuard {
+    alloc: Arc<UsbDevnumAlloc>,
+    devnum: u8,
+}
+
+impl Drop for UsbDevnumGuard {
+    fn drop(&mut self) {
+        self.alloc.free(self.devnum);
+    }
 }
 
 /// A usb_device's data (Linux struct usb_device)
@@ -126,6 +170,17 @@ pub struct UsbDevNode {
     pub devnum: u8,
     /// Port path below the root hub ("0" for the root hub itself)
     pub devpath: String,
+    /// Number of downstream ports (0 for non-hubs; set by `hub_probe`)
+    pub maxchild: AtomicU8,
+    /// Non-empty only for root hubs: maps 1-based root hub port index to
+    /// 1-based xHCI hardware port number
+    pub rh_ports: Vec<u8>,
+    /// xHCI Slot Context topology coordinates (`tier == 0` for root hubs)
+    pub topo: SlotTopology,
+    /// Shared per-bus devnum allocator
+    pub devnum_alloc: Arc<UsbDevnumAlloc>,
+    /// Frees `devnum` when the device is dropped (None for root hub devnum 1)
+    _devnum_guard: Option<UsbDevnumGuard>,
 }
 
 /// An interface's data (Linux struct usb_interface): its current
@@ -241,10 +296,17 @@ fn usb_dev_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
                 b"version",
                 format!("{:2x}.{:02x}\n", d.bcd_usb >> 8, d.bcd_usb & 0xff)
             ),
-            // Set by the hub driver (Linux hub_configure); none yet
-            (b"maxchild", String::from("0\n")),
         ],
-    )
+    )?;
+    let node = dev.data_arc::<UsbDevNode>().ok_or(KernelError::NoDevice)?;
+    dev.create_file(
+        b"maxchild",
+        0o444,
+        kernfs::show(move |o| {
+            let _ = writeln!(o, "{}", node.maxchild.load(Ordering::Acquire));
+        }),
+    )?;
+    Ok(())
 }
 
 /// An interface's attributes (Linux intf_attrs subset)
@@ -271,20 +333,29 @@ fn bcd(x: u8) -> u16 {
     u16::from(((x / 10) << 4) | (x % 10))
 }
 
-/// The USB 2.0 root hub (Linux usb2_rh_dev_descriptor,
-/// hs_rh_config_descriptor): Linux Foundation 1d6b:0002, bcdDevice
-/// the kernel's major.minor, one hub interface with its status-change
-/// endpoint
-fn root_hub() -> UsbDevice {
+/// Build a USB 2.0 (`1d6b:0002`, `bcdUSB=0x0200`) or USB 3.0 (`1d6b:0003`,
+/// `bcdUSB=0x0300`) root hub descriptor set (Linux `usb2_rh_dev_descriptor`,
+/// `usb3_rh_dev_descriptor`, `hs_rh_config_descriptor`, `ss_rh_config_descriptor`).
+fn root_hub(super_speed: bool) -> UsbDevice {
     let ver = |s: &str| s.parse::<u8>().unwrap_or(0);
-    let mut d = UsbDevice::new(0, 0, UsbSpeed::High);
-    d.bcd_usb = 0x0200;
-    d.vendor_id = 0x1d6b;
-    d.product_id = 0x0002;
-    d.bcd_device =
+    let bcd_dev =
         bcd(ver(env!("CARGO_PKG_VERSION_MAJOR"))) << 8 | bcd(ver(env!("CARGO_PKG_VERSION_MINOR")));
+    let mut d = UsbDevice::new(
+        0,
+        0,
+        if super_speed {
+            UsbSpeed::Super
+        } else {
+            UsbSpeed::High
+        },
+    );
+    d.bcd_usb = if super_speed { 0x0300 } else { 0x0200 };
+    d.vendor_id = 0x1d6b;
+    d.product_id = if super_speed { 0x0003 } else { 0x0002 };
+    d.bcd_device = bcd_dev;
     d.device_class = class::HUB;
-    d.max_packet_size0 = 64;
+    d.device_protocol = if super_speed { 0x03 } else { 0x01 };
+    d.max_packet_size0 = if super_speed { 9 } else { 64 };
     d.num_configurations = 1;
     d.config = UsbConfig {
         value: 1,
@@ -292,6 +363,60 @@ fn root_hub() -> UsbDevice {
         attributes: 0xc0,
         max_power: 0,
     };
+    let [bu0, bu1] = d.bcd_usb.to_le_bytes();
+    let [vid0, vid1] = d.vendor_id.to_le_bytes();
+    let [pid0, pid1] = d.product_id.to_le_bytes();
+    let [bd0, bd1] = d.bcd_device.to_le_bytes();
+    d.raw_device_desc = [
+        18,
+        super::descriptor_type::DEVICE,
+        bu0,
+        bu1,
+        d.device_class,
+        d.device_subclass,
+        d.device_protocol,
+        d.max_packet_size0,
+        vid0,
+        vid1,
+        pid0,
+        pid1,
+        bd0,
+        bd1,
+        0,
+        0,
+        0,
+        d.num_configurations,
+    ];
+    d.raw_config_desc = alloc::vec![
+        // Config descriptor (9 bytes)
+        9,
+        super::descriptor_type::CONFIGURATION,
+        25,
+        0,
+        1,
+        1,
+        0,
+        0xc0,
+        0,
+        // Interface descriptor (9 bytes)
+        9,
+        super::descriptor_type::INTERFACE,
+        0,
+        0,
+        1,
+        class::HUB,
+        0,
+        0,
+        0,
+        // Endpoint descriptor (7 bytes)
+        7,
+        super::descriptor_type::ENDPOINT,
+        0x81,
+        0x03,
+        4,
+        0,
+        0x0c,
+    ];
     d.interfaces.push(UsbInterface {
         num_endpoints: 1,
         class: class::HUB,
@@ -325,6 +450,34 @@ fn usb_new_device(
     })
 }
 
+/// Register a child `usb_device` discovered on a hub port (called by `hub.rs`).
+pub(super) fn usb_new_child_device(
+    parent_hub_dev: &Arc<Device>,
+    parent_hub_node: &UsbDevNode,
+    name: &str,
+    devpath: String,
+    topo: SlotTopology,
+    dev: UsbDevice,
+) -> Result<Arc<Device>, KernelError> {
+    let devnum = parent_hub_node.devnum_alloc.alloc()?;
+    let guard = UsbDevnumGuard {
+        alloc: parent_hub_node.devnum_alloc.clone(),
+        devnum,
+    };
+    let node = UsbDevNode {
+        dev,
+        busnum: parent_hub_node.busnum,
+        devnum,
+        devpath,
+        maxchild: AtomicU8::new(0),
+        rh_ports: Vec::new(),
+        topo,
+        devnum_alloc: parent_hub_node.devnum_alloc.clone(),
+        _devnum_guard: Some(guard),
+    };
+    usb_new_device(parent_hub_dev, name, node)
+}
+
 /// Bus numbers end below this (Linux USB_MAXBUS)
 const USB_MAXBUS: u32 = 64;
 
@@ -356,65 +509,49 @@ impl Drop for UsbBusnum {
     }
 }
 
-/// A host controller's registered bus (Linux struct usb_bus): its
-/// number, held until the bus is dropped, and its devices, the root hub
-/// last
-pub struct UsbBus {
+/// A registered root hub bus (USB 2.0 primary or USB 3.0 shared HCD): holds
+/// its bus number until dropped and its root hub `Device`.
+pub struct UsbRootHub {
     _busnum: UsbBusnum,
-    devs: Vec<Arc<Device>>,
+    root: Arc<Device>,
 }
 
-/// Register a bus for the host controller `hcd`: the root hub `usbN`
-/// below it and each device on its ports as `N-<port>` (Linux
-/// usb_add_hcd, then hub_event's usb_new_device); devnums go in order
-/// from 1, the root hub's (Linux choose_devnum). No bus number or root
-/// hub fails it, as usb_add_hcd
-pub fn usb_register_devices(
-    hcd: &Arc<Device>,
-    devs: Vec<UsbDevice>,
-) -> Result<UsbBus, KernelError> {
+/// Register one root hub (`usbN`, USB 2.0 or USB 3.0) below `hcd_dev`
+/// (Linux `usb_add_hcd`). Registering `usbN` binds `"usb"` (`generic_probe`),
+/// which adds `N-0:1.0`, which binds `"hub"` (`hub_probe`), which creates port
+/// devices and enumerates connected devices recursively.
+pub fn usb_register_root_hub(
+    hcd_dev: &Arc<Device>,
+    hcd: Arc<dyn Hcd>,
+    super_speed: bool,
+    rh_ports: Vec<u8>,
+) -> Result<UsbRootHub, KernelError> {
     let num = UsbBusnum::alloc()?;
     let busnum = num.0;
-    let mut out = Vec::new();
-    let rh = UsbDevNode {
-        dev: root_hub(),
+    let mut rh_dev = root_hub(super_speed);
+    rh_dev.bus = HcdRef::new(hcd);
+    let devnum_alloc = try_arc(UsbDevnumAlloc::new())?;
+    let node = UsbDevNode {
+        dev: rh_dev,
         busnum,
         devnum: 1,
         devpath: String::from("0"),
+        maxchild: AtomicU8::new(0),
+        rh_ports,
+        topo: SlotTopology::default(),
+        devnum_alloc,
+        _devnum_guard: None,
     };
-    let root = usb_new_device(hcd, &format!("usb{}", busnum), rh).inspect_err(|e| {
+    let root = usb_new_device(hcd_dev, &format!("usb{}", busnum), node).inspect_err(|e| {
         printkln!("usb: root hub registration failed: {:?}", e);
     })?;
-    for (i, d) in devs.into_iter().enumerate() {
-        let devpath = format!("{}", d.port);
-        let name = format!("{}-{}", busnum, devpath);
-        let node = UsbDevNode {
-            dev: d,
-            busnum,
-            devnum: 2 + i as u8,
-            devpath,
-        };
-        match usb_new_device(&root, &name, node) {
-            Ok(dev) => out.push(dev),
-            Err(e) => printkln!("usb {}: registration failed: {:?}", name, e),
-        }
-    }
-    out.push(root);
-    Ok(UsbBus {
-        _busnum: num,
-        devs: out,
-    })
+    Ok(UsbRootHub { _busnum: num, root })
 }
 
-/// Unregister what `usb_register_devices` registered, the root hub's
-/// devices before it (Linux usb_disconnect, depth first: each device's
-/// interfaces go when its generic driver unbinds, Linux
-/// usb_disable_device, then the device); the bus number stays taken
-/// until `bus` is dropped
-pub fn usb_unregister_devices(bus: &UsbBus) {
-    for d in &bus.devs {
-        d.del();
-    }
+/// Unregister a root hub and recursively disconnect every downstream device
+/// (Linux `usb_remove_hcd` -> `usb_disconnect`).
+pub fn usb_unregister_root_hub(rh: &UsbRootHub) {
+    rh.root.del();
 }
 
 /// Each interface's current setting: alternate setting 0, else its
@@ -503,9 +640,17 @@ mod tests {
 
     #[test]
     fn root_hub_desc() {
-        let d = root_hub();
-        assert_eq!((d.vendor_id, d.product_id, d.bcd_usb), (0x1d6b, 2, 0x0200));
+        let d2 = root_hub(false);
+        assert_eq!(
+            (d2.vendor_id, d2.product_id, d2.bcd_usb),
+            (0x1d6b, 2, 0x0200)
+        );
+        let d3 = root_hub(true);
+        assert_eq!(
+            (d3.vendor_id, d3.product_id, d3.bcd_usb),
+            (0x1d6b, 3, 0x0300)
+        );
         assert_eq!(bcd(12), 0x12);
-        assert_eq!(max_power_ma(&d), 0);
+        assert_eq!(max_power_ma(&d2), 0);
     }
 }
