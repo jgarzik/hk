@@ -2795,14 +2795,15 @@ fn gen_meminfo() -> Vec<u8> {
     let buffers = crate::block::blkdev::nr_blockdev_pages() * 4;
     let dirty = filemap::nr_dirty() * 4;
     let unevict = filemap::nr_unevictable() * 4;
+    let shmem = filemap::nr_shmem() * 4;
     let [inact_anon, act_anon, inact_file, act_file] = crate::mm::swap::lru::LRUVEC
         .counts()
         .map(|n| (n as u64) * 4);
     let active = act_anon + act_file;
     let inactive = inact_anon + inact_file;
     // What reclaim could free without I/O (Linux si_mem_available,
-    // without the low-watermark and half-of-cache reserve)
-    let avail = free + file.saturating_sub(unevict + dirty);
+    // excluding unevictable, dirty, and swap-backed shmem/tmpfs pages)
+    let avail = free + file.saturating_sub(unevict + dirty + shmem);
     for (label, kb) in [
         ("MemTotal:", total),
         ("MemFree:", free),
@@ -2821,7 +2822,7 @@ fn gen_meminfo() -> Vec<u8> {
         ("SwapFree:", swap_free * 4),
         ("Dirty:", dirty),
         ("Writeback:", 0),
-        ("Shmem:", filemap::nr_shmem() * 4),
+        ("Shmem:", shmem),
         ("Slab:", slab),
     ] {
         let _ = writeln!(out, "{label:<16}{kb:>8} kB");

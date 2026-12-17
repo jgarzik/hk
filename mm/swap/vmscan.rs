@@ -215,10 +215,15 @@ pub fn reclaim_pages(pages: Vec<u64>) -> usize {
 }
 
 /// Age up to `nr` pages from `active_list` (`ActiveAnon` or `ActiveFile`):
-/// referenced pages rotate back to the head of the active list; unreferenced
-/// pages demote to the head of the corresponding inactive list
-/// (Linux `shrink_active_list`).
-fn shrink_active_list(active_list: Lru, nr: usize) {
+/// matches Linux `shrink_active_list` — anon pages are always deactivated
+/// after clearing their PTE accessed bits (except `VM_LOCKED`), while active
+/// file pages stay active only when referenced in an executable (`VM_EXEC`)
+/// mapping (or `VM_LOCKED` / `AS_UNEVICTABLE`).
+fn shrink_active_list(
+    active_list: Lru,
+    nr: usize,
+    memcg_mask: Option<&[u64; crate::cgroup::memory::MEMCG_SLOT_WORDS]>,
+) {
     if nr == 0 {
         return;
     }
@@ -231,15 +236,21 @@ fn shrink_active_list(active_list: Lru, nr: usize) {
     if pages.try_reserve(nr).is_err() {
         return;
     }
-    lru::isolate_tail(active_list, nr, &mut pages);
+    match memcg_mask {
+        Some(mask) => lru::isolate_tail_matching(active_list, nr, &mut pages, |p| {
+            crate::cgroup::memory::page_matches_slot_mask(p, mask)
+        }),
+        None => lru::isolate_tail(active_list, nr, &mut pages),
+    }
     for phys in pages {
         let keep_active = match active_list {
             Lru::ActiveAnon => {
                 if let Some(pg) = phys_to_page(phys)
                     && pg.is_anon()
                 {
-                    let (refs, locked) = crate::mm::rmap::folio_referenced_anon(phys);
-                    locked || refs > 0 || pg.test_clear_referenced()
+                    let (_refs, locked) = crate::mm::rmap::folio_referenced_anon(phys);
+                    let _ = pg.test_clear_referenced();
+                    locked
                 } else {
                     crate::mm::filemap::active_file_referenced(phys)
                 }
@@ -257,7 +268,11 @@ fn shrink_active_list(active_list: Lru, nr: usize) {
 
 /// Scan up to `nr` pages from `inactive_list` (`InactiveAnon` or
 /// `InactiveFile`), aging the matching active list first if inactive is low.
-fn shrink_inactive_list(inactive_list: Lru, nr: usize) -> usize {
+fn shrink_inactive_list(
+    inactive_list: Lru,
+    nr: usize,
+    memcg_mask: Option<&[u64; crate::cgroup::memory::MEMCG_SLOT_WORDS]>,
+) -> usize {
     if nr == 0 {
         return 0;
     }
@@ -268,14 +283,21 @@ fn shrink_inactive_list(inactive_list: Lru, nr: usize) -> usize {
     };
     let inactive_len = lru::LRUVEC.len(inactive_list);
     let active_len = lru::LRUVEC.len(active_list);
-    if active_len > 0 && (inactive_len < nr || inactive_len * 2 < active_len) {
-        shrink_active_list(active_list, nr);
+    if active_len > 0
+        && (memcg_mask.is_some() || inactive_len < nr || inactive_len * 2 < active_len)
+    {
+        shrink_active_list(active_list, nr, memcg_mask);
     }
     let mut pages = Vec::new();
     if pages.try_reserve(nr).is_err() {
         return 0;
     }
-    lru::isolate_tail(inactive_list, nr, &mut pages);
+    match memcg_mask {
+        Some(mask) => lru::isolate_tail_matching(inactive_list, nr, &mut pages, |p| {
+            crate::cgroup::memory::page_matches_slot_mask(p, mask)
+        }),
+        None => lru::isolate_tail(inactive_list, nr, &mut pages),
+    }
     if pages.is_empty() {
         return 0;
     }
@@ -332,9 +354,14 @@ fn scan_targets(priority: usize, can_swap: bool) -> (usize, usize) {
     (file_scan, anon_scan)
 }
 
-/// One priority pass over file LRU, anon LRU, and registered slab shrinkers
-/// (Linux `shrink_node` / `shrink_lruvec`).
-fn shrink_at_priority(priority: usize, nr_to_reclaim: usize, io: bool) -> usize {
+/// One priority pass over file LRU, anon LRU, and (for global reclaim)
+/// registered slab shrinkers (Linux `shrink_node` / `shrink_lruvec`).
+fn shrink_at_priority(
+    priority: usize,
+    nr_to_reclaim: usize,
+    io: bool,
+    memcg_mask: Option<&[u64; crate::cgroup::memory::MEMCG_SLOT_WORDS]>,
+) -> usize {
     lru::lru_add_drain_all();
     let (swap_total, swap_free) = super::swapfile::swap_totals();
     let can_swap = swap_total > 0 && swap_free > 0;
@@ -345,7 +372,7 @@ fn shrink_at_priority(priority: usize, nr_to_reclaim: usize, io: bool) -> usize 
         if file_scan > 0 {
             let chunk = file_scan.min(SWAP_CLUSTER_MAX);
             file_scan -= chunk;
-            freed += shrink_inactive_list(Lru::InactiveFile, chunk);
+            freed += shrink_inactive_list(Lru::InactiveFile, chunk, memcg_mask);
             if freed >= nr_to_reclaim {
                 break;
             }
@@ -353,16 +380,18 @@ fn shrink_at_priority(priority: usize, nr_to_reclaim: usize, io: bool) -> usize 
         if anon_scan > 0 {
             let chunk = anon_scan.min(SWAP_CLUSTER_MAX);
             anon_scan -= chunk;
-            freed += shrink_inactive_list(Lru::InactiveAnon, chunk);
+            freed += shrink_inactive_list(Lru::InactiveAnon, chunk, memcg_mask);
         }
     }
 
-    // Run registered slab/object shrinkers (dcache LRU, empty slabs, bh_lrus)
-    // and credit any reclaimed pages so callers observe slab-only progress.
-    let free_before = FRAME_ALLOCATOR.stats().free_bytes / crate::mm::PAGE_SIZE;
-    let _ = crate::mm::shrinker::shrink_slab(priority, io);
-    let free_after = FRAME_ALLOCATOR.stats().free_bytes / crate::mm::PAGE_SIZE;
-    freed = freed.saturating_add(free_after.saturating_sub(free_before) as usize);
+    // Run global slab/object shrinkers only during global reclaim (never let a
+    // single memcg's memory.max breach thrash global dcache/slab caches).
+    if memcg_mask.is_none() {
+        let free_before = FRAME_ALLOCATOR.stats().free_bytes / crate::mm::PAGE_SIZE;
+        let _ = crate::mm::shrinker::shrink_slab(priority, io);
+        let free_after = FRAME_ALLOCATOR.stats().free_bytes / crate::mm::PAGE_SIZE;
+        freed = freed.saturating_add(free_after.saturating_sub(free_before) as usize);
+    }
     freed
 }
 
@@ -373,7 +402,7 @@ pub fn try_to_free_pages(nr: usize) -> usize {
     let io = may_io();
     let mut total_freed = 0usize;
     for priority in (0..=DEF_PRIORITY).rev() {
-        total_freed += shrink_at_priority(priority, nr.saturating_sub(total_freed), io);
+        total_freed += shrink_at_priority(priority, nr.saturating_sub(total_freed), io, None);
         if total_freed >= nr {
             break;
         }
@@ -382,12 +411,36 @@ pub fn try_to_free_pages(nr: usize) -> usize {
     // the first pass (second-chance rotation), run one more priority-0 pass
     // to reclaim the newly aged pages before giving up to OOM.
     if total_freed == 0 {
-        total_freed += shrink_at_priority(0, nr, io);
+        total_freed += shrink_at_priority(0, nr, io, None);
     }
     // Fallback: if priority reclaim freed nothing, drop any remaining clean
     // unmapped file-cache pages not yet drained from per-CPU batches.
     if total_freed == 0 {
         total_freed += crate::mm::filemap::shrink_cache(nr);
+    }
+    if total_freed > 0 {
+        reset_kswapd_failures();
+    }
+    total_freed
+}
+
+/// Memcg-scoped direct reclaim (Linux `try_to_free_mem_cgroup_pages`):
+/// reclaims only LRU pages charged to slots set in `mask`, leaving all other
+/// cgroups' pages untouched in place.
+pub fn try_to_free_memcg_pages(
+    nr: usize,
+    mask: &[u64; crate::cgroup::memory::MEMCG_SLOT_WORDS],
+) -> usize {
+    let io = may_io();
+    let mut total_freed = 0usize;
+    for priority in (0..=DEF_PRIORITY).rev() {
+        total_freed += shrink_at_priority(priority, nr.saturating_sub(total_freed), io, Some(mask));
+        if total_freed >= nr {
+            break;
+        }
+    }
+    if total_freed == 0 {
+        total_freed += shrink_at_priority(0, nr, io, Some(mask));
     }
     total_freed
 }
@@ -396,23 +449,40 @@ pub fn try_to_free_pages(nr: usize) -> usize {
 // kswapd0 background reclaim daemon (Linux mm/vmscan.c kswapd)
 // ============================================================================
 
-/// Wait queue `kswapd0` sleeps on between watermarks
+/// Wait queue `kswapd0` sleeps on between watermarks (`IrqSpinlock` inside,
+/// so `wake_one()` is IRQ- and atomic-context safe).
 static KSWAPD_WAIT: WaitQueue = WaitQueue::new();
 /// True while `kswapd0` is spawned and running
 static KSWAPD_STARTED: AtomicBool = AtomicBool::new(false);
 /// True while `kswapd0` is asleep on `KSWAPD_WAIT`
 static KSWAPD_SLEEPING: AtomicBool = AtomicBool::new(false);
-/// Requested target order from callers waking `kswapd0`
-static KSWAPD_ORDER: AtomicU32 = AtomicU32::new(0);
+/// Consecutive no-progress runs (Linux `pgdat->kswapd_failures`). Once this
+/// reaches `MAX_RECLAIM_RETRIES`, `wakeup_kswapd()` stops waking `kswapd0`
+/// until page frees or direct reclaim make progress.
+static KSWAPD_FAILURES: AtomicU32 = AtomicU32::new(0);
+/// Maximum consecutive no-progress kswapd runs before backoff (Linux `MAX_RECLAIM_RETRIES`)
+const MAX_RECLAIM_RETRIES: u32 = 16;
+
+/// Clear `kswapd_failures` after memory is freed or direct reclaim succeeds
+/// (Linux `zone->zone_pgdat->kswapd_failures = 0`). Lock-free fast path.
+#[inline]
+pub fn reset_kswapd_failures() {
+    if KSWAPD_FAILURES.load(Ordering::Relaxed) != 0 {
+        KSWAPD_FAILURES.store(0, Ordering::Relaxed);
+    }
+}
 
 /// Wake `kswapd0` to reclaim up to `Wmark::High` (Linux `wakeup_kswapd`).
-/// Must not be called while holding allocator spinlocks or in atomic/IRQ
-/// context (takes `KSWAPD_WAIT` lock only when `kswapd0` is asleep).
-pub fn wakeup_kswapd(order: u32) {
+/// IRQ-safe and atomic-context safe (takes only `KSWAPD_WAIT`'s `IrqSpinlock`
+/// when `kswapd0` is asleep; must not be called while holding allocator or
+/// scheduler run-queue locks).
+pub fn wakeup_kswapd() {
     if !KSWAPD_STARTED.load(Ordering::Acquire) {
         return;
     }
-    let _ = KSWAPD_ORDER.fetch_max(order, Ordering::Relaxed);
+    if KSWAPD_FAILURES.load(Ordering::Relaxed) >= MAX_RECLAIM_RETRIES {
+        return;
+    }
     // Full barrier pairs with kswapd_main's store(SLEEPING=true) + fence +
     // below_watermark(Low) check so a wakeup cannot be lost on weak memory
     // architectures (ARM64).
@@ -451,6 +521,7 @@ fn kswapd_main(_arg: usize) {
 
     loop {
         if !FRAME_ALLOCATOR.below_watermark(Wmark::High) {
+            KSWAPD_FAILURES.store(0, Ordering::Relaxed);
             KSWAPD_SLEEPING.store(true, Ordering::SeqCst);
             // Full barrier pairs with wakeup_kswapd() so we cannot observe
             // above-Low after a waiter missed our SLEEPING=true store.
@@ -464,13 +535,12 @@ fn kswapd_main(_arg: usize) {
             KSWAPD_SLEEPING.store(false, Ordering::SeqCst);
         }
 
-        let _order = KSWAPD_ORDER.swap(0, Ordering::AcqRel);
         let mut made_progress = false;
         for priority in (0..=DEF_PRIORITY).rev() {
             if !FRAME_ALLOCATOR.below_watermark(Wmark::High) {
                 break;
             }
-            let freed = shrink_at_priority(priority, SWAP_CLUSTER_MAX, true);
+            let freed = shrink_at_priority(priority, SWAP_CLUSTER_MAX, true, None);
             if freed > 0 {
                 made_progress = true;
             }
@@ -481,13 +551,16 @@ fn kswapd_main(_arg: usize) {
         // pass before deciding nothing is reclaimable.
         if !made_progress
             && FRAME_ALLOCATOR.below_watermark(Wmark::Low)
-            && shrink_at_priority(0, SWAP_CLUSTER_MAX, true) > 0
+            && shrink_at_priority(0, SWAP_CLUSTER_MAX, true, None) > 0
         {
             made_progress = true;
         }
-        // If even the second priority-0 pass freed nothing, sleep until the
-        // next wakeup so kswapd0 never busy-spins when memory is pinned.
-        if !made_progress {
+        if made_progress || !FRAME_ALLOCATOR.below_watermark(Wmark::High) {
+            KSWAPD_FAILURES.store(0, Ordering::Relaxed);
+        } else {
+            // Back off after MAX_RECLAIM_RETRIES failed runs so kswapd0 does
+            // not burn CPU when all memory is pinned/unevictable with no swap.
+            KSWAPD_FAILURES.fetch_add(1, Ordering::Relaxed);
             KSWAPD_SLEEPING.store(true, Ordering::SeqCst);
             core::sync::atomic::fence(Ordering::SeqCst);
             KSWAPD_WAIT.wait_event(|| !KSWAPD_SLEEPING.load(Ordering::SeqCst));

@@ -196,18 +196,19 @@ pub fn folio_referenced_anon(phys: u64) -> (usize, bool) {
 
 /// Test and clear accessed bits across all PTEs mapping page-cache page
 /// `(m, index, phys)` via `m.i_mmap` (Linux `folio_referenced` for file pages).
-/// Returns `(referenced_ptes, vm_locked)`.
+/// Returns `(referenced_ptes, vm_locked, vm_exec)`.
 pub fn folio_referenced_file(
     m: &crate::mm::filemap::AddressSpace,
     index: u64,
     phys: u64,
-) -> (usize, bool) {
+) -> (usize, bool, bool) {
     use crate::arch::paging;
     let mut referenced = 0usize;
     let mut locked = false;
+    let mut exec = false;
     let reclaiming = crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC);
     let Some(chain) = m.i_mmap.read_for(reclaiming) else {
-        return (1, false);
+        return (1, false, false);
     };
     for (avc, tables) in chain.entries() {
         let Some(addr) = avc.address(index) else {
@@ -231,9 +232,12 @@ pub fn folio_referenced_file(
         if clear_young_one(t.entry(addr), pte, phys) {
             crate::mm::tlb::flush_tlb_page(&mm, addr);
             referenced += 1;
+            if avc.exec {
+                exec = true;
+            }
         }
     }
-    (referenced, locked)
+    (referenced, locked, exec)
 }
 
 /// Unmap every PTE mapping page-cache page `(m, index, phys)` via `m.i_mmap`

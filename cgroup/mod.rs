@@ -344,12 +344,16 @@ impl Cgroup {
     }
 
     /// All thread-group IDs in this cgroup and its descendant cgroups
-    /// (used by memcg OOM victim selection). Takes `children` and `tasks`
-    /// locks sequentially (never nested).
+    /// (used by memcg OOM victim selection). Walks the subtree iteratively
+    /// with an explicit work stack (matching Linux `css_next_descendant_pre`)
+    /// so arbitrarily deep cgroup hierarchies cannot overflow the kernel stack.
+    /// Takes `children` and `tasks` locks sequentially (never nested).
     pub fn subtree_tgids(&self) -> Vec<Pid> {
         let mut out = self.task_tgids();
-        for child in self.children() {
-            out.extend(child.subtree_tgids());
+        let mut stack = self.children();
+        while let Some(node) = stack.pop() {
+            out.extend(node.task_tgids());
+            stack.extend(node.children());
         }
         out
     }

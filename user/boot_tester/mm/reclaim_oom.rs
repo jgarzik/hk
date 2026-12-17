@@ -22,6 +22,9 @@
 //!   protected (`-1000`) task triggers OOM while a bystander (`0`) and a
 //!   higher-score non-faulting sibling (`+500`) wait; the non-faulting `+500`
 //!   sibling is killed while BOTH the faulting task and the bystander survive.
+//! - `OOM_CGROUP_INHERITED_LIMIT`: a task placed in a child cgroup whose
+//!   parent has `memory.max = 16 MiB` without `+memory` in `subtree_control`
+//!   is still charged to the parent's effective memory css and OOM-killed.
 
 use crate::harness::verdict_detail;
 use crate::helpers::{print, print_num, println, proc_kb, skip};
@@ -301,7 +304,8 @@ fn oom_proc_score() {
     };
     let mut ok = (0..=1000).contains(&self_score);
 
-    // Spawn a child, set its oom_score_adj to -1000, verify its oom_score is 0
+    // Spawn a child: first verify default oom_score matches Linux 6.x formula
+    // (~666 for adj=0, small RSS), then set -1000 and verify it drops to 0.
     let mut p_ready = [0i32; 2];
     let mut p_go = [0i32; 2];
     if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0 || sys_pipe2(p_go.as_mut_ptr(), 0) != 0 {
@@ -312,10 +316,12 @@ fn oom_proc_score() {
     if pid == 0 {
         sys_close(p_ready[0] as u64);
         sys_close(p_go[1] as u64);
-        let _ = write_small(b"/proc/self/oom_score_adj\0", b"-1000\n");
         let b = 1u8;
         sys_write(p_ready[1] as u64, &b, 1);
         let mut g = 0u8;
+        sys_read(p_go[0] as u64, &mut g, 1);
+        let _ = write_small(b"/proc/self/oom_score_adj\0", b"-1000\n");
+        sys_write(p_ready[1] as u64, &b, 1);
         sys_read(p_go[0] as u64, &mut g, 1);
         sys_exit(0);
     }
@@ -326,6 +332,18 @@ fn oom_proc_score() {
 
     let mut path = [0u8; 64];
     pid_path(pid, b"/oom_score", &mut path);
+    let cn0 = read_small(&path, &mut buf);
+    let default_score = if cn0 > 0 {
+        parse_i64(&buf[..cn0 as usize]).unwrap_or(-1)
+    } else {
+        -1
+    };
+    ok = ok && (600..=1333).contains(&default_score);
+
+    let g = 1u8;
+    sys_write(p_go[1] as u64, &g, 1);
+    sys_read(p_ready[0] as u64, &mut b, 1);
+
     let cn = read_small(&path, &mut buf);
     let child_score = if cn > 0 {
         parse_i64(&buf[..cn as usize]).unwrap_or(-1)
@@ -334,14 +352,13 @@ fn oom_proc_score() {
     };
     ok = ok && child_score == 0;
 
-    let g = 1u8;
     sys_write(p_go[1] as u64, &g, 1);
     sys_close(p_ready[0] as u64);
     sys_close(p_go[1] as u64);
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
 
-    verdict_detail(b"OOM_PROC_SCORE", ok, self_score * 10000 + child_score);
+    verdict_detail(b"OOM_PROC_SCORE", ok, default_score * 10000 + child_score);
 }
 
 fn fault_anon(bytes: u64) -> bool {
@@ -402,12 +419,17 @@ fn oom_cgroup_tests() {
             b"OOM_CGROUP_REMOTE_VICTIM",
             b"cgroup v2 memory controller not available",
         );
+        skip(
+            b"OOM_CGROUP_INHERITED_LIMIT",
+            b"cgroup v2 memory controller not available",
+        );
         return;
     }
 
     oom_cgroup_score_adj();
     oom_cgroup_biggest();
     oom_cgroup_remote_victim();
+    oom_cgroup_inherited_limit();
 }
 
 fn oom_cgroup_score_adj() {
@@ -752,4 +774,49 @@ fn oom_cgroup_remote_victim() {
         ok,
         (st_victim as i64) * 10000 + (st_faulter as i64) * 100 + (st_bystander as i64),
     );
+}
+
+fn oom_cgroup_inherited_limit() {
+    let parent_cg = b"/sys/fs/cgroup/hk_oom_inh\0";
+    let child_cg = b"/sys/fs/cgroup/hk_oom_inh/sub\0";
+    let child_procs = b"/sys/fs/cgroup/hk_oom_inh/sub/cgroup.procs\0";
+    let max_f = b"/sys/fs/cgroup/hk_oom_inh/memory.max\0";
+    let swap_max_f = b"/sys/fs/cgroup/hk_oom_inh/memory.swap.max\0";
+
+    let _ = sys_rmdir(child_cg.as_ptr());
+    let _ = sys_rmdir(parent_cg.as_ptr());
+    if sys_mkdir(parent_cg.as_ptr(), 0o755) != 0 {
+        verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", false, -1);
+        return;
+    }
+    if write_small(max_f, b"16777216\n") <= 0 {
+        let _ = sys_rmdir(parent_cg.as_ptr());
+        verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", false, -2);
+        return;
+    }
+    let _ = write_small(swap_max_f, b"0\n");
+    // Deliberately do NOT write +memory to hk_oom_inh/cgroup.subtree_control
+    if sys_mkdir(child_cg.as_ptr(), 0o755) != 0 {
+        let _ = sys_rmdir(parent_cg.as_ptr());
+        verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", false, -3);
+        return;
+    }
+
+    let pid = sys_fork();
+    if pid == 0 {
+        if !write_pid_to_procs(child_procs, sys_getpid()) {
+            sys_exit(81);
+        }
+        let _ = fault_anon(24 * MIB);
+        sys_exit(82);
+    }
+
+    let mut st = 0i32;
+    sys_wait4(pid, &mut st, 0, 0);
+
+    let _ = sys_rmdir(child_cg.as_ptr());
+    let _ = sys_rmdir(parent_cg.as_ptr());
+
+    let ok = (st & 0x7f) == SIGKILL;
+    verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", ok, st as i64);
 }

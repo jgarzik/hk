@@ -1555,7 +1555,14 @@ impl Drop for DentryRef {
                         && !pr.d_unhashed()
                         && !pr.is_cursor()
                     {
-                        d_lru_add(pr);
+                        if pr.unretained() {
+                            // Borrow `p` without dropping it: the next loop
+                            // iteration releases `p`'s handed-over reference.
+                            let p_ref = ManuallyDrop::new(DentryRef(p));
+                            d_delete_unused(&p_ref);
+                        } else {
+                            d_lru_add(pr);
+                        }
                     }
                     d = p;
                 }
@@ -1615,6 +1622,19 @@ impl Dentry {
 /// `d_lru_add`). Caller still holds a live `DentryRef` on `d`.
 fn d_lru_add(d: &Dentry) {
     if d.d_unhashed() || d.is_cursor() || d.flag(DCACHE_MOUNTED) {
+        return;
+    }
+    // Fast path (Linux retain_dentry / d_lru_add): if already on DENTRY_LRU,
+    // return lock-free without touching `d.sb` or the global DENTRY_LRU
+    // spinlock. (Lookup hits already set LRU_REFERENCED via
+    // `mark_lru_referenced`; we must NOT re-set it here or `shrink_dcache_lru`
+    // dropping its own ref after clearing LRU_REFERENCED would re-arm it.)
+    // Safe against racing `shrink_dcache_lru` because the shrinker calls
+    // `DentryRef::try_get(d)` BEFORE clearing `LRU_LIST`: if we see
+    // `LRU_LIST != 0` here, the shrinker holds a live `DentryRef` and will
+    // either prune `d` or drop the last ref (re-entering `d_lru_add` with
+    // `LRU_LIST == 0`).
+    if d.d_lru_flags.load(Ordering::Acquire) & LRU_LIST != 0 {
         return;
     }
     if !d.is_negative() && d.sb.upgrade().is_some_and(|s| s.s_op.d_persistent()) {
@@ -1948,23 +1968,29 @@ pub fn shrink_dcache(budget: usize) -> usize {
 }
 
 /// Pop and prune up to `budget` unused dentries from `DENTRY_LRU`.
+/// Caps the walk at the entries present on entry (Linux `list_lru_walk` with
+/// `nr_to_walk = count`) so `drop_caches` (`budget = usize::MAX`) cannot spin
+/// forever when a superblock's `s_umount` is held for writing.
 fn shrink_dcache_lru(budget: usize, may_io: bool) -> usize {
-    if budget == 0 {
+    let limit = budget.min(dcache_lru_count());
+    if limit == 0 {
         return 0;
     }
     let mut freed = 0usize;
     let mut scanned = 0usize;
     let mut batch: [Option<DentryRef>; 32] = [const { None }; 32];
 
-    while scanned < budget {
-        let take = (budget - scanned).min(batch.len());
+    while scanned < limit {
+        let take = (limit - scanned).min(batch.len());
         let mut n = 0usize;
+        let mut popped = 0usize;
         {
             let mut lru = DENTRY_LRU.lock();
-            while n < take {
+            while popped < take {
                 let Some(ptr) = lru.list.pop_front() else {
                     break;
                 };
+                popped += 1;
                 // SAFETY: `ptr` was linked on `DENTRY_LRU` and `dentry_kill`
                 // unlinks under `DENTRY_LRU` before freeing, so it is live.
                 // Take `try_get` BEFORE clearing `LRU_LIST` so a racing
@@ -1979,10 +2005,10 @@ fn shrink_dcache_lru(budget: usize, may_io: bool) -> usize {
                 }
             }
         }
-        if n == 0 {
+        if popped == 0 {
             break;
         }
-        scanned += n;
+        scanned += popped;
 
         for slot in &mut batch[..n] {
             let Some(d) = slot.take() else {
@@ -2023,6 +2049,8 @@ fn shrink_dcache_lru(budget: usize, may_io: bool) -> usize {
                 freed += 1;
             }
         }
+        #[cfg(not(test))]
+        crate::task::percpu::cond_resched();
     }
     freed
 }

@@ -218,9 +218,25 @@ fn lru_ok(vma: &Vma) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// MADV_COLD (deactivate) or MADV_PAGEOUT (reclaim) the anonymous pages
-/// of [start, end) that this mapping alone maps (Linux
-/// madvise_cold_or_pageout_pte_range), mm lock held for reading: 2MB
+/// Whether the caller may page out file/shmem pages of `vma`
+/// (Linux `mm/madvise.c::can_do_file_pageout`): requires owning the inode
+/// (`CAP_FOWNER`) or having write permission on it, preventing an unprivileged
+/// reader from forcing out another user's shared tmpfs/shm pages.
+fn can_do_file_pageout(vma: &Vma) -> bool {
+    let Some(file) = vma.file.as_ref() else {
+        return false;
+    };
+    let Some(inode) = file.get_inode() else {
+        return false;
+    };
+    let cred = crate::task::percpu::current_cred();
+    crate::fs::dac::owner_or_capable(&cred, &inode)
+        || crate::fs::dac::generic_permission(&cred, &inode, crate::fs::dac::MAY_WRITE).is_ok()
+}
+
+/// MADV_COLD (deactivate) or MADV_PAGEOUT (reclaim) the anonymous or
+/// caller-writable shmem pages of [start, end) that this mapping alone maps
+/// (Linux madvise_cold_or_pageout_pte_range), mm lock held for reading: 2MB
 /// pages are split first, the pages taken off the LRU under each
 /// table's PTE lock, then reclaimed with no spinlock held (the swap
 /// writes sleep), one table's worth at a time like Linux's per-PMD
@@ -230,7 +246,13 @@ fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64,
         f.get_inode()
             .is_some_and(|i| i.i_mapping().has_flag(super::filemap::AS_SHMEM))
     });
-    if (vma.anon_vma.is_none() && !is_shmem)
+    let file_ok = can_do_file_pageout(vma);
+    // Linux madvise_pageout: skip shared non-anonymous VMAs without write/owner access
+    if pageout && !is_anon(vma) && vma.is_shared() && !file_ok {
+        return;
+    }
+    let shmem_ok = is_shmem && (!pageout || file_ok);
+    if (vma.anon_vma.is_none() && !shmem_ok)
         || (pageout && super::swap::swapfile::swap_totals().0 == 0)
     {
         return;
@@ -239,6 +261,7 @@ fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64,
     let mut w = Cold {
         mm: owner,
         pageout,
+        anon_only: pageout && !file_ok,
         pages: Vec::new(),
     };
     let _ = super::pagewalk::walk_pte_range(t, start, end, &mut w);
@@ -253,6 +276,9 @@ const PTRS_PER_PTE: usize = 512;
 struct Cold<'a> {
     mm: &'a Mm,
     pageout: bool,
+    /// Linux `pageout_anon_only_filter`: skip non-anon (shared/file/shmem)
+    /// pages when the caller lacks write/owner access to the backing file.
+    anon_only: bool,
     pages: Vec<u64>,
 }
 
@@ -286,7 +312,7 @@ impl super::pagewalk::PteWalk for Cold<'_> {
     }
 
     fn pte(&mut self, e: &AtomicU64, _: u64) -> Result<(), Self::Err> {
-        if let Some(phys) = own_page(e) {
+        if let Some(phys) = own_page(e, self.anon_only) {
             if !self.pageout {
                 super::swap::lru::deactivate(phys);
             } else if self.pages.len() < self.pages.capacity() && super::swap::lru::isolate(phys) {
@@ -300,7 +326,7 @@ impl super::pagewalk::PteWalk for Cold<'_> {
 
 /// The anonymous or shmem page the entry `e` maps, if no other PTE maps it
 /// (Linux skips shared folios: folio_maybe_mapped_shared), PTE lock held
-fn own_page(e: &AtomicU64) -> Option<u64> {
+fn own_page(e: &AtomicU64, anon_only: bool) -> Option<u64> {
     use crate::arch::paging;
     let pte = e.load(Ordering::Acquire);
     if !paging::pte_present(pte) {
@@ -310,7 +336,10 @@ fn own_page(e: &AtomicU64) -> Option<u64> {
     super::page::phys_to_page(phys)
         .filter(|pg| {
             (pg.is_anon() && pg.mapcount() == 1)
-                || (!pg.is_anon() && pg.is_swapbacked() && pg.refcount.load(Ordering::Relaxed) <= 2)
+                || (!anon_only
+                    && !pg.is_anon()
+                    && pg.is_swapbacked()
+                    && pg.refcount.load(Ordering::Relaxed) <= 2)
         })
         .map(|_| phys)
 }

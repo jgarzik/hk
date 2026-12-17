@@ -219,6 +219,10 @@ pub struct AddressSpace {
     /// `set_blocksize` across its write-back and drop; i_rwsem ->
     /// it, mmap_lock -> it, it -> page lock
     pub invalidate_lock: crate::sync::RwSem<()>,
+    /// Last page index marked accessed by `filemap_read` (Linux `file_ra_state`
+    /// `prev_pos` / `pos_same_folio`): prevents repeated small reads within
+    /// the same 4 KiB page from promoting one-time streams to `ActiveFile`.
+    last_read_index: AtomicU64,
 }
 
 impl AddressSpace {
@@ -238,6 +242,7 @@ impl AddressSpace {
             wb_err: crate::util::errseq::ErrSeq::new(),
             i_private_lock: Mutex::new(()),
             invalidate_lock: crate::sync::RwSem::new(()),
+            last_read_index: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -642,14 +647,10 @@ pub fn put_page(phys: u64) {
 /// The cached resident page at `index` with a reference (Linux
 /// filemap_get_folio), or None (returns None for swapped-out shmem entries)
 pub fn find_get(m: &AddressSpace, index: u64) -> Option<u64> {
-    let phys = match lookup_entry(m, index) {
+    match lookup_entry(m, index) {
         Lookup::Page(p) => Some(p),
         Lookup::None | Lookup::Swap(_) => None,
-    };
-    if let Some(p) = phys {
-        super::swap::lru::mark_page_accessed(p);
     }
-    phys
 }
 
 /// Swap in a shmem page whose swap entry `e` sits at `m.i_pages[index]`
@@ -741,10 +742,7 @@ fn find_get_or_swapin(m: &AddressSpace, index: u64) -> Result<Option<u64>, Kerne
     loop {
         match lookup_entry(m, index) {
             Lookup::None => return Ok(None),
-            Lookup::Page(p) => {
-                super::swap::lru::mark_page_accessed(p);
-                return Ok(Some(p));
-            }
+            Lookup::Page(p) => return Ok(Some(p)),
             Lookup::Swap(e) => {
                 let _inv = m.invalidate_lock.read();
                 if let Some(p) = shmem_swapin(m, index, e, false)? {
@@ -1637,7 +1635,8 @@ fn read_with(
         if at >= inode.get_size() {
             break;
         }
-        let page = match get(at / PAGE_SIZE as u64) {
+        let index = at / PAGE_SIZE as u64;
+        let page = match get(index) {
             Ok(p) => p,
             Err(e) => return short(done, e),
         };
@@ -1650,6 +1649,18 @@ fn read_with(
             .min(size.saturating_sub(at) as usize);
         let r = match page {
             Some(phys) => {
+                // Mark accessed at most once per distinct page index (Linux
+                // filemap_read `pos_same_folio`) so small sequential reads
+                // within one page do not promote streamed data to ActiveFile.
+                if n > 0
+                    && inode
+                        .i_mapping()
+                        .last_read_index
+                        .swap(index, Ordering::Relaxed)
+                        != index
+                {
+                    super::swap::lru::mark_page_accessed(phys);
+                }
                 // SAFETY: an uptodate page with our reference, no
                 // reference to it held; writers hold its lock, a racing
                 // one gives torn data as on Linux
@@ -2048,21 +2059,26 @@ pub fn active_file_referenced(phys: u64) -> bool {
         return true;
     }
     let pg = page(phys);
+    // Match Linux shrink_active_list: clear PTE young bits and PG_REFERENCED;
+    // keep active ONLY unevictable, VM_LOCKED, or referenced executable file
+    // code pages (VM_EXEC && !AS_SHMEM). All other active pages demote to
+    // inactive so active lists actually drain under memory pressure.
+    let _ = pg.test_clear_referenced();
     // SAFETY: page lock is held across the borrow of `m`.
-    let referenced = match unsafe { locked_mapping(phys) } {
+    let keep_active = match unsafe { locked_mapping(phys) } {
         Some(m) => {
             if m.has_flag(AS_UNEVICTABLE) {
                 true
             } else {
                 let index = pg.index.load(Ordering::Relaxed);
-                let (refs, locked) = super::rmap::folio_referenced_file(m, index, phys);
-                locked || refs > 0 || pg.test_clear_referenced()
+                let (refs, locked, exec) = super::rmap::folio_referenced_file(m, index, phys);
+                locked || (!m.has_flag(AS_SHMEM) && refs > 0 && exec)
             }
         }
-        None => pg.test_clear_referenced(),
+        None => false,
     };
     unlock_page(phys);
-    referenced
+    keep_active
 }
 
 /// Reclaim one isolated file page from `InactiveFile` (Linux
@@ -2119,7 +2135,7 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
 
     let m = inode.i_mapping();
     let index = pg.index.load(Ordering::Relaxed);
-    let (refs, locked) = super::rmap::folio_referenced_file(m, index, phys);
+    let (refs, locked, _exec) = super::rmap::folio_referenced_file(m, index, phys);
     match super::rmap::check_references(pg, refs, locked) {
         super::rmap::FolioRef::Activate => {
             unlock_page(phys);
@@ -2143,13 +2159,20 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
         return FileReclaim::Keep { active: true };
     }
 
-    // Dirty file page writeback from reclaim (Linux pageout -> ->writepage)
+    // Dirty file page writeback from reclaim (Linux shrink_folio_list):
+    // ONLY kswapd may call filesystem ->writepage from reclaim; direct reclaim
+    // from arbitrary callers never issues FS writeback (avoids self-deadlock on
+    // filesystem locks and deep stack recursion).
     if page_dirty(phys) {
-        if !io || !m.aops().can_dirty() {
+        #[cfg(not(test))]
+        let is_kswapd = crate::task::percpu::current().has_flag(crate::task::pf::KSWAPD);
+        #[cfg(test)]
+        let is_kswapd = true;
+        if !io || !is_kswapd || !m.aops().can_dirty() {
             unlock_page(phys);
             drop(umount);
             drop(inode);
-            return FileReclaim::Keep { active: false };
+            return FileReclaim::Keep { active: true };
         }
         {
             let mut pages = m.i_pages.lock();
@@ -2262,7 +2285,7 @@ pub fn reclaim_shmem_page(phys: u64, io: bool, ignore_references: bool) -> FileR
     let index = pg.index.load(Ordering::Relaxed);
 
     if !ignore_references {
-        let (refs, locked) = super::rmap::folio_referenced_file(m, index, phys);
+        let (refs, locked, _exec) = super::rmap::folio_referenced_file(m, index, phys);
         match super::rmap::check_references(pg, refs, locked) {
             super::rmap::FolioRef::Activate => {
                 unlock_page(phys);

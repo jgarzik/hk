@@ -10,14 +10,16 @@
 //!
 //! # Page Charging & Locking (`doc/LOCKING.md`)
 //! - Each non-root `MemoryState` gets a compact slot ID (`1..MAX_MEMCG_SLOTS`)
-//!   in `MEMCG_TABLE` (`IrqRwLock<Vec<Option<Arc<MemoryState>>>>`).
+//!   in `MEMCG_TABLE` (`IrqRwLock<[Option<Arc<MemoryState>>; MAX_MEMCG_SLOTS]>`),
+//!   a fixed BSS table so slot registration never allocates under `IrqRwLock`.
 //! - Charged pages store `(kind << 14) | slot_id` in `Page.memcg_id: AtomicU16`.
 //! - `uncharge_page_tag(tag, pages)` runs from `page_alloc::release` outside
 //!   any allocator lock, taking `MEMCG_TABLE.read()` (IRQ-safe) and doing only
 //!   lock-free atomic decrements up the `parent` chain.
-//! - `try_charge_current` walks the `parent` chain doing atomic CAS charges;
-//!   if an ancestor's `memory.max` is exceeded, it rolls back, attempts direct
-//!   reclaim, and triggers `mm::oom_kill::out_of_memory(OomScope::Memcg)`.
+//! - `try_charge_current` resolves the effective memory css (walking up to the
+//!   nearest ancestor with a `Memory` css, Linux `cgroup_e_css`), charges up the
+//!   `parent` chain, and on breach runs memcg-scoped reclaim before triggering
+//!   `mm::oom_kill::out_of_memory(OomScope::Memcg)`.
 
 use alloc::format;
 use alloc::string::ToString;
@@ -43,7 +45,9 @@ const PAGE_BYTES: u64 = 4096;
 
 /// Maximum concurrent non-root memory cgroup slots (fits in low 14 bits of u16;
 /// fixed-size table in BSS so `register_memcg_slot` never allocates under `IrqRwLock`)
-const MAX_MEMCG_SLOTS: usize = 512;
+const MAX_MEMCG_SLOTS: usize = 2048;
+/// Number of `u64` words in a slot-ID bitmask covering `0..MAX_MEMCG_SLOTS`
+pub const MEMCG_SLOT_WORDS: usize = MAX_MEMCG_SLOTS / 64;
 const SLOT_MASK: u16 = 0x3FFF;
 const KIND_SHIFT: u32 = 14;
 
@@ -289,12 +293,64 @@ pub fn uncharge_page_tag(tag: u16, pages: u64) {
     }
 }
 
+/// Build a lock-free bitmask of all `MEMCG_TABLE` slot IDs belonging to
+/// `root` or any of its descendants so `vmscan` can filter LRU pages without
+/// nesting `MEMCG_TABLE` inside `LRUVEC.lock`.
+#[cfg(not(test))]
+fn subtree_slot_mask(root: &MemoryState) -> [u64; MEMCG_SLOT_WORDS] {
+    let mut mask = [0u64; MEMCG_SLOT_WORDS];
+    let root_slot = root.slot_id.load(Ordering::Acquire);
+    if root_slot == 0 {
+        return mask;
+    }
+    let tbl = MEMCG_TABLE.read();
+    for (slot, entry) in tbl.iter().enumerate().skip(1) {
+        let Some(st) = entry.as_ref() else {
+            continue;
+        };
+        let mut cur: Option<&MemoryState> = Some(st);
+        while let Some(c) = cur {
+            if c.slot_id.load(Ordering::Relaxed) == root_slot {
+                mask[slot / 64] |= 1u64 << (slot % 64);
+                break;
+            }
+            cur = c.parent.as_deref();
+        }
+    }
+    mask
+}
+
+/// Lock-free test used under `LRUVEC.lock` by `vmscan::try_to_free_memcg_pages`
+/// to check whether `phys` is charged to a cgroup in `mask`.
+#[inline]
+pub fn page_matches_slot_mask(phys: u64, mask: &[u64; MEMCG_SLOT_WORDS]) -> bool {
+    let Some(pg) = crate::mm::page::phys_to_page(phys) else {
+        return false;
+    };
+    let slot = usize::from(pg.memcg_id.load(Ordering::Relaxed) & SLOT_MASK);
+    slot != 0 && slot < MAX_MEMCG_SLOTS && (mask[slot / 64] & (1u64 << (slot % 64))) != 0
+}
+
+/// Resolve the effective `MemoryState` for `cg` (Linux `cgroup_e_css`):
+/// walks up `parent()` to the nearest ancestor with a `Memory` css so tasks
+/// in a child cgroup without `+memory` in its parent's `subtree_control`
+/// still charge against their ancestor's `memory.max`.
+#[cfg(not(test))]
+fn effective_memory_state(mut cg: Arc<Cgroup>) -> Option<Arc<MemoryState>> {
+    loop {
+        if let Some(css) = cg.css(ControllerType::Memory) {
+            return css.private_as::<MemoryState>();
+        }
+        cg = cg.parent()?;
+    }
+}
+
 /// Charge `pages` frames starting at physical address `phys` to the current
 /// task's memory cgroup (Linux `mem_cgroup_charge`).
 ///
 /// Enforces `memory.max` hierarchically: on breach, increments `events.max`,
-/// attempts direct reclaim, and invokes `mm::oom_kill::out_of_memory` scoped to
-/// the offending cgroup subtree (`events.oom` / `events.oom_kill`).
+/// attempts memcg-scoped direct reclaim, and invokes `mm::oom_kill::out_of_memory`
+/// scoped to the offending cgroup subtree (`events.oom` / `events.oom_kill`).
 #[cfg(not(test))]
 pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(), KernelError> {
     if pages == 0 || !crate::task::percpu::can_sleep() {
@@ -304,10 +360,7 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
     let Some(cg) = super::get_task_cgroup(&cur) else {
         return Ok(());
     };
-    let Some(css) = cg.css(ControllerType::Memory) else {
-        return Ok(());
-    };
-    let Some(state) = css.private_as::<MemoryState>() else {
+    let Some(state) = effective_memory_state(cg) else {
         return Ok(());
     };
     let slot_id = state.slot_id.load(Ordering::Acquire);
@@ -327,7 +380,7 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
         return Ok(());
     }
 
-    // Slow path: over memory.max — reclaim, then memcg OOM kill
+    // Slow path: over memory.max — memcg-scoped reclaim, then memcg OOM kill
     for attempt in 0..128u32 {
         match try_charge_hierarchy(&state, bytes, kind, false) {
             Ok(()) => {
@@ -340,11 +393,14 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
             Err(over) => {
                 over.events_max.fetch_add(1, Ordering::Relaxed);
 
-                // Try direct reclaim before OOM (if allowed to sleep & not atomic)
+                // Try memcg-scoped direct reclaim before OOM (never evict or
+                // swap out other cgroups' pages on this cgroup's breach).
                 if !crate::sync::in_atomic() && !cur.has_flag(crate::task::pf::MEMALLOC) {
+                    let mask = subtree_slot_mask(&over);
                     let freed = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
-                        crate::mm::swap::vmscan::try_to_free_pages(
+                        crate::mm::swap::vmscan::try_to_free_memcg_pages(
                             crate::mm::swap::vmscan::SWAP_CLUSTER_MAX,
+                            &mask,
                         )
                     });
                     if freed > 0 && try_charge_hierarchy(&state, bytes, kind, false).is_ok() {

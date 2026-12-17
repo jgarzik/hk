@@ -602,14 +602,11 @@ impl Zone {
             .try_alloc(order, gfp, false)
             .or_else(|| self.slowpath(order, gfp));
         // Wake kswapd0 in background whenever free pages drop to/below low
-        // watermark (outside allocator locks, non-atomic context only).
+        // watermark (outside allocator locks; WaitQueue::wake_one is IRQ-safe
+        // so atomic/softirq/IRQ allocations also wake kswapd0, matching Linux).
         #[cfg(not(test))]
-        if self.below(Wmark::Low)
-            && !in_interrupt()
-            && !crate::sync::in_atomic()
-            && crate::task::percpu::can_sleep()
-        {
-            crate::mm::swap::vmscan::wakeup_kswapd(order);
+        if self.below(Wmark::Low) {
+            crate::mm::swap::vmscan::wakeup_kswapd();
         }
         pfn
     }
@@ -621,9 +618,7 @@ impl Zone {
             return None;
         }
         #[cfg(not(test))]
-        if !crate::sync::in_atomic() && crate::task::percpu::can_sleep() {
-            crate::mm::swap::vmscan::wakeup_kswapd(order);
-        }
+        crate::mm::swap::vmscan::wakeup_kswapd();
         if !may_direct_reclaim() {
             // A drain already running elsewhere is making progress:
             // retry once either way (at Wmark::Min / PF_MEMALLOC bypass)
@@ -765,6 +760,8 @@ impl Zone {
             let mut fa = self.lock.lock();
             self.free_one(&mut fa, pfn, order);
         }
+        #[cfg(not(test))]
+        crate::mm::swap::vmscan::reset_kswapd_failures();
     }
 
     /// Order of the block a page heads: its compound order, else 0

@@ -196,6 +196,7 @@ fn avc_of(owner: &Weak<Mm>, pgd: u64, v: &Vma) -> anon_vma::Avc {
         end: v.end,
         pgoff: v.pgoff,
         locked: v.flags & VM_LOCKED_MASK != 0,
+        exec: v.is_executable(),
     }
 }
 

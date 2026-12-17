@@ -120,6 +120,9 @@ pub struct Avc {
     pub pgoff: u64,
     /// The VMA is memory-locked (VM_LOCKED): its pages are not reclaimed
     pub locked: bool,
+    /// The VMA is executable (PROT_EXEC / VM_EXEC): active file code pages
+    /// get one extra trip around `ActiveFile` (Linux `shrink_active_list`)
+    pub exec: bool,
 }
 
 impl Avc {
@@ -342,6 +345,7 @@ mod tests {
             end,
             pgoff,
             locked: false,
+            exec: false,
         }
     }
 

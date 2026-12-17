@@ -2467,10 +2467,13 @@ pub struct Zone {
   - Neither path ever takes an `mmap_lock` (callers may hold one for
     reading: `MADV_PAGEOUT`, a fault's direct reclaim), and neither
     holds any spinlock across I/O or a sleeping lock.
-- `kswapd0` (`KSWAPD_WAIT`, `WaitQueue`, `pf::KSWAPD`): woken from
-  `page_alloc` (outside any frame allocator lock) when free pages dip
-  below `Wmark::Low`; runs `balance_pgdat` with `PF_MEMALLOC` set to
-  reclaim up to `Wmark::High` across `DEF_PRIORITY` (12..=0).
+- `kswapd0` (`KSWAPD_WAIT`, `WaitQueue` with `IrqSpinlock`, `pf::KSWAPD`):
+  woken from `page_alloc` in any context (including atomic/softirq/IRQ,
+  outside allocator and run-queue locks) when free pages dip below
+  `Wmark::Low`; runs `balance_pgdat` with `PF_MEMALLOC | PF_KSWAPD` set
+  (the sole reclaim path permitted to invoke filesystem `->writepage`),
+  reclaiming up to `Wmark::High` across `DEF_PRIORITY` (12..=0) with
+  `KSWAPD_FAILURES` backoff (`MAX_RECLAIM_RETRIES`).
 
 #### OOM Killer and Memory Cgroup Charging (`mm/oom_kill.rs`, `cgroup/memory.rs`)
 
@@ -2486,13 +2489,14 @@ pub struct Zone {
   fault) -> `OOM_LOCK` -> `Cgroup.children` / `Cgroup.tasks` (dropped) ->
   `TASKLIST.read()` (dropped) -> `SignalStruct.oom_mm` (leaf) ->
   `send_group_sig_info`.
-- `MEMCG_TABLE` (`IrqRwLock<[Option<Arc<MemoryState>>; 512]>`): fixed
+- `MEMCG_TABLE` (`IrqRwLock<[Option<Arc<MemoryState>>; 2048]>`): fixed
   BSS table mapping non-root memory cgroup slot IDs (`Page.memcg_id`) to
   `Arc<MemoryState>` without heap allocation under the lock. Write lock
   is taken only in `css_alloc` (process context). Read lock is taken in
   `uncharge_page_tag()` from `page_alloc::release` outside all allocator
   locks (IRQ-safe, lock-free atomic decrements only, never drops an
-  `Arc` or allocates).
+  `Arc` or allocates), and in `subtree_slot_mask()` BEFORE entering
+  `vmscan::try_to_free_memcg_pages` (never nested inside `LRUVEC.lock`).
 
 #### TLB Flushing (mm/tlb.rs; arch/{x86_64,aarch64}/tlb.rs)
 

@@ -337,6 +337,18 @@ pub fn isolate(phys: u64) -> bool {
 /// Up to `nr` pages from the tail of list `l`, each with a reference
 /// (Linux isolate_lru_folios): pages being freed are skipped
 pub fn isolate_tail(l: Lru, nr: usize, out: &mut alloc::vec::Vec<u64>) {
+    isolate_tail_matching(l, nr, out, |_| true);
+}
+
+/// Up to `nr` pages from the tail of list `l` matching `pred(phys)`, each
+/// with a reference (used by memcg-scoped reclaim so other cgroups' pages
+/// stay untouched in place). `pred` must be lock-free (runs under `LRUVEC.lock`).
+pub fn isolate_tail_matching(
+    l: Lru,
+    nr: usize,
+    out: &mut alloc::vec::Vec<u64>,
+    mut pred: impl FnMut(u64) -> bool,
+) {
     let mut ls = LRUVEC.lock.lock();
     let mut cur = ls.tail[l as usize];
     let mut scanned = 0;
@@ -344,9 +356,10 @@ pub fn isolate_tail(l: Lru, nr: usize, out: &mut alloc::vec::Vec<u64>) {
         let pfn = cur - 1;
         cur = page(pfn).prev.load(Ordering::Relaxed);
         scanned += 1;
-        if FRAME_ALLOCATOR.incref(pfn << 12) {
+        let phys = pfn << 12;
+        if pred(phys) && FRAME_ALLOCATOR.incref(phys) {
             LRUVEC.del(&mut ls, pfn);
-            out.push(pfn << 12);
+            out.push(phys);
         }
     }
 }
