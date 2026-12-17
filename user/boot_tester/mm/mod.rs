@@ -16,6 +16,7 @@ pub mod mmlock;
 pub mod mprotect;
 pub mod mrange;
 pub mod process_vm;
+pub mod reclaim_oom;
 pub mod swap;
 pub mod swapout;
 pub mod tlb;

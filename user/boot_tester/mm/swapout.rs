@@ -12,9 +12,11 @@ use crate::helpers::{
 };
 use crate::process::preempt::ncpus_allowed;
 use hk_syscall::{
-    MADV_COLD, MADV_PAGEOUT, MAP_ANONYMOUS, MAP_PRIVATE, MREMAP_FIXED, MREMAP_MAYMOVE, O_RDONLY,
-    PR_SET_IO_FLUSHER, PROT_READ, PROT_WRITE, sys_close, sys_exit, sys_fork, sys_madvise, sys_mmap,
-    sys_mprotect, sys_mremap, sys_munmap, sys_open, sys_prctl, sys_read, sys_wait4,
+    MADV_COLD, MADV_PAGEOUT, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
+    O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, PR_SET_IO_FLUSHER, PROT_READ, PROT_WRITE, sys_close,
+    sys_exit, sys_fork, sys_ftruncate, sys_madvise, sys_mkdir, sys_mmap, sys_mount, sys_mprotect,
+    sys_mremap, sys_munmap, sys_open, sys_prctl, sys_read, sys_rmdir, sys_umount2, sys_unlink,
+    sys_wait4,
 };
 
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -127,10 +129,137 @@ pub fn run_tests() {
     proc_swaps_check();
     let base = swapfree();
     pageout_cycle(base);
+    shmem_swapout(base);
+    tmpfs_noswap(base);
+    shmem_swapoff(path);
     direct_reclaim();
     swapoff_swapped(path);
     swapoff_race(path);
     noio_reclaim(path);
+}
+
+/// Shared anonymous (`MAP_SHARED | MAP_ANONYMOUS`) swap-out via `MADV_PAGEOUT`,
+/// intact data on swap-in, and slot release on `munmap` (Linux `shmem_writeout`).
+fn shmem_swapout(base: i64) {
+    let len = 8 * MIB;
+    let p = sys_mmap(
+        0,
+        len,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if p < 0 {
+        verdict(b"SWAPOUT_SHMEM", false, p);
+        return;
+    }
+    let p = p as u64;
+    fill(p, len, 0x5A11);
+    let r = sys_madvise(p, len, MADV_PAGEOUT);
+    writeback_settle();
+    let after = swapfree();
+    let used_kb = base - after;
+    let swapped = used_kb >= (len / 1024) as i64 - TOL;
+    let intact = check(p, len, 0x5A11).is_none();
+    sys_munmap(p, len);
+    let back = freeswap_within(base, TOL + slot_slack(1)).is_ok();
+    verdict(
+        b"SWAPOUT_SHMEM",
+        r == 0 && swapped && intact && back,
+        used_kb,
+    );
+}
+
+/// tmpfs mounted with `noswap` keeps its pages in RAM even under `MADV_PAGEOUT`.
+fn tmpfs_noswap(_base: i64) {
+    let dir = b"/tmp/hk_noswap_test\0";
+    let file = b"/tmp/hk_noswap_test/f\0";
+    let _ = sys_umount2(dir.as_ptr(), 0);
+    let _ = sys_rmdir(dir.as_ptr());
+    if sys_mkdir(dir.as_ptr(), 0o755) != 0 {
+        verdict(b"SWAPOUT_TMPFS_NOSWAP", false, -1);
+        return;
+    }
+    let m = sys_mount(
+        b"tmpfs\0".as_ptr(),
+        dir.as_ptr(),
+        b"tmpfs\0".as_ptr(),
+        0,
+        b"size=16M,noswap\0".as_ptr() as u64,
+    );
+    if m != 0 {
+        let _ = sys_rmdir(dir.as_ptr());
+        verdict(b"SWAPOUT_TMPFS_NOSWAP", false, m);
+        return;
+    }
+    let len = 4 * MIB;
+    let fd = sys_open(file.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    if fd < 0 || sys_ftruncate(fd as i32, len as i64) != 0 {
+        if fd >= 0 {
+            sys_close(fd as u64);
+        }
+        let _ = sys_umount2(dir.as_ptr(), 0);
+        let _ = sys_rmdir(dir.as_ptr());
+        verdict(b"SWAPOUT_TMPFS_NOSWAP", false, -2);
+        return;
+    }
+    let p = sys_mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
+    sys_close(fd as u64);
+    if p < 0 {
+        let _ = sys_unlink(file.as_ptr());
+        let _ = sys_umount2(dir.as_ptr(), 0);
+        let _ = sys_rmdir(dir.as_ptr());
+        verdict(b"SWAPOUT_TMPFS_NOSWAP", false, p);
+        return;
+    }
+    let p = p as u64;
+    fill(p, len, 0x905A);
+    let before = swapfree();
+    let _ = sys_madvise(p, len, MADV_PAGEOUT);
+    writeback_settle();
+    let after = swapfree();
+    let dropped_kb = before - after;
+    let stayed = dropped_kb <= TOL + slot_slack(1);
+    let intact = check(p, len, 0x905A).is_none();
+    sys_munmap(p, len);
+    let _ = sys_unlink(file.as_ptr());
+    let _ = sys_umount2(dir.as_ptr(), 0);
+    let _ = sys_rmdir(dir.as_ptr());
+    verdict(b"SWAPOUT_TMPFS_NOSWAP", stayed && intact, dropped_kb);
+}
+
+/// `swapoff` returns swapped tmpfs/shmem pages cleanly (Linux `shmem_unuse`).
+fn shmem_swapoff(path: &[u8]) {
+    let len = 4 * MIB;
+    let p = sys_mmap(
+        0,
+        len,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if p < 0 {
+        verdict(b"SWAPOUT_SHMEM_SWAPOFF", false, p);
+        return;
+    }
+    let p = p as u64;
+    fill(p, len, 0x7711);
+    let before = swapfree();
+    let r = sys_madvise(p, len, MADV_PAGEOUT);
+    writeback_settle();
+    let swapped = (before - swapfree()) >= (len / 1024) as i64 - TOL;
+    let off = swap_off(path);
+    let intact = check(p, len, 0x7711).is_none();
+    sys_munmap(p, len);
+    // Re-enable swap for the remaining swapout tests
+    let on = swap_on(path);
+    verdict(
+        b"SWAPOUT_SHMEM_SWAPOFF",
+        r == 0 && swapped && off == 0 && intact && on == 0,
+        off * 100 + on,
+    );
 }
 
 /// /proc/swaps lists the live block swap partition with type "partition" and
@@ -291,7 +420,16 @@ fn moved(p: u64) -> u64 {
 /// oldest pages instead of failing, and every page reads back intact
 fn direct_reclaim() {
     let free = proc_kb(b"/proc/meminfo\0", b"MemFree:");
-    let len = ((free as u64 * 1024) + 4 * MIB) & !(MIB - 1);
+    let cached = proc_kb(b"/proc/meminfo\0", b"Cached:").max(0);
+    // Size past MemFree + reclaimable caches (capped to fit in the 64 MiB swap)
+    // so both file/shmem reclaim and anon direct swap-out are exercised.
+    let extra_kb = if host_mode() {
+        4 * 1024
+    } else {
+        (cached + 8 * 1024).min(32 * 1024)
+    };
+    let len = (((free + extra_kb) as u64) * 1024) & !(MIB - 1);
+    let swap_before = swapfree();
     let p = map(len);
     if free <= 0 || p == 0 {
         verdict(b"SWAPOUT_DIRECT_RECLAIM", false, free);
@@ -301,14 +439,23 @@ fn direct_reclaim() {
     let pid = sys_fork();
     if pid == 0 {
         fill(p, len, 4);
-        // hk had to swap; Linux may have found the room in its caches
-        let swapped = host_mode() || vmswap() > 0;
+        // hk had to swap (either anon VmSwap or shmem/tmpfs swap); Linux may
+        // have found the room in its caches
+        let swapped = host_mode() || vmswap() > 0 || (swap_before - swapfree()) > 0;
         // The oldest pages went out; read them back (all of it would
         // cycle every page through swap, oldest first)
         let head = 8 * MIB;
         let tail = check_from(p, len - MIB, len, 4);
-        let ok = check(p, head, 4).is_none() && tail.is_none() && swapped;
-        sys_exit(if ok { 0 } else { 1 });
+        let code = if !swapped {
+            2
+        } else if check(p, head, 4).is_some() {
+            3
+        } else if tail.is_some() {
+            4
+        } else {
+            0
+        };
+        sys_exit(code);
     }
     let st = wait_bounded(pid, 300);
     sys_munmap(p, len);

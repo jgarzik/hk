@@ -307,6 +307,7 @@ pub fn run_all_tests() {
     mm::memfd::run_tests();
     isolated(b"MM_LIFE", mm::mm_life::run_tests);
     isolated(b"MM_OOM", mm::mm_oom::run_tests);
+    isolated(b"RECLAIM_OOM", mm::reclaim_oom::run_tests);
     isolated(b"FAULT_INJECT", io::fault_inject::run_tests);
     isolated(b"FORK_MM", mm::fork_mm::run_tests);
     isolated(b"MPROTECT", mm::mprotect::run_tests);
