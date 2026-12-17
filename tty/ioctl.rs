@@ -111,6 +111,8 @@ pub const TIOCCBRK: u32 = 0x5428;
 pub const TIOCGPTN: u32 = 0x8004_5430;
 /// Lock/unlock pty (_IOW('T', 0x31, int))
 pub const TIOCSPTLCK: u32 = 0x4004_5431;
+/// Simulate hangup on the tty (Linux TIOCVHANGUP)
+pub const TIOCVHANGUP: u32 = 0x5437;
 /// Get pty lock state (_IOR('T', 0x39, int))
 pub const TIOCGPTLCK: u32 = 0x8004_5439;
 /// Safely open the slave end of a pty (_IO('T', 0x41))
@@ -142,6 +144,7 @@ fn tty_own(cmd: u32) -> bool {
             | TIOCGEXCL
             | TIOCGETD
             | TIOCSETD
+            | TIOCVHANGUP
             | TIOCSBRK
             | TIOCCBRK
             | TCSBRK
@@ -275,6 +278,13 @@ pub fn tty_ioctl(tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, Kern
             0 => Ok(()), // N_TTY, the only one
             _ => Err(KernelError::InvalidArgument),
         }),
+        TIOCVHANGUP => {
+            if !crate::task::capable(crate::task::CAP_SYS_ADMIN) {
+                return Err(KernelError::NotPermitted);
+            }
+            tty.hangup(false);
+            Ok(0)
+        }
         TCFLSH => {
             match arg {
                 0 => tty.flush_input(),  // TCIFLUSH

@@ -470,6 +470,10 @@ pub struct Tty {
     do_write_wakeup: AtomicBool,
     /// That SIGIO is due from an interrupt handler: the flip work sends it
     wakeup_due: AtomicBool,
+    /// A carrier-loss (DCD drop) hangup is due from IRQ/modem status: the
+    /// flip work runs `hangup(false)` in thread context with no lock held
+    /// (Linux `tty_hangup` via `system_wq`)
+    hangup_due: AtomicBool,
     /// Open files and the port's opens (Linux tty_lock: tty->count,
     /// tty_files, port->count): held across an open, a release (the
     /// port's last close drains output) and a hangup
@@ -555,6 +559,7 @@ impl Tty {
             (&raw mut (*p).closing).write(AtomicBool::new(false));
             (&raw mut (*p).do_write_wakeup).write(AtomicBool::new(false));
             (&raw mut (*p).wakeup_due).write(AtomicBool::new(false));
+            (&raw mut (*p).hangup_due).write(AtomicBool::new(false));
             (&raw mut (*p).files).write(crate::sync::Mutex::new(TtyFiles::new()));
             (&raw mut (*p).exclusive).write(AtomicBool::new(false));
             (&raw mut (*p).hupping).write(AtomicBool::new(false));
@@ -587,6 +592,7 @@ impl Tty {
                     closing: _,
                     do_write_wakeup: _,
                     wakeup_due: _,
+                    hangup_due: _,
                     files: _,
                     exclusive: _,
                     hupping: _,
@@ -634,6 +640,7 @@ impl Tty {
             closing: AtomicBool::new(false),
             do_write_wakeup: AtomicBool::new(false),
             wakeup_due: AtomicBool::new(false),
+            hangup_due: AtomicBool::new(false),
             files: crate::sync::Mutex::new(TtyFiles::new()),
             exclusive: AtomicBool::new(false),
             hupping: AtomicBool::new(false),
@@ -855,6 +862,25 @@ impl Tty {
 
     pub(super) fn has_wakeup_due(&self) -> bool {
         self.wakeup_due.load(Ordering::Acquire)
+    }
+
+    /// Carrier (DCD) dropped while `!CLOCAL`: defer `hangup(false)` to
+    /// `SYSTEM_WQ` via this port's flip work (Linux `uart_handle_dcd_change`
+    /// -> `tty_hangup`). Safe from IRQ context; caller must hold no tty/port lock.
+    pub fn carrier_lost(&self) {
+        self.hangup_due.store(true, Ordering::Release);
+        flip::kick_hangup(self);
+    }
+
+    /// Flip work: execute a deferred carrier-loss hangup with no lock held
+    pub(crate) fn deferred_hangup(&self) {
+        if self.hangup_due.swap(false, Ordering::AcqRel) {
+            self.hangup(false);
+        }
+    }
+
+    pub(super) fn has_hangup_due(&self) -> bool {
+        self.hangup_due.load(Ordering::Acquire)
     }
 
     /// A write stopped short (Linux n_tty_write's break_out): with
@@ -1174,6 +1200,7 @@ impl Tty {
                 };
                 self.do_write_wakeup.store(false, Ordering::Release);
                 self.wakeup_due.store(false, Ordering::Release);
+                self.hangup_due.store(false, Ordering::Release);
                 *self.throttle.lock() = false;
                 self.closing.store(false, Ordering::Release);
             }
@@ -1297,6 +1324,7 @@ impl Tty {
         *self.throttle.lock() = false;
         self.do_write_wakeup.store(false, Ordering::Release);
         self.wakeup_due.store(false, Ordering::Release);
+        self.hangup_due.store(false, Ordering::Release);
         if cons {
             f.port_count = f.port_count.saturating_sub(closecount);
         } else {

@@ -26,8 +26,8 @@
 use super::tty::{block_hup_cont, dev_tty, in_child, open_ctty, report};
 use crate::harness::{R, check, report_r};
 use hk_syscall::{
-    CapUserData, CapUserHeader, O_RDWR, sys_capget, sys_capset, sys_close, sys_ioctl, sys_open,
-    sys_setsid,
+    CapUserData, CapUserHeader, O_RDWR, POLLHUP, POLLIN, PollFd, sys_capget, sys_capset, sys_close,
+    sys_ioctl, sys_open, sys_poll, sys_read, sys_setsid, sys_write,
 };
 
 const O_NOCTTY: u32 = 0o400;
@@ -46,9 +46,13 @@ const TIOCMGET: u64 = 0x5415;
 const TIOCMBIS: u64 = 0x5416;
 const TIOCMBIC: u64 = 0x5417;
 const TIOCMSET: u64 = 0x5418;
+const TIOCGSOFTCAR: u64 = 0x5419;
+const TIOCSSOFTCAR: u64 = 0x541A;
+const TIOCVHANGUP: u64 = 0x5437;
 const TIOCGLCKTRMIOS: u64 = 0x5456;
 const TIOCSLCKTRMIOS: u64 = 0x5457;
 const EPERM: i64 = -1;
+const EIO: i64 = -5;
 const EBUSY: i64 = -16;
 const ENOTTY: i64 = -25;
 const CAP_SYS_ADMIN: u32 = 21;
@@ -102,6 +106,7 @@ const CS7: u32 = 0x0020;
 const CSTOPB: u32 = 0x0040;
 const PARENB: u32 = 0x0100;
 const PARODD: u32 = 0x0200;
+const CLOCAL: u32 = 0x0800;
 const ADDRB: u32 = 0x2000_0000;
 const ICANON: u32 = 0x0002;
 const ECHO: u32 = 0x0008;
@@ -116,6 +121,7 @@ pub fn run_tests() {
     test_lcktrmios();
     test_uart_termios();
     test_modem();
+    test_vhangup();
 }
 
 fn u32_at(b: &[u8], off: usize) -> u32 {
@@ -746,4 +752,108 @@ fn modem_steps(fd: i32, orig_m: u32, orig_t: &[u8; T2_SIZE]) -> R {
         i64::from(got),
     )?;
     Ok(())
+}
+
+fn check_hung(fd: i32) -> R {
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    let pr = sys_poll(&mut pfd, 1, 200);
+    check(
+        b"poll hup",
+        pr > 0 && (pfd.revents & POLLHUP) != 0,
+        i64::from(pfd.revents),
+    )?;
+    let mut buf = [0u8; 8];
+    let rr = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    check(b"read eof", rr == 0, rr)?;
+    let wr = sys_write(fd as u64, b"x".as_ptr(), 1);
+    check(b"write eio", wr == EIO, wr)?;
+    Ok(())
+}
+
+fn test_vhangup() {
+    const NAME: &[u8] = b"TTY_VHANGUP";
+    let res = vhangup_steps();
+    report_r(NAME, res);
+}
+
+fn vhangup_steps() -> R {
+    // 1. Unprivileged TIOCVHANGUP must fail with EPERM
+    let perm_rc = in_child(|| {
+        if drop_sys_admin() != 0 {
+            return 2;
+        }
+        let cfd = open_console();
+        if cfd < 0 {
+            return 3;
+        }
+        let rc = match sys_ioctl(cfd, TIOCVHANGUP, 0) {
+            EPERM => 0,
+            _ => 1,
+        };
+        sys_close(cfd as u64);
+        rc
+    });
+    check(b"unpriv eperm", perm_rc == 0, perm_rc)?;
+
+    // 2. Root TIOCVHANGUP on a Unix98 pty slave hangs up open slave fds
+    super::pty::ensure_devpts().map_err(|e| (b"ensure devpts" as &[u8], e))?;
+    let (ptm, pts, _) = super::pty::open_pty_pair().map_err(|e| (b"open pty" as &[u8], e))?;
+    let r = sys_ioctl(pts as i32, TIOCVHANGUP, 0);
+    let check_res = check(b"pty vhangup", r == 0, r).and_then(|()| check_hung(pts as i32));
+    sys_close(pts);
+    sys_close(ptm);
+    check_res?;
+
+    // 3. Root TIOCVHANGUP on hardware UART ttyS1 (x86-64) hangs up the fd,
+    //    and a fresh reopen succeeds
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let fd = sys_open(b"/dev/ttyS1\0".as_ptr(), O_RDWR | O_NOCTTY, 0) as i32;
+        check(b"open ttyS1", fd >= 0, i64::from(fd))?;
+        let r = sys_ioctl(fd, TIOCVHANGUP, 0);
+        let h = check(b"ttyS1 vhangup", r == 0, r).and_then(|()| check_hung(fd));
+        sys_close(fd as u64);
+        h?;
+
+        let fd2 = sys_open(b"/dev/ttyS1\0".as_ptr(), O_RDWR | O_NOCTTY, 0) as i32;
+        check(b"reopen ttyS1", fd2 >= 0, i64::from(fd2))?;
+        let mut t = [0u8; T_SIZE];
+        let g = get(fd2, TCGETS, &mut t);
+        sys_close(fd2 as u64);
+        check(b"reopen tcgets", g == 0, g)?;
+    }
+
+    // 4. TIOCGSOFTCAR / TIOCSSOFTCAR toggle CLOCAL cleanly on the hardware UART
+    let ufd = open_uart();
+    check(b"open uart softcar", ufd >= 0, i64::from(ufd))?;
+    let mut orig_sc: i32 = -1;
+    let g0 = sys_ioctl(ufd, TIOCGSOFTCAR, (&raw mut orig_sc) as u64);
+    let sc_res = check(b"gsoftcar", g0 == 0, g0).and_then(|()| {
+        let off: i32 = 0;
+        let s0 = sys_ioctl(ufd, TIOCSSOFTCAR, (&raw const off) as u64);
+        check(b"ssoftcar 0", s0 == 0, s0)?;
+        let mut cur: i32 = -1;
+        let g1 = sys_ioctl(ufd, TIOCGSOFTCAR, (&raw mut cur) as u64);
+        check(b"gsoftcar 0", g1 == 0 && cur == 0, i64::from(cur))?;
+        let mut t = [0u8; T_SIZE];
+        get(ufd, TCGETS, &mut t);
+        check(b"clocal cleared", (u32_at(&t, C_CFLAG) & CLOCAL) == 0, 0)?;
+
+        let on: i32 = 1;
+        let s1 = sys_ioctl(ufd, TIOCSSOFTCAR, (&raw const on) as u64);
+        check(b"ssoftcar 1", s1 == 0, s1)?;
+        let g2 = sys_ioctl(ufd, TIOCGSOFTCAR, (&raw mut cur) as u64);
+        check(b"gsoftcar 1", g2 == 0 && cur == 1, i64::from(cur))?;
+        get(ufd, TCGETS, &mut t);
+        check(b"clocal set", (u32_at(&t, C_CFLAG) & CLOCAL) != 0, 0)
+    });
+    if orig_sc >= 0 {
+        let _ = sys_ioctl(ufd, TIOCSSOFTCAR, (&raw const orig_sc) as u64);
+    }
+    sys_close(ufd as u64);
+    sc_res
 }

@@ -20,7 +20,7 @@ use crate::tty::serial_core::{
     UPIO_PORT, UartCfg, UartDesc, UartOps, UartPort,
 };
 use crate::tty::termios::{
-    CMSPAR, CS5, CS6, CS7, CSIZE, CSTOPB, KTermios, PARENB, PARODD, TIOCM_CAR, TIOCM_CTS,
+    CLOCAL, CMSPAR, CS5, CS6, CS7, CSIZE, CSTOPB, KTermios, PARENB, PARODD, TIOCM_CAR, TIOCM_CTS,
     TIOCM_DSR, TIOCM_DTR, TIOCM_LOOP, TIOCM_OUT1, TIOCM_OUT2, TIOCM_RNG, TIOCM_RTS, Termios,
 };
 use crate::tty::{Tty, TtyDriver};
@@ -66,6 +66,8 @@ mod ier {
     pub const RDI: u8 = 0x01;
     /// Transmitter Holding Register Empty Interrupt (Linux UART_IER_THRI)
     pub const THRI: u8 = 0x02;
+    /// Modem Status Interrupt (Linux UART_IER_MSI)
+    pub const MSI: u8 = 0x08;
 }
 
 /// Bytes the transmitter takes once THR is empty: the 16550A's FIFO
@@ -115,6 +117,8 @@ mod mcr {
 
 /// Modem Status Register bits
 mod msr {
+    /// Delta Data Carrier Detect
+    pub const DDCD: u8 = 0x08;
     /// Clear To Send
     pub const CTS: u8 = 0x10;
     /// Data Set Ready
@@ -288,6 +292,36 @@ impl SerialTty {
                 core::hint::spin_loop();
             }
         }
+    }
+
+    /// Read MSR under the port lock and check for a DCD carrier drop while
+    /// `!CLOCAL` and `IER.MSI` is enabled (Linux `serial8250_modem_status`).
+    fn modem_status_locked(&self, dcd_enabled: bool) -> (u8, bool) {
+        // SAFETY: MSR is a register of this UART
+        let status = unsafe { self.inb(regs::MSR) };
+        let dcd_lost = dcd_enabled
+            && (self.ier.load(Ordering::Relaxed) & ier::MSI != 0)
+            && (status & msr::DDCD != 0)
+            && (status & msr::DCD == 0);
+        (status, dcd_lost)
+    }
+
+    /// Map an MSR byte to `TIOCM_*` input status bits
+    fn msr_to_tiocm(status: u8) -> u32 {
+        let mut val = 0u32;
+        if status & msr::DCD != 0 {
+            val |= TIOCM_CAR;
+        }
+        if status & msr::RI != 0 {
+            val |= TIOCM_RNG;
+        }
+        if status & msr::DSR != 0 {
+            val |= TIOCM_DSR;
+        }
+        if status & msr::CTS != 0 {
+            val |= TIOCM_CTS;
+        }
+        val
     }
 
     /// Write byte to I/O port
@@ -472,21 +506,14 @@ impl UartOps for SerialTty {
     /// Linux `serial8250_do_get_mctrl`: read MSR modem status bits
     fn get_mctrl(&self) -> u32 {
         // SAFETY: MSR is a register of this UART
-        let status = unsafe { self.inb(regs::MSR) };
-        let mut val = 0u32;
-        if status & msr::DCD != 0 {
-            val |= TIOCM_CAR;
-        }
-        if status & msr::RI != 0 {
-            val |= TIOCM_RNG;
-        }
-        if status & msr::DSR != 0 {
-            val |= TIOCM_DSR;
-        }
-        if status & msr::CTS != 0 {
-            val |= TIOCM_CTS;
-        }
-        val
+        Self::msr_to_tiocm(unsafe { self.inb(regs::MSR) })
+    }
+
+    /// Linux `serial8250_do_get_mctrl` -> `serial8250_modem_status`: read MSR
+    /// and detect any DCD loss cleared by the MSR read.
+    fn get_mctrl_checked(&self, dcd_enabled: bool) -> (u32, bool) {
+        let (status, dcd_lost) = self.modem_status_locked(dcd_enabled);
+        (Self::msr_to_tiocm(status), dcd_lost)
     }
 
     /// Linux `serial8250_do_set_mctrl`: program MCR modem control bits
@@ -546,8 +573,17 @@ impl UartOps for SerialTty {
                 fcr::TRIGGER_14
             };
         let mctrl = self.uart.mctrl();
+        let enable_ms = termios.c_cflag & CLOCAL == 0;
 
         self.uart.locked(|| {
+            // Linux serial8250_set_ier: enable MSI when !CLOCAL
+            let mut ier = self.ier.load(Ordering::Relaxed);
+            if enable_ms {
+                ier |= ier::MSI;
+            } else {
+                ier &= !ier::MSI;
+            }
+            self.set_ier(ier);
             // SAFETY: LCR, DLL, DLH, FCR, MCR are registers of this UART
             unsafe {
                 self.outb(regs::LCR, lcr | lcr::DLAB);
@@ -791,6 +827,13 @@ impl crate::irq::IrqHandler for PortIrq {
         let PortIrq(drv, tty) = *self;
         if !drv.rx_chars(tty) {
             return IrqReturn::None;
+        }
+        // Check modem status (clears any pending MSI and detects DCD drop)
+        let dcd_lost = drv
+            .uart
+            .locked_dcd(|dcd_en| drv.modem_status_locked(dcd_en).1);
+        if dcd_lost {
+            tty.carrier_lost();
         }
         if drv.uart.interrupt_tx(drv) {
             tty.write_wakeup();

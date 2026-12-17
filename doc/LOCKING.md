@@ -5502,13 +5502,18 @@ a pty master drains its flip buffer after `other_closed` is observed in
 Input (`tty/flip.rs`, Linux tty_buffer.c): the UART handler (IRQ
 context, under its line's `IrqDesc.lock`) drains its FIFO into `Tty.flip`
 (leaf) and queues the port's `Tty.flip_work` (`spin::Once<Arc<IrqSpinlock<Work>>>`,
-Linux `tty_bufhead.work`) on `SYSTEM_WQ` (IRQ-safe, no allocation). The
-`kworker/system` worker runs `deferred_wakeup` and `flush_to_ldisc`
-(taking `buf_lock`, peeking/consuming `Tty.flip`, and feeding N_TTY,
-which wakes `read_wait` under `ldata`). Driver `remove()` calls
-`flip::flush_work` (sleeping, no lock held) after freeing the port's IRQ.
+Linux `tty_bufhead.work`) on `SYSTEM_WQ` (IRQ-safe, no allocation). Carrier
+loss (8250 `MSR.DDCD` / PL011 `DCDMIS` while `!CLOCAL`, tracked in
+`UartPort.xmit.dcd_enable`) drops `UartPort.xmit` (and `Tty.port` on
+`TIOCMGET`) before calling `Tty::carrier_lost`, which sets `Tty.hangup_due`
+(`AtomicBool`) and queues `Tty.flip_work` on `SYSTEM_WQ`. The
+`kworker/system` worker runs `deferred_hangup` (`hangup(false)` with no
+lock held), `deferred_wakeup`, and `flush_to_ldisc` (taking `buf_lock`,
+peeking/consuming `Tty.flip`, and feeding N_TTY, which wakes `read_wait`
+under `ldata`). Driver `remove()` calls `flip::flush_work` (sleeping, no
+lock held) after freeing the port's IRQ.
 Order: `IrqDesc.lock` → `Tty.flip` (released) → `Work` lock → `SYSTEM_WQ.inner`
-→ wait queue head.
+→ wait queue head. `UartPort.xmit` is never held across `SYSTEM_WQ.queue_work`.
 
 Unix98 ptys and `devpts` (`tty/pty.rs`, `fs/devpts.rs`):
 - Each pty master and slave initializes its own `Tty.flip_work` on creation

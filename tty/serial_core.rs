@@ -26,8 +26,8 @@ use crate::sync::spin::Mutex;
 
 use super::TtyPort;
 use super::termios::{
-    B0, BRKINT, CBAUD, CRTSCTS, IGNBRK, IGNPAR, INPCK, KTermios, PARMRK, TIOCM_CAR, TIOCM_DTR,
-    TIOCM_RTS,
+    B0, BRKINT, CBAUD, CLOCAL, CRTSCTS, IGNBRK, IGNPAR, INPCK, KTermios, PARMRK, TIOCM_CAR,
+    TIOCM_DTR, TIOCM_RTS,
 };
 use crate::util::error::KernelError;
 use crate::util::kfifo::Kfifo;
@@ -257,6 +257,15 @@ pub trait UartOps: Sync {
         0
     }
 
+    /// Read hardware modem status lines and report whether DCD dropped while
+    /// `dcd_enabled` (Linux `serial8250_do_get_mctrl` calling
+    /// `serial8250_modem_status`). Caller invokes `tty.carrier_lost()` after
+    /// releasing the port and tty locks.
+    fn get_mctrl_checked(&self, dcd_enabled: bool) -> (u32, bool) {
+        let _ = dcd_enabled;
+        (self.get_mctrl(), false)
+    }
+
     /// Write hardware modem control lines (Linux uart_ops.set_mctrl), under the
     /// port lock (`UartPort.xmit`)
     fn set_mctrl(&self, mctrl: u32) {
@@ -289,6 +298,9 @@ struct Xmit {
     buf: bool,
     /// Software shadow of modem control outputs (Linux `uart_port.mctrl`)
     mctrl: u32,
+    /// Carrier-detect hangup enabled (`termios.c_cflag & CLOCAL == 0`; Linux
+    /// `UPSTAT_DCD_ENABLE`)
+    dcd_enable: bool,
 }
 
 /// A UART port: its lock and transmit buffer
@@ -318,6 +330,7 @@ impl UartPort {
                 x_char: 0,
                 buf: false,
                 mctrl: 0,
+                dcd_enable: false,
             }),
             irq: AtomicBool::new(false),
             detached: AtomicBool::new(false),
@@ -339,6 +352,12 @@ impl UartPort {
     pub fn locked<R>(&self, f: impl FnOnce() -> R) -> R {
         let _g = self.xmit.lock();
         f()
+    }
+
+    /// Run `f(dcd_enabled)` under the port lock (`UartPort.xmit`)
+    pub fn locked_dcd<R>(&self, f: impl FnOnce(bool) -> R) -> R {
+        let x = self.xmit.lock();
+        f(x.dcd_enable)
     }
 
     /// UART clock in Hz (Linux `uart_port.uartclk`)
@@ -374,14 +393,22 @@ impl UartPort {
         }
     }
 
-    /// TIOCMGET (Linux `uart_tiocmget`): under `tty.port`, then `xmit`
+    /// TIOCMGET (Linux `uart_tiocmget`): under `tty.port`, then `xmit`.
+    /// Defers any carrier-loss hangup until after both locks are released.
     pub fn tiocmget(&self, ops: &dyn UartOps, tty: &super::Tty) -> Result<i32, KernelError> {
-        let _port = tty.port.lock();
-        if self.gone() || tty.io_error() {
-            return Err(KernelError::Io);
+        let (val, dcd_lost) = {
+            let _port = tty.port.lock();
+            if self.gone() || tty.io_error() {
+                return Err(KernelError::Io);
+            }
+            let x = self.xmit.lock();
+            let (m, lost) = ops.get_mctrl_checked(x.dcd_enable);
+            ((x.mctrl | m) as i32, lost)
+        };
+        if dcd_lost {
+            tty.carrier_lost();
         }
-        let x = self.xmit.lock();
-        Ok((x.mctrl | ops.get_mctrl()) as i32)
+        Ok(val)
     }
 
     /// TIOCMBIS / TIOCMBIC / TIOCMSET (Linux `uart_tiocmset`)
@@ -489,6 +516,7 @@ impl UartPort {
         ops.set_termios(new, Some(old));
 
         let cflag = new.c_cflag;
+        self.xmit.lock().dcd_enable = (cflag & CLOCAL) == 0;
         if (old.c_cflag & CBAUD) != B0 && (cflag & CBAUD) == B0 {
             self.update_mctrl(ops, 0, TIOCM_RTS | TIOCM_DTR);
         } else if (old.c_cflag & CBAUD) == B0 && (cflag & CBAUD) != B0 {
@@ -702,6 +730,7 @@ impl UartPort {
                 let mut k = tty.get_termios();
                 ops.set_termios(&mut k, None);
                 tty.store_termios_raw(k);
+                self.xmit.lock().dcd_enable = (k.c_cflag & CLOCAL) == 0;
                 if (k.c_cflag & CBAUD) != B0 {
                     self.update_mctrl(ops, TIOCM_DTR | TIOCM_RTS, 0);
                 }
@@ -726,6 +755,7 @@ impl UartPort {
         x.fifo.reset();
         x.x_char = 0;
         x.buf = false;
+        x.dcd_enable = false;
     }
 
     /// The port's interrupt number (probe)
@@ -1370,5 +1400,66 @@ mod tests {
         k.set_speeds();
         assert_eq!(p.get_baud_rate(&mut k, Some(&old), min, max), 9600);
         assert_eq!(k.c_cflag & CBAUD, B0);
+    }
+
+    #[test]
+    fn dcd_carrier_loss_hangup() {
+        use super::super::termios::Termios;
+
+        struct DcdFake {
+            dcd_lost: AtomicBool,
+        }
+        impl UartOps for DcdFake {
+            fn tx_burst(&self, _from_irq: bool) -> usize {
+                16
+            }
+            fn tx_put(&self, _b: u8) {}
+            fn tx_irq(&self, _on: bool) {}
+            fn console_putc(&self, _b: u8) {}
+            fn tx_drain(&self) {}
+            fn arm_poll(&self) {}
+            fn get_mctrl_checked(&self, dcd_enabled: bool) -> (u32, bool) {
+                let lost = dcd_enabled && self.dcd_lost.swap(false, Ordering::AcqRel);
+                (0, lost)
+            }
+        }
+
+        let ops = DcdFake {
+            dcd_lost: AtomicBool::new(false),
+        };
+        let p = port();
+        let tty = super::super::Tty::new("ttyS9", crate::fs::chardev::DevId::new(4, 73), &NULL_TTY);
+        tty.store_termios_raw(KTermios::from_termios(Termios::serial())); // CLOCAL set
+        assert_eq!(p.activate(&ops, &tty, true), Ok(true));
+
+        // With CLOCAL set, dcd_enable is false: DCD drop does NOT trigger hangup_due
+        ops.dcd_lost.store(true, Ordering::Release);
+        assert_eq!(p.tiocmget(&ops, &tty), Ok((TIOCM_DTR | TIOCM_RTS) as i32));
+        assert!(!tty.has_hangup_due());
+
+        // Clear CLOCAL via set_termios -> dcd_enable becomes true
+        let old = tty.get_termios();
+        let mut new = old;
+        new.c_cflag &= !CLOCAL;
+        p.set_termios(&ops, &tty, &mut new, &old);
+        tty.store_termios_raw(new);
+
+        // Now a DCD drop triggers carrier_lost -> sets hangup_due
+        ops.dcd_lost.store(true, Ordering::Release);
+        assert_eq!(p.tiocmget(&ops, &tty), Ok((TIOCM_DTR | TIOCM_RTS) as i32));
+        assert!(tty.has_hangup_due());
+
+        // deferred_hangup consumes hangup_due cleanly
+        tty.deferred_hangup();
+        assert!(!tty.has_hangup_due());
+
+        // Re-setting CLOCAL disables DCD hangup again
+        let old2 = tty.get_termios();
+        let mut new2 = old2;
+        new2.c_cflag |= CLOCAL;
+        p.set_termios(&ops, &tty, &mut new2, &old2);
+        ops.dcd_lost.store(true, Ordering::Release);
+        assert_eq!(p.tiocmget(&ops, &tty), Ok((TIOCM_DTR | TIOCM_RTS) as i32));
+        assert!(!tty.has_hangup_due());
     }
 }

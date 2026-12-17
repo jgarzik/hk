@@ -9,15 +9,16 @@ use core::fmt;
 use crate::fs::chardev::{DevId, major};
 use crate::irq::{IrqFn, IrqRegistration, IrqReturn};
 use crate::sync::spin::Mutex;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::time::timer::{TIMER_HARD, TimerList};
 use crate::tty::serial_core::{
     PORT_AMBA, PORT_UNKNOWN, UPF_BOOT_AUTOCONF, UPIO_MEM, UartCfg, UartDesc, UartOps, UartPort,
 };
 use crate::tty::termios::{
-    CMSPAR, CRTSCTS, CS5, CS6, CS7, CSIZE, CSTOPB, KTermios, PARENB, PARODD, TIOCM_CAR, TIOCM_CTS,
-    TIOCM_DSR, TIOCM_DTR, TIOCM_LOOP, TIOCM_OUT1, TIOCM_OUT2, TIOCM_RNG, TIOCM_RTS, Termios,
+    CLOCAL, CMSPAR, CRTSCTS, CS5, CS6, CS7, CSIZE, CSTOPB, KTermios, PARENB, PARODD, TIOCM_CAR,
+    TIOCM_CTS, TIOCM_DSR, TIOCM_DTR, TIOCM_LOOP, TIOCM_OUT1, TIOCM_OUT2, TIOCM_RNG, TIOCM_RTS,
+    Termios,
 };
 use crate::tty::{Tty, TtyDriver};
 use crate::util::error::KernelError;
@@ -47,6 +48,8 @@ mod regs {
     pub const IMSC: usize = 0x038;
     /// Masked Interrupt Status Register
     pub const MIS: usize = 0x040;
+    /// Interrupt Clear Register
+    pub const ICR: usize = 0x044;
 }
 
 /// Flag Register bits
@@ -67,8 +70,10 @@ mod fr {
     pub const RI: u32 = 1 << 8;
 }
 
-/// Interrupt bits (IMSC, MIS)
+/// Interrupt bits (IMSC, MIS, ICR)
 mod int {
+    /// DCD modem interrupt (Linux UART011_DCDMIM / DCDMIS / DCDMIC)
+    pub const DCD: u32 = 1 << 2;
     /// Receive (FIFO level reached)
     pub const RX: u32 = 1 << 4;
     /// Transmit (FIFO at or below its level; Linux UART011_TXIS)
@@ -134,6 +139,9 @@ struct Pl011 {
     uart: UartPort,
     /// IMSC as last written (Linux uap->im), under the port lock
     im: AtomicU32,
+    /// Last observed FR.DCD state (Linux `uap->old_status & UART01x_FR_DCD`),
+    /// under the port lock
+    old_dcd: AtomicBool,
 }
 
 impl Pl011 {
@@ -164,6 +172,7 @@ impl Pl011 {
                 },
             ),
             im: AtomicU32::new(0),
+            old_dcd: AtomicBool::new(false),
         }
     }
 
@@ -377,8 +386,19 @@ impl UartOps for Pl011 {
         let fbrd = (quot & 0x3f) as u32;
         let ibrd = ((quot >> 6) as u32).clamp(1, 0xffff);
         let crtscts = termios.c_cflag & CRTSCTS != 0;
+        let enable_ms = termios.c_cflag & CLOCAL == 0;
 
         self.uart.locked(|| {
+            // Linux pl011_set_termios -> pl011_enable_ms: enable DCD IRQ when !CLOCAL
+            let mut im = self.im.load(Ordering::Relaxed);
+            if enable_ms {
+                im |= int::DCD;
+            } else {
+                im &= !int::DCD;
+            }
+            self.set_im(im);
+            self.old_dcd
+                .store(self.read_reg(regs::FR) & fr::DCD != 0, Ordering::Relaxed);
             let mut old_cr = self.read_reg(regs::CR);
             if crtscts {
                 if old_cr & cr::RTS != 0 {
@@ -551,15 +571,28 @@ pub fn serial_ttys() -> &'static [&'static Tty] {
 }
 
 /// The PL011's interrupt handler (IRQ context; Linux pl011_int): input
-/// to ttyAMA0, then the transmitter refilled under the port lock, its
-/// writers woken after
+/// to ttyAMA0, modem status (DCD drop -> carrier_lost), then the
+/// transmitter refilled under the port lock, its writers woken after
 fn pl011_irq(_irq: u32) -> IrqReturn {
     let rx = UART.rx_chars(&TTY_AMA0);
-    let tx = UART.read_reg(regs::MIS) & int::TX != 0;
+    let mis = UART.read_reg(regs::MIS);
+    let dcd_mis = mis & int::DCD != 0;
+    if dcd_mis {
+        let dcd_lost = UART.uart.locked_dcd(|dcd_en| {
+            UART.write_reg(regs::ICR, int::DCD);
+            let now = UART.read_reg(regs::FR) & fr::DCD != 0;
+            let prev = UART.old_dcd.swap(now, Ordering::Relaxed);
+            dcd_en && prev && !now
+        });
+        if dcd_lost {
+            TTY_AMA0.carrier_lost();
+        }
+    }
+    let tx = mis & int::TX != 0;
     if tx && UART.uart.interrupt_tx(&UART) {
         TTY_AMA0.write_wakeup();
     }
-    (rx || tx).into()
+    (rx || dcd_mis || tx).into()
 }
 
 /// Take input by interrupt (Linux pl011_startup); `irq` is the GIC

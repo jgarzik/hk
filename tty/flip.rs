@@ -139,13 +139,14 @@ pub fn register_dyn(tty: &Arc<Tty>) -> Result<(), KernelError> {
         let Some(tty) = weak.upgrade() else {
             return;
         };
+        tty.deferred_hangup();
         tty.deferred_wakeup();
         if flush_to_ldisc(&tty) {
             tty.driver.unthrottle(&tty);
         }
     })?))?;
     tty.flip_work.call_once(|| work);
-    if !flip_empty(tty) || tty.has_wakeup_due() {
+    if !flip_empty(tty) || tty.has_wakeup_due() || tty.has_hangup_due() {
         schedule(tty);
     }
     Ok(())
@@ -255,16 +256,23 @@ pub fn kick_wakeup(tty: &Tty) {
     schedule(tty);
 }
 
+/// A tty's carrier-loss hangup is due from an interrupt handler or modem
+/// status check (`Tty::carrier_lost`): its flip work runs `hangup(false)`
+pub fn kick_hangup(tty: &Tty) {
+    schedule(tty);
+}
+
 /// Initialize per-port flip work items for all static serial ttys.
 pub fn init() {
     for &tty in super::all() {
         tty.flip_work.call_once(|| {
             arc_nofail(IrqSpinlock::new(Work::new(move || {
+                tty.deferred_hangup();
                 tty.deferred_wakeup();
                 let _ = flush_to_ldisc(tty);
             })))
         });
-        if !flip_empty(tty) || tty.has_wakeup_due() {
+        if !flip_empty(tty) || tty.has_wakeup_due() || tty.has_hangup_due() {
             schedule(tty);
         }
     }
