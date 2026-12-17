@@ -277,6 +277,7 @@ impl Sock {
     /// owner, the creator's fsuid), with `proto` and the ports
     pub fn out_key(&self, proto: u8, sport: u16, dport: u16) -> crate::net::inet::route::OutKey {
         crate::net::inet::route::OutKey {
+            tos: 0,
             mark: self.mark.load(Ordering::Relaxed),
             uid: self.cred.fsuid,
             proto,

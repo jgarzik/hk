@@ -1981,13 +1981,23 @@ pub fn notify_route(net: &NetNamespace, e: &FibEntry, ty: u16, nl: NlInfo) {
     }
 }
 
+/// Linux `INVALID_UID`: default UID for input route lookups (`RTA_IIF != 0`)
+/// when `RTA_UID` is omitted (Linux `inet_rtm_getroute`).
+const INVALID_UID: u32 = u32::MAX;
+
 /// The flow of a route get request (Linux inet_rtm_getroute's fl4):
-/// mark, uid (the caller's unless given), protocol (UDP unless given;
-/// only TCP, UDP, ICMP) and ports
-fn getroute_key(a: &Attrs<'_>, ext: &ExtAck) -> Result<route::OutKey, KernelError> {
+/// tos/dscp, mark, uid (the caller's for output or INVALID_UID for input
+/// unless given), protocol (UDP unless given; only TCP, UDP, ICMP) and ports
+fn getroute_key(
+    rtm: &RtMsg,
+    a: &Attrs<'_>,
+    iif: u32,
+    ext: &ExtAck,
+) -> Result<route::OutKey, KernelError> {
     const IPPROTO_ICMP: u8 = 1;
     const IPPROTO_TCP: u8 = 6;
     const IPPROTO_UDP: u8 = 17;
+    const INET_DSCP_MASK: u8 = 0xfc;
     let proto = a.u8(RTA_IP_PROTO)?.unwrap_or(IPPROTO_UDP);
     if !matches!(proto, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_ICMP) {
         // Linux rtm_getroute_parse_ip_proto
@@ -1998,9 +2008,11 @@ fn getroute_key(a: &Attrs<'_>, ext: &ExtAck) -> Result<route::OutKey, KernelErro
         Ok(a.min(t, 2)?.map_or(0, |p| u16::from_be_bytes([p[0], p[1]])))
     };
     Ok(route::OutKey {
+        tos: rtm.tos & INET_DSCP_MASK,
         mark: a.u32(RTA_MARK)?.unwrap_or(0),
         uid: match a.u32(RTA_UID)? {
             Some(u) => u,
+            None if iif != 0 => INVALID_UID,
             None => crate::task::percpu::current_cred().uid,
         },
         proto,
@@ -2020,20 +2032,35 @@ fn lookup_table(flags: u32, hit: u32) -> u32 {
     }
 }
 
-/// RTM_GETROUTE for one destination ("ip route get"; Linux
-/// inet_rtm_getroute, output routes only)
+/// RTM_GETROUTE for one destination ("ip route get"; Linux inet_rtm_getroute,
+/// supporting both output routes and `RTA_IIF` input route simulation)
 fn getroute(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
     let rtm = rtmsg(p)?;
     let a = Attrs::parse(&p[RTMSG_LEN..], RTA_MAX)?.ext(ext);
-    if a.u32(RTA_IIF)?.unwrap_or(0) != 0 {
-        // Input route simulation
-        return Err(KernelError::OperationNotSupported);
-    }
+    let iif = a.u32(RTA_IIF)?.unwrap_or(0);
     let dst = a.in_addr(RTA_DST)?.unwrap_or_default();
     let src = a.in_addr(RTA_SRC)?.unwrap_or_default();
     let oif = a.u32(RTA_OIF)?.unwrap_or(0);
-    let k = getroute_key(&a, ext)?;
+    let k = getroute_key(&rtm, &a, iif, ext)?;
     let net = sk.net();
+    if iif != 0 {
+        let rt = route::input_key(net, dst, src, iif, &k)?;
+        let tb = lookup_table(rtm.flags, rt.table);
+        if rtm.flags & RTM_F_FIB_MATCH != 0 {
+            let e = rt.fi.ok_or(KernelError::HostUnreachable)?;
+            let mut v = nlmsg_new(ROUTE_NLMSG_SIZE)?;
+            let mut nb = NlBuf::new(&mut v, ROUTE_NLMSG_SIZE);
+            fill_route_tb(&mut nb, &e, tb, RTM_NEWROUTE, 0, h.seq, sk.portid())?;
+            reply(sk, v);
+            return Ok(Done::Ok);
+        }
+        let tos = rt.fi.as_ref().map_or(0, |e| e.tos);
+        reply(
+            sk,
+            fill_rt(&rt, tb, src, tos, k.mark, iif, k.uid, h.seq, sk.portid()),
+        );
+        return Ok(Done::Ok);
+    }
     if rtm.flags & RTM_F_FIB_MATCH != 0 {
         // The flow the output lookup sees (Linux the same fl4)
         let key = FlowKey {
@@ -2041,6 +2068,7 @@ fn getroute(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, Kernel
             saddr: src,
             oif,
             iif: route::LOOPBACK_IFINDEX,
+            tos: k.tos,
             mark: k.mark,
             uid: k.uid,
             proto: k.proto,
@@ -2058,18 +2086,34 @@ fn getroute(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, Kernel
     }
     let rt = route::output_key(net, dst, src, oif, &k)?;
     let table = lookup_table(rtm.flags, rt.table);
-    reply(sk, fill_rt(&rt, table, src, k.uid, h.seq, sk.portid()));
+    let tos = rt.fi.as_ref().map_or(0, |e| e.tos);
+    reply(
+        sk,
+        fill_rt(&rt, table, src, tos, k.mark, 0, k.uid, h.seq, sk.portid()),
+    );
     Ok(Done::Ok)
 }
 
-/// RTM_NEWROUTE answer for an output route, reporting `table` and the
-/// flow's `uid` (Linux rt_fill_info)
-fn fill_rt(rt: &route::Rtable, table: u32, src: Ipv4Addr, uid: u32, seq: u32, pid: u32) -> Vec<u8> {
+/// RTM_NEWROUTE answer for a route lookup, reporting `table`, `tos`, `mark`,
+/// `iif` (for input routes), and `uid` (Linux `rt_fill_info`)
+#[allow(clippy::too_many_arguments)]
+fn fill_rt(
+    rt: &route::Rtable,
+    table: u32,
+    src: Ipv4Addr,
+    tos: u8,
+    mark: u32,
+    iif: u32,
+    uid: u32,
+    seq: u32,
+    pid: u32,
+) -> Vec<u8> {
     let mut m = Msg::new(RTM_NEWROUTE, 0, seq, pid);
     let mut hd = [0u8; RTMSG_LEN];
     hd[0] = AF_INET;
     hd[1] = 32;
     hd[2] = if src.is_unspecified() { 0 } else { 32 };
+    hd[3] = tos;
     hd[4] = u8::try_from(table).unwrap_or(RT_TABLE_COMPAT);
     hd[7] = rt.rtype as u8;
     hd[8..12].copy_from_slice(&RTM_F_CLONED.to_ne_bytes());
@@ -2080,13 +2124,22 @@ fn fill_rt(rt: &route::Rtable, table: u32, src: Ipv4Addr, uid: u32, seq: u32, pi
         m.attr(RTA_SRC, &src.to_be_bytes());
     }
     m.u32(RTA_OIF, rt.dev.ifindex());
-    if !rt.saddr.is_unspecified() {
+    if iif == 0 && !rt.saddr.is_unspecified() && rt.saddr != src {
         m.attr(RTA_PREFSRC, &rt.saddr.to_be_bytes());
     }
     if let Some(g) = rt.gateway {
         m.attr(RTA_GATEWAY, &g.to_be_bytes());
     }
-    m.u32(RTA_UID, uid).attr(RTA_CACHEINFO, &[0u8; 32]);
+    if mark != 0 {
+        m.u32(RTA_MARK, mark);
+    }
+    if uid != INVALID_UID {
+        m.u32(RTA_UID, uid);
+    }
+    if iif != 0 {
+        m.u32(RTA_IIF, iif);
+    }
+    m.attr(RTA_CACHEINFO, &[0u8; 32]);
     m.finish()
 }
 

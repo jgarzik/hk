@@ -24,6 +24,7 @@ pub mod packet_ring;
 pub mod packet_spkt;
 pub mod packet_vnet;
 pub mod raw;
+pub mod route_iif;
 pub mod rtnl_ack;
 pub mod rtnl_link;
 pub mod rtnl_link_set;

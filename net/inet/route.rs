@@ -108,6 +108,7 @@ fn zeronet(a: Ipv4Addr) -> bool {
 /// socket (Linux sock_net_uid(net, NULL): the namespace's root, 0 here)
 #[derive(Clone, Copy, Default)]
 pub struct OutKey {
+    pub tos: u8,
     pub mark: u32,
     pub uid: u32,
     pub proto: u8,
@@ -205,6 +206,7 @@ fn output_fib(
         saddr,
         oif,
         iif: LOOPBACK_IFINDEX,
+        tos: k.tos,
         mark: k.mark,
         uid: k.uid,
         proto: k.proto,
@@ -252,6 +254,125 @@ fn output_fib(
     }
     rt.fi = Some(res);
     Ok(rt)
+}
+
+/// Simulate an incoming packet route lookup (`ip route get ... iif <dev>`,
+/// Linux `ip_route_input_slow` called from `inet_rtm_getroute`).
+pub fn input_key(
+    net: &NetNamespace,
+    daddr: Ipv4Addr,
+    saddr: Ipv4Addr,
+    iif: u32,
+    k: &OutKey,
+) -> Result<Rtable, KernelError> {
+    use crate::net::inet::devconf::ci;
+
+    let in_dev = net.dev_get_by_index(iif).ok_or(KernelError::NoDevice)?;
+    let lo = || net.loopback().ok_or(KernelError::NetworkUnreachable);
+
+    // Martian source / destination checks (Linux ip_route_input_slow).
+    if saddr.is_multicast() || saddr.is_broadcast() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if daddr.is_broadcast() {
+        let dev = lo()?;
+        let mtu = dev.mtu();
+        return Ok(Rtable {
+            dev,
+            rtype: RouteType::Broadcast,
+            saddr: Ipv4Addr(0),
+            daddr,
+            gateway: None,
+            table: crate::net::inet::fib::RT_TABLE_LOCAL,
+            mtu,
+            fi: None,
+        });
+    }
+    if zeronet(saddr) || zeronet(daddr) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let route_localnet = in_dev.in_dev().cnf.get(ci::ROUTE_LOCALNET) != 0;
+    if !in_dev.is_loopback() && !route_localnet && (saddr.is_loopback() || daddr.is_loopback()) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if daddr.is_multicast() {
+        let dev = lo()?;
+        let mtu = dev.mtu();
+        return Ok(Rtable {
+            dev,
+            rtype: RouteType::Multicast,
+            saddr: Ipv4Addr(0),
+            daddr,
+            gateway: None,
+            table: 0,
+            mtu,
+            fi: None,
+        });
+    }
+
+    let fwd = in_dev.in_dev().cnf.get(ci::FORWARDING) != 0;
+    let key = FlowKey {
+        daddr,
+        saddr,
+        oif: 0,
+        iif,
+        tos: k.tos,
+        mark: k.mark,
+        uid: k.uid,
+        proto: k.proto,
+        sport: k.sport,
+        dport: k.dport,
+        ..Default::default()
+    };
+    let e = match net.fib.lookup(&key) {
+        Ok(e) => e,
+        Err(err) => {
+            if !fwd {
+                return Err(KernelError::HostUnreachable);
+            }
+            return Err(err);
+        }
+    };
+
+    match e.rtype {
+        RouteType::Local | RouteType::Broadcast => {
+            // Linux ip_rt_get_dev: VRF master if any, else loopback_dev (lo).
+            let dev = lo()?;
+            let mtu = dev.mtu();
+            Ok(Rtable {
+                dev,
+                rtype: e.rtype,
+                saddr: Ipv4Addr(0),
+                daddr,
+                gateway: None,
+                table: e.table,
+                mtu,
+                fi: Some(e),
+            })
+        }
+        RouteType::Unicast => {
+            if !fwd {
+                return Err(KernelError::HostUnreachable);
+            }
+            let dev = e.dev.clone().ok_or(KernelError::NetworkUnreachable)?;
+            let mut mtu = dev.mtu();
+            let genid = fnhe_genid(net);
+            if let Some(m) = e.exceptions.find(daddr, genid) {
+                mtu = mtu.min(m);
+            }
+            Ok(Rtable {
+                dev,
+                rtype: RouteType::Unicast,
+                saddr: Ipv4Addr(0),
+                daddr,
+                gateway: e.gateway,
+                table: e.table,
+                mtu,
+                fi: Some(e),
+            })
+        }
+        _ => Err(KernelError::InvalidArgument),
+    }
 }
 
 /// Validate a caller-chosen source address (Linux

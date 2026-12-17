@@ -439,6 +439,7 @@ fn send(net: &NetNamespace, t: &Tuple, skb: Box<SkBuff>, p: IpParams, oif: u32) 
     // Linux ip_route_connect's flow (tcp_v4_connect), the socket's
     // mark and owner with the connection's ports
     let k = route::OutKey {
+        tos: p.tos & 0xfc,
         mark: p.mark,
         uid: p.uid,
         proto: IPPROTO_TCP,
