@@ -22,8 +22,60 @@ use crate::mm::ioremap::{ioremap, iounmap};
 use crate::printkln;
 use crate::time::delay::{Clock, Monotonic, poll_on};
 
-use super::ext_caps::{self, Mmio};
-use super::xhci::{PCI_VENDOR_INTEL, XHCI_IRQS, XHCI_MAX_HALT_US};
+/// Intel PCI vendor ID (Panther Point / Lynx Point xHCI companion routing)
+const PCI_VENDOR_INTEL: u16 = 0x8086;
+/// USBCMD interrupt/error enable bits cleared on handoff (INTE | HSEE | EWE)
+const XHCI_IRQS: u32 = (1 << 2) | (1 << 3) | (1 << 10);
+/// Maximum xHCI halt wait time in microseconds (xHCI spec 5.4.1.1: 16 ms, doubled)
+const XHCI_MAX_HALT_US: u64 = 32_000;
+
+/// Minimal self-contained xHCI extended capability walker for early BIOS
+/// handoff (keeps `hw/pci` decoupled from the loadable `xhci_hcd.ko` module).
+mod ext_caps {
+    pub trait Mmio {
+        fn read32(&self, off: u32) -> u32;
+        fn write32(&self, off: u32, val: u32);
+        fn len(&self) -> u32;
+    }
+
+    pub const HCC_PARAMS1: u32 = 0x10;
+    pub const CAP_LEGACY: u8 = 1;
+    const MAX_EXT_CAPS: u32 = 50;
+
+    pub fn find_ext_cap(regs: &impl Mmio, start: u32, id: u8) -> u32 {
+        let mut off = start;
+        if start == 0 || start == HCC_PARAMS1 {
+            let params = regs.read32(HCC_PARAMS1);
+            if params == !0 {
+                return 0;
+            }
+            off = (params >> 16) << 2;
+            if off == 0 {
+                return 0;
+            }
+        }
+        for _ in 0..MAX_EXT_CAPS {
+            if off.saturating_add(4) > regs.len() {
+                return 0;
+            }
+            let val = regs.read32(off);
+            if val == !0 {
+                return 0;
+            }
+            if off != start && (id == 0 || val as u8 == id) {
+                return off;
+            }
+            let next = (val >> 8) & 0xff;
+            if next == 0 {
+                return 0;
+            }
+            off += next << 2;
+        }
+        0
+    }
+}
+
+use ext_caps::Mmio;
 
 /// Programming interfaces of class 0x0c03 (serial bus, USB)
 const PROG_IF_EHCI: u8 = 0x20;
@@ -511,9 +563,39 @@ fn quirk_usb_disable_ehci(dev: &PciDevice, bar: &Bar) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hw::usb::ext_caps::tests::FakeRegs;
     use crate::time::delay::tests::FakeClock;
-    use core::cell::Cell;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::cell::{Cell, RefCell};
+
+    struct FakeRegs(RefCell<Vec<u32>>);
+
+    impl FakeRegs {
+        fn new(bytes: usize) -> Self {
+            Self(RefCell::new(vec![0; bytes / 4]))
+        }
+        fn get(&self, off: u32) -> u32 {
+            self.0.borrow()[off as usize / 4]
+        }
+        fn set(&self, off: u32, val: u32) {
+            self.0.borrow_mut()[off as usize / 4] = val;
+        }
+        fn len(&self) -> u32 {
+            (self.0.borrow().len() * 4) as u32
+        }
+    }
+
+    impl Mmio for FakeRegs {
+        fn read32(&self, off: u32) -> u32 {
+            self.get(off)
+        }
+        fn write32(&self, off: u32, val: u32) {
+            self.set(off, val);
+        }
+        fn len(&self) -> u32 {
+            self.len()
+        }
+    }
 
     const LEG: u32 = 0x500;
     const OP: u32 = 0x80;

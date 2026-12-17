@@ -601,6 +601,10 @@ pub struct File {
     /// Queues the release on a task or the delayed list (Linux
     /// f_task_work / f_llist): on one list at a time, once
     f_task_work: CallbackHead,
+
+    /// Owning loadable module pinned across the lifetime of this open file
+    /// (dropped last in `File::drop`, after `release()` and `private`).
+    pub(crate) mod_ref: Option<crate::module::ModuleRef>,
 }
 
 impl File {
@@ -666,6 +670,7 @@ impl File {
             f_wb_err: AtomicU32::new(0),
             f_sb_err: AtomicU32::new(0),
             f_task_work: CallbackHead::new(____fput),
+            mod_ref: None,
         }
         .sampled()
     }
@@ -1126,6 +1131,7 @@ impl Drop for File {
         drop(core::mem::take(&mut self.private));
         drop(self.i_write.take());
         drop(self.write_access.take());
+        drop(self.mod_ref.take());
     }
 }
 

@@ -1,13 +1,18 @@
 //! Device classes (Linux drivers/base/class.c): /sys/class/<name>
 //! holds a link to each device of the class.
 
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 
 use spin::Once;
 
 use super::core::{DevNode, Device};
+use crate::fs::KernelError;
 use crate::fs::kernfs::KNode;
 use crate::fs::kernfs::sysfs;
+use crate::sync::spin::Mutex as SpinMutex;
+use crate::util::kalloc::try_box;
 
 static CLASS_DIR: Once<Arc<KNode>> = Once::new();
 
@@ -26,7 +31,9 @@ pub struct Class {
     /// Class variables of a device's uevents (Linux class->dev_uevent
     /// and device_type->uevent)
     pub uevent: Option<super::bus::UeventFn>,
-    dir: Once<Arc<KNode>>,
+    /// Opaque context for dynamically registered (`.ko`) classes
+    pub priv_ctx: usize,
+    dir: SpinMutex<Option<Arc<KNode>>>,
 }
 
 impl Class {
@@ -36,7 +43,8 @@ impl Class {
             devnode,
             blk: false,
             uevent: None,
-            dir: Once::new(),
+            priv_ctx: 0,
+            dir: SpinMutex::new(None),
         }
     }
 
@@ -47,7 +55,8 @@ impl Class {
             devnode: None,
             blk: false,
             uevent: Some(uevent),
-            dir: Once::new(),
+            priv_ctx: 0,
+            dir: SpinMutex::new(None),
         }
     }
 
@@ -58,20 +67,88 @@ impl Class {
             devnode: None,
             blk: true,
             uevent,
-            dir: Once::new(),
+            priv_ctx: 0,
+            dir: SpinMutex::new(None),
+        }
+    }
+
+    /// Dynamically allocate and register a class (for loadable `.ko` modules).
+    pub fn register_dynamic(
+        name: String,
+        devnode: Option<fn(&Device) -> Option<DevNode>>,
+        blk: bool,
+        uevent: Option<super::bus::UeventFn>,
+        priv_ctx: usize,
+    ) -> Result<&'static Self, KernelError> {
+        let name_box: Box<str> = name.into_boxed_str();
+        let name_static: &'static str = Box::leak(name_box);
+        let cls_box = try_box(Self {
+            name: name_static,
+            devnode,
+            blk,
+            uevent,
+            priv_ctx,
+            dir: SpinMutex::new(None),
+        })?;
+        let cls: &'static Self = Box::leak(cls_box);
+        let c = CLASS_DIR.get().expect("classes_init");
+        match c.create_dir(cls.name.as_bytes(), 0o755) {
+            Ok(d) => {
+                *cls.dir.lock() = Some(d);
+                Ok(cls)
+            }
+            Err(e) => {
+                // SAFETY: `cls` and `name_static` were just leaked above and never published.
+                unsafe {
+                    drop(Box::from_raw(core::ptr::from_ref(cls).cast_mut()));
+                    drop(Box::from_raw(core::ptr::from_ref(name_static).cast_mut()));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Unregister and free a class previously created with [`Class::register_dynamic`].
+    ///
+    /// # Safety
+    /// Caller must ensure no devices or external references to `cls` remain.
+    pub unsafe fn unregister_dynamic(cls: &'static Self) {
+        cls.unregister();
+        let name_ptr = core::ptr::from_ref(cls.name).cast_mut();
+        // SAFETY: `cls` and `name_ptr` were allocated via `Box::leak` in `register_dynamic`.
+        unsafe {
+            drop(Box::from_raw(core::ptr::from_ref(cls).cast_mut()));
+            drop(Box::from_raw(name_ptr));
         }
     }
 
     /// Linux class_register: /sys/class/<name>
     pub fn register(&'static self) {
-        self.dir();
+        let _ = self.dir();
     }
 
-    pub fn dir(&self) -> &Arc<KNode> {
-        self.dir.call_once(|| {
-            let c = CLASS_DIR.get().expect("classes_init");
-            c.create_dir(self.name.as_bytes(), 0o755)
-                .expect("class directory")
-        })
+    /// Linux class_unregister: remove `/sys/class/<name>`
+    pub fn unregister(&self) {
+        let prev = self.dir.lock().take();
+        if let Some(d) = prev {
+            d.remove();
+        }
+    }
+
+    pub fn dir(&self) -> Arc<KNode> {
+        if let Some(d) = self.dir.lock().clone() {
+            return d;
+        }
+        let c = CLASS_DIR.get().expect("classes_init");
+        let created = c
+            .create_dir(self.name.as_bytes(), 0o755)
+            .expect("class directory");
+        let mut g = self.dir.lock();
+        if let Some(existing) = g.clone() {
+            drop(g);
+            return existing;
+        }
+        *g = Some(created.clone());
+        created
     }
 }

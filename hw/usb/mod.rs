@@ -15,7 +15,6 @@ pub mod hcd;
 pub mod hub;
 pub mod message;
 pub mod msc;
-pub mod pci_quirks;
 pub mod serial;
 pub mod transfer;
 pub mod urb;

@@ -32,6 +32,7 @@
 //! enable file's write takes it under that file's i_rwsem.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -179,8 +180,8 @@ pub struct TraceSystem {
     pub events: &'static [&'static TraceEvent],
 }
 
-/// The registered systems (Linux event_mutex over the event list)
-static EVENT_MUTEX: Mutex<Vec<&'static TraceSystem>> = Mutex::new(Vec::new());
+/// The registered systems and their tracefs directories (Linux event_mutex)
+static EVENT_MUTEX: Mutex<Vec<(&'static TraceSystem, Option<DentryRef>)>> = Mutex::new(Vec::new());
 
 /// Turn `ev` on or off (Linux ftrace_event_enable_disable), the rings
 /// allocated first; under `EVENT_MUTEX`
@@ -259,8 +260,7 @@ pub fn register_system(sys: &'static TraceSystem) {
     if systems.try_reserve(1).is_err() {
         return;
     }
-    systems.push(sys);
-    if let Some(events) = EVENTS_DIR.get()
+    let dir = if let Some(events) = EVENTS_DIR.get()
         && let Ok(d) = tracefs::create_dir(sys.name.as_bytes(), Some(events))
     {
         let f = arc_nofail(SystemEnable(sys));
@@ -271,9 +271,77 @@ pub fn register_system(sys: &'static TraceSystem) {
                 let _ = tracefs::create_file(b"enable", 0o640, Some(&e), f);
             }
         }
-    }
+        Some(d)
+    } else {
+        None
+    };
+    systems.push((sys, dir));
     for spec in boot_events() {
         let _ = set_clr(&[sys], spec, true);
+    }
+}
+
+/// Unregister a previously registered trace system (Linux
+/// `trace_module_remove_events`): disables every event, removes the system
+/// from `EVENT_MUTEX`, and removes its tracefs subtree.
+pub fn unregister_system(sys: &'static TraceSystem) {
+    let mut systems = EVENT_MUTEX.lock();
+    for &ev in sys.events {
+        ev.enabled.store(false, Ordering::Release);
+    }
+    if let Some(pos) = systems.iter().position(|(s, _)| core::ptr::eq(*s, sys)) {
+        let (_, dir) = systems.remove(pos);
+        if let Some(d) = dir {
+            tracefs::remove(&d);
+        }
+    }
+}
+
+/// Dynamically allocate and register a trace system for a loadable `.ko` module.
+pub fn register_dynamic_system(
+    name: String,
+    event_names: &[&str],
+) -> Result<&'static TraceSystem, KernelError> {
+    let name_static: &'static str = Box::leak(name.into_boxed_str());
+    let mut evs: Vec<&'static TraceEvent> = Vec::new();
+    evs.try_reserve_exact(event_names.len())
+        .map_err(|_| KernelError::OutOfMemory)?;
+    for &en in event_names {
+        let ename: &'static str = Box::leak(String::from(en).into_boxed_str());
+        let ev: &'static TraceEvent = Box::leak(crate::util::kalloc::try_box(TraceEvent {
+            name: ename,
+            enabled: AtomicBool::new(false),
+        })?);
+        evs.push(ev);
+    }
+    let evs_static: &'static [&'static TraceEvent] = Box::leak(evs.into_boxed_slice());
+    let sys: &'static TraceSystem = Box::leak(crate::util::kalloc::try_box(TraceSystem {
+        name: name_static,
+        events: evs_static,
+    })?);
+    register_system(sys);
+    Ok(sys)
+}
+
+/// Unregister and free a trace system allocated by [`register_dynamic_system`].
+///
+/// # Safety
+/// Caller must ensure no emitters still hold references to `sys` or its events.
+pub unsafe fn unregister_dynamic_system(sys: &'static TraceSystem) {
+    unregister_system(sys);
+    let name_ptr = core::ptr::from_ref(sys.name).cast_mut();
+    let evs_slice = core::ptr::from_ref(sys.events).cast_mut();
+    // SAFETY: `sys`, `evs_slice`, each `TraceEvent`, and their names were leaked
+    // by `register_dynamic_system` and are unreachable after `unregister_system`.
+    unsafe {
+        for &ev in sys.events {
+            let en_ptr = core::ptr::from_ref(ev.name).cast_mut();
+            drop(Box::from_raw(core::ptr::from_ref(ev).cast_mut()));
+            drop(Box::from_raw(en_ptr));
+        }
+        drop(Box::from_raw(evs_slice));
+        drop(Box::from_raw(core::ptr::from_ref(sys).cast_mut()));
+        drop(Box::from_raw(name_ptr));
     }
 }
 
@@ -357,7 +425,7 @@ struct AllEnable;
 impl TraceFops for AllEnable {
     fn read(&self, to: &mut IovDest<'_>, pos: &mut u64) -> Result<usize, KernelError> {
         let systems = EVENT_MUTEX.lock();
-        let c = enable_char(systems.iter().flat_map(|s| s.events.iter().copied()));
+        let c = enable_char(systems.iter().flat_map(|(s, _)| s.events.iter().copied()));
         drop(systems);
         libfs::simple_read_from_buffer(to, pos, &[c, b'\n'])
     }
@@ -365,7 +433,7 @@ impl TraceFops for AllEnable {
     fn write(&self, from: &mut IovSource<'_>, pos: &mut u64) -> Result<usize, KernelError> {
         let (on, n) = enable_write(from)?;
         let systems = EVENT_MUTEX.lock();
-        for ev in systems.iter().flat_map(|s| s.events.iter()) {
+        for ev in systems.iter().flat_map(|(s, _)| s.events.iter()) {
             enable_event(ev, on)?;
         }
         *pos += n as u64;

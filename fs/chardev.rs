@@ -210,6 +210,12 @@ pub trait CharDevice: Send + Sync {
     fn can_poll(&self) -> bool {
         false
     }
+
+    /// Owning loadable module (Linux `cdev->owner`), pinned while any file
+    /// opened on this chardev stays alive so `rmmod` returns `EBUSY`.
+    fn owner(&self) -> Option<Arc<crate::module::Module>> {
+        None
+    }
 }
 
 /// Global character device registry

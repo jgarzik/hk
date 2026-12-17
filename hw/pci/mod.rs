@@ -9,6 +9,7 @@ pub mod driver;
 pub mod intx;
 pub mod msix;
 pub mod quirks;
+pub mod usb_handoff;
 
 use alloc::boxed::Box;
 use alloc::string::String;

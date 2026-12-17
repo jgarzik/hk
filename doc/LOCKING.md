@@ -3855,9 +3855,15 @@ are leaves read without the device lock. `BusType.devices` is a klist
 takes the klist's spin leaf only to step and holds the device it
 stands on, so a probe sleeps between devices; a device removed while a
 walker stands on it is marked dead, skipped, and unlinked when the walker
-moves on. `BusType.drivers` (Linux klist_drivers) is an intrusive list
-of the 'static drivers, never unregistered, stepped under its spin
-leaf. `core::DEVICES_LIST` (Linux devices_kset list) is an intrusive
+moves on. `BusType.drivers` (Linux klist_drivers) is a sleeping `sync::Mutex<Vec>`
+cloned on walk (`bus.drivers()`) so drivers can safely register and unregister
+concurrently; `BusType.p`, `Class.dir`, and `Driver.dir` are leaf spin Mutexes
+cloned/taken unlocked before `KNode::remove()`. `Driver.probe_gate` (leaf spin
+Mutex + `Driver.unreg_wait` WaitQueue) counts active `driver_probe_device` calls
+without holding any lock across `probe()`, allowing recursive same-driver probes
+(e.g. USB hub -> child USB hub) while `Driver::unregister` sets `dying` and
+waits for `active == 0` before unbinding devices and freeing dynamic `.ko`
+driver state. `core::DEVICES_LIST` (Linux devices_kset list) is an intrusive
 list through `Device.kset_link`, a spin leaf. Nothing allocates under
 these locks. `device_shutdown` (reboot(2)) takes the devices off the
 list's end one at a time, as Linux, and runs each bound driver's

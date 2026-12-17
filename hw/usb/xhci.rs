@@ -1154,7 +1154,7 @@ impl Xhci {
     fn shutdown_hc(&self) {
         let spurious_wakeup = self.quirks & quirk::SPURIOUS_WAKEUP != 0;
         if self.quirks & quirk::SPURIOUS_REBOOT != 0 {
-            super::pci_quirks::disable_intel_ports(&self.pci_dev);
+            crate::hw::pci::usb_handoff::disable_intel_ports(&self.pci_dev);
         }
         let mut st = self.lock.lock();
         st.xhc_state |= xhc_state::HALTED;

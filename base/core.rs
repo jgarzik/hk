@@ -404,7 +404,7 @@ impl Device {
         let me = self.me.upgrade().expect("device alive");
         if let Some(c) = self.class {
             let cdir = c.dir();
-            dir.create_link(b"subsystem", cdir)?;
+            dir.create_link(b"subsystem", &cdir)?;
             cdir.create_link_ns(name.as_bytes(), &dir, ns)?;
             self.added.lock().class_link = true;
             if let Some(p) = &self.parent {
