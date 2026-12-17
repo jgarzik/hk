@@ -7,6 +7,10 @@ members = [
     "fs/vfat",
     "fs/jbd2",
     "fs/ext4",
+    "drivers/scsi/scsi_abi",
+    "drivers/scsi/scsi_mod",
+    "drivers/scsi/sd_mod",
+    "drivers/scsi/sg",
 ]
 
 [workspace.package]
