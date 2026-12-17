@@ -34,58 +34,8 @@ use crate::util::kalloc::try_arc;
 use super::scsi::{
     Cdb, ScsiCommand, ScsiError, ScsiHost, ScsiResult, inquiry, read_capacity, test_unit_ready,
 };
-
-/// SCSI device states (mirrors Linux kernel's enum scsi_device_state)
-///
-/// These states control device lifecycle and I/O acceptance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScsiDeviceState {
-    /// Device has been created but not yet running
-    Created = 0,
-    /// Device is fully operational
-    Running = 1,
-    /// Device is being removed, no new commands accepted
-    Cancel = 2,
-    /// Device has been deleted, cleanup in progress
-    Del = 3,
-    /// Device is quiesced (I/O paused for error recovery)
-    Quiesce = 4,
-    /// Device is offline, all I/O fails
-    Offline = 5,
-    /// Transport layer reports device offline
-    TransportOffline = 6,
-    /// Device is blocked for I/O
-    Block = 7,
-}
-
-impl ScsiDeviceState {
-    /// Check if device accepts new I/O commands
-    pub fn accepts_io(self) -> bool {
-        matches!(self, ScsiDeviceState::Running)
-    }
-
-    /// Check if device is being removed
-    pub fn is_removing(self) -> bool {
-        matches!(self, ScsiDeviceState::Cancel | ScsiDeviceState::Del)
-    }
-}
-
-/// A state change Linux scsi_device_set_state allows (a change to the
-/// same state is always fine)
-fn legal(from: ScsiDeviceState, to: ScsiDeviceState) -> bool {
-    use ScsiDeviceState::*;
-    from == to
-        || match to {
-            Running => matches!(from, Created | Offline | TransportOffline | Quiesce | Block),
-            Offline | TransportOffline => matches!(from, Created | Running | Quiesce | Block),
-            Cancel => matches!(
-                from,
-                Created | Running | Quiesce | Offline | TransportOffline
-            ),
-            Del => matches!(from, Created | Cancel | Offline | TransportOffline | Block),
-            _ => false,
-        }
-}
+pub use super::scsi_midlayer::ScsiDeviceState;
+use super::scsi_midlayer::device_state_legal as legal;
 
 /// SCSI Disk device state
 pub struct ScsiDisk {

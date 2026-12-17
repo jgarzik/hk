@@ -14,6 +14,7 @@ pub mod ramdisk;
 
 // SCSI layer
 pub mod scsi;
+pub mod scsi_midlayer;
 pub mod sd;
 
 pub use blkdev::{
@@ -21,5 +22,10 @@ pub use blkdev::{
     RequestQueue, SECTOR_SIZE, get_blkdev, major, register_blkdev,
 };
 pub use ramdisk::{create_ramdisk, create_ramdisk_from_data};
-pub use scsi::{Cdb, DataDirection, ScsiCommand, ScsiError, ScsiHost, ScsiResult};
+pub use scsi::{Cdb, DataDirection, ScsiCommand, ScsiCompletion, ScsiError, ScsiHost, ScsiResult};
+pub use scsi_midlayer::{
+    SCSI_BUS, SCSI_DEVICE_CLASS, SCSI_DISK_CLASS, SCSI_GENERIC_CLASS, SCSI_HOST_CLASS, ScsiDevice,
+    ScsiDeviceState, ScsiDriverIds, ScsiHostDev, ScsiHostState, scsi_add_host, scsi_host_alloc,
+    scsi_init, scsi_remove_device, scsi_remove_host, scsi_scan_host,
+};
 pub use sd::{ScsiDisk, SdDisk, create_scsi_disk};

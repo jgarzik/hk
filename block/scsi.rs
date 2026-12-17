@@ -6,11 +6,14 @@
 
 use crate::util::kalloc::try_box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 /// SCSI operation codes
 pub mod opcode {
     /// Test Unit Ready - check if device is ready
     pub const TEST_UNIT_READY: u8 = 0x00;
+    /// Request Sense - retrieve sense data after CHECK CONDITION
+    pub const REQUEST_SENSE: u8 = 0x03;
     /// Inquiry - get device identification
     pub const INQUIRY: u8 = 0x12;
     /// Read Capacity (10) - get disk size
@@ -27,14 +30,65 @@ pub mod opcode {
     /// Service Action In (16); service action READ CAPACITY (16)
     pub const SERVICE_ACTION_IN_16: u8 = 0x9E;
     pub const SAI_READ_CAPACITY_16: u8 = 0x10;
+    /// Report LUNs - discover logical units on a target
+    pub const REPORT_LUNS: u8 = 0xA0;
 }
 
-/// SCSI device types (from INQUIRY response)
+/// SCSI device types (from INQUIRY response, Linux include/scsi/scsi_proto.h)
 pub mod device_type {
     pub const DISK: u8 = 0x00;
     pub const TAPE: u8 = 0x01;
+    pub const PRINTER: u8 = 0x02;
+    pub const PROCESSOR: u8 = 0x03;
+    pub const WORM: u8 = 0x04;
     pub const CDROM: u8 = 0x05;
+    pub const SCANNER: u8 = 0x06;
+    pub const MOD: u8 = 0x07;
+    pub const MEDIUM_CHANGER: u8 = 0x08;
+    pub const COMM: u8 = 0x09;
+    pub const ENCLOSURE: u8 = 0x0D;
+    pub const RBC: u8 = 0x0E;
+    pub const NO_LUN: u8 = 0x7F;
 }
+
+/// SCSI SAM status codes (Linux include/scsi/scsi_proto.h)
+pub mod sam_status {
+    pub const GOOD: u8 = 0x00;
+    pub const CHECK_CONDITION: u8 = 0x02;
+    pub const CONDITION_MET: u8 = 0x04;
+    pub const BUSY: u8 = 0x08;
+    pub const RESERVATION_CONFLICT: u8 = 0x18;
+    pub const TASK_SET_FULL: u8 = 0x28;
+    pub const ACA_ACTIVE: u8 = 0x30;
+    pub const TASK_ABORTED: u8 = 0x40;
+}
+
+/// SCSI host adapter status codes (Linux DID_* in include/scsi/scsi.h)
+pub mod host_status {
+    pub const DID_OK: u16 = 0x00;
+    pub const DID_NO_CONNECT: u16 = 0x01;
+    pub const DID_BUS_BUSY: u16 = 0x02;
+    pub const DID_TIME_OUT: u16 = 0x03;
+    pub const DID_BAD_TARGET: u16 = 0x04;
+    pub const DID_ABORT: u16 = 0x05;
+    pub const DID_PARITY: u16 = 0x06;
+    pub const DID_ERROR: u16 = 0x07;
+    pub const DID_RESET: u16 = 0x08;
+    pub const DID_BAD_INTR: u16 = 0x09;
+    pub const DID_PASSTHROUGH: u16 = 0x0a;
+    pub const DID_SOFT_ERROR: u16 = 0x0b;
+    pub const DID_IMM_RETRY: u16 = 0x0c;
+    pub const DID_REQUEUE: u16 = 0x0d;
+    pub const DID_TRANSPORT_DISRUPTED: u16 = 0x0e;
+    pub const DID_TRANSPORT_FAILFAST: u16 = 0x0f;
+    pub const DID_TARGET_FAILURE: u16 = 0x10;
+    pub const DID_NEXUS_FAILURE: u16 = 0x11;
+    pub const DID_ALLOC_FAILURE: u16 = 0x12;
+    pub const DID_MEDIUM_ERROR: u16 = 0x13;
+}
+
+/// Standard SCSI sense buffer size (Linux SCSI_SENSE_BUFFERSIZE)
+pub const SCSI_SENSE_BUFFERSIZE: usize = 96;
 
 /// SCSI sense keys for error reporting
 pub mod sense_key {
@@ -78,12 +132,49 @@ impl Cdb {
         }
     }
 
+    /// Create a 12-byte CDB (zeroed)
+    pub fn new_12() -> Self {
+        Self {
+            bytes: [0; 16],
+            len: 12,
+        }
+    }
+
     /// Create a 16-byte CDB (zeroed)
     pub fn new_16() -> Self {
         Self {
             bytes: [0; 16],
             len: 16,
         }
+    }
+
+    /// Build a CDB from raw bytes (1..=16 bytes)
+    pub fn from_slice(raw: &[u8]) -> Option<Self> {
+        if raw.is_empty() || raw.len() > 16 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        bytes[..raw.len()].copy_from_slice(raw);
+        Some(Self {
+            bytes,
+            len: raw.len(),
+        })
+    }
+
+    /// Build REQUEST SENSE CDB (6-byte, allocation length typically 18 or 96)
+    pub fn request_sense(alloc_len: u8) -> Self {
+        let mut cdb = Self::new_6();
+        cdb.bytes[0] = opcode::REQUEST_SENSE;
+        cdb.bytes[4] = alloc_len;
+        cdb
+    }
+
+    /// Build REPORT LUNS CDB (12-byte, Linux scsi_report_lun_scan)
+    pub fn report_luns(alloc_len: u32) -> Self {
+        let mut cdb = Self::new_12();
+        cdb.bytes[0] = opcode::REPORT_LUNS;
+        cdb.bytes[6..10].copy_from_slice(&alloc_len.to_be_bytes());
+        cdb
     }
 
     /// Build READ CAPACITY(16): 32 bytes of capacity data
@@ -276,6 +367,91 @@ pub enum ScsiError {
     NoMemory,
 }
 
+/// Raw SCSI sense buffer captured on CHECK CONDITION
+#[derive(Debug, Clone)]
+pub struct ScsiSense {
+    pub buf: [u8; SCSI_SENSE_BUFFERSIZE],
+    pub len: usize,
+}
+
+impl Default for ScsiSense {
+    fn default() -> Self {
+        Self {
+            buf: [0; SCSI_SENSE_BUFFERSIZE],
+            len: 0,
+        }
+    }
+}
+
+impl ScsiSense {
+    /// Construct fixed-format sense data from `(sense_key, asc, ascq)` (Linux
+    /// `scsi_build_sense_buffer`).
+    pub fn fixed(sense_key: u8, asc: u8, ascq: u8) -> Self {
+        let mut s = Self {
+            buf: [0; SCSI_SENSE_BUFFERSIZE],
+            len: 18,
+        };
+        s.buf[0] = 0x70;
+        s.buf[2] = sense_key & 0x0f;
+        s.buf[7] = 10; // additional sense length (18 - 8)
+        s.buf[12] = asc;
+        s.buf[13] = ascq;
+        s
+    }
+
+    /// Extract `(sense_key, asc, ascq)` from fixed (`0x70`/`0x71`) or
+    /// descriptor (`0x72`/`0x73`) format sense data (Linux `scsi_normalize_sense`).
+    pub fn parse_hdr(&self) -> (u8, u8, u8) {
+        if self.len < 3 {
+            return (0, 0, 0);
+        }
+        let code = self.buf[0] & 0x7f;
+        match code {
+            0x70 | 0x71 => {
+                let sk = self.buf[2] & 0x0f;
+                let asc = if self.len > 12 { self.buf[12] } else { 0 };
+                let ascq = if self.len > 13 { self.buf[13] } else { 0 };
+                (sk, asc, ascq)
+            }
+            0x72 | 0x73 => {
+                let sk = self.buf[1] & 0x0f;
+                let asc = if self.len > 2 { self.buf[2] } else { 0 };
+                let ascq = if self.len > 3 { self.buf[3] } else { 0 };
+                (sk, asc, ascq)
+            }
+            _ => (0, 0, 0),
+        }
+    }
+}
+
+/// Rich completion status of a SCSI command (used by SCSI midlayer and `SG_IO`).
+#[derive(Debug, Clone)]
+pub struct ScsiCompletion {
+    /// Bytes actually transferred (requested minus residue)
+    pub transferred: usize,
+    /// Raw SAM status byte (`sam_status::GOOD`, `sam_status::CHECK_CONDITION`, ...)
+    pub sam_status: u8,
+    /// Host adapter status (`host_status::DID_OK`, `DID_TIME_OUT`, ...)
+    pub host_status: u16,
+    /// Sense data populated when `sam_status == sam_status::CHECK_CONDITION`
+    pub sense: ScsiSense,
+}
+
+impl ScsiCompletion {
+    pub fn good(transferred: usize) -> Self {
+        Self {
+            transferred,
+            sam_status: sam_status::GOOD,
+            host_status: host_status::DID_OK,
+            sense: ScsiSense::default(),
+        }
+    }
+
+    pub fn is_good(&self) -> bool {
+        self.host_status == host_status::DID_OK && self.sam_status == sam_status::GOOD
+    }
+}
+
 /// Result type for SCSI operations
 pub type ScsiResult<T> = Result<T, ScsiError>;
 
@@ -295,11 +471,57 @@ pub trait ScsiHost: Send + Sync {
     /// Number of bytes transferred on success
     fn execute(&self, target: u8, lun: u8, cmd: &ScsiCommand) -> ScsiResult<usize>;
 
-    /// Get host adapter name for debugging
+    /// Execute a SCSI command returning full SAM status, host status, residue,
+    /// and auto-fetched sense buffer (used by SCSI midlayer and `SG_IO`).
+    ///
+    /// Default implementation delegates to [`execute`](Self::execute).
+    fn execute_cmd(&self, target: u8, lun: u8, cmd: &ScsiCommand) -> ScsiResult<ScsiCompletion> {
+        match self.execute(target, lun, cmd) {
+            Ok(n) => Ok(ScsiCompletion::good(n)),
+            Err(ScsiError::CheckCondition {
+                sense_key,
+                asc,
+                ascq,
+            }) => Ok(ScsiCompletion {
+                transferred: 0,
+                sam_status: sam_status::CHECK_CONDITION,
+                host_status: host_status::DID_OK,
+                sense: ScsiSense::fixed(sense_key, asc, ascq),
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Get host adapter name for debugging / sysfs `proc_name`
     fn name(&self) -> &str;
 
-    /// Get number of targets supported
+    /// Get number of targets supported (`max_id`)
     fn num_targets(&self) -> u8;
+
+    /// Highest channel number supported (0 = single channel)
+    fn max_channel(&self) -> u32 {
+        0
+    }
+
+    /// Maximum LUN count supported (exclusive upper bound for sequential scan)
+    fn max_lun(&self) -> u64 {
+        8
+    }
+
+    /// Maximum commands the host can queue concurrently
+    fn can_queue(&self) -> i32 {
+        1
+    }
+
+    /// Maximum commands per LUN
+    fn cmd_per_lun(&self) -> i16 {
+        1
+    }
+
+    /// Maximum scatter-gather segments per command
+    fn sg_tablesize(&self) -> u16 {
+        128
+    }
 }
 
 /// INQUIRY response data (standard 36 bytes)
@@ -327,14 +549,44 @@ pub struct InquiryData {
 }
 
 impl InquiryData {
-    /// Get peripheral device type
+    /// Get peripheral qualifier (bits 7:5 of byte 0; 0 = connected, 3 = not present)
+    pub fn peripheral_qualifier(&self) -> u8 {
+        (self.peripheral >> 5) & 0x07
+    }
+
+    /// Get peripheral device type (bits 4:0 of byte 0)
     pub fn device_type(&self) -> u8 {
         self.peripheral & 0x1F
+    }
+
+    /// Linux `scsi_level` derived from INQUIRY bytes 2 and 3 (Linux
+    /// `drivers/scsi/scsi_scan.c:845`).
+    pub fn scsi_level(&self) -> u8 {
+        let mut level = self.version & 0x0f;
+        if level >= 2 || (level == 1 && (self.response_format & 0x0f) == 1) {
+            level += 1;
+        }
+        level
     }
 
     /// Check if device is a disk
     pub fn is_disk(&self) -> bool {
         self.device_type() == device_type::DISK
+    }
+
+    /// Raw 36-byte INQUIRY payload
+    pub fn as_bytes(&self) -> [u8; 36] {
+        let mut out = [0u8; 36];
+        out[0] = self.peripheral;
+        out[1] = self.rmb;
+        out[2] = self.version;
+        out[3] = self.response_format;
+        out[4] = self.additional_length;
+        out[5..8].copy_from_slice(&self.flags);
+        out[8..16].copy_from_slice(&self.vendor);
+        out[16..32].copy_from_slice(&self.product);
+        out[32..36].copy_from_slice(&self.revision);
+        out
     }
 
     /// Get vendor string (trimmed)
@@ -346,6 +598,42 @@ impl InquiryData {
     pub fn product_str(&self) -> &[u8] {
         trim_ascii(&self.product)
     }
+
+    /// Get product revision string (trimmed)
+    pub fn revision_str(&self) -> &[u8] {
+        trim_ascii(&self.revision)
+    }
+}
+
+/// Convert an 8-byte SCSI LUN descriptor to a 64-bit integer (Linux
+/// `scsilun_to_int` in `drivers/scsi/scsi_common.c`).
+pub fn scsilun_to_int(scsilun: &[u8; 8]) -> u64 {
+    let mut lun = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        lun |= (u64::from(scsilun[i]) << ((i + 1) * 8)) | (u64::from(scsilun[i + 1]) << (i * 8));
+        i += 2;
+    }
+    lun
+}
+
+/// Parse a `REPORT LUNS` response buffer (8-byte header + N 8-byte LUN
+/// descriptors) into LUN numbers. Returns `None` if the header is truncated.
+pub fn parse_report_luns(data: &[u8]) -> Option<Vec<u64>> {
+    if data.len() < 8 {
+        return None;
+    }
+    let list_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let avail = data.len() - 8;
+    let bytes = list_len.min(avail);
+    let count = bytes / 8;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 8 + i * 8;
+        let entry: [u8; 8] = data[off..off + 8].try_into().ok()?;
+        out.push(scsilun_to_int(&entry));
+    }
+    Some(out)
 }
 
 /// READ CAPACITY(10) response data
@@ -459,6 +747,34 @@ pub fn read_capacity(host: &Arc<dyn ScsiHost>, target: u8, lun: u8) -> ScsiResul
     let cmd = ScsiCommand::read(Cdb::read_capacity_16(), d16.as_mut_ptr(), 32, 5000);
     host.execute(target, lun, &cmd)?;
     Ok(capacity_16(&d16))
+}
+
+/// Execute REQUEST SENSE (18 bytes) and return the captured sense buffer.
+pub fn request_sense(host: &Arc<dyn ScsiHost>, target: u8, lun: u8) -> ScsiResult<ScsiSense> {
+    let mut buf = try_box([0u8; 18]).map_err(|_| ScsiError::NoMemory)?;
+    let cmd = ScsiCommand::read(Cdb::request_sense(18), buf.as_mut_ptr(), 18, 5000);
+    let n = host.execute(target, lun, &cmd)?;
+    let mut sense = ScsiSense::default();
+    let copy_len = n.min(18);
+    sense.buf[..copy_len].copy_from_slice(&buf[..copy_len]);
+    sense.len = copy_len;
+    Ok(sense)
+}
+
+/// Execute REPORT LUNS on LUN 0 and return the reported LUN numbers (Linux
+/// `scsi_report_lun_scan`).
+pub fn report_luns(host: &Arc<dyn ScsiHost>, target: u8) -> ScsiResult<Vec<u64>> {
+    // 8-byte header + up to 64 LUN descriptors (520 bytes)
+    const BUF_LEN: usize = 8 + 64 * 8;
+    let mut buf = try_box([0u8; BUF_LEN]).map_err(|_| ScsiError::NoMemory)?;
+    let cmd = ScsiCommand::read(
+        Cdb::report_luns(BUF_LEN as u32),
+        buf.as_mut_ptr(),
+        BUF_LEN,
+        5000,
+    );
+    let n = host.execute(target, 0, &cmd)?;
+    parse_report_luns(&buf[..n.min(BUF_LEN)]).ok_or(ScsiError::IoError)
 }
 
 /// The READ CAPACITY(16) data: last LBA (8 bytes), block length (4)
