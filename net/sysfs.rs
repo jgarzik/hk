@@ -81,7 +81,7 @@ const ATTRS: [NAttr; 16] = [
     (b"addr_assign_type", |_| Ok(String::from("0\n"))),
     (b"type", |n| Ok(format!("{}\n", n.link().dev_type))),
     (b"ifindex", |n| Ok(format!("{}\n", n.ifindex()))),
-    (b"iflink", |n| Ok(format!("{}\n", n.ifindex()))),
+    (b"iflink", |n| Ok(format!("{}\n", n.iflink()))),
     (b"flags", |n| Ok(format!("{:#x}\n", n.get_flags()))),
     (b"mtu", |n| Ok(format!("{}\n", n.mtu()))),
     (b"tx_queue_len", |n| Ok(format!("{}\n", n.txqlen()))),

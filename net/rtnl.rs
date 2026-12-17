@@ -125,6 +125,7 @@ pub fn unregister_netdevice(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
     if dev.is_gone() {
         return;
     }
+    let peer = dev.detach_peer();
     dev_close(rtnl, &net, dev);
     net.unlist_device(dev);
     dev.detach_ops(rtnl);
@@ -132,6 +133,10 @@ pub fn unregister_netdevice(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
     rtnetlink::notify_dellink(&net, dev);
     crate::net::sysfs::netdev_unregister_kobject(dev);
     NET_TODO.lock().push_back(Arc::clone(dev));
+    if let Some(p) = peer {
+        let _ = p.detach_peer();
+        unregister_netdevice(rtnl, &p);
+    }
 }
 
 /// NETDEV_UNREGISTER (Linux call_netdevice_notifiers): every holder of

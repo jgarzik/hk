@@ -96,6 +96,7 @@ pub mod sysfs;
 pub mod tcp;
 pub mod udp;
 pub mod unix;
+pub mod vdev;
 
 // Re-export commonly used types
 pub use device::{NetDevice, NetDeviceOps, NetDeviceStats};

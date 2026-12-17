@@ -51,3 +51,4 @@ pub mod unix;
 pub mod unix_gc;
 pub mod unix_oob;
 pub mod unix_opt;
+pub mod vdev;

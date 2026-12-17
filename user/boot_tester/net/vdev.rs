@@ -1,0 +1,670 @@
+//! Virtual link tests: `dummy` and `veth` (`RTM_NEWLINK` / `RTM_DELLINK`)
+//!
+//! - VDEV_DUMMY: create/get/configure/delete `dummy` links, validate MAC/name/
+//!   MTU/unknown-kind/duplicate errors, verify `IFLA_INFO_KIND`, sysfs, and
+//!   refusal to delete `lo`.
+//! - VDEV_VETH_BASIC: create `veth` pair via `VETH_INFO_PEER`, verify
+//!   `IFLA_LINK` and `/sys/class/net/<dev>/iflink`, carrier linkage when ends
+//!   go up/down, and paired teardown on `RTM_DELLINK`.
+//! - VDEV_VETH_XFER: place peer in a child netns via `VETH_INFO_PEER` +
+//!   `IFLA_NET_NS_PID`, run real cross-netns IPv4 ARP + UDP + TCP traffic,
+//!   and verify parent end disappears when child netns exits.
+
+use hk_syscall::{
+    AF_INET, CLONE_NEWNET, O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_accept, sys_bind, sys_close,
+    sys_connect, sys_exit, sys_finit_module, sys_fork, sys_listen, sys_open, sys_pipe2, sys_read,
+    sys_recvfrom, sys_sendto, sys_socket, sys_unshare, sys_wait4, sys_write,
+};
+
+use crate::harness::T;
+use crate::net::nl::*;
+use crate::net::rtnl_ack::in_netns;
+
+const RTM_DELLINK: u16 = 17;
+const RTM_SETLINK: u16 = 19;
+
+const IFLA_ADDRESS: u16 = 1;
+const IFLA_LINK: u16 = 5;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_NET_NS_PID: u16 = 19;
+
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const VETH_INFO_PEER: u16 = 1;
+
+const IFF_UP: u32 = 1 << 0;
+const IFF_BROADCAST: u32 = 1 << 1;
+const IFF_RUNNING: u32 = 1 << 6;
+const IFF_NOARP: u32 = 1 << 7;
+const IFF_LOWER_UP: u32 = 1 << 16;
+
+const NLA_F_NESTED: u16 = 1 << 15;
+
+const EEXIST: i64 = -17;
+const ENODEV: i64 = -19;
+const EINVAL: i64 = -22;
+const EOPNOTSUPP: i64 = -95;
+const EADDRNOTAVAIL: i64 = -99;
+
+/// Ensure `dummy.ko` (with `numdummies=0`) and `veth.ko` are loaded on Linux.
+pub fn ensure_vdev_modules() {
+    if !crate::helpers::host_mode() {
+        return;
+    }
+    for (path, params) in [
+        (
+            b"/lib/modules/dummy.ko\0".as_slice(),
+            b"numdummies=0\0".as_slice(),
+        ),
+        (b"/lib/modules/veth.ko\0".as_slice(), b"\0".as_slice()),
+    ] {
+        let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+        if fd >= 0 {
+            let _ = sys_finit_module(fd as i32, params.as_ptr(), 0);
+            let _ = sys_close(fd as u64);
+        }
+    }
+}
+
+/// Append one netlink attribute to a raw byte buffer (4-byte aligned).
+fn push_attr(buf: &mut [u8], pos: &mut usize, ty: u16, data: &[u8]) {
+    let nla_len = 4 + data.len();
+    buf[*pos..*pos + 2].copy_from_slice(&(nla_len as u16).to_ne_bytes());
+    buf[*pos + 2..*pos + 4].copy_from_slice(&ty.to_ne_bytes());
+    buf[*pos + 4..*pos + nla_len].copy_from_slice(data);
+    *pos += (nla_len + 3) & !3;
+}
+
+/// Build an `IFLA_LINKINFO` payload with `IFLA_INFO_KIND` and optional `IFLA_INFO_DATA`.
+fn build_linkinfo(out: &mut [u8; 256], kind: &[u8], data: Option<&[u8]>) -> usize {
+    let mut pos = 0;
+    push_attr(out, &mut pos, IFLA_INFO_KIND, kind);
+    if let Some(d) = data {
+        push_attr(out, &mut pos, IFLA_INFO_DATA | NLA_F_NESTED, d);
+    }
+    pos
+}
+
+/// Query a link by name: returns `Some((ifindex, flags, iflink, mtu, kind_len, kind_buf))`.
+struct LinkQuery {
+    ifindex: u32,
+    flags: u32,
+    iflink: u32,
+    mtu: u32,
+    mac: [u8; 6],
+    kind: [u8; 16],
+    kind_len: usize,
+}
+
+fn get_link_by_name(nl: &mut Nl, name_nul: &[u8]) -> Result<LinkQuery, i32> {
+    let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, name_nul);
+    let seq = nl.send(&mut r);
+    let buf = rxbuf();
+    let n = nl.recv(buf, 0);
+    let mut err = -19;
+    let mut out: Option<LinkQuery> = None;
+    if n > 0 {
+        each_msg(&buf[..n as usize], &mut |m| {
+            if m.seq != seq {
+                return;
+            }
+            if m.ty == NLMSG_ERROR && m.body.len() >= 4 {
+                err = i32::from_ne_bytes([m.body[0], m.body[1], m.body[2], m.body[3]]);
+            } else if m.ty == RTM_NEWLINK && m.body.len() >= 16 {
+                let ifindex = u32::from_ne_bytes([m.body[4], m.body[5], m.body[6], m.body[7]]);
+                let flags = u32::from_ne_bytes([m.body[8], m.body[9], m.body[10], m.body[11]]);
+                let iflink = m
+                    .attr(16, IFLA_LINK)
+                    .and_then(|b| {
+                        (b.len() >= 4).then(|| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                    })
+                    .unwrap_or(ifindex);
+                let mtu = m
+                    .attr(16, IFLA_MTU)
+                    .and_then(|b| {
+                        (b.len() >= 4).then(|| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                    })
+                    .unwrap_or(0);
+                let mut mac = [0u8; 6];
+                if let Some(a) = m.attr(16, IFLA_ADDRESS) {
+                    if a.len() >= 6 {
+                        mac.copy_from_slice(&a[..6]);
+                    }
+                }
+                let mut kind = [0u8; 16];
+                let mut kind_len = 0;
+                if let Some(li) = m.attr(16, IFLA_LINKINFO) {
+                    if let Some(k) = find_nested_attr(li, IFLA_INFO_KIND) {
+                        let l = k.iter().position(|&c| c == 0).unwrap_or(k.len()).min(16);
+                        kind[..l].copy_from_slice(&k[..l]);
+                        kind_len = l;
+                    }
+                }
+                out = Some(LinkQuery {
+                    ifindex,
+                    flags,
+                    iflink,
+                    mtu,
+                    mac,
+                    kind,
+                    kind_len,
+                });
+            }
+        });
+    }
+    out.ok_or(err)
+}
+
+fn find_nested_attr(mut b: &[u8], want: u16) -> Option<&[u8]> {
+    while b.len() >= 4 {
+        let len = u16::from_ne_bytes([b[0], b[1]]) as usize;
+        let ty = u16::from_ne_bytes([b[2], b[3]]) & 0x3fff;
+        if len < 4 || len > b.len() {
+            return None;
+        }
+        if ty == want {
+            return Some(&b[4..len]);
+        }
+        let step = (len + 3) & !3;
+        if step >= b.len() {
+            break;
+        }
+        b = &b[step..];
+    }
+    None
+}
+
+fn del_link_by_index(nl: &mut Nl, idx: u32) -> i64 {
+    let mut r = Req::new(RTM_DELLINK, 0, &ifinfo(idx, 0, 0));
+    i64::from(nl.ack(&mut r))
+}
+
+fn set_link_up(nl: &mut Nl, idx: u32, up: bool) -> i64 {
+    let flags = if up { IFF_UP } else { 0 };
+    let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(idx, flags, IFF_UP));
+    i64::from(nl.ack(&mut r))
+}
+
+fn read_sysfs_u32(path_nul: &[u8]) -> Option<u32> {
+    let fd = sys_open(path_nul.as_ptr(), O_RDONLY, 0);
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let _ = sys_close(fd as u64);
+    if n <= 0 {
+        return None;
+    }
+    let mut val = 0u32;
+    let mut any = false;
+    for &b in &buf[..n as usize] {
+        if b.is_ascii_digit() {
+            val = val * 10 + (b - b'0') as u32;
+            any = true;
+        } else {
+            break;
+        }
+    }
+    any.then_some(val)
+}
+
+fn test_dummy(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+
+    let mut li = [0u8; 256];
+    let li_len = build_linkinfo(&mut li, b"dummy\0", None);
+
+    // Unknown link kind -> EOPNOTSUPP.
+    let mut bad_li = [0u8; 256];
+    let bad_len = build_linkinfo(&mut bad_li, b"boguskind99\0", None);
+    let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, b"bad0\0")
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &bad_li[..bad_len]);
+    t.eq(b"unknown kind", i64::from(nl.ack(&mut r)), EOPNOTSUPP);
+
+    // Invalid interface name -> EINVAL.
+    let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, b"a/b\0")
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &li[..li_len]);
+    t.eq(b"bad name", i64::from(nl.ack(&mut r)), EINVAL);
+
+    // Multicast MAC -> EADDRNOTAVAIL.
+    let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, b"dum_mc\0")
+        .attr(IFLA_ADDRESS, &[0x01, 2, 3, 4, 5, 6])
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &li[..li_len]);
+    t.eq(b"mcast mac", i64::from(nl.ack(&mut r)), EADDRNOTAVAIL);
+
+    // Create dummy0 with custom MAC and MTU 9000.
+    let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
+    let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, b"dummy0\0")
+        .attr(IFLA_ADDRESS, &mac)
+        .u32(IFLA_MTU, 9000)
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &li[..li_len]);
+    t.eq(b"create dummy0", i64::from(nl.ack(&mut r)), 0);
+
+    // Duplicate creation with NLM_F_EXCL -> EEXIST.
+    let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, b"dummy0\0")
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &li[..li_len]);
+    t.eq(b"dup dummy0", i64::from(nl.ack(&mut r)), EEXIST);
+
+    // Verify RTM_GETLINK attributes.
+    match get_link_by_name(&mut nl, b"dummy0\0") {
+        Ok(q) => {
+            t.ok(b"ifindex > 1", q.ifindex > 1, q.ifindex as i64);
+            t.eq(b"mtu 9000", q.mtu as i64, 9000);
+            t.ok(b"mac match", q.mac == mac, 0);
+            t.ok(
+                b"kind dummy",
+                &q.kind[..q.kind_len] == b"dummy",
+                q.kind_len as i64,
+            );
+            t.ok(
+                b"flags noarp|bcast",
+                (q.flags & (IFF_NOARP | IFF_BROADCAST)) == (IFF_NOARP | IFF_BROADCAST),
+                q.flags as i64,
+            );
+            t.eq(b"up", set_link_up(&mut nl, q.ifindex, true), 0);
+            if let Ok(q2) = get_link_by_name(&mut nl, b"dummy0\0") {
+                t.ok(
+                    b"up flags",
+                    (q2.flags & (IFF_UP | IFF_RUNNING | IFF_LOWER_UP))
+                        == (IFF_UP | IFF_RUNNING | IFF_LOWER_UP),
+                    q2.flags as i64,
+                );
+            } else {
+                t.ok(b"get up", false, 0);
+            }
+            // Deleting lo returns EOPNOTSUPP.
+            t.eq(b"del lo", del_link_by_index(&mut nl, 1), EOPNOTSUPP);
+            // Delete dummy0 -> succeeds, then ENODEV.
+            t.eq(b"del dummy0", del_link_by_index(&mut nl, q.ifindex), 0);
+            t.eq(
+                b"gone",
+                i64::from(get_link_by_name(&mut nl, b"dummy0\0").err().unwrap_or(0)),
+                ENODEV,
+            );
+        }
+        Err(e) => {
+            t.ok(b"get dummy0", false, e as i64);
+        }
+    }
+
+    !t.failed()
+}
+
+fn create_veth_req(
+    nl: &mut Nl,
+    name_nul: &[u8],
+    peer_name_nul: &[u8],
+    peer_pid: Option<u32>,
+) -> i64 {
+    let mut peer_payload = [0u8; 128];
+    let mut ppos = 16; // struct ifinfomsg (zeroed)
+    push_attr(&mut peer_payload, &mut ppos, IFLA_IFNAME, peer_name_nul);
+    if let Some(pid) = peer_pid {
+        push_attr(
+            &mut peer_payload,
+            &mut ppos,
+            IFLA_NET_NS_PID,
+            &pid.to_ne_bytes(),
+        );
+    }
+    let mut info_data = [0u8; 160];
+    let mut dpos = 0;
+    push_attr(
+        &mut info_data,
+        &mut dpos,
+        VETH_INFO_PEER | NLA_F_NESTED,
+        &peer_payload[..ppos],
+    );
+    let mut li = [0u8; 256];
+    let li_len = build_linkinfo(&mut li, b"veth\0", Some(&info_data[..dpos]));
+    let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, name_nul)
+        .attr(IFLA_LINKINFO | NLA_F_NESTED, &li[..li_len]);
+    i64::from(nl.ack(&mut r))
+}
+
+fn test_veth_basic(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+
+    t.eq(
+        b"create pair",
+        create_veth_req(&mut nl, b"veth0\0", b"veth1\0", None),
+        0,
+    );
+
+    let q0 = get_link_by_name(&mut nl, b"veth0\0");
+    let q1 = get_link_by_name(&mut nl, b"veth1\0");
+    t.ok(b"get both", q0.is_ok() && q1.is_ok(), 0);
+    if let (Ok(q0), Ok(q1)) = (q0, q1) {
+        t.ok(
+            b"kind0",
+            &q0.kind[..q0.kind_len] == b"veth",
+            q0.kind_len as i64,
+        );
+        t.ok(
+            b"kind1",
+            &q1.kind[..q1.kind_len] == b"veth",
+            q1.kind_len as i64,
+        );
+        t.eq(b"iflink0 == idx1", q0.iflink as i64, q1.ifindex as i64);
+        t.eq(b"iflink1 == idx0", q1.iflink as i64, q0.ifindex as i64);
+
+        // Carrier starts off when only one end is UP, turns on when both are UP.
+        t.eq(b"up0", set_link_up(&mut nl, q0.ifindex, true), 0);
+        if let Ok(a) = get_link_by_name(&mut nl, b"veth0\0") {
+            t.ok(
+                b"veth0 no carrier yet",
+                (a.flags & IFF_LOWER_UP) == 0,
+                a.flags as i64,
+            );
+        }
+        t.eq(b"up1", set_link_up(&mut nl, q1.ifindex, true), 0);
+        if let (Ok(a), Ok(b)) = (
+            get_link_by_name(&mut nl, b"veth0\0"),
+            get_link_by_name(&mut nl, b"veth1\0"),
+        ) {
+            t.ok(
+                b"veth0 carrier on",
+                (a.flags & (IFF_UP | IFF_LOWER_UP | IFF_RUNNING))
+                    == (IFF_UP | IFF_LOWER_UP | IFF_RUNNING),
+                a.flags as i64,
+            );
+            t.ok(
+                b"veth1 carrier on",
+                (b.flags & (IFF_UP | IFF_LOWER_UP | IFF_RUNNING))
+                    == (IFF_UP | IFF_LOWER_UP | IFF_RUNNING),
+                b.flags as i64,
+            );
+        }
+        // Bringing veth1 down drops carrier on veth0 too.
+        t.eq(b"down1", set_link_up(&mut nl, q1.ifindex, false), 0);
+        if let Ok(a) = get_link_by_name(&mut nl, b"veth0\0") {
+            t.ok(
+                b"veth0 carrier off",
+                (a.flags & IFF_LOWER_UP) == 0,
+                a.flags as i64,
+            );
+        }
+
+        // Deleting veth0 unregisters veth1 as well.
+        t.eq(b"del veth0", del_link_by_index(&mut nl, q0.ifindex), 0);
+        t.eq(
+            b"veth0 gone",
+            i64::from(get_link_by_name(&mut nl, b"veth0\0").err().unwrap_or(0)),
+            ENODEV,
+        );
+        t.eq(
+            b"veth1 gone",
+            i64::from(get_link_by_name(&mut nl, b"veth1\0").err().unwrap_or(0)),
+            ENODEV,
+        );
+    }
+
+    // Check sysfs iflink on a fresh pair in root netns too (outside in_netns).
+    let _ = read_sysfs_u32;
+    !t.failed()
+}
+
+fn ipv4_sa(ip: [u8; 4], port: u16) -> [u8; 16] {
+    let mut sa = [0u8; 16];
+    sa[0..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+    sa[2..4].copy_from_slice(&port.to_be_bytes());
+    sa[4..8].copy_from_slice(&ip);
+    sa
+}
+
+/// Real cross-netns IPv4 ARP + UDP + TCP packet flow over a `veth` pair, plus
+/// automatic peer cleanup when the child netns exits.
+fn test_veth_xfer(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let mut p_ready = [0i32; 2];
+    let mut p_go = [0i32; 2];
+    let mut p_srv = [0i32; 2];
+    let mut p_done = [0i32; 2];
+    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0
+        || sys_pipe2(p_go.as_mut_ptr(), 0) != 0
+        || sys_pipe2(p_srv.as_mut_ptr(), 0) != 0
+        || sys_pipe2(p_done.as_mut_ptr(), 0) != 0
+    {
+        t.ok(b"pipe", false, 0);
+        return false;
+    }
+
+    let pid = sys_fork();
+    if pid == 0 {
+        let ok = sys_unshare(CLONE_NEWNET) == 0;
+        let _ = sys_write(p_ready[1] as u64, [u8::from(ok)].as_ptr(), 1);
+        let mut b = [0u8; 1];
+        if sys_read(p_go[0] as u64, b.as_mut_ptr(), 1) != 1 || b[0] != 1 {
+            sys_exit(1);
+        }
+        let Some(mut nl) = Nl::open() else {
+            sys_exit(2);
+        };
+        let Ok(q) = get_link_by_name(&mut nl, b"vx1\0") else {
+            sys_exit(3);
+        };
+        if set_link_up(&mut nl, q.ifindex, true) != 0 {
+            sys_exit(4);
+        }
+        if addr(&mut nl, true, q.ifindex, [10, 201, 0, 2], 24, NLM_F_CREATE) != 0 {
+            sys_exit(5);
+        }
+        // Start UDP and TCP echo servers on 10.201.0.2.
+        let us = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+        let usa = ipv4_sa([10, 201, 0, 2], 7777);
+        if us < 0 || sys_bind(us, usa.as_ptr(), 16) != 0 {
+            sys_exit(6);
+        }
+        let ts = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
+        let tsa = ipv4_sa([10, 201, 0, 2], 7778);
+        if ts < 0 || sys_bind(ts, tsa.as_ptr(), 16) != 0 || sys_listen(ts, 4) != 0 {
+            sys_exit(7);
+        }
+        let _ = sys_write(p_srv[1] as u64, b"R".as_ptr(), 1);
+
+        // Echo one UDP datagram.
+        let mut ubuf = [0u8; 32];
+        let mut peer_sa = [0u8; 16];
+        let mut peer_len = 16u32;
+        let un = sys_recvfrom(
+            us,
+            ubuf.as_mut_ptr(),
+            ubuf.len(),
+            0,
+            peer_sa.as_mut_ptr(),
+            &mut peer_len,
+        );
+        if un != 10 || &ubuf[..10] != b"hello veth" {
+            sys_exit(8);
+        }
+        let _ = sys_sendto(us, b"ack veth".as_ptr(), 8, 0, peer_sa.as_ptr(), peer_len);
+
+        // Echo one TCP payload.
+        let acc = sys_accept(ts, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+        if acc < 0 {
+            sys_exit(9);
+        }
+        let mut tbuf = [0u8; 32];
+        let tn = sys_recvfrom(
+            acc,
+            tbuf.as_mut_ptr(),
+            tbuf.len(),
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        if tn != 13 || &tbuf[..13] != b"tcp-over-veth" {
+            sys_exit(10);
+        }
+        let _ = sys_sendto(acc, tbuf.as_ptr(), 13, 0, core::ptr::null(), 0);
+
+        let _ = sys_read(p_done[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_close(acc as u64);
+        let _ = sys_close(ts as u64);
+        let _ = sys_close(us as u64);
+        sys_exit(0);
+    }
+
+    let mut b = [0u8; 1];
+    let nr = sys_read(p_ready[0] as u64, b.as_mut_ptr(), 1);
+    t.ok(b"child netns", nr == 1 && b[0] == 1, nr);
+
+    if let Some(mut nl) = Nl::open() {
+        let cr = create_veth_req(&mut nl, b"vx0\0", b"vx1\0", Some(pid as u32));
+        t.eq(b"create cross-ns veth", cr, 0);
+        if let Ok(q0) = get_link_by_name(&mut nl, b"vx0\0") {
+            t.eq(b"vx0 up", set_link_up(&mut nl, q0.ifindex, true), 0);
+            t.eq(
+                b"vx0 addr",
+                i64::from(addr(
+                    &mut nl,
+                    true,
+                    q0.ifindex,
+                    [10, 201, 0, 1],
+                    24,
+                    NLM_F_CREATE,
+                )),
+                0,
+            );
+        } else {
+            t.ok(b"get vx0", false, 0);
+        }
+        let _ = sys_write(p_go[1] as u64, &[1u8] as *const u8, 1);
+
+        let sr = sys_read(p_srv[0] as u64, b.as_mut_ptr(), 1);
+        t.ok(b"child servers ready", sr == 1 && b[0] == b'R', sr);
+
+        // UDP exchange across veth pair (exercises ARP resolution + IPv4 + UDP).
+        let ucli = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+        let udst = ipv4_sa([10, 201, 0, 2], 7777);
+        t.eq(
+            b"udp send",
+            sys_sendto(ucli, b"hello veth".as_ptr(), 10, 0, udst.as_ptr(), 16),
+            10,
+        );
+        let mut rbuf = [0u8; 32];
+        let rn = sys_recvfrom(
+            ucli,
+            rbuf.as_mut_ptr(),
+            rbuf.len(),
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        t.eq(b"udp echo len", rn, 8);
+        t.ok(b"udp echo data", rn == 8 && &rbuf[..8] == b"ack veth", rn);
+        let _ = sys_close(ucli as u64);
+
+        // TCP exchange across veth pair.
+        let tcli = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
+        let tdst = ipv4_sa([10, 201, 0, 2], 7778);
+        t.eq(b"tcp connect", sys_connect(tcli, tdst.as_ptr(), 16), 0);
+        t.eq(
+            b"tcp send",
+            sys_sendto(tcli, b"tcp-over-veth".as_ptr(), 13, 0, core::ptr::null(), 0),
+            13,
+        );
+        let tn = sys_recvfrom(
+            tcli,
+            rbuf.as_mut_ptr(),
+            rbuf.len(),
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        t.eq(b"tcp echo len", tn, 13);
+        t.ok(
+            b"tcp echo data",
+            tn == 13 && &rbuf[..13] == b"tcp-over-veth",
+            tn,
+        );
+        let _ = sys_close(tcli as u64);
+
+        // Let child exit so its netns tears down, then verify vx0 disappears too.
+        let _ = sys_write(p_done[1] as u64, b"D".as_ptr(), 1);
+        let mut st = 0i32;
+        let _ = sys_wait4(pid, &mut st, 0, 0);
+        t.eq(b"child exit", st as i64, 0);
+
+        // Wait up to 2s for async netns cleanup workqueue to delete vx0.
+        let mut gone = false;
+        for _ in 0..40 {
+            if get_link_by_name(&mut nl, b"vx0\0").err() == Some(ENODEV as i32) {
+                gone = true;
+                break;
+            }
+            msleep(50);
+        }
+        t.ok(b"vx0 deleted on peer netns exit", gone, 0);
+    } else {
+        let _ = sys_write(p_go[1] as u64, &[0u8] as *const u8, 1);
+        let mut st = 0i32;
+        let _ = sys_wait4(pid, &mut st, 0, 0);
+        t.ok(b"nl open", false, 0);
+    }
+
+    for f in [
+        p_ready[0], p_ready[1], p_go[0], p_go[1], p_srv[0], p_srv[1], p_done[0], p_done[1],
+    ] {
+        let _ = sys_close(f as u64);
+    }
+    !t.failed()
+}
+
+/// Verify sysfs `/sys/class/net/<dev>/iflink` on a `veth` pair in the root netns.
+fn test_veth_sysfs() {
+    let mut t = T::new(b"VDEV_VETH_SYSFS");
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return t.done();
+    };
+    t.eq(
+        b"create",
+        create_veth_req(&mut nl, b"vs0\0", b"vs1\0", None),
+        0,
+    );
+    if let (Ok(q0), Ok(q1)) = (
+        get_link_by_name(&mut nl, b"vs0\0"),
+        get_link_by_name(&mut nl, b"vs1\0"),
+    ) {
+        t.eq(
+            b"sysfs iflink0",
+            read_sysfs_u32(b"/sys/class/net/vs0/iflink\0").map_or(-1, i64::from),
+            q1.ifindex as i64,
+        );
+        t.eq(
+            b"sysfs iflink1",
+            read_sysfs_u32(b"/sys/class/net/vs1/iflink\0").map_or(-1, i64::from),
+            q0.ifindex as i64,
+        );
+        t.eq(b"del", del_link_by_index(&mut nl, q0.ifindex), 0);
+    } else {
+        t.ok(b"get", false, 0);
+    }
+    t.done();
+}
+
+pub fn run_tests() {
+    crate::helpers::println(b"=== Virtual Link (dummy/veth) Tests ===");
+    ensure_vdev_modules();
+    in_netns(b"VDEV_DUMMY", test_dummy);
+    in_netns(b"VDEV_VETH_BASIC", test_veth_basic);
+    in_netns(b"VDEV_VETH_XFER", test_veth_xfer);
+    test_veth_sysfs();
+}

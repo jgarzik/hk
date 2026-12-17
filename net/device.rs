@@ -110,7 +110,7 @@ pub trait NetDeviceOps: Send + Sync {
     }
 
     /// Stop the interface
-    fn stop(&self) -> Result<(), KernelError> {
+    fn stop(&self, _dev: &NetDevice) -> Result<(), KernelError> {
         Ok(())
     }
 
@@ -119,6 +119,24 @@ pub trait NetDeviceOps: Send + Sync {
 
     /// Set multicast list
     fn set_multicast_list(&self, _addrs: &[[u8; 6]]) {}
+
+    /// Virtual link kind name (e.g. `"dummy"`, `"veth"`), or `None` for
+    /// non-deletable hardware/loopback devices (Linux `rtnl_link_ops.kind`).
+    fn link_kind(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Underlying/peer link index (Linux `ndo_get_iflink`), if distinct from
+    /// this device's own `ifindex`.
+    fn iflink(&self) -> Option<u32> {
+        None
+    }
+
+    /// Detach and return any paired virtual peer (e.g. `veth`), called once
+    /// during unregistration under RTNL.
+    fn detach_peer(&self) -> Option<Arc<NetDevice>> {
+        None
+    }
 
     /// Ethtool driver/link/ring metadata (Linux `ethtool_ops`)
     fn ethtool_info(&self) -> crate::net::ethtool::EthtoolInfo {
@@ -242,6 +260,14 @@ impl LinkInfo {
         txqlen: 1000,
         min_mtu: 68,
     };
+    /// Dummy (Linux dummy_setup)
+    pub const DUMMY: LinkInfo = LinkInfo {
+        dev_type: ARPHRD_ETHER,
+        flags: flags::IFF_BROADCAST | flags::IFF_NOARP,
+        broadcast: [0xff; 6],
+        txqlen: 1000,
+        min_mtu: 0,
+    };
 }
 
 /// Network device (Linux struct net_device)
@@ -280,6 +306,10 @@ pub struct NetDevice {
     /// waits for transmits in flight (Linux synchronize_net after
     /// dev_deactivate): after it no driver callback runs.
     ops: RwLock<Option<Arc<dyn NetDeviceOps>>>,
+
+    /// Virtual link kind (e.g. `"dummy"`, `"veth"`), retained past `detach_ops`
+    /// so `RTM_DELLINK` still reports `IFLA_INFO_KIND`.
+    link_kind: Option<&'static str>,
 
     /// Largest MTU the driver supports (Linux max_mtu; 0 = no limit)
     max_mtu: u32,
@@ -354,6 +384,7 @@ impl NetDevice {
     pub fn new(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
         let mtu = ops.mtu();
         let max_mtu = ops.max_mtu();
+        let link_kind = ops.link_kind();
         let flags = link.flags;
         let (txqlen, bcast) = (link.txqlen, mac_word(&link.broadcast));
         Self {
@@ -364,6 +395,7 @@ impl NetDevice {
             mtu: AtomicU32::new(mtu),
             flags: AtomicU32::new(flags),
             ops: RwLock::new(Some(ops)),
+            link_kind,
             max_mtu,
             stats: NetDeviceStats::default(),
             ip_ptr: InDevice::default(),
@@ -412,6 +444,31 @@ impl NetDevice {
     /// Interface index (0 = not registered)
     pub fn ifindex(&self) -> u32 {
         self.ifindex.load(Ordering::Acquire)
+    }
+
+    /// Virtual link kind (Linux `rtnl_link_ops.kind`), if any
+    pub fn link_kind(&self) -> Option<&'static str> {
+        self.link_kind
+    }
+
+    /// Linked interface index (Linux `dev_get_iflink`): peer's ifindex for
+    /// `veth`, otherwise this device's own `ifindex`.
+    pub fn iflink(&self) -> u32 {
+        self.ops()
+            .and_then(|o| o.iflink())
+            .filter(|&idx| idx != 0)
+            .unwrap_or_else(|| self.ifindex())
+    }
+
+    /// Set initial carrier state to off before registration without bumping
+    /// `carrier_changes` or emitting notifications.
+    pub fn init_carrier_off(&self) {
+        self.carrier.store(false, Ordering::Release);
+    }
+
+    /// Detach any virtual peer link before unregistering (RTNL held).
+    pub(crate) fn detach_peer(&self) -> Option<Arc<NetDevice>> {
+        self.ops().and_then(|o| o.detach_peer())
     }
 
     /// Link came up (Linux netif_carrier_on); callable from any thread
@@ -627,7 +684,7 @@ impl NetDevice {
         self.flags.fetch_and(!flags::IFF_UP, Ordering::AcqRel);
         self.running.store(false, Ordering::SeqCst);
         if let Some(ops) = self.ops() {
-            let _ = ops.stop();
+            let _ = ops.stop(self);
         }
     }
 

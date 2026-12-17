@@ -67,6 +67,7 @@ const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
+const IFLA_LINK: u16 = 5;
 const IFLA_QDISC: u16 = 6;
 const IFLA_STATS: u16 = 7;
 const IFLA_MASTER: u16 = 10;
@@ -111,9 +112,13 @@ const IFLA_HEADROOM: u16 = 68;
 const IFLA_TAILROOM: u16 = 69;
 const IFLA_MAX: u16 = 69;
 // IFLA_INFO_* (nested in IFLA_LINKINFO)
+const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
 const IFLA_INFO_SLAVE_DATA: u16 = 5;
 const IFLA_INFO_MAX: u16 = 5;
+// VETH_INFO_* (nested in IFLA_INFO_DATA for kind "veth")
+const VETH_INFO_PEER: u16 = 1;
+const VETH_INFO_MAX: u16 = 1;
 // IFLA_VF_INFO (nested in IFLA_VFINFO_LIST)
 const IFLA_VF_INFO: u16 = 1;
 // IFLA_XDP_* (nested in IFLA_XDP) and XDP_FLAGS_*
@@ -391,6 +396,7 @@ fn rcv_msg(
             Ok(Done::Ok)
         }
         RTM_NEWLINK => newlink(sk, h, p, nl, ext),
+        RTM_DELLINK => dellink(sk, p, ext),
         RTM_SETLINK => setlink(sk, p, nl, ext),
         RTM_GETLINK => getlink(sk, h, p, ext),
         RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE | RTM_GETROUTE => match family {
@@ -823,8 +829,286 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         }
         return Ok(Done::Ok);
     }
-    // Creating links (veth, bridge, ...) needs link kinds
-    Err(KernelError::OperationNotSupported)
+    let Some(li) = &linkinfo else {
+        return Err(KernelError::OperationNotSupported);
+    };
+    let Some(kind) = li.str(IFLA_INFO_KIND, 32)? else {
+        return Err(KernelError::OperationNotSupported);
+    };
+    let tnet: &NetRef = tgt.as_ref().unwrap_or(net);
+    match kind {
+        "dummy" => create_dummy(&r, tnet, &ifm, &a, nl, ext)?,
+        "veth" => create_veth(&r, net, tnet, &ifm, &a, li, nl, ext)?,
+        _ => return Err(KernelError::OperationNotSupported),
+    }
+    Ok(Done::Ok)
+}
+
+/// RTM_DELLINK (Linux rtnl_dellink): delete virtual link(s) (`dummy`, `veth`).
+/// Non-virtual devices (`lo`, hardware NICs) return `EOPNOTSUPP`.
+fn dellink(sk: &NlSock, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
+    let ifm = ifinfo(p)?;
+    let a = Attrs::parse(&p[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
+    ensure_unique_netns(&a, ext)?;
+    let tgt = link_get_net(&a)?;
+    let net: &NetNamespace = tgt.as_deref().unwrap_or(sk.net());
+    if ifm.index.cast_signed() < 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let specified = ifm.index != 0 || a.has(IFLA_IFNAME) || a.has(IFLA_ALT_IFNAME);
+    let r = rtnl::lock();
+    if specified {
+        let dev = link_dev(net, &ifm, &a)?.ok_or(KernelError::NoDevice)?;
+        if dev.link_kind().is_none() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        rtnl::unregister_netdevice(&r, &dev);
+        drop(dev);
+        return Ok(Done::Ok);
+    }
+    let Some(group) = a.u32(IFLA_GROUP)? else {
+        return Err(KernelError::NoDevice);
+    };
+    let devs: Vec<Arc<NetDevice>> = net
+        .devices()
+        .into_iter()
+        .filter(|d| d.group() == group && d.link_kind().is_some())
+        .collect();
+    if devs.is_empty() {
+        return Err(KernelError::NoDevice);
+    }
+    for dev in devs {
+        rtnl::unregister_netdevice(&r, &dev);
+    }
+    Ok(Done::Ok)
+}
+
+/// Resolve and validate the name of a newly created link in `net`.
+fn resolve_new_name(
+    net: &NetNamespace,
+    req: Option<&str>,
+    default_tmpl: &str,
+) -> Result<alloc::string::String, KernelError> {
+    use crate::net::vdev::dev_valid_name;
+    let tmpl = match req {
+        Some(n) if !n.is_empty() => n,
+        _ => default_tmpl,
+    };
+    let name = if tmpl.contains("%d") {
+        let allocated = net.dev_alloc_name(tmpl);
+        if !dev_valid_name(&allocated) {
+            return Err(KernelError::InvalidArgument);
+        }
+        allocated
+    } else {
+        if !dev_valid_name(tmpl) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if net.get_device(tmpl).is_some() {
+            return Err(KernelError::AlreadyExists);
+        }
+        alloc::string::String::from(tmpl)
+    };
+    Ok(name)
+}
+
+/// Extract and validate `IFLA_ADDRESS` for link creation, or generate a random
+/// locally-administered unicast Ethernet MAC address.
+fn parse_create_mac(a: &Attrs<'_>) -> Result<[u8; 6], KernelError> {
+    use crate::net::vdev::{eth_hw_addr_random, is_valid_ether_addr};
+    let Some(b) = a.get(IFLA_ADDRESS) else {
+        return Ok(eth_hw_addr_random());
+    };
+    if b.len() != ETH_ALEN {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mac = [b[0], b[1], b[2], b[3], b[4], b[5]];
+    if !is_valid_ether_addr(&mac) {
+        return Err(KernelError::AddressNotAvailable);
+    }
+    Ok(mac)
+}
+
+/// Validate and apply creation-time link attributes before registering `dev`.
+fn apply_create_attrs(
+    r: &RtnlGuard,
+    dev: &NetDevice,
+    a: &Attrs<'_>,
+    ext: &ExtAck,
+) -> Result<(), KernelError> {
+    validate_linkmsg(dev, a, ext)?;
+    if let Some(mtu) = a.u32(IFLA_MTU)? {
+        let mtu = u32::try_from(mtu.cast_signed()).map_err(|_| KernelError::InvalidArgument)?;
+        let (min, max) = dev.mtu_range();
+        if mtu < min || (max != 0 && mtu > max) {
+            return Err(KernelError::InvalidArgument);
+        }
+        dev.store_mtu(mtu);
+    }
+    if let Some(g) = a.u32(IFLA_GROUP)? {
+        dev.set_group(r, g);
+    }
+    if let Some(al) = a.get(IFLA_IFALIAS) {
+        dev_set_alias(r, dev, al)?;
+    }
+    if let Some(b) = a.get(IFLA_BROADCAST) {
+        let mut bc = [0u8; ETH_ALEN];
+        bc.copy_from_slice(b.get(..ETH_ALEN).ok_or(KernelError::InvalidArgument)?);
+        dev.store_broadcast(&bc);
+    }
+    if let Some(q) = a.u32(IFLA_TXQLEN)? {
+        dev.store_txqlen(q);
+    }
+    {
+        use crate::net::device::gso;
+        for (t, i) in [
+            (IFLA_GSO_MAX_SIZE, gso::GSO_MAX_SIZE_I),
+            (IFLA_GSO_MAX_SEGS, gso::GSO_MAX_SEGS_I),
+            (IFLA_GRO_MAX_SIZE, gso::GRO_MAX_SIZE_I),
+            (IFLA_GSO_IPV4_MAX_SIZE, gso::GSO_IPV4_MAX_SIZE_I),
+            (IFLA_GRO_IPV4_MAX_SIZE, gso::GRO_IPV4_MAX_SIZE_I),
+        ] {
+            if let Some(v) = a.u32(t)? {
+                gso_set(dev, i, v);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply creation-time flags (such as `IFF_UP`) after registration.
+fn configure_created_link(
+    r: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ifm: &IfInfo,
+    nl: NlInfo,
+) -> Result<(), KernelError> {
+    let data = fill_link(dev, RTM_NEWLINK, 0, nl.seq, nl.portid, !0);
+    rtnl_notify(net, data, RTNLGRP_LINK, nl);
+    if ifm.flags != 0 || ifm.change != 0 {
+        let mut f = ifm.flags;
+        if ifm.change != 0 {
+            f = (f & ifm.change) | (dev.get_flags() & !ifm.change);
+        }
+        rtnl::dev_change_flags(r, net, dev, f, NlInfo::default())?;
+    }
+    Ok(())
+}
+
+/// Create and register a `dummy` link (Linux `dummy_link_ops`).
+fn create_dummy(
+    r: &RtnlGuard,
+    tnet: &NetRef,
+    ifm: &IfInfo,
+    a: &Attrs<'_>,
+    nl: NlInfo,
+    ext: &ExtAck,
+) -> Result<(), KernelError> {
+    let mac = parse_create_mac(a)?;
+    let name = resolve_new_name(tnet, a.str(IFLA_IFNAME, IFNAMSIZ)?, "dummy%d")?;
+    let dev = crate::net::vdev::new_dummy(name, mac)?;
+    apply_create_attrs(r, &dev, a, ext)?;
+    tnet.passive().register_device(Arc::clone(&dev));
+    configure_created_link(r, tnet, &dev, ifm, nl)
+}
+
+/// Create and register a `veth` pair (Linux `veth_newlink`).
+#[allow(clippy::too_many_arguments)]
+fn create_veth(
+    r: &RtnlGuard,
+    src_net: &NetRef,
+    tnet: &NetRef,
+    ifm: &IfInfo,
+    a: &Attrs<'_>,
+    li: &Attrs<'_>,
+    nl: NlInfo,
+    ext: &ExtAck,
+) -> Result<(), KernelError> {
+    // Parse optional IFLA_INFO_DATA -> VETH_INFO_PEER (ifinfomsg + IFLA_*).
+    let peer_raw: Option<&[u8]> = if let Some(data_bytes) = li.get(IFLA_INFO_DATA) {
+        let data = Attrs::parse(data_bytes, VETH_INFO_MAX)?.ext(ext);
+        data.get(VETH_INFO_PEER)
+    } else {
+        None
+    };
+
+    let (peer_ifm, peer_attrs) = if let Some(pr) = peer_raw {
+        let pifm = ifinfo(pr)?;
+        let pa = Attrs::parse(&pr[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
+        ifla_validate(&pa)?;
+        ensure_unique_netns(&pa, ext)?;
+        (pifm, Some(pa))
+    } else {
+        (
+            IfInfo {
+                index: 0,
+                flags: 0,
+                change: 0,
+            },
+            None,
+        )
+    };
+
+    let peer_tgt = match &peer_attrs {
+        Some(pa) => link_get_net(pa)?,
+        None => None,
+    };
+    let peer_net: &NetRef = peer_tgt.as_ref().unwrap_or(src_net);
+
+    let mac = parse_create_mac(a)?;
+    let peer_mac = match &peer_attrs {
+        Some(pa) => parse_create_mac(pa)?,
+        None => crate::net::vdev::eth_hw_addr_random(),
+    };
+
+    let peer_req_name = match &peer_attrs {
+        Some(pa) => pa.str(IFLA_IFNAME, IFNAMSIZ)?,
+        None => None,
+    };
+    let peer_name = resolve_new_name(peer_net, peer_req_name, "veth%d")?;
+
+    // Resolve primary name; if both ends share a namespace, avoid colliding
+    // with the peer's chosen name (including when both use `veth%d`).
+    let req_name = a.str(IFLA_IFNAME, IFNAMSIZ)?;
+    let same_ns = core::ptr::eq(tnet.passive().as_ref(), peer_net.passive().as_ref());
+    let name = {
+        let candidate = resolve_new_name(tnet, req_name, "veth%d")?;
+        if same_ns && candidate == peer_name {
+            let tmpl = match req_name {
+                Some(n) if !n.is_empty() => n,
+                _ => "veth%d",
+            };
+            if let Some((pre, post)) = tmpl.split_once("%d") {
+                let devs = tnet.devices();
+                let alt = (0u32..)
+                    .map(|i| alloc::format!("{}{}{}", pre, i, post))
+                    .find(|n| n != &peer_name && devs.iter().all(|d| d.name() != n))
+                    .ok_or(KernelError::AlreadyExists)?;
+                if !crate::net::vdev::dev_valid_name(&alt) {
+                    return Err(KernelError::InvalidArgument);
+                }
+                alt
+            } else {
+                return Err(KernelError::AlreadyExists);
+            }
+        } else {
+            candidate
+        }
+    };
+
+    let (dev, peer) = crate::net::vdev::new_veth_pair(name, mac, peer_name, peer_mac)?;
+    apply_create_attrs(r, &dev, a, ext)?;
+    if let Some(pa) = &peer_attrs {
+        apply_create_attrs(r, &peer, pa, ext)?;
+    }
+
+    // Register peer first, then primary (matching Linux veth_newlink).
+    peer_net.passive().register_device(Arc::clone(&peer));
+    tnet.passive().register_device(Arc::clone(&dev));
+
+    configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default())?;
+    configure_created_link(r, tnet, &dev, ifm, nl)
 }
 
 /// Linux validate_linkmsg: hardware addresses at least the device's
@@ -1167,6 +1451,15 @@ pub fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, chang
         .attr(IFLA_STATS, &stats32(dev));
     if let Some(al) = dev.ifalias() {
         m.str(IFLA_IFALIAS, &al);
+    }
+    let iflink = dev.iflink();
+    if iflink != dev.ifindex() {
+        m.u32(IFLA_LINK, iflink);
+    }
+    if let Some(kind) = dev.link_kind() {
+        let off = m.nest_start(IFLA_LINKINFO);
+        m.str(IFLA_INFO_KIND, kind);
+        let _ = m.nest_end(off);
     }
     m.finish()
 }

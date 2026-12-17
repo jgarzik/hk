@@ -647,7 +647,7 @@ impl NetDeviceOps for E1000Ops {
     }
 
     /// Linux e1000_down: NAPI off (waits for a running poll), then mask
-    fn stop(&self) -> Result<(), KernelError> {
+    fn stop(&self, _dev: &NetDevice) -> Result<(), KernelError> {
         napi_disable(&self.device.napi);
         self.device.mask();
         Ok(())

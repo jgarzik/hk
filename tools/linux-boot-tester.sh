@@ -174,48 +174,76 @@ cp "$BIN/boot_tester" "$BIN/boot_tester2" "$ROOT/bin/"
 ln -sf boot_tester "$ROOT/bin/init"
 echo -n "Hello from ramfs!" > "$ROOT/test.txt"
 
-# If reference Linux builds autofs4 as a module, stage autofs4.ko so the
-# differential autofs boot tests run on Linux too.
-if [ -n "${KDIR:-}" ] && [ -n "${CONFIG:-}" ] && grep -qx "CONFIG_AUTOFS_FS=m" "$CONFIG"; then
-    AUTOFS_CACHE="$KDIR/autofs4.ko"
-    if [ ! -f "$AUTOFS_CACHE" ]; then
+# Stage kernel modules that reference Linux builds as =m so differential
+# boot tests (autofs4, dummy, veth) run on Linux too.
+if [ -n "${KDIR:-}" ] && [ -n "${CONFIG:-}" ]; then
+    STAGE_MODS=()
+    grep -qx "CONFIG_AUTOFS_FS=m" "$CONFIG" && STAGE_MODS+=("autofs4:fs/autofs/autofs4.ko")
+    grep -qx "CONFIG_DUMMY=m" "$CONFIG" && STAGE_MODS+=("dummy:drivers/net/dummy.ko")
+    grep -qx "CONFIG_VETH=m" "$CONFIG" && STAGE_MODS+=("veth:drivers/net/veth.ko")
+
+    MISSING_MODS=false
+    for spec in "${STAGE_MODS[@]}"; do
+        mname=${spec%%:*}
+        [ -f "$KDIR/$mname.ko" ] || MISSING_MODS=true
+    done
+
+    if $MISSING_MODS; then
         exec 8>"$KDIR/.fetch.lock"
         flock 8
-        if [ ! -f "$AUTOFS_CACHE" ]; then
-            HOST_AUTOFS="/lib/modules/$KVER/kernel/fs/autofs/autofs4.ko"
-            if $NATIVE && [ -f "${HOST_AUTOFS}.zst" ] && command -v zstd >/dev/null 2>&1; then
-                zstd -dcq "${HOST_AUTOFS}.zst" > "$AUTOFS_CACHE.tmp"
-                mv "$AUTOFS_CACHE.tmp" "$AUTOFS_CACHE"
-            elif $NATIVE && [ -f "$HOST_AUTOFS" ]; then
-                cp "$HOST_AUTOFS" "$AUTOFS_CACHE.tmp"
-                mv "$AUTOFS_CACHE.tmp" "$AUTOFS_CACHE"
+        NEED_DEB=false
+        for spec in "${STAGE_MODS[@]}"; do
+            mname=${spec%%:*}
+            mrel=${spec#*:}
+            mcache="$KDIR/$mname.ko"
+            [ -f "$mcache" ] && continue
+            hmod="/lib/modules/$KVER/kernel/$mrel"
+            if $NATIVE && [ -f "${hmod}.zst" ] && command -v zstd >/dev/null 2>&1; then
+                zstd -dcq "${hmod}.zst" > "$mcache.tmp"
+                mv "$mcache.tmp" "$mcache"
+            elif $NATIVE && [ -f "$hmod" ]; then
+                cp "$hmod" "$mcache.tmp"
+                mv "$mcache.tmp" "$mcache"
             else
-                MOD_TMP="$WORK/linux-mods"
-                rm -rf "$MOD_TMP" && mkdir -p "$MOD_TMP"
-                if $USE_APT; then
-                    (cd "$MOD_TMP" && apt-get download "linux-modules-$KVER" >/dev/null)
-                else
-                    fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb" "$PKGVER"
-                fi
-                dpkg-deb -x "$MOD_TMP"/linux-modules*.deb "$MOD_TMP/ext"
-                FOUND_AUTOFS=$(find "$MOD_TMP/ext" -name 'autofs4.ko*' | head -n 1)
-                if [ -n "$FOUND_AUTOFS" ]; then
-                    case "$FOUND_AUTOFS" in
-                        *.zst) zstd -dcq "$FOUND_AUTOFS" > "$AUTOFS_CACHE.tmp" ;;
-                        *.xz)  xz -dc "$FOUND_AUTOFS" > "$AUTOFS_CACHE.tmp" ;;
-                        *)     cp "$FOUND_AUTOFS" "$AUTOFS_CACHE.tmp" ;;
-                    esac
-                    mv "$AUTOFS_CACHE.tmp" "$AUTOFS_CACHE"
-                fi
-                rm -rf "$MOD_TMP"
+                NEED_DEB=true
             fi
+        done
+        if $NEED_DEB; then
+            MOD_TMP="$WORK/linux-mods"
+            rm -rf "$MOD_TMP" && mkdir -p "$MOD_TMP"
+            if $USE_APT; then
+                (cd "$MOD_TMP" && apt-get download "linux-modules-$KVER" >/dev/null)
+            else
+                fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb" "$PKGVER"
+            fi
+            dpkg-deb -x "$MOD_TMP"/linux-modules*.deb "$MOD_TMP/ext"
+            for spec in "${STAGE_MODS[@]}"; do
+                mname=${spec%%:*}
+                mcache="$KDIR/$mname.ko"
+                [ -f "$mcache" ] && continue
+                FOUND_MOD=$(find "$MOD_TMP/ext" -name "$mname.ko*" | head -n 1)
+                if [ -n "$FOUND_MOD" ]; then
+                    case "$FOUND_MOD" in
+                        *.zst) zstd -dcq "$FOUND_MOD" > "$mcache.tmp" ;;
+                        *.xz)  xz -dc "$FOUND_MOD" > "$mcache.tmp" ;;
+                        *)     cp "$FOUND_MOD" "$mcache.tmp" ;;
+                    esac
+                    mv "$mcache.tmp" "$mcache"
+                fi
+            done
+            rm -rf "$MOD_TMP"
         fi
         exec 8>&-
     fi
-    if [ -f "$AUTOFS_CACHE" ]; then
-        mkdir -p "$ROOT/lib/modules"
-        cp "$AUTOFS_CACHE" "$ROOT/lib/modules/autofs4.ko"
-    fi
+
+    for spec in "${STAGE_MODS[@]}"; do
+        mname=${spec%%:*}
+        mcache="$KDIR/$mname.ko"
+        if [ -f "$mcache" ]; then
+            mkdir -p "$ROOT/lib/modules"
+            cp "$mcache" "$ROOT/lib/modules/$mname.ko"
+        fi
+    done
 fi
 
 tools/cpio-test.sh tree "$ROOT"
