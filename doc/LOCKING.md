@@ -4828,8 +4828,8 @@ The printk subsystem uses IRQ-safe locks to ensure SMP-safe message output
 while avoiding deadlocks in interrupt context:
 
 ```rust
-/// Serializes console/serial writes across CPUs (IRQ-safe)
-static OUTPUT_LOCK: IrqSpinlock<()> = IrqSpinlock::new(());
+/// Serializes console/serial writes and stages formatted lines (IRQ-safe)
+static OUTPUT_LOCK: IrqSpinlock<LineBuf> = IrqSpinlock::new(LineBuf::new());
 
 /// Protects the ring buffer state (IRQ-safe)
 static PRINTK: IrqSpinlock<PrintkState> = IrqSpinlock::new(PrintkState::new());
@@ -5456,7 +5456,7 @@ context. Per-TTY locks use Mutex and are accessed from process context only.
 
 | Variable | Location | Type | Purpose |
 |----------|----------|------|---------|
-| `OUTPUT_LOCK` | `printk.rs` | `IrqSpinlock<()>` | Serializes all console writes across CPUs |
+| `OUTPUT_LOCK` | `printk.rs` | `IrqSpinlock<LineBuf>` | Serializes all console writes across CPUs and stages formatted lines |
 | `PRINTK` | `printk.rs` | `IrqSpinlock<PrintkState>` | Protects ring buffer state |
 | `CONSOLE_REGISTRY` | `console.rs` | `IrqSpinlock<ConsoleRegistry>` | Protects console driver list |
 | `UartPort.cfg` (8250 `SerialTty`, PL011) | `tty/serial_core.rs` | spin `Mutex<UartCfg>`, thread context | What TIOCSSERIAL changes of a port (Linux uart_port's irq, flags, uartclk, custom_divisor, fifosize under port->mutex): taken under the tty's `port` mutex by TIOC[GS]SERIAL, alone by probe (the interrupt number). A leaf |

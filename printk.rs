@@ -28,16 +28,62 @@ use super::console;
 use crate::arch::{CurrentArch, EarlyConOps};
 use crate::sync::{IrqSpinlock, IrqSpinlockGuard};
 
+/// Staging line buffer protected by `OUTPUT_LOCK` so formatted `printk!` /
+/// `printkln!` messages (and `/dev/kmsg` `console_line` calls) emit as a
+/// single `console_write_at()` call instead of releasing each UART's port lock
+/// between `fmt::Write::write_str` fragments (matching Linux `vprintk_emit`).
+struct LineBuf {
+    buf: [u8; 512],
+    len: usize,
+}
+
+impl LineBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 512],
+            len: 0,
+        }
+    }
+}
+
 /// Output lock - serializes all console/serial writes and console registration
 /// replays across CPUs (Linux `console_lock` role for output atomicity).
-static OUTPUT_LOCK: IrqSpinlock<()> = IrqSpinlock::new(());
+static OUTPUT_LOCK: IrqSpinlock<LineBuf> = IrqSpinlock::new(LineBuf::new());
 
 /// The CPU holding OUTPUT_LOCK, plus one (0: none or not known)
 static OUTPUT_OWNER: AtomicU32 = AtomicU32::new(0);
 
 /// OUTPUT_LOCK held, its owner recorded
 pub(crate) struct OutputGuard {
-    _lock: IrqSpinlockGuard<'static, ()>,
+    lock: IrqSpinlockGuard<'static, LineBuf>,
+}
+
+impl OutputGuard {
+    /// Stage `bytes` into the line buffer, flushing via `emit` whenever full.
+    fn push(&mut self, bytes: &[u8], emit: fn(&[u8])) {
+        let mut rem = bytes;
+        while !rem.is_empty() {
+            let space = self.lock.buf.len() - self.lock.len;
+            if space == 0 {
+                self.flush(emit);
+                continue;
+            }
+            let n = rem.len().min(space);
+            let dst = self.lock.len;
+            self.lock.buf[dst..dst + n].copy_from_slice(&rem[..n]);
+            self.lock.len = dst + n;
+            rem = &rem[n..];
+        }
+    }
+
+    /// Flush staged bytes via `emit`.
+    fn flush(&mut self, emit: fn(&[u8])) {
+        let len = self.lock.len;
+        if len > 0 {
+            self.lock.len = 0;
+            emit(&self.lock.buf[..len]);
+        }
+    }
 }
 
 impl Drop for OutputGuard {
@@ -65,7 +111,7 @@ fn output_lock() -> Option<OutputGuard> {
         OUTPUT_LOCK.lock()
     };
     OUTPUT_OWNER.store(me, Ordering::Relaxed);
-    Some(OutputGuard { _lock: g })
+    Some(OutputGuard { lock: g })
 }
 
 /// Run `f` while holding `OUTPUT_LOCK` (used by `console::register_console`
@@ -221,13 +267,14 @@ fn printk_write_locked(bytes: &[u8]) {
 /// A line written by user space (/dev/kmsg), already a log record: to
 /// the console the way printk output goes
 pub fn console_line(text: &[u8]) {
-    let Some(_output) = output_lock() else {
+    let Some(mut output) = output_lock() else {
         direct_serial_write(text);
         direct_serial_write(b"\n");
         return;
     };
-    console_write_locked(text);
-    console_write_locked(b"\n");
+    output.push(text, console_write_locked);
+    output.push(b"\n", console_write_locked);
+    output.flush(console_write_locked);
 }
 
 /// Buffer in the byte ring and emit to enabled consoles (OUTPUT_LOCK held)
@@ -255,7 +302,7 @@ fn direct_serial_write(bytes: &[u8]) {
 pub struct PrintkWriter {
     /// Lock guard (None if nested on this CPU, or in panic mode with the
     /// lock unavailable)
-    _guard: Option<OutputGuard>,
+    guard: Option<OutputGuard>,
 }
 
 impl PrintkWriter {
@@ -265,22 +312,31 @@ impl PrintkWriter {
     /// writes go directly to serial.
     pub fn new() -> Self {
         Self {
-            _guard: output_lock(),
+            guard: output_lock(),
         }
     }
 }
 
 impl Write for PrintkWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        if self._guard.is_some() {
-            // Normal path: OUTPUT_LOCK is held
-            printk_write_locked(s.as_bytes());
+        if let Some(ref mut g) = self.guard {
+            // Normal path: stage under OUTPUT_LOCK so the formatted message
+            // reaches console drivers as one contiguous write on drop.
+            g.push(s.as_bytes(), printk_write_locked);
         } else {
             // Panic/nested path: couldn't get lock, write directly to serial
             crate::kmsg::log_text(s.as_bytes(), true);
             direct_serial_write(s.as_bytes());
         }
         Ok(())
+    }
+}
+
+impl Drop for PrintkWriter {
+    fn drop(&mut self) {
+        if let Some(ref mut g) = self.guard {
+            g.flush(printk_write_locked);
+        }
     }
 }
 
