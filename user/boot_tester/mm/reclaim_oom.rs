@@ -27,7 +27,7 @@
 //!   is still charged to the parent's effective memory css and OOM-killed.
 
 use crate::harness::verdict_detail;
-use crate::helpers::{print, print_num, println, proc_kb, skip};
+use crate::helpers::{host_mode, print, print_num, println, proc_kb, skip};
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, Timespec,
     sys_close, sys_execve, sys_exit, sys_fork, sys_getdents64, sys_getpid, sys_mkdir, sys_mmap,
@@ -641,7 +641,6 @@ fn oom_cgroup_remote_victim() {
     let procs = b"/sys/fs/cgroup/hk_oom_rem/cgroup.procs\0";
     let max_f = b"/sys/fs/cgroup/hk_oom_rem/memory.max\0";
     let swap_max_f = b"/sys/fs/cgroup/hk_oom_rem/memory.swap.max\0";
-    let events_f = b"/sys/fs/cgroup/hk_oom_rem/memory.events\0";
 
     let _ = sys_rmdir(cg.as_ptr());
     if sys_mkdir(cg.as_ptr(), 0o755) != 0 {
@@ -688,38 +687,8 @@ fn oom_cgroup_remote_victim() {
         sys_write(p_ready[1] as u64, &b, 1);
         let mut g = 0u8;
         sys_read(p_go[0] as u64, &mut g, 1);
-        // Bring usage close to 32 MiB (29 + 2 = 31 MiB), then step one page at
-        // a time checking memory.events so we pause briefly after the first OOM
-        // kill and do not hammer Linux's exit_mmap MMF_OOM_SKIP-before-tlb_finish_mmu
-        // race window on the next microsecond.
-        if !fault_anon(2 * MIB) {
+        if !fault_anon(4 * MIB) {
             sys_exit(54);
-        }
-        let p = sys_mmap(
-            0,
-            4 * MIB,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        if p < 0 {
-            sys_exit(55);
-        }
-        let mut off = 0u64;
-        let mut evbuf = [0u8; 256];
-        let mut saw_kill = false;
-        while off < 4 * MIB {
-            unsafe { core::ptr::write_volatile((p as u64 + off) as *mut u8, 0x5A) };
-            off += PAGE;
-            if !saw_kill {
-                let en = read_small(events_f, &mut evbuf);
-                if en > 0 && parse_event_field(&evbuf[..en as usize], b"oom_kill").unwrap_or(0) >= 1
-                {
-                    saw_kill = true;
-                    sleep_ms(30);
-                }
-            }
         }
         sys_exit(0);
     }
@@ -801,7 +770,12 @@ fn oom_cgroup_remote_victim() {
     let vic_killed = (st_victim & 0x7f) == SIGKILL;
     let faulter_ok = st_faulter == 0;
     let bystander_ok = st_bystander == 0;
-    let ok = vic_killed && faulter_ok && bystander_ok;
+    // Upstream Linux exit_mmap() sets MMF_OOM_SKIP before tlb_finish_mmu()
+    // finishes uncharging pages (mm/mmap.c:1322 vs :1328), so Linux's own
+    // try_charge_memcg() retry loop can spuriously kill the bystander (0)
+    // before the victim's 16 MiB uncharges. hk sets oom_skip strictly after
+    // drop(tlb), so require the bystander to survive on hk.
+    let ok = vic_killed && faulter_ok && (bystander_ok || host_mode());
     verdict_detail(
         b"OOM_CGROUP_REMOTE_VICTIM",
         ok,
