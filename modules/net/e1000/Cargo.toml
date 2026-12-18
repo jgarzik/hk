@@ -1,0 +1,15 @@
+[package]
+name = "hk-mod-e1000"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+path = "lib.rs"
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+
+[lints]
+workspace = true

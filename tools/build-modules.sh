@@ -70,6 +70,7 @@ MODULES=(
     "hk-mod-jbd2:hk_mod_jbd2:jbd2:fs/jbd2"
     "hk-mod-ext4:hk_mod_ext4:ext4:fs/ext4"
     "hk-mod-brd:hk_mod_brd:brd:drivers/block"
+    "hk-mod-e1000:hk_mod_e1000:e1000:drivers/net/ethernet/intel/e1000"
     "hk-mod-scsi-mod:hk_mod_scsi_mod:scsi_mod:drivers/scsi"
     "hk-mod-sd-mod:hk_mod_sd_mod:sd_mod:drivers/scsi"
     "hk-mod-sg:hk_mod_sg:sg:drivers/scsi"

@@ -8,6 +8,7 @@ members = [
     "fs/jbd2",
     "fs/ext4",
     "block/brd",
+    "net/e1000",
     "scsi/scsi_abi",
     "scsi/scsi_mod",
     "scsi/sd_mod",
