@@ -717,11 +717,16 @@ impl Checker<'_> {
         }
         match read(reg)? {
             Val::Ptr(Region::Stack, o) => {
-                let at = i64::from(o) + BPF_STACK_SIZE as i64;
-                if at < 0 || at + (size as i64) > BPF_STACK_SIZE as i64 {
+                // Linux check_stack_access_within_bounds: starting outside
+                // [-BPF_STACK_SIZE, 0) is EACCES; crossing past fp (0) is EINVAL.
+                let min_off = i64::from(o);
+                if min_off < -(BPF_STACK_SIZE as i64) || min_off >= 0 {
                     return acces();
                 }
-                let at = at as usize;
+                if min_off + (size as i64) > 0 {
+                    return inval();
+                }
+                let at = (min_off + BPF_STACK_SIZE as i64) as usize;
                 if !uninit_ok && !st.written(at, size) {
                     return acces();
                 }

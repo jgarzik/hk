@@ -81,12 +81,12 @@ Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
 
 `kernel/bpf/` runs seccomp, classic socket filters, and native
 `BPF_PROG_TYPE_SOCKET_FILTER` programs (`SO_ATTACH_BPF`/`SO_DETACH_BPF`,
-`PACKET_FANOUT_EBPF`). Remaining work, in order:
+`PACKET_FANOUT_EBPF`) with map access (`BPF_PSEUDO_MAP_FD`/
+`BPF_PSEUDO_MAP_VALUE`, `map_lookup`/`update`/`delete`, `PTR_TO_MAP_VALUE`
+with null-check refinement and atomic ops, map memory charging) and full
+`struct __sk_buff` context access (`sk_filter_is_valid_access`, writable
+`cb[0..5]`, `skb_load_bytes`). Remaining work, in order:
 
-- Maps in programs: `BPF_PSEUDO_MAP_FD` loads, `map_lookup`/`update`/`delete`
-  helpers, map-value pointers (or-null until checked) in the verifier and as
-  a third interpreter region; map memory charged (`BUGS.md`).
-- Full `struct __sk_buff` context field rewrites (`bpf_convert_ctx_access`).
 - Verifier range tracking (scalar bounds, `tnum`) for variable offsets and
   bounded loops; bpf-to-bpf calls; cgroup skb/sock attach, `BPF_LINK`, and
   the BTF `libbpf` needs.
