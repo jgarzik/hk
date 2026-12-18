@@ -81,6 +81,64 @@ impl Matrix {
         Some((line, v))
     }
 
+    /// Take `count` (power of 2, 1..=32) free lines and `count` contiguous,
+    /// `count`-aligned vectors of `cpu` (< NR_CPUS) for classic multi-vector
+    /// MSI: returns `(base_vector_index, allocated_lines)`.
+    fn alloc_contiguous(
+        &mut self,
+        cpu: usize,
+        count: usize,
+        lines_out: &mut [usize],
+    ) -> Option<usize> {
+        if count == 0 || count > 32 || !count.is_power_of_two() || lines_out.len() < count {
+            return None;
+        }
+        if count == 1 {
+            let (line, v) = self.alloc(cpu)?;
+            lines_out[0] = line;
+            return Some(v);
+        }
+        // Find `count` free line slots first (without mutating state yet).
+        let mut found = 0usize;
+        for (idx, slot) in self.lines.iter().enumerate() {
+            if slot.is_none() {
+                lines_out[found] = idx;
+                found += 1;
+                if found == count {
+                    break;
+                }
+            }
+        }
+        if found < count {
+            return None;
+        }
+        // Find a `count`-aligned run of `count` free vectors on `cpu` (aligned
+        // in actual IDT vector space `FIRST_DEV_VECTOR + v`).
+        let base_off = usize::from(FIRST_DEV_VECTOR);
+        let used = &mut self.used[cpu];
+        let mut base_v = None;
+        for v in 0..NR_DEV_VECTORS {
+            if (base_off + v) & (count - 1) != 0 {
+                continue;
+            }
+            if v + count > NR_DEV_VECTORS {
+                break;
+            }
+            let all_free = (v..v + count).all(|k| used[k / 64] & (1 << (k % 64)) == 0);
+            if all_free {
+                base_v = Some(v);
+                break;
+            }
+        }
+        let v0 = base_v?;
+        for i in 0..count {
+            let v = v0 + i;
+            used[v / 64] |= 1 << (v % 64);
+            self.lines[lines_out[i]] = Some((cpu as u16, v as u8));
+        }
+        Some(v0)
+    }
+
     /// Give line `line` and its vector back: its (CPU, vector index)
     fn free(&mut self, line: usize) -> Option<(usize, usize)> {
         let (cpu, v) = self.lines.get_mut(line)?.take()?;
@@ -136,7 +194,15 @@ impl IrqChipOps for X86_64Arch {
 
     /// Linux x86_vector_alloc_irqs + __irq_msi_compose_msg
     fn msi_alloc(cpu: u32) -> Option<(u32, MsiMsg)> {
-        if cpu >= crate::cpu::nr_cpu_ids() {
+        let mut irq = [0u32; 1];
+        let msg = Self::msi_alloc_dev(0, cpu, 1, &mut irq)?;
+        Some((irq[0], msg))
+    }
+
+    /// Contiguous aligned vector allocation on `cpu` (supports 1..=32 vectors
+    /// for classic PCI MSI as well as single-vector MSI-X).
+    fn msi_alloc_dev(_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) -> Option<MsiMsg> {
+        if cpu >= crate::cpu::nr_cpu_ids() || count == 0 || count > 32 || !count.is_power_of_two() {
             return None;
         }
         let apic = super::percpu::get_percpu(cpu)
@@ -145,18 +211,19 @@ impl IrqChipOps for X86_64Arch {
         if apic > 0xff {
             return None;
         }
+        let mut lines = [0usize; 32];
         let mut m = MATRIX.lock();
-        let (line, v) = m.alloc(cpu as usize)?;
-        // line < NR_MSI: the line fits u16
-        let irq = NR_GSI + line as u32;
-        VECTOR_IRQ.get(cpu)[v].store(irq as u16, Ordering::Release);
+        let v0 = m.alloc_contiguous(cpu as usize, count, &mut lines[..count])?;
+        for i in 0..count {
+            let irq = NR_GSI + lines[i] as u32;
+            VECTOR_IRQ.get(cpu)[v0 + i].store(irq as u16, Ordering::Release);
+            irqs_out[i] = irq;
+        }
         drop(m);
-        let msg = MsiMsg {
+        Some(MsiMsg {
             addr: MSI_ADDR_BASE | (u64::from(apic) << 12),
-            // v < NR_DEV_VECTORS: the vector fits u8
-            data: u32::from(FIRST_DEV_VECTOR) + v as u32,
-        };
-        Some((irq, msg))
+            data: u32::from(FIRST_DEV_VECTOR) + v0 as u32,
+        })
     }
 
     /// Linux x86_vector_free_irqs: an interrupt still on its way finds
@@ -193,5 +260,22 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, NR_DEV_VECTORS);
+    }
+
+    #[test]
+    fn matrix_contiguous_aligned_msi() {
+        let mut m = alloc::boxed::Box::new(Matrix::new());
+        // Take vector 0 on cpu 0 so the next 4-aligned run must start at vector 4
+        assert_eq!(m.alloc(0), Some((0, 0)));
+        let mut lines = [0usize; 4];
+        let v0 = m.alloc_contiguous(0, 4, &mut lines).unwrap();
+        assert_eq!((usize::from(FIRST_DEV_VECTOR) + v0) & 3, 0);
+        assert_eq!(v0, 4);
+        assert_eq!(lines, [1, 2, 3, 4]);
+        // Free them and verify they can be reallocated
+        for &l in &lines {
+            assert!(m.free(l).is_some());
+        }
+        assert_eq!(m.alloc_contiguous(0, 4, &mut lines), Some(4));
     }
 }

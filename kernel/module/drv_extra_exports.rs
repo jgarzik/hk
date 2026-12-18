@@ -16,6 +16,7 @@ use crate::block::genhd::add_disk;
 use crate::export_symbol;
 use crate::hw::dma::{self, DmaDirection};
 use crate::hw::pci::driver::pci_dev;
+use crate::hw::pci::msi::{PciIrqHandler, PciIrqMode, PciIrqVectors};
 use crate::hw::pci::msix::{MsixHandler, MsixVectors};
 use crate::input::codes::{ABS_CNT, EV_SYN, InputAbsInfo, InputId, SYN_REPORT};
 use crate::input::{
@@ -364,6 +365,171 @@ pub unsafe extern "C" fn hk_pci_msix_free_vectors(vecs: *mut HkMsixVectors) {
     }
 }
 export_symbol!(hk_pci_msix_free_vectors);
+
+/// Allocate PCI interrupt vectors on `dev` with automatic MSI-X -> MSI -> INTx
+/// fallback (Linux `pci_alloc_irq_vectors`).
+///
+/// # Safety
+/// `dev` must be a valid PCI `*const HkDevice`; `err_out` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_alloc_irq_vectors(
+    dev: *const HkDevice,
+    min_vecs: u32,
+    max_vecs: u32,
+    flags: u32,
+    err_out: *mut i32,
+) -> *mut HkPciIrqVectors {
+    if dev.is_null() {
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let Some(p) = pci_dev(unsafe { &*dev.cast::<crate::base::Device>() }) else {
+        set_err(err_out, KernelError::NoDevice);
+        return core::ptr::null_mut();
+    };
+    match PciIrqVectors::alloc(p, min_vecs as usize, max_vecs as usize, flags) {
+        Ok(a) => Arc::into_raw(a).cast_mut().cast::<HkPciIrqVectors>(),
+        Err(e) => {
+            set_err(err_out, e);
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_pci_alloc_irq_vectors);
+
+/// Return the number of vectors in `vecs`.
+///
+/// # Safety
+/// `vecs` must be null or a valid pointer returned by `hk_pci_alloc_irq_vectors`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_irq_vectors_len(vecs: *const HkPciIrqVectors) -> usize {
+    if vecs.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    unsafe { &*vecs.cast::<PciIrqVectors>() }.len()
+}
+export_symbol!(hk_pci_irq_vectors_len);
+
+/// Return the selected interrupt mode (`0` = legacy INTx, `1` = MSI, `2` = MSI-X).
+///
+/// # Safety
+/// `vecs` must be null or a valid pointer returned by `hk_pci_alloc_irq_vectors`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_irq_vectors_mode(vecs: *const HkPciIrqVectors) -> u32 {
+    if vecs.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    match unsafe { &*vecs.cast::<PciIrqVectors>() }.mode() {
+        PciIrqMode::Legacy => 0,
+        PciIrqMode::Msi => 1,
+        PciIrqMode::Msix => 2,
+    }
+}
+export_symbol!(hk_pci_irq_vectors_mode);
+
+/// Return the OS IRQ number of vector `index`, or negative errno if out of range
+/// (Linux `pci_irq_vector`).
+///
+/// # Safety
+/// `vecs` must be null or a valid pointer returned by `hk_pci_alloc_irq_vectors`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_irq_vector(vecs: *const HkPciIrqVectors, index: usize) -> i32 {
+    if vecs.is_null() {
+        return KernelError::InvalidArgument.to_errno_neg();
+    }
+    // SAFETY: caller contract.
+    match unsafe { &*vecs.cast::<PciIrqVectors>() }.irq_vector(index) {
+        Some(irq) => irq as i32,
+        None => KernelError::InvalidArgument.to_errno_neg(),
+    }
+}
+export_symbol!(hk_pci_irq_vector);
+
+/// Register an IRQ handler on vector `index` of `vecs` and unmask it.
+///
+/// On failure, `drop_ctx(ctx)` is invoked before returning null.
+///
+/// # Safety
+/// `vecs` must be a valid pointer from `hk_pci_alloc_irq_vectors`; `handler`
+/// must be IRQ-safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_irq_vectors_request(
+    vecs: *const HkPciIrqVectors,
+    index: usize,
+    handler: unsafe extern "C" fn(u32, *mut c_void) -> i32,
+    ctx: *mut c_void,
+    drop_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
+    err_out: *mut i32,
+) -> *mut HkPciIrqHandler {
+    let mut ctx_guard = DropCtx {
+        ptr: ctx,
+        drop_fn: drop_ctx,
+    };
+    if vecs.is_null() {
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `vecs` is a live `Arc<PciIrqVectors>`; borrow without altering refcount.
+    let v_ref = unsafe { &*vecs.cast::<PciIrqVectors>() };
+    ctx_guard.disarm();
+    let h = match try_arc(ModIrqHandler {
+        func: handler,
+        ctx: DropCtx {
+            ptr: ctx,
+            drop_fn: drop_ctx,
+        },
+    }) {
+        Ok(a) => a,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    match v_ref.request(index, h) {
+        Ok(reg) => match try_box(reg) {
+            Ok(b) => Box::into_raw(b).cast::<HkPciIrqHandler>(),
+            Err(e) => {
+                set_err(err_out, e);
+                core::ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            set_err(err_out, e);
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_pci_irq_vectors_request);
+
+/// Mask and unregister a vector handler returned by `hk_pci_irq_vectors_request`.
+///
+/// # Safety
+/// `handle` must be null or an owned pointer returned by `hk_pci_irq_vectors_request`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_irq_vectors_free_handler(handle: *mut HkPciIrqHandler) {
+    if !handle.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Box::from_raw(handle.cast::<PciIrqHandler<ModIrqHandler>>()) });
+    }
+}
+export_symbol!(hk_pci_irq_vectors_free_handler);
+
+/// Free a vector set returned by `hk_pci_alloc_irq_vectors`
+/// (Linux `pci_free_irq_vectors`).
+///
+/// # Safety
+/// `vecs` must be null or an owned pointer returned by `hk_pci_alloc_irq_vectors`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_free_irq_vectors(vecs: *mut HkPciIrqVectors) {
+    if !vecs.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Arc::from_raw(vecs.cast::<PciIrqVectors>()) });
+    }
+}
+export_symbol!(hk_pci_free_irq_vectors);
 
 #[inline]
 fn dma_dir_from_abi(dir: u32) -> DmaDirection {

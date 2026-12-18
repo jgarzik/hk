@@ -149,6 +149,18 @@ pub struct HkMsixHandler {
     _opaque: [u8; 0],
 }
 
+/// Opaque unified PCI IRQ vector set (`Arc<PciIrqVectors>`).
+#[repr(C)]
+pub struct HkPciIrqVectors {
+    _opaque: [u8; 0],
+}
+
+/// Opaque unified PCI IRQ per-vector handler (`Box<PciIrqHandler<_>>`).
+#[repr(C)]
+pub struct HkPciIrqHandler {
+    _opaque: [u8; 0],
+}
+
 /// Opaque loaded firmware image (`Box<Firmware>`).
 #[repr(C)]
 pub struct HkFirmware {

@@ -123,6 +123,16 @@ pub struct HkMsixHandler {
 }
 
 #[repr(C)]
+pub struct HkPciIrqVectors {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct HkPciIrqHandler {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub struct HkFirmware {
     _opaque: [u8; 0],
 }
@@ -248,6 +258,15 @@ pub const HK_CON_PRINTBUFFER: u16 = 1 << 2;
 pub const HK_CON_CONSDEV: u16 = 1 << 3;
 
 pub const HK_PCI_ANY_ID: u32 = !0;
+
+pub const HK_PCI_IRQ_LEGACY: u32 = 1 << 0;
+pub const HK_PCI_IRQ_MSI: u32 = 1 << 1;
+pub const HK_PCI_IRQ_MSIX: u32 = 1 << 2;
+pub const HK_PCI_IRQ_ALL_TYPES: u32 = HK_PCI_IRQ_LEGACY | HK_PCI_IRQ_MSI | HK_PCI_IRQ_MSIX;
+
+pub const HK_PCI_IRQ_MODE_LEGACY: u32 = 0;
+pub const HK_PCI_IRQ_MODE_MSI: u32 = 1;
+pub const HK_PCI_IRQ_MODE_MSIX: u32 = 2;
 
 pub const HK_INPUT_BIT_EV: u32 = 0;
 pub const HK_INPUT_BIT_KEY: u32 = 1;
@@ -1096,6 +1115,26 @@ unsafe extern "C" {
     ) -> *mut HkMsixHandler;
     pub fn hk_pci_msix_free_handler(handle: *mut HkMsixHandler);
     pub fn hk_pci_msix_free_vectors(vecs: *mut HkMsixVectors);
+    pub fn hk_pci_alloc_irq_vectors(
+        dev: *const HkDevice,
+        min_vecs: u32,
+        max_vecs: u32,
+        flags: u32,
+        err_out: *mut i32,
+    ) -> *mut HkPciIrqVectors;
+    pub fn hk_pci_irq_vectors_len(vecs: *const HkPciIrqVectors) -> usize;
+    pub fn hk_pci_irq_vectors_mode(vecs: *const HkPciIrqVectors) -> u32;
+    pub fn hk_pci_irq_vector(vecs: *const HkPciIrqVectors, index: usize) -> i32;
+    pub fn hk_pci_irq_vectors_request(
+        vecs: *const HkPciIrqVectors,
+        index: usize,
+        handler: unsafe extern "C" fn(u32, *mut c_void) -> i32,
+        ctx: *mut c_void,
+        drop_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
+        err_out: *mut i32,
+    ) -> *mut HkPciIrqHandler;
+    pub fn hk_pci_irq_vectors_free_handler(handle: *mut HkPciIrqHandler);
+    pub fn hk_pci_free_irq_vectors(vecs: *mut HkPciIrqVectors);
     pub fn hk_dma_map_single(dma_mask: u64, cpu_addr: *const u8, size: usize, dir: u32) -> u64;
     pub fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32);
 

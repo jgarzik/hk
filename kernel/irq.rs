@@ -137,6 +137,46 @@ pub fn msi_alloc(cpu: u32) -> Option<MsiIrq> {
     Some(MsiIrq { irq, msg })
 }
 
+/// An MSI line for requester `dev_id` aimed at `cpu` (used by MSI-X so
+/// controllers like GICv3 ITS can bind the PCI Requester ID). Thread context
+pub fn msi_alloc_for_dev(dev_id: u32, cpu: u32) -> Option<MsiIrq> {
+    let mut irq = [0u32; 1];
+    let msg = CurrentArch::msi_alloc_dev(dev_id, cpu, 1, &mut irq)?;
+    Some(MsiIrq { irq: irq[0], msg })
+}
+
+/// Allocate `count` (power of 2, 1..=32) contiguous, aligned MSI lines for
+/// requester `dev_id` aimed at `cpu` (PCI classic multi-vector MSI). Returns
+/// the base `MsiMsg` and owned `MsiIrq` handles. Thread context
+pub fn msi_alloc_contiguous(
+    dev_id: u32,
+    cpu: u32,
+    count: usize,
+) -> Option<(MsiMsg, alloc::vec::Vec<MsiIrq>)> {
+    if count == 0 || count > 32 || !count.is_power_of_two() {
+        return None;
+    }
+    let mut raw = [0u32; 32];
+    let base_msg = CurrentArch::msi_alloc_dev(dev_id, cpu, count, &mut raw[..count])?;
+    let mut irqs = alloc::vec::Vec::new();
+    if irqs.try_reserve_exact(count).is_err() {
+        for &irq in &raw[..count] {
+            CurrentArch::msi_free(irq);
+        }
+        return None;
+    }
+    for (i, &irq) in raw[..count].iter().enumerate() {
+        irqs.push(MsiIrq {
+            irq,
+            msg: MsiMsg {
+                addr: base_msg.addr,
+                data: base_msg.data + i as u32,
+            },
+        });
+    }
+    Some((base_msg, irqs))
+}
+
 /// The IRQ of a PCI function's INTx `pin` (arch routing)
 pub fn pci_intx_irq(bus: u8, device: u8, function: u8, pin: u8, line: u8) -> Option<u32> {
     CurrentArch::pci_intx_irq(bus, device, function, pin, line)
