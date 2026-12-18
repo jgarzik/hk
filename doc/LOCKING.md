@@ -5741,7 +5741,8 @@ ISRs only ack the device, set atomics and use IRQ-safe deferral
 |------|------|-----------|-------|
 | `IrqDesc.lock` (`irq.rs`; one per line of the static `IRQ_TABLE`, Linux desc->lock) | `IrqSpinlock` | taken in IRQ (`handle_irq`) and process context (`request_irq`, a registration's drop) | leaf, except that the interrupt controller's line mask/unmask (`arch::IrqChipOps`) and the line's handlers run under it. Lines never nest: no code holds two descriptors' locks |
 | `MATRIX` (`arch/x86_64/irq.rs`, Linux vector_lock over the irq_matrix) | spin `Mutex` | thread only (`msi_alloc`, `msi_free`: a driver's probe and remove) | leaf: hands out MSI lines and per-CPU device vectors and writes each CPU's `VECTOR_IRQ` table (atomics, read lock-free with acquire by the interrupt entry on that CPU, Linux per-CPU vector_irq) |
-| `I8259A_LOCK` (`arch/x86_64/pic.rs`), `IRQ_CONTROLLER_LOCK` (`arch/aarch64/gic.rs`) | `IrqSpinlock<()>` | any context | leaf, under `IrqDesc.lock`: the chip state lines share (the PIC mask registers; GICD_ICFGR, 16 SPIs per register) changes under it (Linux i8259A_lock, irq-gic-common.c irq_controller_lock) |
+| `I8259A_LOCK` (`arch/x86_64/pic.rs`), `IOAPIC_LOCK` (`arch/x86_64/ioapic.rs`), `IRQ_CONTROLLER_LOCK` (`arch/aarch64/gic.rs`) | `IrqSpinlock<()>` / `IrqSpinlock<IoApicState>` | any context | leaf, under `IrqDesc.lock`: the chip state lines share (the PIC mask registers; IOAPIC `IOREGSEL`/`IOWIN` redirection registers and ISO/trigger state; GICD_ICFGR, 16 SPIs per register) changes under it (Linux i8259A_lock, ioapic_lock, irq-gic-common.c irq_controller_lock) |
+| `PRT_TABLE` (`arch/x86_64/ioapic.rs`) | spin `Mutex<Vec<PrtEntry>>` | thread only (`record_acpi_tables`, `pci_intx_irq`) | leaf: parsed ACPI `_PRT` PCI IRQ routing table; dropped before taking `IOAPIC_LOCK` |
 
 Generic interface (`crate::irq`): `request_irq(irq, Arc<T: IrqHandler>)
 -> IrqRegistration<T>` (shareable; the handler's address is its Linux

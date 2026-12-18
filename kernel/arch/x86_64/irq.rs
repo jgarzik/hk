@@ -1,20 +1,19 @@
-//! Device IRQ lines: the legacy 8259 PIC and MSI vectors (`crate::irq`
-//! keeps the handler table)
+//! Device IRQ lines: I/O APIC (with legacy 8259 PIC fallback) and MSI vectors
+//! (`crate::irq` keeps the handler table)
 //!
-//! IRQs 0-15 are the PIC lines. PCI INTx: with QEMU `pc` and legacy BIOS
-//! routing the firmware writes the PIC line into the config-space
-//! Interrupt Line register, which is what `pci_intx_irq` returns. Real
-//! hardware with APIC-mode routing (e.g. the Dell OptiPlex 3020 target)
-//! needs IOAPIC + ACPI `_PRT` support instead (not implemented).
+//! IRQs `0..NR_GSI` (0-47) are I/O APIC GSI lines when MADT I/O APIC(s) are
+//! initialized (routed to BSP on vectors `0x50..0x80`), or legacy 8259 PIC
+//! lines 0-15 when falling back without MADT I/O APIC. PCI INTx routes come
+//! from ACPI `_PRT` (with BIOS Interrupt Line fallback).
 //!
-//! IRQs from 16 are MSI lines (Linux arch/x86/kernel/apic/vector.c, the
+//! IRQs from `NR_GSI` are MSI lines (Linux arch/x86/kernel/apic/vector.c, the
 //! x86 vector domain under the PCI MSI domain): each is one vector of
 //! one CPU's LAPIC, `FIRST_DEV_VECTOR..=LAST_DEV_VECTOR`, aimed there by
 //! the message's destination APIC id (physical destination mode, fixed
 //! delivery, edge; Linux __irq_msi_compose_msg). An x2APIC id above 255
 //! cannot be named without interrupt remapping: no MSI for that CPU.
-//! The line's mask is the device's (the MSI-X entry, `hw::pci::msix`),
-//! so the chip's mask and unmask leave MSI lines alone.
+//! The line's mask is the device's (the MSI-X/MSI entry), so the chip's mask
+//! and unmask leave MSI lines alone.
 //!
 //! ## Locking
 //!
@@ -28,20 +27,20 @@
 
 use core::sync::atomic::{AtomicU16, Ordering};
 
+use super::ioapic::{self, NR_GSI};
 use super::{X86_64Arch, pic};
 use crate::arch::IrqChipOps;
 use crate::irq::MsiMsg;
 use crate::sync::spin::Mutex;
 use crate::util::cpumask::NR_CPUS;
 
-/// Device vectors (Linux FIRST_EXTERNAL_VECTOR..FIRST_SYSTEM_VECTOR;
-/// below are the PIC's 0x20-0x2f and the timer's 0x40, above the IPIs
-/// and APIC error/spurious vectors)
-pub const FIRST_DEV_VECTOR: u8 = 0x50;
+/// MSI device vectors (below are PIC 0x20-0x2f, timer 0x40, and IOAPIC
+/// 0x50-0x7f; above are IPIs and APIC error/spurious vectors)
+pub const FIRST_DEV_VECTOR: u8 = ioapic::FIRST_IOAPIC_VECTOR + NR_GSI as u8;
 pub const LAST_DEV_VECTOR: u8 = 0xef;
 const NR_DEV_VECTORS: usize = (LAST_DEV_VECTOR - FIRST_DEV_VECTOR) as usize + 1;
 const WORDS: usize = NR_DEV_VECTORS.div_ceil(64);
-/// PIC lines, then MSI lines
+/// Legacy PIC line count (fallback when no IOAPIC is present)
 const NR_PIC: u32 = 16;
 const NR_MSI: usize = 240;
 /// LAPIC MSI address: 0xfee, the destination APIC id at bit 12 (Intel
@@ -102,24 +101,33 @@ pub fn vector_irq(vector: u8) -> Option<u32> {
 
 impl IrqChipOps for X86_64Arch {
     const FIRST_IRQ: u32 = 0;
-    const NR_IRQS: usize = NR_PIC as usize + NR_MSI;
+    const NR_IRQS: usize = NR_GSI as usize + NR_MSI;
 
-    // PIC lines are below 16: `as u8` keeps them
     fn irq_unmask(irq: u32) {
-        if irq < NR_PIC {
-            pic::enable_irq(irq as u8);
+        if irq < NR_GSI {
+            if ioapic::is_active() {
+                ioapic::unmask_irq(irq);
+            } else if irq < NR_PIC {
+                pic::enable_irq(irq as u8);
+            }
         }
     }
 
     fn irq_mask(irq: u32) {
-        if irq < NR_PIC {
-            pic::disable_irq(irq as u8);
+        if irq < NR_GSI {
+            if ioapic::is_active() {
+                ioapic::mask_irq(irq);
+            } else if irq < NR_PIC {
+                pic::disable_irq(irq as u8);
+            }
         }
     }
 
-    /// The firmware-assigned PIC line from config space, if the device
-    /// uses a pin and the line is valid
-    fn pci_intx_irq(_bus: u8, _device: u8, _function: u8, pin: u8, line: u8) -> Option<u32> {
+    /// PCI INTx routing: ACPI `_PRT` + IOAPIC when active, else legacy PIC line
+    fn pci_intx_irq(bus: u8, device: u8, function: u8, pin: u8, line: u8) -> Option<u32> {
+        if ioapic::is_active() {
+            return ioapic::pci_intx_irq(bus, device, function, pin, line);
+        }
         if pin == 0 || u32::from(line) >= NR_PIC {
             return None;
         }
@@ -140,7 +148,7 @@ impl IrqChipOps for X86_64Arch {
         let mut m = MATRIX.lock();
         let (line, v) = m.alloc(cpu as usize)?;
         // line < NR_MSI: the line fits u16
-        let irq = NR_PIC + line as u32;
+        let irq = NR_GSI + line as u32;
         VECTOR_IRQ.get(cpu)[v].store(irq as u16, Ordering::Release);
         drop(m);
         let msg = MsiMsg {
@@ -154,7 +162,7 @@ impl IrqChipOps for X86_64Arch {
     /// Linux x86_vector_free_irqs: an interrupt still on its way finds
     /// no line and is acknowledged as spurious
     fn msi_free(irq: u32) {
-        let Some(line) = irq.checked_sub(NR_PIC) else {
+        let Some(line) = irq.checked_sub(NR_GSI) else {
             return;
         };
         let mut m = MATRIX.lock();

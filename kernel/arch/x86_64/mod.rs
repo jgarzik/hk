@@ -17,6 +17,7 @@ pub mod entry;
 pub mod fpu;
 pub mod interrupts;
 pub mod io;
+pub mod ioapic;
 pub mod ioremap;
 pub mod ipi;
 pub mod irq;
@@ -342,6 +343,8 @@ impl SmpOps for X86_64Arch {
                 .collect(),
             bsp_apic_id: acpi.bsp_cpu_id,
             power_info: acpi.power_info,
+            ioapics: alloc::vec::Vec::new(),
+            isos: alloc::vec::Vec::new(),
         };
 
         smp::init(&x86_acpi, frame_alloc)

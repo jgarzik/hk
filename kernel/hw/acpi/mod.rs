@@ -4,4 +4,6 @@
 //! Locking: none (boot-time parsing; the sleep path runs once, last).
 
 pub mod aml;
+pub mod crs;
 pub mod hw;
+pub mod prt;

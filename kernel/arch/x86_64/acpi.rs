@@ -64,6 +64,30 @@ pub struct CpuInfo {
     pub is_bsp: bool,
 }
 
+/// Information about an I/O APIC found in MADT (type 1)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoApicInfo {
+    /// I/O APIC ID
+    pub id: u8,
+    /// Physical MMIO base address
+    pub phys_addr: u64,
+    /// Global System Interrupt base (first GSI handled by this I/O APIC)
+    pub gsi_base: u32,
+}
+
+/// Information about a MADT Interrupt Source Override (type 2)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsoInfo {
+    /// Bus (always 0 = ISA)
+    pub bus: u8,
+    /// Bus-relative source IRQ (0..15)
+    pub source_irq: u8,
+    /// Global System Interrupt this source maps to
+    pub gsi: u32,
+    /// MPS INTI flags (polarity bits [1:0], trigger mode bits [3:2])
+    pub flags: u16,
+}
+
 /// ACPI information extracted from tables
 #[derive(Debug)]
 pub struct AcpiInfo {
@@ -75,6 +99,10 @@ pub struct AcpiInfo {
     pub bsp_apic_id: u32,
     /// Power management information (for shutdown/reboot)
     pub power_info: Option<PowerInfo>,
+    /// I/O APIC controllers discovered from MADT
+    pub ioapics: Vec<IoApicInfo>,
+    /// Interrupt Source Overrides discovered from MADT
+    pub isos: Vec<IsoInfo>,
 }
 
 /// RSDP structure (ACPI 1.0)
@@ -199,13 +227,19 @@ pub fn parse_acpi() -> Result<AcpiInfo, KernelError> {
     // Map and parse MADT
     let mut info = parse_madt_mapped(madt_phys)?;
 
-    // Find and parse FADT for power management info
+    // Find and parse FADT for power management info and DSDT/SSDT AML tables
+    let mut prt_entries = Vec::new();
     if let Ok(fadt_phys) = find_fadt_phys(sdt_phys, is_xsdt)
         && let Ok((mut power, dsdt_phys)) = parse_fadt_mapped(fadt_phys)
     {
         power.s5 = find_s5(dsdt_phys, sdt_phys, is_xsdt);
         info.power_info = Some(power);
+        let aml_tables = collect_aml_tables(dsdt_phys, sdt_phys, is_xsdt);
+        let slices: Vec<&[u8]> = aml_tables.iter().map(Vec::as_slice).collect();
+        prt_entries = crate::hw::acpi::prt::parse_prt(&slices);
     }
+
+    super::ioapic::record_acpi_tables(&info.ioapics, &info.isos, prt_entries);
 
     Ok(info)
 }
@@ -424,6 +458,8 @@ fn parse_madt(t: &[u8]) -> Result<AcpiInfo, KernelError> {
         cpus: Vec::new(),
         bsp_apic_id: 0,   // Will be set after LAPIC is mapped
         power_info: None, // Will be set after FADT parsing
+        ioapics: Vec::new(),
+        isos: Vec::new(),
     };
     // Track if we found LAPIC entries (for X2APIC duplicate filtering)
     let mut has_lapic_cpus = false;
@@ -466,12 +502,34 @@ fn parse_madt(t: &[u8]) -> Result<AcpiInfo, KernelError> {
                 let b = e.get(4..12).ok_or_else(short)?;
                 info.lapic_base = u64::from_le_bytes(b.try_into().map_err(|_| short())?);
             }
-            // header (2) + id (1) + reserved (1) + address (4) + gsi_base
-            // (4): a short one is a bad table (Linux BAD_MADT_ENTRY), though
-            // device IRQs go through the 8259 PIC, not the I/O APIC
-            MADT_ENTRY_IOAPIC if e.len() < 12 => return Err(short()),
-            // Interrupt source overrides, LAPIC NMIs and the rest are not used
-            MADT_ENTRY_IOAPIC | MADT_ENTRY_ISO | MADT_ENTRY_LAPIC_NMI => {}
+            // header (2) + id (1) + reserved (1) + address (4) + gsi_base (4)
+            MADT_ENTRY_IOAPIC => {
+                if e.len() < 12 {
+                    return Err(short());
+                }
+                let phys_addr = u64::from(le32(e, 4).ok_or_else(short)?);
+                let gsi_base = le32(e, 8).ok_or_else(short)?;
+                info.ioapics.push(IoApicInfo {
+                    id: e[2],
+                    phys_addr,
+                    gsi_base,
+                });
+            }
+            // header (2) + bus (1) + source (1) + gsi (4) + flags (2)
+            MADT_ENTRY_ISO => {
+                if e.len() < 10 {
+                    return Err(short());
+                }
+                let gsi = le32(e, 4).ok_or_else(short)?;
+                let flags = u16::from_le_bytes([e[8], e[9]]);
+                info.isos.push(IsoInfo {
+                    bus: e[2],
+                    source_irq: e[3],
+                    gsi,
+                    flags,
+                });
+            }
+            MADT_ENTRY_LAPIC_NMI => {}
             _ => {}
         }
     }
@@ -651,6 +709,47 @@ fn table_s5(phys: u64, sig: &[u8; 4]) -> Option<SleepType> {
     // SAFETY: the table's mapping, no longer used (`body` is gone)
     unsafe { iounmap(ptr, len as u64) };
     s5
+}
+
+/// Copy AML bytecode bodies of the DSDT and all SSDTs (past their 36-byte SDT
+/// header) so `_PRT` and PNP scanners can inspect them after unmapping.
+fn collect_aml_tables(dsdt_phys: u64, sdt_phys: u64, is_xsdt: bool) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if let Some(body) = copy_aml_body(dsdt_phys, DSDT_SIGNATURE) {
+        out.push(body);
+    }
+    let _ = for_each_table(sdt_phys, is_xsdt, SSDT_SIGNATURE, |phys| {
+        if let Some(body) = copy_aml_body(phys, SSDT_SIGNATURE) {
+            out.push(body);
+        }
+        true
+    });
+    out
+}
+
+/// Map an AML table at `phys`, verify signature `sig`, and copy its body.
+fn copy_aml_body(phys: u64, sig: &[u8; 4]) -> Option<Vec<u8>> {
+    if phys == 0 || table_signature(phys).as_ref() != Some(sig) {
+        return None;
+    }
+    let ptr = map_acpi_table(phys).ok()?;
+    // SAFETY: the header is mapped
+    let len = unsafe { core::ptr::read_unaligned(ptr.add(4) as *const u32) } as usize;
+    let hdr = core::mem::size_of::<SdtHeader>();
+    let copy = if len > hdr {
+        // SAFETY: `map_acpi_table` mapped `len` bytes of firmware table memory
+        let body = unsafe { core::slice::from_raw_parts(ptr.add(hdr), len - hdr) };
+        let mut v = Vec::new();
+        v.try_reserve_exact(body.len()).is_ok().then(|| {
+            v.extend_from_slice(body);
+            v
+        })
+    } else {
+        None
+    };
+    // SAFETY: the mapping just made, no longer used
+    unsafe { iounmap(ptr, len as u64) };
+    copy
 }
 
 /// The SRAT entries in `entries` (the table past its header), each
@@ -1006,12 +1105,34 @@ mod tests {
 
     const MADT_LAPIC: [u8; 8] = [MADT_ENTRY_LAPIC, 8, 0, 3, 1, 0, 0, 0];
     const MADT_IOAPIC: [u8; 12] = [MADT_ENTRY_IOAPIC, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0];
+    const MADT_ISO: [u8; 10] = [MADT_ENTRY_ISO, 10, 0, 0, 2, 0, 0, 0, 0x05, 0x00];
 
     #[test]
     fn madt_parses_in_bounds() {
-        let i = parse_madt(&table(44, &[&MADT_LAPIC, &MADT_IOAPIC, &[0x7f, 2]])).unwrap();
+        let i = parse_madt(&table(
+            44,
+            &[&MADT_LAPIC, &MADT_IOAPIC, &MADT_ISO, &[0x7f, 2]],
+        ))
+        .unwrap();
         assert_eq!(i.lapic_base, 0xfee0_0000);
         assert_eq!((i.cpus.len(), i.cpus[0].apic_id), (1, 3));
+        assert_eq!(
+            i.ioapics,
+            [IoApicInfo {
+                id: 2,
+                phys_addr: 0xfec0_0000,
+                gsi_base: 0,
+            }]
+        );
+        assert_eq!(
+            i.isos,
+            [IsoInfo {
+                bus: 0,
+                source_irq: 0,
+                gsi: 2,
+                flags: 0x0005,
+            }]
+        );
         // trailing bytes too short for an entry header end the walk
         assert!(parse_madt(&table(44, &[&MADT_LAPIC, &[0]])).is_ok());
     }

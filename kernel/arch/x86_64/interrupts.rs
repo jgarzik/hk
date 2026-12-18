@@ -352,12 +352,27 @@ fn handle_interrupt(vector: u64) {
         v if v == u64::from(CALL_FUNCTION_VECTOR) => handle_call_function(),
         v if v == u64::from(RESCHEDULE_VECTOR) => handle_reschedule(),
         v if v == u64::from(lapic::ERROR_APIC_VECTOR) => in_irq(handle_apic_error),
+        v if v >= u64::from(super::ioapic::FIRST_IOAPIC_VECTOR)
+            && v < u64::from(super::irq::FIRST_DEV_VECTOR) =>
+        {
+            handle_ioapic_irq((v - u64::from(super::ioapic::FIRST_IOAPIC_VECTOR)) as u32);
+        }
         // Vectors are below 256: `as u8` keeps them
         v => match super::irq::vector_irq(v as u8) {
             Some(irq) => handle_msi(irq),
             None => in_irq(|| handle_spurious(v as u8)),
         },
     }
+}
+
+/// An I/O APIC GSI interrupt (Linux `handle_fasteoi_irq`): run handlers first
+/// so level-triggered PCI INTx sources clear their interrupt line before LAPIC
+/// broadcasts EOI to the I/O APIC.
+fn handle_ioapic_irq(irq: u32) {
+    in_irq(|| {
+        crate::irq::handle_irq(irq);
+    });
+    lapic::eoi();
 }
 
 /// An MSI line's interrupt (Linux common_interrupt, handle_edge_irq):
