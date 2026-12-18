@@ -31,6 +31,10 @@ use crate::util::kalloc::arc_nofail;
 /// or VT locks held.
 pub trait FbFlushOps: Send + Sync {
     fn flush(&self, x: u32, y: u32, w: u32, h: u32);
+
+    /// Restore the `fbcon` hardware scanout (e.g. on VT switch / `KD_TEXT`
+    /// while a DRM client still holds its card fd open).
+    fn restore_scanout(&self) {}
 }
 
 /// Coalesced pixel damage bounding box (`[x1, x2) x [y1, y2)`).
@@ -104,16 +108,47 @@ fn fbcon_flush_worker() {
         let Some(st) = guard.as_mut() else {
             return;
         };
-        match (st.dirty.take(), st.flush_ops.as_ref()) {
-            (Some(rect), Some(ops)) => Some((rect, Arc::clone(ops))),
+        let restore = st.restore_needed;
+        st.restore_needed = false;
+        let dirty = st.dirty.take();
+        match (restore, dirty, st.flush_ops.as_ref()) {
+            (true, d, Some(ops)) => Some((true, d, Arc::clone(ops))),
+            (false, Some(rect), Some(ops)) => Some((false, Some(rect), Arc::clone(ops))),
             _ => None,
         }
     };
-    if let Some((rect, ops)) = item {
-        let (x, y, w, h) = rect.as_xywh();
-        if w > 0 && h > 0 {
-            ops.flush(x, y, w, h);
+    if let Some((restore, rect, ops)) = item {
+        if restore {
+            ops.restore_scanout();
         }
+        if let Some(r) = rect {
+            let (x, y, w, h) = r.as_xywh();
+            if w > 0 && h > 0 {
+                ops.flush(x, y, w, h);
+            }
+        }
+    }
+}
+
+/// Queue a deferred `fbcon` scanout restore on `SYSTEM_WQ` (called when the
+/// foreground VT enters `KD_TEXT` via `KDSETMODE` or VT switch).
+pub fn request_scanout_restore() {
+    let need_flush = {
+        let Some(mut guard) = FB_CON.lock_state() else {
+            return;
+        };
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st.flush_ops.is_none() {
+            false
+        } else {
+            st.restore_needed = true;
+            st.mark_dirty_full()
+        }
+    };
+    if need_flush {
+        schedule_fbcon_flush();
     }
 }
 
@@ -206,6 +241,9 @@ struct FbConState {
     blanked: bool,
     /// Coalesced dirty pixel rectangle pending deferred flush.
     dirty: Option<DirtyRect>,
+    /// True when the foreground VT transitioned to `KD_TEXT` and the host
+    /// scanout should be rebound to `fbcon` on `SYSTEM_WQ`.
+    restore_needed: bool,
     /// Optional host-transfer flush hook (e.g. VirtIO GPU 2D).
     flush_ops: Option<Arc<dyn FbFlushOps>>,
     /// Keeps RAM-backed scanout memory alive while `surface` points into it.
@@ -230,6 +268,7 @@ impl FbConState {
             cursor_drawn: None,
             blanked: false,
             dirty: None,
+            restore_needed: false,
             flush_ops: None,
             _backing: None,
             prev_sw: None,
@@ -337,6 +376,20 @@ impl FbCon {
 /// Static framebuffer `Consw` instance.
 pub static FB_CON: FbCon = FbCon::new();
 
+impl FbCon {
+    /// Acquire `FB_CON.state`: blocking spinlock during normal rendering so SMP
+    /// contention with `fbcon_flush_worker` never drops rows, and `try_lock()`
+    /// during panic (`oops_in_progress()`) to avoid deadlocking a panicked CPU.
+    #[inline]
+    fn lock_state(&self) -> Option<crate::sync::IrqSpinlockGuard<'_, Option<FbConState>>> {
+        if crate::printk::oops_in_progress() {
+            self.state.try_lock()
+        } else {
+            Some(self.state.lock())
+        }
+    }
+}
+
 impl Consw for FbCon {
     fn name(&self) -> &'static str {
         "frame buffer device"
@@ -375,7 +428,7 @@ impl Consw for FbCon {
 
     fn con_clear(&self, vc: &VcState, sy: usize, sx: usize, height: usize, width: usize) {
         let need_flush = {
-            let Some(mut guard) = self.state.try_lock() else {
+            let Some(mut guard) = self.lock_state() else {
                 return;
             };
             let Some(st) = guard.as_mut() else {
@@ -409,7 +462,7 @@ impl Consw for FbCon {
 
     fn con_putcs(&self, vc: &VcState, cells: &[u16], ypos: usize, xpos: usize) {
         let need_flush = {
-            let Some(mut guard) = self.state.try_lock() else {
+            let Some(mut guard) = self.lock_state() else {
                 return;
             };
             let Some(st) = guard.as_mut() else {
@@ -453,7 +506,7 @@ impl Consw for FbCon {
 
     fn con_cursor(&self, vc: &VcState, enable: bool) {
         let need_flush = {
-            let Some(mut guard) = self.state.try_lock() else {
+            let Some(mut guard) = self.lock_state() else {
                 return;
             };
             let Some(st) = guard.as_mut() else {
@@ -510,7 +563,7 @@ impl Consw for FbCon {
     }
 
     fn con_switch(&self, _vc: &VcState) -> bool {
-        let need_flush = if let Some(mut guard) = self.state.try_lock()
+        let need_flush = if let Some(mut guard) = self.lock_state()
             && let Some(st) = guard.as_mut()
         {
             st.cursor_drawn = None;
@@ -527,7 +580,7 @@ impl Consw for FbCon {
 
     fn con_blank(&self, _vc: &VcState, mode: BlankMode) -> bool {
         let (redraw, need_flush) = {
-            let Some(mut guard) = self.state.try_lock() else {
+            let Some(mut guard) = self.lock_state() else {
                 return false;
             };
             let Some(st) = guard.as_mut() else {
@@ -765,11 +818,22 @@ pub unsafe fn init_fbcon() -> bool {
     true
 }
 
+/// True if `attach_scanout` can bind a new dynamic scanout (either `fbcon` is
+/// inactive or currently holds only a firmware boot framebuffer with `token == 0`).
+pub fn can_attach_scanout() -> bool {
+    let guard = FB_CON.state.lock();
+    guard.as_ref().is_none_or(|st| st.token == 0)
+}
+
 /// Attach a dynamic RAM-backed scanout surface (e.g. from `virtio_gpu.ko`)
 /// to `FB_CON` and take over all virtual consoles (`tty1..tty63`).
 ///
+/// Replaces any firmware boot framebuffer (`token == 0`, matching Linux
+/// `aperture_remove_conflicting_*` handoff to a native GPU driver), while
+/// leaving another already-attached dynamic scanout (`token != 0`) untouched.
+///
 /// Returns `Ok(Some(token))` if `FB_CON` took over, or `Ok(None)` if `FB_CON`
-/// is already bound to another framebuffer (such as a firmware GOP display).
+/// is already bound to another dynamic scanout.
 pub fn attach_scanout(
     fb_info: &FramebufferInfo,
     backing: Arc<SharedRegion>,
@@ -798,16 +862,25 @@ pub fn attach_scanout(
     inner.token = token;
     inner.mark_dirty_full();
 
-    {
+    let replaced_boot = {
         let mut guard = FB_CON.state.lock();
-        if guard.is_some() {
-            // Drop `inner` (with `backing`) after releasing `FB_CON.state`.
+        if let Some(existing) = guard.as_ref()
+            && existing.token != 0
+        {
+            // Another dynamic scanout already owns `fbcon`; drop `inner` outside lock.
             drop(guard);
             drop(inner);
             return Ok(None);
         }
-        *guard = Some(inner);
-    }
+        // Replacing a firmware boot framebuffer (`token == 0`): fall back to
+        // `dummycon` on detach because hardware has left linear firmware mode.
+        if guard.is_some() {
+            inner.prev_sw = Some(&crate::tty::vt::dummycon::DUMMY_CON);
+        }
+        guard.replace(inner)
+    };
+    // Drop any replaced firmware `FbConState` outside `FB_CON.state`.
+    drop(replaced_boot);
 
     if !do_take_over_console(&FB_CON, 0, MAX_NR_CONSOLES - 1) {
         let old = FB_CON.state.lock().take();

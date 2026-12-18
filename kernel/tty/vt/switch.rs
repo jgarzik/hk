@@ -437,6 +437,9 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
             true
         }
     };
+    if !new_was_graphics {
+        crate::gfx::fbcon::request_scanout_restore();
+    }
 
     // Notify incoming VC's `VT_PROCESS` owner (or reset if it died).
     let (new_is_proc, acqsig, new_pid) = {
@@ -463,6 +466,7 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
                         st.mark_dirty_all();
                     }
                     do_unblank_screen_locked(g);
+                    crate::gfx::fbcon::request_scanout_restore();
                 } else {
                     do_blank_screen_locked(g, true);
                 }
@@ -528,6 +532,7 @@ pub fn vt_kdsetmode_locked(vc_idx: usize, arg: u64, g: &VtGlobal) -> Result<(), 
     if vc_idx == FG_CONSOLE.load(Ordering::Acquire) {
         if mode == KD_TEXT {
             do_unblank_screen_locked(g);
+            crate::gfx::fbcon::request_scanout_restore();
         } else {
             do_blank_screen_locked(g, true);
         }

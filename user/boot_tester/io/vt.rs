@@ -1864,10 +1864,63 @@ fn test_virtio_gpu() -> R {
                 );
                 check(b"vgpu_setcrtc", r == 0, r)?;
 
-                // Multi-fd lastclose check: closing a second fd must not reset active CRTC.
+                // Multi-fd isolation + lastclose check:
+                // 1. A second fd cannot map, destroy, addfb, dirtyfb, rmfb, or mmap fd1's objects.
+                // 2. Objects created on fd2 are freed immediately when fd2 closes.
+                // 3. Closing fd2 must not reset fd1's active CRTC.
                 let drm_fd2 = sys_open(b"/dev/dri/card0\0".as_ptr(), O_RDWR, 0);
                 check(b"vgpu_open_card0_dup", drm_fd2 >= 0, drm_fd2)?;
+                let mut steal_map = DrmModeMapDumb {
+                    handle: dumb.handle,
+                    pad: 0,
+                    offset: 0,
+                };
+                let r = sys_ioctl(
+                    drm_fd2 as i32,
+                    DRM_IOCTL_MODE_MAP_DUMB,
+                    (&raw mut steal_map) as u64,
+                );
+                check(b"vgpu_iso_map_dumb", r == ENOENT, r)?;
+                let steal_mmap = sys_mmap(
+                    0,
+                    dumb.size,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    drm_fd2 as i32,
+                    map.offset,
+                );
+                check(b"vgpu_iso_mmap", steal_mmap == EINVAL, steal_mmap)?;
+                let mut steal_rm = fb.fb_id;
+                let r = sys_ioctl(
+                    drm_fd2 as i32,
+                    DRM_IOCTL_MODE_RMFB,
+                    (&raw mut steal_rm) as u64,
+                );
+                check(b"vgpu_iso_rmfb", r == ENOENT, r)?;
+                let mut steal_destroy = DrmModeDestroyDumb {
+                    handle: dumb.handle,
+                };
+                let r = sys_ioctl(
+                    drm_fd2 as i32,
+                    DRM_IOCTL_MODE_DESTROY_DUMB,
+                    (&raw mut steal_destroy) as u64,
+                );
+                check(b"vgpu_iso_destroy_dumb", r == ENOENT, r)?;
+                // Create a buffer on fd2 and close fd2 without destroying it (released on close).
+                let mut fd2_dumb = DrmModeCreateDumb {
+                    width: 64,
+                    height: 64,
+                    bpp: 32,
+                    ..Default::default()
+                };
+                let r = sys_ioctl(
+                    drm_fd2 as i32,
+                    DRM_IOCTL_MODE_CREATE_DUMB,
+                    (&raw mut fd2_dumb) as u64,
+                );
+                check(b"vgpu_fd2_create_dumb", r == 0 && fd2_dumb.handle != 0, r)?;
                 let _ = sys_close(drm_fd2 as u64);
+
                 let mut crtc_chk = DrmModeCrtc {
                     crtc_id: crtc_ids[0],
                     ..Default::default()
@@ -1882,6 +1935,42 @@ fn test_virtio_gpu() -> R {
                     r == 0 && crtc_chk.fb_id == fb.fb_id && crtc_chk.mode_valid != 0,
                     if r != 0 { r } else { i64::from(crtc_chk.fb_id) },
                 )?;
+
+                // KD_GRAPHICS -> KD_TEXT on foreground VT must restore fbcon scanout
+                // even while drm_fd remains open.
+                let tty_fd = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+                check(b"vgpu_open_tty0_kd", tty_fd >= 0, tty_fd)?;
+                let r1 = sys_ioctl(tty_fd as i32, KDSETMODE, 1); // KD_GRAPHICS
+                let r2 = sys_ioctl(tty_fd as i32, KDSETMODE, 0); // KD_TEXT
+                let _ = sys_close(tty_fd as u64);
+                check(b"vgpu_kdsetmode_cycle", r1 == 0 && r2 == 0, r1 | r2)?;
+                let mut restored = false;
+                for _ in 0..50 {
+                    let mut c = DrmModeCrtc {
+                        crtc_id: crtc_ids[0],
+                        ..Default::default()
+                    };
+                    if sys_ioctl(drm_fd as i32, DRM_IOCTL_MODE_GETCRTC, (&raw mut c) as u64) == 0
+                        && c.fb_id == 0
+                    {
+                        restored = true;
+                        break;
+                    }
+                    let ts = Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 10_000_000,
+                    };
+                    let _ = sys_nanosleep(&ts, core::ptr::null_mut());
+                }
+                check(b"vgpu_kd_text_restores_scanout", restored, 0)?;
+
+                // Re-bind client FB for subsequent DIRTYFB + RMFB checks.
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_SETCRTC,
+                    (&raw mut set_c) as u64,
+                );
+                check(b"vgpu_setcrtc_rebind", r == 0, r)?;
 
                 let clip = DrmClipRect {
                     x1: 0,

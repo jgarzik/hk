@@ -54,7 +54,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// DRM major device number (Linux convention)
 pub const GFX_MAJOR: u16 = 226;
@@ -124,9 +124,9 @@ pub trait GfxDriver: Send + Sync {
     /// Get driver capabilities
     fn get_cap(&self, cap: u64) -> Result<u64, GfxError>;
 
-    /// Get mode resources (connectors, crtcs, encoders, framebuffers):
-    /// a snapshot, as the driver state may change under its lock
-    fn get_resources(&self) -> mode::GfxModeResources;
+    /// Get mode resources (connectors, crtcs, encoders, and framebuffers
+    /// visible to `file_id`): a snapshot, as driver state may change under lock.
+    fn get_resources(&self, file_id: u64) -> mode::GfxModeResources;
 
     /// Get connector info by ID (a snapshot)
     fn get_connector(&self, id: u32) -> Result<mode::GfxConnector, GfxError>;
@@ -138,8 +138,10 @@ pub trait GfxDriver: Send + Sync {
     fn get_crtc(&self, id: u32) -> Result<mode::GfxCrtc, GfxError>;
 
     /// Set CRTC mode and framebuffer
+    #[allow(clippy::too_many_arguments)]
     fn set_crtc(
         &self,
+        file_id: u64,
         crtc_id: u32,
         fb_id: u32,
         x: u32,
@@ -148,9 +150,11 @@ pub trait GfxDriver: Send + Sync {
         mode: Option<&mode::GfxModeInfo>,
     ) -> Result<(), GfxError>;
 
-    /// Add a framebuffer
+    /// Add a framebuffer owned by `file_id`
+    #[allow(clippy::too_many_arguments)]
     fn add_fb(
         &self,
+        file_id: u64,
         width: u32,
         height: u32,
         pitch: u32,
@@ -159,28 +163,39 @@ pub trait GfxDriver: Send + Sync {
         handle: u32,
     ) -> Result<u32, GfxError>;
 
-    /// Remove a framebuffer
-    fn rm_fb(&self, fb_id: u32) -> Result<(), GfxError>;
+    /// Remove a framebuffer owned by `file_id`
+    fn rm_fb(&self, file_id: u64, fb_id: u32) -> Result<(), GfxError>;
 
-    /// Create a dumb buffer
-    fn create_dumb(&self, width: u32, height: u32, bpp: u32) -> Result<dumb::DumbBuffer, GfxError>;
+    /// Create a dumb buffer owned by `file_id`
+    fn create_dumb(
+        &self,
+        file_id: u64,
+        width: u32,
+        height: u32,
+        bpp: u32,
+    ) -> Result<dumb::DumbBuffer, GfxError>;
 
-    /// Map a dumb buffer (returns offset for mmap)
-    fn map_dumb(&self, handle: u32) -> Result<u64, GfxError>;
+    /// Map a dumb buffer owned by `file_id` (returns offset for mmap)
+    fn map_dumb(&self, file_id: u64, handle: u32) -> Result<u64, GfxError>;
 
-    /// Destroy a dumb buffer
-    fn destroy_dumb(&self, handle: u32) -> Result<(), GfxError>;
+    /// Destroy a dumb buffer owned by `file_id`
+    fn destroy_dumb(&self, file_id: u64, handle: u32) -> Result<(), GfxError>;
 
     /// Get framebuffer physical address for mmap
     fn get_fb_mmap_info(&self, offset: u64) -> Option<(u64, u64)>;
 
-    /// True if framebuffer `fb_id` exists on this device (for `DIRTYFB` pre-validation).
-    fn has_fb(&self, _fb_id: u32) -> bool {
+    /// True if framebuffer `fb_id` exists and is accessible to `file_id`.
+    fn has_fb(&self, _file_id: u64, _fb_id: u32) -> bool {
         true
     }
 
     /// Flush dirty framebuffer regions (`DRM_IOCTL_MODE_DIRTYFB`; empty `clips` = full FB).
-    fn dirty_fb(&self, _fb_id: u32, _clips: &[(u32, u32, u32, u32)]) -> Result<(), GfxError> {
+    fn dirty_fb(
+        &self,
+        _file_id: u64,
+        _fb_id: u32,
+        _clips: &[(u32, u32, u32, u32)],
+    ) -> Result<(), GfxError> {
         Ok(())
     }
 
@@ -189,26 +204,38 @@ pub trait GfxDriver: Send + Sync {
         false
     }
 
-    /// Validate byte `(offset, len)` passed to `mmap` on `/dev/dri/cardN`.
-    fn validate_mmap_range(&self, _offset: u64, _len: u64) -> Result<(), KernelError> {
+    /// Validate byte `(offset, len)` passed to `mmap` on `/dev/dri/cardN` by `file_id`.
+    fn validate_mmap_range(
+        &self,
+        _file_id: u64,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<(), KernelError> {
         Ok(())
     }
 
-    /// Return the refcounted RAM frame PA for page `idx` of the dumb buffer at `offset`.
-    fn map_dumb_page(&self, _offset: u64, _idx: u64) -> Option<u64> {
+    /// Return the refcounted RAM frame PA for page `idx` of `file_id`'s dumb buffer at `offset`.
+    fn map_dumb_page(&self, _file_id: u64, _offset: u64, _idx: u64) -> Option<u64> {
         None
     }
+
+    /// Release all per-open resources (FBs, dumb buffers) owned by `file_id` on close.
+    fn file_close(&self, _file_id: u64) {}
 
     /// Invoked on last open file close (`drm_lastclose` / fbcon restore hook).
     fn lastclose(&self) {}
 }
 
-/// Per-open-file binding to a specific [`GfxCharDevice`] instance.
+/// Monotonic per-open DRM file identifier (`0` is reserved for kernel/boot objects).
+static NEXT_DRM_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Per-open-file binding to a specific [`GfxCharDevice`] instance (Linux `drm_file`).
 ///
-/// Stored in `File::private` so `ioctl`, `mmap`, and `Drop` (for `lastclose`)
-/// always target the exact card instance that was opened, even if that card is
-/// later unregistered and a new card reuses its minor number.
+/// Stored in `File::private` so `ioctl`, `mmap`, and `Drop` (per-file resource
+/// release + `lastclose`) always target the exact card instance and client file
+/// that was opened, even if that card unregisters and a new card reuses its minor.
 struct GfxOpenFile {
+    file_id: u64,
     driver: Arc<dyn GfxDriver>,
     open_count: Arc<AtomicUsize>,
     armed: AtomicBool,
@@ -216,9 +243,11 @@ struct GfxOpenFile {
 
 impl Drop for GfxOpenFile {
     fn drop(&mut self) {
-        if self.armed.load(Ordering::Acquire) && self.open_count.fetch_sub(1, Ordering::AcqRel) == 1
-        {
-            self.driver.lastclose();
+        if self.armed.load(Ordering::Acquire) {
+            self.driver.file_close(self.file_id);
+            if self.open_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.driver.lastclose();
+            }
         }
     }
 }
@@ -258,9 +287,10 @@ impl GfxCharDevice {
         self.minor
     }
 
-    /// Resolve the driver instance bound to `file` during `open()`.
-    fn bound_driver(file: &File) -> Option<&dyn GfxDriver> {
-        file.private_ref::<GfxOpenFile>().map(|h| h.driver.as_ref())
+    /// Resolve the `(driver, file_id)` bound to `file` during `open()`.
+    fn bound_file(file: &File) -> Option<(&dyn GfxDriver, u64)> {
+        file.private_ref::<GfxOpenFile>()
+            .map(|h| (h.driver.as_ref(), h.file_id))
     }
 }
 
@@ -270,7 +300,9 @@ impl CharDevice for GfxCharDevice {
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
+        let file_id = NEXT_DRM_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let handle = try_arc(GfxOpenFile {
+            file_id,
             driver: Arc::clone(&self.driver),
             open_count: Arc::clone(&self.open_count),
             armed: AtomicBool::new(false),
@@ -290,8 +322,8 @@ impl CharDevice for GfxCharDevice {
     }
 
     fn release(&self, _file: &File) {
-        // `GfxOpenFile::drop` handles per-instance `open_count` and `lastclose()`
-        // deterministically on `File::drop`, even after `unregister_chardev`.
+        // `GfxOpenFile::drop` handles per-file resource release, `open_count`,
+        // and `lastclose()` deterministically on `File::drop`.
     }
 
     /// drm_fops has drm_poll
@@ -304,7 +336,7 @@ impl CharDevice for GfxCharDevice {
     }
 
     fn mmap_check(&self, file: &File, shared: bool) -> Result<(), KernelError> {
-        let drv = Self::bound_driver(file).ok_or(KernelError::NoDeviceOrAddress)?;
+        let (drv, _) = Self::bound_file(file).ok_or(KernelError::NoDeviceOrAddress)?;
         if drv.maps_driver_pages() && !shared {
             return Err(KernelError::InvalidArgument);
         }
@@ -316,13 +348,13 @@ impl CharDevice for GfxCharDevice {
     }
 
     fn mmap_range(&self, file: &File, offset: u64, len: u64) -> Result<(), KernelError> {
-        let drv = Self::bound_driver(file).ok_or(KernelError::NoDeviceOrAddress)?;
-        drv.validate_mmap_range(offset, len)
+        let (drv, fid) = Self::bound_file(file).ok_or(KernelError::NoDeviceOrAddress)?;
+        drv.validate_mmap_range(fid, offset, len)
     }
 
     unsafe fn map_page(&self, file: &File, off: u64, idx: u64) -> Option<Result<u64, KernelError>> {
-        let drv = Self::bound_driver(file)?;
-        drv.map_dumb_page(off, idx).map(Ok)
+        let (drv, fid) = Self::bound_file(file)?;
+        drv.map_dumb_page(fid, off, idx).map(Ok)
     }
 
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
@@ -336,8 +368,8 @@ impl CharDevice for GfxCharDevice {
     }
 
     fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-        let drv = Self::bound_driver(file).ok_or(KernelError::NoDeviceOrAddress)?;
-        ioctl::dispatch_ioctl(drv, cmd, arg).map_err(|e| e.into())
+        let (drv, fid) = Self::bound_file(file).ok_or(KernelError::NoDeviceOrAddress)?;
+        ioctl::dispatch_ioctl(drv, fid, cmd, arg).map_err(|e| e.into())
     }
 
     /// Readable only with a DRM event queued (Linux drm_poll); no

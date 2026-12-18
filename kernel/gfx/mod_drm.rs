@@ -15,7 +15,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::gfx::dumb::DumbBuffer;
-use crate::gfx::fbcon::{DirtyRect, FbFlushOps, attach_scanout, detach_scanout, fbcon_restore};
+use crate::gfx::fbcon::{
+    DirtyRect, FbFlushOps, attach_scanout, can_attach_scanout, detach_scanout, fbcon_restore,
+};
 use crate::gfx::ioctl::{
     GFX_CAP_DUMB_BUFFER, GFX_CAP_PRIME, GFX_CAP_TIMESTAMP_MONOTONIC, GFX_MODE_CONNECTOR_VIRTUAL,
     GFX_MODE_ENCODER_VIRTUAL,
@@ -64,6 +66,7 @@ fn region_to_sg(region: &SharedRegion) -> Result<Vec<HkDrmSgEntry>, KernelError>
 }
 
 struct DumbEntry {
+    owner: u64,
     handle: u32,
     resource_id: u32,
     width: u32,
@@ -78,6 +81,7 @@ struct DumbEntry {
 }
 
 struct FbEntry {
+    owner: u64,
     fb: GfxFramebuffer,
     resource_id: u32,
 }
@@ -245,6 +249,10 @@ impl FbFlushOps for ModFbFlush {
             let _ = st.call_flush_2d(st.fbcon_res_id, x, y, w, h);
         }
     }
+
+    fn restore_scanout(&self) {
+        let _ = self.dev.state.lock().restore_fbcon_scanout();
+    }
 }
 
 impl GfxDriver for ModDrmDev {
@@ -272,13 +280,20 @@ impl GfxDriver for ModDrmDev {
         }
     }
 
-    fn get_resources(&self) -> GfxModeResources {
+    fn get_resources(&self, file_id: u64) -> GfxModeResources {
         let st = self.state.lock();
         let mut res = st.resources.clone();
         res.fb_ids.clear();
-        if res.fb_ids.try_reserve(st.framebuffers.len()).is_ok() {
+        let count = st
+            .framebuffers
+            .iter()
+            .filter(|f| f.owner == file_id)
+            .count();
+        if res.fb_ids.try_reserve(count).is_ok() {
             for f in &st.framebuffers {
-                res.fb_ids.push(f.fb.id);
+                if f.owner == file_id {
+                    res.fb_ids.push(f.fb.id);
+                }
             }
         }
         res
@@ -313,6 +328,7 @@ impl GfxDriver for ModDrmDev {
 
     fn set_crtc(
         &self,
+        file_id: u64,
         crtc_id: u32,
         fb_id: u32,
         x: u32,
@@ -336,6 +352,8 @@ impl GfxDriver for ModDrmDev {
             st.call_set_scanout(0, 0, 0, 0, 0)?;
             st.active_scanout_res = 0;
             st.crtc.fb_id = 0;
+            st.crtc.x = 0;
+            st.crtc.y = 0;
             st.crtc.mode = None;
             st.crtc.mode_valid = false;
             return Ok(());
@@ -344,7 +362,7 @@ impl GfxDriver for ModDrmDev {
         let (res_id, fb_w, fb_h) = st
             .framebuffers
             .iter()
-            .find(|f| f.fb.id == fb_id)
+            .find(|f| f.fb.id == fb_id && f.owner == file_id)
             .map(|f| (f.resource_id, f.fb.width, f.fb.height))
             .ok_or(GfxError::NoSuchObject)?;
         if x >= fb_w || y >= fb_h {
@@ -369,6 +387,7 @@ impl GfxDriver for ModDrmDev {
 
     fn add_fb(
         &self,
+        file_id: u64,
         width: u32,
         height: u32,
         pitch: u32,
@@ -389,7 +408,7 @@ impl GfxDriver for ModDrmDev {
         let idx = st
             .dumb_buffers
             .iter()
-            .position(|d| d.handle == handle && !d.handle_closed)
+            .position(|d| d.owner == file_id && d.handle == handle && !d.handle_closed)
             .ok_or(GfxError::NoSuchObject)?;
         let dumb = &st.dumb_buffers[idx];
         if width > dumb.width || height > dumb.height || pitch != dumb.pitch || bpp != dumb.bpp {
@@ -411,18 +430,19 @@ impl GfxDriver for ModDrmDev {
         st.next_fb_id = st.next_fb_id.wrapping_add(1).max(1);
         let fb = GfxFramebuffer::new(fb_id, width, height, pitch, bpp, depth, handle);
         st.framebuffers.push(FbEntry {
+            owner: file_id,
             fb,
             resource_id: res_id,
         });
         Ok(fb_id)
     }
 
-    fn rm_fb(&self, fb_id: u32) -> Result<(), GfxError> {
+    fn rm_fb(&self, file_id: u64, fb_id: u32) -> Result<(), GfxError> {
         let mut st = self.state.lock();
         let pos = st
             .framebuffers
             .iter()
-            .position(|f| f.fb.id == fb_id)
+            .position(|f| f.owner == file_id && f.fb.id == fb_id)
             .ok_or(GfxError::NoSuchObject)?;
         let removed = st.framebuffers.remove(pos);
         if st.crtc.fb_id == fb_id && !st.restore_fbcon_scanout() {
@@ -445,7 +465,13 @@ impl GfxDriver for ModDrmDev {
         Ok(())
     }
 
-    fn create_dumb(&self, width: u32, height: u32, bpp: u32) -> Result<DumbBuffer, GfxError> {
+    fn create_dumb(
+        &self,
+        file_id: u64,
+        width: u32,
+        height: u32,
+        bpp: u32,
+    ) -> Result<DumbBuffer, GfxError> {
         if width == 0 || height == 0 || width > MAX_DUMB_DIM || height > MAX_DUMB_DIM {
             return Err(GfxError::InvalidArg);
         }
@@ -510,6 +536,7 @@ impl GfxDriver for ModDrmDev {
         st.next_mmap_offset = next_off;
 
         st.dumb_buffers.push(DumbEntry {
+            owner: file_id,
             handle,
             resource_id: res_id,
             width,
@@ -530,21 +557,21 @@ impl GfxDriver for ModDrmDev {
         })
     }
 
-    fn map_dumb(&self, handle: u32) -> Result<u64, GfxError> {
+    fn map_dumb(&self, file_id: u64, handle: u32) -> Result<u64, GfxError> {
         let st = self.state.lock();
         st.dumb_buffers
             .iter()
-            .find(|d| d.handle == handle && !d.handle_closed)
+            .find(|d| d.owner == file_id && d.handle == handle && !d.handle_closed)
             .map(|d| d.mmap_offset)
             .ok_or(GfxError::NoSuchObject)
     }
 
-    fn destroy_dumb(&self, handle: u32) -> Result<(), GfxError> {
+    fn destroy_dumb(&self, file_id: u64, handle: u32) -> Result<(), GfxError> {
         let mut st = self.state.lock();
         let entry = st
             .dumb_buffers
             .iter_mut()
-            .find(|d| d.handle == handle && !d.handle_closed)
+            .find(|d| d.owner == file_id && d.handle == handle && !d.handle_closed)
             .ok_or(GfxError::NoSuchObject)?;
         entry.handle_closed = true;
         st.reap_dead_dumbs();
@@ -555,12 +582,21 @@ impl GfxDriver for ModDrmDev {
         None
     }
 
-    fn has_fb(&self, fb_id: u32) -> bool {
+    fn has_fb(&self, file_id: u64, fb_id: u32) -> bool {
         let st = self.state.lock();
-        st.ops.is_some() && st.framebuffers.iter().any(|f| f.fb.id == fb_id)
+        st.ops.is_some()
+            && st
+                .framebuffers
+                .iter()
+                .any(|f| f.owner == file_id && f.fb.id == fb_id)
     }
 
-    fn dirty_fb(&self, fb_id: u32, clips: &[(u32, u32, u32, u32)]) -> Result<(), GfxError> {
+    fn dirty_fb(
+        &self,
+        file_id: u64,
+        fb_id: u32,
+        clips: &[(u32, u32, u32, u32)],
+    ) -> Result<(), GfxError> {
         let st = self.state.lock();
         if st.ops.is_none() {
             return Err(GfxError::NotFound);
@@ -568,7 +604,7 @@ impl GfxDriver for ModDrmDev {
         let (res_id, fb_w, fb_h) = st
             .framebuffers
             .iter()
-            .find(|f| f.fb.id == fb_id)
+            .find(|f| f.owner == file_id && f.fb.id == fb_id)
             .map(|f| (f.resource_id, f.fb.width, f.fb.height))
             .ok_or(GfxError::NoSuchObject)?;
         if clips.is_empty() {
@@ -591,31 +627,80 @@ impl GfxDriver for ModDrmDev {
         true
     }
 
-    fn validate_mmap_range(&self, offset: u64, len: u64) -> Result<(), KernelError> {
+    fn validate_mmap_range(&self, file_id: u64, offset: u64, len: u64) -> Result<(), KernelError> {
         if len == 0 {
             return Err(KernelError::InvalidArgument);
         }
         let st = self.state.lock();
-        if st
-            .dumb_buffers
-            .iter()
-            .any(|d| !d.handle_closed && d.mmap_offset == offset && len <= d.size)
-        {
+        if st.dumb_buffers.iter().any(|d| {
+            d.owner == file_id && !d.handle_closed && d.mmap_offset == offset && len <= d.size
+        }) {
             Ok(())
         } else {
             Err(KernelError::InvalidArgument)
         }
     }
 
-    fn map_dumb_page(&self, offset: u64, idx: u64) -> Option<u64> {
+    fn map_dumb_page(&self, file_id: u64, offset: u64, idx: u64) -> Option<u64> {
         let region = {
             let st = self.state.lock();
             st.dumb_buffers
                 .iter()
-                .find(|d| d.mmap_offset == offset)
+                .find(|d| d.owner == file_id && !d.handle_closed && d.mmap_offset == offset)
                 .map(|d| Arc::clone(&d.region))
         }?;
         region.map_page(idx)
+    }
+
+    fn file_close(&self, file_id: u64) {
+        let restored = {
+            let mut st = self.state.lock();
+            let mut active_removed = false;
+            let mut i = 0;
+            while i < st.framebuffers.len() {
+                if st.framebuffers[i].owner == file_id {
+                    let removed = st.framebuffers.swap_remove(i);
+                    if st.crtc.fb_id == removed.fb.id {
+                        active_removed = true;
+                    }
+                    if let Some(d) = st
+                        .dumb_buffers
+                        .iter_mut()
+                        .find(|d| d.resource_id == removed.resource_id)
+                    {
+                        d.fb_refs = d.fb_refs.saturating_sub(1);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            for d in &mut st.dumb_buffers {
+                if d.owner == file_id {
+                    d.handle_closed = true;
+                }
+            }
+            let restored = if active_removed {
+                if st.restore_fbcon_scanout() {
+                    true
+                } else {
+                    let _ = st.call_set_scanout(0, 0, 0, 0, 0);
+                    st.active_scanout_res = 0;
+                    st.crtc.fb_id = 0;
+                    st.crtc.x = 0;
+                    st.crtc.y = 0;
+                    st.crtc.mode = None;
+                    st.crtc.mode_valid = false;
+                    false
+                }
+            } else {
+                false
+            };
+            st.reap_dead_dumbs();
+            restored
+        };
+        if restored {
+            fbcon_restore();
+        }
     }
 
     fn lastclose(&self) {
@@ -735,8 +820,10 @@ impl ModDrmHandle {
         };
 
         // Allocate optional `fbcon` scanout resource + backing buffer.
+        // Decide attachment BEFORE touching hardware scanout so a non-attaching
+        // card never disables or blanks an already-active display.
         let mut fbcon_token = 0u64;
-        if cfg.attach_fbcon != 0 {
+        if cfg.attach_fbcon != 0 && can_attach_scanout() {
             let bpp = format.bytes_per_pixel();
             let pitch = cfg.width.saturating_mul(bpp);
             let fb_size = u64::from(pitch).saturating_mul(u64::from(cfg.height));
@@ -745,27 +832,23 @@ impl ModDrmHandle {
             if let Ok(region) = SharedRegion::new_pg_vec(alloc_len).and_then(try_arc)
                 && let Ok(sg) = region_to_sg(&region)
             {
-                let res_ok = {
+                let rid = {
                     let mut st = dev.state.lock();
                     let rid = st.next_res_id;
                     st.next_res_id = st.next_res_id.wrapping_add(1).max(1);
                     if st
                         .call_create_resource(rid, cfg.width, cfg.height, cfg.format, &sg)
                         .is_ok()
-                        && st
-                            .call_set_scanout(rid, 0, 0, cfg.width, cfg.height)
-                            .is_ok()
                     {
                         st.fbcon_res_id = rid;
                         st.fbcon_region = Some(Arc::clone(&region));
-                        st.active_scanout_res = rid;
-                        true
+                        Some(rid)
                     } else {
                         st.call_destroy_resource(rid);
-                        false
+                        None
                     }
                 };
-                if res_ok {
+                if let Some(rid) = rid {
                     let fb_info =
                         FramebufferInfo::new(0, fb_size, cfg.width, cfg.height, pitch, format);
                     let flush_ops: Arc<dyn FbFlushOps> = try_arc(ModFbFlush {
@@ -775,16 +858,29 @@ impl ModDrmHandle {
                         Self::detach_dev(&dev, 0, None);
                     })?;
                     match attach_scanout(&fb_info, region, Some(flush_ops)) {
-                        Ok(Some(tok)) => fbcon_token = tok,
-                        Ok(None) | Err(_) => {
+                        Ok(Some(tok)) => {
                             let mut st = dev.state.lock();
-                            let rid = st.fbcon_res_id;
+                            if st
+                                .call_set_scanout(rid, 0, 0, cfg.width, cfg.height)
+                                .is_ok()
+                            {
+                                st.active_scanout_res = rid;
+                                let _ = st.call_flush_2d(rid, 0, 0, cfg.width, cfg.height);
+                                fbcon_token = tok;
+                            } else {
+                                drop(st);
+                                detach_scanout(tok);
+                                let mut st = dev.state.lock();
+                                st.fbcon_res_id = 0;
+                                st.fbcon_region = None;
+                                st.call_destroy_resource(rid);
+                            }
+                        }
+                        Ok(None) | Err(_) => {
+                            // Never touch hardware scanout when `fbcon` did not attach.
+                            let mut st = dev.state.lock();
                             st.fbcon_res_id = 0;
                             st.fbcon_region = None;
-                            if st.active_scanout_res == rid {
-                                let _ = st.call_set_scanout(0, 0, 0, 0, 0);
-                                st.active_scanout_res = 0;
-                            }
                             st.call_destroy_resource(rid);
                         }
                     }
