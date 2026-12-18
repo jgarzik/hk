@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "hk-ata-abi"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-scsi-abi",
+]
+
+[[package]]
 name = "hk-mod"
 version = "0.3.0"
 
