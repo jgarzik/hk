@@ -529,9 +529,11 @@ impl VirtioDevRef {
         unsafe { Virtqueue::from_info(info) }.ok_or(ENODEV)
     }
 
+    #[inline(never)]
     pub fn del_vqs(&self, vqs: impl IntoIterator<Item = Virtqueue>) -> ModResult<()> {
-        // Stack-buffered so OOM teardown paths never heap-allocate or drop rings.
-        const CHUNK: usize = 64;
+        // Small stack chunk (256 B) so OOM teardown paths never heap-allocate
+        // or bloat caller probe/drop frames.
+        const CHUNK: usize = 8;
         let mut buf = [core::mem::MaybeUninit::<HkVqMem>::uninit(); CHUNK];
         let mut n = 0usize;
         let mut first_err: i32 = 0;

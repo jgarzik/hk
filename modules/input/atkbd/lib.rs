@@ -52,15 +52,20 @@ const ATKBD_UNXLATE_TABLE: [u8; 128] = [
 ];
 
 /// Build the 512-entry translated Set-2 keycode table (matching Linux `atkbd_set_keycode_table`).
-pub fn build_translated_keymap() -> [u16; ATKBD_KEYMAP_SIZE] {
+pub const fn build_translated_keymap() -> [u16; ATKBD_KEYMAP_SIZE] {
     let mut map = [0u16; ATKBD_KEYMAP_SIZE];
-    for i in 0..128usize {
-        let sc = usize::from(ATKBD_UNXLATE_TABLE[i]);
+    let mut i = 0usize;
+    while i < 128 {
+        let sc = ATKBD_UNXLATE_TABLE[i] as usize;
         map[i] = ATKBD_SET2_KEYCODE[sc];
         map[i | 0x80] = ATKBD_SET2_KEYCODE[sc | 0x80];
+        i += 1;
     }
     map
 }
+
+/// Static translated Set-2 keycode table (zero stack & zero heap during `atkbd_init`).
+static TRANSLATED_KEYMAP: [u16; ATKBD_KEYMAP_SIZE] = build_translated_keymap();
 
 /// Decoded translated Set-1 scancode event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +143,7 @@ mod ko {
     use hk_mod::work::Work;
     use hk_mod::{printkln, try_arc, try_box};
 
-    use super::{ATKBD_KEYMAP_SIZE, ScancodeDecoder, build_translated_keymap};
+    use super::{ATKBD_KEYMAP_SIZE, ScancodeDecoder, TRANSLATED_KEYMAP};
 
     const I8042_DATA: u16 = 0x60;
     const I8042_STATUS: u16 = 0x64;
@@ -314,7 +319,7 @@ mod ko {
             return Err(ENODEV);
         }
 
-        let keymap = try_box(build_translated_keymap())?;
+        let keymap = &TRANSLATED_KEYMAP;
         let id = HkInputId {
             bustype: BUS_I8042,
             vendor: 0x0001,

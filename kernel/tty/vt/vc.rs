@@ -952,7 +952,7 @@ impl Vc {
             state.rows = rows;
             state.resize(init_cols, init_rows)?;
         }
-        crate::util::kalloc::try_arc(Self {
+        crate::util::kalloc::try_arc_with(|| Self {
             num,
             draw: IrqSpinlock::new(state),
             kd_mode: AtomicU8::new(KD_TEXT),

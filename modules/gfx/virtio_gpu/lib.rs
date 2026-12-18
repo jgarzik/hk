@@ -215,10 +215,10 @@ mod driver {
     };
 
     use super::{
-        VirtioGpuCtrlHdr, VirtioGpuMemEntry, VirtioGpuRect, VirtioGpuResourceAttachBacking,
-        VirtioGpuResourceCreate2d, VirtioGpuResourceFlush, VirtioGpuResourceUnref,
-        VirtioGpuRespDisplayInfo, VirtioGpuSetScanout, VirtioGpuTransferToHost2d, cmd,
-        map_gpu_format, pick_primary_mode,
+        MAX_SCANOUTS, VirtioGpuCtrlHdr, VirtioGpuMemEntry, VirtioGpuRect,
+        VirtioGpuResourceAttachBacking, VirtioGpuResourceCreate2d, VirtioGpuResourceFlush,
+        VirtioGpuResourceUnref, VirtioGpuRespDisplayInfo, VirtioGpuSetScanout,
+        VirtioGpuTransferToHost2d, cmd, map_gpu_format,
     };
 
     const CONTROLQ: u16 = 0;
@@ -382,9 +382,22 @@ mod driver {
             if rtype != cmd::RESP_OK_DISPLAY_INFO {
                 return Err(EIO);
             }
-            // SAFETY: `resp_buf` holds `VirtioGpuRespDisplayInfo` (408 <= 4096 bytes).
-            let info = unsafe { read_volatile(resp_cpu.cast::<VirtioGpuRespDisplayInfo>()) };
-            Ok(pick_primary_mode(&info, num_scanouts))
+            // Read scanout modes directly from DMA `resp_buf` without copying
+            // the 408-byte `VirtioGpuRespDisplayInfo` onto the kernel stack.
+            let resp_ptr = resp_cpu.cast::<VirtioGpuRespDisplayInfo>();
+            let limit = (num_scanouts as usize).min(MAX_SCANOUTS);
+            for idx in 0..limit {
+                // SAFETY: `resp_buf` holds `VirtioGpuRespDisplayInfo` (408 <= 4096 B)
+                // and `idx < MAX_SCANOUTS`.
+                let pm = unsafe { read_volatile(core::ptr::addr_of!((*resp_ptr).pmodes[idx])) };
+                let enabled = u32::from_le(pm.enabled);
+                let w = u32::from_le(pm.r.width);
+                let h = u32::from_le(pm.r.height);
+                if enabled != 0 && w > 0 && h > 0 {
+                    return Ok((idx as u32, w, h));
+                }
+            }
+            Ok((0, 1024, 768))
         }
 
         fn attach_backing(

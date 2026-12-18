@@ -2328,7 +2328,7 @@ pub fn increment_maj_flt() {
 /// Used by kill(-1, sig) to signal all processes.
 pub fn get_all_pids() -> alloc::vec::Vec<Pid> {
     let mut pids = GlobalTaskTable::collect_tasks(|_, t| Some(t.task.pid));
-    pids.sort();
+    pids.sort_unstable();
     pids.dedup();
     pids
 }

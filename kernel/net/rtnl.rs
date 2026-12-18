@@ -282,8 +282,11 @@ fn now_ms() -> u64 {
 /// loopback its namespace's.
 pub fn netns_exit(net: &Arc<crate::net::NetNamespace>) {
     let mut devs = net.devices();
-    // Registration order puts lo first; it goes last
-    devs.sort_by_key(|d| d.is_loopback());
+    // Registration order puts lo first; move it last without a 4 KiB stable sort.
+    if let Some(pos) = devs.iter().position(|d| d.is_loopback()) {
+        let lo = devs.remove(pos);
+        devs.push(lo);
+    }
     let init_net = &crate::net::INIT_NET_NS;
     let r = lock();
     for dev in devs {

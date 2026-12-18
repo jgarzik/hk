@@ -619,6 +619,22 @@ mod imp {
         if !atomic_first(k | 1) {
             return;
         }
+        might_alloc_report(c, size, align, irqsafe, spin, rcu, irqoff, pc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn might_alloc_report(
+        c: &Cpu,
+        size: usize,
+        align: usize,
+        irqsafe: Option<Loc>,
+        spin: Option<HeldLock>,
+        rcu: Option<Loc>,
+        irqoff: Option<Loc>,
+        pc: u32,
+    ) {
         c.busy.set(true);
         NATOMIC.fetch_add(1, Ordering::Relaxed);
         crate::printkln!(

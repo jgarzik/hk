@@ -1046,7 +1046,9 @@ pub(crate) mod runtime {
     #[inline(never)]
     fn probe_report_luns(transport: &HostTransport, target: u8) -> Option<Vec<u64>> {
         const BUF_LEN: usize = 8 + 64 * 8;
-        let mut buf = try_box([0u8; BUF_LEN]).ok()?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(BUF_LEN).ok()?;
+        buf.resize(BUF_LEN, 0u8);
         for attempt in 0..3 {
             let cmd = HkScsiCmd::read(
                 Cdb::report_luns(BUF_LEN as u32),

@@ -243,16 +243,18 @@ impl InodeLocks {
         self.locks.len() != n
     }
 
-    /// Coalesce adjacent locks of same type from same owner, in place
-    /// (an unstable sort allocates nothing)
+    /// Coalesce adjacent locks of same type from same owner, in place.
+    /// Insertion sort avoids Rust's `small_sort_general::<PosixLock>` (~2 KiB
+    /// stack scratch buffer) on the VFS `fcntl(F_SETLK)` path.
     fn coalesce_locks(&mut self, _pid: u64) {
-        // Sort by (owner, type, start)
-        self.locks.sort_unstable_by(|a, b| {
-            a.owner
-                .cmp(&b.owner)
-                .then_with(|| (a.lock_type as u8).cmp(&(b.lock_type as u8)))
-                .then_with(|| a.start.cmp(&b.start))
-        });
+        let key = |l: &PosixLock| (l.owner, l.lock_type as u8, l.start);
+        for i in 1..self.locks.len() {
+            let mut j = i;
+            while j > 0 && key(&self.locks[j - 1]) > key(&self.locks[j]) {
+                self.locks.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         // Merge adjacent/overlapping locks into the earlier one
         self.locks.dedup_by(|lock, last| {
             let merge = last.owner == lock.owner

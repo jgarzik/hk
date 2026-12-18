@@ -540,8 +540,8 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
     if first > last {
         return false;
     }
-    let mut resized: [(usize, u16, u16); MAX_NR_CONSOLES] = [(0, 0, 0); MAX_NR_CONSOLES];
-    let mut resized_n = 0usize;
+    let mut resized: alloc::vec::Vec<(usize, u16, u16)> = alloc::vec::Vec::new();
+    let _ = resized.try_reserve_exact(last - first + 1);
 
     {
         let mut g = CONSOLE_SEM.lock();
@@ -588,15 +588,14 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
             };
             drop(old_bufs);
             drop(old_unimap);
-            if resized_n < MAX_NR_CONSOLES {
-                resized[resized_n] = (vc_idx, final_cols, final_rows);
-                resized_n += 1;
+            if resized.len() < resized.capacity() {
+                resized.push((vc_idx, final_cols, final_rows));
             }
         }
     }
 
     // Notify bound ttys after releasing `CONSOLE_SEM` (respects lock order).
-    for &(vc_idx, cols, rows) in &resized[..resized_n] {
+    for &(vc_idx, cols, rows) in &resized {
         if let Some(tty) = vt_tty_ptr(vc_idx) {
             tty.do_resize(Winsize {
                 ws_row: rows,

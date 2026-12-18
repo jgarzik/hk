@@ -60,7 +60,7 @@ fn with_visible(v: &MntView, show: impl FnOnce(&Vis<'_>) -> Vec<u8>) -> Vec<u8> 
         return Vec::new();
     };
     let mut all: Vec<MountRef> = walk(&top, &*g).collect();
-    all.sort_by_key(|m| m.mnt_id_unique);
+    all.sort_unstable_by_key(|m| m.mnt_id_unique);
     let vis: Vec<(MountRef, Vec<u8>)> = all
         .into_iter()
         .filter_map(|m| {

@@ -27,7 +27,7 @@ use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 use crate::task::{CAP_KILL, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, CAP_SYS_TTY_CONFIG, capable};
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user, strncpy_from_user};
 use crate::util::error::KernelError;
-use crate::util::kalloc::{arc_nofail, try_arc, try_box};
+use crate::util::kalloc::{arc_nofail, try_arc, try_box_array};
 
 use super::consolemap::{conv_8bit_to_uni, conv_uni_to_8bit};
 use super::keymap::{
@@ -1423,7 +1423,7 @@ pub fn vt_do_kdsk_ioctl(
     }
 
     // Pre-allocate a candidate keymap outside `KBD.lock()`.
-    let mut spare: Option<Box<[u16; NR_KEYS]>> = Some(try_box([u_xor(K_HOLE); NR_KEYS])?);
+    let mut spare: Option<Box<[u16; NR_KEYS]>> = Some(try_box_array(|| u_xor(K_HOLE))?);
     let can_resource = capable(CAP_SYS_RESOURCE);
     let can_admin = capable(CAP_SYS_ADMIN);
 
@@ -1518,7 +1518,7 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
     let arr_ptr = arg.wrapping_add(4);
     if !is_set {
         if is_uc {
-            let mut tmp = try_box([KbDiacrUc::default(); MAX_DIACR])?;
+            let mut tmp = try_box_array::<_, MAX_DIACR>(KbDiacrUc::default)?;
             let cnt = {
                 let st = KBD.lock();
                 let n = st.keymaps.accent_cnt.min(MAX_DIACR);
@@ -1538,7 +1538,7 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
             }
             return Ok(());
         }
-        let mut tmp = try_box([KbDiacr::default(); MAX_DIACR])?;
+        let mut tmp = try_box_array::<_, MAX_DIACR>(KbDiacr::default)?;
         let cnt = {
             let st = KBD.lock();
             let n = st.keymaps.accent_cnt.min(MAX_DIACR);
@@ -1573,7 +1573,7 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
     let ct_usize = ct as usize;
 
     if is_uc {
-        let mut tmp = try_box([KbDiacrUc::default(); MAX_DIACR])?;
+        let mut tmp = try_box_array::<_, MAX_DIACR>(KbDiacrUc::default)?;
         if ct_usize > 0 {
             let byte_len = ct_usize * core::mem::size_of::<KbDiacrUc>();
             // SAFETY: `KbDiacrUc` is `#[repr(C)]` POD with no padding and `ct_usize < MAX_DIACR`.
@@ -1589,7 +1589,7 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
         return Ok(());
     }
 
-    let mut tmp = try_box([KbDiacr::default(); MAX_DIACR])?;
+    let mut tmp = try_box_array::<_, MAX_DIACR>(KbDiacr::default)?;
     if ct_usize > 0 {
         let byte_len = ct_usize * core::mem::size_of::<KbDiacr>();
         // SAFETY: `KbDiacr` is `#[repr(C)]` POD with no padding and `ct_usize < MAX_DIACR`.
