@@ -242,9 +242,17 @@ mod ko {
         }
     }
 
+    /// Generic AHCI controller state owned via `Arc<AhciController>`.
+    ///
+    /// # Invariants
+    /// - **Drop order**: `ports` MUST be declared before `io` so every
+    ///   `AhciPort::drop` halts `PxCMD.ST` / `PxCMD.FRE` via `port.io` while
+    ///   `io: IoRemap` is still mapped (Rust drops struct fields in declaration
+    ///   order).
     struct AhciController {
         name: String,
         parent: Option<DeviceRef>,
+        ports: Vec<Option<AhciPort>>,
         io: IoRemap,
         cap: u32,
         port_map: u32,
@@ -252,7 +260,6 @@ mod ko {
         nr_slots: usize,
         dma_mask: u64,
         hflags: u32,
-        ports: Vec<Option<AhciPort>>,
         quiesced: AtomicBool,
         ata_host: AtomicPtr<HkAtaHost>,
     }
