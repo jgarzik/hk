@@ -41,7 +41,7 @@ KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg
 # Packages for the Debian workload and networking checks.
 # sysvinit-core provides PID 1; minbase brings apt, bash, coreutils, dpkg,
 # login, util-linux (agetty, su).
-PACKAGES="sysvinit-core,iproute2,ifupdown,isc-dhcp-client,procps,strace,iputils-ping,ethtool"
+PACKAGES="sysvinit-core,kmod,iproute2,ifupdown,isc-dhcp-client,procps,strace,iputils-ping,ethtool"
 
 for tool in mmdebstrap newuidmap python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then

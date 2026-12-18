@@ -2,8 +2,8 @@
 //!
 //! A bio-based block driver (major 1, `ram0..ramN`) backed by sparsely
 //! allocated 4 KiB physical frames stored in a `BTreeMap<u64, u64>` under a
-//! leaf spinlock (`SpinMutex`). Reads of absent pages return zeros; new frames
-//! are allocated and zeroed outside the spinlock.
+//! leaf sleeping mutex (`SleepMutex`). Reads of absent pages return zeros; new
+//! frames are allocated and zeroed outside the mutex.
 //!
 //! Module parameters (matching Linux `brd`):
 //! - `rd_nr`: number of RAM disks to create (default 1, max 16)
@@ -26,7 +26,7 @@ use hk_mod::err::{EINVAL, ENOMEM, ModResult};
 use hk_mod::gendisk::{
     BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, major, register_blkdev, unregister_blkdev,
 };
-use hk_mod::sync::{ModuleOwner, SpinLock};
+use hk_mod::sync::{ModuleOwner, SleepMutex};
 use hk_mod::{modparam_u32, printkln, try_box};
 
 const PAGE: u64 = FRAME_SIZE as u64;
@@ -36,14 +36,14 @@ const DEFAULT_RD_SIZE_KB: u32 = 8192;
 
 /// Backing state for one RAM disk (`ram<minor>`).
 struct BrdDevice {
-    /// Page index -> physical frame address (leaf lock, never held across frame alloc).
-    pages: SpinLock<BTreeMap<u64, u64>>,
+    /// Page index -> physical frame address (thread-context sleeping mutex).
+    pages: SleepMutex<BTreeMap<u64, u64>>,
 }
 
 impl BrdDevice {
     fn try_new() -> ModResult<Self> {
         Ok(Self {
-            pages: SpinLock::try_new(BTreeMap::new(), 0)?,
+            pages: SleepMutex::try_new(BTreeMap::new(), 0)?,
         })
     }
 
@@ -131,11 +131,8 @@ impl BrdDevice {
 
 impl Drop for BrdDevice {
     fn drop(&mut self) {
-        let mut map = self.pages.lock();
-        let frames: Vec<u64> = map.values().copied().collect();
-        map.clear();
-        drop(map);
-        for f in frames {
+        let map = core::mem::take(&mut *self.pages.lock());
+        for (_, f) in map {
             // SAFETY: every frame in `pages` was allocated via `alloc_dma_frame` and
             // is no longer referenced once `BrdDevice` drops.
             unsafe { free_dma_frame(f) };

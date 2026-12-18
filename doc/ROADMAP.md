@@ -150,16 +150,18 @@ Missing intermediate subsystems built in Linux's shape:
   `"arm,primecell"` nodes; `PL011_DRIVER` (`uart-pl011`) and `PL031_DRIVER`
   (`rtc-pl031`) moved onto `AMBA_BUS`; `/sys/class/rtc/rtcN` and `/dev/rtcN`
   (`RTC_RD_TIME` / `RTC_SET_TIME`) wired to PL031 (arm64) and `rtc_cmos` (x86).
-- **Modular kernel/driver boundary (unconditional `.ko` SCSI & USB stacks)**:
+- **Modular kernel/driver boundary (unconditional `.ko` driver stacks)**:
   core kernel isolated in `kernel/` with versioned `#[repr(C)]` kernel/driver
-  C-ABI (`kernel/module/drv_abi.rs`, `kernel/module/drv_exports.rs`) and
-  `no_std` driver SDK (`modules/hk_mod/`), dynamic bus/class/driver/tracepoint
-  unregistration (`ProbeGate`), open-fd / open-bdev / open-tty `ModuleOwner`
-  refcounting (`-EAGAIN` on busy `rmmod`), and all 7 SCSI/USB modules
-  (`scsi_mod`, `sd_mod`, `sg`, `usbcore`, `xhci_hcd`, `usb_storage`,
-  `ftdi_sio`) built unconditionally under `modules/{scsi,usb}/` and
-  autoloaded via standard `MODALIAS` + `depmod` + `/sbin/modprobe` (verified
-  end-to-end with `MODULE_USB_SCSI_LIFECYCLE` unload/reload + refcount tests).
+  C-ABI (`kernel/module/drv_abi.rs`, `drv_exports.rs`, `drv_extra_exports.rs`)
+  and `no_std` driver SDK (`modules/hk_mod/`), dynamic bus/class/driver/
+  tracepoint unregistration (`ProbeGate`), open-fd/bdev/tty `ModuleOwner`
+  refcounting (`-EAGAIN` on busy `rmmod`), module parameters, blk-mq, and
+  opaque `HkSkb` netdev/NAPI ABI. All block (`brd`, `virtio_blk`), network
+  (`e1000`, `virtio_net`), virtio (`virtio`, `virtio_pci`), SCSI (`scsi_mod`,
+  `sd_mod`, `sg`), USB (`usbcore`, `xhci_hcd`, `usb_storage`, `ftdi_sio`),
+  and on-disk filesystem (`vfat`, `jbd2`, `ext4`) drivers build
+  unconditionally under `modules/` and autoload via standard `MODALIAS` +
+  `depmod` + `/sbin/modprobe`.
 - x86 `ttyS0` below the ACPI `PNP0501` device waits for ACPI namespace
   enumeration (Phase D). Verified with differential boot tests (`SYSFS_BUS_SCSI`,
   `SCSI_SG_IO`, `USB_TOPOLOGY`, `USBFS_DEVIO`, `SYSFS_BUS_AMBA`, `RTC_CLASS`,
@@ -212,24 +214,16 @@ and SAT on the SCSI midlayer; UEFI boot; RTL8168g.
 - aarch64 DT information in its own type, not AcpiInfo; remaining
   "(stub for now)" banners.
 
-## 11. K — module loader and .ko driver split
+## 11. K — remaining `.ko` driver ABI & graphics split
 
-Enforce the micro-macrokernel boundary (`DESIGN.md`):
+Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
 
-- Versioned kernel/driver ABI (`#[repr(C)]` handles and ops tables; no
-  unstable Rust ABI across the boundary) covering PCI/platform registration,
-  MMIO, DMA, IRQs, and subsystem attachment (`net`, `block`, `usb`, `tty`,
-  `gfx`).
-- In-kernel `.ko` loader fronting `init_module`, `finit_module`, and
-  `delete_module`, with `/proc/modules`, `CAP_SYS_MODULE`,
-  `modules_disabled`, W^X section mapping, relocation validation, and safe
-  unload (IRQ quiescence + DMA fencing).
-- Separate top-level driver subtree building exclusively to `.ko` modules
-  (no compile-time option to build into `hk-kernel`), packaged into the
-  initramfs and `/lib/modules`.
-- Move existing hardware drivers out of `kernel/hw/` into `modules/`,
-  leaving only arch support, core subsystems, generic class cores, and
-  essential virtual filesystems in the kernel image.
+- Extend the `#[repr(C)]` driver ABI for future driver classes (graphics/DRM,
+  input/evdev, AHCI/libata, NVMe, firmware loading).
+- Move `SimpleDRM` / `virtio-gpu` and future real-hardware drivers into
+  `modules/` as they are implemented, leaving only arch support, core
+  subsystems, generic class cores, early consoles, and essential virtual
+  filesystems in `kernel/`.
 
 ## 12–14. M5, S1, S2
 

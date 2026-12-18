@@ -45,9 +45,10 @@ resident kernel from loadable hardware drivers:
 |          Separate Module Tree (modules/, Unconditionally .ko)        |
 |            No compile-time option to build into the kernel           |
 |                                                                      |
-|  SCSI (scsi_mod, sd_mod, sg)   | USB (usbcore, xhci_hcd, storage,    |
-|  Filesystems (vfat, jbd2, ext4)|      ftdi_sio)                      |
-|  Future: NICs, virtio-blk, AHCI, NVMe, graphics, input               |
+|  Block (brd, virtio_blk)        | Net (e1000, virtio_net)            |
+|  Virtio (virtio, virtio_pci)    | SCSI (scsi_mod, sd_mod, sg)        |
+|  USB (usbcore, xhci_hcd,        | Filesystems (vfat, jbd2, ext4)     |
+|       usb_storage, ftdi_sio)    | Future: AHCI, NVMe, graphics, hid  |
 +----------------------------------------------------------------------+
 ```
 
@@ -122,21 +123,25 @@ This hard split serves three purposes:
 ### Enforcing the boundary in tree
 
 The versioned `#[repr(C)]` kernel/driver ABI (`kernel/module/drv_abi.rs`,
-`kernel/module/drv_exports.rs`) and `no_std` driver SDK (`modules/hk_mod/`)
-separate `kernel/` and `modules/` into independent Cargo workspaces with zero
-crate dependency from `modules/` on `hk-kernel`. The entire SCSI and USB
-stacks (`scsi_mod`, `sd_mod`, `sg`, `usbcore`, `xhci_hcd`, `usb_storage`,
-`ftdi_sio`) plus `vfat`, `jbd2`, and `ext4` build and ship unconditionally as
-`.ko` modules under `modules/`. Remaining drivers in `kernel/hw/` adhere to
-the same boundary:
+`kernel/module/drv_exports.rs`, `kernel/module/drv_extra_exports.rs`) and
+`no_std` driver SDK (`modules/hk_mod/`) separate `kernel/` and `modules/`
+into independent Cargo workspaces with zero crate dependency from `modules/`
+on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
+`virtio_blk`), network (`e1000`, `virtio_net`), virtio (`virtio`,
+`virtio_pci`), SCSI (`scsi_mod`, `sd_mod`, `sg`), USB (`usbcore`,
+`xhci_hcd`, `usb_storage`, `ftdi_sio`), and filesystems (`vfat`, `jbd2`,
+`ext4`)—build and ship unconditionally as `.ko` modules under `modules/`.
+`kernel/hw/` retains only bus cores, DMA/MMIO primitives, ACPI, RTC, early
+serial, and early GOP console support:
 
-- Hardware-touching code stays in `kernel/hw/` or `kernel/arch/`; generic
-  protocol and policy layers stay out of `kernel/hw/`.
+- Hardware-touching bus cores and early boot consoles stay in `kernel/hw/`
+  or `kernel/arch/`; generic protocol and policy layers stay out of
+  `kernel/hw/`.
 - Drivers register through generic subsystem interfaces (`kernel/base/`,
-  `kernel/block/`, `kernel/net/`, `kernel/tty/`) rather than hardcoding
-  cross-subsystem hooks.
-- Avoid introducing compile-time coupling between `kernel/hw/` and core
-  internals that would block moving drivers across the dynamic `.ko` ABI.
+  `kernel/block/`, `kernel/net/`, `kernel/tty/`) via the versioned C-ABI
+  rather than hardcoding cross-subsystem hooks.
+- Never add new hardware drivers into `kernel/hw/`; place them under
+  `modules/` behind the dynamic `.ko` ABI.
 
 ## Minimal conditional compilation
 
