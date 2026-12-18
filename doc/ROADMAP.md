@@ -136,7 +136,7 @@ Missing intermediate subsystems built in Linux's shape:
   `REQUEST SENSE`.
 - **T2 USB dual root hubs, `"hub"` driver, and `usbfs`**: xHCI `CAP_PROTOCOL`
   parsing into separate USB 2.0 (`usb1`, `1d6b:0002`) and USB 3.0 (`usb2`,
-  `1d6b:0003`) root hubs; `"hub"` driver (`modules/drivers/usb/core/hub.rs`)
+  `1d6b:0003`) root hubs; `"hub"` driver (`modules/usb/core/hub.rs`)
   for root and external hubs with port devices (`<hub>-portN`), `maxchild`,
   xHCI route strings / TT hub slot & port (`SlotTopology`), `B-P.P` topology
   naming, and `usb_hub_wq` hotplug; full `usbfs` (`/dev/bus/usb/BBB/DDD`, char
@@ -157,7 +157,7 @@ Missing intermediate subsystems built in Linux's shape:
   unregistration (`ProbeGate`), open-fd / open-bdev / open-tty `ModuleOwner`
   refcounting (`-EAGAIN` on busy `rmmod`), and all 7 SCSI/USB modules
   (`scsi_mod`, `sd_mod`, `sg`, `usbcore`, `xhci_hcd`, `usb_storage`,
-  `ftdi_sio`) built unconditionally under `modules/drivers/{scsi,usb}/` and
+  `ftdi_sio`) built unconditionally under `modules/{scsi,usb}/` and
   autoloaded via standard `MODALIAS` + `depmod` + `/sbin/modprobe` (verified
   end-to-end with `MODULE_USB_SCSI_LIFECYCLE` unload/reload + refcount tests).
 - x86 `ttyS0` below the ACPI `PNP0501` device waits for ACPI namespace

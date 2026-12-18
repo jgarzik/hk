@@ -9,7 +9,7 @@ description = "Shared #[repr(C)] SCSI midlayer C-ABI types and constants for hk 
 path = "lib.rs"
 
 [dependencies]
-hk-mod = { path = "../../../hk_mod" }
+hk-mod = { path = "../../hk_mod" }
 
 [lints]
 workspace = true

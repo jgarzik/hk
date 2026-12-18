@@ -1,17 +1,17 @@
 [package]
-name = "hk-mod-usbcore"
+name = "hk-mod-scsi-mod"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Loadable USB core module (usbcore.ko: bus, hub, URBs, usbfs)"
+description = "Loadable SCSI midlayer module (scsi_mod.ko)"
 
 [lib]
 path = "lib.rs"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-hk-mod = { path = "../../../hk_mod" }
-hk-usb-abi = { path = "../usb_abi" }
+hk-mod = { path = "../../hk_mod" }
+hk-scsi-abi = { path = "../scsi_abi" }
 
 [lints]
 workspace = true

@@ -10,7 +10,7 @@ path = "lib.rs"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-hk-mod = { path = "../../../hk_mod" }
+hk-mod = { path = "../../hk_mod" }
 hk-scsi-abi = { path = "../scsi_abi" }
 
 [lints]

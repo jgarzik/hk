@@ -10,7 +10,7 @@ path = "lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-hk-mod = { path = "../../../hk_mod" }
+hk-mod = { path = "../../hk_mod" }
 
 [lints]
 workspace = true

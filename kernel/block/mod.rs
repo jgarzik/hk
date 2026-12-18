@@ -2,7 +2,7 @@
 //!
 //! Block layer (bios, blk-mq-lite, disks, partitions) and in-kernel ramdisk.
 //! SCSI (`scsi_mod`, `sd_mod`, `sg`) lives exclusively in loadable `.ko`
-//! modules under `modules/drivers/scsi/`.
+//! modules under `modules/scsi/`.
 
 pub mod blk_mq;
 pub mod blkdev;

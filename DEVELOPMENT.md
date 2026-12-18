@@ -303,8 +303,8 @@ hk/
 ├── modules/             # Unconditional loadable .ko workspace
 │   ├── Cargo.toml       # .cargo/config.toml -> ../target/modules-build
 │   ├── hk_mod/          # no_std driver/fs SDK against kernel C-ABI
-│   ├── drivers/         # scsi/ (scsi_mod, sd_mod, sg) and usb/ (usbcore,
-│   │                    #   xhci_hcd, usb_storage, ftdi_sio)
+│   ├── scsi/            # scsi_mod, sd_mod, sg
+│   ├── usb/             # usbcore, xhci_hcd, usb_storage, ftdi_sio
 │   ├── fs/              # vfat, jbd2, ext4
 │   └── test/            # hk_modtest, hk_modtest_dep
 ├── user/                # Userspace test binaries (.cargo -> ../target/user)
