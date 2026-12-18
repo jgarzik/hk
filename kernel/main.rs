@@ -406,15 +406,13 @@ pub(crate) fn kmain() -> ! {
     init_flush_fput();
 
     // ========================================================================
-    // Phase 6b: Graphics Console Initialization
+    // Phase 6b: Framebuffer Console Takeover (`fbcon`)
     // ========================================================================
-    // Initialize graphics console if framebuffer was discovered
-    // This happens after VFS init so we can create /dev/dri if needed later
-    // SAFETY: once, at boot, after ioremap is up (its contract)
+    // Take over virtual consoles (`tty1..tty63`) from `vgacon`/`dummycon`
+    // when a firmware linear framebuffer (UEFI GOP / Multiboot2 / DTB) exists.
+    // SAFETY: once, at boot, after ioremap is up and boot framebuffer is reserved.
     unsafe {
-        if hw::gfx::console::init_graphics_console() {
-            hw::gfx::console::register_graphics_console();
-        }
+        gfx::fbcon::init_fbcon();
     }
 
     // ========================================================================

@@ -709,20 +709,37 @@ impl VcState {
         }
     }
 
-    /// Resize the screen buffer to `(new_cols, new_rows)`, preserving visible text
-    /// from the bottom-most occupied rows (matching Linux `vc_do_resize`).
-    pub fn resize(&mut self, new_cols: usize, new_rows: usize) -> Result<(), KernelError> {
+    /// Pre-allocate `(screen, uni)` buffers for `resize_with_buffers` outside `Vc.draw`.
+    pub fn alloc_buffers(
+        new_cols: usize,
+        new_rows: usize,
+    ) -> Result<(Vec<u16>, Vec<u32>), KernelError> {
         if new_cols == 0 || new_rows == 0 || new_cols > MAX_COLS || new_rows > MAX_ROWS {
             return Err(KernelError::InvalidArgument);
-        }
-        if new_cols == self.cols && new_rows == self.rows {
-            return Ok(());
         }
         let new_cells = new_cols
             .checked_mul(new_rows)
             .ok_or(KernelError::OutOfMemory)?;
-        let mut new_screen = try_vec(new_cells, self.erase_char)?;
-        let mut new_uni = try_vec(new_cells, u32::from(b' '))?;
+        let new_screen = try_vec(new_cells, 0x0720u16)?;
+        let new_uni = try_vec(new_cells, u32::from(b' '))?;
+        Ok((new_screen, new_uni))
+    }
+
+    /// Resize the screen buffer to `(new_cols, new_rows)` using pre-allocated
+    /// buffers (zero allocation under `Vc.draw`), returning the old buffers so
+    /// the caller can drop them after releasing `Vc.draw`.
+    pub fn resize_with_buffers(
+        &mut self,
+        new_cols: usize,
+        new_rows: usize,
+        mut new_screen: Vec<u16>,
+        mut new_uni: Vec<u32>,
+    ) -> (Vec<u16>, Vec<u32>) {
+        if new_cols == self.cols && new_rows == self.rows {
+            return (new_screen, new_uni);
+        }
+        new_screen.fill(self.erase_char);
+        new_uni.fill(u32::from(b' '));
 
         // If shrinking vertically and cursor would fall below new_rows, shift top down.
         let first_src_row = if self.y >= new_rows {
@@ -739,16 +756,31 @@ impl VcState {
             new_uni[dst..dst + copy_cols].copy_from_slice(&self.uni[src..src + copy_cols]);
         }
 
+        let old_screen = core::mem::replace(&mut self.screen, new_screen);
+        let old_uni = core::mem::replace(&mut self.uni, new_uni);
         self.cols = new_cols;
         self.rows = new_rows;
-        self.screen = new_screen;
-        self.uni = new_uni;
         self.top = 0;
         self.bottom = new_rows;
         self.y = self.y.saturating_sub(first_src_row).min(new_rows - 1);
         self.x = self.x.min(new_cols - 1);
         self.need_wrap = false;
         self.mark_dirty_all();
+        (old_screen, old_uni)
+    }
+
+    /// Resize the screen buffer to `(new_cols, new_rows)`, preserving visible text
+    /// from the bottom-most occupied rows (matching Linux `vc_do_resize`).
+    /// Must only be called when `Vc.draw` is NOT held (e.g. `Vc::try_new` or tests).
+    pub fn resize(&mut self, new_cols: usize, new_rows: usize) -> Result<(), KernelError> {
+        if new_cols == 0 || new_rows == 0 || new_cols > MAX_COLS || new_rows > MAX_ROWS {
+            return Err(KernelError::InvalidArgument);
+        }
+        if new_cols == self.cols && new_rows == self.rows {
+            return Ok(());
+        }
+        let (new_screen, new_uni) = Self::alloc_buffers(new_cols, new_rows)?;
+        let _ = self.resize_with_buffers(new_cols, new_rows, new_screen, new_uni);
         Ok(())
     }
 }
@@ -776,9 +808,10 @@ unsafe impl Sync for Vc {}
 impl Vc {
     /// Allocate a new VC with renderer `sw`.
     pub fn try_new(num: usize, sw: &'static dyn Consw) -> Result<Arc<Self>, KernelError> {
-        let mut state = VcState::try_default()?;
+        let (cols, rows) = sw.default_size();
+        let mut state = VcState::try_new(cols, rows)?;
         sw.con_init(&mut state, true);
-        if state.cols != DUMMY_COLS || state.rows != DUMMY_ROWS {
+        if state.cols != cols || state.rows != rows {
             state.resize(state.cols, state.rows)?;
         }
         crate::util::kalloc::try_arc(Self {

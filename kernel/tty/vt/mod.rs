@@ -341,18 +341,26 @@ impl TtyDriver for VtTtyDriver {
         let cols = usize::from(ws.ws_col);
         let rows = usize::from(ws.ws_row);
         if cols > 0 && rows > 0 {
-            let g = CONSOLE_SEM.lock();
-            if let Some(vc) = VC_TABLE.lock()[self.vc_idx].clone() {
-                // SAFETY: `CONSOLE_SEM` is held.
-                let sw = unsafe { vc.ctl() }.sw;
-                let mut st = vc.draw.lock();
-                st.resize(cols, rows)?;
-                let _ = sw.con_resize(&mut st, cols, rows);
-                if self.vc_idx == FG_CONSOLE.load(Ordering::Acquire) {
-                    st.flush_to(sw);
-                }
-            }
-            drop(g);
+            let bufs = vc::VcState::alloc_buffers(cols, rows)?;
+            let old = {
+                let g = CONSOLE_SEM.lock();
+                let dropped = if let Some(vc) = VC_TABLE.lock()[self.vc_idx].clone() {
+                    // SAFETY: `CONSOLE_SEM` is held.
+                    let sw = unsafe { vc.ctl() }.sw;
+                    let mut st = vc.draw.lock();
+                    let old_b = st.resize_with_buffers(cols, rows, bufs.0, bufs.1);
+                    let _ = sw.con_resize(&mut st, cols, rows);
+                    if self.vc_idx == FG_CONSOLE.load(Ordering::Acquire) {
+                        st.flush_to(sw);
+                    }
+                    old_b
+                } else {
+                    bufs
+                };
+                drop(g);
+                dropped
+            };
+            drop(old);
         }
         tty.do_resize(ws);
         Ok(())
@@ -470,18 +478,125 @@ impl CharDevice for VtCharDevice {
     }
 }
 
-/// Initialize the VT subsystem and register the `vt` kernel console (Linux `con_init`).
+/// Take over virtual consoles `first..=last` with renderer `sw` (Linux
+/// `do_take_over_console` / `do_bind_con_driver`).
 ///
-/// Called post-heap before `init_tty_chardevs()`. Allocates VC 1 (`tty1`) on
-/// `dummycon` (P3 attaches `vgacon`/`fbcon`) and registers `VT_CONSOLE` per
-/// `console=tty0`/`console=ttyN` command-line rules.
-pub fn con_init() {
-    let _ = DUMMY_CON.con_startup();
+/// Resizes already-allocated VCs to `sw.default_size()`, notifies bound ttys
+/// (`SIGWINCH` via `tty.do_resize`), and redraws the foreground console.
+pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -> bool {
+    let last = last.min(MAX_NR_CONSOLES - 1);
+    if first > last {
+        return false;
+    }
+    let mut resized: [(usize, u16, u16); MAX_NR_CONSOLES] = [(0, 0, 0); MAX_NR_CONSOLES];
+    let mut resized_n = 0usize;
+
     {
         let mut g = CONSOLE_SEM.lock();
-        if let Err(e) = vc_allocate_locked(0, &mut g) {
-            crate::printkln!("vt: failed to allocate VC 1: {:?}", e);
-            return;
+        if !sw.con_startup() {
+            return false;
+        }
+        if first == 0 && last == MAX_NR_CONSOLES - 1 {
+            g.conswitchp = sw;
+        }
+        for slot in &mut g.con_driver_map[first..=last] {
+            *slot = sw;
+        }
+        let (new_cols, new_rows) = sw.default_size();
+        let fg = FG_CONSOLE.load(Ordering::Acquire);
+
+        for vc_idx in first..=last {
+            let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
+                continue;
+            };
+            // Pre-allocate resize buffers outside `vc.draw` (under `CONSOLE_SEM` only).
+            let bufs = vc::VcState::alloc_buffers(new_cols, new_rows).ok();
+            let mut old_bufs = None;
+            let (final_cols, final_rows) = {
+                // SAFETY: `CONSOLE_SEM` is held.
+                let ctl = unsafe { vc.ctl_mut() };
+                let old_sw = ctl.sw;
+                ctl.sw = sw;
+                let mut st = vc.draw.lock();
+                old_sw.con_deinit(&mut st);
+                if let Some((ns, nu)) = bufs {
+                    old_bufs = Some(st.resize_with_buffers(new_cols, new_rows, ns, nu));
+                }
+                sw.con_init(&mut st, false);
+                st.mark_dirty_all();
+                if vc_idx == fg {
+                    let _ = sw.con_switch(&st);
+                    st.flush_to(sw);
+                }
+                (st.cols as u16, st.rows as u16)
+            };
+            drop(old_bufs);
+            if resized_n < MAX_NR_CONSOLES {
+                resized[resized_n] = (vc_idx, final_cols, final_rows);
+                resized_n += 1;
+            }
+        }
+    }
+
+    // Notify bound ttys after releasing `CONSOLE_SEM` (respects lock order).
+    for &(vc_idx, cols, rows) in &resized[..resized_n] {
+        if let Some(tty) = vt_tty_ptr(vc_idx) {
+            tty.do_resize(Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            });
+        }
+    }
+    true
+}
+
+/// Force a full redraw of the current foreground VC (e.g. DRM lastclose / `KD_TEXT`).
+pub fn redraw_fg() {
+    let g = CONSOLE_SEM.lock();
+    let fg = FG_CONSOLE.load(Ordering::Acquire);
+    if let Some(vc) = VC_TABLE.lock()[fg].clone() {
+        // SAFETY: `CONSOLE_SEM` is held.
+        let sw = unsafe { vc.ctl() }.sw;
+        let mut st = vc.draw.lock();
+        if !st.kd_graphics {
+            let _ = sw.con_blank(&st, consw::BlankMode::Unblank);
+            st.mark_dirty_all();
+            st.flush_to(sw);
+        }
+    }
+    drop(g);
+}
+
+/// Initialize the VT subsystem and register the `vt` kernel console (Linux `con_init`).
+///
+/// Called post-heap before `init_tty_chardevs()`. Probes the platform startup
+/// renderer (`vgacon` on x86-64 when no linear boot framebuffer is present,
+/// falling back to `dummycon`), allocates VC 1 (`tty1`), and registers
+/// `VT_CONSOLE` per `console=tty0`/`console=ttyN` command-line rules.
+pub fn con_init() {
+    let arch_sw = crate::arch::startup_consw();
+    let sw: &'static dyn Consw = if arch_sw.con_startup() {
+        arch_sw
+    } else {
+        let _ = DUMMY_CON.con_startup();
+        &DUMMY_CON
+    };
+    {
+        let mut g = CONSOLE_SEM.lock();
+        g.conswitchp = sw;
+        g.con_driver_map = [sw; MAX_NR_CONSOLES];
+        match vc_allocate_locked(0, &mut g) {
+            Ok(vc) => {
+                let mut st = vc.draw.lock();
+                let _ = sw.con_switch(&st);
+                st.flush_to(sw);
+            }
+            Err(e) => {
+                crate::printkln!("vt: failed to allocate VC 1: {:?}", e);
+                return;
+            }
         }
     }
     let _ = vt_tty_get_or_alloc(0);

@@ -5648,22 +5648,12 @@ change in between; the pid lookup (under RCU) comes before TASKLIST.
 | Lock | Type | Context | Order |
 |------|------|---------|-------|
 | `CONSOLE_SEM` (`tty/vt/mod.rs`) | IRQ-safe sleeping `ConsoleSem` (`IrqSpinlock<bool>` + `WaitQueue`, Linux `console_sem`) | Thread `lock()`; any context (including IRQ / `printk` under `OUTPUT_LOCK`) `try_lock()` only | Below `Tty.files` / `Tty.buf_lock`; above `Vc.draw`, `VC_TABLE`, `VT_PRINTK_PENDING`, `Tty.ctrl`, `TASKLIST`/signals, allocator, `devtmpfs`. Never taken blocking with a spinlock held; `Drop` drains `VT_PRINTK_PENDING` before releasing |
-| `Vc.draw` (`tty/vt/vc.rs`) | `IrqSpinlock<VcState>` | Under `CONSOLE_SEM`; panic path `try_lock()` only | Under `CONSOLE_SEM`; above `Consw` renderer writes (no locks inside `Consw`); bounded `con_write` chunks (<=512 bytes) |
+| `Vc.draw` (`tty/vt/vc.rs`) | `IrqSpinlock<VcState>` | Under `CONSOLE_SEM`; panic path `try_lock()` only | Under `CONSOLE_SEM`; above `Consw` renderer leaf locks (`FB_CON.state`, `VGA_CON.state`); zero heap allocation under `Vc.draw` (resize pre-allocates buffers outside it); bounded `con_write` chunks (<=512 bytes) |
+| `FB_CON.state` (`gfx/fbcon.rs`), `VGA_CON.state` (`arch/x86_64/vgacon.rs`) | `IrqSpinlock` | `Consw` rendering uses `try_lock()` only; startup/takeover uses `lock()` under `CONSOLE_SEM` | Leaf under `Vc.draw` (also reached via `console_flush_on_panic` with `try_lock`) |
+| `EARLY_VGACON.state` (`arch/x86_64/vgacon.rs`) | `IrqSpinlock` | `CON_BOOT` `earlyprintk=vga` console (`try_lock()` in `write`) | Leaf under `OUTPUT_LOCK` |
 | `VC_TABLE` (`tty/vt/mod.rs`) | `IrqSpinlock<[Option<Arc<Vc>>; 63]>` | Written under `CONSOLE_SEM`; read via `lock()`/`try_lock()` + `Arc::clone` | Leaf |
 | `VT_PRINTK_PENDING` (`tty/vt/console.rs`) | `IrqSpinlock<PendingRing>` | Any context (`printk` when `CONSOLE_SEM` busy); drained by `CONSOLE_SEM` holder | Leaf |
 | `VT_TTYS` (`tty/vt/mod.rs`) | `spin::Mutex<[Option<Arc<Tty>>; 63]>` | Thread only (lazy allocation on first open / `con_init`) | Leaf (`Tty::alloc_dyn` runs unlocked before insertion); lock-free `VT_TTY_PTRS` read in IRQ |
-
-#### Graphics Console Lock
-
-| Lock | Type | Purpose |
-|------|------|---------|
-| `GfxConsole.state` | `IrqSpinlock<GfxConsoleState>` | Framebuffer surface + cursor position |
-
-The graphics console uses a **single lock** protecting both cursor position and
-framebuffer surface, held across a whole console write (any context,
-under `OUTPUT_LOCK`). The write only tries it: held (a printk nested in
-the write, a concurrent oops), the output is dropped (Linux
-vt_console_print's printing_lock trylock under console_lock). A leaf.
 
 #### Lock Ordering
 
@@ -5675,29 +5665,32 @@ PRINTK (IrqSpinlock, ring buffer, brief hold during write)
 CONSOLE_REGISTRY (IrqSpinlock, console dispatch to drivers)
     ↓
 Per-TTY spin locks (termios, ctrl) - independent between TTYs
-    ↓
-GfxConsole.state (IrqSpinlock, try_lock; if graphics console receives output)
 ```
 
 The console writes run after `CONSOLE_REGISTRY` is released, under
 `OUTPUT_LOCK` alone: the USB serial console's `PORT` (IrqSpinlock,
-3.10) is a leaf there.
+3.10) and `VT_CONSOLE` (`CONSOLE_SEM.try_lock()` -> `Vc.draw.try_lock()` ->
+`FB_CON.state`/`VGA_CON.state` `try_lock()`, or `VT_PRINTK_PENDING`) are leaves
+there.
 
 #### Panic-Safe Console Output
 
 During panic, the normal locking path can deadlock if the panicking CPU already
-holds `OUTPUT_LOCK`. The printk subsystem handles this with:
+holds `OUTPUT_LOCK` or `CONSOLE_SEM`. The printk subsystem handles this with:
 
 1. **`OOPS_IN_PROGRESS` flag** - Atomic bool set at panic entry via `set_oops_in_progress()`
 2. **`try_lock()` fallback** - Non-blocking lock attempt in panic mode
-3. **Direct serial output** - If lock unavailable, bypass console subsystem
+3. **Direct serial + VT panic flush** - If `OUTPUT_LOCK` or `CONSOLE_SEM` is unavailable, emit directly to serial (`direct_serial_write`) and unblank/flush directly to the active foreground VT (`vt::console::console_flush_on_panic` using `try_lock` on `VC_TABLE`, `Vc.draw`, and `Consw` with zero heap allocation)
 
 ```rust
 // In PrintkWriter::write_str() during panic:
-if self._guard.is_some() {
-    printk_write_locked(s.as_bytes());  // Normal path with lock
+if let Some(ref mut g) = self.guard {
+    g.push(s.as_bytes(), printk_write_locked);  // Normal path with lock
 } else {
-    direct_serial_write(s.as_bytes());  // Panic fallback, no lock
+    direct_serial_write(s.as_bytes());           // Panic fallback, no lock
+    if OOPS_IN_PROGRESS.load(Ordering::Acquire) {
+        console_flush_on_panic(s.as_bytes());    // Try-lock VT screen flush
+    }
 }
 ```
 
@@ -5706,8 +5699,8 @@ if self._guard.is_some() {
 1. **All console framework locks are IRQ-safe** - printk works from interrupt context
 2. **OUTPUT_LOCK ensures atomic messages** - Multi-CPU printk won't interleave
 3. **Per-TTY locks are independent** - No ordering constraints between TTYs
-4. **GfxConsole uses single lock** - Cursor and surface always atomic
-5. **Panic bypasses locks** - Direct serial for guaranteed panic output
+4. **Renderers are `Consw` leaves** - `FB_CON.state` and `VGA_CON.state` are only `try_lock`ed during rendering
+5. **Panic bypasses blocking locks** - Direct serial and `console_flush_on_panic` guarantee panic visibility
 6. **ConsoleFlags control console behavior** - ENABLED, BOOT, CONSDEV flags
 
 ### 3.10 Device Drivers
@@ -6407,9 +6400,8 @@ list taken whole under its lock) takes the marks out under `Marks.list`, release
 | membarrier `GLOBAL_MUTEX` → `IPI_MUTEX` | task/membarrier.rs | sleeping (`sync::Mutex`; `IPI_MUTEX` is Linux membarrier_ipi_mutex) | `IPI_MUTEX` serializes the membarrier commands that interrupt other CPUs, so callers cannot multiply the IPIs; held only across `smp_call_function_many` (waited); nothing is taken under it. `GLOBAL_MUTEX` (killable) paces MEMBARRIER_CMD_GLOBAL to one call per tick: held across its IPIs and its one-tick sleep, so GLOBAL callers never delay the expedited ones. The targets are chosen from each CPU's `PerCpuScheduler.curr_mm` / `membarrier_state` (atomics written at every switch in `make_current`: `curr_mm` SeqCst, then a full fence, then the registrations read, so a registration either sees the CPU in its mm and refreshes it by IPI or is seen by the switch; Linux rq->curr->mm and rq->membarrier_state), compared, never dereferenced |
 | `Inode.i_pipe` | fs/inode.rs, io/pipe.rs (FIFOs, pipefs) | spin Mutex (Linux inode->i_lock around i_pipe) | a FIFO's or pipefs inode's pipe and its open-file count: attached by the first open (pipe(2): at creation, with both ends counted; a FIFO's pipe is allocated with the lock dropped and installed if the slot is still empty, Linux fifo_open, the losing one freed after the unlock), dropped by the last release (a pipe end's release as a FIFO's); only the slot and its file count (Linux pipe->files) change under it: an open counts its file under it, then changes the pipe's counts under `Pipe.inner` with it dropped; a release changes the counts under `Pipe.inner`, then drops its file under this (Linux fifo_open, pipe_release, put_pipe_info). Never held across a wait or with `Pipe.inner` |
 | `Pipe.inner` | io/pipe.rs | sleeping (`sync::Mutex`, Linux pipe->mutex) | the pipe's buffer ring; held across page allocation and across read/write's copy to or from the caller's memory (may fault: -> mmap_lock, as Linux pipe->mutex), never under a spin lock; two pipes (splice, tee) in address order (Linux pipe_double_lock); -> frame allocator; -> `FASYNC_LOCK` (pipe_fasync changes both lists under it, Linux too); -> the output file's write path (i_rwsem, page cache, socket locks) for a pipe-to-file splice, which consumes only what the write took (Linux iter_file_splice_write under pipe_lock); -> the input file's read path for a file-to-pipe splice, which reads only once the pipe has room (Linux splice_file_to_pipe: wait_for_space, then do_splice_read under pipe_lock). A splice, tee or vmsplice waits for data or room with it dropped (`lock_data`, `lock_room`; Linux pipe_wait_readable/writable) and decides EOF, EPIPE or progress under it. Read and write send SIGIO after dropping it, as Linux pipe_read / pipe_write; a pipe-to-file splice wakes the writers under it (Linux splice_from_pipe_end), publishing the ring indices first (`PipeGuard::publish`). `Pipe.head_tail` (one word, Linux pipe->head_tail) is stored under it as the guard unlocks (and before a wakeup made under it), `max_usage` where F_SETPIPE_SZ changes it, and both are read locklessly by wait conditions and poll (poll runs under `Eventpoll.inner`, an IrqSpinlock) with one load each; other wakeups follow the unlock, as Linux's. The reader/writer counts and a FIFO's open counters change under it (a pipe end's dup and release, fifo_open, pipe_release: a FIFO release's SIGIO to both sides when that left readers or writers but not both is sent under it, -> `kill_fasync`), so a blocking FIFO open decides, and samples the counter it waits on, before unlocking, and a write decides EPIPE under it (Linux pipe_write, wait_for_space). A read decides EOF (no writers) under it, after seeing the ring empty (Linux pipe_read under pipe->mutex): a writer's last write unlocks before its release drops the count, so its data is never read as EOF |
-| `VgaCon.state` | arch/x86_64/vgacon.rs | IrqSpinlock | VGA text console state, under `CONSOLE_REGISTRY` (3.9) |
 | `SimpleGfxDevice.state` | hw/gfx/ | sleeping `sync::Mutex` (Linux DRM modeset locks) | framebuffer device state, DRM ioctls only |
-| `GFX_DEVICES`, `NEXT_MINOR` | gfx/ | spin | framebuffer device registry |
+| `GFX_DEVICES`, `NEXT_MINOR` | gfx/ | sleeping `sync::RwSem`, spin `Mutex` | framebuffer device registry (thread-only; `GFX_DEVICES` allocates on registration) |
 | `UsbMscDevice.state` | `modules/usb/storage/lib.rs` | sleeping `SleepMutex` (Linux us->dev_mutex), thread only | a mass-storage interface's CBW tag, disconnected flag and learnt CSW signature and residue quirk, held across each BOT transaction (CBW, data, CSW: synchronous bulk requests, sleeping on their URBs' completions, under it) and its recovery (clear-halt control requests, each an xHCI endpoint reset waiting on Stop and Configure Endpoint commands; a Bulk-Only reset's up to 6 s wait on `UsbMscDevice.dying`, Linux delay_wait). The transaction runs under PF_MEMALLOC_NOIO (Linux GFP_NOIO), so reclaim from inside it never writes back through the device. Its unbind completes `dying` before taking the lock (ending a reset's wait, Linux US_FLIDX_DISCONNECTING), then sets the flag under it, after the disk is gone and the command in progress is done |
 | `INTX_MAP` | arch/aarch64/pci_irq.rs | spin Mutex | PCI INTx routing from the device tree (boot) |
 | `PCI_LOCK` | arch/x86_64/pci_conf.rs (port I/O config access) | IrqSpinlock | Linux pci_lock: the CF8 address write and the CFC data access of one config read/write; leaf (port I/O only). ECAM accesses are single MMIO operations and take no lock |

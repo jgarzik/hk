@@ -374,6 +374,7 @@ fn do_escape_state(vc: &mut VcState, b: u8, sw: Option<&dyn Consw>, resp: &mut R
                 if let Some(s) = sw {
                     s.con_set_palette(vc);
                 }
+                vc.mark_dirty_all();
                 vc.state = EsState::Normal;
             } else if b == 0x07 || b == 0x1b {
                 vc.state = if b == 0x1b {
@@ -402,6 +403,7 @@ fn do_escape_state(vc: &mut VcState, b: u8, sw: Option<&dyn Consw>, resp: &mut R
                     if let Some(s) = sw {
                         s.con_set_palette(vc);
                     }
+                    vc.mark_dirty_all();
                     vc.state = EsState::Normal;
                 }
             } else {

@@ -541,6 +541,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     // Initialize COM1 hardware so earlycon (if requested) and panic fallback work.
     crate::hw::serial::init_serial_hardware();
     crate::console::init_earlycon();
+    vgacon::init_early_vgacon();
 
     // Messages before real console attach are buffered (or sent to earlycon)
     crate::printkln!("hk kernel starting...");
@@ -548,8 +549,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
         crate::printkln!("Cmdline: {}", cmdline);
     }
 
-    // Register VGA and serial consoles (selection and replay per Linux rules)
-    vgacon::init_vgacon();
+    // Register serial console (VT console with vgacon/fbcon attaches in kmain)
     crate::hw::serial::init_serial_console();
 
     // Initialize architecture-specific code (GDT, IDT, PIC, PIT)

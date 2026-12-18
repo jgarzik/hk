@@ -325,8 +325,12 @@ impl Write for PrintkWriter {
             g.push(s.as_bytes(), printk_write_locked);
         } else {
             // Panic/nested path: couldn't get lock, write directly to serial
+            // and flush straight to the foreground VT screen on panic.
             crate::kmsg::log_text(s.as_bytes(), true);
             direct_serial_write(s.as_bytes());
+            if OOPS_IN_PROGRESS.load(Ordering::Acquire) {
+                crate::tty::vt::console::console_flush_on_panic(s.as_bytes());
+            }
         }
         Ok(())
     }

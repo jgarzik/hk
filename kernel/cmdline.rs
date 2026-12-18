@@ -180,6 +180,7 @@ impl ConsoleCmdline {
 
 static CMDLINE_CONSOLE: Mutex<ConsoleCmdline> = Mutex::new(ConsoleCmdline::new());
 static EARLYCON_REQUESTED: AtomicBool = AtomicBool::new(false);
+static EARLYPRINTK_VGA: AtomicBool = AtomicBool::new(false);
 static KEEP_BOOTCON: AtomicBool = AtomicBool::new(false);
 
 /// Longest command line kept (Linux COMMAND_LINE_SIZE on x86)
@@ -272,11 +273,17 @@ pub fn parse_cmdline(cmdline: &str) {
     for option in cmdline.split_whitespace() {
         if let Some(console_arg) = option.strip_prefix("console=") {
             parse_console_option(console_arg);
-        } else if option == "earlycon"
-            || option.starts_with("earlycon=")
-            || option == "earlyprintk"
-            || option.starts_with("earlyprintk=")
+        } else if let Some(val) = option
+            .strip_prefix("earlyprintk=")
+            .or_else(|| option.strip_prefix("earlycon="))
         {
+            let first = val.split(',').next().unwrap_or("");
+            if first == "vga" {
+                EARLYPRINTK_VGA.store(true, Ordering::Release);
+            } else {
+                EARLYCON_REQUESTED.store(true, Ordering::Release);
+            }
+        } else if option == "earlycon" || option == "earlyprintk" {
             EARLYCON_REQUESTED.store(true, Ordering::Release);
         } else if option == "keep_bootcon" {
             KEEP_BOOTCON.store(true, Ordering::Release);
@@ -310,6 +317,7 @@ pub fn add_preferred_console(name: &str, options: Option<&str>, user_specified: 
 }
 
 /// True if at least one `console=` parameter was given on the kernel command line
+#[cfg(target_arch = "aarch64")]
 pub fn has_user_console() -> bool {
     CMDLINE_CONSOLE.lock().has_user_specified()
 }
@@ -324,9 +332,15 @@ pub fn vt_console_index() -> Option<usize> {
     CMDLINE_CONSOLE.lock().vt_console_index()
 }
 
-/// True if `earlycon` or `earlyprintk` was requested on the command line
+/// True if `earlycon` or `earlyprintk` (non-vga) was requested on the command line
 pub fn earlycon_requested() -> bool {
     EARLYCON_REQUESTED.load(Ordering::Acquire)
+}
+
+/// True if `earlyprintk=vga` or `earlycon=vga` was requested on the command line
+#[cfg(target_arch = "x86_64")]
+pub fn earlyprintk_vga() -> bool {
+    EARLYPRINTK_VGA.load(Ordering::Acquire)
 }
 
 /// True if `keep_bootcon` was passed on the command line

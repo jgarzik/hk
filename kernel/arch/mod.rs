@@ -73,6 +73,19 @@ pub use aarch64::serial::serial_ttys;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::irq_canonicalize;
 
+/// Return the platform's startup VT `Consw` backend (`vgacon` on x86-64,
+/// `dummycon` on aarch64).
+pub fn startup_consw() -> &'static dyn crate::tty::vt::consw::Consw {
+    #[cfg(target_arch = "x86_64")]
+    {
+        &x86_64::vgacon::VGA_CON
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        &crate::tty::vt::dummycon::DUMMY_CON
+    }
+}
+
 // Power management
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::power;

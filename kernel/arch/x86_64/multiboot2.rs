@@ -179,9 +179,22 @@ pub fn get_framebuffer() -> Option<crate::gfx::FramebufferInfo> {
         } else {
             PixelFormat::Xrgb8888
         }
+    } else if bpp == 24 && red_size == 8 && red_pos == 16 && green_pos == 8 && blue_pos == 0 {
+        PixelFormat::Rgb888
     } else if bpp == 16 {
         PixelFormat::Rgb565
     } else {
+        crate::printkln!(
+            "multiboot2: unsupported RGB framebuffer {}x{} bpp={} pitch={} r={}:{} g={} b={}",
+            width,
+            height,
+            bpp,
+            pitch,
+            red_pos,
+            red_size,
+            green_pos,
+            blue_pos
+        );
         return None;
     };
     let size = u64::from(pitch) * u64::from(height);

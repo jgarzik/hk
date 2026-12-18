@@ -132,6 +132,37 @@ pub(super) fn has_pending() -> bool {
     !VT_PRINTK_PENDING.lock().is_empty()
 }
 
+/// Panic-path direct write to the active foreground VC without acquiring `CONSOLE_SEM`.
+///
+/// Uses `try_lock` on `VC_TABLE`, `vc.draw`, and the active `Consw` with zero
+/// heap allocation so kernel panics always reach VGA/fbcon screens even if the
+/// panicking CPU held `OUTPUT_LOCK` or `CONSOLE_SEM`.
+pub fn console_flush_on_panic(data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let fg = FG_CONSOLE.load(Ordering::Acquire);
+    let Some(vc) = VC_TABLE.try_lock().and_then(|t| t[fg].clone()) else {
+        return;
+    };
+    // SAFETY: During panic (`OOPS_IN_PROGRESS`), `sw` is a `'static` renderer
+    // reference; reading it locklessly avoids deadlocking on `CONSOLE_SEM`.
+    let sw = unsafe { vc.ctl() }.sw;
+    let Some(mut st) = vc.draw.try_lock() else {
+        return;
+    };
+    if st.kd_graphics {
+        return;
+    }
+    if sw.con_blank(&st, super::consw::BlankMode::Unblank) {
+        st.mark_dirty_all();
+    }
+    for &b in data {
+        st.write_basic_byte(b, Some(sw), true);
+    }
+    st.flush_to(sw);
+}
+
 /// Kernel VT console driver (Linux `vt_console_driver`).
 pub struct VtConsole;
 
@@ -151,6 +182,8 @@ impl ConsoleDriver for VtConsole {
         if let Some(g) = CONSOLE_SEM.try_lock() {
             render_printk_locked(&g, data);
             drop(g);
+        } else if crate::printk::oops_in_progress() {
+            console_flush_on_panic(data);
         } else {
             VT_PRINTK_PENDING.lock().push(data);
         }

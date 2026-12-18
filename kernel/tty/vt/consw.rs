@@ -39,6 +39,11 @@ pub trait Consw: Send + Sync {
     /// Short backend name (e.g. `"dummy device"`, `"VGA+"`, `"frame buffer device"`).
     fn name(&self) -> &'static str;
 
+    /// Native character grid geometry `(cols, rows)` for this renderer.
+    fn default_size(&self) -> (usize, usize) {
+        (super::dummycon::DUMMY_COLS, super::dummycon::DUMMY_ROWS)
+    }
+
     /// One-time backend startup (called under `CONSOLE_SEM`). Returns `true` if
     /// hardware/backing is available.
     fn con_startup(&self) -> bool {
