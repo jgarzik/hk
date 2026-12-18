@@ -235,7 +235,8 @@ fn tioclinux(tty: &Tty, arg: u64) -> Result<i64, KernelError> {
             let lines: i32 = get_user(arg.wrapping_add(4))?;
             let g = CONSOLE_SEM.lock();
             let fg = FG_CONSOLE.load(Ordering::Acquire);
-            if let Some(vc) = VC_TABLE.lock()[fg].clone() {
+            let vc = VC_TABLE.lock()[fg].clone();
+            if let Some(vc) = vc {
                 // SAFETY: `CONSOLE_SEM` is held.
                 let sw = unsafe { vc.ctl() }.sw;
                 let st = vc.draw.lock();

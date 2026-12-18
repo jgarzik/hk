@@ -362,10 +362,7 @@ fn do_escape_state(vc: &mut VcState, b: u8, sw: Option<&dyn Consw>, resp: &mut R
                 b'8' => vc.restore_cur(sw),
                 b'c' => {
                     vc.reset_terminal(sw);
-                    super::keyboard::clr_kbd_mode_bit(vc.vc_num, super::keyboard::VC_APPLIC);
-                    super::keyboard::clr_kbd_mode_bit(vc.vc_num, super::keyboard::VC_CKMODE);
-                    super::keyboard::clr_kbd_mode_bit(vc.vc_num, super::keyboard::VC_CRLF);
-                    super::keyboard::set_kbd_mode_bit(vc.vc_num, super::keyboard::VC_REPEAT);
+                    super::keyboard::vt_reset_keyboard(vc.vc_num);
                 }
                 b'>' => super::keyboard::clr_kbd_mode_bit(vc.vc_num, super::keyboard::VC_APPLIC),
                 b'=' => super::keyboard::set_kbd_mode_bit(vc.vc_num, super::keyboard::VC_APPLIC),

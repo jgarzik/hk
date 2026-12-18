@@ -10,6 +10,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fs::File;
 use crate::fs::chardev::{CharDevice, register_misc_device};
@@ -151,6 +152,7 @@ impl FeedbackRing {
 struct UinputFeedback {
     ring: IrqSpinlock<FeedbackRing>,
     wq: WaitQueue,
+    created: AtomicBool,
 }
 
 impl InputDevOps for UinputFeedback {
@@ -207,11 +209,18 @@ struct UinputFile {
 }
 
 impl UinputFile {
-    fn destroy_locked(st: &mut UinputState) {
+    fn destroy_locked(st: &mut UinputState, feedback: &UinputFeedback) {
+        feedback.created.store(false, Ordering::Release);
         if let Some(dev) = st.dev.take() {
             input_unregister_device(&dev);
         }
-        st.phase = UinputPhase::New;
+        *st = UinputState::new();
+        {
+            let mut ring = feedback.ring.lock();
+            ring.head = 0;
+            ring.tail = 0;
+        }
+        feedback.wq.wake_all();
     }
 }
 
@@ -230,6 +239,7 @@ impl CharDevice for UinputCharDevice {
         let feedback = try_arc(UinputFeedback {
             ring: IrqSpinlock::new(FeedbackRing::new()),
             wq: WaitQueue::new(),
+            created: AtomicBool::new(false),
         })?;
         let uf = try_arc(UinputFile {
             state: Mutex::new(UinputState::new()),
@@ -242,7 +252,7 @@ impl CharDevice for UinputCharDevice {
     fn release(&self, file: &File) {
         if let Some(uf) = file.private_arc::<UinputFile>() {
             let mut st = uf.state.lock();
-            UinputFile::destroy_locked(&mut st);
+            UinputFile::destroy_locked(&mut st, &uf.feedback);
         }
     }
 
@@ -257,7 +267,10 @@ impl CharDevice for UinputCharDevice {
         let nonblock = (file.get_flags() & O_NONBLOCK) != 0;
         let mut out_bytes = 0usize;
         loop {
-            while out_bytes + ev_sz <= to.len() {
+            if !uf.feedback.created.load(Ordering::Acquire) {
+                return Err(KernelError::NoDevice);
+            }
+            while to.len() >= ev_sz {
                 let ev = uf.feedback.ring.lock().pop();
                 let Some(ev) = ev else {
                     break;
@@ -271,9 +284,9 @@ impl CharDevice for UinputCharDevice {
             if nonblock {
                 return Err(KernelError::WouldBlock);
             }
-            uf.feedback
-                .wq
-                .wait_event_interruptible(|| !uf.feedback.ring.lock().is_empty())?;
+            uf.feedback.wq.wait_event_interruptible(|| {
+                !uf.feedback.ring.lock().is_empty() || !uf.feedback.created.load(Ordering::Acquire)
+            })?;
         }
     }
 
@@ -392,12 +405,13 @@ impl CharDevice for UinputCharDevice {
                 input_register_device(Arc::clone(&dev))?;
                 st.dev = Some(dev);
                 st.phase = UinputPhase::Created;
+                uf.feedback.created.store(true, Ordering::Release);
                 Ok(0)
             }
             // UI_DEV_DESTROY
             (2, _) => {
                 let mut st = uf.state.lock();
-                UinputFile::destroy_locked(&mut st);
+                UinputFile::destroy_locked(&mut st, &uf.feedback);
                 Ok(0)
             }
             // UI_DEV_SETUP

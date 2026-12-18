@@ -1310,16 +1310,14 @@ pub fn vt_do_kdgkbmeta(vc_idx: usize) -> i32 {
 }
 
 pub fn vt_do_kdskbmeta(vc_idx: usize, arg: u64) -> Result<(), KernelError> {
-    match arg as i32 {
-        K_METABIT => {
-            clr_kbd_mode_bit(vc_idx, VC_META);
-            Ok(())
-        }
-        K_ESCPREFIX => {
-            set_kbd_mode_bit(vc_idx, VC_META);
-            Ok(())
-        }
-        _ => Err(KernelError::InvalidArgument),
+    if arg == K_METABIT as u64 {
+        clr_kbd_mode_bit(vc_idx, VC_META);
+        Ok(())
+    } else if arg == K_ESCPREFIX as u64 {
+        set_kbd_mode_bit(vc_idx, VC_META);
+        Ok(())
+    } else {
+        Err(KernelError::InvalidArgument)
     }
 }
 
@@ -1403,13 +1401,13 @@ pub fn vt_do_kdsk_ioctl(
         let freed = {
             let mut st = KBD.lock();
             if table != 0 {
+                let was_cleared = st.keymaps.cleared_static_map[table];
                 st.keymaps.cleared_static_map[table] = true;
-                if let Some(b) = st.keymaps.dyn_maps[table].take() {
+                let dyn_old = st.keymaps.dyn_maps[table].take();
+                if dyn_old.is_some() || (!was_cleared && default_static_map(table).is_some()) {
                     st.keymaps.keymap_count = st.keymaps.keymap_count.saturating_sub(1);
-                    Some(b)
-                } else {
-                    None
                 }
+                dyn_old
             } else {
                 None
             }
@@ -1440,44 +1438,45 @@ pub fn vt_do_kdsk_ioctl(
 
     let res = {
         let mut st = KBD.lock();
-        if st.keymaps.dyn_maps[table].is_none() {
-            if !st.keymaps.cleared_static_map[table]
-                && let Some(s) = default_static_map(table)
-            {
-                let mut m = spare.take().unwrap();
-                m.copy_from_slice(s);
-                st.keymaps.dyn_maps[table] = Some(m);
-                Ok(())
-            } else if st.keymaps.keymap_count >= MAX_NR_OF_USER_KEYMAPS && !can_resource {
-                Err(KernelError::NotPermitted)
-            } else {
-                let mut m = spare.take().unwrap();
-                m[0] = u_xor(K_ALLOCATED);
-                st.keymaps.dyn_maps[table] = Some(m);
-                st.keymaps.cleared_static_map[table] = false;
-                st.keymaps.keymap_count += 1;
-                Ok(())
-            }
+        let existing_oldval = st.keymaps.map(table).map_or(K_HOLE, |m| u_xor(m[idx]));
+        if val == existing_oldval && st.keymaps.map(table).is_some() {
+            Ok(())
+        } else if (existing_oldval == K_SAK || val == K_SAK) && !can_admin {
+            Err(KernelError::NotPermitted)
         } else {
-            Ok(())
+            if st.keymaps.dyn_maps[table].is_none() {
+                if !st.keymaps.cleared_static_map[table]
+                    && let Some(s) = default_static_map(table)
+                {
+                    let mut m = spare.take().unwrap();
+                    m.copy_from_slice(s);
+                    st.keymaps.dyn_maps[table] = Some(m);
+                    Ok(())
+                } else if st.keymaps.keymap_count >= MAX_NR_OF_USER_KEYMAPS && !can_resource {
+                    Err(KernelError::NotPermitted)
+                } else {
+                    let mut m = spare.take().unwrap();
+                    m[0] = u_xor(K_ALLOCATED);
+                    st.keymaps.dyn_maps[table] = Some(m);
+                    st.keymaps.cleared_static_map[table] = false;
+                    st.keymaps.keymap_count += 1;
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            }
+            .and_then(|()| {
+                let Some(ref mut m) = st.keymaps.dyn_maps[table] else {
+                    return Err(KernelError::InvalidArgument);
+                };
+                let oldval = u_xor(m[idx]);
+                m[idx] = u_xor(val);
+                if table == 0 && (ktyp(oldval) == KT_SHIFT || ktyp(val) == KT_SHIFT) {
+                    st.do_compute_shiftstate();
+                }
+                Ok(())
+            })
         }
-        .and_then(|()| {
-            let Some(ref mut m) = st.keymaps.dyn_maps[table] else {
-                return Err(KernelError::InvalidArgument);
-            };
-            let oldval = u_xor(m[idx]);
-            if val == oldval {
-                return Ok(());
-            }
-            if (oldval == K_SAK || val == K_SAK) && !can_admin {
-                return Err(KernelError::NotPermitted);
-            }
-            m[idx] = u_xor(val);
-            if table == 0 && (ktyp(oldval) == KT_SHIFT || ktyp(val) == KT_SHIFT) {
-                st.do_compute_shiftstate();
-            }
-            Ok(())
-        })
     };
     drop(spare);
     res

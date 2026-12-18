@@ -7,7 +7,7 @@
 //! `CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`), exclusive `EVIOCGRAB`, and `EVIOCREVOKE`.
 
 use alloc::format;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -27,7 +27,7 @@ use crate::util::kalloc::try_arc;
 use crate::util::pod::{FromBytes, IntoBytes};
 
 use super::codes::{
-    ABS_CNT, EV_ABS, EV_CNT, EV_KEY, EV_LED, EV_MSC, EV_REL, EV_REP, EV_SND, EV_SW, EV_SYN,
+    ABS_CNT, EV_ABS, EV_CNT, EV_KEY, EV_LED, EV_MAX, EV_MSC, EV_REL, EV_REP, EV_SND, EV_SW, EV_SYN,
     EV_VERSION, INPUT_PROP_CNT, InputAbsInfo, InputEvent, InputKeymapEntry, InputMask, KEY_CNT,
     LED_CNT, MSC_CNT, REL_CNT, SND_CNT, SW_CNT, SYN_DROPPED, SYN_REPORT,
 };
@@ -221,8 +221,11 @@ impl EvdevClient {
 struct Evdev {
     minor: usize,
     dev: Arc<InputDev>,
-    /// Handle set once during `connect()`.
-    handle: spin::Once<Arc<InputHandle>>,
+    /// Weak handle set once during `connect()` (breaks `Evdev <-> InputHandle` cycle).
+    handle: spin::Once<Weak<InputHandle>>,
+    /// Serializes grab/ungrab/revoke/detach transitions (Linux `evdev->mutex`;
+    /// ordered above `InputDev.mutex` and `Evdev.clients`).
+    mutex: Mutex<()>,
     /// Sysfs `/sys/class/input/eventN` device.
     sysfs_dev: Mutex<Option<Arc<Device>>>,
     /// Open clients and optional grabbing client ID (`client_lock`, leaf under `event_lock`).
@@ -237,59 +240,61 @@ struct EvdevClients {
 }
 
 impl Evdev {
+    #[inline]
+    fn upgrade_handle(&self) -> Option<Arc<InputHandle>> {
+        self.handle.get().and_then(Weak::upgrade)
+    }
+
     fn pass_event(&self, type_: u16, code: u16, value: i32) {
-        let mut wake_list: [Option<Arc<EvdevClient>>; 16] = [const { None }; 16];
-        let mut wake_n = 0usize;
-
-        {
-            let guard = self.clients.lock();
-            for client in &guard.list {
-                if let Some(gid) = guard.grab_client_id
-                    && client.id != gid
-                {
-                    continue;
-                }
-                if client.revoked.load(Ordering::Acquire) {
-                    continue;
-                }
-                let (tv_sec, tv_usec) = sample_timestamp(client.clk_type.load(Ordering::Acquire));
-                let ev = InputEvent {
-                    tv_sec,
-                    tv_usec,
-                    type_,
-                    code,
-                    value,
-                };
-                if client.ring.lock().push(ev) && wake_n < wake_list.len() {
-                    wake_list[wake_n] = Some(Arc::clone(client));
-                    wake_n += 1;
-                }
+        let guard = self.clients.lock();
+        for client in &guard.list {
+            if let Some(gid) = guard.grab_client_id
+                && client.id != gid
+            {
+                continue;
             }
-        }
-
-        for c in wake_list[..wake_n].iter().flatten() {
-            c.wq.wake_all();
+            if client.revoked.load(Ordering::Acquire) {
+                continue;
+            }
+            let (tv_sec, tv_usec) = sample_timestamp(client.clk_type.load(Ordering::Acquire));
+            let ev = InputEvent {
+                tv_sec,
+                tv_usec,
+                type_,
+                code,
+                value,
+            };
+            if client.ring.lock().push(ev) {
+                // `WaitQueue::wake_all` only takes leaf `wq.head` -> `pi_lock` -> rq;
+                // zero allocation and avoids dropping any `Arc<EvdevClient>` under `event_lock`.
+                client.wq.wake_all();
+            }
         }
     }
 
     fn detach_client(&self, client: &Arc<EvdevClient>) {
-        let need_ungrab = {
+        let _m = self.mutex.lock();
+        let (removed, need_ungrab) = {
             let mut guard = self.clients.lock();
-            if let Some(pos) = guard.list.iter().position(|c| c.id == client.id) {
-                guard.list.swap_remove(pos);
-            }
-            if guard.grab_client_id == Some(client.id) {
+            let rem = guard
+                .list
+                .iter()
+                .position(|c| c.id == client.id)
+                .map(|pos| guard.list.swap_remove(pos));
+            let ungrab = if guard.grab_client_id == Some(client.id) {
                 guard.grab_client_id = None;
                 true
             } else {
                 false
-            }
+            };
+            (rem, ungrab)
         };
-        if need_ungrab && let Some(h) = self.handle.get() {
-            input_release_device(h);
-        }
-        if let Some(h) = self.handle.get() {
-            input_close_device(h);
+        drop(removed);
+        if let Some(h) = self.upgrade_handle() {
+            if need_ungrab {
+                input_release_device(&h);
+            }
+            input_close_device(&h);
         }
     }
 }
@@ -328,10 +333,10 @@ impl CharDevice for EvdevSlotCharDevice {
         if !evdev.exist.load(Ordering::Acquire) {
             return Err(KernelError::NoDevice);
         }
-        let Some(handle) = evdev.handle.get() else {
+        let Some(handle) = evdev.upgrade_handle() else {
             return Err(KernelError::NoDevice);
         };
-        input_open_device(handle)?;
+        input_open_device(&handle)?;
 
         let client = match try_arc(EvdevClient {
             id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
@@ -343,34 +348,49 @@ impl CharDevice for EvdevSlotCharDevice {
         }) {
             Ok(c) => c,
             Err(e) => {
-                input_close_device(handle);
+                input_close_device(&handle);
                 return Err(e);
             }
         };
 
-        // Pre-grow client Vec outside `clients` IrqSpinlock if needed.
-        let need_grow = {
-            let g = evdev.clients.lock();
-            g.list.len() == g.list.capacity()
-        };
-        if need_grow {
-            let cur_cap = evdev.clients.lock().list.capacity();
+        // Attach client without allocating under `evdev.clients` (`IrqSpinlock`),
+        // re-checking `evdev.exist` inside the lock so disconnect cannot race.
+        loop {
+            let target_cap = {
+                let mut g = evdev.clients.lock();
+                if !evdev.exist.load(Ordering::Acquire) {
+                    drop(g);
+                    input_close_device(&handle);
+                    return Err(KernelError::NoDevice);
+                }
+                if g.list.len() < g.list.capacity() {
+                    g.list.push(Arc::clone(&client));
+                    break;
+                }
+                g.list.capacity().saturating_mul(2).max(8)
+            };
             let mut new_vec = Vec::new();
-            if new_vec
-                .try_reserve(cur_cap.saturating_mul(2).max(8))
-                .is_err()
-            {
-                input_close_device(handle);
+            if new_vec.try_reserve(target_cap).is_err() {
+                input_close_device(&handle);
                 return Err(KernelError::OutOfMemory);
             }
-            let old_vec = {
+            let drop_after = {
                 let mut g = evdev.clients.lock();
-                new_vec.extend(g.list.iter().cloned());
-                core::mem::replace(&mut g.list, new_vec)
+                if !evdev.exist.load(Ordering::Acquire) {
+                    drop(g);
+                    drop(new_vec);
+                    input_close_device(&handle);
+                    return Err(KernelError::NoDevice);
+                }
+                if new_vec.capacity() > g.list.len() {
+                    new_vec.extend(g.list.iter().cloned());
+                    core::mem::replace(&mut g.list, new_vec)
+                } else {
+                    new_vec
+                }
             };
-            drop(old_vec);
+            drop(drop_after);
         }
-        evdev.clients.lock().list.push(Arc::clone(&client));
         file.private.call_once(|| client);
         Ok(())
     }
@@ -400,7 +420,7 @@ impl CharDevice for EvdevSlotCharDevice {
         let mut read_bytes = 0usize;
 
         loop {
-            while read_bytes + ev_sz <= to.len() {
+            while to.len() >= ev_sz {
                 let ev = client.ring.lock().pop();
                 let Some(ev) = ev else {
                     break;
@@ -430,7 +450,7 @@ impl CharDevice for EvdevSlotCharDevice {
         if client.is_dead() {
             return Err(KernelError::NoDevice);
         }
-        let Some(handle) = client.evdev.handle.get() else {
+        let Some(handle) = client.evdev.upgrade_handle() else {
             return Err(KernelError::NoDevice);
         };
         let ev_sz = size_of::<InputEvent>();
@@ -445,7 +465,7 @@ impl CharDevice for EvdevSlotCharDevice {
                 break;
             }
             if let Some(ev) = InputEvent::read_from(&raw) {
-                input_inject_event(handle, ev.type_, ev.code, ev.value);
+                input_inject_event(&handle, ev.type_, ev.code, ev.value);
             }
             written += ev_sz;
         }
@@ -673,30 +693,28 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             let abs = usize::from(nr - 0xc0);
             let info: InputAbsInfo = get_user(arg)?;
             let mut st = dev.event_lock.lock();
-            if let Some(ref mut arr) = st.absinfo {
-                arr[abs] = info;
-            }
+            let Some(ref mut arr) = st.absinfo else {
+                return Err(KernelError::InvalidArgument);
+            };
+            arr[abs] = info;
             Ok(0)
         }
         // EVIOCGRAB
         (0x90, IOC_WRITE) => {
-            let Some(handle) = client.evdev.handle.get() else {
+            let _m = client.evdev.mutex.lock();
+            let Some(handle) = client.evdev.upgrade_handle() else {
                 return Err(KernelError::NoDevice);
             };
             if arg != 0 {
-                // Grab
-                let already_mine = {
+                // Grab (Linux `evdev_grab` returns -EBUSY even if already grabbed by self).
+                {
                     let mut g = client.evdev.clients.lock();
-                    if g.grab_client_id == Some(client.id) {
-                        true
-                    } else if g.grab_client_id.is_some() {
+                    if g.grab_client_id.is_some() {
                         return Err(KernelError::Busy);
-                    } else {
-                        g.grab_client_id = Some(client.id);
-                        false
                     }
-                };
-                if !already_mine && let Err(e) = input_grab_device(handle) {
+                    g.grab_client_id = Some(client.id);
+                }
+                if let Err(e) = input_grab_device(&handle) {
                     let mut g = client.evdev.clients.lock();
                     if g.grab_client_id == Some(client.id) {
                         g.grab_client_id = None;
@@ -718,7 +736,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
                 if !was_mine {
                     return Err(KernelError::InvalidArgument);
                 }
-                input_release_device(handle);
+                input_release_device(&handle);
                 Ok(0)
             }
         }
@@ -727,6 +745,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             if arg != 0 {
                 return Err(KernelError::InvalidArgument);
             }
+            let _m = client.evdev.mutex.lock();
             client.revoked.store(true, Ordering::Release);
             let was_grabber = {
                 let mut g = client.evdev.clients.lock();
@@ -737,8 +756,8 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
                     false
                 }
             };
-            if was_grabber && let Some(h) = client.evdev.handle.get() {
-                input_release_device(h);
+            if was_grabber && let Some(h) = client.evdev.upgrade_handle() {
+                input_release_device(&h);
             }
             client.wq.wake_all();
             Ok(0)
@@ -746,8 +765,12 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
         // EVIOCGMASK
         (0x92, IOC_READ) => {
             let mask: InputMask = get_user(arg)?;
+            if mask.type_ > EV_MAX as u32 {
+                return Err(KernelError::InvalidArgument);
+            }
+            let total_sz = mask.codes_size as usize;
             let mut tmp = [0u8; 128];
-            let sz = (mask.codes_size as usize).min(tmp.len());
+            let sz = total_sz.min(tmp.len());
             {
                 let ring = client.ring.lock();
                 let m = &ring.masks;
@@ -769,11 +792,24 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             if sz > 0 {
                 copy_to_user(mask.codes_ptr, &tmp[..sz])?;
             }
+            // Zero any caller bytes beyond our 128-byte bitmap window.
+            if total_sz > tmp.len() {
+                let zeros = [0u8; 128];
+                let mut off = tmp.len();
+                while off < total_sz {
+                    let chunk = (total_sz - off).min(zeros.len());
+                    copy_to_user(mask.codes_ptr.wrapping_add(off as u64), &zeros[..chunk])?;
+                    off += chunk;
+                }
+            }
             Ok(0)
         }
         // EVIOCSMASK
         (0x93, IOC_WRITE) => {
             let mask: InputMask = get_user(arg)?;
+            if mask.type_ > EV_MAX as u32 {
+                return Err(KernelError::InvalidArgument);
+            }
             let mut tmp = [0u8; 128];
             let sz = (mask.codes_size as usize).min(tmp.len());
             if sz > 0 {
@@ -848,6 +884,7 @@ impl InputHandler for EvdevHandler {
             minor,
             dev: Arc::clone(dev),
             handle: spin::Once::new(),
+            mutex: Mutex::new(()),
             sysfs_dev: Mutex::new(None),
             clients: IrqSpinlock::new(EvdevClients {
                 list: client_vec,
@@ -861,19 +898,26 @@ impl InputHandler for EvdevHandler {
             &EVDEV_HANDLER,
             Arc::clone(&evdev) as Arc<dyn core::any::Any + Send + Sync>,
         )?;
-        evdev.handle.call_once(|| Arc::clone(&handle));
+        evdev.handle.call_once(|| Arc::downgrade(&handle));
         input_register_handle(&handle)?;
 
         let devt = DevId::new(major::INPUT, EVDEV_MINOR_BASE + minor as u16);
         EVDEV_TABLE.lock()[minor] = Some(Arc::clone(&evdev));
 
         let parent = dev.sysfs_device();
-        let sdev = device_create(DeviceInfo {
+        let sdev = match device_create(DeviceInfo {
             class: Some(&INPUT_CLASS),
             parent: parent.as_ref(),
             devt: Some(devt),
             ..DeviceInfo::named(&name)
-        })?;
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                EVDEV_TABLE.lock()[minor] = None;
+                input_unregister_handle(&handle);
+                return Err(e);
+            }
+        };
         *evdev.sysfs_dev.lock() = Some(sdev);
         Ok(handle)
     }
@@ -892,7 +936,8 @@ impl InputHandler for EvdevHandler {
             c.wq.wake_all();
         }
 
-        if let Some(sdev) = evdev.sysfs_dev.lock().take() {
+        let sdev = evdev.sysfs_dev.lock().take();
+        if let Some(sdev) = sdev {
             sdev.del();
         }
         input_unregister_handle(handle);

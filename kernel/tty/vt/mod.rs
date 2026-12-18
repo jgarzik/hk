@@ -353,7 +353,8 @@ impl TtyDriver for VtTtyDriver {
             let bufs = vc::VcState::alloc_buffers(cols, rows)?;
             let old = {
                 let g = CONSOLE_SEM.lock();
-                let dropped = if let Some(vc) = VC_TABLE.lock()[self.vc_idx].clone() {
+                let vc = VC_TABLE.lock()[self.vc_idx].clone();
+                let dropped = if let Some(vc) = vc {
                     // SAFETY: `CONSOLE_SEM` is held.
                     let sw = unsafe { vc.ctl() }.sw;
                     let mut st = vc.draw.lock();
@@ -528,6 +529,7 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
                 ctl.sw = sw;
                 let mut st = vc.draw.lock();
                 old_sw.con_deinit(&mut st);
+                st.sw = sw;
                 if let Some((ns, nu)) = bufs {
                     old_bufs = Some(st.resize_with_buffers(new_cols, new_rows, ns, nu));
                 }
@@ -565,7 +567,8 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
 pub fn redraw_fg() {
     let g = CONSOLE_SEM.lock();
     let fg = FG_CONSOLE.load(Ordering::Acquire);
-    if let Some(vc) = VC_TABLE.lock()[fg].clone() {
+    let vc = VC_TABLE.lock()[fg].clone();
+    if let Some(vc) = vc {
         // SAFETY: `CONSOLE_SEM` is held.
         let sw = unsafe { vc.ctl() }.sw;
         let mut st = vc.draw.lock();

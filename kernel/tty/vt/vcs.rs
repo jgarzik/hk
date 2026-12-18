@@ -372,8 +372,22 @@ pub fn vcs_make_sysfs(vc_idx: usize) {
         devt: Some(DevId::new(major::VCS, (128 + n) as u16)),
         ..DeviceInfo::named(&format!("vcsa{}", n))
     });
-    if let (Ok(a), Ok(b), Ok(c)) = (d1, d2, d3) {
-        VCS_DEVICES.lock()[vc_idx] = Some([a, b, c]);
+    match (d1, d2, d3) {
+        (Ok(a), Ok(b), Ok(c)) => {
+            let old = VCS_DEVICES.lock()[vc_idx].replace([a, b, c]);
+            drop(old);
+        }
+        (r1, r2, r3) => {
+            if let Ok(a) = r1 {
+                a.del();
+            }
+            if let Ok(b) = r2 {
+                b.del();
+            }
+            if let Ok(c) = r3 {
+                c.del();
+            }
+        }
     }
 }
 

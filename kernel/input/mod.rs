@@ -720,17 +720,19 @@ pub fn input_open_device(handle: &Arc<InputHandle>) -> Result<(), KernelError> {
 pub fn input_close_device(handle: &Arc<InputHandle>) {
     let dev = &handle.dev;
     let _m = dev.mutex.lock();
-    let old_grab = {
-        let mut st = dev.event_lock.lock();
-        if st.grab.as_ref().is_some_and(|g| g.id == handle.id) {
-            st.grab.take()
-        } else {
-            None
-        }
-    };
-    drop(old_grab);
     let prev = handle.open.fetch_sub(1, Ordering::AcqRel);
     debug_assert!(prev > 0);
+    if prev == 1 {
+        let old_grab = {
+            let mut st = dev.event_lock.lock();
+            if st.grab.as_ref().is_some_and(|g| g.id == handle.id) {
+                st.grab.take()
+            } else {
+                None
+            }
+        };
+        drop(old_grab);
+    }
     if dev.users.fetch_sub(1, Ordering::AcqRel) == 1 {
         dev.ops.close(dev);
     }
@@ -837,16 +839,15 @@ pub fn input_register_device(dev: Arc<InputDev>) -> Result<(), KernelError> {
         );
         Ok(())
     })?;
+    reg.devices
+        .try_reserve(1)
+        .map_err(|_| KernelError::OutOfMemory)?;
     let sdev = device_create(DeviceInfo {
         class: Some(&INPUT_CLASS),
         attrs_dyn: Some(attrs),
         ..DeviceInfo::named(&sysname)
     })?;
     *dev.sysfs_dev.lock() = Some(sdev);
-
-    reg.devices
-        .try_reserve(1)
-        .map_err(|_| KernelError::OutOfMemory)?;
     reg.devices.push(Arc::clone(&dev));
 
     for &handler in &reg.handlers {
@@ -875,7 +876,8 @@ pub fn input_unregister_device(dev: &Arc<InputDev>) {
     if let Some(pos) = reg.devices.iter().position(|d| Arc::ptr_eq(d, dev)) {
         reg.devices.swap_remove(pos);
     }
-    if let Some(sdev) = dev.sysfs_dev.lock().take() {
+    let sdev = dev.sysfs_dev.lock().take();
+    if let Some(sdev) = sdev {
         sdev.del();
     }
 }

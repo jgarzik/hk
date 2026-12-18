@@ -611,7 +611,7 @@ fn test_vt_switch() -> R {
         let pid = sys_fork();
         check(b"sw_fork_ev", pid >= 0, pid)?;
         if pid == 0 {
-            sleep_ms(40);
+            sleep_ms(120);
             let _ = sys_ioctl(fd0 as i32, VT_ACTIVATE, 4);
             sys_exit(0);
         }
@@ -750,12 +750,20 @@ fn test_vt_switch() -> R {
         let r = sys_ioctl(fd1 as i32, VT_RELDISP, VT_ACKACQ);
         check(b"sw_proc_ackacq", r == 0, r)?;
 
-        // Restore tty1 to VT_AUTO and original sigmask
+        // Restore tty1 to VT_AUTO, SIG_DFL handlers, and original sigmask
         let mode_auto = VtMode {
             mode: VT_AUTO,
             ..VtMode::default()
         };
         let r = sys_ioctl(fd1 as i32, VT_SETMODE, (&raw const mode_auto) as u64);
+        let dfl = SigAction {
+            handler: 0,
+            flags: 0,
+            restorer: 0,
+            mask: 0,
+        };
+        let _ = sys_rt_sigaction(SIGUSR1, &dfl as *const SigAction as u64, 0, 8);
+        let _ = sys_rt_sigaction(SIGUSR2, &dfl as *const SigAction as u64, 0, 8);
         let _ = sys_rt_sigprocmask(SIG_SETMASK, (&raw const saved_mask) as u64, 0, 8);
         check(b"sw_setmode_auto", r == 0, r)?;
 

@@ -81,7 +81,7 @@ impl FbSurface {
         }
 
         for row in y..y.saturating_add(h).min(self.height) {
-            let offset = (row * self.pitch) as usize + x_off;
+            let offset = (row as usize) * (self.pitch as usize) + x_off;
             match self.format {
                 PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => {
                     self.io.fill32(offset, pixel, cols);

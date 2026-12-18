@@ -98,6 +98,8 @@ pub struct VcCtl {
 pub struct VcState {
     /// 0-based VC index (`0..63`, set by `Vc::try_new`).
     pub vc_num: usize,
+    /// Active renderer backend mirrored under `Vc.draw` for race-free panic flush.
+    pub sw: &'static dyn Consw,
     pub cols: usize,
     pub rows: usize,
     /// Character/attribute cells: low byte = glyph (CP437/font index), high byte = attr.
@@ -185,6 +187,7 @@ impl VcState {
         let uni = try_vec(cells, u32::from(b' '))?;
         Ok(Self {
             vc_num: 0,
+            sw: &super::dummycon::DUMMY_CON,
             cols,
             rows,
             screen,
@@ -822,9 +825,13 @@ impl Vc {
         let (cols, rows) = sw.default_size();
         let mut state = VcState::try_new(cols, rows)?;
         state.vc_num = num;
+        state.sw = sw;
         sw.con_init(&mut state, true);
-        if state.cols != cols || state.rows != rows {
-            state.resize(state.cols, state.rows)?;
+        let (init_cols, init_rows) = (state.cols, state.rows);
+        if init_cols != cols || init_rows != rows {
+            state.cols = cols;
+            state.rows = rows;
+            state.resize(init_cols, init_rows)?;
         }
         crate::util::kalloc::try_arc(Self {
             num,

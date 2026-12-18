@@ -300,7 +300,8 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 i64::from(pfd.revents),
             )?;
 
-            let mut evs = [InputEvent::default(); 4];
+            // Read into an exact 2-event buffer (verifies read fills full user buffer)
+            let mut evs = [InputEvent::default(); 2];
             let rn = sys_read(
                 ev1 as u64,
                 evs.as_mut_ptr() as *mut u8,
@@ -414,8 +415,17 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             let grab_res = (|| -> R {
                 let r = sys_ioctl(ev1 as i32, EVIOCGRAB, 1);
                 check(b"ev_grab1", r == 0, r)?;
+                // Double grab on same client returns EBUSY (Linux evdev_grab)
+                let r = sys_ioctl(ev1 as i32, EVIOCGRAB, 1);
+                check(b"ev_grab1_self_busy", r == EBUSY, r)?;
                 let r = sys_ioctl(ev2 as i32, EVIOCGRAB, 1);
                 check(b"ev_grab2_busy", r == EBUSY, r)?;
+                // Opening and closing a third non-grabbing client must preserve ev1's grab
+                if let Some(ev3) = find_evdev_by_name(dev_name) {
+                    let _ = sys_close(ev3 as u64);
+                }
+                let r = sys_ioctl(ev2 as i32, EVIOCGRAB, 1);
+                check(b"ev_grab_kept_after_close", r == EBUSY, r)?;
 
                 emit(ufd, EV_KEY, KEY_B, 1)?;
                 emit(ufd, EV_SYN, SYN_REPORT, 0)?;

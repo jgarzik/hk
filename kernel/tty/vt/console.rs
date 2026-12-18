@@ -85,30 +85,39 @@ pub(super) fn set_console_index(idx: usize) {
 }
 
 /// Render `data` directly to the active/redirected VC under `CONSOLE_SEM`.
-pub(super) fn render_printk_locked(g: &VtGlobal, data: &[u8]) {
+///
+/// Returns `true` if the bytes were rendered (or intentionally dropped because
+/// the target VC is in `KD_GRAPHICS` or unallocated), or `false` if a
+/// `try_lock` contended so the caller can queue `data` in `VT_PRINTK_PENDING`.
+pub(super) fn render_printk_locked(g: &VtGlobal, data: &[u8]) -> bool {
     if data.is_empty() {
-        return;
+        return true;
     }
     let target = if g.kmsg_redirect > 0 && g.kmsg_redirect <= MAX_NR_CONSOLES {
         g.kmsg_redirect - 1
     } else {
         FG_CONSOLE.load(Ordering::Acquire)
     };
-    let Some(vc) = VC_TABLE.try_lock().and_then(|t| t[target].clone()) else {
-        return;
+    let Some(tbl) = VC_TABLE.try_lock() else {
+        return false;
     };
+    let Some(vc) = tbl[target].clone() else {
+        return true;
+    };
+    drop(tbl);
     // SAFETY: caller holds `CONSOLE_SEM`.
     let sw = unsafe { vc.ctl() }.sw;
     let Some(mut st) = vc.draw.try_lock() else {
-        return;
+        return false;
     };
     if st.kd_graphics {
-        return;
+        return true;
     }
     for &b in data {
         st.write_basic_byte(b, Some(sw), true);
     }
     st.flush_to(sw);
+    true
 }
 
 /// Drain any printk bytes queued while `CONSOLE_SEM` was busy.
@@ -117,12 +126,15 @@ pub(super) fn drain_pending_locked(g: &VtGlobal) {
     loop {
         let (n, dropped) = VT_PRINTK_PENDING.lock().pop_chunk(&mut buf);
         if dropped > 0 {
-            render_printk_locked(g, b"\n** printk messages dropped **\n");
+            let _ = render_printk_locked(g, b"\n** printk messages dropped **\n");
         }
         if n == 0 {
             break;
         }
-        render_printk_locked(g, &buf[..n]);
+        if !render_printk_locked(g, &buf[..n]) {
+            VT_PRINTK_PENDING.lock().push(&buf[..n]);
+            break;
+        }
     }
 }
 
@@ -145,12 +157,10 @@ pub fn console_flush_on_panic(data: &[u8]) {
     let Some(vc) = VC_TABLE.try_lock().and_then(|t| t[fg].clone()) else {
         return;
     };
-    // SAFETY: During panic (`OOPS_IN_PROGRESS`), `sw` is a `'static` renderer
-    // reference; reading it locklessly avoids deadlocking on `CONSOLE_SEM`.
-    let sw = unsafe { vc.ctl() }.sw;
     let Some(mut st) = vc.draw.try_lock() else {
         return;
     };
+    let sw = st.sw;
     if st.kd_graphics {
         return;
     }
@@ -180,7 +190,11 @@ impl ConsoleDriver for VtConsole {
             return;
         }
         if let Some(g) = CONSOLE_SEM.try_lock() {
-            render_printk_locked(&g, data);
+            // Drain older queued bytes first to preserve chronological printk order.
+            drain_pending_locked(&g);
+            if !render_printk_locked(&g, data) {
+                VT_PRINTK_PENDING.lock().push(data);
+            }
             drop(g);
         } else if crate::printk::oops_in_progress() {
             console_flush_on_panic(data);

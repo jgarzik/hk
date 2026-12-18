@@ -421,7 +421,7 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
     FG_CONSOLE.store(new_vc_idx, Ordering::Release);
 
     // Activate renderer for incoming VC.
-    {
+    let new_was_graphics = {
         // SAFETY: `CONSOLE_SEM` is held.
         let new_sw = unsafe { new_vc.ctl() }.sw;
         let mut st = new_vc.draw.lock();
@@ -432,8 +432,11 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
                 st.mark_dirty_all();
             }
             st.flush_to(new_sw);
+            false
+        } else {
+            true
         }
-    }
+    };
 
     // Notify incoming VC's `VT_PROCESS` owner (or reset if it died).
     let (new_is_proc, acqsig, new_pid) = {
@@ -450,8 +453,15 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
         if !alive {
             reset_vc_locked(&new_vc);
             let cur_mode = new_vc.kd_mode.load(Ordering::Acquire);
-            if old_vc_mode != cur_mode {
+            if new_was_graphics || old_vc_mode != cur_mode {
                 if cur_mode == KD_TEXT {
+                    // SAFETY: `CONSOLE_SEM` is held.
+                    let new_sw = unsafe { new_vc.ctl() }.sw;
+                    {
+                        let mut st = new_vc.draw.lock();
+                        let _ = new_sw.con_switch(&st);
+                        st.mark_dirty_all();
+                    }
                     do_unblank_screen_locked(g);
                 } else {
                     do_blank_screen_locked(g, true);
@@ -530,52 +540,49 @@ pub fn vt_disallocate(arg: usize) -> Result<(), KernelError> {
     if arg > MAX_NR_CONSOLES {
         return Err(KernelError::NoDeviceOrAddress);
     }
-    let mut freed = [false; MAX_NR_CONSOLES];
-    {
-        let _g = CONSOLE_SEM.lock();
-        if arg == 0 {
-            for (i, slot) in freed.iter_mut().enumerate().skip(1) {
-                if !vt_busy(i)
-                    && let Some(vc) = VC_TABLE.lock()[i].take()
-                {
+    let _g = CONSOLE_SEM.lock();
+    if arg == 0 {
+        for i in 1..MAX_NR_CONSOLES {
+            if !vt_busy(i) {
+                let taken = VC_TABLE.lock()[i].take();
+                if let Some(vc) = taken {
                     // SAFETY: `CONSOLE_SEM` is held.
                     let sw = unsafe { vc.ctl() }.sw;
                     sw.con_deinit(&mut vc.draw.lock());
-                    *slot = true;
+                    // Remove `/dev/vcs{i+1}` under `CONSOLE_SEM` so a concurrent
+                    // `vc_allocate_locked` cannot recreate the VC before removal.
+                    vcs::vcs_remove_sysfs(i);
                 }
             }
-        } else {
-            let idx = arg - 1;
-            if vt_busy(idx) {
-                return Err(KernelError::Busy);
-            }
-            if idx > 0
-                && let Some(vc) = VC_TABLE.lock()[idx].take()
-            {
+        }
+    } else {
+        let idx = arg - 1;
+        if vt_busy(idx) {
+            return Err(KernelError::Busy);
+        }
+        if idx > 0 {
+            let taken = VC_TABLE.lock()[idx].take();
+            if let Some(vc) = taken {
                 // SAFETY: `CONSOLE_SEM` is held.
                 let sw = unsafe { vc.ctl() }.sw;
                 sw.con_deinit(&mut vc.draw.lock());
-                freed[idx] = true;
+                vcs::vcs_remove_sysfs(idx);
             }
-        }
-    }
-    // Remove `/dev/vcs{i+1}` sysfs/devtmpfs entries after releasing `CONSOLE_SEM`.
-    for (i, &was_freed) in freed.iter().enumerate() {
-        if was_freed {
-            vcs::vcs_remove_sysfs(i);
         }
     }
     Ok(())
 }
 
 /// Resize all allocated VCs to `(cols, rows)` (`VT_RESIZE` / `VT_RESIZEX`).
-/// Pre-allocates screen buffers outside `Vc.draw` and notifies ttys after
-/// dropping `CONSOLE_SEM`.
+/// A `0` dimension preserves each VC's current width or height (matching Linux
+/// `vc_resize`). Pre-allocates screen buffers outside `Vc.draw` and notifies
+/// all resized ttys after dropping `CONSOLE_SEM`.
 pub fn vt_resize_all(cols: usize, rows: usize) -> Result<(), KernelError> {
-    if cols == 0 || rows == 0 {
+    if cols == 0 && rows == 0 {
         return Ok(());
     }
-    let mut resized = [false; MAX_NR_CONSOLES];
+    let mut resized: [Option<(u16, u16)>; MAX_NR_CONSOLES] = [None; MAX_NR_CONSOLES];
+    let mut err: Option<KernelError> = None;
     let fg;
     {
         let _g = CONSOLE_SEM.lock();
@@ -584,33 +591,50 @@ pub fn vt_resize_all(cols: usize, rows: usize) -> Result<(), KernelError> {
             let Some(vc) = VC_TABLE.lock()[i].clone() else {
                 continue;
             };
-            let (ns, nu) = VcState::alloc_buffers(cols, rows)?;
+            let (cur_cols, cur_rows) = {
+                let st = vc.draw.lock();
+                (st.cols, st.rows)
+            };
+            let target_cols = if cols == 0 { cur_cols } else { cols };
+            let target_rows = if rows == 0 { cur_rows } else { rows };
+            let (ns, nu) = match VcState::alloc_buffers(target_cols, target_rows) {
+                Ok(b) => b,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            };
             let old_bufs = {
                 // SAFETY: `CONSOLE_SEM` is held.
                 let sw = unsafe { vc.ctl() }.sw;
                 let mut st = vc.draw.lock();
-                let old = st.resize_with_buffers(cols, rows, ns, nu);
-                let _ = sw.con_resize(&mut st, cols, rows);
+                let old = st.resize_with_buffers(target_cols, target_rows, ns, nu);
+                let _ = sw.con_resize(&mut st, target_cols, target_rows);
                 if i == fg && !st.kd_graphics {
                     st.flush_to(sw);
                 }
                 old
             };
             drop(old_bufs);
-            *slot = true;
+            *slot = Some((target_cols as u16, target_rows as u16));
         }
     }
-    let ws = Winsize {
-        ws_row: rows as u16,
-        ws_col: cols as u16,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    for (i, &was_resized) in resized.iter().enumerate() {
-        if was_resized && let Some(tty) = vt_tty_ptr(i) {
-            tty.do_resize(ws);
+    let mut any_resized = false;
+    for (i, slot) in resized.iter().enumerate() {
+        if let Some((c, r)) = *slot {
+            any_resized = true;
+            if let Some(tty) = vt_tty_ptr(i) {
+                tty.do_resize(Winsize {
+                    ws_row: r,
+                    ws_col: c,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                });
+            }
         }
     }
-    vt_event_post(VT_EVENT_RESIZE, fg, fg);
-    Ok(())
+    if any_resized {
+        vt_event_post(VT_EVENT_RESIZE, fg, fg);
+    }
+    if let Some(e) = err { Err(e) } else { Ok(()) }
 }
