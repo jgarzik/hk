@@ -23,6 +23,10 @@ members = [
     "usb/host/xhci_hcd",
     "usb/storage",
     "usb/serial/ftdi_sio",
+    "input/usbhid",
+    "input/virtio_input",
+    "input/atkbd",
+    "input/pcspkr",
 ]
 
 [workspace.package]

@@ -845,6 +845,26 @@ pub unsafe extern "C" fn hk_virtio_dev_cfg_read(
 }
 
 /// # Safety
+/// `vdev` must be live; `buf` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_virtio_dev_cfg_write(
+    vdev: *const HkVirtioDev,
+    off: u32,
+    buf: *const u8,
+    len: usize,
+) {
+    if vdev.is_null() || buf.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: caller contract.
+    let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
+    let _ = v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.cfg_write)(o.ctx, off, buf, len) };
+    });
+}
+
+/// # Safety
 /// `vdev` must be live; `cpus[..nr_cpus]` readable; `msix_out` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_virtio_dev_alloc_vectors(
@@ -1011,6 +1031,7 @@ mod ksym {
     hk_mod::export_symbol!(hk_virtio_dev_num_queues);
     hk_mod::export_symbol!(hk_virtio_dev_config_generation);
     hk_mod::export_symbol!(hk_virtio_dev_cfg_read);
+    hk_mod::export_symbol!(hk_virtio_dev_cfg_write);
     hk_mod::export_symbol!(hk_virtio_dev_alloc_vectors);
     hk_mod::export_symbol!(hk_virtio_dev_msix);
     hk_mod::export_symbol!(hk_virtio_dev_setup_vq);

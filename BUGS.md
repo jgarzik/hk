@@ -578,11 +578,8 @@ hub6, where Linux moves the port (uart_change_port).
   PL011 has no startup or
   shutdown (Linux pl011_startup/pl011_shutdown): its interrupts stay
   on while the port is down.
-- **Virtual terminal gaps (Phase 7.V P7–P9):** hardware keyboard `.ko`
-  drivers (`usbhid`, `i8042`/`atkbd`, `virtio_input`), font/unimap/
-  screen-map/colormap/tone ioctls (`KDFONTOP`, `GIO_UNIMAP`/`PIO_UNIMAP`,
-  `GIO_SCRNMAP`/`PIO_SCRNMAP`, `GIO_CMAP`/`PIO_CMAP`,
-  `KIOCSOUND`/`KDMKTONE`), and `virtio-gpu` 2D are not implemented.
+- **Virtual terminal gaps (Phase 7.V P9):** `virtio-gpu` 2D is not
+  implemented.
 
 ## Futex gaps
 

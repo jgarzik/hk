@@ -103,11 +103,85 @@ impl FbSurface {
         }
     }
 
-    /// Blit a 1-bit-per-pixel glyph at character cell `(char_x, char_y)`.
+    /// Blit a 1-bit-per-pixel glyph of arbitrary dimensions `(font_w, font_h)`
+    /// (`font_w` in `1..=32`) at character cell `(char_x, char_y)`.
     ///
     /// Assembles each glyph scanline into a stack buffer and flushes it with a
     /// single bulk `IoMem::copy_to` (64-bit aligned volatile stores) to maximize
     /// write-combining throughput and avoid per-pixel MMIO overhead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_glyph_dims(
+        &self,
+        char_x: u32,
+        char_y: u32,
+        font_w: u32,
+        font_h: u32,
+        glyph: &[u8],
+        fg: Color,
+        bg: Color,
+    ) {
+        let start_x = char_x.saturating_mul(font_w);
+        let start_y = char_y.saturating_mul(font_h);
+        if start_x >= self.width || start_y >= self.height || font_w == 0 || font_h == 0 {
+            return;
+        }
+        let vis_w = font_w.min(self.width - start_x).min(32) as usize;
+        let stride = font_w.div_ceil(8) as usize;
+        let fg_px = fg.to_pixel(self.format);
+        let bg_px = bg.to_pixel(self.format);
+        let bpp = self.bytes_per_pixel() as usize;
+        let x_off = (start_x as usize) * bpp;
+
+        // Up to 32 pixels * 4 bytes = 128 bytes per glyph scanline.
+        let mut row_buf = [0u8; 128];
+        let row_bytes = vis_w * bpp;
+
+        for row_idx in 0..font_h as usize {
+            let y = start_y + row_idx as u32;
+            if y >= self.height {
+                break;
+            }
+            let row_start = row_idx.saturating_mul(stride);
+            let row_slice = glyph.get(row_start..row_start + stride).unwrap_or(&[]);
+            let bit_set = |bit_idx: usize| -> bool {
+                let byte = row_slice.get(bit_idx / 8).copied().unwrap_or(0);
+                (byte >> (7 - (bit_idx % 8))) & 1 != 0
+            };
+            match self.format {
+                PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => {
+                    let fg_b = fg_px.to_ne_bytes();
+                    let bg_b = bg_px.to_ne_bytes();
+                    for bit_idx in 0..vis_w {
+                        let px = if bit_set(bit_idx) { fg_b } else { bg_b };
+                        let off = bit_idx * 4;
+                        row_buf[off..off + 4].copy_from_slice(&px);
+                    }
+                }
+                PixelFormat::Rgb888 => {
+                    let fg_b = [fg.b, fg.g, fg.r];
+                    let bg_b = [bg.b, bg.g, bg.r];
+                    for bit_idx in 0..vis_w {
+                        let px = if bit_set(bit_idx) { fg_b } else { bg_b };
+                        let off = bit_idx * 3;
+                        row_buf[off..off + 3].copy_from_slice(&px);
+                    }
+                }
+                PixelFormat::Rgb565 => {
+                    let fg_b = (fg_px as u16).to_ne_bytes();
+                    let bg_b = (bg_px as u16).to_ne_bytes();
+                    for bit_idx in 0..vis_w {
+                        let px = if bit_set(bit_idx) { fg_b } else { bg_b };
+                        let off = bit_idx * 2;
+                        row_buf[off..off + 2].copy_from_slice(&px);
+                    }
+                }
+            }
+            let offset = (y as usize) * (self.pitch as usize) + x_off;
+            self.io.copy_to(offset, &row_buf[..row_bytes]);
+        }
+    }
+
+    /// Blit a 1-bit-per-pixel glyph at character cell `(char_x, char_y)`.
     pub fn blit_glyph(
         &self,
         char_x: u32,
@@ -117,70 +191,15 @@ impl FbSurface {
         fg: Color,
         bg: Color,
     ) {
-        let start_x = char_x.saturating_mul(u32::from(font.width));
-        let start_y = char_y.saturating_mul(u32::from(font.height));
-        if start_x >= self.width || start_y >= self.height {
-            return;
-        }
-        let vis_w = u32::from(font.width).min(self.width - start_x).min(8) as usize;
-        let fg_px = fg.to_pixel(self.format);
-        let bg_px = bg.to_pixel(self.format);
-        let bpp = self.bytes_per_pixel() as usize;
-        let x_off = (start_x as usize) * bpp;
-
-        // Up to 8 pixels * 4 bytes = 32 bytes per glyph scanline.
-        let mut row_buf = [0u8; 32];
-        let row_bytes = vis_w * bpp;
-
-        for (row_idx, &row_bits) in glyph.iter().enumerate() {
-            let y = start_y + row_idx as u32;
-            if y >= self.height {
-                break;
-            }
-            match self.format {
-                PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => {
-                    let fg_b = fg_px.to_ne_bytes();
-                    let bg_b = bg_px.to_ne_bytes();
-                    for bit_idx in 0..vis_w {
-                        let px = if (row_bits >> (7 - bit_idx)) & 1 != 0 {
-                            fg_b
-                        } else {
-                            bg_b
-                        };
-                        let off = bit_idx * 4;
-                        row_buf[off..off + 4].copy_from_slice(&px);
-                    }
-                }
-                PixelFormat::Rgb888 => {
-                    let fg_b = [fg.b, fg.g, fg.r];
-                    let bg_b = [bg.b, bg.g, bg.r];
-                    for bit_idx in 0..vis_w {
-                        let px = if (row_bits >> (7 - bit_idx)) & 1 != 0 {
-                            fg_b
-                        } else {
-                            bg_b
-                        };
-                        let off = bit_idx * 3;
-                        row_buf[off..off + 3].copy_from_slice(&px);
-                    }
-                }
-                PixelFormat::Rgb565 => {
-                    let fg_b = (fg_px as u16).to_ne_bytes();
-                    let bg_b = (bg_px as u16).to_ne_bytes();
-                    for bit_idx in 0..vis_w {
-                        let px = if (row_bits >> (7 - bit_idx)) & 1 != 0 {
-                            fg_b
-                        } else {
-                            bg_b
-                        };
-                        let off = bit_idx * 2;
-                        row_buf[off..off + 2].copy_from_slice(&px);
-                    }
-                }
-            }
-            let offset = (y as usize) * (self.pitch as usize) + x_off;
-            self.io.copy_to(offset, &row_buf[..row_bytes]);
-        }
+        self.blit_glyph_dims(
+            char_x,
+            char_y,
+            u32::from(font.width),
+            u32::from(font.height),
+            glyph,
+            fg,
+            bg,
+        );
     }
 
     /// Clear the entire surface to `color`.

@@ -4,6 +4,9 @@
 //! (and `CONSOLE_SEM` held except on the panic path), so renderer methods must
 //! never sleep or allocate.
 
+use crate::util::error::KernelError;
+
+use super::font::{FontSetResult, VtFont};
 use super::vc::VcState;
 
 /// Direction for [`Consw::con_scroll`].
@@ -124,5 +127,34 @@ pub trait Consw: Send + Sync {
     fn con_build_attr(&self, vc: &VcState, spec: CellAttrSpec) -> Option<u8> {
         let _ = (vc, spec);
         None
+    }
+
+    /// Read the active console font (called under `CONSOLE_SEM`, NOT `Vc.draw`).
+    fn con_font_get(
+        &self,
+        _vc_num: usize,
+        _vpitch: u32,
+        _want_data: bool,
+    ) -> Result<VtFont, KernelError> {
+        Err(KernelError::NotImplemented)
+    }
+
+    /// Load a console font (called under `CONSOLE_SEM`, NOT `Vc.draw`).
+    fn con_font_set(
+        &self,
+        _vc_num: usize,
+        _font: &VtFont,
+        _flags: u32,
+    ) -> Result<FontSetResult, KernelError> {
+        Err(KernelError::NotImplemented)
+    }
+
+    /// Restore the default console font (called under `CONSOLE_SEM`, NOT `Vc.draw`).
+    fn con_font_default(
+        &self,
+        _vc_num: usize,
+        _name: Option<&str>,
+    ) -> Result<FontSetResult, KernelError> {
+        Err(KernelError::NotImplemented)
     }
 }

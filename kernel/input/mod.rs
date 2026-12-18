@@ -240,7 +240,7 @@ pub struct InputDevConfig {
     pub uniq: String,
     pub id: InputId,
     pub caps: InputCaps,
-    pub absinfo: Option<[InputAbsInfo; ABS_CNT]>,
+    pub absinfo: Option<Box<[InputAbsInfo; ABS_CNT]>>,
     pub keycode_map: Vec<u16>,
     pub ops: Option<Arc<dyn InputDevOps>>,
 }
@@ -291,7 +291,7 @@ impl InputDev {
     /// Allocate a new [`InputDev`] from `cfg` (not yet registered).
     pub fn try_new(mut cfg: InputDevConfig) -> Result<Arc<Self>, KernelError> {
         let absinfo = if let Some(arr) = cfg.absinfo {
-            Some(try_box(arr)?)
+            Some(arr)
         } else if cfg.caps.evbit.test(EV_ABS as usize) {
             Some(try_box([InputAbsInfo::default(); ABS_CNT])?)
         } else {

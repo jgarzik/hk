@@ -3,7 +3,7 @@
 //!
 //! Zero heap allocations: runs under `Vc.draw` (`IrqSpinlock`).
 
-use super::consolemap::{CharsetMap, translate_byte, uni_to_glyph};
+use super::consolemap::{CharsetMap, translate_byte};
 use super::consw::Consw;
 use super::vc::{DEFAULT_PALETTE, VcState};
 
@@ -273,7 +273,7 @@ fn emit_unicode(vc: &mut VcState, ch: u32, sw: Option<&dyn Consw>) {
     if vc.decim {
         vc.insert_char(1);
     }
-    let glyph = uni_to_glyph(ch);
+    let glyph = vc.conv_uni_to_glyph(ch);
     vc.put_cell(glyph, ch, sw);
 }
 

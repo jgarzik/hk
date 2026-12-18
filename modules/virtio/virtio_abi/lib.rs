@@ -49,6 +49,7 @@ pub mod feature {
 pub mod id {
     pub const NET: u32 = 1;
     pub const BLOCK: u32 = 2;
+    pub const INPUT: u32 = 18;
 }
 
 /// Transport feature bits a driver always accepts when offered.
@@ -141,6 +142,7 @@ pub struct HkVirtioTransportOps {
     pub num_queues: unsafe extern "C" fn(ctx: *mut c_void) -> u16,
     pub config_generation: unsafe extern "C" fn(ctx: *mut c_void) -> u8,
     pub cfg_read: unsafe extern "C" fn(ctx: *mut c_void, off: u32, buf: *mut u8, len: usize),
+    pub cfg_write: unsafe extern "C" fn(ctx: *mut c_void, off: u32, buf: *const u8, len: usize),
     pub alloc_vectors: unsafe extern "C" fn(
         ctx: *mut c_void,
         cpus: *const u32,
@@ -221,6 +223,7 @@ unsafe extern "C" {
     pub fn hk_virtio_dev_num_queues(vdev: *const HkVirtioDev) -> u16;
     pub fn hk_virtio_dev_config_generation(vdev: *const HkVirtioDev) -> u8;
     pub fn hk_virtio_dev_cfg_read(vdev: *const HkVirtioDev, off: u32, buf: *mut u8, len: usize);
+    pub fn hk_virtio_dev_cfg_write(vdev: *const HkVirtioDev, off: u32, buf: *const u8, len: usize);
     pub fn hk_virtio_dev_alloc_vectors(
         vdev: *const HkVirtioDev,
         cpus: *const u32,
@@ -465,6 +468,18 @@ impl VirtioDevRef {
 
     pub fn cfg64(&self, off: u32) -> u64 {
         u64::from(self.cfg32(off)) | (u64::from(self.cfg32(off.saturating_add(4))) << 32)
+    }
+
+    pub fn cfg_read_bytes(&self, off: u32, dst: &mut [u8]) {
+        if !dst.is_empty() {
+            // SAFETY: `self.raw` is live; `dst` is writable.
+            unsafe { hk_virtio_dev_cfg_read(self.raw, off, dst.as_mut_ptr(), dst.len()) };
+        }
+    }
+
+    pub fn cfg_write8(&self, off: u32, val: u8) {
+        // SAFETY: `self.raw` is live; `&val` is readable for 1 byte.
+        unsafe { hk_virtio_dev_cfg_write(self.raw, off, &raw const val, 1) };
     }
 
     pub fn alloc_vectors(&self, cpus: &[u32]) -> ModResult<bool> {

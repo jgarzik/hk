@@ -233,6 +233,18 @@ pub struct HkTraceEvent {
     _opaque: [u8; 0],
 }
 
+/// Opaque input device builder (`Box<InputDevConfig>`) before registration.
+#[repr(C)]
+pub struct HkInputBuilder {
+    _opaque: [u8; 0],
+}
+
+/// Opaque registered input device (`Arc<InputDev>`).
+#[repr(C)]
+pub struct HkInputDev {
+    _opaque: [u8; 0],
+}
+
 // ============================================================================
 // Constants
 // ============================================================================
@@ -278,6 +290,17 @@ pub const HK_CON_CONSDEV: u16 = 1 << 3;
 
 /// PCI wildcard ID (match `hw::pci::driver::PCI_ANY_ID`).
 pub const HK_PCI_ANY_ID: u32 = !0;
+
+/// Capability bitmap selector for `hk_input_builder_set_bit`.
+pub const HK_INPUT_BIT_EV: u32 = 0;
+pub const HK_INPUT_BIT_KEY: u32 = 1;
+pub const HK_INPUT_BIT_REL: u32 = 2;
+pub const HK_INPUT_BIT_ABS: u32 = 3;
+pub const HK_INPUT_BIT_MSC: u32 = 4;
+pub const HK_INPUT_BIT_LED: u32 = 5;
+pub const HK_INPUT_BIT_SND: u32 = 6;
+pub const HK_INPUT_BIT_SW: u32 = 7;
+pub const HK_INPUT_BIT_PROP: u32 = 8;
 
 // ============================================================================
 // Device model & sysfs ops tables
@@ -630,6 +653,42 @@ pub struct HkTtyOps {
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
 
+/// Input device identity (`input::codes::InputId`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkInputId {
+    pub bustype: u16,
+    pub vendor: u16,
+    pub product: u16,
+    pub version: u16,
+}
+
+/// Input absolute-axis parameters (`input::codes::InputAbsInfo`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkInputAbsInfo {
+    pub value: i32,
+    pub minimum: i32,
+    pub maximum: i32,
+    pub fuzz: i32,
+    pub flat: i32,
+    pub resolution: i32,
+}
+
+/// Operations table for a loadable input device (`input::InputDevOps`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkInputDevOps {
+    pub ctx: *mut c_void,
+    /// Device-directed event (`EV_LED`, `EV_SND`, `EV_REP`). Runs under
+    /// `InputDev.event_lock` (`IrqSpinlock`) — MUST NOT sleep or allocate.
+    pub event:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, type_: u16, code: u16, value: i32) -> i32>,
+    pub open: Option<unsafe extern "C" fn(ctx: *mut c_void) -> i32>,
+    pub close: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,5 +726,8 @@ mod tests {
         assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
         assert_eq!(size_of::<HkDiskOps>(), 32);
         assert_eq!(size_of::<HkTtyOps>(), 104);
+        assert_eq!(size_of::<HkInputId>(), 8);
+        assert_eq!(size_of::<HkInputAbsInfo>(), 24);
+        assert_eq!(size_of::<HkInputDevOps>(), 40);
     }
 }

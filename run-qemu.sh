@@ -215,6 +215,12 @@ setup_x86_config() {
 
     QEMU_ARGS+=("${QEMU_DISK[@]}")
 
+    # Hardware input devices (P7): USB HID boot keyboard + VirtIO keyboard
+    QEMU_ARGS+=(
+        -device usb-kbd,bus=xhci.0
+        -device virtio-keyboard-pci,disable-legacy=on
+    )
+
     # Network: virtio-net (or NIC=e1000) on the shared slirp network
     # (tools/qemu-net.sh)
     qemu_net_args "${NIC:-virtio}"
@@ -317,6 +323,12 @@ setup_arm_config() {
     fi
 
     QEMU_ARGS+=("${QEMU_DISK[@]}")
+
+    # Hardware input devices (P7): USB HID boot keyboard + VirtIO keyboard
+    QEMU_ARGS+=(
+        -device usb-kbd,bus=xhci.0
+        -device virtio-keyboard-pci,disable-legacy=on
+    )
 
     # Network: virtio-net (or NIC=e1000) on the shared slirp network
     # (tools/qemu-net.sh)

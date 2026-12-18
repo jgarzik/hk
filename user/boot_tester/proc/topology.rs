@@ -1177,6 +1177,7 @@ fn test_module_usb_scsi_lifecycle() {
         }
     }
     let has_ftdi = contains_bytes(mtxt, b"ftdi_sio ");
+    let has_usbhid = contains_bytes(mtxt, b"usbhid ");
     #[cfg(target_arch = "x86_64")]
     if !has_ftdi {
         return fail_why(N, b"missing ftdi_sio on x86_64", 0);
@@ -1273,6 +1274,13 @@ fn test_module_usb_scsi_lifecycle() {
             return fail_why(N, b"rmmod ftdi_sio", r);
         }
     }
+    if has_usbhid {
+        let r = sys_delete_module(b"usbhid\0".as_ptr(), 0);
+        if r != 0 {
+            cleanup_trace();
+            return fail_why(N, b"rmmod usbhid", r);
+        }
+    }
 
     let usbfs_fd = sys_open(b"/dev/bus/usb/001/001\0".as_ptr(), O_RDONLY, 0);
     if usbfs_fd < 0 {
@@ -1335,6 +1343,7 @@ fn test_module_usb_scsi_lifecycle() {
         b"xhci_hcd ".as_slice(),
         b"usb_storage ".as_slice(),
         b"ftdi_sio ".as_slice(),
+        b"usbhid ".as_slice(),
     ] {
         if contains_bytes(mtxt, gone) {
             cleanup_trace();

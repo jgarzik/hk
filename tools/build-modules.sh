@@ -82,7 +82,16 @@ MODULES=(
     "hk-mod-xhci-hcd:hk_mod_xhci_hcd:xhci_hcd:drivers/usb/host"
     "hk-mod-usb-storage:hk_mod_usb_storage:usb_storage:drivers/usb/storage"
     "hk-mod-ftdi-sio:hk_mod_ftdi_sio:ftdi_sio:drivers/usb/serial"
+    "hk-mod-usbhid:hk_mod_usbhid:usbhid:drivers/hid"
+    "hk-mod-virtio-input:hk_mod_virtio_input:virtio_input:drivers/virtio"
 )
+
+if [ "$ARCH" = "x86_64" ]; then
+    MODULES+=(
+        "hk-mod-atkbd:hk_mod_atkbd:atkbd:drivers/input/keyboard"
+        "hk-mod-pcspkr:hk_mod_pcspkr:pcspkr:drivers/input/misc"
+    )
+fi
 
 for spec in "${MODULES[@]}"; do
     IFS=: read -r pkg lib mod subdir <<< "$spec"

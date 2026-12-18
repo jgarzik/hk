@@ -230,6 +230,13 @@ pub fn coldplug_modules() {
         let _ = sys_close(scsi_fd as u64);
         let _ = run_modprobe(b"sg\0");
     }
+
+    // Legacy x86 ISA input modules (no PCI/VirtIO/USB bus modalias).
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = run_modprobe(b"atkbd\0");
+        let _ = run_modprobe(b"pcspkr\0");
+    }
 }
 
 /// Read all of `path` into `buf` (NUL-terminated path); bytes read or

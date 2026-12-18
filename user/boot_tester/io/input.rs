@@ -7,24 +7,34 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
     O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK,
-    Timespec, sys_close, sys_ioctl, sys_nanosleep, sys_open, sys_poll, sys_read, sys_reboot_ret,
-    sys_rt_sigaction, sys_rt_sigprocmask, sys_write,
+    Timespec, sys_close, sys_delete_module, sys_ioctl, sys_nanosleep, sys_open, sys_poll, sys_read,
+    sys_reboot_ret, sys_rt_sigaction, sys_rt_sigprocmask, sys_write,
 };
 
 use crate::harness::{R, check, report_r};
-use crate::helpers::{print, println};
+use crate::helpers::{host_mode, print, println, run_modprobe};
 use crate::signal::signals::restorer_addr;
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_LED: u16 = 0x11;
+#[cfg(target_arch = "x86_64")]
+const EV_SND: u16 = 0x12;
 const EV_REP: u16 = 0x14;
 const SYN_REPORT: u16 = 0;
 const KEY_A: u16 = 30;
 const KEY_B: u16 = 48;
 const LED_CAPSL: u16 = 1;
+#[cfg(target_arch = "x86_64")]
+const SND_BELL: u16 = 1;
+#[cfg(target_arch = "x86_64")]
+const SND_TONE: u16 = 2;
 const BUS_VIRTUAL: u16 = 0x06;
 const CLOCK_MONOTONIC: i32 = 1;
+#[cfg(target_arch = "x86_64")]
+const KDGETKEYCODE: u64 = 0x4B4C;
+#[cfg(target_arch = "x86_64")]
+const KDSETKEYCODE: u64 = 0x4B4D;
 
 const ENOENT: i64 = -2;
 const EAGAIN: i64 = -11;
@@ -564,6 +574,244 @@ pub fn run_tests() {
         }
         Err(e) => report_r(b"KBD", Err(e)),
     }
+    match test_hw_input_drivers() {
+        Ok(None) => report_r(b"INPUT_HW", Ok(())),
+        Ok(Some(reason)) => {
+            print(b"INPUT_HW:SKIP ");
+            println(reason);
+        }
+        Err(e) => report_r(b"INPUT_HW", Err(e)),
+    }
+    match test_atkbd_diff() {
+        Ok(None) => report_r(b"ATKBD", Ok(())),
+        Ok(Some(reason)) => {
+            print(b"ATKBD:SKIP ");
+            println(reason);
+        }
+        Err(e) => report_r(b"ATKBD", Err(e)),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KbKeycode {
+    scancode: u32,
+    keycode: u32,
+}
+
+fn test_atkbd_diff() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Ok(Some(b"x86-only AT keyboard"))
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let fd = find_evdev_by_name(b"AT Translated Set 2 keyboard")
+            .ok_or((b"atkbd_evdev_missing".as_slice(), 0))?;
+        let cap_r = check_kbd_evdev_caps(fd, b"atkbd_caps");
+        let _ = sys_close(fd as u64);
+        cap_r?;
+
+        let tfd = sys_open(b"/dev/tty1\0".as_ptr(), O_RDWR | O_NONBLOCK | O_NOCTTY, 0);
+        if tfd < 0 {
+            return Err((b"atkbd_open_tty1", tfd));
+        }
+        let r = (|| -> R {
+            let mut kc = KbKeycode {
+                scancode: 0x1e,
+                keycode: 0,
+            };
+            let rc = sys_ioctl(tfd as i32, KDGETKEYCODE, (&raw mut kc) as u64);
+            check(
+                b"kdgetkeycode_a",
+                rc == 0 && kc.keycode == u32::from(KEY_A),
+                i64::from(kc.keycode),
+            )?;
+
+            let set_b = KbKeycode {
+                scancode: 0x1e,
+                keycode: u32::from(KEY_B),
+            };
+            let rc = sys_ioctl(tfd as i32, KDSETKEYCODE, (&raw const set_b) as u64);
+            check(b"kdsetkeycode_b", rc == 0, rc)?;
+            let mut check_kc = KbKeycode {
+                scancode: 0x1e,
+                keycode: 0,
+            };
+            let rc = sys_ioctl(tfd as i32, KDGETKEYCODE, (&raw mut check_kc) as u64);
+            let restore = KbKeycode {
+                scancode: 0x1e,
+                keycode: u32::from(KEY_A),
+            };
+            let _ = sys_ioctl(tfd as i32, KDSETKEYCODE, (&raw const restore) as u64);
+            check(
+                b"kdgetkeycode_b",
+                rc == 0 && check_kc.keycode == u32::from(KEY_B),
+                i64::from(check_kc.keycode),
+            )?;
+            Ok(())
+        })();
+        let _ = sys_close(tfd as u64);
+        r?;
+        Ok(None)
+    }
+}
+
+fn find_evdev_by_prefix(prefix: &[u8]) -> Option<i64> {
+    let mut path = *b"/dev/input/event00\0";
+    for i in 0..32usize {
+        if i < 10 {
+            path[16] = b'0' + i as u8;
+            path[17] = 0;
+        } else {
+            path[16] = b'0' + (i / 10) as u8;
+            path[17] = b'0' + (i % 10) as u8;
+            path[18] = 0;
+        }
+        let fd = sys_open(path.as_ptr(), O_RDWR | O_NONBLOCK, 0);
+        if fd < 0 {
+            continue;
+        }
+        let mut nbuf = [0u8; 64];
+        let r = sys_ioctl(
+            fd as i32,
+            ior(b'E', 0x06, nbuf.len()),
+            nbuf.as_mut_ptr() as u64,
+        );
+        if r > 0 {
+            let slen = nbuf.iter().position(|&b| b == 0).unwrap_or(nbuf.len());
+            if slen >= prefix.len() && &nbuf[..prefix.len()] == prefix {
+                return Some(fd);
+            }
+        }
+        let _ = sys_close(fd as u64);
+    }
+    None
+}
+
+fn check_kbd_evdev_caps(fd: i64, tag: &'static [u8]) -> R {
+    let mut evbits = [0u8; 8];
+    let r = sys_ioctl(
+        fd as i32,
+        ior(b'E', 0x20, evbits.len()),
+        evbits.as_mut_ptr() as u64,
+    );
+    check(tag, r >= 0 && (evbits[0] & (1 << EV_KEY)) != 0, r)?;
+    let mut keybits = [0u8; 96];
+    let r = sys_ioctl(
+        fd as i32,
+        ior(b'E', 0x20 + EV_KEY as u8, keybits.len()),
+        keybits.as_mut_ptr() as u64,
+    );
+    let has_a = (keybits[(KEY_A as usize) / 8] & (1 << ((KEY_A as usize) % 8))) != 0;
+    let has_enter = (keybits[(KEY_ENTER as usize) / 8] & (1 << ((KEY_ENTER as usize) % 8))) != 0;
+    check(tag, r >= 0 && has_a && has_enter, r)
+}
+
+fn test_hw_input_drivers() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
+    if host_mode() {
+        return Ok(Some(b"hk loadable input modules"));
+    }
+
+    // 1. Verify USB HID boot keyboard (`usbhid.ko`) probed via coldplug
+    let usb_fd =
+        find_evdev_by_prefix(b"USB HID Keyboard").ok_or((b"usbhid_evdev_missing".as_slice(), 0))?;
+    let r = check_kbd_evdev_caps(usb_fd, b"usbhid_caps");
+    let _ = sys_close(usb_fd as u64);
+    r?;
+
+    // 2. Verify VirtIO keyboard (`virtio_input.ko`) probed via coldplug
+    let vi_fd = find_evdev_by_prefix(b"QEMU Virtio Keyboard")
+        .ok_or((b"virtio_input_evdev_missing".as_slice(), 0))?;
+    check_kbd_evdev_caps(vi_fd, b"virtio_input_caps")?;
+
+    // 3. Unload `virtio_input` WHILE `vi_fd` is still open, then close `vi_fd`
+    //    after rmmod (exercises ModInputDevOps synchronous detach).
+    let rm = sys_delete_module(b"virtio_input\0".as_ptr(), 0);
+    let _ = sys_close(vi_fd as u64);
+    check(b"rmmod_virtio_input", rm == 0, rm)?;
+    check(
+        b"virtio_input_gone",
+        find_evdev_by_prefix(b"QEMU Virtio Keyboard").is_none(),
+        0,
+    )?;
+    check(b"modprobe_virtio_input", run_modprobe(b"virtio_input\0"), 0)?;
+    let vi_fd2 = find_evdev_by_prefix(b"QEMU Virtio Keyboard")
+        .ok_or((b"virtio_input_reprobe_missing".as_slice(), 0))?;
+    let r = check_kbd_evdev_caps(vi_fd2, b"virtio_input_reprobe_caps");
+    let _ = sys_close(vi_fd2 as u64);
+    r?;
+
+    // 4. Clean rmmod + modprobe cycle for `usbhid`
+    let rm = sys_delete_module(b"usbhid\0".as_ptr(), 0);
+    check(b"rmmod_usbhid", rm == 0, rm)?;
+    check(
+        b"usbhid_gone",
+        find_evdev_by_prefix(b"USB HID Keyboard").is_none(),
+        0,
+    )?;
+    check(b"modprobe_usbhid", run_modprobe(b"usbhid\0"), 0)?;
+    let usb_fd2 = find_evdev_by_prefix(b"USB HID Keyboard")
+        .ok_or((b"usbhid_reprobe_missing".as_slice(), 0))?;
+    let r = check_kbd_evdev_caps(usb_fd2, b"usbhid_reprobe_caps");
+    let _ = sys_close(usb_fd2 as u64);
+    r?;
+
+    // 5. On x86-64, verify clean rmmod + modprobe for x86-only `atkbd` and `pcspkr`
+    #[cfg(target_arch = "x86_64")]
+    {
+        let rm = sys_delete_module(b"atkbd\0".as_ptr(), 0);
+        check(b"rmmod_atkbd", rm == 0, rm)?;
+        check(
+            b"atkbd_gone",
+            find_evdev_by_name(b"AT Translated Set 2 keyboard").is_none(),
+            0,
+        )?;
+        check(b"modprobe_atkbd", run_modprobe(b"atkbd\0"), 0)?;
+        let at_fd = find_evdev_by_name(b"AT Translated Set 2 keyboard")
+            .ok_or((b"atkbd_reprobe_missing".as_slice(), 0))?;
+        let r = check_kbd_evdev_caps(at_fd, b"atkbd_reprobe_caps");
+        let _ = sys_close(at_fd as u64);
+        r?;
+
+        let spk_fd =
+            find_evdev_by_name(b"PC Speaker").ok_or((b"pcspkr_evdev_missing".as_slice(), 0))?;
+        let mut evbits = [0u8; 8];
+        let mut sndbits = [0u8; 8];
+        let r1 = sys_ioctl(
+            spk_fd as i32,
+            ior(b'E', 0x20, evbits.len()),
+            evbits.as_mut_ptr() as u64,
+        );
+        let r2 = sys_ioctl(
+            spk_fd as i32,
+            ior(b'E', 0x20 + EV_SND as u8, sndbits.len()),
+            sndbits.as_mut_ptr() as u64,
+        );
+        let _ = sys_close(spk_fd as u64);
+        let has_ev_snd = (evbits[(EV_SND as usize) / 8] & (1 << ((EV_SND as usize) % 8))) != 0;
+        let has_bell = (sndbits[0] & (1 << SND_BELL)) != 0;
+        let has_tone = (sndbits[0] & (1 << SND_TONE)) != 0;
+        check(
+            b"pcspkr_caps",
+            r1 >= 0 && r2 >= 0 && has_ev_snd && has_bell && has_tone,
+            i64::from(sndbits[0]),
+        )?;
+        let rm = sys_delete_module(b"pcspkr\0".as_ptr(), 0);
+        check(b"rmmod_pcspkr", rm == 0, rm)?;
+        check(
+            b"pcspkr_gone",
+            find_evdev_by_name(b"PC Speaker").is_none(),
+            0,
+        )?;
+        check(b"modprobe_pcspkr", run_modprobe(b"pcspkr\0"), 0)?;
+        let spk_fd2 =
+            find_evdev_by_name(b"PC Speaker").ok_or((b"pcspkr_reprobe_missing".as_slice(), 0))?;
+        let _ = sys_close(spk_fd2 as u64);
+    }
+
+    Ok(None)
 }
 
 // =============================================================================

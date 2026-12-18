@@ -12,10 +12,15 @@ use crate::tty::Tty;
 use crate::uaccess::{get_user, put_user};
 use crate::util::error::KernelError;
 
+use super::font::{
+    con_clear_unimap, con_font_op, con_get_cmap, con_get_scrnmap, con_get_unimap,
+    con_get_uniscrnmap, con_set_cmap, con_set_scrnmap, con_set_unimap, con_set_uniscrnmap,
+};
 use super::keyboard::{
-    shift_state, vt_do_diacrit, vt_do_kbkeycode_ioctl, vt_do_kdgetled, vt_do_kdgkb_ioctl,
-    vt_do_kdgkbled, vt_do_kdgkbmeta, vt_do_kdgkbmode, vt_do_kdkbdrep, vt_do_kdsetled,
-    vt_do_kdsigaccept, vt_do_kdsk_ioctl, vt_do_kdskbled, vt_do_kdskbmeta, vt_do_kdskbmode,
+    kd_mksound, shift_state, vt_do_diacrit, vt_do_kbkeycode_ioctl, vt_do_kdgetled,
+    vt_do_kdgkb_ioctl, vt_do_kdgkbled, vt_do_kdgkbmeta, vt_do_kdgkbmode, vt_do_kdkbdrep,
+    vt_do_kdsetled, vt_do_kdsigaccept, vt_do_kdsk_ioctl, vt_do_kdskbled, vt_do_kdskbmeta,
+    vt_do_kdskbmode,
 };
 use super::switch::{
     VtEvent, do_blank_screen_locked, do_unblank_screen_locked, is_blanked, set_console,
@@ -29,6 +34,10 @@ use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, vc_allocate_lock
 // Linux uapi ioctl numbers (include/uapi/linux/kd.h, vt.h, ioctls.h, tiocl.h)
 // =============================================================================
 
+/// Start sound generation (`0` = off, else `PIT_TICK_RATE / arg` Hz).
+pub const KIOCSOUND: u32 = 0x4B2F;
+/// Generate timed tone (`(ms << 16) | divisor`, `PIT_TICK_RATE / divisor` Hz).
+pub const KDMKTONE: u32 = 0x4B30;
 /// Get current LED lights (`LED_SCR` | `LED_NUM` | `LED_CAP`).
 pub const KDGETLED: u32 = 0x4B31;
 /// Set current LED lights (`<= 7` enters `LED_SHOW_IOCTL`; `> 7` reverts to flags).
@@ -41,6 +50,10 @@ pub const KDSETMODE: u32 = 0x4B3A;
 pub const KDGETMODE: u32 = 0x4B3B;
 /// Get keyboard mode (`K_RAW` / `K_XLATE` / `K_MEDIUMRAW` / `K_UNICODE` / `K_OFF`).
 pub const KDGKBMODE: u32 = 0x4B44;
+/// Get 8-bit screen map (`E_TABSZ = 256` bytes).
+pub const GIO_SCRNMAP: u32 = 0x4B40;
+/// Set 8-bit screen map (`E_TABSZ = 256` bytes).
+pub const PIO_SCRNMAP: u32 = 0x4B41;
 /// Set keyboard mode.
 pub const KDSKBMODE: u32 = 0x4B45;
 /// Get one keymap entry (`struct kbentry`).
@@ -71,6 +84,24 @@ pub const KDSKBMETA: u32 = 0x4B63;
 pub const KDGKBLED: u32 = 0x4B64;
 /// Set keyboard LED flags.
 pub const KDSKBLED: u32 = 0x4B65;
+/// Get Unicode-to-font mapping table (`struct unimapdesc`).
+pub const GIO_UNIMAP: u32 = 0x4B66;
+/// Put Unicode-to-font mapping table (`struct unimapdesc`).
+pub const PIO_UNIMAP: u32 = 0x4B67;
+/// Clear Unicode-to-font mapping table.
+pub const PIO_UNIMAPCLR: u32 = 0x4B68;
+/// Get 16-bit Unicode screen map (`256 * u16`).
+pub const GIO_UNISCRNMAP: u32 = 0x4B69;
+/// Set 16-bit Unicode screen map (`256 * u16`).
+pub const PIO_UNISCRNMAP: u32 = 0x4B6A;
+/// Get 16-color VGA palette colormap (`48` bytes).
+pub const GIO_CMAP: u32 = 0x4B70;
+/// Set 16-color VGA palette colormap (`48` bytes).
+pub const PIO_CMAP: u32 = 0x4B71;
+/// Console font operations (`struct console_font_op`).
+pub const KDFONTOP: u32 = 0x4B72;
+/// Standard PC PIT oscillator rate (Hz, Linux `PIT_TICK_RATE`).
+const PIT_TICK_RATE: u64 = 1_193_182;
 /// Get Unicode accent/diacritic table (`struct kbdiacrsuc`).
 pub const KDGKBDIACRUC: u32 = 0x4BFA;
 /// Set Unicode accent/diacritic table (`struct kbdiacrsuc`).
@@ -268,6 +299,68 @@ pub fn vt_ioctl(
     match cmd {
         KDGKBTYPE => {
             put_user(arg, KB_101)?;
+            Ok(0)
+        }
+        KIOCSOUND => {
+            if !perm {
+                return Err(KernelError::NotPermitted);
+            }
+            let hz = PIT_TICK_RATE
+                .checked_div(arg)
+                .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32);
+            kd_mksound(hz, 0);
+            Ok(0)
+        }
+        KDMKTONE => {
+            if !perm {
+                return Err(KernelError::NotPermitted);
+            }
+            let ms = ((arg >> 16) & 0xffff) as u32;
+            let count = if ms != 0 { arg & 0xffff } else { 0 };
+            let hz = PIT_TICK_RATE
+                .checked_div(count)
+                .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32);
+            kd_mksound(hz, ms);
+            Ok(0)
+        }
+        KDFONTOP => {
+            con_font_op(vc_idx, arg, perm)?;
+            Ok(0)
+        }
+        GIO_CMAP => {
+            con_get_cmap(arg)?;
+            Ok(0)
+        }
+        PIO_CMAP => {
+            con_set_cmap(arg, perm)?;
+            Ok(0)
+        }
+        GIO_SCRNMAP => {
+            con_get_scrnmap(arg)?;
+            Ok(0)
+        }
+        PIO_SCRNMAP => {
+            con_set_scrnmap(arg, perm)?;
+            Ok(0)
+        }
+        GIO_UNISCRNMAP => {
+            con_get_uniscrnmap(arg)?;
+            Ok(0)
+        }
+        PIO_UNISCRNMAP => {
+            con_set_uniscrnmap(arg, perm)?;
+            Ok(0)
+        }
+        GIO_UNIMAP => {
+            con_get_unimap(vc_idx, arg, perm)?;
+            Ok(0)
+        }
+        PIO_UNIMAP => {
+            con_set_unimap(vc_idx, arg, perm)?;
+            Ok(0)
+        }
+        PIO_UNIMAPCLR => {
+            con_clear_unimap(vc_idx, arg, perm)?;
             Ok(0)
         }
         KDGETLED => {
@@ -567,7 +660,13 @@ pub fn vt_ioctl(
             Ok(0)
         }
         VT_GETHIFONTMASK => {
-            put_user(arg, 0u16)?;
+            let mask = {
+                let _g = CONSOLE_SEM.lock();
+                VC_TABLE.lock()[vc_idx]
+                    .as_ref()
+                    .map_or(0u16, |vc| vc.draw.lock().hi_font_mask)
+            };
+            put_user(arg, mask)?;
             Ok(0)
         }
         VT_WAITEVENT => {

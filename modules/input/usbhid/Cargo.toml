@@ -1,0 +1,16 @@
+[package]
+name = "hk-mod-usbhid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+hk-usb-abi = { path = "../../usb/usb_abi" }
+
+[lints]
+workspace = true
