@@ -4,12 +4,12 @@ use alloc::string::String;
 
 use crate::dev::DeviceRef;
 use crate::drv_abi::{
-    HK_BIO_FLUSH, HK_BIO_READ, HK_BIO_WRITE, HkBio, HkBioList, HkBlkMq, HkDiskHandle, HkDiskOps,
-    HkMqDiskCallbacks, HkMqOps, HkQueueLimits, hk_bio_endio, hk_bio_list_push, hk_bio_op,
-    hk_bio_rq_nr_segs, hk_bio_rq_seg, hk_bio_sector, hk_bio_seg, hk_bio_seg_count,
-    hk_bio_set_status, hk_blkmq_complete, hk_blkmq_create, hk_blkmq_free, hk_blkmq_poll_all,
-    hk_blkmq_release, hk_disk_add, hk_disk_add_mq, hk_disk_del, hk_disk_name, hk_register_blkdev,
-    hk_unregister_blkdev,
+    HK_BIO_FLUSH, HK_BIO_READ, HK_BIO_WRITE, HkBio, HkBioList, HkBioSeg, HkBlkMq, HkDiskHandle,
+    HkDiskOps, HkMqDiskCallbacks, HkMqOps, HkQueueLimits, hk_bio_endio, hk_bio_list_push,
+    hk_bio_op, hk_bio_rq_fill_segs, hk_bio_rq_nr_segs, hk_bio_rq_seg, hk_bio_sector, hk_bio_seg,
+    hk_bio_seg_count, hk_bio_set_status, hk_blkmq_complete, hk_blkmq_create, hk_blkmq_free,
+    hk_blkmq_poll_all, hk_blkmq_release, hk_disk_add, hk_disk_add_mq, hk_disk_del, hk_disk_name,
+    hk_register_blkdev, hk_unregister_blkdev,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::sync::ModuleOwner;
@@ -105,6 +105,15 @@ impl BioRef {
         let ok =
             unsafe { hk_bio_rq_seg(self.raw, idx, &raw mut frame, &raw mut offset, &raw mut len) };
         ok.then_some(BioSeg { frame, offset, len })
+    }
+
+    /// Fill `out` with up to `out.len()` segments of the merged request in one O(N) pass.
+    pub fn rq_fill_segs(&self, out: &mut [HkBioSeg]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        // SAFETY: `self.raw` is live; `out` is writable for `out.len()` entries.
+        unsafe { hk_bio_rq_fill_segs(self.raw, out.as_mut_ptr(), out.len()) }
     }
 
     /// Set completion status without ending the bio (used before pushing onto `HkBioList`).

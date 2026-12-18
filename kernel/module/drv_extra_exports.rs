@@ -490,6 +490,38 @@ pub unsafe extern "C" fn hk_bio_rq_seg(
 }
 export_symbol!(hk_bio_rq_seg);
 
+/// Copy up to `cap` segments of `bio`'s merged request into `out` in a single
+/// O(N) pass, returning the number of segments written.
+///
+/// # Safety
+/// `bio` must be a live `*const HkBio` and `out` must be writable for `cap`
+/// `HkBioSeg` entries (when `cap > 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_bio_rq_fill_segs(
+    bio: *const HkBio,
+    out: *mut HkBioSeg,
+    cap: usize,
+) -> usize {
+    if bio.is_null() || out.is_null() || cap == 0 {
+        return 0;
+    }
+    // SAFETY: caller guarantees `bio` is live and `out` is writable for `cap` entries.
+    let b = unsafe { &*bio.cast::<Bio>() };
+    // SAFETY: caller contract.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    let mut n = 0usize;
+    for s in b.rq_segs().take(cap) {
+        dst[n] = HkBioSeg {
+            frame: s.frame,
+            offset: s.offset,
+            len: s.len,
+        };
+        n += 1;
+    }
+    n
+}
+export_symbol!(hk_bio_rq_fill_segs);
+
 /// Append a completed `bio` (with status already set via `hk_bio_set_status`)
 /// onto `list` inside `HkMqOps::complete`.
 ///
@@ -1615,31 +1647,32 @@ export_symbol!(hk_napi_destroy);
 /// Read one byte from x86 I/O port `port` (returns `0xff` on non-x86).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_ioport_inb(port: u16) -> u8 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::arch::x86_64::io::inb(port)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = port;
-        0xff
-    }
+    crate::arch::ioport_inb(port)
 }
 export_symbol!(hk_ioport_inb);
 
 /// Write one byte to x86 I/O port `port` (no-op on non-x86).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_ioport_outb(port: u16, val: u8) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::arch::x86_64::io::outb(port, val);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (port, val);
-    }
+    crate::arch::ioport_outb(port, val);
 }
 export_symbol!(hk_ioport_outb);
+
+/// Fill `buf[..len]` with cryptographically random bytes from the kernel CSPRNG
+/// (Linux `get_random_bytes`).
+///
+/// # Safety
+/// `buf` must be writable for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_get_random_bytes(buf: *mut u8, len: usize) {
+    if buf.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: caller guarantees `buf[..len]` is valid writable memory.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    let _ = crate::random::get_random_bytes(slice, 0);
+}
+export_symbol!(hk_get_random_bytes);
 
 // ============================================================================
 // 6. Input device C-ABI (`usbhid.ko`, `virtio_input.ko`, `atkbd.ko`, `pcspkr.ko`)

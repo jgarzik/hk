@@ -86,6 +86,10 @@ modules: build
 
 debug:
 	cd kernel && cargo build -p hk-kernel --target $(TARGET) $(KERNEL_FEATURES)
+	python3 tools/genmodcrc.py patch-kernel $(KERNEL_DEBUG) --symvers target/$(TARGET)/Module-debug.symvers
+
+modules-debug: debug
+	./tools/build-modules.sh x86_64 debug
 
 user:
 	$(MAKE) -C user
@@ -125,10 +129,10 @@ else
 	@grub-mkrescue -o target/hk-x86_64.iso target/iso 2>/dev/null
 endif
 
-iso-debug: debug user
+iso-debug: debug modules-debug user
 	@mkdir -p target/iso/boot/grub
 	@cp $(KERNEL_DEBUG) target/iso/boot/kernel
-	@cp target/user/initramfs-x86_64.cpio target/iso/boot/initramfs.cpio
+	@cat target/user/initramfs-x86_64.cpio target/modules/x86_64-debug/modules.cpio > target/iso/boot/initramfs.cpio
 ifdef MACHINE
 	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
 		echo "Error: Machine '$(MACHINE)' not found (missing boot/machines/$(MACHINE)/grub.cfg)"; \

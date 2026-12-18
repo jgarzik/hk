@@ -167,6 +167,15 @@ pub struct HkBio {
     _opaque: [u8; 0],
 }
 
+/// One physical segment from `Bio::rq_segs()` (used by `hk_bio_rq_fill_segs`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkBioSeg {
+    pub frame: u64,
+    pub offset: usize,
+    pub len: usize,
+}
+
 /// Opaque bio list (`&mut BioList`) passed to `HkMqOps::complete`.
 #[repr(C)]
 pub struct HkBioList {

@@ -438,9 +438,9 @@ mod driver {
         if vdev.has_feature(net_feature::MAC) {
             return vdev.read_config(|d| core::array::from_fn(|i| d.cfg8(cfg::MAC + i as u32)));
         }
-        // SAFETY: monotonic clock read has no preconditions.
-        let seed = unsafe { hk_mod::drv_abi::hk_monotonic_ns() }.to_le_bytes();
-        let mut mac = [seed[0], seed[1], seed[2], seed[3], seed[4], seed[5]];
+        let mut mac = [0u8; 6];
+        hk_mod::get_random_bytes(&mut mac);
+        // Set locally administered bit (bit 1), clear multicast bit (bit 0).
         mac[0] = (mac[0] & 0xFE) | 0x02;
         mac
     }

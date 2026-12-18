@@ -12,6 +12,7 @@ TOP=$(cd "$(dirname "$0")/.." && pwd)
 cd "$TOP"
 
 ARCH=${1:-x86_64}
+PROFILE=${2:-release}
 RELEASE=6.12.0-hk
 
 case "$ARCH" in
@@ -33,8 +34,23 @@ case "$ARCH" in
         ;;
 esac
 
-SYMVERS="$TOP/target/$RUST_TARGET/Module.symvers"
-KERNEL="$TOP/target/$RUST_TARGET/release/kernel"
+case "$PROFILE" in
+    release)
+        SYMVERS="$TOP/target/$RUST_TARGET/Module.symvers"
+        KERNEL="$TOP/target/$RUST_TARGET/release/kernel"
+        OUT_BASE="$TOP/target/modules/$ARCH"
+        ;;
+    debug)
+        SYMVERS="$TOP/target/$RUST_TARGET/Module-debug.symvers"
+        KERNEL="$TOP/target/$RUST_TARGET/debug/kernel"
+        OUT_BASE="$TOP/target/modules/$ARCH-debug"
+        ;;
+    *)
+        echo "build-modules: unsupported profile '$PROFILE' (use release or debug)" >&2
+        exit 1
+        ;;
+esac
+
 if [ ! -f "$KERNEL" ]; then
     echo "build-modules: missing kernel $KERNEL (build kernel first)" >&2
     exit 1
@@ -46,7 +62,6 @@ fi
 HOST_TRIPLE=$(rustc -vV | awk '/^host:/{print $2}')
 RUST_LLD="$(rustc --print sysroot)/lib/rustlib/$HOST_TRIPLE/bin/rust-lld"
 
-OUT_BASE="$TOP/target/modules/$ARCH"
 MOD_WORK="$OUT_BASE/work"
 ROOTFS="$OUT_BASE/rootfs"
 MOD_DIR="$ROOTFS/lib/modules/$RELEASE/kernel"

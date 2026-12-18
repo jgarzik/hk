@@ -138,6 +138,14 @@ pub struct HkBio {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkBioSeg {
+    pub frame: u64,
+    pub offset: usize,
+    pub len: usize,
+}
+
+#[repr(C)]
 pub struct HkBioList {
     _opaque: [u8; 0],
 }
@@ -1097,6 +1105,8 @@ unsafe extern "C" {
         offset_out: *mut usize,
         len_out: *mut usize,
     ) -> bool;
+    pub fn hk_bio_rq_fill_segs(bio: *const HkBio, out: *mut HkBioSeg, cap: usize) -> usize;
+    pub fn hk_get_random_bytes(buf: *mut u8, len: usize);
     pub fn hk_bio_list_push(list: *mut HkBioList, bio: *mut HkBio);
     pub fn hk_blkmq_create(
         hw_ops: *const HkMqOps,
