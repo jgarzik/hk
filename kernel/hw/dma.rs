@@ -9,42 +9,82 @@
 //!
 //! This module follows the Linux DMA API design:
 //! - dma_alloc_coherent / dma_free_coherent for device-accessible buffers
-//! - dma_map_single / dma_unmap_single for streaming mappings
+//! - dma_map_single / dma_unmap_single (and RAII [`DmaMapping`]) for streaming mappings
 //! - dma_map_sg / dma_unmap_sg for scatter-gather lists
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
+//! - [`DmaBox`] and [`DmaRing`] for owned coherent buffers and descriptor rings
+//!   with bounds-checked volatile access
 
-use crate::arch::{CurrentArch, DmaSyncOps, phys_to_virt, virt_to_phys};
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+use core::mem::{ManuallyDrop, align_of, size_of};
+use core::ptr::{NonNull, read_volatile, write_volatile};
+use core::sync::atomic::{Ordering, fence};
+
+use crate::arch::{CurrentArch, DmaSyncOps, barrier, phys_to_virt, virt_to_phys};
 use crate::mm::frame_alloc::{FRAME_SIZE, FrameAllocator};
 use crate::mm::page_alloc::Gfp;
-use alloc::vec::Vec;
+use crate::util::pod::Pod;
 
 /// DMA address type - what devices see
 ///
 /// This is NOT always equal to physical address. With an IOMMU,
 /// dma_addr may be an I/O virtual address (IOVA) that the IOMMU
 /// translates to the actual physical address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+///
+/// The inner value is private so drivers can only obtain a `DmaAddr` from
+/// DMA allocation/mapping APIs or checked offset arithmetic on an existing
+/// valid `DmaAddr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct DmaAddr(pub u64);
+pub struct DmaAddr(u64);
 
 impl DmaAddr {
     /// Invalid/error DMA address
     pub const INVALID: DmaAddr = DmaAddr(0);
 
-    /// Check if this is a valid DMA address
-    pub fn is_valid(&self) -> bool {
+    /// Check if this is a valid (non-zero) DMA address
+    #[inline]
+    pub const fn is_valid(self) -> bool {
         self.0 != 0
     }
 
-    /// Get raw u64 value
-    pub fn as_u64(&self) -> u64 {
+    /// Raw u64 value for programming hardware registers
+    #[inline]
+    pub const fn raw(self) -> u64 {
         self.0
     }
-}
 
-impl From<u64> for DmaAddr {
-    fn from(addr: u64) -> Self {
-        DmaAddr(addr)
+    /// Alias for [`Self::raw`]
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Checked byte-offset addition; returns `None` if `self` is invalid or overflows
+    #[inline]
+    pub const fn add(self, offset: u64) -> Option<Self> {
+        if self.0 == 0 {
+            return None;
+        }
+        match self.0.checked_add(offset) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    /// Checked `usize` byte-offset addition; returns `None` if `self` is invalid or overflows
+    #[inline]
+    pub const fn offset(self, bytes: usize) -> Option<Self> {
+        self.add(bytes as u64)
+    }
+
+    /// Checked byte distance from `base` to `self`
+    #[inline]
+    pub const fn checked_sub(self, base: Self) -> Option<u64> {
+        if self.0 == 0 || base.0 == 0 {
+            return None;
+        }
+        self.0.checked_sub(base.0)
     }
 }
 
@@ -131,6 +171,14 @@ impl DmaCoherent {
         self.dma_addr
     }
 
+    /// Checked device address at `byte_off` inside this allocation
+    #[inline]
+    pub fn dma_addr_at(&self, byte_off: usize) -> Option<DmaAddr> {
+        (byte_off < self.size)
+            .then(|| self.dma_addr.offset(byte_off))
+            .flatten()
+    }
+
     /// Size of the allocation in bytes
     #[inline]
     pub fn size(&self) -> usize {
@@ -143,19 +191,142 @@ impl DmaCoherent {
         self.cpu_addr.cast::<T>()
     }
 
+    /// Volatile read of `T` at `byte_off` (panics if out of bounds or misaligned)
+    #[inline]
+    pub fn read_volatile<T: Pod>(&self, byte_off: usize) -> T {
+        let sz = size_of::<T>();
+        let addr = self.cpu_addr.addr().wrapping_add(byte_off);
+        assert!(
+            byte_off.checked_add(sz).is_some_and(|end| end <= self.size)
+                && addr.is_multiple_of(align_of::<T>()),
+            "DmaCoherent::read_volatile out of bounds or misaligned (off={byte_off:#x}, size={sz}, cap={:#x})",
+            self.size
+        );
+        // SAFETY: bounds and alignment verified above; `T: Pod` accepts any bit pattern.
+        unsafe { read_volatile(self.cpu_addr.add(byte_off).cast::<T>()) }
+    }
+
+    /// Volatile write of `T` at `byte_off` (panics if out of bounds or misaligned)
+    #[inline]
+    pub fn write_volatile<T: Pod>(&self, byte_off: usize, val: T) {
+        let sz = size_of::<T>();
+        let addr = self.cpu_addr.addr().wrapping_add(byte_off);
+        assert!(
+            byte_off.checked_add(sz).is_some_and(|end| end <= self.size)
+                && addr.is_multiple_of(align_of::<T>()),
+            "DmaCoherent::write_volatile out of bounds or misaligned (off={byte_off:#x}, size={sz}, cap={:#x})",
+            self.size
+        );
+        // SAFETY: bounds and alignment verified above; `T: Pod` has no uninitialized bytes.
+        unsafe { write_volatile(self.cpu_addr.add(byte_off).cast::<T>(), val) };
+    }
+
+    /// Volatile copy from `src` into `[byte_off, byte_off + src.len())`
+    pub fn copy_from_slice(&self, byte_off: usize, src: &[u8]) {
+        let len = src.len();
+        assert!(
+            byte_off
+                .checked_add(len)
+                .is_some_and(|end| end <= self.size),
+            "DmaCoherent::copy_from_slice out of bounds (off={byte_off:#x}, len={len:#x}, cap={:#x})",
+            self.size
+        );
+        let mut i = 0;
+        let base = self.cpu_addr;
+        while i < len && !(base.addr() + byte_off + i).is_multiple_of(8) {
+            // SAFETY: `byte_off + i < self.size` verified above.
+            unsafe { write_volatile(base.add(byte_off + i), src[i]) };
+            i += 1;
+        }
+        while i + 8 <= len {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&src[i..i + 8]);
+            // SAFETY: 8-byte aligned address within `self.size`.
+            unsafe { write_volatile(base.add(byte_off + i).cast::<u64>(), u64::from_ne_bytes(b)) };
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: `byte_off + i < self.size` verified above.
+            unsafe { write_volatile(base.add(byte_off + i), src[i]) };
+            i += 1;
+        }
+    }
+
+    /// Volatile copy from `[byte_off, byte_off + dst.len())` into `dst`
+    pub fn copy_to_slice(&self, byte_off: usize, dst: &mut [u8]) {
+        let len = dst.len();
+        assert!(
+            byte_off
+                .checked_add(len)
+                .is_some_and(|end| end <= self.size),
+            "DmaCoherent::copy_to_slice out of bounds (off={byte_off:#x}, len={len:#x}, cap={:#x})",
+            self.size
+        );
+        let mut i = 0;
+        let base = self.cpu_addr;
+        while i < len && !(base.addr() + byte_off + i).is_multiple_of(8) {
+            // SAFETY: `byte_off + i < self.size` verified above.
+            dst[i] = unsafe { read_volatile(base.add(byte_off + i)) };
+            i += 1;
+        }
+        while i + 8 <= len {
+            // SAFETY: 8-byte aligned address within `self.size`.
+            let word = unsafe { read_volatile(base.add(byte_off + i).cast::<u64>()) };
+            dst[i..i + 8].copy_from_slice(&word.to_ne_bytes());
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: `byte_off + i < self.size` verified above.
+            dst[i] = unsafe { read_volatile(base.add(byte_off + i)) };
+            i += 1;
+        }
+    }
+
+    /// Volatile zero of `[byte_off, byte_off + len)`
+    pub fn zero_range(&self, byte_off: usize, len: usize) {
+        assert!(
+            byte_off
+                .checked_add(len)
+                .is_some_and(|end| end <= self.size),
+            "DmaCoherent::zero_range out of bounds (off={byte_off:#x}, len={len:#x}, cap={:#x})",
+            self.size
+        );
+        let mut i = 0;
+        let base = self.cpu_addr;
+        while i < len && !(base.addr() + byte_off + i).is_multiple_of(8) {
+            // SAFETY: `byte_off + i < self.size` verified above.
+            unsafe { write_volatile(base.add(byte_off + i), 0u8) };
+            i += 1;
+        }
+        while i + 8 <= len {
+            // SAFETY: 8-byte aligned address within `self.size`.
+            unsafe { write_volatile(base.add(byte_off + i).cast::<u64>(), 0u64) };
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: `byte_off + i < self.size` verified above.
+            unsafe { write_volatile(base.add(byte_off + i), 0u8) };
+            i += 1;
+        }
+    }
+
     /// Get a slice view of the coherent memory
     ///
     /// # Safety
-    /// Caller must ensure exclusive access and proper synchronization.
+    /// Caller must ensure exclusive access (no concurrent device writes) and
+    /// proper synchronization.
     pub unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: caller contract guarantees exclusive access to `[cpu_addr, cpu_addr + size)`.
         unsafe { core::slice::from_raw_parts(self.cpu_addr, self.size) }
     }
 
     /// Get a mutable slice view of the coherent memory
     ///
     /// # Safety
-    /// Caller must ensure exclusive access and proper synchronization.
+    /// Caller must ensure exclusive access (no concurrent device access) and
+    /// proper synchronization.
     pub unsafe fn as_slice_mut(&mut self) -> &mut [u8] {
+        // SAFETY: caller contract guarantees exclusive access to `[cpu_addr, cpu_addr + size)`.
         unsafe { core::slice::from_raw_parts_mut(self.cpu_addr, self.size) }
     }
 }
@@ -334,9 +505,12 @@ impl DmaOps for DirectDmaOps {
         &self,
         config: &DmaConfig,
         size: usize,
-        _align: usize,
+        align: usize,
         gfp: Gfp,
     ) -> Option<DmaCoherent> {
+        if size == 0 || align > FRAME_SIZE {
+            return None;
+        }
         // Calculate number of frames needed
         let num_frames = size.div_ceil(FRAME_SIZE);
 
@@ -344,7 +518,8 @@ impl DmaOps for DirectDmaOps {
         // allocated one by one are not, once memory has been freed
         if num_frames > 1 {
             let first_frame = self.frame_alloc.alloc_contig_gfp(num_frames, gfp)?;
-            let last = first_frame + (num_frames * FRAME_SIZE) as u64 - 1;
+            let span = (num_frames * FRAME_SIZE) as u64;
+            let last = first_frame.checked_add(span - 1)?;
             if !self.check_mask(last, config.coherent_dma_mask) {
                 for i in 0..num_frames {
                     self.frame_alloc.free(first_frame + (i * FRAME_SIZE) as u64);
@@ -352,13 +527,14 @@ impl DmaOps for DirectDmaOps {
                 return None;
             }
 
-            // Zero the memory (coherent memory should be zeroed)
+            let cpu_addr = phys_to_virt(first_frame);
+            // SAFETY: freshly allocated contiguous frames cover `size` writable bytes.
             unsafe {
-                core::ptr::write_bytes(phys_to_virt(first_frame), 0, size);
+                core::ptr::write_bytes(cpu_addr, 0, size);
             }
 
             return Some(DmaCoherent {
-                cpu_addr: phys_to_virt(first_frame),
+                cpu_addr,
                 dma_addr: DmaAddr(first_frame),
                 size,
             });
@@ -366,20 +542,20 @@ impl DmaOps for DirectDmaOps {
 
         // Single frame allocation
         let phys = self.frame_alloc.alloc_gfp(gfp)?;
-
-        // Check mask
-        if !self.check_mask(phys, config.coherent_dma_mask) {
+        let last = phys.checked_add((size - 1) as u64)?;
+        if !self.check_mask(last, config.coherent_dma_mask) {
             self.frame_alloc.free(phys);
             return None;
         }
 
-        // Zero the memory
+        let cpu_addr = phys_to_virt(phys);
+        // SAFETY: freshly allocated frame covers `size <= FRAME_SIZE` writable bytes.
         unsafe {
-            core::ptr::write_bytes(phys_to_virt(phys), 0, size);
+            core::ptr::write_bytes(cpu_addr, 0, size);
         }
 
         Some(DmaCoherent {
-            cpu_addr: phys_to_virt(phys),
+            cpu_addr,
             dma_addr: DmaAddr(phys),
             size,
         })
@@ -400,10 +576,13 @@ impl DmaOps for DirectDmaOps {
         size: usize,
         direction: DmaDirection,
     ) -> Option<DmaAddr> {
+        if size == 0 {
+            return None;
+        }
         let phys = self.cpu_to_phys(cpu_addr);
 
-        // Check that entire buffer fits in mask
-        let end_phys = phys + size as u64 - 1;
+        // Check that entire buffer fits in mask without wrap
+        let end_phys = phys.checked_add((size - 1) as u64)?;
         if !self.check_mask(end_phys, config.dma_mask) {
             return None;
         }
@@ -432,11 +611,16 @@ impl DmaOps for DirectDmaOps {
         sg: &[(*const u8, usize)],
         direction: DmaDirection,
     ) -> Option<DmaSgList> {
-        let mut entries = Vec::with_capacity(sg.len());
-        let mut lengths = Vec::with_capacity(sg.len());
+        let mut entries: Vec<DmaSgEntry> = Vec::with_capacity(sg.len());
+        let mut lengths: Vec<usize> = Vec::with_capacity(sg.len());
 
         for &(cpu_addr, len) in sg {
-            let dma_addr = self.map_single(config, cpu_addr, len, direction)?;
+            let Some(dma_addr) = self.map_single(config, cpu_addr, len, direction) else {
+                for (entry, &mapped_len) in entries.iter().zip(lengths.iter()) {
+                    self.unmap_single(config, entry.dma_addr, mapped_len, direction);
+                }
+                return None;
+            };
             entries.push(DmaSgEntry {
                 dma_addr,
                 length: len,
@@ -580,7 +764,7 @@ pub unsafe fn dma_map_single_raw(
     };
     ops()?
         .map_single(&cfg, cpu_addr, size, direction)
-        .map(|a| a.as_u64())
+        .map(DmaAddr::raw)
 }
 
 /// Unmap a streaming DMA mapping previously created by [`dma_map_single_raw`].
@@ -610,7 +794,7 @@ pub unsafe fn dma_free_coherent<D: DmaDevice>(_dev: &D, alloc: DmaCoherent) {
 /// # Invariants
 /// `mem` came from `ops.alloc_coherent` and is freed once, by `drop`.
 pub struct DmaBox {
-    mem: core::mem::ManuallyDrop<DmaCoherent>,
+    mem: ManuallyDrop<DmaCoherent>,
     ops: &'static dyn DmaOps,
 }
 
@@ -635,7 +819,7 @@ impl DmaBox {
         let mem = ops.alloc_coherent(config, size, FRAME_SIZE, gfp)?;
         // INVARIANT: allocated by `ops`, freed only by drop
         Some(Self {
-            mem: core::mem::ManuallyDrop::new(mem),
+            mem: ManuallyDrop::new(mem),
             ops,
         })
     }
@@ -653,9 +837,418 @@ impl core::ops::Deref for DmaBox {
 impl Drop for DmaBox {
     fn drop(&mut self) {
         // SAFETY: `mem` is never used again (dropping); taken once
-        let mem = unsafe { core::mem::ManuallyDrop::take(&mut self.mem) };
+        let mem = unsafe { ManuallyDrop::take(&mut self.mem) };
         // Type invariant: `ops` allocated it
         self.ops.free_coherent(mem);
+    }
+}
+
+/// Non-owning checked volatile view over a contiguous array of `T: Pod` in
+/// coherent DMA memory (doc/UNSAFE.md rules 2 and 8).
+///
+/// Never hands out `&T` or `&mut T` into device-visible memory: every element
+/// and sub-field access is bounds-checked, alignment-checked, and volatile.
+///
+/// # Invariants
+/// `base` points to `len` properly aligned, valid, mapped `T` slots for the
+/// lifetime of this view.
+pub struct DmaRingView<T: Pod> {
+    base: NonNull<T>,
+    len: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T: Pod> Clone for DmaRingView<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Pod> Copy for DmaRingView<T> {}
+
+// SAFETY: device-shared memory reached solely via volatile loads/stores;
+// synchronization between CPUs is the owning driver's responsibility.
+unsafe impl<T: Pod> Send for DmaRingView<T> {}
+// SAFETY: as above.
+unsafe impl<T: Pod> Sync for DmaRingView<T> {}
+
+impl<T: Pod> DmaRingView<T> {
+    /// Wrap `len` contiguous `T` slots starting at `base`.
+    ///
+    /// # Safety
+    /// `[base, base.add(len))` must be properly aligned, live, coherent DMA
+    /// (or test backing) memory for the entire lifetime of this view and any
+    /// copies of it.
+    #[inline]
+    pub const unsafe fn from_raw_parts(base: NonNull<T>, len: usize) -> Self {
+        // INVARIANT: upheld by caller contract.
+        Self {
+            base,
+            len,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Number of `T` entries in this view
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this view has zero entries
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn slot(&self, idx: usize) -> *mut T {
+        assert!(
+            idx < self.len,
+            "DmaRingView: index {idx} out of bounds (len {})",
+            self.len
+        );
+        // SAFETY: `idx < self.len` verified above; type invariant covers `len` slots.
+        unsafe { self.base.as_ptr().add(idx) }
+    }
+
+    /// Volatile read of entry `idx` (panics if `idx >= self.len()`)
+    #[inline]
+    pub fn read(&self, idx: usize) -> T {
+        // SAFETY: valid aligned slot inside the ring; `T: Pod` accepts any bit pattern.
+        unsafe { read_volatile(self.slot(idx)) }
+    }
+
+    /// Checked volatile read of entry `idx`
+    #[inline]
+    pub fn try_read(&self, idx: usize) -> Option<T> {
+        (idx < self.len).then(|| self.read(idx))
+    }
+
+    /// Volatile write of entry `idx` (panics if `idx >= self.len()`)
+    #[inline]
+    pub fn write(&self, idx: usize, val: T) {
+        // SAFETY: valid aligned slot inside the ring; `T: Pod` has no padding.
+        unsafe { write_volatile(self.slot(idx), val) };
+    }
+
+    /// Checked volatile write of entry `idx`
+    #[inline]
+    pub fn try_write(&self, idx: usize, val: T) -> bool {
+        if idx < self.len {
+            self.write(idx, val);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Volatile read of sub-field `F: Pod` at `byte_off` inside entry `idx`
+    #[inline]
+    pub fn read_field<F: Pod>(&self, idx: usize, byte_off: usize) -> F {
+        let fsz = size_of::<F>();
+        let tsz = size_of::<T>();
+        let slot_ptr = self.slot(idx).cast::<u8>();
+        let addr = slot_ptr.addr().wrapping_add(byte_off);
+        assert!(
+            byte_off.checked_add(fsz).is_some_and(|end| end <= tsz)
+                && addr.is_multiple_of(align_of::<F>()),
+            "DmaRingView::read_field invalid offset {byte_off:#x} (field size {fsz}, elem size {tsz})"
+        );
+        // SAFETY: `slot_ptr` is within the ring, `byte_off + fsz <= tsz`, aligned for `F`.
+        unsafe { read_volatile(slot_ptr.add(byte_off).cast::<F>()) }
+    }
+
+    /// Volatile write of sub-field `F: Pod` at `byte_off` inside entry `idx`
+    #[inline]
+    pub fn write_field<F: Pod>(&self, idx: usize, byte_off: usize, val: F) {
+        let fsz = size_of::<F>();
+        let tsz = size_of::<T>();
+        let slot_ptr = self.slot(idx).cast::<u8>();
+        let addr = slot_ptr.addr().wrapping_add(byte_off);
+        assert!(
+            byte_off.checked_add(fsz).is_some_and(|end| end <= tsz)
+                && addr.is_multiple_of(align_of::<F>()),
+            "DmaRingView::write_field invalid offset {byte_off:#x} (field size {fsz}, elem size {tsz})"
+        );
+        // SAFETY: `slot_ptr` is within the ring, `byte_off + fsz <= tsz`, aligned for `F`.
+        unsafe { write_volatile(slot_ptr.add(byte_off).cast::<F>(), val) };
+    }
+
+    /// Volatile zero of every entry in the ring
+    pub fn clear(&self) {
+        let zero = T::zeroed();
+        for i in 0..self.len {
+            self.write(i, zero);
+        }
+    }
+}
+
+/// Coherent DMA descriptor ring of `T: Pod` entries, freed on drop
+/// (doc/UNSAFE.md rules 2 and 8).
+///
+/// All descriptor reads and writes are bounds-checked volatile operations;
+/// no Rust reference (`&T` / `&mut T`) is ever formed into device memory.
+///
+/// # Invariants
+/// `mem` is a zeroed coherent DMA allocation of at least `len * size_of::<T>()`
+/// bytes, aligned to at least `align_of::<T>()`, with `len > 0` and
+/// `size_of::<T>() > 0`.
+pub struct DmaRing<T: Pod> {
+    mem: DmaBox,
+    len: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T: Pod> DmaRing<T> {
+    /// Allocate a zeroed coherent DMA ring of `len` descriptors for `dev`
+    pub fn alloc<D: DmaDevice>(dev: &D, len: usize) -> Option<Self> {
+        Self::alloc_gfp(dev, len, Gfp::KERNEL)
+    }
+
+    /// Allocate a zeroed coherent DMA ring of `len` descriptors with `gfp`
+    pub fn alloc_gfp<D: DmaDevice>(dev: &D, len: usize, gfp: Gfp) -> Option<Self> {
+        Self::alloc_in(ops()?, dev.dma_config(), len, gfp)
+    }
+
+    fn alloc_in(
+        ops: &'static dyn DmaOps,
+        config: &DmaConfig,
+        len: usize,
+        gfp: Gfp,
+    ) -> Option<Self> {
+        let elem = size_of::<T>();
+        if len == 0 || elem == 0 || align_of::<T>() > FRAME_SIZE {
+            return None;
+        }
+        let bytes = len.checked_mul(elem)?;
+        let mem = DmaBox::alloc_in(ops, config, bytes, gfp)?;
+        if !mem.cpu_addr().addr().is_multiple_of(align_of::<T>()) {
+            return None;
+        }
+        // INVARIANT: `mem` holds `len * size_of::<T>()` aligned coherent bytes.
+        Some(Self {
+            mem,
+            len,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Number of descriptor slots in the ring
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the ring has zero entries (always false for constructed rings)
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Total byte length of the ring (`len * size_of::<T>()`)
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.len * size_of::<T>()
+    }
+
+    /// Base DMA address of slot 0
+    #[inline]
+    pub fn dma_addr(&self) -> DmaAddr {
+        self.mem.dma_addr()
+    }
+
+    /// Checked DMA address of slot `idx` (`None` if `idx >= self.len()`)
+    #[inline]
+    pub fn dma_addr_of(&self, idx: usize) -> Option<DmaAddr> {
+        (idx < self.len)
+            .then(|| self.mem.dma_addr().offset(idx * size_of::<T>()))
+            .flatten()
+    }
+
+    /// Map a DMA address back to a slot index in this ring, if aligned and in range
+    #[inline]
+    pub fn index_of(&self, dma: DmaAddr) -> Option<usize> {
+        self.index_of_raw(dma.raw())
+    }
+
+    /// Map a raw hardware-reported DMA address back to a slot index in this ring
+    #[inline]
+    pub fn index_of_raw(&self, raw_dma: u64) -> Option<usize> {
+        let off = raw_dma.checked_sub(self.mem.dma_addr().raw())?;
+        let elem = size_of::<T>() as u64;
+        if !off.is_multiple_of(elem) {
+            return None;
+        }
+        let idx = usize::try_from(off / elem).ok()?;
+        (idx < self.len).then_some(idx)
+    }
+
+    /// Non-owning volatile view over all slots in this ring
+    #[inline]
+    pub fn view(&self) -> DmaRingView<T> {
+        let base = NonNull::new(self.mem.as_ptr::<T>()).expect("DmaRing non-null");
+        // SAFETY: `self.mem` is live, aligned, and covers `self.len` entries (type invariant).
+        unsafe { DmaRingView::from_raw_parts(base, self.len) }
+    }
+
+    /// Volatile read of descriptor `idx` (panics if out of bounds)
+    #[inline]
+    pub fn read(&self, idx: usize) -> T {
+        self.view().read(idx)
+    }
+
+    /// Checked volatile read of descriptor `idx`
+    #[inline]
+    pub fn try_read(&self, idx: usize) -> Option<T> {
+        self.view().try_read(idx)
+    }
+
+    /// Volatile write of descriptor `idx` (panics if out of bounds)
+    #[inline]
+    pub fn write(&self, idx: usize, val: T) {
+        self.view().write(idx, val);
+    }
+
+    /// Checked volatile write of descriptor `idx`
+    #[inline]
+    pub fn try_write(&self, idx: usize, val: T) -> bool {
+        self.view().try_write(idx, val)
+    }
+
+    /// Volatile read of sub-field `F: Pod` at `byte_off` inside descriptor `idx`
+    #[inline]
+    pub fn read_field<F: Pod>(&self, idx: usize, byte_off: usize) -> F {
+        self.view().read_field(idx, byte_off)
+    }
+
+    /// Volatile write of sub-field `F: Pod` at `byte_off` inside descriptor `idx`
+    #[inline]
+    pub fn write_field<F: Pod>(&self, idx: usize, byte_off: usize, val: F) {
+        self.view().write_field(idx, byte_off, val);
+    }
+
+    /// Volatile zero of every descriptor in the ring
+    #[inline]
+    pub fn clear(&self) {
+        self.view().clear();
+    }
+
+    /// Order CPU descriptor writes before exposing them to the device (`dma_wmb`)
+    #[inline]
+    pub fn sync_for_device(&self) {
+        barrier::dma_wmb();
+    }
+
+    /// Order CPU descriptor reads after observing device completion (`dma_rmb`)
+    #[inline]
+    pub fn sync_for_cpu(&self) {
+        barrier::dma_rmb();
+    }
+
+    /// Full memory barrier synchronizing ring visibility between CPU and device
+    #[inline]
+    pub fn sync(&self) {
+        fence(Ordering::SeqCst);
+    }
+}
+
+/// RAII streaming DMA mapping unmapped automatically on `Drop`
+/// (Linux `dma_map_single` / `dma_unmap_single`).
+///
+/// # Invariants
+/// `dma_addr` was returned by `ops.map_single` for `size` bytes with `direction`
+/// and has not yet been unmapped.
+#[must_use]
+pub struct DmaMapping {
+    config: DmaConfig,
+    dma_addr: DmaAddr,
+    size: usize,
+    direction: DmaDirection,
+    ops: &'static dyn DmaOps,
+}
+
+impl DmaMapping {
+    /// Map `[cpu_addr, cpu_addr + size)` for streaming DMA on `dev`.
+    ///
+    /// # Safety
+    /// `size` bytes at `cpu_addr` must stay allocated, physically contiguous,
+    /// and not accessed against `direction` until this `DmaMapping` is dropped.
+    pub unsafe fn map<D: DmaDevice>(
+        dev: &D,
+        cpu_addr: *const u8,
+        size: usize,
+        direction: DmaDirection,
+    ) -> Option<Self> {
+        // SAFETY: caller contract.
+        unsafe { Self::map_in(ops()?, *dev.dma_config(), cpu_addr, size, direction) }
+    }
+
+    /// # Safety
+    /// Same as [`Self::map`].
+    unsafe fn map_in(
+        ops: &'static dyn DmaOps,
+        config: DmaConfig,
+        cpu_addr: *const u8,
+        size: usize,
+        direction: DmaDirection,
+    ) -> Option<Self> {
+        let dma_addr = ops.map_single(&config, cpu_addr, size, direction)?;
+        // INVARIANT: mapped by `ops`, unmapped once in `Drop`.
+        Some(Self {
+            config,
+            dma_addr,
+            size,
+            direction,
+            ops,
+        })
+    }
+
+    /// Mapped device DMA address
+    #[inline]
+    pub fn dma_addr(&self) -> DmaAddr {
+        self.dma_addr
+    }
+
+    /// Mapped byte length
+    #[inline]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Transfer direction
+    #[inline]
+    pub fn direction(&self) -> DmaDirection {
+        self.direction
+    }
+
+    /// Sync buffer for CPU reads after device DMA
+    #[inline]
+    pub fn sync_for_cpu(&self) {
+        self.ops
+            .sync_for_cpu(&self.config, self.dma_addr, self.size, self.direction);
+    }
+
+    /// Sync buffer for device reads after CPU writes
+    #[inline]
+    pub fn sync_for_device(&self) {
+        self.ops
+            .sync_for_device(&self.config, self.dma_addr, self.size, self.direction);
+    }
+
+    /// Explicitly unmap this streaming DMA mapping
+    #[inline]
+    pub fn unmap(self) {
+        drop(self);
+    }
+}
+
+impl Drop for DmaMapping {
+    fn drop(&mut self) {
+        // Type invariant: `self.ops` created this mapping; unmapped once here.
+        self.ops
+            .unmap_single(&self.config, self.dma_addr, self.size, self.direction);
     }
 }
 
@@ -765,12 +1358,31 @@ pub mod align {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::alloc::Layout;
+    use core::mem::offset_of;
+    use core::sync::atomic::AtomicUsize;
 
-    /// Counts coherent allocations and frees (heap memory, leaked)
+    /// Counts coherent allocations/frees and streaming maps/unmaps
     struct CountOps {
         allocs: AtomicUsize,
         frees: AtomicUsize,
+        maps: AtomicUsize,
+        unmaps: AtomicUsize,
+        syncs_cpu: AtomicUsize,
+        syncs_dev: AtomicUsize,
+    }
+
+    impl CountOps {
+        const fn new() -> Self {
+            Self {
+                allocs: AtomicUsize::new(0),
+                frees: AtomicUsize::new(0),
+                maps: AtomicUsize::new(0),
+                unmaps: AtomicUsize::new(0),
+                syncs_cpu: AtomicUsize::new(0),
+                syncs_dev: AtomicUsize::new(0),
+            }
+        }
     }
 
     impl DmaOps for CountOps {
@@ -778,30 +1390,55 @@ mod tests {
             &self,
             _: &DmaConfig,
             size: usize,
-            _: usize,
+            align: usize,
             _: Gfp,
         ) -> Option<DmaCoherent> {
+            if size == 0 {
+                return None;
+            }
+            let layout = Layout::from_size_align(size, align.max(16)).ok()?;
+            // SAFETY: non-zero `layout` allocated via global allocator for test backing.
+            let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+            if ptr.is_null() {
+                return None;
+            }
             self.allocs.fetch_add(1, Ordering::Relaxed);
-            let mem = alloc::vec![0u8; size].leak();
             Some(DmaCoherent {
-                cpu_addr: mem.as_mut_ptr(),
-                dma_addr: DmaAddr(mem.as_ptr() as u64),
+                cpu_addr: ptr,
+                dma_addr: DmaAddr(ptr as u64),
                 size,
             })
         }
-        fn free_coherent(&self, _: DmaCoherent) {
+
+        fn free_coherent(&self, alloc: DmaCoherent) {
             self.frees.fetch_add(1, Ordering::Relaxed);
+            let layout = Layout::from_size_align(alloc.size, FRAME_SIZE).unwrap();
+            // SAFETY: matches `alloc_zeroed` layout in `alloc_coherent` (`DmaBox::alloc_in` uses FRAME_SIZE).
+            unsafe { alloc::alloc::dealloc(alloc.cpu_addr, layout) };
         }
+
         fn map_single(
             &self,
-            _: &DmaConfig,
-            _: *const u8,
-            _: usize,
+            cfg: &DmaConfig,
+            cpu_addr: *const u8,
+            size: usize,
             _: DmaDirection,
         ) -> Option<DmaAddr> {
-            None
+            if size == 0 {
+                return None;
+            }
+            let addr = cpu_addr as u64;
+            if addr.checked_add((size - 1) as u64)? > cfg.dma_mask {
+                return None;
+            }
+            self.maps.fetch_add(1, Ordering::Relaxed);
+            Some(DmaAddr(addr))
         }
-        fn unmap_single(&self, _: &DmaConfig, _: DmaAddr, _: usize, _: DmaDirection) {}
+
+        fn unmap_single(&self, _: &DmaConfig, _: DmaAddr, _: usize, _: DmaDirection) {
+            self.unmaps.fetch_add(1, Ordering::Relaxed);
+        }
+
         fn map_sg(
             &self,
             _: &DmaConfig,
@@ -810,25 +1447,164 @@ mod tests {
         ) -> Option<DmaSgList> {
             None
         }
+
         fn unmap_sg(&self, _: &DmaConfig, _: DmaSgList) {}
-        fn sync_for_cpu(&self, _: &DmaConfig, _: DmaAddr, _: usize, _: DmaDirection) {}
-        fn sync_for_device(&self, _: &DmaConfig, _: DmaAddr, _: usize, _: DmaDirection) {}
+
+        fn sync_for_cpu(&self, _: &DmaConfig, _: DmaAddr, _: usize, _: DmaDirection) {
+            self.syncs_cpu.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn sync_for_device(&self, _: &DmaConfig, _: DmaAddr, _: usize, _: DmaDirection) {
+            self.syncs_dev.fetch_add(1, Ordering::Relaxed);
+        }
+
         fn name(&self) -> &'static str {
             "count"
         }
     }
 
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TestDesc {
+        addr: u64,
+        len: u32,
+        flags: u16,
+        status: u16,
+    }
+    crate::pod!(TestDesc {
+        addr,
+        len,
+        flags,
+        status
+    });
+
     #[test]
-    fn dma_box_frees_on_drop() {
-        static OPS: CountOps = CountOps {
-            allocs: AtomicUsize::new(0),
-            frees: AtomicUsize::new(0),
-        };
+    fn dma_addr_checked_arithmetic() {
+        assert!(!DmaAddr::INVALID.is_valid());
+        assert_eq!(DmaAddr::INVALID.raw(), 0);
+        assert_eq!(DmaAddr::INVALID.add(16), None);
+        assert_eq!(DmaAddr::INVALID.offset(16), None);
+        assert!(dma_mapping_error(DmaAddr::INVALID));
+
+        let a = DmaAddr(0x1000);
+        assert!(a.is_valid());
+        assert!(!dma_mapping_error(a));
+        assert_eq!(a.raw(), 0x1000);
+        assert_eq!(a.as_u64(), 0x1000);
+        assert_eq!(a.add(0x40), Some(DmaAddr(0x1040)));
+        assert_eq!(a.offset(0x80), Some(DmaAddr(0x1080)));
+        assert_eq!(DmaAddr(0x1080).checked_sub(a), Some(0x80));
+        assert_eq!(a.checked_sub(DmaAddr(0x1080)), None);
+        assert_eq!(DmaAddr(u64::MAX).add(1), None);
+    }
+
+    #[test]
+    fn dma_box_frees_on_drop_and_copies() {
+        static OPS: CountOps = CountOps::new();
         let b = DmaBox::alloc_in(&OPS, &DmaConfig::default(), 64, Gfp::ATOMIC).unwrap();
         assert_eq!(b.size(), 64);
+        assert_eq!(b.dma_addr_at(0), Some(b.dma_addr()));
+        assert_eq!(b.dma_addr_at(63), b.dma_addr().offset(63));
+        assert_eq!(b.dma_addr_at(64), None);
+
+        let src: [u8; 23] = core::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(1));
+        b.copy_from_slice(3, &src);
+        let mut out = [0u8; 23];
+        b.copy_to_slice(3, &mut out);
+        assert_eq!(out, src);
+
+        b.write_volatile::<u32>(32, 0xCAFE_BABE);
+        assert_eq!(b.read_volatile::<u32>(32), 0xCAFE_BABE);
+        b.zero_range(3, 23);
+        b.copy_to_slice(3, &mut out);
+        assert_eq!(out, [0u8; 23]);
+
         assert_eq!(OPS.frees.load(Ordering::Relaxed), 0);
         drop(b);
         assert_eq!(OPS.allocs.load(Ordering::Relaxed), 1);
         assert_eq!(OPS.frees.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn dma_ring_read_write_fields_and_addrs() {
+        static OPS: CountOps = CountOps::new();
+        assert!(
+            DmaRing::<TestDesc>::alloc_in(&OPS, &DmaConfig::default(), 0, Gfp::KERNEL).is_none()
+        );
+
+        let ring =
+            DmaRing::<TestDesc>::alloc_in(&OPS, &DmaConfig::default(), 8, Gfp::KERNEL).unwrap();
+        assert_eq!(ring.len(), 8);
+        assert!(!ring.is_empty());
+        assert_eq!(ring.byte_len(), 8 * 16);
+        assert_eq!(ring.dma_addr_of(0), Some(ring.dma_addr()));
+        assert_eq!(ring.dma_addr_of(3), ring.dma_addr().offset(3 * 16));
+        assert_eq!(ring.dma_addr_of(8), None);
+        assert_eq!(ring.index_of(ring.dma_addr_of(5).unwrap()), Some(5));
+        assert_eq!(ring.index_of_raw(ring.dma_addr().raw() + 4), None);
+        assert_eq!(ring.index_of_raw(ring.dma_addr().raw() + 8 * 16), None);
+
+        let d = TestDesc {
+            addr: 0xDEAD_BEEF_0000,
+            len: 512,
+            flags: 0x0003,
+            status: 0x0001,
+        };
+        ring.write(2, d);
+        assert_eq!(ring.read(2), d);
+        assert_eq!(ring.try_read(8), None);
+        assert!(!ring.try_write(8, d));
+
+        ring.write_field::<u16>(2, offset_of!(TestDesc, status), 0x00FF);
+        assert_eq!(
+            ring.read_field::<u16>(2, offset_of!(TestDesc, status)),
+            0x00FF
+        );
+        ring.sync_for_device();
+        ring.sync_for_cpu();
+        ring.sync();
+
+        ring.clear();
+        assert_eq!(
+            ring.read(2),
+            TestDesc {
+                addr: 0,
+                len: 0,
+                flags: 0,
+                status: 0,
+            }
+        );
+
+        drop(ring);
+        assert_eq!(OPS.allocs.load(Ordering::Relaxed), 1);
+        assert_eq!(OPS.frees.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn dma_mapping_unmaps_on_drop() {
+        static OPS: CountOps = CountOps::new();
+        let buf = [0x5Au8; 32];
+        // SAFETY: `buf` stays allocated across the lifetime of `m`.
+        let m = unsafe {
+            DmaMapping::map_in(
+                &OPS,
+                DmaConfig::new_64bit(),
+                buf.as_ptr(),
+                buf.len(),
+                DmaDirection::ToDevice,
+            )
+        }
+        .unwrap();
+        assert!(m.dma_addr().is_valid());
+        assert_eq!(m.size(), 32);
+        assert_eq!(m.direction(), DmaDirection::ToDevice);
+        m.sync_for_device();
+        m.sync_for_cpu();
+        assert_eq!(OPS.maps.load(Ordering::Relaxed), 1);
+        assert_eq!(OPS.unmaps.load(Ordering::Relaxed), 0);
+        assert_eq!(OPS.syncs_dev.load(Ordering::Relaxed), 1);
+        assert_eq!(OPS.syncs_cpu.load(Ordering::Relaxed), 1);
+        m.unmap();
+        assert_eq!(OPS.unmaps.load(Ordering::Relaxed), 1);
     }
 }

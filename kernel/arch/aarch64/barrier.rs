@@ -1,21 +1,23 @@
 //! Memory barriers for device I/O (Linux arch/arm64/include/asm/barrier.h)
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 /// Order CPU writes to coherent DMA memory (outer shareable, stores)
 #[inline(always)]
 pub fn dma_wmb() {
+    // SAFETY: outer-shareable store barrier; does not touch stack or flags.
     unsafe { core::arch::asm!("dmb oshst", options(nostack, preserves_flags)) };
 }
 
 /// Order CPU reads of coherent DMA memory (outer shareable, loads)
 #[inline(always)]
 pub fn dma_rmb() {
+    // SAFETY: outer-shareable load barrier; does not touch stack or flags.
     unsafe { core::arch::asm!("dmb oshld", options(nostack, preserves_flags)) };
 }
 
 /// Order normal-memory writes before a following MMIO write (doorbell)
 #[inline(always)]
 pub fn wmb() {
+    // SAFETY: data synchronization store barrier; does not touch stack or flags.
     unsafe { core::arch::asm!("dsb st", options(nostack, preserves_flags)) };
 }
 

@@ -2,7 +2,6 @@
 //!
 //! x86 is TSO and uncached MMIO stores are not reordered with earlier
 //! stores, so the DMA barriers only need to stop the compiler.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use core::sync::atomic::{Ordering, compiler_fence, fence};
 
@@ -25,6 +24,7 @@ pub fn dma_rmb() {
 /// Order normal-memory writes before a following MMIO write (doorbell)
 #[inline(always)]
 pub fn wmb() {
+    // SAFETY: store fence orders memory writes; does not touch stack or flags.
     unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
 }
 
