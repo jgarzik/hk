@@ -52,8 +52,10 @@ matching BUGS.md "unsafe not yet wrapped" items.
 In the Dell order: IOAPIC with ACPI _PRT routing, MSI and MSI-X (x86
 LAPIC messages; arm64 GICv3 ITS/GICv2m on QEMU virt), ACPI namespace
 enumeration enough for PNP devices; request_firmware (Linux
-firmware_class paths); xHCI on Lynx Point; AHCI 8c02 through libata
-and SAT on the SCSI midlayer; UEFI boot; RTL8168g.
+firmware_class paths); xHCI on Lynx Point; AHCI (`libata.ko`, `libahci.ko`,
+`ahci.ko` with SAT-2/3 on `scsi_mod` implemented and QEMU ICH9-tested;
+Intel Lynx Point `8086:8c02` PCS quirk implemented, real-hardware
+verification pending on Dell OptiPlex 3020); UEFI boot; RTL8168g.
 
 ## 10. M3 — rest of the bus/DT cleanup
 
@@ -64,8 +66,8 @@ and SAT on the SCSI midlayer; UEFI boot; RTL8168g.
 
 Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
 
-- Extend the `#[repr(C)]` driver ABI for future driver classes (AHCI/libata,
-  NVMe, firmware loading).
+- Extend the `#[repr(C)]` driver ABI for future driver classes (NVMe,
+  firmware loading).
 - Move `SimpleDRM` and future real-hardware drivers into `modules/` as they
   are implemented, leaving only arch support, core subsystems, generic class
   cores, early consoles, and essential virtual filesystems in `kernel/`.

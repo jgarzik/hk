@@ -213,6 +213,15 @@ setup_x86_config() {
         )
     fi
 
+    # ICH9 AHCI SATA controller + snapshot disk (exercises ahci/libahci/libata)
+    QEMU_ARGS+=(-device ich9-ahci,id=ahci)
+    if [ -f "$VFAT_IMG" ]; then
+        QEMU_ARGS+=(
+            -drive id=ahcidisk,if=none,format=raw,file="$VFAT_IMG",snapshot=on
+            -device ide-hd,drive=ahcidisk,bus=ahci.0
+        )
+    fi
+
     QEMU_ARGS+=("${QEMU_DISK[@]}")
 
     # Hardware input devices (P7) and VirtIO GPU 2D (P9)
@@ -320,6 +329,15 @@ setup_arm_config() {
             -device usb-storage,drive=usbdisk,bus=xhci.0
             -drive id=usbdisk2,if=none,format=raw,file="$VFAT_IMG",snapshot=on
             -device usb-storage,drive=usbdisk2,bus=xhci2.0,port=1.1
+        )
+    fi
+
+    # ICH9 AHCI SATA controller + snapshot disk (same as x86)
+    QEMU_ARGS+=(-device ich9-ahci,id=ahci)
+    if [ -f "$VFAT_IMG" ]; then
+        QEMU_ARGS+=(
+            -drive id=ahcidisk,if=none,format=raw,file="$VFAT_IMG",snapshot=on
+            -device ide-hd,drive=ahcidisk,bus=ahci.0
         )
     fi
 

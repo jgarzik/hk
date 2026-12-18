@@ -214,6 +214,12 @@ pub fn coldplug_modules() {
                     if alias[..alen].starts_with(b"virtio:d00000010") {
                         continue;
                     }
+                    // Defer PCI AHCI (`bc01sc06i01`) to the dedicated `AHCI_E2E`
+                    // lifecycle test so `/dev/sda` stays deterministically USB storage
+                    // for existing USB/sysfs/tracefs tests.
+                    if alias[..alen].ends_with(b"bc01sc06i01") {
+                        continue;
+                    }
                     alias[alen] = 0;
                     let _ = run_modprobe(&alias[..=alen]);
                 }
