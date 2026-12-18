@@ -5653,6 +5653,8 @@ change in between; the pid lookup (under RCU) comes before TASKLIST.
 | `EARLY_VGACON.state` (`arch/x86_64/vgacon.rs`) | `IrqSpinlock` | `CON_BOOT` `earlyprintk=vga` console (`try_lock()` in `write`) | Leaf under `OUTPUT_LOCK` |
 | `VC_TABLE` (`tty/vt/mod.rs`) | `IrqSpinlock<[Option<Arc<Vc>>; 63]>` | Written under `CONSOLE_SEM`; read via `lock()`/`try_lock()` + `Arc::clone` | Leaf |
 | `VT_PRINTK_PENDING` (`tty/vt/console.rs`) | `IrqSpinlock<PendingRing>` | Any context (`printk` when `CONSOLE_SEM` busy); drained by `CONSOLE_SEM` holder | Leaf |
+| `VT_EVENT_LOCK` (`tty/vt/switch.rs`) | `IrqSpinlock<VtEventRing>` | Thread / under `CONSOLE_SEM` (`vt_event_post`, `vt_event_wait`, `vt_waitactive`) | Leaf; `VT_EVENT_WQ.wake_all()` called after unlock |
+| `CONSOLE_WORK` (`tty/vt/switch.rs`) | `Work` on `SYSTEM_WQ` | Queued IRQ-safe via `set_console()` (`WANT_CONSOLE` atomic); runs in kworker thread | Acquires `CONSOLE_SEM` -> `change_console_locked` |
 | `VT_TTYS` (`tty/vt/mod.rs`) | `spin::Mutex<[Option<Arc<Tty>>; 63]>` | Thread only (lazy allocation on first open / `con_init`) | Leaf (`Tty::alloc_dyn` runs unlocked before insertion); lock-free `VT_TTY_PTRS` read in IRQ |
 
 #### Lock Ordering

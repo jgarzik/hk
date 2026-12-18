@@ -11,6 +11,7 @@ pub mod consw;
 pub mod dummycon;
 pub mod ioctl;
 pub mod parse;
+pub mod switch;
 pub mod vc;
 pub mod vcs;
 
@@ -215,6 +216,12 @@ pub fn vt_in_use(vc_idx: usize) -> bool {
     vt_tty_ptr(vc_idx).is_some_and(Tty::is_open)
 }
 
+/// Return true if VC `vc_idx` is busy (in use or currently foreground;
+/// Linux `vt_busy`, called under `CONSOLE_SEM`).
+pub fn vt_busy(vc_idx: usize) -> bool {
+    vt_in_use(vc_idx) || vc_idx == FG_CONSOLE.load(Ordering::Acquire)
+}
+
 /// Return the current `KD_TEXT` / `KD_GRAPHICS` mode of VC `vc_idx`.
 pub fn vc_kd_mode(vc_idx: usize) -> u8 {
     if vc_idx >= MAX_NR_CONSOLES {
@@ -333,8 +340,8 @@ impl TtyDriver for VtTtyDriver {
 
     fn send_xchar(&self, _tty: &Tty, _ch: u8) {}
 
-    fn ioctl(&self, _tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-        ioctl::vt_ioctl(self.vc_idx, file, cmd, arg)
+    fn ioctl(&self, tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+        ioctl::vt_ioctl(self.vc_idx, tty, file, cmd, arg)
     }
 
     fn resize(&self, tty: &Tty, ws: Winsize) -> Result<(), KernelError> {
@@ -576,6 +583,7 @@ pub fn redraw_fg() {
 /// falling back to `dummycon`), allocates VC 1 (`tty1`), and registers
 /// `VT_CONSOLE` per `console=tty0`/`console=ttyN` command-line rules.
 pub fn con_init() {
+    switch::init();
     let arch_sw = crate::arch::startup_consw();
     let sw: &'static dyn Consw = if arch_sw.con_startup() {
         arch_sw
@@ -608,15 +616,34 @@ pub fn con_init() {
     register_console(&console::VT_CONSOLE, ConsoleFlags::PRINTBUFFER);
 }
 
+/// `/sys/class/tty/tty0/active` kernfs node (wakes pollers on VT switch).
+static TTY0_ACTIVE: spin::Once<Arc<crate::fs::kernfs::KNode>> = spin::Once::new();
+
+fn show_tty0_active(out: &mut crate::fs::kernfs::SysBuf) {
+    let fg = FG_CONSOLE.load(Ordering::Acquire) + 1;
+    let s = format!("tty{}\n", fg);
+    out.bytes(s.as_bytes());
+}
+
+/// Wake pollers of `/sys/class/tty/tty0/active` (Linux `sysfs_notify` on switch).
+pub fn tty0_active_changed() {
+    if let Some(a) = TTY0_ACTIVE.get() {
+        a.notify();
+    }
+}
+
 /// Register `/dev/tty0` and `/dev/tty1..tty63` character devices and sysfs
 /// class entries (Linux `vty_init`). Called from `tty::init_tty_chardevs()`.
 pub fn vty_init() {
     let _ = register_chardev(DevId::new(major::TTY, 0), arc_nofail(Vt0CharDevice));
-    let _ = device_create(DeviceInfo {
+    if let Ok(d) = device_create(DeviceInfo {
         class: Some(&TTY_CLASS),
         devt: Some(DevId::new(major::TTY, 0)),
         ..DeviceInfo::named("tty0")
-    });
+    }) && let Ok(a) = d.create_file(b"active", 0o444, crate::fs::kernfs::show(show_tty0_active))
+    {
+        TTY0_ACTIVE.call_once(|| a);
+    }
 
     for vc_idx in 0..MAX_NR_CONSOLES {
         let minor = (vc_idx + 1) as u16;

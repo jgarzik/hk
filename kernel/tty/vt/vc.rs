@@ -38,6 +38,14 @@ pub struct VtMode {
     pub frsig: i16,
 }
 
+crate::pod!(VtMode {
+    mode,
+    waitv,
+    relsig,
+    acqsig,
+    frsig,
+});
+
 impl Default for VtMode {
     fn default() -> Self {
         Self {

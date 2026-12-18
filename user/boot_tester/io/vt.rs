@@ -2,12 +2,16 @@
 //!
 //! Runs identically on both hk and reference Linux (x86-64 and arm64).
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use hk_syscall::{
-    O_NONBLOCK, O_RDONLY, O_RDWR, Stat, Timespec, sys_close, sys_ioctl, sys_lseek, sys_nanosleep,
-    sys_open, sys_read, sys_stat, sys_write,
+    O_NONBLOCK, O_RDONLY, O_RDWR, POLLPRI, PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, Stat,
+    Timespec, sys_close, sys_exit, sys_fork, sys_ioctl, sys_lseek, sys_nanosleep, sys_open,
+    sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask, sys_stat, sys_wait4, sys_write,
 };
 
 use crate::harness::{R, check, report_r};
+use crate::signal::signals::restorer_addr;
 
 const O_NOCTTY: u32 = 0o400;
 const SEEK_SET: i32 = 0;
@@ -15,11 +19,97 @@ const SEEK_SET: i32 = 0;
 const TCGETS: u64 = 0x5401;
 const TCSETS: u64 = 0x5402;
 const KDGKBTYPE: u64 = 0x4B33;
+const KDSETMODE: u64 = 0x4B3A;
 const KDGETMODE: u64 = 0x4B3B;
 const KDGKBMODE: u64 = 0x4B44;
+const TIOCLINUX: u64 = 0x541C;
 const VT_OPENQRY: u64 = 0x5600;
+const VT_GETMODE: u64 = 0x5601;
+const VT_SETMODE: u64 = 0x5602;
 const VT_GETSTATE: u64 = 0x5603;
+const VT_RELDISP: u64 = 0x5605;
+const VT_ACTIVATE: u64 = 0x5606;
+const VT_WAITACTIVE: u64 = 0x5607;
+const VT_DISALLOCATE: u64 = 0x5608;
+const VT_RESIZE: u64 = 0x5609;
+const VT_LOCKSWITCH: u64 = 0x560B;
+const VT_UNLOCKSWITCH: u64 = 0x560C;
+const VT_WAITEVENT: u64 = 0x560E;
 const TIOCGWINSZ: u64 = 0x5413;
+
+const KD_GRAPHICS: i32 = 0x01;
+const VT_AUTO: u8 = 0x00;
+const VT_PROCESS: u8 = 0x01;
+const VT_ACKACQ: u64 = 0x02;
+const VT_EVENT_SWITCH: u32 = 0x0001;
+const SIGUSR1: u32 = 10;
+const SIGUSR2: u32 = 12;
+const ENOENT: i64 = -2;
+const EBUSY: i64 = -16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VtMode {
+    mode: u8,
+    waitv: u8,
+    relsig: i16,
+    acqsig: i16,
+    frsig: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VtEvent {
+    event: u32,
+    oldev: u32,
+    newev: u32,
+    pad: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VtSizes {
+    v_rows: u16,
+    v_cols: u16,
+    v_scrollsize: u16,
+}
+
+#[repr(C)]
+struct SigAction {
+    handler: u64,
+    flags: u64,
+    restorer: u64,
+    mask: u64,
+}
+
+static VT_REL_HITS: AtomicU32 = AtomicU32::new(0);
+static VT_ACQ_HITS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn on_vt_rel(_: i32) {
+    VT_REL_HITS.store(VT_REL_HITS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+extern "C" fn on_vt_acq(_: i32) {
+    VT_ACQ_HITS.store(VT_ACQ_HITS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+fn install_vt_sig(sig: u32, handler: extern "C" fn(i32)) {
+    let a = SigAction {
+        handler: handler as *const () as u64,
+        flags: SA_RESTORER,
+        restorer: restorer_addr(),
+        mask: 0,
+    };
+    let _ = sys_rt_sigaction(sig, &a as *const SigAction as u64, 0, 8);
+}
+
+fn sleep_ms(ms: i64) {
+    let ts = Timespec {
+        tv_sec: ms / 1000,
+        tv_nsec: (ms % 1000) * 1_000_000,
+    };
+    let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -468,8 +558,326 @@ fn test_vt_esc() -> R {
     res
 }
 
+fn read_tty0_active(fd: i64, buf: &mut [u8; 16]) -> Result<usize, (&'static [u8], i64)> {
+    let r = sys_lseek(fd as i32, 0, SEEK_SET);
+    check(b"active_seek", r == 0, r)?;
+    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    check(b"active_read", n > 0, n)?;
+    Ok(n as usize)
+}
+
+fn test_vt_switch() -> R {
+    let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    check(b"sw_open_tty0", fd0 >= 0, fd0)?;
+    let fd1 = sys_open(b"/dev/tty1\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    check(b"sw_open_tty1", fd1 >= 0, fd1)?;
+    let act = sys_open(b"/sys/class/tty/tty0/active\0".as_ptr(), O_RDONLY, 0);
+    check(b"sw_open_active", act >= 0, act)?;
+
+    let res = (|| -> R {
+        // 1. Initial /sys/class/tty/tty0/active == "tty1\n"
+        let mut abuf = [0u8; 16];
+        let n = read_tty0_active(act, &mut abuf)?;
+        check(b"sw_active_init", &abuf[..n] == b"tty1\n", n as i64)?;
+
+        // 2. VT_ACTIVATE(3) + VT_WAITACTIVE(3) + sysfs active poll & read + TIOCL_GETFGCONSOLE
+        let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 3);
+        check(b"sw_act3", r == 0, r)?;
+        let r = sys_ioctl(fd0 as i32, VT_WAITACTIVE, 3);
+        check(b"sw_wait3", r == 0, r)?;
+
+        let mut pfd = PollFd {
+            fd: act as i32,
+            events: POLLPRI,
+            revents: 0,
+        };
+        let pr = sys_poll(&mut pfd, 1, 500);
+        check(
+            b"sw_active_poll",
+            pr == 1 && (pfd.revents & POLLPRI) != 0,
+            i64::from(pfd.revents),
+        )?;
+        let n = read_tty0_active(act, &mut abuf)?;
+        check(b"sw_active_tty3", &abuf[..n] == b"tty3\n", n as i64)?;
+
+        let mut fg_sub: u8 = 12; // TIOCL_GETFGCONSOLE
+        let fg = sys_ioctl(fd0 as i32, TIOCLINUX, (&raw mut fg_sub) as u64);
+        check(b"sw_tiocl_fg", fg == 2, fg)?;
+
+        // 3. VT_WAITEVENT(VT_EVENT_SWITCH) across fork (tty3 -> tty4)
+        // Note: on Linux, VT_WAITACTIVE(3) can observe fg_console==2 slightly
+        // before complete_change_console() posts the 1->3 VT_EVENT_SWITCH;
+        // consume that trailing event if it arrives first.
+        let pid = sys_fork();
+        check(b"sw_fork_ev", pid >= 0, pid)?;
+        if pid == 0 {
+            sleep_ms(40);
+            let _ = sys_ioctl(fd0 as i32, VT_ACTIVATE, 4);
+            sys_exit(0);
+        }
+        let mut ev = VtEvent::default();
+        let mut r = 0i64;
+        for _ in 0..2 {
+            ev = VtEvent {
+                event: VT_EVENT_SWITCH,
+                ..VtEvent::default()
+            };
+            r = sys_ioctl(fd0 as i32, VT_WAITEVENT, (&raw mut ev) as u64);
+            if r != 0 || ev.newev == 4 {
+                break;
+            }
+        }
+        let mut wst: i32 = 0;
+        let _ = sys_wait4(pid, &mut wst, 0, 0);
+        check(
+            b"sw_waitevent",
+            r == 0 && ev.event == VT_EVENT_SWITCH && ev.oldev == 3 && ev.newev == 4,
+            if r != 0 {
+                r
+            } else {
+                i64::from(ev.oldev << 8 | ev.newev)
+            },
+        )?;
+
+        // 4. VT_LOCKSWITCH blocks VT_ACTIVATE; VT_UNLOCKSWITCH re-enables it
+        let r = sys_ioctl(fd0 as i32, VT_LOCKSWITCH, 0);
+        check(b"sw_lock", r == 0, r)?;
+        let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 1);
+        check(b"sw_act_locked", r == 0, r)?;
+        sleep_ms(50);
+        let mut fg_sub2: u8 = 12;
+        let fg2 = sys_ioctl(fd0 as i32, TIOCLINUX, (&raw mut fg_sub2) as u64);
+        check(b"sw_still_tty4", fg2 == 3, fg2)?;
+        let r = sys_ioctl(fd0 as i32, VT_UNLOCKSWITCH, 0);
+        check(b"sw_unlock", r == 0, r)?;
+        let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 1);
+        check(b"sw_act1_back", r == 0, r)?;
+        let r = sys_ioctl(fd0 as i32, VT_WAITACTIVE, 1);
+        check(b"sw_wait1_back", r == 0, r)?;
+
+        // 5. VT_PROCESS handshake: refuse (0), allow (1), acquire (VT_ACKACQ)
+        VT_REL_HITS.store(0, Ordering::Relaxed);
+        VT_ACQ_HITS.store(0, Ordering::Relaxed);
+        let unblock_mask: u64 = (1u64 << (SIGUSR1 - 1)) | (1u64 << (SIGUSR2 - 1));
+        let mut saved_mask: u64 = 0;
+        let _ = sys_rt_sigprocmask(
+            SIG_UNBLOCK,
+            (&raw const unblock_mask) as u64,
+            (&raw mut saved_mask) as u64,
+            8,
+        );
+        install_vt_sig(SIGUSR1, on_vt_rel);
+        install_vt_sig(SIGUSR2, on_vt_acq);
+
+        let mode_proc = VtMode {
+            mode: VT_PROCESS,
+            waitv: 0,
+            relsig: SIGUSR1 as i16,
+            acqsig: SIGUSR2 as i16,
+            frsig: 0,
+        };
+        let r = sys_ioctl(fd1 as i32, VT_SETMODE, (&raw const mode_proc) as u64);
+        check(b"sw_setmode_proc", r == 0, r)?;
+        let mut got_mode = VtMode::default();
+        let r = sys_ioctl(fd1 as i32, VT_GETMODE, (&raw mut got_mode) as u64);
+        check(
+            b"sw_getmode_proc",
+            r == 0 && got_mode.mode == VT_PROCESS && got_mode.relsig == SIGUSR1 as i16,
+            r,
+        )?;
+
+        // Trigger switch to tty2 -> must signal SIGUSR1 and hold on tty1
+        let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 2);
+        check(b"sw_proc_act2", r == 0, r)?;
+        for _ in 0..50 {
+            if VT_REL_HITS.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            sleep_ms(10);
+        }
+        check(
+            b"sw_proc_relsig1",
+            VT_REL_HITS.load(Ordering::Relaxed) >= 1,
+            i64::from(VT_REL_HITS.load(Ordering::Relaxed)),
+        )?;
+        // Refuse switch (VT_RELDISP(0)) -> remains on tty1
+        let r = sys_ioctl(fd1 as i32, VT_RELDISP, 0);
+        check(b"sw_proc_refuse", r == 0, r)?;
+        sleep_ms(30);
+        let mut fg_sub3: u8 = 12;
+        check(
+            b"sw_proc_stayed1",
+            sys_ioctl(fd0 as i32, TIOCLINUX, (&raw mut fg_sub3) as u64) == 0,
+            0,
+        )?;
+
+        // Request switch to tty2 again -> allow (VT_RELDISP(1))
+        let prev_rel = VT_REL_HITS.load(Ordering::Relaxed);
+        let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 2);
+        check(b"sw_proc_act2_b", r == 0, r)?;
+        for _ in 0..50 {
+            if VT_REL_HITS.load(Ordering::Relaxed) > prev_rel {
+                break;
+            }
+            sleep_ms(10);
+        }
+        check(
+            b"sw_proc_relsig2",
+            VT_REL_HITS.load(Ordering::Relaxed) > prev_rel,
+            0,
+        )?;
+        let r = sys_ioctl(fd1 as i32, VT_RELDISP, 1);
+        check(b"sw_proc_allow", r == 0, r)?;
+        let r = sys_ioctl(fd0 as i32, VT_WAITACTIVE, 2);
+        check(b"sw_proc_wait2", r == 0, r)?;
+
+        // Switch back to tty1 -> must deliver acqsig (SIGUSR2); acknowledge with VT_ACKACQ
+        let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 1);
+        check(b"sw_proc_act1", r == 0, r)?;
+        let r = sys_ioctl(fd0 as i32, VT_WAITACTIVE, 1);
+        check(b"sw_proc_wait1", r == 0, r)?;
+        for _ in 0..50 {
+            if VT_ACQ_HITS.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            sleep_ms(10);
+        }
+        check(
+            b"sw_proc_acqsig",
+            VT_ACQ_HITS.load(Ordering::Relaxed) >= 1,
+            i64::from(VT_ACQ_HITS.load(Ordering::Relaxed)),
+        )?;
+        let r = sys_ioctl(fd1 as i32, VT_RELDISP, VT_ACKACQ);
+        check(b"sw_proc_ackacq", r == 0, r)?;
+
+        // Restore tty1 to VT_AUTO and original sigmask
+        let mode_auto = VtMode {
+            mode: VT_AUTO,
+            ..VtMode::default()
+        };
+        let r = sys_ioctl(fd1 as i32, VT_SETMODE, (&raw const mode_auto) as u64);
+        let _ = sys_rt_sigprocmask(SIG_SETMASK, (&raw const saved_mask) as u64, 0, 8);
+        check(b"sw_setmode_auto", r == 0, r)?;
+
+        // 6. Dead-pid VT_PROCESS fallback resets tty2 to VT_AUTO + KD_TEXT on switch
+        let cpid = sys_fork();
+        check(b"sw_fork_dead", cpid >= 0, cpid)?;
+        if cpid == 0 {
+            let cfd2 = sys_open(b"/dev/tty2\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+            if cfd2 >= 0 {
+                let m = VtMode {
+                    mode: VT_PROCESS,
+                    waitv: 0,
+                    relsig: SIGUSR1 as i16,
+                    acqsig: SIGUSR2 as i16,
+                    frsig: 0,
+                };
+                let _ = sys_ioctl(cfd2 as i32, VT_SETMODE, (&raw const m) as u64);
+                let _ = sys_ioctl(cfd2 as i32, KDSETMODE, KD_GRAPHICS as u64);
+                let _ = sys_close(cfd2 as u64);
+            }
+            sys_exit(0);
+        }
+        let mut cwst: i32 = 0;
+        let _ = sys_wait4(cpid, &mut cwst, 0, 0);
+        // Switching to tty2 triggers acqsig to dead pid -> kernel resets tty2 to VT_AUTO + KD_TEXT
+        let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 2);
+        check(b"sw_dead_act2", r == 0, r)?;
+        let r = sys_ioctl(fd0 as i32, VT_WAITACTIVE, 2);
+        check(b"sw_dead_wait2", r == 0, r)?;
+        let fd2 = sys_open(b"/dev/tty2\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        check(b"sw_dead_open2", fd2 >= 0, fd2)?;
+        let mut m2 = VtMode::default();
+        let mut kd2: i32 = -1;
+        let r1 = sys_ioctl(fd2 as i32, VT_GETMODE, (&raw mut m2) as u64);
+        let r2 = sys_ioctl(fd2 as i32, KDGETMODE, (&raw mut kd2) as u64);
+        check(
+            b"sw_dead_reset",
+            r1 == 0 && r2 == 0 && m2.mode == VT_AUTO && kd2 == KD_TEXT,
+            i64::from(m2.mode) << 8 | i64::from(kd2),
+        )?;
+
+        // 7. KDSETMODE(KD_GRAPHICS) -> KDGETMODE -> KDSETMODE(KD_TEXT)
+        let r = sys_ioctl(fd2 as i32, KDSETMODE, KD_GRAPHICS as u64);
+        check(b"sw_kd_gfx", r == 0, r)?;
+        let mut kdg: i32 = -1;
+        let r = sys_ioctl(fd2 as i32, KDGETMODE, (&raw mut kdg) as u64);
+        check(
+            b"sw_kd_get_gfx",
+            r == 0 && kdg == KD_GRAPHICS,
+            i64::from(kdg),
+        )?;
+        let r = sys_ioctl(fd2 as i32, KDSETMODE, KD_TEXT as u64);
+        check(b"sw_kd_text", r == 0, r)?;
+        let _ = sys_close(fd2 as u64);
+
+        // Return to tty1 before disallocate checks
+        let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 1);
+        check(b"sw_ret1", r == 0, r)?;
+        let r = sys_ioctl(fd0 as i32, VT_WAITACTIVE, 1);
+        check(b"sw_wait_ret1", r == 0, r)?;
+
+        // 8. VT_RESIZE roundtrip (save original winsize, resize to 80x25, restore)
+        let mut orig_ws = Winsize::default();
+        let r = sys_ioctl(fd1 as i32, TIOCGWINSZ, (&raw mut orig_ws) as u64);
+        check(b"sw_orig_ws", r == 0, r)?;
+        let sz = VtSizes {
+            v_rows: 25,
+            v_cols: 80,
+            v_scrollsize: 0,
+        };
+        let r = sys_ioctl(fd0 as i32, VT_RESIZE, (&raw const sz) as u64);
+        check(b"sw_resize_80x25", r == 0, r)?;
+        let mut cur_ws = Winsize::default();
+        let r = sys_ioctl(fd1 as i32, TIOCGWINSZ, (&raw mut cur_ws) as u64);
+        check(
+            b"sw_resize_check",
+            r == 0 && cur_ws.ws_col == 80 && cur_ws.ws_row == 25,
+            i64::from(cur_ws.ws_col),
+        )?;
+        let orig_sz = VtSizes {
+            v_rows: orig_ws.ws_row,
+            v_cols: orig_ws.ws_col,
+            v_scrollsize: 0,
+        };
+        let _ = sys_ioctl(fd0 as i32, VT_RESIZE, (&raw const orig_sz) as u64);
+
+        // 9. VT_DISALLOCATE removes unused VC 4 & /dev/vcs4; busy VC 1 returns EBUSY
+        let mut st_v4 = Stat::default();
+        check(
+            b"sw_vcs4_exists",
+            sys_stat(b"/dev/vcs4\0".as_ptr(), &mut st_v4) == 0,
+            0,
+        )?;
+        let r = sys_ioctl(fd0 as i32, VT_DISALLOCATE, 4);
+        check(b"sw_disalloc4", r == 0, r)?;
+        let r = sys_stat(b"/dev/vcs4\0".as_ptr(), &mut st_v4);
+        check(b"sw_vcs4_gone", r == ENOENT, r)?;
+        let r = sys_ioctl(fd0 as i32, VT_DISALLOCATE, 1);
+        check(b"sw_disalloc1_busy", r == EBUSY, r)?;
+
+        // 10. TIOCLINUX kmsg_redirect set/get/restore
+        let mut km_set = [11u8, 2u8]; // TIOCL_SETKMSGREDIRECT -> VC 2
+        let r = sys_ioctl(fd0 as i32, TIOCLINUX, km_set.as_mut_ptr() as u64);
+        check(b"sw_kmsg_set", r == 0, r)?;
+        let mut km_get: u8 = 17; // TIOCL_GETKMSGREDIRECT
+        let r = sys_ioctl(fd0 as i32, TIOCLINUX, (&raw mut km_get) as u64);
+        check(b"sw_kmsg_get", r == 0 && km_get == 2, i64::from(km_get))?;
+        let mut km_rst = [11u8, 0u8];
+        let _ = sys_ioctl(fd0 as i32, TIOCLINUX, km_rst.as_mut_ptr() as u64);
+
+        Ok(())
+    })();
+
+    let _ = sys_close(act as u64);
+    let _ = sys_close(fd1 as u64);
+    let _ = sys_close(fd0 as u64);
+    res
+}
+
 pub fn run_tests() {
     report_r(b"VT_NODES", test_vt_nodes());
     report_r(b"VT_IOCTLS", test_vt_ioctls_p1());
     report_r(b"VT_ESC", test_vt_esc());
+    report_r(b"VT_SWITCH", test_vt_switch());
 }
