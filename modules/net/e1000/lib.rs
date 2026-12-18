@@ -483,21 +483,20 @@ impl E1000 {
                 }
             }
         }
-        drop(dev);
-
         if work < budget
             && let Some(napi) = self.napi_ref()
             && napi.complete_done(work)
-            && self.rearm()
+            && self.rearm(dev.as_ref())
         {
             napi.schedule();
         }
+        drop(dev);
         work
     }
 
-    fn rearm(&self) -> bool {
+    fn rearm(&self, dev: Option<&NetDevRef>) -> bool {
         let _rx = self.rx.lock();
-        if !self.netdev().is_some_and(|d| d.is_running()) {
+        if !dev.is_some_and(NetDevRef::is_running) {
             return false;
         }
         self.write_reg(reg::IMS, int::ENABLE);
@@ -612,17 +611,21 @@ unsafe extern "C" fn e1000_ethtool(ctx: *mut c_void, out: *mut HkEthtoolInfo) {
 
 /// # Safety
 /// Kernel calls under RTNL right before publishing `dev`.
-unsafe extern "C" fn e1000_post_alloc(ctx: *mut c_void, dev: *const HkNetDev) {
+unsafe extern "C" fn e1000_post_alloc(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
     // SAFETY: `ctx` points to live `E1000`.
     let d = unsafe { &*ctx.cast::<E1000>() };
     // SAFETY: `dev` is a live `Arc<NetDevice>`.
     let nd = unsafe { NetDevBorrow::from_raw(dev) };
+    let Some(weak) = nd.downgrade() else {
+        return ENOMEM;
+    };
     if d.link_up() {
         nd.carrier_on();
     } else {
         nd.carrier_off();
     }
-    *d.netdev.lock() = nd.downgrade();
+    *d.netdev.lock() = Some(weak);
+    0
 }
 
 /// # Safety
@@ -716,7 +719,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
                 next: 0,
                 napi_off: false,
             }),
-            0,
+            5,
         )?,
         tx: SpinLock::try_new(
             Some(TxRing {
@@ -725,10 +728,10 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
                 tail: 0,
                 clean: 0,
             }),
-            1,
+            6,
         )?,
         napi: AtomicPtr::new(core::ptr::null_mut()),
-        netdev: SpinLock::try_new(None, 2)?,
+        netdev: SpinLock::try_new(None, 7)?,
         pending_icr: AtomicU32::new(0),
         irqs: AtomicU64::new(0),
         irqs_not_ours: AtomicU64::new(0),
@@ -747,10 +750,9 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         mac[5]
     );
 
+    let netdev_slot = SpinLock::try_new(None, 3)?;
+    let irq_slot = SpinLock::try_new(None, 4)?;
     let device = try_arc(dev)?;
-    device.set_mac_filter();
-    device.init_rx();
-    device.init_tx();
 
     let weak_dev = Arc::downgrade(&device);
     let napi_box = try_box(NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
@@ -760,8 +762,13 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         .napi
         .store(Box::into_raw(napi_box), Ordering::Release);
 
+    // Program RX/TX DMA rings only after all fallible pre-IRQ allocations succeed
+    // so an OOM can never free DMA buffers while the NIC has DMA enabled.
+    device.set_mac_filter();
+    device.init_rx();
+    device.init_tx();
+
     let cleanup_napi = |d: &E1000| {
-        d.reset();
         let p = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !p.is_null() {
             // SAFETY: NAPI was never scheduled or was disabled; `p` came from `Box::into_raw`.
@@ -772,16 +779,14 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         }
     };
 
-    let netdev_slot = SpinLock::try_new(None, 3)?;
-    let irq_slot = SpinLock::try_new(None, 4)?;
-
     let irq_dev = Arc::clone(&device);
     let irq = match pci.request_irq(move |_irq| irq_dev.isr()) {
         Ok(irq) => irq,
         Err(e) => {
             printkln!("e1000: no IRQ ({}), RX disabled", e);
+            device.reset();
             cleanup_napi(&device);
-            return Err(ENODEV);
+            return Err(e);
         }
     };
     printkln!("e1000: IRQ {}", irq.irq());
@@ -810,6 +815,8 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
     } {
         Ok(nd) => nd,
         Err(e) => {
+            // Reset hardware before freeing IRQ so no spurious shared interrupt fires.
+            device.reset();
             drop(irq);
             cleanup_napi(&device);
             return Err(e);

@@ -441,11 +441,6 @@ RCLOCAL
         QEMU_NET_EXTRA="${QEMU_NET_EXTRA:+$QEMU_NET_EXTRA,}guestfwd=tcp:10.0.2.100:3142-cmd:python3 -I $TOP/tools/netpeer/apt.py"
     fi
 
-    OVERLAY_CPIO="$WORK/overlay.cpio"
-    (cd "$OVERLAY_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --owner=0:0 --quiet > "$OVERLAY_CPIO")
-
-    COMBINED_CPIO="$WORK/initramfs.cpio"
-    cat "$BASE_CPIO" "$OVERLAY_CPIO" > "$COMBINED_CPIO"
     if [ "$KERNEL_KIND" = hk ]; then
         MOD_CPIO="$TOP/target/modules/$ARCH/modules.cpio"
         if [ "$ARCH" = x86_64 ]; then
@@ -456,8 +451,17 @@ RCLOCAL
         if [ ! -f "$MOD_CPIO" ] || [ "$HK_K" -nt "$MOD_CPIO" ]; then
             "$TOP/tools/build-modules.sh" "$ARCH" >/dev/null
         fi
-        cat "$MOD_CPIO" >> "$COMBINED_CPIO"
+        # Debian trixie is usr-merged (/lib -> usr/lib); stage modules under
+        # usr/lib/modules so unpacking never collides with the /lib symlink.
+        mkdir -p "$OVERLAY_DIR/usr"
+        (cd "$OVERLAY_DIR/usr" && cpio -id --no-absolute-filenames --quiet < "$MOD_CPIO")
     fi
+
+    OVERLAY_CPIO="$WORK/overlay.cpio"
+    (cd "$OVERLAY_DIR" && find . -mindepth 1 | sort | cpio -o -H newc --owner=0:0 --quiet > "$OVERLAY_CPIO")
+
+    COMBINED_CPIO="$WORK/initramfs.cpio"
+    cat "$BASE_CPIO" "$OVERLAY_CPIO" > "$COMBINED_CPIO"
 fi
 
 . "$TOP/tools/qemu-net.sh"

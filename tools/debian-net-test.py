@@ -178,10 +178,19 @@ exit 0
 """
 
 
-def build_overlay(work: Path) -> Path:
+def build_overlay(work: Path, mod_cpio: Path) -> Path:
     ov = work / "overlay"
     (ov / "etc").mkdir(parents=True, exist_ok=True)
     (ov / "usr/local/bin").mkdir(parents=True, exist_ok=True)
+    # Debian trixie is usr-merged (/lib -> usr/lib); stage modules under
+    # usr/lib/modules so unpacking never collides with the /lib symlink.
+    with open(mod_cpio, "rb") as mod_fh:
+        subprocess.run(
+            ["cpio", "-id", "--no-absolute-filenames", "--quiet"],
+            cwd=ov / "usr",
+            stdin=mod_fh,
+            check=True,
+        )
 
     init_sh = ov / "init"
     init_sh.write_text(
@@ -383,10 +392,10 @@ def run_net_test(
     work = Path(tempfile.mkdtemp(prefix=f"hk-l4-{arch}-"))
     proc: subprocess.Popen[bytes] | None = None
     try:
-        ov_cpio = build_overlay(work)
+        ov_cpio = build_overlay(work, mod_cpio)
         combined = work / "initramfs.cpio"
         with open(combined, "wb") as out:
-            for part in (base_cpio, ov_cpio, mod_cpio):
+            for part in (base_cpio, ov_cpio):
                 with open(part, "rb") as inp:
                     shutil.copyfileobj(inp, out)
 

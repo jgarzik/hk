@@ -13,7 +13,6 @@ pub mod ring;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
@@ -515,15 +514,33 @@ impl VirtioDevRef {
     }
 
     pub fn del_vqs(&self, vqs: impl IntoIterator<Item = Virtqueue>) -> ModResult<()> {
-        let mut mems = Vec::new();
+        // Stack-buffered so OOM teardown paths never heap-allocate or drop rings.
+        const CHUNK: usize = 64;
+        let mut buf = [core::mem::MaybeUninit::<HkVqMem>::uninit(); CHUNK];
+        let mut n = 0usize;
+        let mut first_err: i32 = 0;
+        let mut flushed = false;
         for vq in vqs {
-            if mems.try_reserve(1).is_ok() {
-                mems.push(vq.mem());
+            buf[n].write(vq.mem());
+            n += 1;
+            if n == CHUNK {
+                // SAFETY: `buf[..n]` is initialized; `self.raw` is live.
+                let rc = unsafe { hk_virtio_dev_del_vqs(self.raw, buf.as_ptr().cast(), n) };
+                if first_err == 0 && rc != 0 {
+                    first_err = rc;
+                }
+                n = 0;
+                flushed = true;
             }
         }
-        // SAFETY: `self.raw` is live; `mems` lists rings to free after reset.
-        let rc = unsafe { hk_virtio_dev_del_vqs(self.raw, mems.as_ptr(), mems.len()) };
-        hk_mod::err::check(rc)
+        if n > 0 || !flushed {
+            // SAFETY: `buf[..n]` is initialized; `self.raw` is live.
+            let rc = unsafe { hk_virtio_dev_del_vqs(self.raw, buf.as_ptr().cast(), n) };
+            if first_err == 0 && rc != 0 {
+                first_err = rc;
+            }
+        }
+        hk_mod::err::check(first_err)
     }
 
     pub fn request_irq<T: VirtioIrq>(&self, cb: T) -> ModResult<u32> {

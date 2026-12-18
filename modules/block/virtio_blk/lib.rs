@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{
@@ -113,12 +113,16 @@ mod driver {
         table_dma: Option<u64>,
     }
 
+    const RESET_NONE: u8 = 0;
+    const RESET_OK: u8 = 1;
+    const RESET_FAILED: u8 = 2;
+
     struct VbQueue {
         vdev: VirtioDevRef,
         dma_mask: u64,
         vq: Option<Virtqueue>,
         pool: Option<DmaCoherent>,
-        reset_ok: Arc<AtomicBool>,
+        reset_state: Arc<AtomicU8>,
         slots: Vec<Slot>,
         free: Vec<u16>,
         big: BigTables,
@@ -137,12 +141,23 @@ mod driver {
         fn drop(&mut self) {
             let vq = self.vq.take();
             let pool = self.pool.take();
-            if self.reset_ok.load(Ordering::Acquire) {
+            let mut st = self.reset_state.load(Ordering::Acquire);
+            if st == RESET_NONE {
+                // OOM teardown before probe recorded reset state: reset once here.
+                let next = if self.vdev.reset().is_ok() {
+                    RESET_OK
+                } else {
+                    RESET_FAILED
+                };
+                self.reset_state.store(next, Ordering::Release);
+                st = next;
+            }
+            if st == RESET_OK {
                 if let Some(q) = vq {
                     let _ = self.vdev.del_vqs([q]);
                 }
                 if let Some(p) = pool {
-                    // SAFETY: device was reset before `mq.release()` dropped this queue.
+                    // SAFETY: device was reset before freeing this queue's header pool.
                     unsafe { p.free() };
                 }
             }
@@ -152,24 +167,25 @@ mod driver {
     impl VbQueue {
         fn new(
             vdev: &VirtioDevRef,
-            vq: Virtqueue,
+            vq_slot: &mut Option<Virtqueue>,
             max_segs: usize,
-            reset_ok: Arc<AtomicBool>,
+            reset_state: Arc<AtomicU8>,
         ) -> ModResult<Self> {
-            let tags = if vq.indirect() {
-                vq.num()
+            let vq_ref = vq_slot.as_ref().ok_or(ENODEV)?;
+            let tags = if vq_ref.indirect() {
+                vq_ref.num()
             } else {
-                vq.num() / 2
+                vq_ref.num() / 2
             };
             let dma_mask = vdev.dma_mask();
             let pool = DmaCoherent::alloc(dma_mask, tags as usize * SLOT, FRAME_SIZE, false)
-                .ok_or(ENODEV)?;
+                .ok_or(ENOMEM)?;
             let mut slots = Vec::new();
-            slots.try_reserve_exact(tags as usize).map_err(|_| {
+            if slots.try_reserve_exact(tags as usize).is_err() {
                 // SAFETY: `pool` was never given to the device.
                 unsafe { pool.free() };
-                ENOMEM
-            })?;
+                return Err(ENOMEM);
+            }
             for _ in 0..tags {
                 let tbl = match try_vec(INLINE_SEGS.min(max_segs) + 2, Desc::default()) {
                     Ok(t) => t,
@@ -207,9 +223,9 @@ mod driver {
             Ok(Self {
                 vdev: vdev.clone(),
                 dma_mask,
-                vq: Some(vq),
+                vq: vq_slot.take(),
                 pool: Some(pool),
-                reset_ok,
+                reset_state,
                 slots,
                 free,
                 big,
@@ -490,10 +506,10 @@ mod driver {
         major: u16,
         ida: Ida,
         poll_queues: AtomicU32,
-        drv: Option<VirtioDriverReg>,
     }
 
     static GLOBALS: AtomicPtr<VbGlobals> = AtomicPtr::new(core::ptr::null_mut());
+    static DRIVER: AtomicPtr<VirtioDriverReg> = AtomicPtr::new(core::ptr::null_mut());
 
     fn globals() -> Option<&'static VbGlobals> {
         let p = GLOBALS.load(Ordering::Acquire);
@@ -580,7 +596,7 @@ mod driver {
         mq: Arc<BlkMqHandle>,
         disk: SpinLock<Option<DiskRegistration>>,
         disk_state: Arc<VdDiskState>,
-        reset_ok: Arc<AtomicBool>,
+        reset_state: Arc<AtomicU8>,
     }
 
     impl VirtioBlkBound {
@@ -597,7 +613,8 @@ mod driver {
             *g = None;
             let ok = self.vdev.reset().is_ok();
             self.vdev.free_irq();
-            self.reset_ok.store(ok, Ordering::Release);
+            self.reset_state
+                .store(if ok { RESET_OK } else { RESET_FAILED }, Ordering::Release);
             self.mq.release();
             if !ok {
                 printkln!("virtio-blk: {}: reset failed", self.vdev.bus_id());
@@ -700,13 +717,14 @@ mod driver {
 
     fn setup_queues(
         vdev: &VirtioDevRef,
-        reset_ok: &Arc<AtomicBool>,
+        reset_state: &Arc<AtomicU8>,
     ) -> ModResult<(Arc<BlkMqHandle>, HkQueueLimits, usize, usize)> {
         let mut vqs: Vec<Virtqueue> = Vec::new();
         let mut ring = u16::MAX;
         let mut npoll = 0u16;
         let r = (|| {
             let nq = nr_queues(vdev)?;
+            vqs.try_reserve_exact(usize::from(nq)).map_err(|_| ENOMEM)?;
             npoll = nr_poll(nq);
             alloc_vectors(vdev, nq - npoll)?;
             for i in 0..nq {
@@ -716,7 +734,6 @@ mod driver {
                     vdev.setup_poll_vq(i)?
                 };
                 ring = ring.min(vq.num());
-                vqs.try_reserve(1).map_err(|_| ENOMEM)?;
                 vqs.push(vq);
             }
             if ring < 3 {
@@ -744,20 +761,24 @@ mod driver {
 
         let mut it = vqs.into_iter().enumerate();
         while let Some((i, vq)) = it.next() {
-            let q = match VbQueue::new(vdev, vq, lim.max_segments as usize, Arc::clone(reset_ok))
-                .and_then(try_box)
+            let mut vq_slot = Some(vq);
+            let q = match VbQueue::new(
+                vdev,
+                &mut vq_slot,
+                lim.max_segments as usize,
+                Arc::clone(reset_state),
+            )
+            .and_then(try_box)
             {
                 Ok(b) => b,
                 Err(e) => {
-                    // Reset device and free already-created + remaining queues cleanly.
                     let ok = vdev.reset().is_ok();
-                    reset_ok.store(ok, Ordering::Release);
+                    reset_state.store(if ok { RESET_OK } else { RESET_FAILED }, Ordering::Release);
                     for o in hw_ops.drain(..).chain(poll_ops.drain(..)) {
                         // SAFETY: `o.ctx` came from `Box::into_raw(VbQueue)`.
                         unsafe { vbq_drop(o.ctx) };
                     }
-                    let rest: Vec<Virtqueue> = it.map(|(_, q)| q).collect();
-                    let _ = vdev.del_vqs(rest);
+                    let _ = vdev.del_vqs(vq_slot.into_iter().chain(it.map(|(_, q)| q)));
                     return Err(e);
                 }
             };
@@ -777,16 +798,10 @@ mod driver {
             }
         }
 
-        // SAFETY: `hw_ops` and `poll_ops` callbacks match `VbQueue`; kernel drops
-        // all contexts on failure.
-        let mq = match unsafe { BlkMqHandle::create_raw(&hw_ops, &poll_ops) }.and_then(try_arc) {
-            Ok(m) => m,
-            Err(e) => {
-                let ok = vdev.reset().is_ok();
-                reset_ok.store(ok, Ordering::Release);
-                return Err(e);
-            }
-        };
+        // SAFETY: `hw_ops` and `poll_ops` callbacks match `VbQueue`; on failure
+        // `hk_blkmq_create` / `BlkMqHandle::drop` drops every `VbQueue`, whose
+        // `Drop` resets the device and frees rings + pools cleanly.
+        let mq = unsafe { BlkMqHandle::create_raw(&hw_ops, &poll_ops) }.and_then(try_arc)?;
         Ok((mq, lim, ndef, usize::from(npoll)))
     }
 
@@ -836,12 +851,12 @@ mod driver {
             Ok(a) => a,
             Err(e) => return e,
         };
-        let reset_ok = match try_arc(AtomicBool::new(false)) {
+        let reset_state = match try_arc(AtomicU8::new(RESET_NONE)) {
             Ok(a) => a,
             Err(e) => return e,
         };
 
-        let (mq, lim, nq, npoll) = match setup_queues(&vdev, &reset_ok) {
+        let (mq, lim, nq, npoll) = match setup_queues(&vdev, &reset_state) {
             Ok(x) => x,
             Err(e) => {
                 vdev.free_irq();
@@ -852,7 +867,7 @@ mod driver {
         let fail_mq = |e: i32| {
             let ok = vdev.reset().is_ok();
             vdev.free_irq();
-            reset_ok.store(ok, Ordering::Release);
+            reset_state.store(if ok { RESET_OK } else { RESET_FAILED }, Ordering::Release);
             mq.release();
             e
         };
@@ -920,7 +935,7 @@ mod driver {
                 mq,
                 disk: disk_slot,
                 disk_state,
-                reset_ok,
+                reset_state,
             },
         );
         // SAFETY: `bound_out` is a valid writable output pointer.
@@ -972,7 +987,6 @@ mod driver {
             major,
             ida,
             poll_queues: AtomicU32::new(poll_queues),
-            drv: None,
         }) {
             Ok(b) => b,
             Err(e) => {
@@ -980,8 +994,14 @@ mod driver {
                 return e;
             }
         };
-        let g_ptr = Box::into_raw(g);
-        GLOBALS.store(g_ptr, Ordering::Release);
+        let drv_slot = match try_box(MaybeUninit::<VirtioDriverReg>::uninit()) {
+            Ok(s) => s,
+            Err(e) => {
+                unregister_blkdev(major, "virtblk");
+                return e;
+            }
+        };
+        GLOBALS.store(Box::into_raw(g), Ordering::Release);
 
         static IDS: [HkVirtioId; 1] = [HkVirtioId {
             device: id::BLOCK,
@@ -1023,18 +1043,22 @@ mod driver {
                     return e;
                 }
             };
-        // SAFETY: exclusive ownership during `init` before any `exit`.
-        unsafe { (*g_ptr).drv = Some(drv) };
+        let drv_box = Box::write(drv_slot, drv);
+        DRIVER.store(Box::into_raw(drv_box), Ordering::Release);
         0
     }
 
     pub extern "C" fn virtio_blk_exit() {
+        // Unregister driver first so all disks unbind while `GLOBALS` is still live.
+        let dp = DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !dp.is_null() {
+            // SAFETY: `dp` came from `Box::into_raw` in `virtio_blk_init`.
+            unsafe { drop(Box::from_raw(dp)) };
+        }
         let p = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !p.is_null() {
             // SAFETY: `p` came from `Box::into_raw` in `virtio_blk_init`.
-            let mut g = unsafe { Box::from_raw(p) };
-            // Unregister driver first so all disks unbind before `unregister_blkdev`.
-            drop(g.drv.take());
+            let g = unsafe { Box::from_raw(p) };
             let major = g.major;
             drop(g);
             unregister_blkdev(major, "virtblk");

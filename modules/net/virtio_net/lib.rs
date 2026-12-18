@@ -257,10 +257,10 @@ mod driver {
             n
         }
 
-        fn rearm(&self) -> bool {
+        fn rearm(&self, is_running: impl FnOnce() -> bool) -> bool {
             let rx = self.rx.lock();
             let Some(rx) = rx.as_ref() else { return false };
-            if !self.netdev().is_some_and(|d| d.is_running()) {
+            if !is_running() {
                 return false;
             }
             let pending = !rx.vq.enable_cb();
@@ -291,16 +291,16 @@ mod driver {
                     }
                 }
             }
-            drop(dev);
 
             if work < budget
                 && let Some(napi) = self.napi_ref()
                 && napi.complete_done(work)
-                && self.rearm()
+                && self.rearm(|| dev.as_ref().is_some_and(NetDevRef::is_running))
             {
                 self.rx_cb.disable();
                 napi.schedule();
             }
+            drop(dev);
             work
         }
     }
@@ -352,7 +352,7 @@ mod driver {
         if let Some(rx) = d.rx.lock().as_mut() {
             rx.napi_off = false;
         }
-        if d.rearm() {
+        if d.rearm(|| nd.is_running()) {
             d.rx_cb.disable();
             if let Some(napi) = d.napi_ref() {
                 napi.schedule();
@@ -408,17 +408,21 @@ mod driver {
 
     /// # Safety
     /// Kernel calls under RTNL right before publishing `dev`.
-    unsafe extern "C" fn vn_post_alloc(ctx: *mut c_void, dev: *const HkNetDev) {
+    unsafe extern "C" fn vn_post_alloc(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
         // SAFETY: `ctx` points to live `VirtioNet`.
         let d = unsafe { &*ctx.cast::<VirtioNet>() };
         // SAFETY: `dev` is a live `Arc<NetDevice>`.
         let nd = unsafe { NetDevBorrow::from_raw(dev) };
+        let Some(weak) = nd.downgrade() else {
+            return ENOMEM;
+        };
         if d.link_up() {
             nd.carrier_on();
         } else {
             nd.carrier_off();
         }
-        *d.netdev.lock() = nd.downgrade();
+        *d.netdev.lock() = Some(weak);
+        0
     }
 
     /// # Safety
@@ -558,19 +562,19 @@ mod driver {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let netdev_slot = match SpinLock::try_new(None, 3) {
+        let netdev_slot = match SpinLock::try_new(None, 4) {
             Ok(l) => l,
             Err(e) => return e,
         };
-        let rx_lock = match SpinLock::try_new(None, 0) {
+        let rx_lock = match SpinLock::try_new(None, 5) {
             Ok(l) => l,
             Err(e) => return e,
         };
-        let tx_lock = match SpinLock::try_new(None, 1) {
+        let tx_lock = match SpinLock::try_new(None, 6) {
             Ok(l) => l,
             Err(e) => return e,
         };
-        let nd_weak_lock = match SpinLock::try_new(None, 2) {
+        let nd_weak_lock = match SpinLock::try_new(None, 7) {
             Ok(l) => l,
             Err(e) => return e,
         };

@@ -587,7 +587,7 @@ pub struct HkNetDevOps {
     pub stop: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
     pub set_promisc: Option<unsafe extern "C" fn(ctx: *mut c_void, enable: bool)>,
     pub ethtool_info: Option<unsafe extern "C" fn(ctx: *mut c_void, out: *mut HkEthtoolInfo)>,
-    pub post_alloc: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev)>,
+    pub post_alloc: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     pub mtu: u32,
     pub max_mtu: u32,

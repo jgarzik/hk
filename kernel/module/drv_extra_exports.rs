@@ -1237,7 +1237,11 @@ pub unsafe extern "C" fn hk_netdev_register(
     }
     if let Some(post) = ops_val.post_alloc {
         // SAFETY: `dev` is a live `Arc<NetDevice>` for the duration of `post_alloc`.
-        unsafe { post(ops_val.ctx, Arc::as_ptr(&dev).cast::<HkNetDev>()) };
+        let rc = unsafe { post(ops_val.ctx, Arc::as_ptr(&dev).cast::<HkNetDev>()) };
+        if rc != 0 {
+            set_err(err_out, errno_to_err(rc));
+            return core::ptr::null_mut();
+        }
     }
     let out = Arc::clone(&dev);
     crate::net::register_netdev(rtnl, dev);

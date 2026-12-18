@@ -25,7 +25,7 @@ use hk_mod::dev::{
 };
 use hk_mod::drv_abi::{HkBusOps, HkDevice, HkDriver, HkDriverOps, HkUeventEnv, hk_device_data};
 use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
-use hk_mod::sync::{Ida, SpinLock};
+use hk_mod::sync::{Ida, SleepMutex, SpinLock};
 use hk_mod::{printkln, try_arc, try_box};
 use hk_virtio_abi::{
     HkVirtioDev, HkVirtioDriverOps, HkVirtioDrv, HkVirtioId, HkVirtioIrqOps, HkVirtioTransportOps,
@@ -64,7 +64,9 @@ struct VirtioDevCore {
     vendor: u32,
     index: u32,
     features: AtomicU64,
-    ops: HkVirtioTransportOps,
+    /// Transport ops table; cleared synchronously in `hk_virtio_unregister_device`
+    /// so no transport `.text` callback can run after `rmmod virtio_pci`.
+    ops: SleepMutex<Option<HkVirtioTransportOps>>,
     kdev: SpinLock<Option<DeviceRef>>,
 }
 
@@ -75,39 +77,62 @@ unsafe impl Sync for VirtioDevCore {}
 
 impl Drop for VirtioDevCore {
     fn drop(&mut self) {
-        if let Some(f) = self.ops.drop_ctx {
+        if let Some(ops) = self.ops.lock().take()
+            && let Some(f) = ops.drop_ctx
+        {
             // SAFETY: transport drop callback matches `ops.ctx`.
-            unsafe { f(self.ops.ctx) };
+            unsafe { f(ops.ctx) };
         }
     }
 }
 
 impl VirtioDevCore {
+    fn with_ops<R>(&self, f: impl FnOnce(&HkVirtioTransportOps) -> R) -> Option<R> {
+        let g = self.ops.lock();
+        g.as_ref().map(f)
+    }
+
     fn status(&self) -> u8 {
-        // SAFETY: transport callback contract.
-        unsafe { (self.ops.status)(self.ops.ctx) }
+        self.with_ops(|o| {
+            // SAFETY: transport callback contract.
+            unsafe { (o.status)(o.ctx) }
+        })
+        .unwrap_or(0)
     }
 
     fn add_status(&self, bits: u8) {
-        let cur = self.status();
-        // SAFETY: transport callback contract.
-        unsafe { (self.ops.set_status)(self.ops.ctx, cur | bits) };
+        let _ = self.with_ops(|o| {
+            // SAFETY: transport callback contract.
+            let cur = unsafe { (o.status)(o.ctx) };
+            // SAFETY: transport callback contract.
+            unsafe { (o.set_status)(o.ctx, cur | bits) };
+        });
     }
 
     fn reset(&self) -> i32 {
-        // SAFETY: transport callback contract.
-        unsafe { (self.ops.reset)(self.ops.ctx) }
+        self.with_ops(|o| {
+            // SAFETY: transport callback contract.
+            unsafe { (o.reset)(o.ctx) }
+        })
+        .unwrap_or(ENODEV)
     }
 
     fn device_features(&self) -> u64 {
-        // SAFETY: transport callback contract.
-        unsafe { (self.ops.device_features)(self.ops.ctx) }
+        self.with_ops(|o| {
+            // SAFETY: transport callback contract.
+            unsafe { (o.device_features)(o.ctx) }
+        })
+        .unwrap_or(0)
     }
 
     fn negotiate_features(&self, driver_features: u64) -> ModResult<()> {
         let f = negotiate(self.device_features(), driver_features)?;
-        // SAFETY: transport callback contract.
-        let rc = unsafe { (self.ops.finalize_features)(self.ops.ctx, f) };
+        let rc = self
+            .with_ops(|o| {
+                // SAFETY: transport callback contract.
+                unsafe { (o.finalize_features)(o.ctx, f) }
+            })
+            .unwrap_or(ENODEV);
         hk_mod::err::check(rc)?;
         self.features.store(f, Ordering::Release);
         Ok(())
@@ -115,8 +140,12 @@ impl VirtioDevCore {
 
     fn bus_id(&self) -> String {
         let mut buf = [0u8; 32];
-        // SAFETY: transport callback contract; `buf` is writable.
-        let len = unsafe { (self.ops.bus_id)(self.ops.ctx, buf.as_mut_ptr(), buf.len()) };
+        let len = self
+            .with_ops(|o| {
+                // SAFETY: transport callback contract; `buf` is writable.
+                unsafe { (o.bus_id)(o.ctx, buf.as_mut_ptr(), buf.len()) }
+            })
+            .unwrap_or(0);
         let n = len.min(buf.len());
         String::from(core::str::from_utf8(&buf[..n]).unwrap_or(""))
     }
@@ -297,6 +326,15 @@ unsafe extern "C" fn virtio_drv_probe(
         Err(e) => return e,
     };
 
+    // Virtio 1.2 §3.1.1: if a prior failed probe left FAILED/FEATURES_OK set,
+    // reset back to clean ACKNOWLEDGE before setting DRIVER and negotiating.
+    if vdev.status() != status::ACKNOWLEDGE {
+        let rc = vdev.reset();
+        if rc != 0 {
+            return rc;
+        }
+        vdev.add_status(status::ACKNOWLEDGE);
+    }
     vdev.add_status(status::DRIVER);
     if let Err(e) = vdev.negotiate_features(dctx.ops.features) {
         vdev.add_status(status::FAILED);
@@ -428,11 +466,22 @@ pub unsafe extern "C" fn hk_virtio_register_device(
         return core::ptr::null_mut();
     };
     let index = g.ida.alloc();
-    let kdev_lock = match SpinLock::try_new(None, 0) {
+    let ops_lock = match SleepMutex::try_new(Some(ops_val), 5) {
         Ok(l) => l,
         Err(e) => {
             g.ida.free(index);
             drop_on_err(ops_val);
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    let kdev_lock = match SpinLock::try_new(None, 0) {
+        Ok(l) => l,
+        Err(e) => {
+            g.ida.free(index);
+            if let Some(o) = ops_lock.lock().take() {
+                drop_on_err(o);
+            }
             set_err(err_out, e);
             return core::ptr::null_mut();
         }
@@ -442,7 +491,7 @@ pub unsafe extern "C" fn hk_virtio_register_device(
         vendor: vendor_id,
         index,
         features: AtomicU64::new(0),
-        ops: ops_val,
+        ops: ops_lock,
         kdev: kdev_lock,
     }) {
         Ok(a) => a,
@@ -488,6 +537,14 @@ pub unsafe extern "C" fn hk_virtio_unregister_device(vdev: *mut HkVirtioDev) {
     if let Some(d) = kdev {
         d.del();
         drop(d);
+    }
+    // Detach and release transport ops synchronously while transport module is loaded
+    // so a transient `Arc<Device>` cannot later invoke transport `.text` after `rmmod`.
+    if let Some(ops) = v.ops.lock().take()
+        && let Some(f) = ops.drop_ctx
+    {
+        // SAFETY: transport drop callback matches `ops.ctx`.
+        unsafe { f(ops.ctx) };
     }
     if let Some(g) = globals() {
         g.ida.free(v.index);
@@ -667,8 +724,11 @@ pub unsafe extern "C" fn hk_virtio_dev_bus_id(
     }
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.bus_id)(v.ops.ctx, buf, cap) }
+    v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.bus_id)(o.ctx, buf, cap) }
+    })
+    .unwrap_or(0)
 }
 
 /// # Safety
@@ -680,8 +740,11 @@ pub unsafe extern "C" fn hk_virtio_dev_dma_mask(vdev: *const HkVirtioDev) -> u64
     }
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.dma_mask)(v.ops.ctx) }
+    v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.dma_mask)(o.ctx) }
+    })
+    .unwrap_or(0)
 }
 
 /// # Safety
@@ -738,8 +801,11 @@ pub unsafe extern "C" fn hk_virtio_dev_num_queues(vdev: *const HkVirtioDev) -> u
     }
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.num_queues)(v.ops.ctx) }
+    v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.num_queues)(o.ctx) }
+    })
+    .unwrap_or(0)
 }
 
 /// # Safety
@@ -751,8 +817,11 @@ pub unsafe extern "C" fn hk_virtio_dev_config_generation(vdev: *const HkVirtioDe
     }
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.config_generation)(v.ops.ctx) }
+    v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.config_generation)(o.ctx) }
+    })
+    .unwrap_or(0)
 }
 
 /// # Safety
@@ -769,8 +838,10 @@ pub unsafe extern "C" fn hk_virtio_dev_cfg_read(
     }
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.cfg_read)(v.ops.ctx, off, buf, len) };
+    let _ = v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.cfg_read)(o.ctx, off, buf, len) };
+    });
 }
 
 /// # Safety
@@ -787,8 +858,11 @@ pub unsafe extern "C" fn hk_virtio_dev_alloc_vectors(
     }
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.alloc_vectors)(v.ops.ctx, cpus, nr_cpus, msix_out) }
+    v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.alloc_vectors)(o.ctx, cpus, nr_cpus, msix_out) }
+    })
+    .unwrap_or(ENODEV)
 }
 
 /// # Safety
@@ -800,8 +874,11 @@ pub unsafe extern "C" fn hk_virtio_dev_msix(vdev: *const HkVirtioDev) -> bool {
     }
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.msix_enabled)(v.ops.ctx) }
+    v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.msix_enabled)(o.ctx) }
+    })
+    .unwrap_or(false)
 }
 
 /// # Safety
@@ -819,8 +896,11 @@ pub unsafe extern "C" fn hk_virtio_dev_setup_vq(
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
     let features = v.features.load(Ordering::Acquire);
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.setup_vq)(v.ops.ctx, index, cb, features, out) }
+    v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.setup_vq)(o.ctx, index, cb, features, out) }
+    })
+    .unwrap_or(ENODEV)
 }
 
 /// # Safety
@@ -836,8 +916,11 @@ pub unsafe extern "C" fn hk_virtio_dev_del_vqs(
     }
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.del_vqs)(v.ops.ctx, mems, count) }
+    v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.del_vqs)(o.ctx, mems, count) }
+    })
+    .unwrap_or(ENODEV)
 }
 
 /// # Safety
@@ -861,8 +944,21 @@ pub unsafe extern "C" fn hk_virtio_dev_request_irq(
     }
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.request_irq)(v.ops.ctx, ops, irq_out) }
+    match v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.request_irq)(o.ctx, ops, irq_out) }
+    }) {
+        Some(rc) => rc,
+        None => {
+            // SAFETY: caller contract.
+            let o = unsafe { *ops };
+            if let Some(f) = o.drop_ctx {
+                // SAFETY: caller contract.
+                unsafe { f(o.ctx) };
+            }
+            ENODEV
+        }
+    }
 }
 
 /// # Safety
@@ -872,8 +968,10 @@ pub unsafe extern "C" fn hk_virtio_dev_free_irq(vdev: *const HkVirtioDev) {
     if !vdev.is_null() {
         // SAFETY: caller contract.
         let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-        // SAFETY: transport callback contract.
-        unsafe { (v.ops.free_irq)(v.ops.ctx) };
+        let _ = v.with_ops(|o| {
+            // SAFETY: transport callback contract.
+            unsafe { (o.free_irq)(o.ctx) };
+        });
     }
 }
 
@@ -886,8 +984,11 @@ pub unsafe extern "C" fn hk_virtio_dev_irqs(vdev: *const HkVirtioDev) -> u64 {
     }
     // SAFETY: caller contract.
     let v = unsafe { &*vdev.cast::<VirtioDevCore>() };
-    // SAFETY: transport callback contract.
-    unsafe { (v.ops.irqs)(v.ops.ctx) }
+    v.with_ops(|o| {
+        // SAFETY: transport callback contract.
+        unsafe { (o.irqs)(o.ctx) }
+    })
+    .unwrap_or(0)
 }
 
 #[cfg(not(test))]
