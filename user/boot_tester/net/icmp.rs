@@ -184,7 +184,9 @@ fn test_hostunreach() {
     let mut t = T::new(b"ICMP_HOSTUNREACH");
     let fd = udp();
     setint(fd, SOL_IP, IP_RECVERR, 1);
-    t.eq(b"connect", connect(fd, [10, 0, 2, 78], 9), 0);
+    // Dedicated unused on-link IP (distinct from NEIGH_USE's 10.0.2.78 so a
+    // deferred RTM_DELNEIGH GC entry cannot short-circuit ARP resolution).
+    t.eq(b"connect", connect(fd, [10, 0, 2, 80], 9), 0);
     let start = now_ms();
     t.eq(b"send", send(fd, b"x", 0), 1);
     let tv: [i64; 2] = [8, 0];
@@ -195,7 +197,7 @@ fn test_hostunreach() {
     t.eq(b"recv", r, EHOSTUNREACH);
     t.ok(b"after ~3 s", (2500..7000).contains(&el), el);
     let (n, _, ee, ip, port) = recv_err(fd, &mut buf);
-    t.ok(b"queued", n == 1 && ip == [10, 0, 2, 78] && port == 9, n);
+    t.ok(b"queued", n == 1 && ip == [10, 0, 2, 80] && port == 9, n);
     if let Some(e) = ee {
         t.ok(
             b"ee",
