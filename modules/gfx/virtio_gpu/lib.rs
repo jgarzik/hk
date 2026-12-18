@@ -176,14 +176,16 @@ pub const fn map_gpu_format(abi_fmt: u32) -> (u32, u32) {
     }
 }
 
-/// Pick the first enabled scanout `(scanout_id, width, height)` from a display
-/// info response, falling back to `(0, 1024, 768)` if none is enabled.
-pub fn pick_primary_mode(info: &VirtioGpuRespDisplayInfo) -> (u32, u32, u32) {
-    for (idx, pm) in info.pmodes.iter().enumerate() {
+/// Pick the first enabled scanout `(scanout_id, width, height)` within
+/// `0..num_scanouts` from a display info response, falling back to
+/// `(0, 1024, 768)` if none is enabled (matching Linux `virtgpu_display.c`).
+pub fn pick_primary_mode(info: &VirtioGpuRespDisplayInfo, num_scanouts: u32) -> (u32, u32, u32) {
+    let limit = (num_scanouts as usize).min(info.pmodes.len());
+    for (idx, pm) in info.pmodes[..limit].iter().enumerate() {
         let enabled = u32::from_le(pm.enabled);
         let w = u32::from_le(pm.r.width);
         let h = u32::from_le(pm.r.height);
-        if enabled != 0 && w >= 64 && h >= 64 && w <= 8192 && h <= 8192 {
+        if enabled != 0 && (32..=8192).contains(&w) && (32..=8192).contains(&h) {
             return (idx as u32, w, h);
         }
     }
@@ -225,10 +227,13 @@ mod driver {
     const RESP_DMA_BYTES: usize = 4096;
     const CMD_TIMEOUT_MS: u64 = 5000;
 
+    /// Byte offset of `virtio_gpu_config.num_scanouts` in VirtIO config space.
+    const CFG_NUM_SCANOUTS: u32 = 8;
+
     /// Serialized command buffers and tracked host resource pitches (under `SleepMutex`).
     struct CtrlState {
-        cmd_buf: DmaBox,
-        resp_buf: DmaBox,
+        cmd_buf: Option<DmaBox>,
+        resp_buf: Option<DmaBox>,
         /// `(resource_id, pitch_bytes, bpp)` for `TRANSFER_TO_HOST_2D` byte offsets.
         resources: Vec<(u32, u32, u32)>,
     }
@@ -244,6 +249,7 @@ mod driver {
         vqs: IrqSpinlock<GpuQueues>,
         done: Completion,
         unloading: AtomicBool,
+        reset_failed: AtomicBool,
         primary_scanout: AtomicU32,
     }
 
@@ -251,8 +257,13 @@ mod driver {
         /// Submit a single synchronous controlq command from pre-populated DMA
         /// buffers `(cmd_dma, cmd_len)` -> `(resp_dma, resp_len)` and return the
         /// decoded response header `type_`.
+        ///
+        /// If the command times out and `vdev.reset()` fails, marks
+        /// `reset_failed = true` and leaks `st.cmd_buf`/`st.resp_buf` so the
+        /// wedged device cannot DMA into freed pages.
         fn exec_raw(
             &self,
+            st: &mut CtrlState,
             cmd_dma: u64,
             cmd_len: u32,
             resp_dma: u64,
@@ -290,7 +301,15 @@ mod driver {
                 // Stop hardware DMA before returning so any temporary backing/cmd
                 // DMA buffer is never freed while still referenced by `controlq`.
                 self.unloading.store(true, Ordering::Release);
-                let _ = self.vdev.reset();
+                if self.vdev.reset().is_err() {
+                    self.reset_failed.store(true, Ordering::Release);
+                    if let Some(b) = st.cmd_buf.take() {
+                        core::mem::forget(b);
+                    }
+                    if let Some(b) = st.resp_buf.take() {
+                        core::mem::forget(b);
+                    }
+                }
                 return Err(ETIMEDOUT);
             }
             if self.unloading.load(Ordering::Acquire) {
@@ -305,23 +324,28 @@ mod driver {
         /// Submit a POD command `req` expecting `VIRTIO_GPU_RESP_OK_NODATA`.
         fn exec_nodata<T: Copy>(&self, st: &mut CtrlState, req: &T) -> ModResult<()> {
             let cmd_len = size_of::<T>();
-            if cmd_len > st.cmd_buf.size() {
+            let (cmd_cpu, cmd_dma, cmd_sz) = match st.cmd_buf.as_ref() {
+                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64(), b.size()),
+                None => return Err(ENODEV),
+            };
+            let (resp_cpu, resp_dma) = match st.resp_buf.as_ref() {
+                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64()),
+                None => return Err(ENODEV),
+            };
+            if cmd_len > cmd_sz {
                 return Err(ENOMEM);
             }
             // SAFETY: `cmd_buf` is coherent DMA memory of `CMD_DMA_BYTES >= cmd_len`.
             unsafe {
-                copy_nonoverlapping(
-                    core::ptr::from_ref(req).cast::<u8>(),
-                    st.cmd_buf.cpu_addr(),
-                    cmd_len,
-                );
+                copy_nonoverlapping(core::ptr::from_ref(req).cast::<u8>(), cmd_cpu, cmd_len);
             }
             let rtype = self.exec_raw(
-                st.cmd_buf.dma_addr().as_u64(),
+                st,
+                cmd_dma,
                 cmd_len as u32,
-                st.resp_buf.dma_addr().as_u64(),
+                resp_dma,
                 size_of::<VirtioGpuCtrlHdr>() as u32,
-                st.resp_buf.cpu_addr(),
+                resp_cpu,
             )?;
             if rtype == cmd::RESP_OK_NODATA {
                 Ok(())
@@ -330,33 +354,37 @@ mod driver {
             }
         }
 
-        fn query_display_info(&self) -> ModResult<(u32, u32, u32)> {
-            let st = self.ctrl.lock();
+        fn query_display_info(&self, num_scanouts: u32) -> ModResult<(u32, u32, u32)> {
+            let mut st = self.ctrl.lock();
+            let (cmd_cpu, cmd_dma) = match st.cmd_buf.as_ref() {
+                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64()),
+                None => return Err(ENODEV),
+            };
+            let (resp_cpu, resp_dma) = match st.resp_buf.as_ref() {
+                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64()),
+                None => return Err(ENODEV),
+            };
             let req = VirtioGpuCtrlHdr::new(cmd::GET_DISPLAY_INFO);
             let cmd_len = size_of::<VirtioGpuCtrlHdr>();
             // SAFETY: `cmd_buf` is large enough for `VirtioGpuCtrlHdr`.
             unsafe {
-                copy_nonoverlapping(
-                    core::ptr::from_ref(&req).cast::<u8>(),
-                    st.cmd_buf.cpu_addr(),
-                    cmd_len,
-                );
+                copy_nonoverlapping(core::ptr::from_ref(&req).cast::<u8>(), cmd_cpu, cmd_len);
             }
             let resp_len = size_of::<VirtioGpuRespDisplayInfo>();
             let rtype = self.exec_raw(
-                st.cmd_buf.dma_addr().as_u64(),
+                &mut st,
+                cmd_dma,
                 cmd_len as u32,
-                st.resp_buf.dma_addr().as_u64(),
+                resp_dma,
                 resp_len as u32,
-                st.resp_buf.cpu_addr(),
+                resp_cpu,
             )?;
             if rtype != cmd::RESP_OK_DISPLAY_INFO {
                 return Err(EIO);
             }
             // SAFETY: `resp_buf` holds `VirtioGpuRespDisplayInfo` (408 <= 4096 bytes).
-            let info =
-                unsafe { read_volatile(st.resp_buf.cpu_addr().cast::<VirtioGpuRespDisplayInfo>()) };
-            Ok(pick_primary_mode(&info))
+            let info = unsafe { read_volatile(resp_cpu.cast::<VirtioGpuRespDisplayInfo>()) };
+            Ok(pick_primary_mode(&info, num_scanouts))
         }
 
         fn attach_backing(
@@ -368,6 +396,14 @@ mod driver {
             if sg.is_empty() {
                 return Err(EINVAL);
             }
+            let (base_cmd_cpu, base_cmd_dma, base_cmd_sz) = match st.cmd_buf.as_ref() {
+                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64(), b.size()),
+                None => return Err(ENODEV),
+            };
+            let (resp_cpu, resp_dma) = match st.resp_buf.as_ref() {
+                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64()),
+                None => return Err(ENODEV),
+            };
             let nr_entries = u32::try_from(sg.len()).map_err(|_| EINVAL)?;
             let hdr_sz = size_of::<VirtioGpuResourceAttachBacking>();
             let ent_sz = size_of::<VirtioGpuMemEntry>();
@@ -382,8 +418,8 @@ mod driver {
             };
 
             let mut temp_dma: Option<DmaBox> = None;
-            let (cmd_cpu, cmd_dma) = if total <= st.cmd_buf.size() {
-                (st.cmd_buf.cpu_addr(), st.cmd_buf.dma_addr().as_u64())
+            let (cmd_cpu, cmd_dma) = if total <= base_cmd_sz {
+                (base_cmd_cpu, base_cmd_dma)
             } else {
                 let d = DmaBox::alloc(self.vdev.dma_mask(), total, false).ok_or(ENOMEM)?;
                 let pair = (d.cpu_addr(), d.dma_addr().as_u64());
@@ -404,14 +440,22 @@ mod driver {
                 }
             }
 
-            let rtype = self.exec_raw(
+            let res = self.exec_raw(
+                st,
                 cmd_dma,
                 total_u32,
-                st.resp_buf.dma_addr().as_u64(),
+                resp_dma,
                 size_of::<VirtioGpuCtrlHdr>() as u32,
-                st.resp_buf.cpu_addr(),
-            )?;
-            drop(temp_dma);
+                resp_cpu,
+            );
+            if let Some(d) = temp_dma {
+                if self.reset_failed.load(Ordering::Acquire) {
+                    core::mem::forget(d);
+                } else {
+                    drop(d);
+                }
+            }
+            let rtype = res?;
             if rtype == cmd::RESP_OK_NODATA {
                 Ok(())
             } else {
@@ -585,6 +629,13 @@ mod driver {
     fn probe_inner(vdev_raw: *const HkVirtioDev) -> ModResult<Box<GpuBound>> {
         // SAFETY: `vdev_raw` is live during `probe`.
         let vdev = unsafe { VirtioDevRef::from_borrowed_raw(vdev_raw) }.ok_or(ENODEV)?;
+        let num_scanouts = vdev
+            .read_config(|d| d.cfg32(CFG_NUM_SCANOUTS))
+            .min(super::MAX_SCANOUTS as u32);
+        if num_scanouts == 0 {
+            return Err(ENODEV);
+        }
+
         // Allocate all fallible driver state BEFORE creating virtqueues so any
         // error after `setup_vq` cleanly frees rings via zero-alloc `del_vqs`.
         let dma_mask = vdev.dma_mask();
@@ -592,8 +643,8 @@ mod driver {
         let resp_buf = DmaBox::alloc(dma_mask, RESP_DMA_BYTES, false).ok_or(ENOMEM)?;
         let ctrl_lock = SleepMutex::try_new(
             CtrlState {
-                cmd_buf,
-                resp_buf,
+                cmd_buf: Some(cmd_buf),
+                resp_buf: Some(resp_buf),
                 resources: Vec::new(),
             },
             1,
@@ -612,15 +663,25 @@ mod driver {
             vqs: vqs_lock,
             done,
             unloading: AtomicBool::new(false),
+            reset_failed: AtomicBool::new(false),
             primary_scanout: AtomicU32::new(0),
         })?;
 
         let _ = vdev.alloc_vectors(&[0, 0]);
-        let ctrl_vq = vdev.setup_vq(CONTROLQ)?;
+        let ctrl_vq = match vdev.setup_vq(CONTROLQ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = vdev.reset();
+                vdev.free_irq();
+                return Err(e);
+            }
+        };
         core.vqs.lock().ctrl_vq = Some(ctrl_vq);
         match vdev.setup_vq(CURSORQ) {
             Ok(v) => core.vqs.lock().cursor_vq = Some(v),
             Err(e) => {
+                let _ = vdev.reset();
+                vdev.free_irq();
                 del_vqs(&core);
                 return Err(e);
             }
@@ -630,12 +691,13 @@ mod driver {
             core: Arc::clone(&core),
         }) {
             let _ = vdev.reset();
+            vdev.free_irq();
             del_vqs(&core);
             return Err(e);
         }
         vdev.ready();
 
-        let (scanout_id, width, height) = match core.query_display_info() {
+        let (scanout_id, width, height) = match core.query_display_info(num_scanouts) {
             Ok(dims) => dims,
             Err(e) if e == ETIMEDOUT || e == ENODEV => {
                 core.unloading.store(true, Ordering::Release);
@@ -824,10 +886,15 @@ mod tests {
             hdr: VirtioGpuCtrlHdr::new(cmd::RESP_OK_DISPLAY_INFO),
             pmodes: [VirtioGpuDisplayOne::default(); MAX_SCANOUTS],
         };
-        assert_eq!(pick_primary_mode(&info), (0, 1024, 768));
+        assert_eq!(pick_primary_mode(&info, 1), (0, 1024, 768));
         info.pmodes[1].enabled = 1u32.to_le();
         info.pmodes[1].r = VirtioGpuRect::new(0, 0, 1280, 800);
-        assert_eq!(pick_primary_mode(&info), (1, 1280, 800));
+        // Clamped by `num_scanouts = 1`, scanout 1 is ignored; with `num_scanouts = 2`, selected.
+        assert_eq!(pick_primary_mode(&info, 1), (0, 1024, 768));
+        assert_eq!(pick_primary_mode(&info, 2), (1, 1280, 800));
+        info.pmodes[0].enabled = 1u32.to_le();
+        info.pmodes[0].r = VirtioGpuRect::new(0, 0, 32, 32);
+        assert_eq!(pick_primary_mode(&info, 2), (0, 32, 32));
         assert_eq!(map_gpu_format(0), (gpu_fmt::B8G8R8X8_UNORM, 4));
         assert_eq!(map_gpu_format(1), (gpu_fmt::R8G8B8X8_UNORM, 4));
     }

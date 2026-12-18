@@ -54,7 +54,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// DRM major device number (Linux convention)
 pub const GFX_MAJOR: u16 = 226;
@@ -174,6 +174,11 @@ pub trait GfxDriver: Send + Sync {
     /// Get framebuffer physical address for mmap
     fn get_fb_mmap_info(&self, offset: u64) -> Option<(u64, u64)>;
 
+    /// True if framebuffer `fb_id` exists on this device (for `DIRTYFB` pre-validation).
+    fn has_fb(&self, _fb_id: u32) -> bool {
+        true
+    }
+
     /// Flush dirty framebuffer regions (`DRM_IOCTL_MODE_DIRTYFB`; empty `clips` = full FB).
     fn dirty_fb(&self, _fb_id: u32, _clips: &[(u32, u32, u32, u32)]) -> Result<(), GfxError> {
         Ok(())
@@ -198,6 +203,26 @@ pub trait GfxDriver: Send + Sync {
     fn lastclose(&self) {}
 }
 
+/// Per-open-file binding to a specific [`GfxCharDevice`] instance.
+///
+/// Stored in `File::private` so `ioctl`, `mmap`, and `Drop` (for `lastclose`)
+/// always target the exact card instance that was opened, even if that card is
+/// later unregistered and a new card reuses its minor number.
+struct GfxOpenFile {
+    driver: Arc<dyn GfxDriver>,
+    open_count: Arc<AtomicUsize>,
+    armed: AtomicBool,
+}
+
+impl Drop for GfxOpenFile {
+    fn drop(&mut self) {
+        if self.armed.load(Ordering::Acquire) && self.open_count.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            self.driver.lastclose();
+        }
+    }
+}
+
 /// DRM character device wrapper
 ///
 /// Implements CharDevice for a DRM driver, providing ioctl dispatch.
@@ -208,22 +233,24 @@ pub struct GfxCharDevice {
     minor: u32,
     /// Device name (e.g., "card0")
     name: String,
-    /// Active open file count so `lastclose()` fires only when the last fd closes.
-    open_count: AtomicUsize,
+    /// Active open file count shared with [`GfxOpenFile`] so `lastclose()` fires
+    /// only when the last fd opened on THIS card instance closes.
+    open_count: Arc<AtomicUsize>,
     /// Sysfs `/sys/class/drm/cardN` and devtmpfs `/dev/dri/cardN` device.
     sysfs_dev: crate::sync::Mutex<Option<Arc<Device>>>,
 }
 
 impl GfxCharDevice {
     /// Create a new DRM character device
-    pub fn new(driver: Arc<dyn GfxDriver>, minor: u32) -> Self {
-        Self {
+    pub fn new(driver: Arc<dyn GfxDriver>, minor: u32) -> Result<Self, GfxError> {
+        let open_count = try_arc(AtomicUsize::new(0)).map_err(|_| GfxError::NoMemory)?;
+        Ok(Self {
             driver,
             minor,
             name: format!("card{}", minor),
-            open_count: AtomicUsize::new(0),
+            open_count,
             sysfs_dev: crate::sync::Mutex::new(None),
-        }
+        })
     }
 
     /// Get the minor number
@@ -231,9 +258,9 @@ impl GfxCharDevice {
         self.minor
     }
 
-    /// Handle DRM ioctl
-    fn handle_ioctl(&self, cmd: u32, arg: u64) -> Result<i64, GfxError> {
-        ioctl::dispatch_ioctl(&*self.driver, cmd, arg)
+    /// Resolve the driver instance bound to `file` during `open()`.
+    fn bound_driver(file: &File) -> Option<&dyn GfxDriver> {
+        file.private_ref::<GfxOpenFile>().map(|h| h.driver.as_ref())
     }
 }
 
@@ -242,15 +269,29 @@ impl CharDevice for GfxCharDevice {
         &self.name
     }
 
-    fn open(&self, _file: &File) -> Result<(), KernelError> {
-        self.open_count.fetch_add(1, Ordering::AcqRel);
+    fn open(&self, file: &File) -> Result<(), KernelError> {
+        let handle = try_arc(GfxOpenFile {
+            driver: Arc::clone(&self.driver),
+            open_count: Arc::clone(&self.open_count),
+            armed: AtomicBool::new(false),
+        })
+        .map_err(|_| KernelError::OutOfMemory)?;
+        let mut installed = false;
+        file.private.call_once(|| {
+            self.open_count.fetch_add(1, Ordering::AcqRel);
+            handle.armed.store(true, Ordering::Release);
+            installed = true;
+            handle as Arc<dyn core::any::Any + Send + Sync>
+        });
+        if !installed {
+            return Err(KernelError::Busy);
+        }
         Ok(())
     }
 
     fn release(&self, _file: &File) {
-        if self.open_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.driver.lastclose();
-        }
+        // `GfxOpenFile::drop` handles per-instance `open_count` and `lastclose()`
+        // deterministically on `File::drop`, even after `unregister_chardev`.
     }
 
     /// drm_fops has drm_poll
@@ -262,8 +303,9 @@ impl CharDevice for GfxCharDevice {
         true
     }
 
-    fn mmap_check(&self, _file: &File, shared: bool) -> Result<(), KernelError> {
-        if self.maps_driver_pages() && !shared {
+    fn mmap_check(&self, file: &File, shared: bool) -> Result<(), KernelError> {
+        let drv = Self::bound_driver(file).ok_or(KernelError::NoDeviceOrAddress)?;
+        if drv.maps_driver_pages() && !shared {
             return Err(KernelError::InvalidArgument);
         }
         Ok(())
@@ -273,17 +315,14 @@ impl CharDevice for GfxCharDevice {
         self.driver.maps_driver_pages()
     }
 
-    fn mmap_range(&self, _file: &File, offset: u64, len: u64) -> Result<(), KernelError> {
-        self.driver.validate_mmap_range(offset, len)
+    fn mmap_range(&self, file: &File, offset: u64, len: u64) -> Result<(), KernelError> {
+        let drv = Self::bound_driver(file).ok_or(KernelError::NoDeviceOrAddress)?;
+        drv.validate_mmap_range(offset, len)
     }
 
-    unsafe fn map_page(
-        &self,
-        _file: &File,
-        off: u64,
-        idx: u64,
-    ) -> Option<Result<u64, KernelError>> {
-        self.driver.map_dumb_page(off, idx).map(Ok)
+    unsafe fn map_page(&self, file: &File, off: u64, idx: u64) -> Option<Result<u64, KernelError>> {
+        let drv = Self::bound_driver(file)?;
+        drv.map_dumb_page(off, idx).map(Ok)
     }
 
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
@@ -296,8 +335,9 @@ impl CharDevice for GfxCharDevice {
         Err(KernelError::OperationNotSupported)
     }
 
-    fn ioctl(&self, _file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-        self.handle_ioctl(cmd, arg).map_err(|e| e.into())
+    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+        let drv = Self::bound_driver(file).ok_or(KernelError::NoDeviceOrAddress)?;
+        ioctl::dispatch_ioctl(drv, cmd, arg).map_err(|e| e.into())
     }
 
     /// Readable only with a DRM event queued (Linux drm_poll); no
@@ -331,7 +371,7 @@ pub fn register_gfx_device(driver: Arc<dyn GfxDriver>) -> Result<u32, GfxError> 
         .find(|&m| !devs.iter().any(|d| d.minor == m))
         .ok_or(GfxError::NoMemory)?;
 
-    let chardev = try_arc(GfxCharDevice::new(driver, minor)).map_err(|_| GfxError::NoMemory)?;
+    let chardev = try_arc(GfxCharDevice::new(driver, minor)?).map_err(|_| GfxError::NoMemory)?;
     let dev_id = DevId::new(GFX_MAJOR, minor as u16);
 
     devs.try_reserve(1).map_err(|_| GfxError::NoMemory)?;
@@ -363,19 +403,24 @@ pub fn register_gfx_device(driver: Arc<dyn GfxDriver>) -> Result<u32, GfxError> 
 
 /// Unregister a DRM driver by minor number, removing `/dev/dri/cardN` and chardev entry.
 pub fn unregister_gfx_device(minor: u32) {
-    let removed = {
-        let mut devs = GFX_DEVICES.write();
-        devs.iter()
-            .position(|d| d.minor == minor)
-            .map(|idx| devs.remove(idx))
+    // Keep `minor` reserved in `GFX_DEVICES` until chardev + sysfs/devtmpfs
+    // teardown complete so a concurrent `register_gfx_device` cannot reuse it early.
+    let target = {
+        let devs = GFX_DEVICES.read();
+        devs.iter().find(|d| d.minor == minor).cloned()
     };
     let dev_id = DevId::new(GFX_MAJOR, minor as u16);
     crate::fs::chardev::unregister_chardev(dev_id);
-    if let Some(ch) = removed {
+    if let Some(ch) = target {
         let sys_dev = ch.sysfs_dev.lock().take();
         if let Some(d) = sys_dev {
             d.del();
         }
+        let mut devs = GFX_DEVICES.write();
+        if let Some(idx) = devs.iter().position(|d| Arc::ptr_eq(d, &ch)) {
+            devs.remove(idx);
+        }
+        drop(devs);
         crate::printkln!("gfx: unregistered card{}", minor);
     }
 }

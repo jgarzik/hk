@@ -2024,6 +2024,7 @@ pub fn scheduler_tick() {
     crate::time::watchdog::tick();
     crate::kmsg::tick();
     crate::console::tick();
+    crate::gfx::fbcon::tick();
     if let Some(cpu) = crate::cpu::try_this_id() {
         balance_tick(cpu);
     }

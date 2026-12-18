@@ -753,21 +753,30 @@ fn handle_destroy_dumb(
     Ok(0)
 }
 
-/// Handle `DRM_IOCTL_MODE_DIRTYFB`
+/// Linux `DRM_MODE_FB_DIRTY_ANNOTATE_COPY` (`include/uapi/drm/drm_mode.h`).
+const DRM_MODE_FB_DIRTY_ANNOTATE_COPY: u32 = 0x01;
+
+/// Handle `DRM_IOCTL_MODE_DIRTYFB` (matches Linux `drm_mode_dirtyfb_ioctl`).
 fn handle_dirtyfb(
     driver: &dyn GfxDriver,
     ptr: UserPtr<GfxModeFbDirtyCmd>,
 ) -> Result<i64, GfxError> {
     let cmd = read_arg(ptr)?;
+    if !driver.has_fb(cmd.fb_id) {
+        return Err(GfxError::NoSuchObject);
+    }
     let num_clips = cmd.num_clips as usize;
-    if num_clips > MAX_DIRTYFB_CLIPS {
+    if (num_clips == 0) != (cmd.clips_ptr == 0) {
+        return Err(GfxError::InvalidArg);
+    }
+    if (cmd.flags & DRM_MODE_FB_DIRTY_ANNOTATE_COPY) != 0 && (num_clips & 1) != 0 {
         return Err(GfxError::InvalidArg);
     }
     if num_clips == 0 {
         driver.dirty_fb(cmd.fb_id, &[])?;
         return Ok(0);
     }
-    if cmd.clips_ptr == 0 {
+    if num_clips > MAX_DIRTYFB_CLIPS {
         return Err(GfxError::InvalidArg);
     }
     let mut clips: alloc::vec::Vec<(u32, u32, u32, u32)> = alloc::vec::Vec::new();

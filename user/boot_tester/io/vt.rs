@@ -1682,6 +1682,20 @@ fn test_virtio_gpu() -> R {
             );
             check(b"vgpu_getcrtc", r == 0 && crtc.crtc_id == crtc_ids[0], r)?;
 
+            // Negative CREATE_DUMB (mismatched bpp) must fail with -EINVAL.
+            let mut bad_dumb = DrmModeCreateDumb {
+                width: 64,
+                height: 64,
+                bpp: 16,
+                ..Default::default()
+            };
+            let r = sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_CREATE_DUMB,
+                (&raw mut bad_dumb) as u64,
+            );
+            check(b"vgpu_create_dumb_bad_bpp", r == EINVAL, r)?;
+
             // 5. CREATE_DUMB (256x256x32) -> MAP_DUMB -> mmap -> pixel write/readback
             let mut dumb = DrmModeCreateDumb {
                 width: 256,
@@ -1712,7 +1726,7 @@ fn test_virtio_gpu() -> R {
             );
             check(b"vgpu_map_dumb", r == 0 && map.offset != 0, r)?;
 
-            // MAP_PRIVATE and oversize mmap past dumb.size must both be rejected (-EINVAL).
+            // Negative mmap checks: MAP_PRIVATE, oversize (page-aligned & +1), bad offsets.
             let priv_r = sys_mmap(
                 0,
                 dumb.size,
@@ -1731,6 +1745,44 @@ fn test_virtio_gpu() -> R {
                 map.offset,
             );
             check(b"vgpu_mmap_oversize_einval", over_r == EINVAL, over_r)?;
+            let over1_r = sys_mmap(
+                0,
+                dumb.size + 1,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                drm_fd as i32,
+                map.offset,
+            );
+            check(b"vgpu_mmap_oversize1_einval", over1_r == EINVAL, over1_r)?;
+            let bad_off0 = sys_mmap(
+                0,
+                4096,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                drm_fd as i32,
+                0,
+            );
+            check(b"vgpu_mmap_off0_einval", bad_off0 == EINVAL, bad_off0)?;
+            let bad_off_mid = sys_mmap(
+                0,
+                4096,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                drm_fd as i32,
+                map.offset + 4096,
+            );
+            check(b"vgpu_mmap_mid_einval", bad_off_mid == EINVAL, bad_off_mid)?;
+            // Valid sub-buffer partial mmap (single page at exact map.offset).
+            let part_addr = sys_mmap(
+                0,
+                4096,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                drm_fd as i32,
+                map.offset,
+            );
+            check(b"vgpu_mmap_partial", part_addr > 0, part_addr)?;
+            let _ = sys_munmap(part_addr as u64, 4096);
 
             let addr = sys_mmap(
                 0,
@@ -1757,7 +1809,31 @@ fn test_virtio_gpu() -> R {
                     )?;
                 }
 
-                // 6. ADDFB -> SETCRTC -> DIRTYFB (clipped + full) -> RMFB
+                // 6. Negative ADDFB checks + valid ADDFB -> SETCRTC -> DIRTYFB -> RMFB
+                let mut bad_fb = DrmModeFbCmd {
+                    width: 512,
+                    height: 256,
+                    pitch: dumb.pitch,
+                    bpp: 32,
+                    depth: 24,
+                    handle: dumb.handle,
+                    fb_id: 0,
+                };
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_ADDFB,
+                    (&raw mut bad_fb) as u64,
+                );
+                check(b"vgpu_addfb_bad_width", r == EINVAL, r)?;
+                bad_fb.width = 256;
+                bad_fb.pitch = dumb.pitch + 64;
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_ADDFB,
+                    (&raw mut bad_fb) as u64,
+                );
+                check(b"vgpu_addfb_bad_pitch", r == EINVAL, r)?;
+
                 let mut fb = DrmModeFbCmd {
                     width: 256,
                     height: 256,
@@ -1788,12 +1864,76 @@ fn test_virtio_gpu() -> R {
                 );
                 check(b"vgpu_setcrtc", r == 0, r)?;
 
+                // Multi-fd lastclose check: closing a second fd must not reset active CRTC.
+                let drm_fd2 = sys_open(b"/dev/dri/card0\0".as_ptr(), O_RDWR, 0);
+                check(b"vgpu_open_card0_dup", drm_fd2 >= 0, drm_fd2)?;
+                let _ = sys_close(drm_fd2 as u64);
+                let mut crtc_chk = DrmModeCrtc {
+                    crtc_id: crtc_ids[0],
+                    ..Default::default()
+                };
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_GETCRTC,
+                    (&raw mut crtc_chk) as u64,
+                );
+                check(
+                    b"vgpu_multifd_no_premature_lastclose",
+                    r == 0 && crtc_chk.fb_id == fb.fb_id && crtc_chk.mode_valid != 0,
+                    if r != 0 { r } else { i64::from(crtc_chk.fb_id) },
+                )?;
+
                 let clip = DrmClipRect {
                     x1: 0,
                     y1: 0,
                     x2: 64,
                     y2: 64,
                 };
+                // Negative DIRTYFB checks matching Linux drm_mode_dirtyfb_ioctl:
+                // bad fb_id -> ENOENT, num_clips==0 && clips_ptr!=0 -> EINVAL,
+                // ANNOTATE_COPY with odd num_clips -> EINVAL.
+                let mut dirty_bad_fb = DrmModeFbDirtyCmd {
+                    fb_id: 0xDEAD,
+                    flags: 0,
+                    color: 0,
+                    num_clips: 0,
+                    clips_ptr: 0,
+                };
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_DIRTYFB,
+                    (&raw mut dirty_bad_fb) as u64,
+                );
+                check(b"vgpu_dirtyfb_bad_fb", r == ENOENT, r)?;
+
+                let mut dirty_bad_ptr = DrmModeFbDirtyCmd {
+                    fb_id: fb.fb_id,
+                    flags: 0,
+                    color: 0,
+                    num_clips: 0,
+                    clips_ptr: (&raw const clip) as u64,
+                };
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_DIRTYFB,
+                    (&raw mut dirty_bad_ptr) as u64,
+                );
+                check(b"vgpu_dirtyfb_zero_clips_nonnull", r == EINVAL, r)?;
+
+                let mut dirty_odd_copy = DrmModeFbDirtyCmd {
+                    fb_id: fb.fb_id,
+                    flags: 1, // DRM_MODE_FB_DIRTY_ANNOTATE_COPY
+                    color: 0,
+                    num_clips: 1,
+                    clips_ptr: (&raw const clip) as u64,
+                };
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_DIRTYFB,
+                    (&raw mut dirty_odd_copy) as u64,
+                );
+                check(b"vgpu_dirtyfb_copy_odd", r == EINVAL, r)?;
+
                 let mut dirty_clip = DrmModeFbDirtyCmd {
                     fb_id: fb.fb_id,
                     flags: 0,
@@ -1825,6 +1965,26 @@ fn test_virtio_gpu() -> R {
                 let mut rm_id = fb.fb_id;
                 let r = sys_ioctl(drm_fd as i32, DRM_IOCTL_MODE_RMFB, (&raw mut rm_id) as u64);
                 check(b"vgpu_rmfb", r == 0, r)?;
+
+                // GETCRTC after RMFB must clear fb_id and mode_valid.
+                let mut crtc_after = DrmModeCrtc {
+                    crtc_id: crtc_ids[0],
+                    ..Default::default()
+                };
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_GETCRTC,
+                    (&raw mut crtc_after) as u64,
+                );
+                check(
+                    b"vgpu_getcrtc_after_rmfb",
+                    r == 0 && crtc_after.fb_id == 0 && crtc_after.mode_valid == 0,
+                    if r != 0 {
+                        r
+                    } else {
+                        i64::from(crtc_after.mode_valid)
+                    },
+                )?;
                 Ok(())
             })();
             let _ = sys_munmap(addr as u64, dumb.size);
@@ -1837,6 +1997,17 @@ fn test_virtio_gpu() -> R {
                 (&raw mut destroy) as u64,
             );
             map_res?;
+
+            // Post-DESTROY_DUMB mmap at stale offset must return -EINVAL.
+            let stale_r = sys_mmap(
+                0,
+                dumb.size,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                drm_fd as i32,
+                map.offset,
+            );
+            check(b"vgpu_mmap_destroyed_einval", stale_r == EINVAL, stale_r)?;
 
             // 7. Verify fbcon took over /dev/tty0 (`KDFONTOP SET_DEFAULT` returns 0 on fbcon)
             let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);

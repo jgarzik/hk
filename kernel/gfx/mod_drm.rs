@@ -215,6 +215,10 @@ impl ModDrmState {
             let _ = self.call_flush_2d(self.fbcon_res_id, 0, 0, w, h);
             self.active_scanout_res = self.fbcon_res_id;
             self.crtc.fb_id = 0;
+            self.crtc.x = 0;
+            self.crtc.y = 0;
+            self.crtc.mode = None;
+            self.crtc.mode_valid = false;
             return true;
         }
         false
@@ -425,6 +429,8 @@ impl GfxDriver for ModDrmDev {
             let _ = st.call_set_scanout(0, 0, 0, 0, 0);
             st.active_scanout_res = 0;
             st.crtc.fb_id = 0;
+            st.crtc.x = 0;
+            st.crtc.y = 0;
             st.crtc.mode = None;
             st.crtc.mode_valid = false;
         }
@@ -547,6 +553,11 @@ impl GfxDriver for ModDrmDev {
 
     fn get_fb_mmap_info(&self, _offset: u64) -> Option<(u64, u64)> {
         None
+    }
+
+    fn has_fb(&self, fb_id: u32) -> bool {
+        let st = self.state.lock();
+        st.ops.is_some() && st.framebuffers.iter().any(|f| f.fb.id == fb_id)
     }
 
     fn dirty_fb(&self, fb_id: u32, clips: &[(u32, u32, u32, u32)]) -> Result<(), GfxError> {

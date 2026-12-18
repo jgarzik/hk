@@ -122,6 +122,14 @@ pub(crate) fn with_output_lock<R>(f: impl FnOnce() -> R) -> Option<R> {
     Some(f())
 }
 
+/// True when the current CPU currently holds `OUTPUT_LOCK` (e.g., inside
+/// `printk` -> console driver `write`). Console backends must not perform
+/// waitqueue/workqueue wakeups (which take `rq.lock`) while this is true.
+pub fn in_output_lock() -> bool {
+    let me = me();
+    me != 0 && OUTPUT_OWNER.load(Ordering::Relaxed) == me
+}
+
 /// Panic/oops in progress - use non-blocking output
 static OOPS_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
