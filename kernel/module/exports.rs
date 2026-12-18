@@ -4,10 +4,15 @@
 //! `rustc` emits full DWARF type DIEs for `tools/genmodcrc.py`, and is placed
 //! in `__ksymtab` via `export_symbol!`.
 
+use alloc::boxed::Box;
 use core::alloc::Layout;
 
 use crate::export_symbol;
+use crate::hw::firmware::{self, Firmware};
+use crate::util::error::KernelError;
+use crate::util::kalloc::try_box;
 
+use super::drv_abi::HkFirmware;
 use super::{KernelSymbol, ModVersionInfo, ThisModule};
 
 /// Sentinel symbol versioning core module loader structs (Linux
@@ -125,6 +130,139 @@ pub unsafe extern "C" fn hk_module_panic(msg: *const u8, len: usize) -> ! {
     panic!("module panic: {}", text);
 }
 export_symbol!(hk_module_panic);
+
+/// Write a negative errno to `err_out` if non-null.
+///
+/// # Safety
+/// `err_out` must be null or point to a writable `i32`.
+unsafe fn set_fw_err(err_out: *mut i32, e: KernelError) {
+    if !err_out.is_null() {
+        // SAFETY: caller contract.
+        unsafe { *err_out = e.to_errno_neg() };
+    }
+}
+
+/// Shared implementation for `hk_request_firmware` and `hk_firmware_request_nowarn`.
+///
+/// # Safety
+/// `name` must be readable for `name_len` bytes; `err_out` must be null or writable.
+unsafe fn do_request_firmware(
+    name: *const u8,
+    name_len: usize,
+    err_out: *mut i32,
+    warn: bool,
+) -> *mut HkFirmware {
+    if name.is_null() || name_len == 0 {
+        // SAFETY: caller contract.
+        unsafe { set_fw_err(err_out, KernelError::InvalidArgument) };
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller guarantees `name..name+name_len` is valid readable memory.
+    let bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
+    let Ok(name_str) = core::str::from_utf8(bytes) else {
+        // SAFETY: caller contract.
+        unsafe { set_fw_err(err_out, KernelError::InvalidArgument) };
+        return core::ptr::null_mut();
+    };
+    let res = if warn {
+        firmware::request_firmware(name_str)
+    } else {
+        firmware::firmware_request_nowarn(name_str)
+    };
+    match res {
+        Ok(fw) => match try_box(fw) {
+            Ok(b) => Box::into_raw(b).cast::<HkFirmware>(),
+            Err(e) => {
+                // SAFETY: caller contract.
+                unsafe { set_fw_err(err_out, e) };
+                core::ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            // SAFETY: caller contract.
+            unsafe { set_fw_err(err_out, e) };
+            core::ptr::null_mut()
+        }
+    }
+}
+
+/// Load a firmware image from `/lib/firmware/<name>` (Linux `request_firmware`).
+///
+/// Returns an owned `*mut HkFirmware` handle (release with `hk_release_firmware`),
+/// or null on error with negative errno written to `err_out`.
+///
+/// # Safety
+/// `name` must point to `name_len` readable UTF-8 bytes; `err_out` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_request_firmware(
+    name: *const u8,
+    name_len: usize,
+    err_out: *mut i32,
+) -> *mut HkFirmware {
+    // SAFETY: caller contract.
+    unsafe { do_request_firmware(name, name_len, err_out, true) }
+}
+export_symbol!(hk_request_firmware);
+
+/// Load an optional firmware image without logging on `-ENOENT`
+/// (Linux `firmware_request_nowarn`).
+///
+/// # Safety
+/// `name` must point to `name_len` readable UTF-8 bytes; `err_out` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_firmware_request_nowarn(
+    name: *const u8,
+    name_len: usize,
+    err_out: *mut i32,
+) -> *mut HkFirmware {
+    // SAFETY: caller contract.
+    unsafe { do_request_firmware(name, name_len, err_out, false) }
+}
+export_symbol!(hk_firmware_request_nowarn);
+
+/// Return a pointer to the immutable byte buffer of `fw` (null if `fw` is null).
+///
+/// # Safety
+/// `fw` must be null or a valid pointer returned by `hk_request_firmware`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_firmware_data(fw: *const HkFirmware) -> *const u8 {
+    if fw.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: caller contract.
+    unsafe { &*fw.cast::<Firmware>() }.as_ptr()
+}
+export_symbol!(hk_firmware_data);
+
+/// Return the byte length of `fw` (0 if `fw` is null).
+///
+/// # Safety
+/// `fw` must be null or a valid pointer returned by `hk_request_firmware`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_firmware_size(fw: *const HkFirmware) -> usize {
+    if fw.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    unsafe { &*fw.cast::<Firmware>() }.len()
+}
+export_symbol!(hk_firmware_size);
+
+/// Release a firmware handle returned by `hk_request_firmware`
+/// (Linux `release_firmware`).
+///
+/// # Safety
+/// `fw` must be null or an owned pointer returned by `hk_request_firmware`
+/// / `hk_firmware_request_nowarn`, released at most once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_release_firmware(fw: *mut HkFirmware) {
+    if !fw.is_null() {
+        // SAFETY: caller contract.
+        let owned = unsafe { Box::from_raw(fw.cast::<Firmware>()) };
+        firmware::release_firmware(*owned);
+    }
+}
+export_symbol!(hk_release_firmware);
 
 // Compiler intrinsics exported to `.ko` modules so `core` codegen resolves
 // LLVM-emitted calls without duplicating `compiler_builtins`.

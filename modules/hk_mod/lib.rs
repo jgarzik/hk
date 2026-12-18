@@ -20,6 +20,7 @@ pub mod dma;
 pub mod drm;
 pub mod drv_abi;
 pub mod err;
+pub mod firmware;
 pub mod fs;
 pub mod gendisk;
 pub mod input;

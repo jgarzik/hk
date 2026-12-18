@@ -149,6 +149,12 @@ pub struct HkMsixHandler {
     _opaque: [u8; 0],
 }
 
+/// Opaque loaded firmware image (`Box<Firmware>`).
+#[repr(C)]
+pub struct HkFirmware {
+    _opaque: [u8; 0],
+}
+
 /// Opaque `IovDest` cursor (`&mut IovDest`).
 #[repr(C)]
 pub struct HkIovDest {

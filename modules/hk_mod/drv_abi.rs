@@ -123,6 +123,11 @@ pub struct HkMsixHandler {
 }
 
 #[repr(C)]
+pub struct HkFirmware {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub struct HkIovDest {
     _opaque: [u8; 0],
 }
@@ -1225,6 +1230,21 @@ unsafe extern "C" {
     ) -> *mut HkDrmDev;
     pub fn hk_drm_unregister(dev: *const HkDrmDev);
     pub fn hk_drm_put(dev: *mut HkDrmDev);
+
+    // Firmware loader (`firmware_class`)
+    pub fn hk_request_firmware(
+        name: *const u8,
+        name_len: usize,
+        err_out: *mut i32,
+    ) -> *mut HkFirmware;
+    pub fn hk_firmware_request_nowarn(
+        name: *const u8,
+        name_len: usize,
+        err_out: *mut i32,
+    ) -> *mut HkFirmware;
+    pub fn hk_firmware_data(fw: *const HkFirmware) -> *const u8;
+    pub fn hk_firmware_size(fw: *const HkFirmware) -> usize;
+    pub fn hk_release_firmware(fw: *mut HkFirmware);
 }
 
 #[cfg(test)]
