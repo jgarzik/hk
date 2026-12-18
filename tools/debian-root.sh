@@ -98,8 +98,8 @@ auto eth0
 iface eth0 inet dhcp
 IFACES
 if [ -f "\$1/etc/inittab" ]; then
-    # Disable virtual-terminal gettys (no VTs until Phase V) and enable serial console.
-    sed -i -E 's/^([1-6]:[0-9]+:respawn:)/#\1/' "\$1/etc/inittab"
+    # Keep tty1 getty active and disable tty2..tty6; enable serial console.
+    sed -i -E 's/^([2-6]:[0-9]+:respawn:)/#\1/' "\$1/etc/inittab"
     grep -q '^T0:' "\$1/etc/inittab" || \
         echo "T0:23:respawn:/sbin/agetty -L --noclear 115200 $CONSOLE vt100" >> "\$1/etc/inittab"
 fi

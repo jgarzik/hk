@@ -577,12 +577,13 @@ hub6, where Linux moves the port (uart_change_port).
   PL011 has no startup or
   shutdown (Linux pl011_startup/pl011_shutdown): its interrupts stay
   on while the port is down.
-- **No virtual terminals:** the framebuffer and VGA consoles are not
-  ttys (Linux: fbcon/vgacon draw VTs, tty0..tty63, fed by the
-  keyboard), so /dev/console is always a serial tty. With a screen
-  console (console=tty0), Linux's /dev/console is the VT; on hk user
-  console I/O stays on the serial port and the screen shows only
-  printk.
+- **Virtual terminal gaps (Phase 7.V P7–P9):** `/dev/tty0..63`, `vgacon`,
+  `fbcon`, `/dev/vcs*`, VT switching, input core/`evdev`/`uinput`, and the VT
+  keyboard handler are implemented, but hardware keyboard drivers (`usbhid`,
+  `i8042`/`atkbd`, `virtio_input`), font/unimap/screen-map/colormap/tone
+  ioctls (`KDFONTOP`, `GIO_UNIMAP`/`PIO_UNIMAP`, `GIO_SCRNMAP`/`PIO_SCRNMAP`,
+  `GIO_CMAP`/`PIO_CMAP`, `KIOCSOUND`/`KDMKTONE`), and `virtio-gpu` 2D are not
+  implemented yet.
 
 ## Futex gaps
 

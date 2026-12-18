@@ -168,29 +168,34 @@ Missing intermediate subsystems built in Linux's shape:
   `MODULE_USB_SCSI_LIFECYCLE`) on both `hk` and reference Linux (x86-64 and
   arm64) with dual xHCI + external `usb-hub` + downstream `usb-storage`.
 
-## 7. V — virtual terminals
+## 7. V — virtual terminals (P1–P6 done; P7–P9 remaining)
 
-Linux drivers/tty/vt equivalence:
-- P1 VT core and dummycon: tty1..63 and tty0, con_write C0 controls
-  and scrolling, the VT console (console=tty0/ttyN), KDGKBTYPE,
-  VT_GETSTATE, VT_OPENQRY.
-- P2 escape/CSI parser, SGR and palette, G0/G1 and consolemap, cp437
-  and UTF-8, DSR/DA responses; /dev/vcs, vcsa, vcsu.
-- P3 renderers: vgacon and fbcon (no scrollback, as Linux); the panic
-  path; `make check-gfx` outside the gate.
-- P4 switching and modes: VT_ACTIVATE/WAITACTIVE/SETMODE/RELDISP,
-  KDSETMODE, VT_DISALLOCATE, VT_RESIZE, VT_LOCKSWITCH, TIOCLINUX
-  subset; /sys/class/tty/tty0/active with poll.
-- P5 input core, evdev (EVIOC* subset, grab, revoke, mask), uinput;
-  /sys/class/input with uevents.
-- P6 keyboard handler: keymaps, all key handlers, four modes, unicode,
-  diacritics, the KD* keyboard ioctls, LEDs, Alt-Fn,
-  Ctrl-Alt-Del.
-- P7 keyboard hardware: xHCI interrupt endpoints, USB HID boot
-  keyboard, i8042/atkbd, virtio-input.
-- P8 fonts and maps: KDFONTOP, unimap and screen-map ioctls, colormap,
-  KIOCSOUND/KDMKTONE.
-- P9 virtio-gpu 2D (checked in check-gfx).
+Implemented (`kernel/tty/vt/`, `kernel/gfx/{fb,fbcon}.rs`, `kernel/input/`):
+- **P1–P2 VT core, parser, and `/dev/vcs*`**: `/dev/tty0` and `/dev/tty1..63`
+  with `VT_CONSOLE` (`console=tty0`/`console=ttyN`), full VT102/Linux ANSI/CSI
+  parser (SGR, 16-color palette, G0/G1 charsets, CP437, UTF-8, DSR/DA), and
+  `/dev/vcs*`, `/dev/vcsa*`, `/dev/vcsu*` devices (char major 7).
+- **P3 `vgacon` and `fbcon` renderers**: `Consw` backends for VGA text mode
+  and WC linear framebuffers (`Xrgb8888`, `Xbgr8888`, `Rgb888`, `Rgb565`),
+  `do_take_over_console`, panic-safe `console_flush_on_panic`, and
+  `make check-gfx`.
+- **P4 VT switching and modes**: `VT_ACTIVATE`/`WAITACTIVE`/`SETMODE`/
+  `RELDISP`/`SETACTIVATE`/`DISALLOCATE`/`RESIZE`/`RESIZEX`/`LOCKSWITCH`/
+  `WAITEVENT`/`GETCONSIZECSRPOS`, `KDSETMODE`, `TIOCLINUX` subcodes, and
+  `/sys/class/tty/tty0/active` with `POLLPRI` notification.
+- **P5–P6 input core, `evdev`, `uinput`, and VT keyboard**: `/sys/class/input`,
+  `/dev/input/eventN` (`EVIOC*`, grab, revoke, mask, autorepeat),
+  `/dev/uinput`, and the VT `kbd` handler with Linux default US keymaps,
+  diacritics, function strings, all 5 keyboard modes (`K_RAW`/`K_MEDIUMRAW`/
+  `K_XLATE`/`K_UNICODE`/`K_OFF`), `KD*` ioctls, LED sync, `Alt+Fn`/
+  `Alt+Left`/`Alt+Right` switching, and `Ctrl+Alt+Del`.
+
+Remaining:
+- **P7 keyboard hardware (`.ko` modules)**: xHCI interrupt endpoints, USB HID
+  boot keyboard (`usbhid`), `i8042`/`atkbd`, and `virtio_input`.
+- **P8 fonts and maps**: `KDFONTOP`, unimap and screen-map ioctls, colormap
+  (`GIO_CMAP`/`PIO_CMAP`), and `KIOCSOUND`/`KDMKTONE`.
+- **P9 `virtio-gpu` 2D** (checked in `make check-gfx`).
 
 ## 8. M4 — DMA and MMIO
 

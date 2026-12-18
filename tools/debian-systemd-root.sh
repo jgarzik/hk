@@ -107,9 +107,8 @@ if [ -f "\$1/usr/lib/systemd/system/systemd-networkd.socket" ]; then
 fi
 ln -sf /usr/lib/systemd/system/serial-getty@.service \
     "\$1/etc/systemd/system/getty.target.wants/serial-getty@${CONSOLE}.service"
-
-# Disable VT getty@tty1 (no VTs until Phase V).
-rm -f "\$1/etc/systemd/system/getty.target.wants/getty@tty1.service"
+ln -sf /usr/lib/systemd/system/getty@.service \
+    "\$1/etc/systemd/system/getty.target.wants/getty@tty1.service"
 
 # Volatile journal (no /var/log/journal persistent bloat on small disk).
 mkdir -p "\$1/etc/systemd/journald.conf.d"
