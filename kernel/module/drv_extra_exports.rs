@@ -2126,3 +2126,85 @@ pub unsafe extern "C" fn hk_input_lookup_keycode(dev: *const HkInputDev, index: 
     st.keycode_map.get(index).copied().unwrap_or(0)
 }
 export_symbol!(hk_input_lookup_keycode);
+
+// ============================================================================
+// 2D DRM / fbcon scanout exports (`gfx/mod_drm.rs`)
+// ============================================================================
+
+/// Register a loadable 2D DRM/KMS device (and optionally take over `fbcon`).
+///
+/// Unconditionally takes ownership of `ops.ctx` (calling `ops.drop_ctx` on
+/// error as well as on `hk_drm_unregister` / `hk_drm_put`).
+///
+/// # Safety
+/// `cfg` and `ops` must be valid readable pointers; `out_minor` and `err_out`
+/// may be null or writable. Must be called in sleepable thread context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_drm_register(
+    cfg: *const super::drv_abi::HkDrmConfig,
+    ops: *const super::drv_abi::HkDrmOps,
+    out_minor: *mut u32,
+    err_out: *mut i32,
+) -> *mut super::drv_abi::HkDrmDev {
+    if cfg.is_null() || ops.is_null() {
+        if !ops.is_null() {
+            // SAFETY: `ops` is readable; transfer ownership cleanup on invalid `cfg`.
+            let o = unsafe { *ops };
+            if let Some(f) = o.drop_ctx {
+                // SAFETY: caller transferred `o.ctx` ownership.
+                unsafe { f(o.ctx) };
+            }
+        }
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller guarantees `cfg` and `ops` are valid.
+    let c = unsafe { *cfg };
+    // SAFETY: caller guarantees `ops` is valid.
+    let o = unsafe { *ops };
+    match crate::gfx::mod_drm::ModDrmHandle::register(&c, o) {
+        Ok((handle, minor)) => {
+            if !out_minor.is_null() {
+                // SAFETY: `out_minor` is writable.
+                unsafe { *out_minor = minor };
+            }
+            Box::into_raw(handle).cast::<super::drv_abi::HkDrmDev>()
+        }
+        Err(e) => {
+            set_err(err_out, e);
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_drm_register);
+
+/// Synchronously detach `fbcon`, `/dev/dri/cardN`, and all `.ko` callbacks.
+/// Idempotent; does NOT free the handle (call `hk_drm_put` afterward).
+///
+/// # Safety
+/// `dev` must be null or a valid pointer returned by `hk_drm_register`;
+/// must be called in sleepable thread context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_drm_unregister(dev: *const super::drv_abi::HkDrmDev) {
+    if dev.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let h = unsafe { &*dev.cast::<crate::gfx::mod_drm::ModDrmHandle>() };
+    h.unregister();
+}
+export_symbol!(hk_drm_unregister);
+
+/// Release the driver's `HkDrmDev` handle returned by `hk_drm_register`.
+/// Automatically unregisters first if `hk_drm_unregister` was not yet called.
+///
+/// # Safety
+/// `dev` must be null or an owned pointer returned by `hk_drm_register`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_drm_put(dev: *mut super::drv_abi::HkDrmDev) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Box::from_raw(dev.cast::<crate::gfx::mod_drm::ModDrmHandle>()) });
+    }
+}
+export_symbol!(hk_drm_put);

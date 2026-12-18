@@ -49,6 +49,7 @@ pub mod feature {
 pub mod id {
     pub const NET: u32 = 1;
     pub const BLOCK: u32 = 2;
+    pub const GPU: u32 = 16;
     pub const INPUT: u32 = 18;
 }
 

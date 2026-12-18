@@ -620,6 +620,74 @@ pub struct HkInputDevOps {
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
 
+#[repr(C)]
+pub struct HkDrmDev {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkDrmSgEntry {
+    pub addr: u64,
+    pub len: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkDrmConfig {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub desc: *const u8,
+    pub desc_len: usize,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub refresh_hz: u32,
+    pub attach_fbcon: u8,
+    pub _pad: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkDrmOps {
+    pub ctx: *mut c_void,
+    pub create_resource: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            resource_id: u32,
+            width: u32,
+            height: u32,
+            format: u32,
+            sg: *const HkDrmSgEntry,
+            sg_len: usize,
+        ) -> i32,
+    >,
+    pub destroy_resource: Option<unsafe extern "C" fn(ctx: *mut c_void, resource_id: u32)>,
+    pub set_scanout: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            scanout_id: u32,
+            resource_id: u32,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+        ) -> i32,
+    >,
+    pub flush_2d: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            resource_id: u32,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+        ) -> i32,
+    >,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
 // ============================================================================
 // Exported kernel functions (`__ksymtab`)
 // ============================================================================
@@ -1137,6 +1205,16 @@ unsafe extern "C" {
     pub fn hk_input_event(dev: *const HkInputDev, type_: u16, code: u16, value: i32);
     pub fn hk_input_sync(dev: *const HkInputDev);
     pub fn hk_input_lookup_keycode(dev: *const HkInputDev, index: usize) -> u16;
+
+    // 2D DRM / fbcon scanout devices
+    pub fn hk_drm_register(
+        cfg: *const HkDrmConfig,
+        ops: *const HkDrmOps,
+        out_minor: *mut u32,
+        err_out: *mut i32,
+    ) -> *mut HkDrmDev;
+    pub fn hk_drm_unregister(dev: *const HkDrmDev);
+    pub fn hk_drm_put(dev: *mut HkDrmDev);
 }
 
 #[cfg(test)]
@@ -1179,5 +1257,9 @@ mod tests {
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);
         assert_eq!(size_of::<HkInputDevOps>(), 40);
+        assert_eq!(size_of::<HkDrmSgEntry>(), 16);
+        assert_eq!(size_of::<HkDrmConfig>(), 56);
+        assert_eq!(offset_of!(HkDrmConfig, attach_fbcon), 48);
+        assert_eq!(size_of::<HkDrmOps>(), 48);
     }
 }

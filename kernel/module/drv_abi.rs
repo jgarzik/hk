@@ -689,6 +689,85 @@ pub struct HkInputDevOps {
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
 
+// ============================================================================
+// 2D DRM / fbcon scanout devices (`gfx/mod_drm.rs`)
+// ============================================================================
+
+/// Opaque handle returned by `hk_drm_register`.
+#[repr(C)]
+pub struct HkDrmDev {
+    _opaque: [u8; 0],
+}
+
+/// One physical scatter-gather run (`phys_addr`, `len` bytes) for backing memory.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkDrmSgEntry {
+    pub addr: u64,
+    pub len: u32,
+    pub _pad: u32,
+}
+
+/// Static display geometry and metadata for a loadable 2D DRM/fbcon driver.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkDrmConfig {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub desc: *const u8,
+    pub desc_len: usize,
+    pub width: u32,
+    pub height: u32,
+    /// Pixel format: 0 = Xrgb8888, 1 = Xbgr8888, 2 = Rgb888, 3 = Rgb565.
+    pub format: u32,
+    /// Refresh rate in Hz (default 60 if 0).
+    pub refresh_hz: u32,
+    /// Non-zero to also attach the primary scanout to `fbcon`.
+    pub attach_fbcon: u8,
+    pub _pad: [u8; 7],
+}
+
+/// Hardware callbacks for a loadable 2D DRM/fbcon driver (always thread context).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkDrmOps {
+    pub ctx: *mut c_void,
+    pub create_resource: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            resource_id: u32,
+            width: u32,
+            height: u32,
+            format: u32,
+            sg: *const HkDrmSgEntry,
+            sg_len: usize,
+        ) -> i32,
+    >,
+    pub destroy_resource: Option<unsafe extern "C" fn(ctx: *mut c_void, resource_id: u32)>,
+    pub set_scanout: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            scanout_id: u32,
+            resource_id: u32,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+        ) -> i32,
+    >,
+    pub flush_2d: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            resource_id: u32,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+        ) -> i32,
+    >,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,5 +808,9 @@ mod tests {
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);
         assert_eq!(size_of::<HkInputDevOps>(), 40);
+        assert_eq!(size_of::<HkDrmSgEntry>(), 16);
+        assert_eq!(size_of::<HkDrmConfig>(), 56);
+        assert_eq!(offset_of!(HkDrmConfig, attach_fbcon), 48);
+        assert_eq!(size_of::<HkDrmOps>(), 48);
     }
 }

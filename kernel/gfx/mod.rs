@@ -40,6 +40,7 @@ pub mod fb;
 pub mod fbcon;
 pub mod font;
 pub mod ioctl;
+pub mod mod_drm;
 pub mod mode;
 
 use crate::base::{Class, DevNode, Device, DeviceInfo, device_create};

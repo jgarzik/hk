@@ -17,6 +17,7 @@ pub mod blk;
 pub mod chardev;
 pub mod dev;
 pub mod dma;
+pub mod drm;
 pub mod drv_abi;
 pub mod err;
 pub mod fs;
