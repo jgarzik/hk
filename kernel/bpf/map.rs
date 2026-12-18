@@ -43,10 +43,10 @@ pub const BPF_F_LOCK: u64 = 4;
 pub const BPF_F_CPU: u64 = 8;
 pub const BPF_F_ALL_CPUS: u64 = 16;
 
-/// Flags no map op knows (Linux htab/array_map_update_elem: anything
-/// but BPF_F_LOCK above BPF_EXIST) are EINVAL
+/// Flags no map op knows (Linux htab/array_map_update_elem: no BTF spinlock
+/// maps exist here, so anything above BPF_EXIST including BPF_F_LOCK is EINVAL)
 fn update_flags_ok(flags: u64) -> Result<(), KernelError> {
-    if flags & !BPF_F_LOCK > BPF_EXIST {
+    if flags > BPF_EXIST {
         return Err(KernelError::InvalidArgument);
     }
     Ok(())

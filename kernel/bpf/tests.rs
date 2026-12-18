@@ -1347,3 +1347,73 @@ fn verifier_sk_buff_access_rules() {
     assert_eq!(check_sk(&ld(BPF_B, 180)), ACCES);
     assert_eq!(check_sk(&ld(BPF_B, 181)), ACCES);
 }
+
+#[test]
+fn verifier_spill_leak_and_map_flags() {
+    let array_meta = [MapMeta {
+        map_type: super::map::BPF_MAP_TYPE_ARRAY,
+        key_size: 4,
+        value_size: 8,
+        max_entries: 1,
+    }];
+    let check_m = |insns: &[BpfInsn]| verify_with_maps(insns, &MAP_KIND, &array_meta, 64);
+
+    // 1. Narrow load from spilled pointer slot rejected
+    assert_eq!(
+        check_m(&[
+            i(BPF_STX | BPF_MEM | BPF_DW, 10, 1, -8, 0),
+            i(BPF_LDX | BPF_MEM | BPF_W, 0, 10, -8, 0),
+            EXIT,
+        ]),
+        ACCES
+    );
+
+    // 2. Partial overwrite of spilled pointer slot uninitializes remaining bytes
+    assert_eq!(
+        check_m(&[
+            i(BPF_STX | BPF_MEM | BPF_DW, 10, 1, -8, 0),
+            i(BPF_ST | BPF_MEM | BPF_W, 10, 0, -8, 0),
+            i(BPF_LDX | BPF_MEM | BPF_W, 0, 10, -4, 0),
+            EXIT,
+        ]),
+        ACCES
+    );
+    // Reading back ONLY the newly overwritten 4 scalar bytes succeeds
+    assert!(
+        check_m(&[
+            i(BPF_STX | BPF_MEM | BPF_DW, 10, 1, -8, 0),
+            i(BPF_ST | BPF_MEM | BPF_W, 10, 0, -8, 42),
+            i(BPF_LDX | BPF_MEM | BPF_W, 0, 10, -8, 0),
+            EXIT,
+        ])
+        .is_ok()
+    );
+
+    // 3. Passing spilled pointer slot on stack as helper read buffer rejected
+    assert_eq!(
+        check_m(&[
+            i(BPF_STX | BPF_MEM | BPF_DW, 10, 1, -8, 0),
+            i(BPF_ST | BPF_MEM | BPF_W, 10, 0, -16, 0),
+            i(BPF_LD | BPF_IMM | BPF_DW, 1, BPF_PSEUDO_MAP_FD, 0, 0),
+            i(0, 0, 0, 0, 0),
+            i(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
+            i(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -16),
+            i(BPF_ALU64 | BPF_MOV | BPF_X, 3, 10, 0, 0),
+            i(BPF_ALU64 | BPF_ADD | BPF_K, 3, 0, 0, -8),
+            mov64(4, 0),
+            i(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_MAP_UPDATE_ELEM),
+            EXIT,
+        ]),
+        ACCES
+    );
+
+    // 4. BPF_F_LOCK rejected by map update (both syscall and BPF helper paths)
+    use super::map::BpfMapOps;
+    let m = super::map::BpfArrayMap::new(8, 1).unwrap();
+    let k = 0u32.to_ne_bytes();
+    let v = 7u64.to_ne_bytes();
+    assert_eq!(
+        m.update(&k, &v, super::map::BPF_F_LOCK),
+        Err(KernelError::InvalidArgument)
+    );
+}

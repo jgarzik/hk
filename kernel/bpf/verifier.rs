@@ -271,6 +271,24 @@ impl State {
         }
     }
 
+    fn has_spill(&self, at: usize, size: usize) -> bool {
+        ((at / 8)..=((at + size - 1) / 8)).any(|slot| self.spill[slot].is_some())
+    }
+
+    /// Clear any spilled pointer slots overlapped by `[at, at + size)` and
+    /// uninitialize their bytes so partial overwrites cannot leak pointer
+    /// bytes as scalars.
+    fn clobber_spill(&mut self, at: usize, size: usize) {
+        for slot in (at / 8)..=((at + size - 1) / 8) {
+            if self.spill[slot].take().is_some() {
+                let base = slot * 8;
+                for b in base..base + 8 {
+                    self.init[b / 64] &= !(1u64 << (b % 64));
+                }
+            }
+        }
+    }
+
     /// Refine all registers and spilled stack slots carrying `MapValOrNull`
     /// with `id` after a 64-bit `JEQ`/`JNE` comparison against 0
     /// (Linux `mark_ptr_or_null_regs`).
@@ -629,10 +647,14 @@ impl Checker<'_> {
                 if !st.written(at, size) {
                     return acces();
                 }
-                let spilled = st.spill[at / 8].filter(|_| size == 8 && at.is_multiple_of(8));
-                match spilled {
-                    Some(sp) if bpf_mode(insn.code) == BPF_MEM => sp.into_val(),
-                    _ => UNKNOWN,
+                if st.has_spill(at, size) {
+                    if size == 8 && at.is_multiple_of(8) && bpf_mode(insn.code) == BPF_MEM {
+                        st.spill[at / 8].expect("checked spill").into_val()
+                    } else {
+                        return acces();
+                    }
+                } else {
+                    UNKNOWN
                 }
             }
         };
@@ -646,14 +668,15 @@ impl Checker<'_> {
         let v = read(v)?;
         match r {
             Region::Stack => {
-                st.spill[at / 8] = None;
-                st.spill[(at + size - 1) / 8] = None;
                 if let Some(sp) = v.as_spill() {
                     // Only whole, aligned pointer spills
                     if size != 8 || !at.is_multiple_of(8) {
                         return acces();
                     }
+                    st.clobber_spill(at, size);
                     st.spill[at / 8] = Some(sp);
+                } else {
+                    st.clobber_spill(at, size);
                 }
                 st.mark(at, size);
                 self.depth = self.depth.max(BPF_STACK_SIZE - at);
@@ -727,11 +750,11 @@ impl Checker<'_> {
                     return inval();
                 }
                 let at = (min_off + BPF_STACK_SIZE as i64) as usize;
-                if !uninit_ok && !st.written(at, size) {
+                if !uninit_ok && (!st.written(at, size) || st.has_spill(at, size)) {
                     return acces();
                 }
                 if write {
-                    st.spill[(at / 8)..=((at + size - 1) / 8)].fill(None);
+                    st.clobber_spill(at, size);
                     st.mark(at, size);
                     self.depth = self.depth.max(BPF_STACK_SIZE - at);
                 }
@@ -1006,7 +1029,7 @@ pub fn verify_with_maps(
     maps: &[MapMeta],
     max: usize,
 ) -> Result<Verified, KernelError> {
-    if insns.is_empty() || insns.len() > max {
+    if insns.is_empty() || insns.len() > max || maps.len() > u16::MAX as usize {
         return inval();
     }
     let target = check_cfg(insns, kind, maps)?;

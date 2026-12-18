@@ -671,21 +671,23 @@ impl<E: Env> Vm<'_, E> {
                             Reg::scalar(v)
                         }
                         BPF_PSEUDO_MAP_FD => {
-                            if insn.imm < 0 || (insn.imm as usize) >= self.env.maps().len() {
+                            let idx = u16::try_from(insn.imm).map_err(|_| Fault::Mem)?;
+                            if (idx as usize) >= self.env.maps().len() {
                                 return Err(Fault::Mem);
                             }
-                            let idx = insn.imm as u16;
                             Reg {
                                 v: MAP_PTR_BASE + u64::from(idx),
                                 r: Region::MapPtr(idx),
                             }
                         }
                         BPF_PSEUDO_MAP_VALUE => {
-                            if insn.imm < 0 {
+                            let idx = u16::try_from(insn.imm).map_err(|_| Fault::Mem)?;
+                            let m = self.env.maps().get(idx as usize).ok_or(Fault::Mem)?;
+                            if m.map_type() != super::map::BPF_MAP_TYPE_ARRAY
+                                || m.max_entries() != 1
+                            {
                                 return Err(Fault::Mem);
                             }
-                            let idx = insn.imm as u16;
-                            let m = self.env.maps().get(idx as usize).ok_or(Fault::Mem)?;
                             let off = hi.imm as u32;
                             if off >= m.value_size() {
                                 return Err(Fault::Mem);
