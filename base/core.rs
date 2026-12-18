@@ -480,9 +480,12 @@ impl Device {
         if added.bus
             && let Some(b) = self.bus
         {
+            // Release driver BEFORE removing `self` from `b.devices` so any concurrent
+            // `Driver::unregister` still sees `self` on the bus and serializes on
+            // `self.lock` before freeing `Driver` / unmapping the driver's `.ko`.
+            super::dd::device_release_driver(self);
             b.remove_device(self);
             self.added.lock().bus = false;
-            super::dd::device_release_driver(self);
         }
         if added.announced {
             super::uevent::uevent(self, super::uevent::Action::Remove);

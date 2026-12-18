@@ -453,10 +453,16 @@ mod ko {
         let dname = disk_name("sd", i);
         let disk_cls = create_sd_class_dev(&parent_ref, &dev_name)?;
 
-        let dctx = try_box(DiskCtx {
+        let dctx = match try_box(DiskCtx {
             disk: scsi_disk.clone(),
             _index: index,
-        })?;
+        }) {
+            Ok(b) => b,
+            Err(e) => {
+                disk_cls.del();
+                return Err(e);
+            }
+        };
         let dctx_raw = Box::into_raw(dctx).cast::<c_void>();
         let disk_ops = HkDiskOps {
             ctx: dctx_raw,
@@ -497,13 +503,21 @@ mod ko {
             ss
         );
 
-        try_box(BoundSd {
+        let disk_cls_rollback = disk_cls.clone();
+        match try_box(BoundSd {
             disk_reg: Some(disk_reg),
             scsi_disk,
             disk_cls,
             dev_name,
             disk_name: dname,
-        })
+        }) {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                // `disk_reg` was already dropped (`del_gendisk`) when `BoundSd` failed to box.
+                disk_cls_rollback.del();
+                Err(e)
+            }
+        }
     }
 
     /// # Safety

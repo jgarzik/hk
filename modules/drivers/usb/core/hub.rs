@@ -719,11 +719,19 @@ pub mod imp {
 
         if is_root {
             let w = work.clone();
-            hcd.register_rh_notify(super_speed, move || {
+            if let Err(e) = hcd.register_rh_notify(super_speed, move || {
                 if let Some(g) = globals() {
                     g.hub_wq.queue(&w);
                 }
-            })?;
+            }) {
+                let ps: Vec<DeviceRef> = core::mem::take(&mut *hub.ports.lock());
+                for p in ps.into_iter().rev() {
+                    p.del();
+                }
+                let old_w = hub.work.lock().take();
+                drop(old_w);
+                return Err(e);
+            }
         }
 
         Ok(HubSetup { hub, int_ep })
@@ -781,7 +789,13 @@ pub mod imp {
     #[inline(never)]
     fn hub_probe_inner(intf_dev: *const HkDevice) -> ModResult<Box<BoundHub>> {
         let HubSetup { hub, int_ep } = setup_hub(intf_dev)?;
-        let bound = try_box(BoundHub { hub: hub.clone() })?;
+        let bound = match try_box(BoundHub { hub: hub.clone() }) {
+            Ok(b) => b,
+            Err(e) => {
+                hub.teardown();
+                return Err(e);
+            }
+        };
         if hub.is_root
             && let Some(g) = globals()
             && let Ok(done) = try_arc(Completion::try_new()?)

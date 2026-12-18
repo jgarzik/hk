@@ -198,8 +198,10 @@ mod ko {
     }
 
     struct SgAttachment {
-        _index: SgIndex,
+        // `_cdev` MUST precede `_index` so `hk_unregister_chardev(21, minor)` runs
+        // before the minor number is returned to `drv.ida`.
         _cdev: CharDevRegistration,
+        _index: SgIndex,
         cls_dev: DeviceRef,
         gendev: Option<DeviceRef>,
     }

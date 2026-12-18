@@ -183,18 +183,13 @@ mod ko {
         let mut chunk = [0u8; BULK_OUT_SIZE];
         let (urb, tty, n, wake) = {
             let mut p = g.port.lock();
-            if p.busy || p.out.is_none() {
+            if p.busy || p.out.is_none() || p.urb.is_none() {
                 return;
             }
-            let Some(urb) = p.urb.clone() else {
-                return;
-            };
-            let tty = p.tty.clone();
-            if p.x_char != 0 {
+            let (n, wake) = if p.x_char != 0 {
                 chunk[0] = p.x_char;
                 p.x_char = 0;
-                p.busy = true;
-                (urb, tty, 1, false)
+                (1, false)
             } else {
                 if p.stopped {
                     return;
@@ -203,10 +198,17 @@ mod ko {
                 if n == 0 {
                     return;
                 }
-                let wake = p.fifo.len() < WAKEUP_CHARS;
-                p.busy = true;
-                (urb, tty, n, wake)
-            }
+                (n, p.fifo.len() < WAKEUP_CHARS)
+            };
+            p.busy = true;
+            // Clone `urb` and `tty` only on the non-returning path so neither
+            // handle is ever dropped while holding `g.port` (`IrqSpinlock`).
+            let Some(urb) = p.urb.clone() else {
+                p.busy = false;
+                return;
+            };
+            let tty = p.tty.clone();
+            (urb, tty, n, wake)
         };
         if wake && let Some(ref t) = tty {
             t.write_wakeup();
@@ -558,12 +560,44 @@ mod ko {
             (None, None)
         };
 
-        try_box(BoundFtdi {
+        let bound = BoundFtdi {
             slot_id: info.slot_id,
             bulk_out_ep: info.bulk_out_ep,
             console,
             tty,
-        })
+        };
+        let boxed = match try_box(bound) {
+            Ok(b) => b,
+            Err(e) => {
+                // `bound` was moved into `try_box` and dropped on OOM (unregistering
+                // console and dropping our local `tty` ref); clear `g.port` if this
+                // probe claimed it so no orphaned `tty`/`urb` remains behind.
+                let (old_tty, old_urb) = {
+                    let mut p = g.port.lock();
+                    if p.out == Some((info.slot_id, info.bulk_out_ep)) {
+                        p.out = None;
+                        p.busy = false;
+                        p.stopped = false;
+                        p.x_char = 0;
+                        p.fifo.reset();
+                        (p.tty.take(), p.urb.take())
+                    } else {
+                        (None, None)
+                    }
+                };
+                if let Some(ref t) = old_tty {
+                    t.hangup();
+                }
+                if let Some(u) = old_urb {
+                    // SAFETY: poison any URB before dropping.
+                    unsafe { hk_usb_urb_poison(u.raw) };
+                    drop(u);
+                }
+                drop(old_tty);
+                return Err(e);
+            }
+        };
+        Ok(boxed)
     }
 
     /// # Safety

@@ -45,7 +45,7 @@ pub(super) struct ProbeGate {
 
 /// RAII probe-active guard; wakes `Driver::unregister` when the last in-flight
 /// probe finishes.
-pub(super) struct ProbeGuard<'a>(&'a Driver);
+pub(super) struct ProbeGuard<'a>(pub(super) &'a Driver);
 
 impl Drop for ProbeGuard<'_> {
     fn drop(&mut self) {
@@ -292,10 +292,16 @@ impl Driver {
         self.try_register().expect("driver_register");
     }
 
-    /// Linux driver_unregister: remove from bus, drain concurrent probes,
-    /// unbind every bound device, and tear down sysfs/module links.
+    /// Linux driver_unregister: remove from bus, tear down sysfs/module links
+    /// (draining active bind/unbind/new_id writers), drain concurrent probes,
+    /// and unbind every remaining bound device.
     pub fn unregister(&'static self) {
         self.bus.remove_driver(self);
+        self.remove_module_links();
+        let dir = self.dir.lock().take();
+        if let Some(d) = dir {
+            d.remove();
+        }
         {
             let mut g = self.probe_gate.lock();
             g.dying = true;
@@ -306,11 +312,6 @@ impl Driver {
             if dev.driver().is_some_and(|d| core::ptr::eq(d, self)) {
                 super::dd::device_release_driver(&dev);
             }
-        }
-        self.remove_module_links();
-        let dir = self.dir.lock().take();
-        if let Some(d) = dir {
-            d.remove();
         }
     }
 

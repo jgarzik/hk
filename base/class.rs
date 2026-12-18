@@ -82,14 +82,21 @@ impl Class {
     ) -> Result<&'static Self, KernelError> {
         let name_box: Box<str> = name.into_boxed_str();
         let name_static: &'static str = Box::leak(name_box);
-        let cls_box = try_box(Self {
+        let cls_box = match try_box(Self {
             name: name_static,
             devnode,
             blk,
             uevent,
             priv_ctx,
             dir: SpinMutex::new(None),
-        })?;
+        }) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: `name_static` was freshly leaked above and never published.
+                unsafe { drop(Box::from_raw(core::ptr::from_ref(name_static).cast_mut())) };
+                return Err(e);
+            }
+        };
         let cls: &'static Self = Box::leak(cls_box);
         let c = CLASS_DIR.get().expect("classes_init");
         match c.create_dir(cls.name.as_bytes(), 0o755) {

@@ -38,7 +38,7 @@ pub mod termios;
 pub mod tty_dev;
 
 use alloc::borrow::Cow;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
@@ -503,8 +503,9 @@ pub struct Tty {
     other_closed: AtomicBool,
     /// Unix98 pty end descriptor (None for hardware ttys)
     pty: Option<Arc<pty::PtyEnd>>,
-    /// Owning loadable module (for dynamically registered module ttys such as `ftdi_sio`)
-    owner: Option<Weak<crate::module::Module>>,
+    /// Owning loadable module (for dynamically registered module ttys such as `ftdi_sio`).
+    /// Placed last so `driver` (`ModTtyDriver` / `drop_ctx`) drops before `Arc<Module>` unmaps `.ko`.
+    owner: Option<Arc<crate::module::Module>>,
 }
 
 impl Tty {
@@ -550,7 +551,7 @@ impl Tty {
         name: alloc::string::String,
         dev: DevId,
         driver: Arc<dyn TtyDriver>,
-        owner: Option<Weak<crate::module::Module>>,
+        owner: Option<Arc<crate::module::Module>>,
     ) -> Result<Arc<Self>, KernelError> {
         let termios = driver.init_termios();
         let tty = Self::alloc_in_place(
@@ -573,7 +574,7 @@ impl Tty {
         termios: Termios,
         pty: Option<Arc<pty::PtyEnd>>,
         port: TtyPort,
-        owner: Option<Weak<crate::module::Module>>,
+        owner: Option<Arc<crate::module::Module>>,
     ) -> Result<Arc<Self>, KernelError> {
         let mut arc = crate::util::kalloc::try_arc_uninit::<Self>()?;
         let p = Arc::get_mut(&mut arc)
@@ -711,7 +712,7 @@ impl Tty {
 
     /// Owning loadable module, if this tty was created by a `.ko` driver.
     pub fn owner(&self) -> Option<Arc<crate::module::Module>> {
-        self.owner.as_ref().and_then(Weak::upgrade)
+        self.owner.clone()
     }
 
     /// Unix98 pty end info, if this tty is a pty master or slave

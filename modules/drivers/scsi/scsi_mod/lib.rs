@@ -1339,10 +1339,13 @@ pub(crate) mod runtime {
         };
         *sdev.sdev_dev.lock() = Some(cls_dev);
 
-        // Attach `/dev/sgN` if `sg.ko` is already loaded.
-        let sg_ops = *g.sg_ops.lock();
-        if let Some(ref ops) = sg_ops {
-            sdev.attach_sg_with(ops);
+        // Attach `/dev/sgN` while holding `g.sg_ops` so a concurrent
+        // `hk_scsi_unregister_sg_ops` (`rmmod sg`) cannot miss this device.
+        {
+            let sg_guard = g.sg_ops.lock();
+            if let Some(ref ops) = *sg_guard {
+                sdev.attach_sg_with(ops);
+            }
         }
 
         scan.devices.insert((channel, id, lun), sdev);
@@ -1494,7 +1497,19 @@ pub(crate) mod runtime {
         };
         *shost.shost_gendev.lock() = Some(gendev.clone());
 
+        // Publish `shost` in `g.live_hosts` BEFORE creating `cls_dev` (which exposes
+        // sysfs `scan`) so a concurrent `hk_scsi_unregister_sg_ops` can never miss a
+        // host that already accepted LUN scans.
+        {
+            let mut hosts = g.live_hosts.lock();
+            hosts.retain(|w| w.strong_count() > 0);
+            hosts.push(Arc::downgrade(&shost));
+        }
+
         let Ok(cdata) = try_box(ScsiBusData::Host(Arc::clone(&shost))) else {
+            g.live_hosts
+                .lock()
+                .retain(|w| w.upgrade().is_some_and(|h| !Arc::ptr_eq(&h, &shost)));
             let old = shost.shost_gendev.lock().take();
             drop(old);
             gendev.del();
@@ -1510,6 +1525,9 @@ pub(crate) mod runtime {
         let cls_dev = match unsafe { device_create_raw(cargs) } {
             Ok(d) => d,
             Err(e) => {
+                g.live_hosts
+                    .lock()
+                    .retain(|w| w.upgrade().is_some_and(|h| !Arc::ptr_eq(&h, &shost)));
                 let old = shost.shost_gendev.lock().take();
                 drop(old);
                 gendev.del();
@@ -1518,10 +1536,6 @@ pub(crate) mod runtime {
         };
         *shost.shost_dev.lock() = Some(cls_dev);
         let _ = shost.set_state(ScsiHostState::Running);
-
-        let mut hosts = g.live_hosts.lock();
-        hosts.retain(|w| w.strong_count() > 0);
-        hosts.push(Arc::downgrade(&shost));
         0
     }
     hk_mod::export_symbol!(hk_scsi_host_add);

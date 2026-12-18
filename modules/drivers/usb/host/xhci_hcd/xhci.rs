@@ -891,8 +891,9 @@ pub mod imp {
             let _ = self.halt();
             let _ = reset_regs(&self.regs, self.quirks, XHCI_RESET_SHORT_US);
             self.hc_died(&mut st);
-            st.rh_notify = [None, None];
+            let old_notify = core::mem::take(&mut st.rh_notify);
             drop(st);
+            drop(old_notify);
             if let Some(t) = self.cmd_timer_ref() {
                 t.cancel_system();
             }

@@ -204,7 +204,7 @@ impl BusType {
     ) -> Result<&'static Self, KernelError> {
         let name_box: Box<str> = name.into_boxed_str();
         let name_static: &'static str = Box::leak(name_box);
-        let bus_box = try_box(Self {
+        let bus_box = match try_box(Self {
             name: name_static,
             matches,
             uevent,
@@ -214,7 +214,14 @@ impl BusType {
             autoprobe: AtomicBool::new(true),
             devices: Klist::new(),
             drivers: SleepMutex::new(Vec::new()),
-        })?;
+        }) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: `name_static` was freshly leaked above and never published.
+                unsafe { drop(Box::from_raw(core::ptr::from_ref(name_static).cast_mut())) };
+                return Err(e);
+            }
+        };
         let bus: &'static Self = Box::leak(bus_box);
         if let Err(e) = bus.try_register() {
             // SAFETY: `bus` and `name_static` were just leaked above and never published.
@@ -355,9 +362,21 @@ impl BusType {
         self.devices.iter()
     }
 
-    /// Snapshot of the bus's currently registered drivers (Linux bus_for_each_drv)
-    pub fn drivers(&self) -> Vec<&'static Driver> {
-        self.drivers.lock().clone()
+    /// Snapshot of the bus's currently registered drivers, each holding an active
+    /// `ProbeGuard` acquired under `self.drivers` so concurrent `Driver::unregister`
+    /// cannot free a driver while `device_attach` matches or probes it.
+    pub(super) fn drivers_probing(&self) -> Vec<super::driver::ProbeGuard<'static>> {
+        let l = self.drivers.lock();
+        let mut out = Vec::new();
+        if out.try_reserve_exact(l.len()).is_err() {
+            return out;
+        }
+        for &d in l.iter() {
+            if let Some(g) = d.enter_probe() {
+                out.push(g);
+            }
+        }
+        out
     }
 
     /// Linux bus_find_device_by_name

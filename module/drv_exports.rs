@@ -133,18 +133,6 @@ unsafe fn owner_upgrade(owner: *const HkModWeak) -> Option<Arc<Module>> {
     unsafe { &*owner.cast::<Weak<Module>>() }.upgrade()
 }
 
-/// Clone an optional `*const HkModWeak` into `Option<Weak<Module>>`.
-///
-/// # Safety
-/// `owner` must be null or a valid pointer returned by `hk_this_module_weak`.
-unsafe fn owner_clone_weak(owner: *const HkModWeak) -> Option<Weak<Module>> {
-    if owner.is_null() {
-        return None;
-    }
-    // SAFETY: caller contract.
-    Some(unsafe { &*owner.cast::<Weak<Module>>() }.clone())
-}
-
 /// Owned raw context pointer with optional drop callback.
 struct DropCtx {
     ptr: *mut c_void,
@@ -152,6 +140,10 @@ struct DropCtx {
 }
 
 impl DropCtx {
+    #[inline]
+    fn disarm(&mut self) {
+        self.drop_fn = None;
+    }
     #[inline]
     fn as_ptr(&self) -> *mut c_void {
         self.ptr
@@ -1139,13 +1131,18 @@ pub unsafe extern "C" fn hk_bus_register(
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    // SAFETY: caller contract.
     let Ok(n) = (unsafe { str_from_raw(name, name_len) }) else {
         return core::ptr::null_mut();
     };
-    // SAFETY: caller contract.
-    let ops_val = unsafe { *ops };
     let has_uevent = ops_val.uevent.is_some();
     let has_drv_attrs = ops_val.drv_attrs.is_some();
+    ctx_guard.disarm();
     let Ok(st) = try_box(ModBusState { ops: ops_val }) else {
         return core::ptr::null_mut();
     };
@@ -1295,10 +1292,6 @@ pub unsafe extern "C" fn hk_class_register(
     name_len: usize,
     ops: *const HkClassOps,
 ) -> *mut HkClass {
-    // SAFETY: caller contract.
-    let Ok(n) = (unsafe { str_from_raw(name, name_len) }) else {
-        return core::ptr::null_mut();
-    };
     let ops_val = if ops.is_null() {
         HkClassOps {
             ctx: core::ptr::null_mut(),
@@ -1312,9 +1305,18 @@ pub unsafe extern "C" fn hk_class_register(
         // SAFETY: caller contract.
         unsafe { *ops }
     };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    // SAFETY: caller contract.
+    let Ok(n) = (unsafe { str_from_raw(name, name_len) }) else {
+        return core::ptr::null_mut();
+    };
     let has_devnode = ops_val.devnode.is_some();
     let has_uevent = ops_val.uevent.is_some();
     let is_block = ops_val.is_block;
+    ctx_guard.disarm();
     let Ok(st) = try_box(ModClassState { ops: ops_val }) else {
         return core::ptr::null_mut();
     };
@@ -1472,7 +1474,16 @@ pub unsafe extern "C" fn hk_driver_register(
     mod_name_len: usize,
     ops: *const HkDriverOps,
 ) -> *mut HkDriver {
-    if bus.is_null() || ops.is_null() {
+    if ops.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    if bus.is_null() {
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
@@ -1488,8 +1499,7 @@ pub unsafe extern "C" fn hk_driver_register(
             Err(_) => return core::ptr::null_mut(),
         }
     };
-    // SAFETY: caller contract.
-    let ops_val = unsafe { *ops };
+    ctx_guard.disarm();
     let Ok(st) = try_box(ModDriverState {
         ops: ops_val,
         pci_ids: None,
@@ -1627,6 +1637,14 @@ pub unsafe extern "C" fn hk_device_create(
     }
     // SAFETY: caller contract.
     let a = unsafe { *args };
+    let mut data_guard = DropCtx {
+        ptr: a.data,
+        drop_fn: a.drop_data,
+    };
+    let mut devnode_guard = DropCtx {
+        ptr: a.devnode_ctx,
+        drop_fn: a.drop_devnode_ctx,
+    };
     // SAFETY: caller contract.
     let name = match unsafe { str_from_raw(a.name, a.name_len) } {
         Ok(s) => String::from(s),
@@ -1648,24 +1666,23 @@ pub unsafe extern "C" fn hk_device_create(
         }
     };
     let data = if a.data.is_null() && a.drop_data.is_none() {
+        data_guard.disarm();
         None
     } else {
+        data_guard.disarm();
         match try_arc(ModDevData(DropCtx {
             ptr: a.data,
             drop_fn: a.drop_data,
         })) {
             Ok(d) => Some(d as Arc<dyn Any + Send + Sync>),
             Err(e) => {
-                if let Some(f) = a.drop_data {
-                    // SAFETY: allocation failed; drop caller's owned `data`.
-                    unsafe { f(a.data) };
-                }
                 set_err(err_out, e);
                 return core::ptr::null_mut();
             }
         }
     };
     let devnode_dyn = if let Some(f) = a.devnode {
+        devnode_guard.disarm();
         let ctx_owned = DropCtx {
             ptr: a.devnode_ctx,
             drop_fn: a.drop_devnode_ctx,
@@ -2040,15 +2057,23 @@ pub unsafe extern "C" fn hk_dev_create_file(
     mode: u16,
     ops: *const HkAttrOps,
 ) -> i32 {
-    if dev.is_null() || name.is_null() || name_len == 0 || ops.is_null() {
+    if ops.is_null() {
+        return KernelError::InvalidArgument.to_errno_neg();
+    }
+    // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    if dev.is_null() || name.is_null() || name_len == 0 {
         return KernelError::InvalidArgument.to_errno_neg();
     }
     // SAFETY: caller contract.
     let d = unsafe { &*dev.cast::<Device>() };
     // SAFETY: caller contract.
     let n = unsafe { core::slice::from_raw_parts(name, name_len) };
-    // SAFETY: caller contract.
-    let ops_val = unsafe { *ops };
+    ctx_guard.disarm();
     let attr = match try_arc(ModAttr { ops: ops_val }) {
         Ok(a) => a,
         Err(e) => return e.to_errno_neg(),
@@ -2072,15 +2097,23 @@ pub unsafe extern "C" fn hk_dev_create_bin(
     mode: u16,
     ops: *const HkBinAttrOps,
 ) -> i32 {
-    if dev.is_null() || name.is_null() || name_len == 0 || ops.is_null() {
+    if ops.is_null() {
+        return KernelError::InvalidArgument.to_errno_neg();
+    }
+    // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    if dev.is_null() || name.is_null() || name_len == 0 {
         return KernelError::InvalidArgument.to_errno_neg();
     }
     // SAFETY: caller contract.
     let d = unsafe { &*dev.cast::<Device>() };
     // SAFETY: caller contract.
     let n = unsafe { core::slice::from_raw_parts(name, name_len) };
-    // SAFETY: caller contract.
-    let ops_val = unsafe { *ops };
+    ctx_guard.disarm();
     let attr = match try_arc(ModBinAttr { ops: ops_val }) {
         Ok(a) => a,
         Err(e) => return e.to_errno_neg(),
@@ -2196,15 +2229,23 @@ pub unsafe extern "C" fn hk_knode_create_file(
     mode: u16,
     ops: *const HkAttrOps,
 ) -> i32 {
-    if dir.is_null() || name.is_null() || name_len == 0 || ops.is_null() {
+    if ops.is_null() {
+        return KernelError::InvalidArgument.to_errno_neg();
+    }
+    // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    if dir.is_null() || name.is_null() || name_len == 0 {
         return KernelError::InvalidArgument.to_errno_neg();
     }
     // SAFETY: `dir` was passed from `&Arc<KNode>` via `Arc::as_ptr`.
     let k = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(dir.cast::<KNode>()) });
     // SAFETY: caller contract.
     let n = unsafe { core::slice::from_raw_parts(name, name_len) };
-    // SAFETY: caller contract.
-    let ops_val = unsafe { *ops };
+    ctx_guard.disarm();
     let attr = match try_arc(ModAttr { ops: ops_val }) {
         Ok(a) => a,
         Err(e) => return e.to_errno_neg(),
@@ -2258,7 +2299,16 @@ pub unsafe extern "C" fn hk_pci_driver_register(
     id_count: usize,
     ops: *const HkDriverOps,
 ) -> *mut HkDriver {
-    if ops.is_null() || (id_count > 0 && ids.is_null()) {
+    if ops.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    if id_count > 0 && ids.is_null() {
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
@@ -2302,8 +2352,7 @@ pub unsafe extern "C" fn hk_pci_driver_register(
     let pci_ids_static: &'static PciIds = Box::leak(pci_ids_box);
     let pci_ids_ptr = core::ptr::from_ref(pci_ids_static).cast_mut();
 
-    // SAFETY: caller contract.
-    let ops_val = unsafe { *ops };
+    ctx_guard.disarm();
     let Ok(st) = try_box(ModDriverState {
         ops: ops_val,
         pci_ids: Some((pci_ids_ptr, slice_ptr)),
@@ -2350,10 +2399,13 @@ pub unsafe extern "C" fn hk_pci_driver_unregister(drv: *mut HkDriver) {
     }
     // SAFETY: caller contract.
     let d = unsafe { &*drv.cast::<Driver>() };
-    purge_dynids(d.name);
+    let drv_name = String::from(d.name);
     let st_raw = d.priv_ctx as *mut ModDriverState;
-    // SAFETY: drains probes, unbinds all devices, frees `Driver`.
+    // SAFETY: drains probes and active sysfs `new_id` writers, unbinds all devices, frees `Driver`.
     unsafe { Driver::unregister_dynamic(d) };
+    // Purge `dynids` AFTER `unregister_dynamic` has drained `/sys/bus/pci/drivers/<name>/new_id`
+    // so no concurrent writer can re-insert a dangling `drv: &'static str`.
+    purge_dynids(&drv_name);
     if !st_raw.is_null() {
         // SAFETY: `st_raw` is unreachable after `unregister_dynamic`.
         let st = unsafe { Box::from_raw(st_raw) };
@@ -2602,6 +2654,10 @@ pub unsafe extern "C" fn hk_pci_request_irq(
     drop_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
     err_out: *mut i32,
 ) -> *mut HkIrqHandle {
+    let mut ctx_guard = DropCtx {
+        ptr: ctx,
+        drop_fn: drop_ctx,
+    };
     if dev.is_null() {
         set_err(err_out, KernelError::InvalidArgument);
         return core::ptr::null_mut();
@@ -2611,6 +2667,7 @@ pub unsafe extern "C" fn hk_pci_request_irq(
         set_err(err_out, KernelError::NoDevice);
         return core::ptr::null_mut();
     };
+    ctx_guard.disarm();
     let h = match try_arc(ModIrqHandler {
         func: handler,
         ctx: DropCtx {
@@ -2832,8 +2889,10 @@ export_symbol!(hk_free_irq);
 
 struct ModCharDev {
     name: String,
-    owner: Option<Weak<Module>>,
     ops: HkCharDevOps,
+    /// Placed last so `ops.drop_ctx` runs before `Arc<Module>` drops (keeping `.ko` mapped
+    /// even if a concurrent `open()` holds the last `Arc<ModCharDev>` past `delete_module`).
+    owner: Option<Arc<Module>>,
 }
 
 // SAFETY: module warrants character device context is Send + Sync.
@@ -3077,7 +3136,7 @@ impl CharDevice for ModCharDev {
     }
 
     fn owner(&self) -> Option<Arc<Module>> {
-        self.owner.as_ref().and_then(Weak::upgrade)
+        self.owner.clone()
     }
 
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
@@ -3107,24 +3166,35 @@ pub unsafe extern "C" fn hk_register_chardev(
         return KernelError::InvalidArgument.to_errno_neg();
     }
     // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    // SAFETY: caller contract.
     let n = match unsafe { str_from_raw(name, name_len) } {
         Ok(s) => String::from(s),
         Err(e) => return e.to_errno_neg(),
     };
     // SAFETY: caller contract.
-    let owner_weak = unsafe { owner_clone_weak(owner) };
-    // SAFETY: caller contract.
-    let ops_val = unsafe { *ops };
+    let owner_arc = unsafe { owner_upgrade(owner) };
+    ctx_guard.disarm();
     let cdev = match try_arc(ModCharDev {
         name: n,
-        owner: owner_weak,
         ops: ops_val,
+        owner: owner_arc,
     }) {
         Ok(a) => a,
         Err(e) => return e.to_errno_neg(),
     };
     let devt = DevId::new(major, minor);
-    MOD_CHARDEVS.write().insert(devt, cdev.clone());
+    {
+        let mut map = MOD_CHARDEVS.write();
+        if map.contains_key(&devt) {
+            return KernelError::AlreadyExists.to_errno_neg();
+        }
+        map.insert(devt, cdev.clone());
+    }
     if let Err(e) = chardev::register_chardev(devt, cdev) {
         MOD_CHARDEVS.write().remove(&devt);
         return e.to_errno_neg();
@@ -3487,7 +3557,17 @@ pub unsafe extern "C" fn hk_disk_add(
     ops: *const HkDiskOps,
     err_out: *mut i32,
 ) -> *mut HkDiskHandle {
-    if limits.is_null() || ops.is_null() {
+    if ops.is_null() {
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    if limits.is_null() {
         set_err(err_out, KernelError::InvalidArgument);
         return core::ptr::null_mut();
     }
@@ -3508,8 +3588,7 @@ pub unsafe extern "C" fn hk_disk_add(
         rotational: lim.rotational,
         ..QueueLimits::default()
     };
-    // SAFETY: caller contract.
-    let ops_val = unsafe { *ops };
+    ctx_guard.disarm();
     let drv = match try_arc(ModBlockDriver { ops: ops_val }) {
         Ok(a) => a,
         Err(e) => {
@@ -3554,9 +3633,10 @@ pub unsafe extern "C" fn hk_disk_add(
             return core::ptr::null_mut();
         }
     };
-    match try_box(ModDiskHandle { bdev }) {
+    match try_box(ModDiskHandle { bdev: bdev.clone() }) {
         Ok(h) => Box::into_raw(h).cast::<HkDiskHandle>(),
         Err(e) => {
+            del_gendisk(&bdev.disk);
             set_err(err_out, e);
             core::ptr::null_mut()
         }
@@ -3825,6 +3905,12 @@ pub unsafe extern "C" fn hk_tty_create(
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    // SAFETY: caller contract.
     let tname = match unsafe { str_from_raw(name, name_len) } {
         Ok(s) => String::from(s),
         Err(e) => {
@@ -3833,9 +3919,8 @@ pub unsafe extern "C" fn hk_tty_create(
         }
     };
     // SAFETY: caller contract.
-    let owner_weak = unsafe { owner_clone_weak(owner) };
-    // SAFETY: caller contract.
-    let ops_val = unsafe { *ops };
+    let owner_arc = unsafe { owner_upgrade(owner) };
+    ctx_guard.disarm();
     let drv = match try_arc(ModTtyDriver {
         ops: ops_val,
         serial_termios,
@@ -3847,7 +3932,7 @@ pub unsafe extern "C" fn hk_tty_create(
         }
     };
     let devt = DevId::new(major, minor);
-    let tty = match Tty::alloc_dyn(tname, devt, drv, owner_weak) {
+    let tty = match Tty::alloc_dyn(tname, devt, drv, owner_arc) {
         Ok(t) => t,
         Err(e) => {
             set_err(err_out, e);

@@ -93,6 +93,10 @@ impl TraceSystemHandle {
             lens.push(en.len());
             out.push(core::ptr::null::<HkTraceEvent>());
         }
+        let mut events = Vec::new();
+        events
+            .try_reserve_exact(event_names.len())
+            .map_err(|_| ENOMEM)?;
         // SAFETY: all slices have length `event_names.len()` and remain valid during the call.
         let raw = unsafe {
             hk_trace_register_system(
@@ -107,8 +111,6 @@ impl TraceSystemHandle {
         if raw.is_null() {
             return Err(ENOMEM);
         }
-        let mut events = Vec::new();
-        events.try_reserve_exact(out.len()).map_err(|_| ENOMEM)?;
         for p in out {
             events.push(TraceEventHandle { raw: p });
         }

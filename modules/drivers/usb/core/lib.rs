@@ -251,9 +251,10 @@ pub mod ko {
         pub rh_ports: Vec<u8>,
         pub topo: SlotTopology,
         pub devnum_alloc: Arc<UsbDevnumAlloc>,
+        // `chardev` MUST precede `_devnum_guard` so chardev unregisters before devnum is freed.
+        chardev: SpinLock<Option<CharDevRegistration>>,
         _devnum_guard: Option<UsbDevnumGuard>,
         disconnected: AtomicBool,
-        chardev: SpinLock<Option<CharDevRegistration>>,
         intfs: SleepMutex<Vec<(u8, DeviceRef)>>,
         open_files: SleepMutex<Vec<Weak<UsbDevState>>>,
     }
@@ -1126,7 +1127,14 @@ pub mod ko {
         let build = || -> ModResult<Box<UsbRootHub>> {
             let (num, name, node) = build_root_hub_node(g, hcd_arc, super_speed, ports)?;
             let root = usb_new_device(&parent, &name, node)?;
-            try_box(UsbRootHub { _busnum: num, root })
+            let root_rollback = root.clone();
+            match try_box(UsbRootHub { _busnum: num, root }) {
+                Ok(b) => Ok(b),
+                Err(e) => {
+                    usb_disconnect_device(&root_rollback);
+                    Err(e)
+                }
+            }
         };
 
         match build() {
@@ -1832,11 +1840,16 @@ pub mod ko {
     }
 
     extern "C" fn usbcore_exit() {
-        let p = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let p = GLOBALS.load(Ordering::Acquire);
         if !p.is_null() {
-            // SAFETY: `p` was created in `usbcore_init`; all dependent modules
+            // SAFETY: exclusive teardown in `mod_exit`; all dependent modules
             // (`xhci_hcd`, `usb_storage`, `ftdi_sio`) and open usbfs fds are gone.
+            // Keep `GLOBALS` published while `UsbCoreGlobals` drops its fields in
+            // declaration order (drivers -> workqueues -> bus -> support state) so
+            // teardown hooks (`usb_drv_drop_ctx`, `usbfs_remove`) see live `dynids`
+            // and `usbfs_claims`, then clear `GLOBALS`.
             unsafe { drop(Box::from_raw(p)) };
+            GLOBALS.store(core::ptr::null_mut(), Ordering::Release);
         }
         hk_mod::printkln!("usbcore: unloaded");
     }

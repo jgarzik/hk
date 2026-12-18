@@ -573,8 +573,14 @@ impl KNode {
                 .wait_event(|| n.active.load(Ordering::Acquire) == DEACTIVATED);
             // Dropped outside the lock: they may own the object
             match &n.kind {
-                Kind::Attr(a) => drop(a.ops.write().take()),
-                Kind::Bin(b) => drop(b.ops.write().take()),
+                Kind::Attr(a) => {
+                    let old = a.ops.write().take();
+                    drop(old);
+                }
+                Kind::Bin(b) => {
+                    let old = b.ops.write().take();
+                    drop(old);
+                }
                 _ => {}
             }
         }

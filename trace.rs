@@ -33,6 +33,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -180,8 +181,45 @@ pub struct TraceSystem {
     pub events: &'static [&'static TraceEvent],
 }
 
+/// Refcounted backing storage for a dynamically registered `.ko` trace system.
+/// Kept alive by any open tracefs `enable` inode until the last fd closes,
+/// preventing UAF after `unregister_dynamic_system`.
+struct DynTraceStorage {
+    sys: *mut TraceSystem,
+    name: *mut str,
+    events_slice: *mut [&'static TraceEvent],
+    events: Vec<(*mut TraceEvent, *mut str)>,
+}
+
+// SAFETY: `DynTraceStorage` solely frees heap allocations once unshared.
+unsafe impl Send for DynTraceStorage {}
+// SAFETY: same as Send.
+unsafe impl Sync for DynTraceStorage {}
+
+impl Drop for DynTraceStorage {
+    fn drop(&mut self) {
+        // SAFETY: every pointer was freshly allocated via `Box::into_raw` in
+        // `register_dynamic_system` and is unreferenced now that the last `Arc` dropped.
+        unsafe {
+            drop(Box::from_raw(self.sys));
+            drop(Box::from_raw(self.events_slice));
+            for &(ev, ename) in &self.events {
+                drop(Box::from_raw(ev));
+                drop(Box::from_raw(ename));
+            }
+            drop(Box::from_raw(self.name));
+        }
+    }
+}
+
+struct RegisteredSystem {
+    sys: &'static TraceSystem,
+    dir: Option<DentryRef>,
+    dyn_keep: Option<Arc<DynTraceStorage>>,
+}
+
 /// The registered systems and their tracefs directories (Linux event_mutex)
-static EVENT_MUTEX: Mutex<Vec<(&'static TraceSystem, Option<DentryRef>)>> = Mutex::new(Vec::new());
+static EVENT_MUTEX: Mutex<Vec<RegisteredSystem>> = Mutex::new(Vec::new());
 
 /// Turn `ev` on or off (Linux ftrace_event_enable_disable), the rings
 /// allocated first; under `EVENT_MUTEX`
@@ -256,6 +294,10 @@ fn boot_events() -> impl Iterator<Item = &'static str> {
 /// tracefs directories, then the boot parameter's events among them
 /// (Linux trace_module_add_events, early_enable_events)
 pub fn register_system(sys: &'static TraceSystem) {
+    register_system_inner(sys, None);
+}
+
+fn register_system_inner(sys: &'static TraceSystem, dyn_keep: Option<Arc<DynTraceStorage>>) {
     let mut systems = EVENT_MUTEX.lock();
     if systems.try_reserve(1).is_err() {
         return;
@@ -263,11 +305,17 @@ pub fn register_system(sys: &'static TraceSystem) {
     let dir = if let Some(events) = EVENTS_DIR.get()
         && let Ok(d) = tracefs::create_dir(sys.name.as_bytes(), Some(events))
     {
-        let f = arc_nofail(SystemEnable(sys));
+        let f = arc_nofail(SystemEnable {
+            sys,
+            _keep: dyn_keep.clone(),
+        });
         let _ = tracefs::create_file(b"enable", 0o640, Some(&d), f);
         for &ev in sys.events {
             if let Ok(e) = tracefs::create_dir(ev.name.as_bytes(), Some(&d)) {
-                let f = arc_nofail(EventEnable(ev));
+                let f = arc_nofail(EventEnable {
+                    ev,
+                    _keep: dyn_keep.clone(),
+                });
                 let _ = tracefs::create_file(b"enable", 0o640, Some(&e), f);
             }
         }
@@ -275,7 +323,7 @@ pub fn register_system(sys: &'static TraceSystem) {
     } else {
         None
     };
-    systems.push((sys, dir));
+    systems.push(RegisteredSystem { sys, dir, dyn_keep });
     for spec in boot_events() {
         let _ = set_clr(&[sys], spec, true);
     }
@@ -289,11 +337,12 @@ pub fn unregister_system(sys: &'static TraceSystem) {
     for &ev in sys.events {
         ev.enabled.store(false, Ordering::Release);
     }
-    if let Some(pos) = systems.iter().position(|(s, _)| core::ptr::eq(*s, sys)) {
-        let (_, dir) = systems.remove(pos);
-        if let Some(d) = dir {
+    if let Some(pos) = systems.iter().position(|r| core::ptr::eq(r.sys, sys)) {
+        let reg = systems.remove(pos);
+        if let Some(d) = reg.dir {
             tracefs::remove(&d);
         }
+        drop(reg.dyn_keep);
     }
 }
 
@@ -302,47 +351,96 @@ pub fn register_dynamic_system(
     name: String,
     event_names: &[&str],
 ) -> Result<&'static TraceSystem, KernelError> {
-    let name_static: &'static str = Box::leak(name.into_boxed_str());
-    let mut evs: Vec<&'static TraceEvent> = Vec::new();
-    evs.try_reserve_exact(event_names.len())
+    let mut owned_events: Vec<(Box<TraceEvent>, Box<str>)> = Vec::new();
+    owned_events
+        .try_reserve_exact(event_names.len())
         .map_err(|_| KernelError::OutOfMemory)?;
+    let mut ev_ptrs: Vec<&'static TraceEvent> = Vec::new();
+    ev_ptrs
+        .try_reserve_exact(event_names.len())
+        .map_err(|_| KernelError::OutOfMemory)?;
+    let mut raw_pairs: Vec<(*mut TraceEvent, *mut str)> = Vec::new();
+    raw_pairs
+        .try_reserve_exact(event_names.len())
+        .map_err(|_| KernelError::OutOfMemory)?;
+
+    let name_box: Box<str> = name.into_boxed_str();
+    let name_ptr: *mut str = Box::into_raw(name_box);
+    // SAFETY: `name_ptr` stays valid while owned by `DynTraceStorage`.
+    let name_static: &'static str = unsafe { &*name_ptr };
+
     for &en in event_names {
-        let ename: &'static str = Box::leak(String::from(en).into_boxed_str());
-        let ev: &'static TraceEvent = Box::leak(crate::util::kalloc::try_box(TraceEvent {
-            name: ename,
+        let en_box: Box<str> = String::from(en).into_boxed_str();
+        let en_ptr: *mut str = Box::into_raw(en_box);
+        // SAFETY: `en_ptr` stays valid while owned by `owned_events` / `DynTraceStorage`.
+        let en_static: &'static str = unsafe { &*en_ptr };
+        let ev_box = match crate::util::kalloc::try_box(TraceEvent {
+            name: en_static,
             enabled: AtomicBool::new(false),
-        })?);
-        evs.push(ev);
+        }) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: free freshly allocated `en_ptr` and `name_ptr` on OOM.
+                unsafe {
+                    drop(Box::from_raw(en_ptr));
+                    drop(Box::from_raw(name_ptr));
+                }
+                return Err(e);
+            }
+        };
+        // SAFETY: `en_box` reconstructed solely to keep RAII cleanup until commit below.
+        owned_events.push((ev_box, unsafe { Box::from_raw(en_ptr) }));
     }
-    let evs_static: &'static [&'static TraceEvent] = Box::leak(evs.into_boxed_slice());
-    let sys: &'static TraceSystem = Box::leak(crate::util::kalloc::try_box(TraceSystem {
+
+    for (ev_box, en_box) in owned_events {
+        let ev_raw = Box::into_raw(ev_box);
+        let en_raw = Box::into_raw(en_box);
+        // SAFETY: owned by `raw_pairs` -> `DynTraceStorage`.
+        ev_ptrs.push(unsafe { &*ev_raw });
+        raw_pairs.push((ev_raw, en_raw));
+    }
+
+    let evs_slice_raw: *mut [&'static TraceEvent] = Box::into_raw(ev_ptrs.into_boxed_slice());
+    // SAFETY: owned by `DynTraceStorage`.
+    let evs_static: &'static [&'static TraceEvent] = unsafe { &*evs_slice_raw };
+    let sys_raw: *mut TraceSystem = match crate::util::kalloc::try_box(TraceSystem {
         name: name_static,
         events: evs_static,
-    })?);
-    register_system(sys);
+    }) {
+        Ok(b) => Box::into_raw(b),
+        Err(e) => {
+            // SAFETY: free all allocations above on OOM.
+            unsafe {
+                drop(Box::from_raw(evs_slice_raw));
+                for &(ev, en) in &raw_pairs {
+                    drop(Box::from_raw(ev));
+                    drop(Box::from_raw(en));
+                }
+                drop(Box::from_raw(name_ptr));
+            }
+            return Err(e);
+        }
+    };
+
+    let keep = crate::util::kalloc::try_arc(DynTraceStorage {
+        sys: sys_raw,
+        name: name_ptr,
+        events_slice: evs_slice_raw,
+        events: raw_pairs,
+    })?;
+    // SAFETY: `sys_raw` stays alive as long as `keep` (stored in `EVENT_MUTEX` and tracefs inodes).
+    let sys: &'static TraceSystem = unsafe { &*sys_raw };
+    register_system_inner(sys, Some(keep));
     Ok(sys)
 }
 
-/// Unregister and free a trace system allocated by [`register_dynamic_system`].
+/// Unregister a trace system allocated by [`register_dynamic_system`].
+/// Backing storage is freed automatically once tracefs drops its last reference.
 ///
 /// # Safety
 /// Caller must ensure no emitters still hold references to `sys` or its events.
 pub unsafe fn unregister_dynamic_system(sys: &'static TraceSystem) {
     unregister_system(sys);
-    let name_ptr = core::ptr::from_ref(sys.name).cast_mut();
-    let evs_slice = core::ptr::from_ref(sys.events).cast_mut();
-    // SAFETY: `sys`, `evs_slice`, each `TraceEvent`, and their names were leaked
-    // by `register_dynamic_system` and are unreachable after `unregister_system`.
-    unsafe {
-        for &ev in sys.events {
-            let en_ptr = core::ptr::from_ref(ev.name).cast_mut();
-            drop(Box::from_raw(core::ptr::from_ref(ev).cast_mut()));
-            drop(Box::from_raw(en_ptr));
-        }
-        drop(Box::from_raw(evs_slice));
-        drop(Box::from_raw(core::ptr::from_ref(sys).cast_mut()));
-        drop(Box::from_raw(name_ptr));
-    }
 }
 
 /// An enable file's write: 0 or 1, else EINVAL (Linux
@@ -377,12 +475,15 @@ fn enable_char<'a>(events: impl Iterator<Item = &'a TraceEvent>) -> u8 {
 }
 
 /// events/<system>/<event>/enable (Linux event_enable_fops)
-struct EventEnable(&'static TraceEvent);
+struct EventEnable {
+    ev: &'static TraceEvent,
+    _keep: Option<Arc<DynTraceStorage>>,
+}
 
 impl TraceFops for EventEnable {
     /// Linux event_enable_read
     fn read(&self, to: &mut IovDest<'_>, pos: &mut u64) -> Result<usize, KernelError> {
-        let s: &[u8] = if self.0.enabled() { b"1\n" } else { b"0\n" };
+        let s: &[u8] = if self.ev.enabled() { b"1\n" } else { b"0\n" };
         libfs::simple_read_from_buffer(to, pos, s)
     }
 
@@ -390,19 +491,22 @@ impl TraceFops for EventEnable {
     fn write(&self, from: &mut IovSource<'_>, pos: &mut u64) -> Result<usize, KernelError> {
         let (on, n) = enable_write(from)?;
         let _g = EVENT_MUTEX.lock();
-        enable_event(self.0, on)?;
+        enable_event(self.ev, on)?;
         *pos += n as u64;
         Ok(n)
     }
 }
 
 /// events/<system>/enable (Linux system_enable_fops)
-struct SystemEnable(&'static TraceSystem);
+struct SystemEnable {
+    sys: &'static TraceSystem,
+    _keep: Option<Arc<DynTraceStorage>>,
+}
 
 impl TraceFops for SystemEnable {
     /// Linux system_enable_read
     fn read(&self, to: &mut IovDest<'_>, pos: &mut u64) -> Result<usize, KernelError> {
-        let s = [enable_char(self.0.events.iter().copied()), b'\n'];
+        let s = [enable_char(self.sys.events.iter().copied()), b'\n'];
         libfs::simple_read_from_buffer(to, pos, &s)
     }
 
@@ -410,7 +514,7 @@ impl TraceFops for SystemEnable {
     fn write(&self, from: &mut IovSource<'_>, pos: &mut u64) -> Result<usize, KernelError> {
         let (on, n) = enable_write(from)?;
         let _g = EVENT_MUTEX.lock();
-        for &ev in self.0.events {
+        for &ev in self.sys.events {
             enable_event(ev, on)?;
         }
         *pos += n as u64;
@@ -425,7 +529,7 @@ struct AllEnable;
 impl TraceFops for AllEnable {
     fn read(&self, to: &mut IovDest<'_>, pos: &mut u64) -> Result<usize, KernelError> {
         let systems = EVENT_MUTEX.lock();
-        let c = enable_char(systems.iter().flat_map(|(s, _)| s.events.iter().copied()));
+        let c = enable_char(systems.iter().flat_map(|r| r.sys.events.iter().copied()));
         drop(systems);
         libfs::simple_read_from_buffer(to, pos, &[c, b'\n'])
     }
@@ -433,7 +537,7 @@ impl TraceFops for AllEnable {
     fn write(&self, from: &mut IovSource<'_>, pos: &mut u64) -> Result<usize, KernelError> {
         let (on, n) = enable_write(from)?;
         let systems = EVENT_MUTEX.lock();
-        for ev in systems.iter().flat_map(|(s, _)| s.events.iter()) {
+        for ev in systems.iter().flat_map(|r| r.sys.events.iter()) {
             enable_event(ev, on)?;
         }
         *pos += n as u64;
