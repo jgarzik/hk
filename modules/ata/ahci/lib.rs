@@ -106,6 +106,7 @@ mod ko {
         }
     }
 
+    #[inline(never)]
     fn wire_irq(pci_dev: &PciDev, ctrl: *const HkAhciCtrl) -> ModResult<AhciIrq> {
         let ptr = IrqCtrlPtr(ctrl);
         if let Ok(vecs) = pci_dev.enable_msix(&[0])
@@ -126,6 +127,7 @@ mod ko {
         Ok(AhciIrq::Intx { _reg: reg })
     }
 
+    #[inline(never)]
     fn ahci_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundAhci>> {
         // SAFETY: `dev` is a live PCI `HkDevice` for the duration of `probe`.
         let pci_dev = unsafe { PciDev::from_raw(dev) };

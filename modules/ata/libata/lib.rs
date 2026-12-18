@@ -119,6 +119,7 @@ mod ko {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::ffi::c_void;
+    use core::sync::atomic::{AtomicI32, Ordering};
 
     use hk_ata_abi::fis::{AtaDevClass, AtaProtocol, AtaTaskfile, cmd as ata_cmd};
     use hk_ata_abi::identify::{ATA_SECT_SIZE, AtaIdentify, bytes_to_words};
@@ -129,6 +130,7 @@ mod ko {
     use hk_mod::drv_abi::HkDevice;
     use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult, check};
     use hk_mod::sync::{SleepMutex, with_memalloc_noio};
+    use hk_mod::work::Work;
     use hk_mod::{try_arc, try_box};
     use hk_scsi_abi::{
         HkScsiCmd, HkScsiCompletion, HkScsiHost, HkScsiHostOps, SCSI_DIR_NONE, hk_scsi_host_add,
@@ -138,12 +140,16 @@ mod ko {
 
     use crate::{build_atapi_packet_tf, translate_ata_result};
 
+    struct AtaDevInfo {
+        identify: AtaIdentify,
+        raw_id: [u16; 256],
+    }
+
     struct AtaPortState {
         present: bool,
         gone: bool,
         class: AtaDevClass,
-        identify: AtaIdentify,
-        raw_id: [u16; 256],
+        info: Option<Box<AtaDevInfo>>,
     }
 
     struct AtaPort {
@@ -184,11 +190,8 @@ mod ko {
     // SAFETY: same as Send.
     unsafe impl Sync for AtaHostHandle {}
 
-    fn exec_identify(
-        ops: &HkAtaHostOps,
-        port_no: u8,
-        ata_op: u8,
-    ) -> ModResult<([u16; 256], AtaIdentify)> {
+    #[inline(never)]
+    fn exec_identify(ops: &HkAtaHostOps, port_no: u8, ata_op: u8) -> ModResult<Box<AtaDevInfo>> {
         let mut buf = try_box([0u8; 512])?;
         let tf = AtaTaskfile::new_cmd(ata_op, AtaProtocol::PioIn);
         let cmd = HkAtaCmd {
@@ -205,18 +208,18 @@ mod ko {
         if rc != 0 || res.err_flags != ata_err_flags::OK {
             return Err(if rc != 0 { rc } else { hk_mod::err::EIO });
         }
-        let words = bytes_to_words(&buf);
-        let id = AtaIdentify::parse(&words);
-        Ok((words, id))
+        let raw_id = bytes_to_words(&buf);
+        let identify = AtaIdentify::parse(&raw_id);
+        try_box(AtaDevInfo { identify, raw_id })
     }
 
+    #[inline(never)]
     fn probe_single_port(ops: &HkAtaHostOps, port_no: u8) -> AtaPortState {
         let empty = AtaPortState {
             present: false,
             gone: false,
             class: AtaDevClass::None,
-            identify: AtaIdentify::default(),
-            raw_id: [0; 256],
+            info: None,
         };
         if port_no >= 32 || (ops.port_mask & (1u32 << port_no)) == 0 {
             return empty;
@@ -236,11 +239,12 @@ mod ko {
 
         match class {
             AtaDevClass::Ata => {
-                if let Ok((raw_id, id)) = exec_identify(ops, port_no, ata_cmd::IDENTIFY)
-                    && !id.is_atapi
-                    && id.has_lba
-                    && id.n_sectors > 0
+                if let Ok(info) = exec_identify(ops, port_no, ata_cmd::IDENTIFY)
+                    && !info.identify.is_atapi
+                    && info.identify.has_lba
+                    && info.identify.n_sectors > 0
                 {
+                    let id = &info.identify;
                     let mb = id
                         .n_sectors
                         .saturating_mul(u64::from(id.logical_sector_size))
@@ -258,44 +262,41 @@ mod ko {
                         present: true,
                         gone: false,
                         class: AtaDevClass::Ata,
-                        identify: id,
-                        raw_id,
+                        info: Some(info),
                     };
                 }
                 // Some devices respond to IDENTIFY PACKET DEVICE when IDENTIFY fails.
-                if let Ok((raw_id, id)) = exec_identify(ops, port_no, ata_cmd::IDENTIFY_PACKET)
-                    && id.is_atapi
+                if let Ok(info) = exec_identify(ops, port_no, ata_cmd::IDENTIFY_PACKET)
+                    && info.identify.is_atapi
                 {
                     hk_mod::printkln!(
                         "ata{}: SATA link up (Gen{}), ATAPI device: {}",
                         port_no,
                         probe.sata_spd,
-                        id.model_str(),
+                        info.identify.model_str(),
                     );
                     return AtaPortState {
                         present: true,
                         gone: false,
                         class: AtaDevClass::Atapi,
-                        identify: id,
-                        raw_id,
+                        info: Some(info),
                     };
                 }
                 empty
             }
             AtaDevClass::Atapi => {
-                if let Ok((raw_id, id)) = exec_identify(ops, port_no, ata_cmd::IDENTIFY_PACKET) {
+                if let Ok(info) = exec_identify(ops, port_no, ata_cmd::IDENTIFY_PACKET) {
                     hk_mod::printkln!(
                         "ata{}: SATA link up (Gen{}), ATAPI device: {}",
                         port_no,
                         probe.sata_spd,
-                        id.model_str(),
+                        info.identify.model_str(),
                     );
                     return AtaPortState {
                         present: true,
                         gone: false,
                         class: AtaDevClass::Atapi,
-                        identify: id,
-                        raw_id,
+                        info: Some(info),
                     };
                 }
                 empty
@@ -336,6 +337,7 @@ mod ko {
         ))
     }
 
+    #[inline(never)]
     fn execute_port_scsi(
         inner: &AtaHostInner,
         target: u8,
@@ -361,6 +363,13 @@ mod ko {
             return execute_atapi(&inner.ops, port.port_no, cmd);
         }
 
+        let Some(ref info) = st.info else {
+            return Ok(HkScsiCompletion {
+                host_status: host_status::DID_NO_CONNECT,
+                ..HkScsiCompletion::default()
+            });
+        };
+
         let cdb_len = usize::from(cmd.cdb_len).min(16);
         let cdb = &cmd.cdb[..cdb_len];
         let data_slice: &mut [u8] =
@@ -371,7 +380,7 @@ mod ko {
                 &mut []
             };
 
-        match sat_translate(&st.identify, &st.raw_id, cdb, cmd.direction, data_slice) {
+        match sat_translate(&info.identify, &info.raw_id, cdb, cmd.direction, data_slice) {
             SatTranslation::Simulated { transferred } => Ok(HkScsiCompletion {
                 transferred,
                 sam_status: sam_status::GOOD,
@@ -480,6 +489,40 @@ mod ko {
         }
     }
 
+    /// Wrapper to transfer `*mut HkScsiHost` into a `SYSTEM_WQ` scan closure.
+    #[derive(Clone, Copy)]
+    struct ScanHostPtr(*mut HkScsiHost);
+
+    impl ScanHostPtr {
+        #[inline]
+        fn as_ptr(self) -> *mut HkScsiHost {
+            self.0
+        }
+    }
+
+    // SAFETY: `shost` remains live until after `work.flush()` returns synchronously.
+    unsafe impl Send for ScanHostPtr {}
+
+    /// Run `hk_scsi_host_scan` on `SYSTEM_WQ` and wait synchronously (`work.flush()`),
+    /// matching `modules/usb/core/hub.rs` so deep `modprobe -> pci_probe -> add_disk ->
+    /// partition_scan -> AHCI I/O` call chains stay well within the 16 KiB kernel stack
+    /// (including under `LOCKDEP=1` on arm64).
+    #[inline(never)]
+    fn scan_host_on_wq(shost: *mut HkScsiHost) -> ModResult<()> {
+        let rc_out = try_arc(AtomicI32::new(0))?;
+        let rc_w = rc_out.clone();
+        let ptr = ScanHostPtr(shost);
+        let work = Work::try_new(move || {
+            // SAFETY: `ptr` remains live until `work.flush()` finishes below.
+            let rc = unsafe { hk_scsi_host_scan(ptr.as_ptr()) };
+            rc_w.store(rc, Ordering::Release);
+        })?;
+        work.queue_system();
+        work.flush();
+        check(rc_out.load(Ordering::Acquire))
+    }
+
+    #[inline(never)]
     fn register_host_inner(
         name: &[u8],
         parent: *const HkDevice,
@@ -553,15 +596,13 @@ mod ko {
             return check(add_rc).map(|()| unreachable!());
         }
 
-        // SAFETY: `shost` is live.
-        let scan_rc = unsafe { hk_scsi_host_scan(shost) };
-        if scan_rc != 0 {
+        if let Err(e) = scan_host_on_wq(shost) {
             // SAFETY: tear down and release `shost`.
             unsafe {
                 hk_scsi_host_remove(shost);
                 hk_scsi_host_put(shost);
             }
-            return check(scan_rc).map(|()| unreachable!());
+            return Err(e);
         }
 
         match try_box(AtaHostHandle { inner, shost }) {

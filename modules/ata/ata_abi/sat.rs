@@ -205,6 +205,7 @@ fn sat_report_luns(cdb: &[u8], data: &mut [u8]) -> SatTranslation {
     SatTranslation::Simulated { transferred }
 }
 
+#[inline(never)]
 fn sat_inquiry(
     id: &AtaIdentify,
     raw_id: &[u16; 256],
@@ -297,25 +298,35 @@ fn sat_inquiry(
             let transferred = copy_response(&rbuf[..pos], data, alloc_len);
             SatTranslation::Simulated { transferred }
         }
-        // ATA Information VPD page (572 bytes per SAT-2 12.4.2)
+        // ATA Information VPD page (572 bytes per SAT-2 12.4.2) — written
+        // directly into `data` to avoid a 572-byte stack buffer on kernel stacks.
         0x89 => {
-            let mut rbuf = [0u8; 572];
-            rbuf[0] = device_type::DISK;
-            rbuf[1] = 0x89;
-            rbuf[2..4].copy_from_slice(&(568u16).to_be_bytes());
-            rbuf[8..16].copy_from_slice(b"hk      ");
-            rbuf[16..32].copy_from_slice(b"libata          ");
-            rbuf[32..36].copy_from_slice(b"0.3 ");
-            // Command code = IDENTIFY DEVICE (0xEC)
-            rbuf[56] = ata_cmd::IDENTIFY;
-            // Raw 512-byte IDENTIFY data (little-endian words)
-            for (i, &w) in raw_id.iter().enumerate() {
-                let le = w.to_le_bytes();
-                rbuf[60 + i * 2] = le[0];
-                rbuf[60 + i * 2 + 1] = le[1];
+            let n = 572usize.min(data.len()).min(alloc_len);
+            data[..n].fill(0);
+            let mut hdr = [0u8; 60];
+            hdr[0] = device_type::DISK;
+            hdr[1] = 0x89;
+            hdr[2..4].copy_from_slice(&(568u16).to_be_bytes());
+            hdr[8..16].copy_from_slice(b"hk      ");
+            hdr[16..32].copy_from_slice(b"libata          ");
+            hdr[32..36].copy_from_slice(b"0.3 ");
+            hdr[56] = ata_cmd::IDENTIFY;
+            let hcopy = n.min(hdr.len());
+            data[..hcopy].copy_from_slice(&hdr[..hcopy]);
+            if n > 60 {
+                for (i, &w) in raw_id.iter().enumerate() {
+                    let off = 60 + i * 2;
+                    if off >= n {
+                        break;
+                    }
+                    let le = w.to_le_bytes();
+                    data[off] = le[0];
+                    if off + 1 < n {
+                        data[off + 1] = le[1];
+                    }
+                }
             }
-            let transferred = copy_response(&rbuf, data, alloc_len);
-            SatTranslation::Simulated { transferred }
+            SatTranslation::Simulated { transferred: n }
         }
         // Block Limits VPD page
         0xB0 => {
@@ -375,6 +386,7 @@ fn sat_service_action_in_16(id: &AtaIdentify, cdb: &[u8], data: &mut [u8]) -> Sa
     SatTranslation::Simulated { transferred }
 }
 
+#[inline(never)]
 fn sat_mode_sense(id: &AtaIdentify, cdb: &[u8], data: &mut [u8], six_byte: bool) -> SatTranslation {
     let min_len = if six_byte { 6 } else { 10 };
     if cdb.len() < min_len {
@@ -496,6 +508,7 @@ fn sat_start_stop(cdb: &[u8]) -> SatTranslation {
     }
 }
 
+#[inline(never)]
 fn sat_rw(id: &AtaIdentify, cdb: &[u8], write: bool, buf_len: usize) -> SatTranslation {
     let (lba, n_blocks, fua) = match cdb[0] {
         sat_opcode::READ_6 | sat_opcode::WRITE_6 => {
@@ -687,6 +700,7 @@ fn sat_verify(id: &AtaIdentify, cdb: &[u8]) -> SatTranslation {
 }
 
 /// Translate SAT-2 `ATA PASS-THROUGH (12)` (`0xA1`) and `ATA PASS-THROUGH (16)` (`0x85`).
+#[inline(never)]
 fn sat_ata_passthru(id: &AtaIdentify, cdb: &[u8], data_dir: u8, buf_len: usize) -> SatTranslation {
     let is_16 = cdb[0] == sat_opcode::ATA_PASS_THROUGH_16;
     let min_len = if is_16 { 16 } else { 12 };

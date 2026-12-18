@@ -77,7 +77,7 @@ mod ko {
     use hk_mod::drv_abi::HkDevice;
     use hk_mod::err::{EBUSY, EINVAL, EIO, ENODEV, ENOMEM, ModResult};
     use hk_mod::sync::{IrqSpinlock, WaitQueue, mdelay, poll_timeout};
-    use hk_mod::{try_arc, try_vec};
+    use hk_mod::try_arc;
 
     use crate::{ahci_dma_mask, classify_port_irq_error, prdt_even_len};
 
@@ -421,7 +421,38 @@ mod ko {
         start_engine(&port.io);
     }
 
+    /// RAII checkout of `AhciPort::bounce_pages` so growing/using the coherent DMA
+    /// scatter-gather pool never allocates or copies while holding a spinlock.
+    struct BouncePoolGuard<'a> {
+        port: &'a AhciPort,
+        pages: Vec<DmaBox>,
+    }
+
+    impl<'a> BouncePoolGuard<'a> {
+        fn checkout(port: &'a AhciPort) -> Self {
+            let pages = core::mem::take(&mut *port.bounce_pages.lock());
+            Self { port, pages }
+        }
+    }
+
+    impl Drop for BouncePoolGuard<'_> {
+        fn drop(&mut self) {
+            let mut returned = core::mem::take(&mut self.pages);
+            let mut slot = self.port.bounce_pages.lock();
+            if slot.is_empty() {
+                *slot = returned;
+                return;
+            }
+            if returned.len() > slot.len() {
+                core::mem::swap(&mut *slot, &mut returned);
+            }
+            drop(slot);
+            drop(returned);
+        }
+    }
+
     /// COMRESET + link detection + device classification (`HkAtaHostOps::port_reset`).
+    #[inline(never)]
     fn port_hardreset(ctrl: &AhciController, port_no: u8) -> ModResult<HkAtaPortProbe> {
         let Some(Some(port)) = ctrl.ports.get(usize::from(port_no)) else {
             return Ok(HkAtaPortProbe::default());
@@ -513,6 +544,7 @@ mod ko {
 
     /// Execute one synchronous command on `port_no` using slot 0 and PRDT
     /// scatter-gather coherent DMA buffers.
+    #[inline(never)]
     fn port_exec_cmd(
         ctrl: &AhciController,
         port_no: u8,
@@ -539,28 +571,16 @@ mod ko {
             return Err(EINVAL);
         }
 
-        // Ensure reusable coherent DMA scatter-gather pages exist for this transfer.
-        // Allocate outside `bounce_pages` spinlock so `DmaBox::alloc` never runs under spin.
-        let have = port.bounce_pages.lock().len();
-        if have < n_pages {
-            let mut extra = Vec::new();
-            extra
-                .try_reserve_exact(n_pages - have)
+        // Check out reusable coherent DMA scatter-gather pages so reserving and
+        // allocating extra `DmaBox` frames never happens under a spinlock.
+        let mut pool = BouncePoolGuard::checkout(port);
+        if pool.pages.len() < n_pages {
+            pool.pages
+                .try_reserve(n_pages - pool.pages.len())
                 .map_err(|_| ENOMEM)?;
-            for _ in have..n_pages {
+            while pool.pages.len() < n_pages {
                 let page = DmaBox::alloc(ctrl.dma_mask, FRAME_SIZE, false).ok_or(ENOMEM)?;
-                extra.push(page);
-            }
-            let mut pages = port.bounce_pages.lock();
-            pages.extend(extra);
-        }
-
-        // Extract `(cpu_addr, dma_addr)` pairs without holding the spinlock during copies.
-        let mut segs: Vec<(*mut u8, u64)> = try_vec(n_pages, (core::ptr::null_mut(), 0u64))?;
-        {
-            let pages = port.bounce_pages.lock();
-            for (slot, page) in segs.iter_mut().zip(pages.iter()) {
-                *slot = (page.cpu_addr(), page.dma_addr().as_u64());
+                pool.pages.push(page);
             }
         }
 
@@ -569,7 +589,8 @@ mod ko {
             // SAFETY: caller (`libata`) warrants `cmd.data[..data_len]` is readable.
             let src = unsafe { core::slice::from_raw_parts(cmd.data.cast_const(), data_len) };
             let mut off = 0usize;
-            for &(cpu, _) in &segs {
+            for page in pool.pages.iter().take(n_pages) {
+                let cpu = page.cpu_addr();
                 let take = (data_len - off).min(FRAME_SIZE);
                 // SAFETY: `cpu` is a live `FRAME_SIZE` coherent DMA page.
                 unsafe { dma_write_bytes(cpu, &src[off..off + take]) };
@@ -598,10 +619,11 @@ mod ko {
         }
 
         let mut rem = dma_len;
-        for (i, &(_, dma_addr)) in segs.iter().enumerate() {
+        for (i, page) in pool.pages.iter().take(n_pages).enumerate() {
             let seg_len = rem.min(FRAME_SIZE);
             let is_last = i + 1 == n_pages;
-            let prd = AhciPrdtEntry::new(dma_addr, seg_len, is_last).ok_or(EINVAL)?;
+            let prd =
+                AhciPrdtEntry::new(page.dma_addr().as_u64(), seg_len, is_last).ok_or(EINVAL)?;
             port.write_prdt_entry(i, prd);
             rem -= seg_len;
         }
@@ -696,7 +718,8 @@ mod ko {
             // SAFETY: caller (`libata`) warrants `cmd.data[..data_len]` is writable.
             let dst = unsafe { core::slice::from_raw_parts_mut(cmd.data, data_len) };
             let mut off = 0usize;
-            for &(cpu, _) in &segs {
+            for page in pool.pages.iter().take(n_pages) {
+                let cpu = page.cpu_addr();
                 let take = (data_len - off).min(FRAME_SIZE);
                 // SAFETY: `cpu` is a live `FRAME_SIZE` coherent DMA page.
                 unsafe { dma_read_bytes(cpu.cast_const(), &mut dst[off..off + take]) };
@@ -776,6 +799,7 @@ mod ko {
     // Exported C-ABI (`hk_ahci_*`)
     // ========================================================================
 
+    #[inline(never)]
     fn init_controller_inner(
         parent: *const HkDevice,
         mmio_phys: u64,
