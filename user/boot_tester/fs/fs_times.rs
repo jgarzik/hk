@@ -17,11 +17,11 @@
 
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    AT_FDCWD, LinuxStatFs, MAP_PRIVATE, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
-    PROT_READ, Stat, Timespec, sys_close, sys_ftruncate, sys_getdents64, sys_link, sys_lstat,
-    sys_mkdir, sys_mknod, sys_mmap, sys_mount, sys_munmap, sys_nanosleep, sys_open, sys_read,
-    sys_readlink, sys_rename, sys_rmdir, sys_statfs, sys_symlink, sys_truncate, sys_umount2,
-    sys_unlink, sys_utimensat, sys_write,
+    AT_FDCWD, CLOCK_REALTIME, LinuxStatFs, MAP_PRIVATE, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR,
+    O_TRUNC, O_WRONLY, PROT_READ, Stat, Timespec, sys_clock_gettime, sys_close, sys_ftruncate,
+    sys_getdents64, sys_link, sys_lstat, sys_mkdir, sys_mknod, sys_mmap, sys_mount, sys_munmap,
+    sys_nanosleep, sys_open, sys_read, sys_readlink, sys_rename, sys_rmdir, sys_statfs,
+    sys_symlink, sys_truncate, sys_umount2, sys_unlink, sys_utimensat, sys_write,
 };
 
 const MP: &[u8] = b"/tmp/fst\0";
@@ -30,7 +30,31 @@ const MP: &[u8] = b"/tmp/fst\0";
 /// seconds past it)
 const OLD: i64 = 1;
 
+/// Ensure CLOCK_REALTIME is past `2 * OLD` (3 s after the epoch) before
+/// testing timestamps. Guests without a built-in RTC (e.g. Ubuntu's generic
+/// arm64 Linux kernel) start CLOCK_REALTIME at 0 on boot and can reach this
+/// suite in under 3 seconds.
+fn wait_past_old() {
+    let mut now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    while sys_clock_gettime(CLOCK_REALTIME, &mut now) == 0
+        && now.tv_sec >= 0
+        && now.tv_sec <= 2 * OLD
+    {
+        let rem_ns = (2 * OLD + 1 - now.tv_sec) * 1_000_000_000 - now.tv_nsec.clamp(0, 999_999_999)
+            + 50_000_000;
+        let sleep = Timespec {
+            tv_sec: rem_ns / 1_000_000_000,
+            tv_nsec: rem_ns % 1_000_000_000,
+        };
+        sys_nanosleep(&sleep, core::ptr::null_mut());
+    }
+}
+
 pub fn run_tests() {
+    wait_past_old();
     sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
     sys_mkdir(MP.as_ptr(), 0o755);
     if sys_mount(b"none\0".as_ptr(), MP.as_ptr(), b"ramfs\0".as_ptr(), 0, 0) != 0 {

@@ -2,21 +2,27 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
-  lint-build:
+  lint-test-x86:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu cpio
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio binutils debian-archive-keyring
 
       # Installs toolchain, components and targets from rust-toolchain.toml
       - name: Install Rust toolchain
@@ -28,20 +34,55 @@ jobs:
       - name: Clippy x86-64
         run: make clippy CLIPPY_FLAGS="-D warnings"
 
+      - name: Clippy x86-64 (lockdep)
+        run: make clippy CLIPPY_FEATURES="--features lockdep" CLIPPY_FLAGS="-D warnings"
+
       - name: Clippy aarch64
         run: make clippy-arm CLIPPY_FLAGS="-D warnings"
-
-      - name: Build x86-64 (kernel + userspace)
-        run: make build user
 
       - name: Unit tests (host x86-64)
         run: make test
 
-      - name: Build aarch64 (kernel + userspace)
-        run: make build-arm
+      - name: Debian harness unit tests
+        run: make test-debian
+
+  test-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      # Native arm64: host gcc/binutils provide the aarch64-linux-gnu-*
+      # names used by kernel/build.rs and user/.cargo/config.toml
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils cpio
+
+      - name: Install rustup (if missing)
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      # The aarch64 kernel include_bytes!()s target/user/initramfs-aarch64.cpio
+      - name: Build aarch64 userspace initramfs
+        run: make user-arm
+
+      - name: Unit tests (host arm64)
+        run: make test
 
   boot-x86:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        nic: [virtio, e1000]
     steps:
       - uses: actions/checkout@v7
 
@@ -49,30 +90,39 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-common xorriso mtools dosfstools fdisk cpio binutils
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 grub-pc-bin grub-common xorriso mtools dosfstools fdisk cpio binutils
 
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Boot test x86-64
-        run: make check
-
-      # The default NIC is virtio-net; keep the e1000 driver covered too
-      - name: Boot test x86-64 (e1000 NIC)
-        run: make check NIC=e1000
+      - name: Boot test x86-64 (${{ matrix.nic }})
+        run: make check NIC=${{ matrix.nic }}
 
       - name: Upload serial log
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-serial-x86
+          name: qemu-serial-x86-${{ matrix.nic }}
           path: target/qemu/serial.log
           if-no-files-found: ignore
+
+  linux-x86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 mtools dosfstools fdisk cpio binutils zstd
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
 
       # Differential run of boot_tester on Ubuntu's Linux kernel (TCG here,
       # hence the long timeout). CI is set, so the PASS cache is off.
       - name: Boot test on Linux (x86-64)
-        id: linux_x86
         run: make check-linux LINUX_TEST_TIMEOUT=600
 
       - name: Upload Linux serial log
@@ -85,15 +135,20 @@ jobs:
 
   boot-arm:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        nic: [virtio, e1000]
     steps:
       - uses: actions/checkout@v7
 
-      # Native arm64: the host gcc/binutils provide the aarch64-linux-gnu-*
+      # Native arm64: host gcc/binutils provide the aarch64-linux-gnu-*
       # names used by kernel/build.rs and user/.cargo/config.toml
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc binutils qemu-system-arm mtools dosfstools fdisk cpio
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils qemu-system-arm ipxe-qemu mtools dosfstools fdisk cpio
 
       - name: Install rustup (if missing)
         run: |
@@ -107,7 +162,7 @@ jobs:
 
       # Native arm64: KVM if the runner has /dev/kvm (made usable for the
       # runner user; run-qemu.sh and linux-boot-tester.sh pick it up),
-      # else TCG, which needs about 10 min per hk boot here, hence 900 s
+      # else TCG, which needs ~5-7 min per hk boot here, hence 900 s
       - name: Enable KVM if present
         run: |
           if [ -e /dev/kvm ]; then
@@ -117,29 +172,50 @@ jobs:
           fi
           ls -l /dev/kvm || echo "no /dev/kvm: QEMU uses TCG"
 
-      - name: Boot test aarch64
-        run: make check-arm BOOT_TEST_TIMEOUT=900
-
-      - name: Boot test aarch64 (e1000 NIC)
-        run: make check-arm NIC=e1000 BOOT_TEST_TIMEOUT=900
-
-      # After check-arm: the aarch64 kernel include_bytes!()s the initramfs
-      - name: Unit tests (host arm64)
-        run: make test
+      - name: Boot test aarch64 (${{ matrix.nic }})
+        run: make check-arm NIC=${{ matrix.nic }} BOOT_TEST_TIMEOUT=900
 
       - name: Upload serial log
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-serial-arm
+          name: qemu-serial-arm-${{ matrix.nic }}
           path: target/qemu/serial_arm.log
           if-no-files-found: ignore
 
+  linux-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils qemu-system-arm ipxe-qemu mtools dosfstools fdisk cpio zstd
+
+      - name: Install rustup (if missing)
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Enable KVM if present
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+          ls -l /dev/kvm || echo "no /dev/kvm: QEMU uses TCG"
+
       # Differential run on Ubuntu's arm64 Linux kernel (kernel .deb comes
-      # from apt-get download; apt lists were updated above). KVM or TCG
-      # as above; under TCG the suite needs close to 600 s here.
+      # from apt-get download; apt lists were updated above).
       - name: Boot test on Linux (aarch64)
-        id: linux_arm
         run: make check-linux LINUX_TEST_TIMEOUT=900
 
       - name: Upload Linux serial log
