@@ -563,7 +563,7 @@ impl VcState {
     /// Recompute `erase_char` from `attr`.
     #[inline]
     pub fn update_erase_char(&mut self) {
-        self.erase_char = (u16::from(self.attr) << 8) | u16::from(b' ');
+        self.erase_char = self.encode_cell(u16::from(b' '), self.attr);
     }
 
     /// Move cursor to `(new_x, new_y)` clamped to screen bounds and clear `need_wrap`.

@@ -205,10 +205,13 @@ pub fn con_set_uniscrnmap(arg: u64, perm: bool) -> Result<(), KernelError> {
 // Unicode-to-font maps (`GIO_UNIMAP` / `PIO_UNIMAP` / `PIO_UNIMAPCLR`)
 // =============================================================================
 
-pub fn con_clear_unimap(vc_idx: usize, perm: bool) -> Result<(), KernelError> {
+pub fn con_clear_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelError> {
     if !perm {
         return Err(KernelError::NotPermitted);
     }
+    // Linux `do_unimap_ioctl(PIO_UNIMAPCLR)` validates the `struct unimapinit` (6 bytes) pointer.
+    let mut ui = [0u8; 6];
+    copy_from_user(&mut ui, arg, 6)?;
     let _g = CONSOLE_SEM.lock();
     let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
         return Err(KernelError::NoDeviceOrAddress);
@@ -252,32 +255,48 @@ pub fn con_set_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
     };
     // SAFETY: `CONSOLE_SEM` is held.
     let ctl = unsafe { vc.ctl_mut() };
-    let mut pairs = match ctl.unimap.take() {
+    let pairs = match ctl.unimap.take() {
         Some(v) => v,
         None => default_unimap_pairs()?,
     };
-    for p in user_pairs {
-        if p.fontpos >= MAX_FONT_GLYPHS as u16 {
-            continue;
-        }
-        match pairs.binary_search_by_key(&p.unicode, |&(u, _)| u) {
-            Ok(idx) => pairs[idx].1 = p.fontpos,
-            Err(idx) => {
-                if pairs.try_reserve(1).is_err() {
-                    ctl.unimap = Some(pairs);
-                    return Err(KernelError::OutOfMemory);
-                }
-                pairs.insert(idx, (p.unicode, p.fontpos));
-            }
-        }
-    }
-    let mut mirror = Vec::new();
-    if mirror.try_reserve_exact(pairs.len()).is_err() {
+    // O(N log N) merge: tag existing entries with seq 0 and incoming valid entries
+    // with 1..=ct, sort by (unicode, seq), then keep the last entry per unicode.
+    let mut merged: Vec<(u16, usize, u16)> = Vec::new();
+    let total_cap = pairs.len().saturating_add(user_pairs.len());
+    if merged.try_reserve_exact(total_cap).is_err() {
         ctl.unimap = Some(pairs);
         return Err(KernelError::OutOfMemory);
     }
-    mirror.extend_from_slice(&pairs);
-    ctl.unimap = Some(pairs);
+    for &(u, f) in &pairs {
+        merged.push((u, 0, f));
+    }
+    for (i, p) in user_pairs.into_iter().enumerate() {
+        if p.fontpos < MAX_FONT_GLYPHS as u16 {
+            merged.push((p.unicode, i + 1, p.fontpos));
+        }
+    }
+    merged.sort_unstable_by_key(|&(u, seq, _)| (u, seq));
+    let mut new_pairs: Vec<(u16, u16)> = Vec::new();
+    if new_pairs.try_reserve_exact(merged.len()).is_err() {
+        ctl.unimap = Some(pairs);
+        return Err(KernelError::OutOfMemory);
+    }
+    for (u, _, f) in merged {
+        if let Some(last) = new_pairs.last_mut()
+            && last.0 == u
+        {
+            last.1 = f;
+        } else {
+            new_pairs.push((u, f));
+        }
+    }
+    let mut mirror = Vec::new();
+    if mirror.try_reserve_exact(new_pairs.len()).is_err() {
+        ctl.unimap = Some(pairs);
+        return Err(KernelError::OutOfMemory);
+    }
+    mirror.extend_from_slice(&new_pairs);
+    ctl.unimap = Some(new_pairs);
     let old = vc.draw.lock().unimap.replace(mirror);
     drop(old);
     Ok(())
@@ -442,8 +461,9 @@ fn con_font_set(vc_idx: usize, op: &ConsoleFontOp) -> Result<(), KernelError> {
         data,
     };
 
-    let (sw, r) = {
-        let _g = CONSOLE_SEM.lock();
+    let recalc = (op.flags & KD_FONT_FLAG_DONT_RECALC) == 0;
+    let (fg, resized) = {
+        let g = CONSOLE_SEM.lock();
         let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
             return Err(KernelError::NoDeviceOrAddress);
         };
@@ -459,9 +479,9 @@ fn con_font_set(vc_idx: usize, op: &ConsoleFontOp) -> Result<(), KernelError> {
             }
         }
         let r = sw.con_font_set(vc_idx, &font, op.flags)?;
-        (sw, r)
+        apply_font_result_locked(&g, sw, &r, recalc)
     };
-    apply_font_result(sw, &r, (op.flags & KD_FONT_FLAG_DONT_RECALC) == 0)?;
+    notify_font_resize(fg, &resized);
     Ok(())
 }
 
@@ -482,8 +502,8 @@ fn con_font_default(vc_idx: usize, op: &mut ConsoleFontOp) -> Result<(), KernelE
         None
     };
 
-    let (sw, r) = {
-        let _g = CONSOLE_SEM.lock();
+    let (r, fg, resized) = {
+        let g = CONSOLE_SEM.lock();
         let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
             return Err(KernelError::NoDeviceOrAddress);
         };
@@ -499,59 +519,62 @@ fn con_font_default(vc_idx: usize, op: &mut ConsoleFontOp) -> Result<(), KernelE
             }
         }
         let r = sw.con_font_default(vc_idx, name_opt)?;
-        (sw, r)
+        let (fg, resized) = apply_font_result_locked(&g, sw, &r, true);
+        (r, fg, resized)
     };
-    apply_font_result(sw, &r, true)?;
+    notify_font_resize(fg, &resized);
     op.width = r.width;
     op.height = r.height;
     Ok(())
 }
 
 /// Apply updated `hi_font_mask`, optional resize, and foreground redraw for all
-/// VCs bound to `sw`. Updates TTY winsizes outside `CONSOLE_SEM`.
-fn apply_font_result(
+/// VCs bound to `sw` while `CONSOLE_SEM` remains held continuously.
+fn apply_font_result_locked(
+    _g: &super::VtGlobal,
     sw: &'static dyn super::consw::Consw,
     r: &FontSetResult,
     recalc: bool,
-) -> Result<(), KernelError> {
+) -> (usize, [Option<(u16, u16)>; MAX_NR_CONSOLES]) {
     let mut resized: [Option<(u16, u16)>; MAX_NR_CONSOLES] = [None; MAX_NR_CONSOLES];
-    let fg;
-    {
-        let _g = CONSOLE_SEM.lock();
-        fg = FG_CONSOLE.load(Ordering::Acquire);
-        for (i, slot) in resized.iter_mut().enumerate() {
-            let Some(vc) = VC_TABLE.lock()[i].clone() else {
-                continue;
+    let fg = FG_CONSOLE.load(Ordering::Acquire);
+    for (i, slot) in resized.iter_mut().enumerate() {
+        let Some(vc) = VC_TABLE.lock()[i].clone() else {
+            continue;
+        };
+        // SAFETY: `CONSOLE_SEM` is held.
+        let vc_sw = unsafe { vc.ctl() }.sw;
+        if !core::ptr::eq(
+            core::ptr::from_ref(vc_sw).cast::<()>(),
+            core::ptr::from_ref(sw).cast::<()>(),
+        ) {
+            continue;
+        }
+        if recalc
+            && let Some((cols, rows)) = r.new_size
+            && let Ok((ns, nu)) = VcState::alloc_buffers(cols, rows)
+        {
+            let old_bufs = {
+                let mut st = vc.draw.lock();
+                let old = st.resize_with_buffers(cols, rows, ns, nu);
+                let _ = sw.con_resize(&mut st, cols, rows);
+                old
             };
-            // SAFETY: `CONSOLE_SEM` is held.
-            let vc_sw = unsafe { vc.ctl() }.sw;
-            if !core::ptr::eq(
-                core::ptr::from_ref(vc_sw).cast::<()>(),
-                core::ptr::from_ref(sw).cast::<()>(),
-            ) {
-                continue;
-            }
-            if recalc
-                && let Some((cols, rows)) = r.new_size
-                && let Ok((ns, nu)) = VcState::alloc_buffers(cols, rows)
-            {
-                let old_bufs = {
-                    let mut st = vc.draw.lock();
-                    let old = st.resize_with_buffers(cols, rows, ns, nu);
-                    let _ = sw.con_resize(&mut st, cols, rows);
-                    old
-                };
-                drop(old_bufs);
-                *slot = Some((cols as u16, rows as u16));
-            }
-            let mut st = vc.draw.lock();
-            st.set_hi_font_mask(r.hi_font_mask);
-            if i == fg && !st.kd_graphics {
-                st.mark_dirty_all();
-                st.flush_to(sw);
-            }
+            drop(old_bufs);
+            *slot = Some((cols as u16, rows as u16));
+        }
+        let mut st = vc.draw.lock();
+        st.set_hi_font_mask(r.hi_font_mask);
+        if i == fg && !st.kd_graphics {
+            st.mark_dirty_all();
+            st.flush_to(sw);
         }
     }
+    (fg, resized)
+}
+
+/// Update TTY winsizes and post `VT_EVENT_RESIZE` after releasing `CONSOLE_SEM`.
+fn notify_font_resize(fg: usize, resized: &[Option<(u16, u16)>; MAX_NR_CONSOLES]) {
     let mut any_resized = false;
     for (i, slot) in resized.iter().enumerate() {
         if let Some((c, r_rows)) = *slot {
@@ -569,7 +592,6 @@ fn apply_font_result(
     if any_resized {
         vt_event_post(VT_EVENT_RESIZE, fg, fg);
     }
-    Ok(())
 }
 
 #[cfg(test)]

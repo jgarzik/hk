@@ -334,11 +334,18 @@ impl VpDevice {
             }
             2 => {
                 let v = u16::from_ne_bytes([src[0], src[1]]);
-                let _ = dev.try_write16(off, v);
+                if !dev.try_write16(off, v) {
+                    let _ = dev.try_write8(off, src[0]);
+                    let _ = dev.try_write8(off + 1, src[1]);
+                }
             }
             4 => {
                 let v = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
-                let _ = dev.try_write32(off, v);
+                if !dev.try_write32(off, v) {
+                    for (i, &b) in src.iter().enumerate() {
+                        let _ = dev.try_write8(off + i, b);
+                    }
+                }
             }
             _ => {
                 for (i, &b) in src.iter().enumerate() {

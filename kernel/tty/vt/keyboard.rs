@@ -9,7 +9,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use crate::input::codes::{
     BTN_MISC, BUS_I8042, EV_KEY, EV_LED, EV_MSC, EV_REP, EV_SND, EV_SYN, InputKeymapEntry, KEY_MAX,
@@ -324,6 +324,10 @@ static SPAWN_CON_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
 
 /// Delayed auto-stop work item for `KDMKTONE` (Linux `kd_mksound_timer`).
 static KBD_NOSOUND_WORK: spin::Once<Arc<IrqSpinlock<DelayedWork>>> = spin::Once::new();
+/// Generation counter bumped on every `kd_mksound` call so an already-running
+/// `kd_nosound_work` cannot silence a newer tone.
+static KBD_SOUND_GEN: AtomicU64 = AtomicU64::new(0);
+static KBD_NOSOUND_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// True once `kbd_init()` has completed.
 static KBD_READY: AtomicBool = AtomicBool::new(false);
@@ -355,13 +359,17 @@ fn kd_sound_dispatch(hz: u32) {
 }
 
 fn kd_nosound_work() {
-    kd_sound_dispatch(0);
+    let target = KBD_NOSOUND_GEN.load(Ordering::Acquire);
+    if KBD_SOUND_GEN.load(Ordering::Acquire) == target {
+        kd_sound_dispatch(0);
+    }
 }
 
 /// Emit a tone (`hz` Hz) or silence (`hz == 0`) on all `EV_SND`-capable input
 /// devices, scheduling automatic shutoff after `duration_ms` when both are non-zero
 /// (Linux `kd_mksound`).
 pub fn kd_mksound(hz: u32, duration_ms: u32) {
+    let sound_gen = KBD_SOUND_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     if let Some(dw) = KBD_NOSOUND_WORK.get() {
         SYSTEM_WQ.cancel_delayed_work(dw);
     }
@@ -370,6 +378,7 @@ pub fn kd_mksound(hz: u32, duration_ms: u32) {
         && duration_ms != 0
         && let Some(dw) = KBD_NOSOUND_WORK.get()
     {
+        KBD_NOSOUND_GEN.store(sound_gen, Ordering::Release);
         let ticks = crate::task::percpu::ms_to_ticks(u64::from(duration_ms)).max(1);
         SYSTEM_WQ.mod_delayed_work(dw, ticks);
     }

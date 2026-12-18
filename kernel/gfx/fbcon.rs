@@ -12,7 +12,7 @@ use crate::gfx::{BOOT_FRAMEBUFFER, Color};
 use crate::hw::mmio::IoMem;
 use crate::sync::IrqSpinlock;
 use crate::tty::vt::consw::{BlankMode, Consw, ScrollDir};
-use crate::tty::vt::font::{FontSetResult, VtFont};
+use crate::tty::vt::font::{FontSetResult, KD_FONT_FLAG_DONT_RECALC, VtFont};
 use crate::tty::vt::parse::COLOR_TABLE;
 use crate::tty::vt::vc::VcState;
 use crate::tty::vt::{MAX_NR_CONSOLES, do_take_over_console, redraw_fg};
@@ -181,12 +181,19 @@ impl Consw for FbCon {
 
     fn con_init(&self, vc: &mut VcState, init: bool) {
         vc.can_do_color = true;
-        if init
-            && let Some(g) = self.state.try_lock()
+        if let Some(g) = self.state.try_lock()
             && let Some(st) = g.as_ref()
         {
-            vc.cols = st.cols;
-            vc.rows = st.rows;
+            if init {
+                vc.cols = st.cols;
+                vc.rows = st.rows;
+            }
+            let hi = if st.custom_font.as_ref().is_some_and(|f| f.charcount > 256) {
+                0x0100
+            } else {
+                0
+            };
+            vc.set_hi_font_mask(hi);
         }
     }
 
@@ -401,7 +408,7 @@ impl Consw for FbCon {
         &self,
         _vc_num: usize,
         font: &VtFont,
-        _flags: u32,
+        flags: u32,
     ) -> Result<FontSetResult, KernelError> {
         if font.width == 0
             || font.width > 32
@@ -436,19 +443,23 @@ impl Consw for FbCon {
             data: packed,
         };
         let hi_font_mask = if font.charcount > 256 { 0x0100 } else { 0 };
+        let recalc = (flags & KD_FONT_FLAG_DONT_RECALC) == 0;
         let (old_font, new_size) = {
             let mut guard = self.state.lock();
             let Some(st) = guard.as_mut() else {
                 return Err(KernelError::NoDevice);
             };
-            let cols = (st.surface.width() / font.width).max(1) as usize;
-            let rows = (st.surface.height() / font.height).max(1) as usize;
-            st.cols = cols;
-            st.rows = rows;
+            let new_size = recalc.then(|| {
+                let cols = (st.surface.width() / font.width).max(1) as usize;
+                let rows = (st.surface.height() / font.height).max(1) as usize;
+                st.cols = cols;
+                st.rows = rows;
+                (cols, rows)
+            });
             st.cursor_drawn = None;
             st.surface.clear(Color::BLACK);
             let old = st.custom_font.replace(dyn_font);
-            (old, Some((cols, rows)))
+            (old, new_size)
         };
         drop(old_font);
         Ok(FontSetResult {

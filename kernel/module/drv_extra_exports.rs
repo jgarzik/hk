@@ -1680,15 +1680,14 @@ impl ModInputDevOps {
 
 impl InputDevOps for ModInputDevOps {
     fn event(&self, _dev: &InputDev, type_: u16, code: u16, value: i32) -> Result<(), KernelError> {
-        let guard = self.ops.lock();
-        let Some(o) = *guard else {
-            return Ok(());
-        };
-        let Some(f) = o.event else {
+        // Serialized with `detach()` via `dev.event_lock`; drop `self.ops` before
+        // invoking the module callback so `ModInputDevOps.ops` stays a leaf lock.
+        let cb = self.ops.lock().and_then(|o| o.event.map(|f| (o.ctx, f)));
+        let Some((ctx, f)) = cb else {
             return Ok(());
         };
         // SAFETY: runs under `InputDev.event_lock`; module warrants callback is IRQ-safe.
-        let rc = unsafe { f(o.ctx, type_, code, value) };
+        let rc = unsafe { f(ctx, type_, code, value) };
         if rc == 0 {
             Ok(())
         } else {

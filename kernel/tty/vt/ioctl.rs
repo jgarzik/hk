@@ -360,7 +360,7 @@ pub fn vt_ioctl(
             Ok(0)
         }
         PIO_UNIMAPCLR => {
-            con_clear_unimap(vc_idx, perm)?;
+            con_clear_unimap(vc_idx, arg, perm)?;
             Ok(0)
         }
         KDGETLED => {

@@ -433,8 +433,8 @@ def main() -> int:
         name="atkbd",
         mod_cmds="/sbin/modprobe atkbd",
         extra_qemu_args=[],
-        keys=["h", "k", "ret"],
-        expect_text="hk",
+        keys=["shift-h", "k", "ret"],
+        expect_text="Hk",
     )
     run_sendkey_case(
         name="usbhid",

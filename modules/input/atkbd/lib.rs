@@ -90,8 +90,12 @@ impl ScancodeDecoder {
                 self.emul = 2;
                 return None;
             }
-            // Protocol/status bytes: BAT, ACK, NAK, buffer error
-            0x00 | 0xAA | 0xFA | 0xFE | 0xFF => {
+            // Error bytes reset extended prefix state; ACK/NAK are ignored.
+            0x00 | 0xFF => {
+                self.emul = 0;
+                return None;
+            }
+            0xFA | 0xFE => {
                 return None;
             }
             _ => {}
@@ -233,15 +237,38 @@ mod ko {
         true
     }
 
+    fn wait_write_short() -> bool {
+        for _ in 0..200 {
+            if inb(I8042_STATUS) & I8042_STR_IBF == 0 {
+                return true;
+            }
+            udelay(10);
+        }
+        false
+    }
+
     fn write_leds(shared: &AtkbdShared) {
         if shared.unloading.load(Ordering::Acquire) {
             return;
         }
         let bits = shared.led_bits.load(Ordering::Acquire);
-        let _g = shared.hw.lock();
-        if wait_write() {
+        // Wait for IBF == 0 outside `hw.lock()` so IRQs stay enabled during spin.
+        if !wait_write_short() {
+            return;
+        }
+        {
+            let _g = shared.hw.lock();
+            if inb(I8042_STATUS) & I8042_STR_IBF != 0 {
+                return;
+            }
             outb(I8042_DATA, ATKBD_CMD_SETLEDS);
-            if wait_write() {
+        }
+        if !wait_write_short() {
+            return;
+        }
+        {
+            let _g = shared.hw.lock();
+            if inb(I8042_STATUS) & I8042_STR_IBF == 0 {
                 outb(I8042_DATA, bits);
             }
         }
@@ -343,15 +370,22 @@ mod ko {
         })?;
         let input = builder.register()?;
 
-        let shared = try_arc(AtkbdShared {
+        let shared = match try_arc(AtkbdShared {
             hw,
             input,
             led_bits: led_bits_arc,
-            unloading: unloading_arc,
-        })?;
+            unloading: Arc::clone(&unloading_arc),
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                unloading_arc.store(true, Ordering::Release);
+                led_work.flush();
+                return Err(e);
+            }
+        };
 
         let irq_shared = Arc::clone(&shared);
-        let irq = IrqRegistration::request(KBD_IRQ, move |_irq| {
+        let irq = match IrqRegistration::request(KBD_IRQ, move |_irq| {
             let mut raw_bytes = [0u8; 8];
             let mut decoded = [None; 8];
             let mut count = 0usize;
@@ -359,13 +393,10 @@ mod ko {
                 let mut hw = irq_shared.hw.lock();
                 while count < raw_bytes.len() {
                     let status = inb(I8042_STATUS);
-                    if status & I8042_STR_OBF == 0 {
+                    if status & I8042_STR_OBF == 0 || status & I8042_STR_AUXDATA != 0 {
                         break;
                     }
                     let data = inb(I8042_DATA);
-                    if status & I8042_STR_AUXDATA != 0 {
-                        continue;
-                    }
                     raw_bytes[count] = data;
                     decoded[count] = hw.decoder.feed(data);
                     count += 1;
@@ -390,14 +421,32 @@ mod ko {
             }
             irq_shared.input.sync();
             IrqReturn::Handled
-        })?;
+        }) {
+            Ok(reg) => reg,
+            Err(e) => {
+                shared.unloading.store(true, Ordering::Release);
+                shared.input.unregister();
+                led_work.flush();
+                return Err(e);
+            }
+        };
 
         printkln!("atkbd: AT Translated Set 2 keyboard registered (i8042 IRQ 1)");
-        try_box(AtkbdState {
+        let led_work_flush = Arc::clone(&led_work);
+        let shared_cleanup = Arc::clone(&shared);
+        match try_box(AtkbdState {
             shared,
             irq: Some(irq),
             led_work,
-        })
+        }) {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                shared_cleanup.unloading.store(true, Ordering::Release);
+                shared_cleanup.input.unregister();
+                led_work_flush.flush();
+                Err(e)
+            }
+        }
     }
 
     extern "C" fn atkbd_init() -> i32 {
@@ -481,8 +530,48 @@ mod tests {
                 pressed: false
             })
         );
-        // ACK/BAT ignored
+        // Left Shift press (0x2A) and release (0xAA must NOT be swallowed as BAT)
+        assert_eq!(map[0x2a], 42); // KEY_LEFTSHIFT
+        assert_eq!(
+            dec.feed(0x2a),
+            Some(DecodedScancode {
+                scancode: 0x2a,
+                pressed: true
+            })
+        );
+        assert_eq!(
+            dec.feed(0xaa),
+            Some(DecodedScancode {
+                scancode: 0x2a,
+                pressed: false
+            })
+        );
+        // Extended fake-shift break (0xE0 0xAA) must clear emul so next key is normal
+        assert_eq!(dec.feed(0xe0), None);
+        assert_eq!(
+            dec.feed(0xaa),
+            Some(DecodedScancode {
+                scancode: 0xaa,
+                pressed: false
+            })
+        );
+        assert_eq!(
+            dec.feed(0x1e),
+            Some(DecodedScancode {
+                scancode: 0x1e,
+                pressed: true
+            })
+        );
+        // ACK/error bytes ignored; 0xFF resets extended prefix
         assert_eq!(dec.feed(0xFA), None);
-        assert_eq!(dec.feed(0xAA), None);
+        assert_eq!(dec.feed(0xE0), None);
+        assert_eq!(dec.feed(0xFF), None);
+        assert_eq!(
+            dec.feed(0x1e),
+            Some(DecodedScancode {
+                scancode: 0x1e,
+                pressed: true
+            })
+        );
     }
 }

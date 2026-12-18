@@ -73,7 +73,7 @@ mod driver {
         BUS_VIRTUAL, EV_ABS, EV_KEY, EV_LED, EV_MSC, EV_REL, EV_REP, EV_SND, EV_SW,
     };
     use hk_mod::input::{InputDev, InputDevBuilder, InputDevOps};
-    use hk_mod::sync::SpinLock;
+    use hk_mod::sync::IrqSpinlock;
     use hk_mod::{printkln, try_arc, try_box};
     use hk_virtio_abi::{
         HkVirtioDev, HkVirtioDriverOps, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, VirtioDevRef,
@@ -188,7 +188,7 @@ mod driver {
     }
 
     struct StatusOps {
-        sts: Arc<SpinLock<Option<StatusQueue>>>,
+        sts: Arc<IrqSpinlock<Option<StatusQueue>>>,
         ready: Arc<AtomicBool>,
     }
 
@@ -208,8 +208,8 @@ mod driver {
 
     struct ViShared {
         vdev: VirtioDevRef,
-        evt: SpinLock<Option<EventQueue>>,
-        sts: Arc<SpinLock<Option<StatusQueue>>>,
+        evt: IrqSpinlock<Option<EventQueue>>,
+        sts: Arc<IrqSpinlock<Option<StatusQueue>>>,
         ready: Arc<AtomicBool>,
         input: InputDev,
     }
@@ -233,6 +233,7 @@ mod driver {
                 loop {
                     let mut batch = [VirtioInputEvent::default(); 16];
                     let mut count = 0usize;
+                    let mut reposted = 0usize;
                     {
                         let mut g = self.dev.evt.lock();
                         let Some(eq) = g.as_mut() else {
@@ -242,17 +243,18 @@ mod driver {
                         while count < batch.len()
                             && let Some((idx, len)) = eq.vq.get()
                         {
-                            if len as usize >= core::mem::size_of::<VirtioInputEvent>()
-                                && idx < eq.pool.count
-                            {
-                                batch[count] = eq.pool.read_event(idx);
-                                count += 1;
-                            }
-                            if self.dev.ready.load(Ordering::Acquire) {
-                                eq.post(idx);
+                            if idx < eq.pool.count {
+                                if len as usize >= core::mem::size_of::<VirtioInputEvent>() {
+                                    batch[count] = eq.pool.read_event(idx);
+                                    count += 1;
+                                }
+                                if self.dev.ready.load(Ordering::Acquire) {
+                                    eq.post(idx);
+                                    reposted += 1;
+                                }
                             }
                         }
-                        if count > 0 && self.dev.ready.load(Ordering::Acquire) {
+                        if reposted > 0 && self.dev.ready.load(Ordering::Acquire) {
                             eq.vq.kick();
                         }
                     }
@@ -382,8 +384,8 @@ mod driver {
     fn probe_inner(vdev_raw: *const HkVirtioDev) -> ModResult<Arc<ViShared>> {
         // SAFETY: `vdev_raw` is live during `probe`.
         let vdev = unsafe { VirtioDevRef::from_borrowed_raw(vdev_raw) }.ok_or(ENODEV)?;
-        let evt_lock = SpinLock::try_new(None, 1)?;
-        let sts_lock = SpinLock::try_new(None, 2).and_then(try_arc)?;
+        let evt_lock = IrqSpinlock::try_new(None, 1)?;
+        let sts_lock = IrqSpinlock::try_new(None, 2).and_then(try_arc)?;
         let ready = try_arc(AtomicBool::new(false))?;
         let (eq, sq) = setup_queues(&vdev)?;
         *evt_lock.lock() = Some(eq);

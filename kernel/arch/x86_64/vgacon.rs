@@ -34,6 +34,8 @@ const VGA_FONT_WIDTH: u32 = 8;
 /// Standard VGA text dimensions.
 pub const VGA_WIDTH: usize = 80;
 pub const VGA_HEIGHT: usize = 25;
+const VGA_MAP_BYTES: usize = 0x8000;
+#[cfg(test)]
 const VGA_BUFFER_BYTES: usize = VGA_WIDTH * VGA_HEIGHT * 2;
 
 /// CRT Controller ports (color mode).
@@ -223,9 +225,9 @@ fn probe_legacy_vga() -> Option<IoMem> {
         return None;
     }
     let base = NonNull::new(super::paging::phys_to_virt(VGA_BUFFER_PHYS))?;
-    // SAFETY: `0xB8000` is the legacy 4000-byte VGA text MMIO aperture,
-    // permanently reachable via the kernel direct map (Linux `VGA_MAP_MEM`).
-    let io = unsafe { IoMem::new(base, VGA_BUFFER_BYTES) };
+    // SAFETY: `0xB8000` is the legacy 32 KiB VGA text MMIO aperture (supports up to
+    // 80x50 text mode and font resizing), permanently reachable via the direct map.
+    let io = unsafe { IoMem::new(base, VGA_MAP_BYTES) };
     probe_vga_buffer(&io).then_some(io)
 }
 
@@ -233,6 +235,7 @@ fn probe_legacy_vga() -> Option<IoMem> {
 struct VgaConState {
     io: Option<IoMem>,
     font_io: Option<IoMem>,
+    rows: usize,
     font_height: u32,
     ch512: bool,
     cursor_enabled: bool,
@@ -244,6 +247,7 @@ impl VgaConState {
         Self {
             io: None,
             font_io: None,
+            rows: VGA_HEIGHT,
             font_height: 16,
             ch512: false,
             cursor_enabled: false,
@@ -275,7 +279,7 @@ impl Consw for VgaCon {
     }
 
     fn default_size(&self) -> (usize, usize) {
-        (VGA_WIDTH, VGA_HEIGHT)
+        (VGA_WIDTH, self.state.lock().rows)
     }
 
     fn con_startup(&self) -> bool {
@@ -293,6 +297,7 @@ impl Consw for VgaCon {
             // SAFETY: `0xA0000` is the legacy 32 KiB VGA plane-2 aperture in the direct map.
             .map(|p| unsafe { IoMem::new(p, VGA_FONT_MAP_BYTES) });
         st.font_height = vga_read_font_height();
+        st.rows = (400 / st.font_height as usize).clamp(1, 50);
         st.ch512 = false;
         st.cursor_enabled = true;
         st.blanked = false;
@@ -301,10 +306,15 @@ impl Consw for VgaCon {
 
     fn con_init(&self, vc: &mut VcState, init: bool) {
         vc.can_do_color = true;
+        let (rows, ch512) = self
+            .state
+            .try_lock()
+            .map_or((VGA_HEIGHT, false), |st| (st.rows, st.ch512));
         if init {
             vc.cols = VGA_WIDTH;
-            vc.rows = VGA_HEIGHT;
+            vc.rows = rows;
         }
+        vc.set_hi_font_mask(if ch512 { 0x0800 } else { 0 });
     }
 
     fn con_clear(&self, vc: &VcState, sy: usize, sx: usize, height: usize, width: usize) {
@@ -312,11 +322,12 @@ impl Consw for VgaCon {
             return;
         };
         let Some(io) = st.io else { return };
-        if st.blanked || sx >= VGA_WIDTH || sy >= VGA_HEIGHT || width == 0 || height == 0 {
+        let rows = st.rows;
+        if st.blanked || sx >= VGA_WIDTH || sy >= rows || width == 0 || height == 0 {
             return;
         }
         let w = width.min(VGA_WIDTH - sx);
-        let y_end = sy.saturating_add(height).min(VGA_HEIGHT);
+        let y_end = sy.saturating_add(height).min(rows);
         for row in sy..y_end {
             let off = (row * VGA_WIDTH + sx) * 2;
             io.fill16(off, vc.erase_char, w);
@@ -328,7 +339,7 @@ impl Consw for VgaCon {
             return;
         };
         let Some(io) = st.io else { return };
-        if st.blanked || ypos >= VGA_HEIGHT || xpos >= VGA_WIDTH {
+        if st.blanked || ypos >= st.rows || xpos >= VGA_WIDTH {
             return;
         }
         let count = cells.len().min(VGA_WIDTH - xpos);
@@ -352,7 +363,7 @@ impl Consw for VgaCon {
         }
         if want {
             let x = vc.x.min(VGA_WIDTH - 1);
-            let y = vc.y.min(VGA_HEIGHT - 1);
+            let y = vc.y.min(st.rows.saturating_sub(1));
             crtc_set_cursor_pos((y * VGA_WIDTH + x) as u16);
         }
     }
@@ -369,7 +380,7 @@ impl Consw for VgaCon {
             return false;
         };
         let Some(io) = st.io else { return false };
-        if st.blanked || top >= bottom || bottom > VGA_HEIGHT || lines == 0 {
+        if st.blanked || top >= bottom || bottom > st.rows || lines == 0 {
             return false;
         }
         let region = bottom - top;
@@ -425,7 +436,7 @@ impl Consw for VgaCon {
                 io.fill16(
                     0,
                     (u16::from(DEFAULT_ATTR) << 8) | u16::from(b' '),
-                    VGA_WIDTH * VGA_HEIGHT,
+                    VGA_WIDTH * st.rows,
                 );
                 false
             }
@@ -554,14 +565,13 @@ impl Consw for VgaCon {
         st.ch512 = ch512;
         let _ = prev_512;
         let recalc = (flags & KD_FONT_FLAG_DONT_RECALC) == 0;
+        let prev_rows = st.rows;
         if recalc {
             vga_set_font_height(font.height);
             st.font_height = font.height;
+            st.rows = (400 / font.height as usize).clamp(1, 50);
         }
-        let new_size = (recalc && font.height != 16).then(|| {
-            let rows = (400 / font.height as usize).clamp(1, 50);
-            (VGA_WIDTH, rows)
-        });
+        let new_size = (recalc && st.rows != prev_rows).then_some((VGA_WIDTH, st.rows));
         Ok(FontSetResult {
             width: VGA_FONT_WIDTH,
             height: st.font_height,

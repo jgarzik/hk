@@ -37,8 +37,8 @@ pub const USB_KBD_KEYCODE: [u16; 256] = [
 /// Matches Linux `usb_kbd_irq` semantics: modifier bits 0..8 map to indices
 /// `224..232`, and rollover/error codes `<= 3` in bytes `2..8` are ignored.
 pub fn diff_boot_report(old: &[u8; 8], new: &[u8; 8], out: &mut [(u16, i32); 20]) -> usize {
-    // ErrorRollOver (0x01) across all 6 slots: ignore entire key array (keep old state).
-    let rollover = new[2..8].iter().all(|&k| k == 0x01);
+    // ErrorRollOver (0x01) in any key slot: ignore key array (keep old key state).
+    let rollover = new[2..8].contains(&0x01);
     let mut n = 0usize;
 
     for i in 0..8usize {
@@ -255,7 +255,7 @@ mod ko {
                         let n = {
                             let mut old = kbd.old_report.lock();
                             let n = diff_boot_report(&old, &buf, &mut events);
-                            if !buf[2..8].iter().all(|&k| k == 0x01) {
+                            if !buf[2..8].contains(&0x01) {
                                 *old = buf;
                             } else {
                                 old[0] = buf[0];
@@ -383,6 +383,7 @@ mod ko {
                 builder.set_keybit(code);
             }
         }
+        builder.set_keymap(&USB_KBD_KEYCODE)?;
         builder.set_ledbit(LED_NUML);
         builder.set_ledbit(LED_CAPSL);
         builder.set_ledbit(LED_SCROLLL);
@@ -392,19 +393,36 @@ mod ko {
             shared: Arc::clone(&shared),
             work: Arc::clone(&led_work),
         })?;
-        let input = builder.register()?;
-
         let report_len = usize::from(info.intr_in_mps).clamp(8, 64);
         let old_report = IrqSpinlock::try_new([0u8; 8], 1)?;
-        let kbd = try_arc(UsbHidKbd {
+        let input = builder.register()?;
+
+        let shared_cleanup = Arc::clone(&shared);
+        let led_work_cleanup = Arc::clone(&led_work);
+        let kbd = match try_arc(UsbHidKbd {
             shared,
             input,
             old_report,
             report_len,
             led_work,
-        })?;
+        }) {
+            Ok(k) => k,
+            Err(e) => {
+                shared_cleanup.disconnected.store(true, Ordering::Release);
+                led_work_cleanup.flush();
+                return Err(e);
+            }
+        };
 
-        let weak_ctx = try_box(Arc::downgrade(&kbd))?;
+        let weak_ctx = match try_box(Arc::downgrade(&kbd)) {
+            Ok(w) => w,
+            Err(e) => {
+                kbd.shared.disconnected.store(true, Ordering::Release);
+                kbd.input.unregister();
+                kbd.led_work.flush();
+                return Err(e);
+            }
+        };
         // SAFETY: `kbd.shared.intf.0` is live; `hk_usb_urb_new` takes ownership of `weak_ctx`.
         let urb_raw = unsafe {
             hk_usb_urb_new(
@@ -426,22 +444,41 @@ mod ko {
         }
         let irq_urb = UrbHandle(urb_raw);
 
+        let bound = match try_box(UsbHidBound {
+            kbd: Arc::clone(&kbd),
+            irq_urb,
+        }) {
+            Ok(b) => b,
+            Err(e) => {
+                kbd.shared.disconnected.store(true, Ordering::Release);
+                kbd.input.unregister();
+                kbd.led_work.flush();
+                return Err(e);
+            }
+        };
+
         let mut filled = 0usize;
-        // SAFETY: `irq_urb.0` is live; null data pointer prepares an IN transfer.
-        let fill_rc =
-            unsafe { hk_usb_urb_fill(irq_urb.0, core::ptr::null(), report_len, &raw mut filled) };
+        // SAFETY: `bound.irq_urb.0` is live; null data pointer prepares an IN transfer.
+        let fill_rc = unsafe {
+            hk_usb_urb_fill(
+                bound.irq_urb.0,
+                core::ptr::null(),
+                report_len,
+                &raw mut filled,
+            )
+        };
         let sub_rc = if fill_rc == 0 {
-            // SAFETY: `irq_urb.0` is live.
-            unsafe { hk_usb_urb_submit(irq_urb.0) }
+            // SAFETY: `bound.irq_urb.0` is live.
+            unsafe { hk_usb_urb_submit(bound.irq_urb.0) }
         } else {
             fill_rc
         };
         if sub_rc != 0 {
-            kbd.shared.disconnected.store(true, Ordering::Release);
+            bound.kbd.shared.disconnected.store(true, Ordering::Release);
             // SAFETY: ensure URB is poisoned before drop.
-            unsafe { hk_usb_urb_poison(irq_urb.0) };
-            kbd.input.unregister();
-            kbd.led_work.flush();
+            unsafe { hk_usb_urb_poison(bound.irq_urb.0) };
+            bound.kbd.input.unregister();
+            bound.kbd.led_work.flush();
             return Err(EIO);
         }
 
@@ -452,7 +489,7 @@ mod ko {
             info.product_id,
             info.intr_in_ep
         );
-        try_box(UsbHidBound { kbd, irq_urb })
+        Ok(bound)
     }
 
     /// # Safety
