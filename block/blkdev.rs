@@ -85,24 +85,32 @@ const DYN_MAJOR_MAX: DevMajor = 254;
 
 /// Block majors in use (Linux major_names, under the major_names_lock
 /// mutex)
-static MAJORS: crate::sync::Mutex<BTreeMap<DevMajor, &'static str>> =
+static MAJORS: crate::sync::Mutex<BTreeMap<DevMajor, alloc::borrow::Cow<'static, str>>> =
     crate::sync::Mutex::new(BTreeMap::new());
 
 /// Register block major `major` for `name`; 0 picks the highest free
 /// one (Linux register_blkdev). Returns the major.
 pub fn register_blkdev(major: DevMajor, name: &'static str) -> Result<DevMajor, KernelError> {
+    register_blkdev_dyn(major, alloc::borrow::Cow::Borrowed(name))
+}
+
+/// Register block major `major` with an owned or static name (for loadable `.ko` modules).
+pub fn register_blkdev_dyn(
+    major: DevMajor,
+    name: alloc::borrow::Cow<'static, str>,
+) -> Result<DevMajor, KernelError> {
     let mut m = MAJORS.lock();
     let major = if major == 0 {
         (1..=DYN_MAJOR_MAX)
             .rev()
             .find(|n| !m.contains_key(n))
             .ok_or(KernelError::Busy)?
-    } else if m.get(&major).is_some_and(|n| *n != name) {
+    } else if m.get(&major).is_some_and(|n| n.as_ref() != name.as_ref()) {
         return Err(KernelError::Busy);
     } else {
         major
     };
-    m.insert(major, name);
+    m.entry(major).or_insert(name);
     Ok(major)
 }
 
@@ -827,6 +835,10 @@ fn flushseq_end(mut bio: Box<Bio>) {
 pub(super) struct OpenState {
     /// Partitions currently open (Linux open_partitions)
     pub(super) open_partitions: u32,
+    /// Total opens across whole disk and partitions (pins `Disk.owner`)
+    pub(super) total_openers: usize,
+    /// Module reference held while `total_openers > 0`
+    pub(super) mod_ref: Option<crate::module::ModuleRef>,
     /// Its block devices by partition number, the whole disk at 0, one
     /// slot per minor (Linux disk->part_tbl); each holds a reference
     pub(super) part_tbl: Box<[Option<Arc<BlockDevice>>]>,
@@ -878,6 +890,10 @@ impl HdGeometry {
 /// in the geometry, `start` already set and the driver's to override
 pub type GetGeo = fn(&Disk, &mut HdGeometry) -> Result<(), KernelError>;
 
+/// A driver's custom block device ioctl handler (Linux
+/// `block_device_operations.ioctl`, e.g. `sd_ioctl` for `SG_IO`).
+pub type DiskIoctl = fn(&Disk, u32, u64) -> Result<i64, KernelError>;
+
 /// Next disk sequence number (Linux diskseq: an atomic64 counter; only
 /// uniqueness matters)
 static DISKSEQ: AtomicU64 = AtomicU64::new(1);
@@ -915,6 +931,12 @@ pub struct Disk {
     /// The driver's HDIO_GETGEO, set before the disk is added; none:
     /// ENOTTY (Linux fops->getgeo)
     pub getgeo: spin::Once<GetGeo>,
+    /// The driver's custom ioctl handler, set before the disk is added;
+    /// none: ENOTTY (Linux fops->ioctl)
+    pub ioctl: spin::Once<DiskIoctl>,
+    /// Owning loadable module (Linux `fops->owner`), pinned while any opener
+    /// holds the whole disk or a partition.
+    pub owner: spin::Once<Arc<crate::module::Module>>,
 }
 
 impl Disk {
@@ -944,12 +966,16 @@ impl Disk {
             bdi,
             open_mutex: crate::sync::Mutex::new(OpenState {
                 open_partitions: 0,
+                total_openers: 0,
+                mod_ref: None,
                 part_tbl: part_tbl.into_boxed_slice(),
             }),
             claims: crate::sync::LockedBy::new(claims),
             seq: DISKSEQ.fetch_add(1, Ordering::Relaxed),
             private: spin::Once::new(),
             getgeo: spin::Once::new(),
+            ioctl: spin::Once::new(),
+            owner: spin::Once::new(),
         })
         .inspect_err(|_| bdi_unregister(&wb))
     }
@@ -1176,6 +1202,13 @@ impl BlockDevice {
         if self.is_dead() {
             return Err(KernelError::NoDeviceOrAddress);
         }
+        if st.total_openers == 0
+            && let Some(m) = self.disk.owner.get()
+        {
+            let mref = crate::module::try_module_get(m).ok_or(KernelError::NoDeviceOrAddress)?;
+            st.mod_ref = Some(mref);
+        }
+        st.total_openers += 1;
         if self.openers.fetch_add(1, Ordering::Relaxed) == 0 {
             self.init_block_size();
             if self.partno != 0 {
@@ -1208,17 +1241,26 @@ impl BlockDevice {
     /// blkdev_put_whole -> blkdev_flush_mapping: sync_blockdev +
     /// kill_bdev), under open_mutex, so the next opener reads the disk
     pub fn release(&self, holder: Option<Holder>) {
-        let mut st = self.disk.open_mutex.lock();
-        if let Some(h) = holder {
-            claim::end(self, h);
-        }
-        if self.openers.fetch_sub(1, Ordering::Relaxed) == 1 {
-            let _ = sync_blockdev(self);
-            kill_bdev(self);
-            if self.partno != 0 {
-                st.open_partitions -= 1;
+        let released_mod = {
+            let mut st = self.disk.open_mutex.lock();
+            if let Some(h) = holder {
+                claim::end(self, h);
             }
-        }
+            if self.openers.fetch_sub(1, Ordering::Relaxed) == 1 {
+                let _ = sync_blockdev(self);
+                kill_bdev(self);
+                if self.partno != 0 {
+                    st.open_partitions -= 1;
+                }
+            }
+            st.total_openers = st.total_openers.saturating_sub(1);
+            if st.total_openers == 0 {
+                st.mod_ref.take()
+            } else {
+                None
+            }
+        };
+        drop(released_mod);
     }
 }
 

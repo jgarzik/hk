@@ -98,12 +98,18 @@ pub mod major {
     pub const TTYAUX: DevMajor = 5;
     /// Miscellaneous character devices (/dev/autofs, etc., Linux MISC_MAJOR)
     pub const MISC: DevMajor = 10;
+    /// SCSI generic devices (/dev/sg*, Linux SCSI_GENERIC_MAJOR)
+    pub const SCSI_GENERIC: DevMajor = 21;
     /// Unix98 pty slave devices (/dev/pts/*, majors 136..=143)
     pub const UNIX98_PTY_SLAVE_MAJOR: DevMajor = 136;
-    /// AMBA serial ports (ttyAMA*, the arm64 PL011)
-    pub const AMBA: DevMajor = 204;
     /// USB serial ports (ttyUSB*)
     pub const TTYUSB: DevMajor = 188;
+    /// USB device nodes (/dev/bus/usb/BBB/DDD, Linux USB_DEVICE_MAJOR)
+    pub const USB_DEVICE: DevMajor = 189;
+    /// AMBA serial ports (ttyAMA*, the arm64 PL011)
+    pub const AMBA: DevMajor = 204;
+    /// Real-Time Clocks (/dev/rtc*, Linux dynamic RTC major)
+    pub const RTC: DevMajor = 254;
     /// Block device placeholder (for future)
     pub const BLOCK: DevMajor = 0;
 }
@@ -203,6 +209,12 @@ pub trait CharDevice: Send + Sync {
     /// Default no (/dev/null, /dev/zero: EPERM from epoll_ctl)
     fn can_poll(&self) -> bool {
         false
+    }
+
+    /// Owning loadable module (Linux `cdev->owner`), pinned while any file
+    /// opened on this chardev stays alive so `rmmod` returns `EBUSY`.
+    fn owner(&self) -> Option<Arc<crate::module::Module>> {
+        None
     }
 }
 

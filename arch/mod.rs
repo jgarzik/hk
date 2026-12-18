@@ -981,10 +981,10 @@ pub trait ArchBusOps {
     /// the host bridge's ECAM window on arm64)
     fn pci_config_init();
 
-    /// Window for the BARs the firmware left unassigned, [start, end)
-    /// (x86: below the LAPIC/IOAPIC region, a fallback since the BIOS
-    /// assigns them; arm64: the QEMU virt PCI MMIO window)
-    const PCI_MMIO: (u64, u64);
+    /// Window for the BARs the firmware left unassigned, `[start, end)`
+    /// (x86: below the LAPIC/IOAPIC region; arm64: from DT
+    /// `pci-host-ecam-generic` `ranges`, falling back to QEMU virt defaults)
+    fn pci_mmio() -> (u64, u64);
 }
 
 // ============================================================================

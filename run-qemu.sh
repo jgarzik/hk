@@ -199,8 +199,19 @@ setup_x86_config() {
     # them: boots run the USB BIOS hand-off's EHCI path (QEMU's EHCI has
     # no legacy support capability: halt and quiesce only)
     QEMU_ARGS+=(-device ich9-usb-ehci1,id=ehci)
-    # A second, empty xHCI: each controller gets its own bus number
-    QEMU_ARGS+=(-device qemu-xhci,id=xhci2)
+    # A second xHCI with an external USB hub and downstream storage:
+    # exercises multi-controller bus numbers, external hub topology
+    # (B-P.P / route strings), and SCSI I/O behind a hub
+    QEMU_ARGS+=(
+        -device qemu-xhci,id=xhci2
+        -device usb-hub,id=hub0,bus=xhci2.0,port=1
+    )
+    if [ -f "$VFAT_IMG" ]; then
+        QEMU_ARGS+=(
+            -drive id=usbdisk2,if=none,format=raw,file="$VFAT_IMG",snapshot=on
+            -device usb-storage,drive=usbdisk2,bus=xhci2.0,port=1.1
+        )
+    fi
 
     QEMU_ARGS+=("${QEMU_DISK[@]}")
 
@@ -287,15 +298,21 @@ setup_arm_config() {
 
     # xHCI USB controller, and an idle EHCI (as on x86)
     QEMU_ARGS+=(-device qemu-xhci,id=xhci -device ich9-usb-ehci1,id=ehci)
-    # A second, empty xHCI (as on x86)
-    QEMU_ARGS+=(-device qemu-xhci,id=xhci2)
+    # A second xHCI with an external USB hub (as on x86)
+    QEMU_ARGS+=(
+        -device qemu-xhci,id=xhci2
+        -device usb-hub,id=hub0,bus=xhci2.0,port=1
+    )
 
-    # USB mass storage (make vfat-image), snapshot=on as on x86
+    # USB mass storage (make vfat-image), snapshot=on as on x86: one direct
+    # on xhci.0 (sda) and one behind the external hub on xhci2 (sdb)
     VFAT_IMG="target/vfat.img"
     if [ -f "$VFAT_IMG" ]; then
         QEMU_ARGS+=(
             -drive id=usbdisk,if=none,format=raw,file="$VFAT_IMG",snapshot=on
             -device usb-storage,drive=usbdisk,bus=xhci.0
+            -drive id=usbdisk2,if=none,format=raw,file="$VFAT_IMG",snapshot=on
+            -device usb-storage,drive=usbdisk2,bus=xhci2.0,port=1.1
         )
     fi
 

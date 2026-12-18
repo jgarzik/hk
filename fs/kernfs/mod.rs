@@ -239,6 +239,49 @@ impl Drop for Active<'_> {
     }
 }
 
+/// Temporarily releases the current thread's active reference on a `KNode` so a
+/// sysfs attribute's `store` callback can synchronously remove its own device
+/// without deadlocking in [`KNode::remove`] (Linux
+/// `kernfs_break_active_protection` / `kernfs_unbreak_active_protection`).
+pub struct ActiveBreak<'a>(&'a KNode);
+
+impl Drop for ActiveBreak<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Owned variant of [`ActiveBreak`] holding an `Arc<KNode>` (for FFI / `.ko`
+/// modules that return an opaque break guard across the C ABI).
+pub struct OwnedActiveBreak(Arc<KNode>);
+
+impl Drop for OwnedActiveBreak {
+    fn drop(&mut self) {
+        self.0.active.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl KNode {
+    /// Break active protection for the current thread (caller must already hold
+    /// an [`Active`] reference via a kernfs `show`/`store` callback).
+    pub fn break_active_protection(&self) -> ActiveBreak<'_> {
+        let v = self.active.fetch_sub(1, Ordering::AcqRel) - 1;
+        if v == DEACTIVATED {
+            self.drain.wake_all();
+        }
+        ActiveBreak(self)
+    }
+
+    /// Owned variant of [`break_active_protection`](Self::break_active_protection).
+    pub fn break_active_protection_owned(self: &Arc<Self>) -> OwnedActiveBreak {
+        let v = self.active.fetch_sub(1, Ordering::AcqRel) - 1;
+        if v == DEACTIVATED {
+            self.drain.wake_all();
+        }
+        OwnedActiveBreak(self.clone())
+    }
+}
+
 impl KNode {
     fn new(name: &[u8], mode: u16, kind: Kind) -> Self {
         Self::new_ns(name, mode, kind, 0)
@@ -530,8 +573,14 @@ impl KNode {
                 .wait_event(|| n.active.load(Ordering::Acquire) == DEACTIVATED);
             // Dropped outside the lock: they may own the object
             match &n.kind {
-                Kind::Attr(a) => drop(a.ops.write().take()),
-                Kind::Bin(b) => drop(b.ops.write().take()),
+                Kind::Attr(a) => {
+                    let old = a.ops.write().take();
+                    drop(old);
+                }
+                Kind::Bin(b) => {
+                    let old = b.ops.write().take();
+                    drop(old);
+                }
                 _ => {}
             }
         }

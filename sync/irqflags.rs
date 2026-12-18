@@ -28,6 +28,33 @@ impl IrqFlagsOps for Host {
 /// The arch's saved state, for the lock guards that carry it
 pub(super) type Raw = <Arch as IrqFlagsOps>::Flags;
 
+/// Pack `Raw` into `u64` for FFI / `.ko` module spinlock exports.
+#[inline]
+pub(super) fn raw_to_u64(f: Raw) -> u64 {
+    #[cfg(not(test))]
+    {
+        f
+    }
+    #[cfg(test)]
+    {
+        let _ = f;
+        0
+    }
+}
+
+/// Unpack `Raw` from `u64` returned by [`raw_to_u64`].
+#[inline]
+pub(super) fn raw_from_u64(v: u64) -> Raw {
+    #[cfg(not(test))]
+    {
+        v
+    }
+    #[cfg(test)]
+    {
+        let _ = v;
+    }
+}
+
 /// Mask interrupts, returning the previous state
 #[inline]
 pub(super) fn save() -> Raw {

@@ -18,6 +18,7 @@
 //! intrusive spin-leaf list: nothing allocates under either. sysfs
 //! changes take kernfs's locks (doc/LOCKING.md 3.3).
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -98,6 +99,12 @@ struct Added {
 /// Bus-specific data of a device (Linux: the structure embedding it)
 pub type DevData = Arc<dyn Any + Send + Sync>;
 
+/// Dynamic devnode callback for loadable `.ko` drivers.
+pub type DevnodeDynFn = Box<dyn Fn(&Device) -> Option<DevNode> + Send + Sync>;
+
+/// Dynamic attribute creation callback for loadable `.ko` drivers.
+pub type AttrsDynFn = Box<dyn FnOnce(&Arc<Device>) -> Result<(), KernelError>>;
+
 /// What `device_create` registers
 #[derive(Default)]
 pub struct DeviceInfo<'a> {
@@ -106,12 +113,21 @@ pub struct DeviceInfo<'a> {
     pub bus: Option<&'static BusType>,
     pub class: Option<&'static Class>,
     pub devt: Option<DevId>,
+    /// Optional devtmpfs node naming/mode callback (Linux `device_type.devnode`;
+    /// overrides `class.devnode` when set, e.g. `usb_device` -> `bus/usb/BBB/DDD`)
+    pub devnode: Option<fn(&Device) -> Option<DevNode>>,
+    /// Dynamic devnode callback (for loadable `.ko` drivers)
+    pub devnode_dyn: Option<DevnodeDynFn>,
     /// DEVTYPE (Linux device_type.name)
     pub devtype: Option<&'static str>,
+    /// Owned DEVTYPE (for loadable `.ko` drivers, freed on `Device` drop)
+    pub devtype_owned: Option<String>,
     pub data: Option<DevData>,
     /// Adds the device's attributes before it is announced (Linux
     /// dev->groups and the bus's dev_groups)
     pub attrs: Option<AttrsFn>,
+    /// Dynamic attribute creation callback (for loadable `.ko` drivers)
+    pub attrs_dyn: Option<AttrsDynFn>,
     /// Network namespace tag of its directory and class link (0: none;
     /// Linux kobject namespace of net devices)
     pub ns: u64,
@@ -146,7 +162,10 @@ pub struct Device {
     pub bus: Option<&'static BusType>,
     pub class: Option<&'static Class>,
     pub devt: Option<DevId>,
+    devnode_fn: Option<fn(&Device) -> Option<DevNode>>,
+    devnode_dyn: Option<DevnodeDynFn>,
     pub devtype: Option<&'static str>,
+    devtype_owned: Option<String>,
     data: Option<DevData>,
     attrs: Option<AttrsFn>,
     /// Network namespace tag (0: none); updated on `rename_ns`
@@ -265,6 +284,16 @@ impl Device {
 
     /// devtmpfs name and mode (Linux device_get_devnode)
     pub fn devnode(&self) -> DevNode {
+        if let Some(f) = self.devnode_fn
+            && let Some(n) = f(self)
+        {
+            return n;
+        }
+        if let Some(ref f) = self.devnode_dyn
+            && let Some(n) = f(self)
+        {
+            return n;
+        }
         if let Some(f) = self.class.and_then(|c| c.devnode)
             && let Some(n) = f(self)
         {
@@ -274,6 +303,11 @@ impl Device {
             name: self.name().replace('!', "/"),
             mode: 0,
         }
+    }
+
+    /// DEVTYPE string (static or owned).
+    pub fn devtype_str(&self) -> Option<&str> {
+        self.devtype.or(self.devtype_owned.as_deref())
     }
 
     /// SUBSYSTEM of its uevents: the bus, else the class (Linux
@@ -331,7 +365,7 @@ impl Device {
                 kv(format_args!("DEVMODE=0{:o}", n.mode));
             }
         }
-        if let Some(t) = self.devtype {
+        if let Some(t) = self.devtype_str() {
             kv(format_args!("DEVTYPE={}", t));
         }
         if let Some(d) = self.driver() {
@@ -379,7 +413,7 @@ impl Device {
 
     /// Linux device_add: each step it completes is recorded, so a
     /// failure undoes exactly those (Linux's error unwinding)
-    fn add(&self) -> Result<(), KernelError> {
+    fn add(&self, attrs_dyn: Option<AttrsDynFn>) -> Result<(), KernelError> {
         let name = self.name();
         let ns = self.ns();
         let dir = {
@@ -395,7 +429,7 @@ impl Device {
         let me = self.me.upgrade().expect("device alive");
         if let Some(c) = self.class {
             let cdir = c.dir();
-            dir.create_link(b"subsystem", cdir)?;
+            dir.create_link(b"subsystem", &cdir)?;
             cdir.create_link_ns(name.as_bytes(), &dir, ns)?;
             self.added.lock().class_link = true;
             if let Some(p) = &self.parent {
@@ -421,6 +455,9 @@ impl Device {
         if let Some(f) = self.attrs {
             f(&me)?;
         }
+        if let Some(f) = attrs_dyn {
+            f(&me)?;
+        }
         if let Some(b) = self.bus {
             b.add_device(&me)?;
             self.added.lock().bus = true;
@@ -443,9 +480,12 @@ impl Device {
         if added.bus
             && let Some(b) = self.bus
         {
+            // Release driver BEFORE removing `self` from `b.devices` so any concurrent
+            // `Driver::unregister` still sees `self` on the bus and serializes on
+            // `self.lock` before freeing `Driver` / unmapping the driver's `.ko`.
+            super::dd::device_release_driver(self);
             b.remove_device(self);
             self.added.lock().bus = false;
-            super::dd::device_release_driver(self);
         }
         if added.announced {
             super::uevent::uevent(self, super::uevent::Action::Remove);
@@ -506,13 +546,17 @@ impl Device {
 
 /// Create and register a device (Linux device_create)
 pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
+    let attrs_dyn = info.attrs_dyn;
     let d = try_arc_cyclic(|me| Device {
         name: RwLock::new(Arc::from(info.name.as_str())),
         parent: info.parent.cloned(),
         bus: info.bus,
         class: info.class,
         devt: info.devt,
+        devnode_fn: info.devnode,
+        devnode_dyn: info.devnode_dyn,
         devtype: info.devtype,
+        devtype_owned: info.devtype_owned,
         data: info.data,
         attrs: info.attrs,
         ns: AtomicU64::new(info.ns),
@@ -526,7 +570,7 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
         kset_link: crate::util::list::Link::new(),
         me: me.clone(),
     })?;
-    if let Err(e) = d.add() {
+    if let Err(e) = d.add(attrs_dyn) {
         d.undo();
         return Err(e);
     }

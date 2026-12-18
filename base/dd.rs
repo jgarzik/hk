@@ -15,6 +15,10 @@ use crate::fs::KernelError;
 /// Bind `dev` to `drv` (Linux driver_probe_device + really_probe):
 /// EBUSY if bound already; the probe's error otherwise
 pub fn driver_probe_device(drv: &'static Driver, dev: &Arc<Device>) -> Result<(), KernelError> {
+    let _probe_guard = drv.enter_probe().ok_or(KernelError::NoDevice)?;
+    let Some(drv_dir) = drv.try_dir() else {
+        return Err(KernelError::NoDevice);
+    };
     let _g = dev.lock.lock();
     if *_g {
         return Err(KernelError::NoDevice);
@@ -24,9 +28,9 @@ pub fn driver_probe_device(drv: &'static Driver, dev: &Arc<Device>) -> Result<()
     }
     let name = dev.name();
     let name = name.as_bytes();
-    drv.dir().create_link(name, dev.kobj())?;
-    if let Err(e) = dev.kobj().create_link(b"driver", drv.dir()) {
-        drv.dir().remove_child(name);
+    drv_dir.create_link(name, dev.kobj())?;
+    if let Err(e) = dev.kobj().create_link(b"driver", &drv_dir) {
+        drv_dir.remove_child(name);
         return Err(e);
     }
     dev.set_driver(Some(drv));
@@ -34,13 +38,14 @@ pub fn driver_probe_device(drv: &'static Driver, dev: &Arc<Device>) -> Result<()
         Ok(b) => {
             dev.set_bound(Some(b.into()));
             drop(_g);
+            drop(_probe_guard);
             uevent(dev, Action::Bind);
             Ok(())
         }
         Err(e) => {
             dev.set_driver(None);
             dev.kobj().remove_child(b"driver");
-            drv.dir().remove_child(name);
+            drv_dir.remove_child(name);
             crate::printkln!("{} {}: probe failed: {:?}", drv.name, dev.name(), e);
             Err(e)
         }
@@ -54,7 +59,8 @@ pub fn device_attach(dev: &Arc<Device>) -> bool {
     if dev.driver().is_some() {
         return true;
     }
-    for drv in bus.drivers() {
+    for guard in bus.drivers_probing() {
+        let drv = guard.0;
         if (bus.matches)(dev, drv) && driver_probe_device(drv, dev).is_ok() {
             return true;
         }
@@ -80,9 +86,14 @@ pub fn device_release_driver(dev: &Arc<Device>) {
     if let Some(b) = dev.set_bound(None) {
         b.remove();
     }
-    dev.set_driver(None);
     dev.kobj().remove_child(b"driver");
-    drv.dir().remove_child(dev.name().as_bytes());
+    if let Some(drv_dir) = drv.try_dir() {
+        drv_dir.remove_child(dev.name().as_bytes());
+    }
+    // Clear `dev.driver` last inside `dev.lock` so a concurrent
+    // `Driver::unregister` scanning `bus.devices()` always serializes on
+    // `dev.lock` until we are done touching `drv`.
+    dev.set_driver(None);
     drop(g);
     uevent(dev, Action::Unbind);
 }

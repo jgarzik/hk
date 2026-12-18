@@ -415,10 +415,17 @@ pub fn dentry_open_chrdev(path: &Path, raw_flags: u32) -> Result<FileRef, Kernel
     if !inode.mode().is_chrdev() {
         return Err(KernelError::NoDeviceOrAddress);
     }
-    let f_op: &'static dyn super::FileOps = crate::fs::chardev::get_chardev(inode.rdev)
+    let cdev = crate::fs::chardev::get_chardev(inode.rdev);
+    let mod_ref = match cdev.as_ref().and_then(|d| d.owner()) {
+        Some(m) => Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDeviceOrAddress)?),
+        None => None,
+    };
+    let f_op: &'static dyn super::FileOps = cdev
+        .as_ref()
         .and_then(|d| d.fops())
         .unwrap_or(&super::CHAR_FILE_OPS);
-    let file = File::new(path.dentry.clone(), Some(path.mnt.clone()), flags, f_op);
+    let mut file = File::new(path.dentry.clone(), Some(path.mnt.clone()), flags, f_op);
+    file.mod_ref = mod_ref;
     dentry_open(file)
 }
 
@@ -556,12 +563,18 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
     }
 
     // Get the file operations based on inode type
+    let mut mod_ref: Option<crate::module::ModuleRef> = None;
     let f_op: &'static dyn super::FileOps = if inode.mode().is_blkdev() {
         &super::BLOCK_FILE_OPS
     } else if inode.mode().is_fifo() {
         &crate::io::pipe::FIFO_FOPS
     } else if inode.mode().is_chrdev() {
-        crate::fs::chardev::get_chardev(inode.rdev)
+        let cdev = crate::fs::chardev::get_chardev(inode.rdev);
+        if let Some(m) = cdev.as_ref().and_then(|d| d.owner()) {
+            mod_ref =
+                Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDeviceOrAddress)?);
+        }
+        cdev.as_ref()
             .and_then(|d| d.fops())
             .unwrap_or(&super::CHAR_FILE_OPS)
     } else {
@@ -572,6 +585,7 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
     };
 
     let mut file = File::new(dentry, Some(path.mnt.clone()), flags, f_op);
+    file.mod_ref = mod_ref;
     if flags & O_ACCMODE != O_RDONLY {
         file.write_access = w;
         file.i_write = iw;

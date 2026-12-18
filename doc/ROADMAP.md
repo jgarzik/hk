@@ -121,22 +121,50 @@ and Linux (1000 dynamic fork+exec flat-slab test, cgroup OOM
 `oom_score_adj` + biggest-RSS victim selection, shmem swapout/`noswap`/
 `swapoff`, and LRU/`kswapd0`/`vm.swappiness` checks).
 
-## 6. T — device topology
+## 6. T — device topology — **DONE**
 
-Missing intermediate subsystems, built in Linux's shape (no faked
-paths):
-- T1 SCSI midlayer: Scsi_Host and the scsi_host class, the scsi bus
-  with targets and devices and their scan, sd as a scsi driver bound to
-  disk devices, scsi_device attributes, the scsi_disk class;
-  usb-storage registers a host per interface. Prerequisite of AHCI.
-- T2 USB: both xHCI root hubs (USB2 and USB3 port ranges), the hub
-  driver (port devices, port-status hotplug, route strings, B-P.P
-  names), usbfs /dev/bus/usb.
-- T3 amba bus: DT primecell devices (periphid, amba:d MODALIAS); PL011
-  and PL031 move onto it. ECAM and DT device info from the device tree
-  through arch callbacks.
-- x86 ttyS0 below the ACPI PNP0501 device waits for ACPI namespace
-  enumeration (D).
+Missing intermediate subsystems built in Linux's shape:
+- **T1 SCSI midlayer & `sg`**: `SCSI_BUS` (`/sys/bus/scsi`), `scsi_host`,
+  `scsi_device`, `scsi_disk`, and `scsi_generic` classes, `ScsiHostDev` /
+  `ScsiTarget` / `ScsiDevice` hierarchy with `INQUIRY` + `REPORT LUNS`
+  scanning, synchronous `/sys/.../delete` via `kernfs_break_active_protection`,
+  `sd` (`SD_DRIVER`) bound on `SCSI_BUS` with `gendisk` parented under
+  `H:C:I:L/block/sdX`, `/dev/sgN` (char major 21) + `SG_IO` passthrough
+  (flat, scatter-gather `sg_iovec`, and `CHECK CONDITION` sense on both
+  `/dev/sgN` and `/dev/sdX`), and `usb-storage` migrated to `scsi_host_alloc`
+  / `scsi_add_host` / `scsi_scan_host` with `GET MAX LUN` and automatic
+  `REQUEST SENSE`.
+- **T2 USB dual root hubs, `"hub"` driver, and `usbfs`**: xHCI `CAP_PROTOCOL`
+  parsing into separate USB 2.0 (`usb1`, `1d6b:0002`) and USB 3.0 (`usb2`,
+  `1d6b:0003`) root hubs; `"hub"` driver (`modules/drivers/usb/core/hub.rs`)
+  for root and external hubs with port devices (`<hub>-portN`), `maxchild`,
+  xHCI route strings / TT hub slot & port (`SlotTopology`), `B-P.P` topology
+  naming, and `usb_hub_wq` hotplug; full `usbfs` (`/dev/bus/usb/BBB/DDD`, char
+  major 189, nested `devtmpfs` subdirs, `"usbfs"` claim/release, sync
+  `CONTROL`/`BULK`, async `SUBMITURB`/`REAPURB`/`DISCARDURB` +
+  `poll(POLLOUT)`).
+- **T3 AMBA bus, ARM64 DT discovery, and RTC class**: `AMBA_BUS`
+  (`/sys/bus/amba`) with hardware PrimeCell PID/CID probing and
+  `AMBA_ID` / `MODALIAS=amba:d%08X`; dynamic ARM64 DTB parsing for
+  `pci-host-ecam-generic` (`ArchBusOps::pci_mmio()`) and enabled
+  `"arm,primecell"` nodes; `PL011_DRIVER` (`uart-pl011`) and `PL031_DRIVER`
+  (`rtc-pl031`) moved onto `AMBA_BUS`; `/sys/class/rtc/rtcN` and `/dev/rtcN`
+  (`RTC_RD_TIME` / `RTC_SET_TIME`) wired to PL031 (arm64) and `rtc_cmos` (x86).
+- **Modular kernel/driver boundary (unconditional `.ko` SCSI & USB stacks)**:
+  versioned `#[repr(C)]` kernel/driver C-ABI (`module/drv_abi.rs`,
+  `module/drv_exports.rs`) and `no_std` driver SDK (`modules/hk_mod/`) with
+  dynamic bus/class/driver/tracepoint unregistration (`ProbeGate`), open-fd /
+  open-bdev / open-tty `ModuleOwner` refcounting (`-EAGAIN` on busy `rmmod`),
+  and all 7 SCSI/USB modules (`scsi_mod`, `sd_mod`, `sg`, `usbcore`,
+  `xhci_hcd`, `usb_storage`, `ftdi_sio`) moved unconditionally out of
+  `hk-kernel` into `modules/drivers/{scsi,usb}/` and autoloaded via standard
+  `MODALIAS` + `depmod` + `/sbin/modprobe` (verified end-to-end with
+  `MODULE_USB_SCSI_LIFECYCLE` unload/reload + refcount tests).
+- x86 `ttyS0` below the ACPI `PNP0501` device waits for ACPI namespace
+  enumeration (Phase D). Verified with differential boot tests (`SYSFS_BUS_SCSI`,
+  `SCSI_SG_IO`, `USB_TOPOLOGY`, `USBFS_DEVIO`, `SYSFS_BUS_AMBA`, `RTC_CLASS`,
+  `MODULE_USB_SCSI_LIFECYCLE`) on both `hk` and reference Linux (x86-64 and
+  arm64) with dual xHCI + external `usb-hub` + downstream `usb-storage`.
 
 ## 7. V — virtual terminals
 

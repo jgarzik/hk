@@ -518,6 +518,51 @@ pub fn dma_alloc_coherent_aligned<D: DmaDevice>(
     ops()?.alloc_coherent(dev.dma_config(), size, align, Gfp::KERNEL)
 }
 
+/// Allocate coherent DMA memory for a raw DMA mask and GFP flags (used by
+/// loadable `.ko` drivers via `__ksymtab`).
+pub fn dma_alloc_coherent_raw(
+    dma_mask: u64,
+    size: usize,
+    align: usize,
+    gfp: Gfp,
+) -> Option<(*mut u8, u64)> {
+    let cfg = DmaConfig {
+        dma_mask,
+        coherent_dma_mask: dma_mask,
+    };
+    let mem = ops()?.alloc_coherent(&cfg, size, align, gfp)?;
+    Some((mem.cpu_addr, mem.dma_addr.0))
+}
+
+/// Free coherent DMA memory previously returned by [`dma_alloc_coherent_raw`].
+///
+/// # Safety
+/// `(cpu_addr, dma_addr, size)` must have been returned by
+/// `dma_alloc_coherent_raw` and no device or CPU access may remain.
+pub unsafe fn dma_free_coherent_raw(cpu_addr: *mut u8, dma_addr: u64, size: usize) {
+    if let Some(ops) = ops() {
+        ops.free_coherent(DmaCoherent {
+            cpu_addr,
+            dma_addr: DmaAddr(dma_addr),
+            size,
+        });
+    }
+}
+
+/// Sync a raw DMA address range for CPU access after device writes.
+pub fn dma_sync_for_cpu_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
+    if let Some(ops) = ops() {
+        ops.sync_for_cpu(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction);
+    }
+}
+
+/// Sync a raw DMA address range for device access before device reads.
+pub fn dma_sync_for_device_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
+    if let Some(ops) = ops() {
+        ops.sync_for_device(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction);
+    }
+}
+
 /// Free coherent DMA memory
 ///
 /// # Safety

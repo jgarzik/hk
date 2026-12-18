@@ -1,0 +1,17 @@
+[package]
+name = "hk-mod-ftdi-sio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Loadable FTDI USB Serial (ttyUSB0) driver module (ftdi_sio.ko)"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../../../hk_mod" }
+hk-usb-abi = { path = "../../usb_abi" }
+
+[lints]
+workspace = true

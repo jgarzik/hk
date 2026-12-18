@@ -3,6 +3,8 @@
 //! matched against the bus's drivers, a registered driver against its
 //! unbound devices (Linux bus_probe_device, driver_attach).
 
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -11,14 +13,14 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Once;
 
 use super::core::{DevBus, Device};
-use super::driver::{Driver, DrvBus};
+use super::driver::Driver;
 use crate::fs::KernelError;
 use crate::fs::kernfs::sysfs;
 use crate::fs::kernfs::{Attr, KNode, SysBuf};
-use crate::sync::spin::Mutex;
-use crate::util::kalloc::arc_nofail;
+use crate::sync::Mutex as SleepMutex;
+use crate::sync::spin::Mutex as SpinMutex;
+use crate::util::kalloc::{arc_nofail, try_box};
 use crate::util::klist::{Klist, KlistIter};
-use crate::util::list::List;
 
 static BUS_DIR: Once<Arc<KNode>> = Once::new();
 static SYSTEM_DIR: Once<Arc<KNode>> = Once::new();
@@ -86,15 +88,17 @@ pub struct BusType {
     pub uevent: Option<UeventFn>,
     /// Bus files of each driver directory (Linux bus->drv_groups)
     pub drv_attrs: Option<DrvAttrsFn>,
-    p: Once<BusPriv>,
+    /// Opaque context for dynamically registered (`.ko`) buses
+    pub priv_ctx: usize,
+    p: SpinMutex<Option<BusPriv>>,
     /// Probe new devices and drivers (drivers_autoprobe)
     autoprobe: AtomicBool,
     /// Devices in registration order (Linux klist_devices), walked while
     /// devices come and go
     devices: Klist<DevBus>,
-    /// Registered drivers (Linux klist_drivers), never unregistered: a
-    /// walk steps under the lock and may sleep between drivers
-    drivers: Mutex<List<DrvBus>>,
+    /// Registered drivers (Linux klist_drivers); snapshot cloned on walk so
+    /// drivers can safely register and unregister concurrently.
+    drivers: SleepMutex<Vec<&'static Driver>>,
 }
 
 /// drivers_autoprobe (Linux bus_attr_drivers_autoprobe)
@@ -180,44 +184,137 @@ impl BusType {
             matches,
             uevent,
             drv_attrs,
-            p: Once::new(),
+            priv_ctx: 0,
+            p: SpinMutex::new(None),
             autoprobe: AtomicBool::new(true),
             devices: Klist::new(),
-            drivers: Mutex::new(List::new()),
+            drivers: SleepMutex::new(Vec::new()),
         }
     }
 
-    fn p(&self) -> &BusPriv {
-        self.p.get().expect("bus registered")
+    /// Dynamically allocate and register a bus (for loadable `.ko` bus modules).
+    /// Must be paired with [`BusType::unregister_dynamic`] once all devices and
+    /// drivers on the bus have been removed.
+    pub fn register_dynamic(
+        name: String,
+        matches: fn(&Device, &'static Driver) -> bool,
+        uevent: Option<UeventFn>,
+        drv_attrs: Option<DrvAttrsFn>,
+        priv_ctx: usize,
+    ) -> Result<&'static Self, KernelError> {
+        let name_box: Box<str> = name.into_boxed_str();
+        let name_static: &'static str = Box::leak(name_box);
+        let bus_box = match try_box(Self {
+            name: name_static,
+            matches,
+            uevent,
+            drv_attrs,
+            priv_ctx,
+            p: SpinMutex::new(None),
+            autoprobe: AtomicBool::new(true),
+            devices: Klist::new(),
+            drivers: SleepMutex::new(Vec::new()),
+        }) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: `name_static` was freshly leaked above and never published.
+                unsafe { drop(Box::from_raw(core::ptr::from_ref(name_static).cast_mut())) };
+                return Err(e);
+            }
+        };
+        let bus: &'static Self = Box::leak(bus_box);
+        if let Err(e) = bus.try_register() {
+            // SAFETY: `bus` and `name_static` were just leaked above and never published.
+            unsafe {
+                drop(Box::from_raw(core::ptr::from_ref(bus).cast_mut()));
+                drop(Box::from_raw(core::ptr::from_ref(name_static).cast_mut()));
+            }
+            return Err(e);
+        }
+        Ok(bus)
+    }
+
+    /// Unregister and free a bus previously created with [`BusType::register_dynamic`].
+    ///
+    /// # Safety
+    /// Caller must ensure no devices, drivers, or external references to `bus` remain.
+    pub unsafe fn unregister_dynamic(bus: &'static Self) {
+        bus.unregister();
+        let name_ptr = core::ptr::from_ref(bus.name).cast_mut();
+        // SAFETY: `bus` and `name_ptr` were allocated via `Box::leak` in `register_dynamic`
+        // and no references remain after `unregister()`.
+        unsafe {
+            drop(Box::from_raw(core::ptr::from_ref(bus).cast_mut()));
+            drop(Box::from_raw(name_ptr));
+        }
     }
 
     /// /sys/bus/<name> (the target of `subsystem` links)
-    pub fn dir(&self) -> &Arc<KNode> {
-        &self.p().dir
+    pub fn dir(&self) -> Arc<KNode> {
+        self.p.lock().as_ref().expect("bus registered").dir.clone()
     }
 
-    pub(super) fn drivers_dir(&self) -> &Arc<KNode> {
-        &self.p().drivers_dir
+    pub(super) fn drivers_dir(&self) -> Arc<KNode> {
+        self.p
+            .lock()
+            .as_ref()
+            .expect("bus registered")
+            .drivers_dir
+            .clone()
+    }
+
+    fn devices_dir(&self) -> Arc<KNode> {
+        self.p
+            .lock()
+            .as_ref()
+            .expect("bus registered")
+            .devices_dir
+            .clone()
+    }
+
+    /// Fallible `bus_register` used by dynamic buses.
+    pub fn try_register(&'static self) -> Result<(), KernelError> {
+        if self.p.lock().is_some() {
+            return Ok(());
+        }
+        let root = BUS_DIR.get().expect("buses_init");
+        let dir = root.create_dir(self.name.as_bytes(), 0o755)?;
+        let make = (|| -> Result<BusPriv, KernelError> {
+            dir.create_file(b"uevent", 0o200, arc_nofail(BusUevent(self)))?;
+            let devices_dir = dir.create_dir(b"devices", 0o755)?;
+            let drivers_dir = dir.create_dir(b"drivers", 0o755)?;
+            dir.create_file(b"drivers_probe", 0o200, arc_nofail(DriversProbe(self)))?;
+            dir.create_file(b"drivers_autoprobe", 0o644, arc_nofail(Autoprobe(self)))?;
+            Ok(BusPriv {
+                dir: dir.clone(),
+                devices_dir,
+                drivers_dir,
+            })
+        })();
+        match make {
+            Ok(priv_state) => {
+                *self.p.lock() = Some(priv_state);
+                Ok(())
+            }
+            Err(e) => {
+                dir.remove();
+                Err(e)
+            }
+        }
     }
 
     /// Linux bus_register
     pub fn register(&'static self) {
-        self.p.call_once(|| {
-            let root = BUS_DIR.get().expect("buses_init");
-            let dir = root
-                .create_dir(self.name.as_bytes(), 0o755)
-                .expect("bus directory");
-            let _ = dir.create_file(b"uevent", 0o200, arc_nofail(BusUevent(self)));
-            let devices_dir = dir.create_dir(b"devices", 0o755).expect("bus devices");
-            let drivers_dir = dir.create_dir(b"drivers", 0o755).expect("bus drivers");
-            let _ = dir.create_file(b"drivers_probe", 0o200, arc_nofail(DriversProbe(self)));
-            let _ = dir.create_file(b"drivers_autoprobe", 0o644, arc_nofail(Autoprobe(self)));
-            BusPriv {
-                dir,
-                devices_dir,
-                drivers_dir,
-            }
-        });
+        self.try_register().expect("bus_register");
+    }
+
+    /// Linux bus_unregister: remove `/sys/bus/<name>` after all devices and
+    /// drivers on the bus have been removed.
+    pub fn unregister(&self) {
+        let prev = self.p.lock().take();
+        if let Some(priv_state) = prev {
+            priv_state.dir.remove();
+        }
     }
 
     pub fn autoprobe(&self) -> bool {
@@ -226,26 +323,36 @@ impl BusType {
 
     /// Linux bus_add_device: links, then the bus list
     pub(super) fn add_device(&self, dev: &Arc<Device>) -> Result<(), KernelError> {
-        let p = self.p();
-        dev.kobj().create_link(b"subsystem", &p.dir)?;
-        p.devices_dir
-            .create_link(dev.name().as_bytes(), dev.kobj())?;
+        let dir = self.dir();
+        let devs = self.devices_dir();
+        dev.kobj().create_link(b"subsystem", &dir)?;
+        devs.create_link(dev.name().as_bytes(), dev.kobj())?;
         self.devices.add_tail(dev.clone());
         Ok(())
     }
 
     /// Linux bus_remove_device
     pub(super) fn remove_device(&self, dev: &Device) {
-        self.p().devices_dir.remove_child(dev.name().as_bytes());
+        let devs = self.p.lock().as_ref().map(|p| p.devices_dir.clone());
+        if let Some(devs) = devs {
+            devs.remove_child(dev.name().as_bytes());
+        }
         self.devices.del(dev);
     }
 
-    /// Linux bus_add_driver's klist_add_tail; once per driver
+    /// Linux bus_add_driver: append driver if not already registered
     pub(super) fn add_driver(&self, drv: &'static Driver) {
         let mut l = self.drivers.lock();
-        if !drv.bus_link.is_linked() {
-            // SAFETY: a 'static driver, linked once and never unlinked
-            unsafe { l.push_back(drv) };
+        if !l.iter().any(|&d| core::ptr::eq(d, drv)) {
+            l.push(drv);
+        }
+    }
+
+    /// Remove `drv` from the bus's driver list (Linux bus_remove_driver)
+    pub(super) fn remove_driver(&self, drv: &'static Driver) {
+        let mut l = self.drivers.lock();
+        if let Some(pos) = l.iter().position(|&d| core::ptr::eq(d, drv)) {
+            l.remove(pos);
         }
     }
 
@@ -255,39 +362,25 @@ impl BusType {
         self.devices.iter()
     }
 
-    /// The bus's drivers (Linux bus_for_each_drv)
-    pub fn drivers(&self) -> Drivers<'_> {
-        Drivers {
-            bus: self,
-            cur: None,
+    /// Snapshot of the bus's currently registered drivers, each holding an active
+    /// `ProbeGuard` acquired under `self.drivers` so concurrent `Driver::unregister`
+    /// cannot free a driver while `device_attach` matches or probes it.
+    pub(super) fn drivers_probing(&self) -> Vec<super::driver::ProbeGuard<'static>> {
+        let l = self.drivers.lock();
+        let mut out = Vec::new();
+        if out.try_reserve_exact(l.len()).is_err() {
+            return out;
         }
+        for &d in l.iter() {
+            if let Some(g) = d.enter_probe() {
+                out.push(g);
+            }
+        }
+        out
     }
 
     /// Linux bus_find_device_by_name
     pub fn find_device(&self, name: &[u8]) -> Option<Arc<Device>> {
         self.devices.find(|d| d.name().as_bytes() == name)
-    }
-}
-
-/// A walk over a bus's drivers, stepping under the list's lock
-pub struct Drivers<'a> {
-    bus: &'a BusType,
-    cur: Option<&'static Driver>,
-}
-
-impl Iterator for Drivers<'_> {
-    type Item = &'static Driver;
-
-    fn next(&mut self) -> Option<&'static Driver> {
-        let l = self.bus.drivers.lock();
-        let p = match self.cur {
-            // SAFETY: a driver on the list stays on it (never removed)
-            Some(c) => unsafe { l.next(c) },
-            None => l.front(),
-        }?;
-        // SAFETY: every driver on the list is 'static
-        let d: &'static Driver = unsafe { &*p };
-        self.cur = Some(d);
-        Some(d)
     }
 }

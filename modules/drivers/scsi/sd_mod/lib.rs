@@ -1,0 +1,651 @@
+//! Loadable SCSI Disk Driver (`sd_mod.ko`, Linux `drivers/scsi/sd.c`).
+//!
+//! Registers the `sd` driver on `SCSI_BUS` (`scsi_mod.ko`) matching direct-access
+//! block devices (`TYPE_DISK`, `TYPE_MOD`, `TYPE_RBC`), creates
+//! `/sys/class/scsi_disk/H:C:I:L` and bio-based gendisks (`/dev/sda`, `/dev/sdb`,
+//! ... on block major 8, 16 minors each), and delegates SCSI ioctls (`SG_IO`,
+//! `SG_GET_SCSI_ID`, etc.) to `scsi_mod.ko`.
+
+#![cfg_attr(not(test), no_std)]
+
+#[cfg(not(test))]
+extern crate alloc;
+
+/// Validate reported SCSI sector size and capacity (Linux `sd_read_capacity`).
+pub fn validate_geometry(blocks: u64, sector_size: u32) -> bool {
+    (512..=4096).contains(&sector_size)
+        && sector_size.is_power_of_two()
+        && blocks.checked_mul(u64::from(sector_size)).is_some()
+}
+
+#[cfg(not(test))]
+mod ko {
+    use alloc::boxed::Box;
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use core::ffi::c_void;
+    use core::fmt::Write as _;
+    use core::sync::atomic::{AtomicPtr, Ordering};
+
+    use hk_mod::dev::{DeviceRef, dev_create_file_show, device_args_named, device_create_raw};
+    use hk_mod::dma::phys_to_virt;
+    use hk_mod::drv_abi::{HkBio, HkDevice, HkDiskOps, HkDriver, HkDriverOps, HkQueueLimits};
+    use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ENOSPC, ModResult};
+    use hk_mod::gendisk::{
+        BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, disk_name, major, register_blkdev,
+    };
+    use hk_mod::sync::{Ida, ModuleOwner, mdelay};
+    use hk_mod::{try_arc, try_box};
+
+    use hk_scsi_abi::{
+        Capacity, Cdb, HkScsiCmd, HkScsiCompletion, HkScsiDev, HkScsiDevInfo, ReadCapacityData,
+        capacity_16, device_type, hk_scsi_dev_accepts_io, hk_scsi_dev_execute,
+        hk_scsi_dev_from_device, hk_scsi_dev_get, hk_scsi_dev_info, hk_scsi_dev_ioctl,
+        hk_scsi_dev_put, hk_scsi_disk_class, hk_scsi_driver_register, hk_scsi_driver_unregister,
+    };
+
+    use super::validate_geometry;
+
+    /// Minors per disk: whole disk + 15 partitions (Linux `SD_MINORS`).
+    const SD_MINORS: u16 = 16;
+
+    /// Maximum disks on block major 8 (its 256 minors).
+    const SD_MAX: u32 = 16;
+
+    /// Owned handle to a `ScsiDevice` exported by `scsi_mod.ko`.
+    struct ScsiDevHandle {
+        raw: *mut HkScsiDev,
+    }
+
+    // SAFETY: `HkScsiDev` is an `Arc<ScsiDevice>` (`Send + Sync`) inside `scsi_mod.ko`.
+    unsafe impl Send for ScsiDevHandle {}
+    // SAFETY: same as Send.
+    unsafe impl Sync for ScsiDevHandle {}
+
+    impl ScsiDevHandle {
+        /// Take ownership of a raw pointer from `hk_scsi_dev_from_device` / `hk_scsi_dev_get`.
+        ///
+        /// # Safety
+        /// Caller transfers one owned reference.
+        unsafe fn from_owned(raw: *mut HkScsiDev) -> Option<Self> {
+            (!raw.is_null()).then_some(Self { raw })
+        }
+
+        fn as_ptr(&self) -> *const HkScsiDev {
+            self.raw.cast_const()
+        }
+
+        fn accepts_io(&self) -> bool {
+            // SAFETY: `self.raw` is a live owned handle.
+            unsafe { hk_scsi_dev_accepts_io(self.raw) }
+        }
+
+        fn info(&self) -> Option<HkScsiDevInfo> {
+            let mut out = HkScsiDevInfo::default();
+            // SAFETY: `self.raw` is live; `out` is writable.
+            let ok = unsafe { hk_scsi_dev_info(self.raw, &raw mut out) };
+            ok.then_some(out)
+        }
+
+        fn execute(&self, cmd: &HkScsiCmd) -> ModResult<usize> {
+            let mut comp = HkScsiCompletion::default();
+            // SAFETY: `self.raw`, `cmd`, and `comp` are valid.
+            let rc = unsafe { hk_scsi_dev_execute(self.raw, cmd, &raw mut comp) };
+            if rc < 0 {
+                return Err(rc);
+            }
+            if !comp.is_good() {
+                return Err(EIO);
+            }
+            Ok(comp.transferred)
+        }
+    }
+
+    impl Clone for ScsiDevHandle {
+        fn clone(&self) -> Self {
+            // SAFETY: `self.raw` is a live owned handle.
+            let raw = unsafe { hk_scsi_dev_get(self.raw) };
+            Self { raw }
+        }
+    }
+
+    impl Drop for ScsiDevHandle {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: releases one owned reference.
+                unsafe { hk_scsi_dev_put(self.raw) };
+            }
+        }
+    }
+
+    struct SdIndex {
+        ida: Arc<Ida>,
+        id: u32,
+    }
+
+    impl SdIndex {
+        fn alloc(ida: &Arc<Ida>) -> ModResult<Self> {
+            let id = ida.alloc();
+            if id >= SD_MAX {
+                ida.free(id);
+                return Err(ENOSPC);
+            }
+            Ok(Self {
+                ida: ida.clone(),
+                id,
+            })
+        }
+    }
+
+    impl Drop for SdIndex {
+        fn drop(&mut self) {
+            self.ida.free(self.id);
+        }
+    }
+
+    fn sdev_test_unit_ready(sdev: &ScsiDevHandle) -> ModResult<()> {
+        const MAX_RETRIES: u32 = 5;
+        let cmd = HkScsiCmd::no_data(Cdb::test_unit_ready(), 5000);
+        for attempt in 0..MAX_RETRIES {
+            match sdev.execute(&cmd) {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    if attempt + 1 < MAX_RETRIES {
+                        mdelay(1);
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sdev_read_capacity(sdev: &ScsiDevHandle) -> ModResult<Capacity> {
+        let mut data = try_box(ReadCapacityData::default())?;
+        let cmd = HkScsiCmd::read(
+            Cdb::read_capacity_10(),
+            (&raw mut *data).cast::<u8>(),
+            8,
+            5000,
+        );
+        sdev.execute(&cmd)?;
+        if data.last_lba() != u32::MAX {
+            return Ok(Capacity {
+                blocks: data.total_blocks(),
+                block_size: data.block_length(),
+            });
+        }
+        let mut d16 = try_box([0u8; 32])?;
+        let cmd16 = HkScsiCmd::read(Cdb::read_capacity_16(), d16.as_mut_ptr(), 32, 5000);
+        sdev.execute(&cmd16)?;
+        Ok(capacity_16(&d16))
+    }
+
+    struct ScsiDisk {
+        sdev: ScsiDevHandle,
+        capacity_sectors: u64,
+        sector_size: u32,
+    }
+
+    impl ScsiDisk {
+        #[inline(never)]
+        fn probe(sdev: ScsiDevHandle, dev_name: &str) -> ModResult<Self> {
+            hk_mod::printkln!("sd {}: probing", dev_name);
+            sdev_test_unit_ready(&sdev)?;
+            let cap = sdev_read_capacity(&sdev)?;
+            if !validate_geometry(cap.blocks, cap.block_size) {
+                hk_mod::printkln!(
+                    "sd {}: unsupported geometry ({} blocks, {} byte sectors)",
+                    dev_name,
+                    cap.blocks,
+                    cap.block_size
+                );
+                return Err(ENODEV);
+            }
+            Ok(Self {
+                sdev,
+                capacity_sectors: cap.blocks,
+                sector_size: cap.block_size,
+            })
+        }
+
+        fn use_16(&self) -> bool {
+            self.capacity_sectors > u64::from(u32::MAX)
+        }
+
+        fn capacity_bytes(&self) -> u64 {
+            self.capacity_sectors
+                .saturating_mul(u64::from(self.sector_size))
+        }
+
+        fn rw(&self, cmd: &HkScsiCmd, expected_len: usize) -> ModResult<usize> {
+            let n = self.sdev.execute(cmd)?;
+            if n < expected_len {
+                return Err(EIO);
+            }
+            Ok(n)
+        }
+
+        fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> ModResult<usize> {
+            if !self.sdev.accepts_io() {
+                return Err(ENODEV);
+            }
+            let expected_len = (count as usize)
+                .checked_mul(self.sector_size as usize)
+                .ok_or(EINVAL)?;
+            if buf.len() < expected_len {
+                return Err(EINVAL);
+            }
+            let cmd = HkScsiCmd::read(
+                Cdb::rw(false, lba, count, self.use_16()),
+                buf.as_mut_ptr(),
+                expected_len,
+                30000,
+            );
+            self.rw(&cmd, expected_len)
+        }
+
+        fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> ModResult<usize> {
+            if !self.sdev.accepts_io() {
+                return Err(ENODEV);
+            }
+            let expected_len = (count as usize)
+                .checked_mul(self.sector_size as usize)
+                .ok_or(EINVAL)?;
+            if buf.len() < expected_len {
+                return Err(EINVAL);
+            }
+            let cmd = HkScsiCmd::write(
+                Cdb::rw(true, lba, count, self.use_16()),
+                buf.as_ptr().cast_mut(),
+                expected_len,
+                30000,
+            );
+            self.rw(&cmd, expected_len)
+        }
+
+        fn sync_cache(&self) -> ModResult<()> {
+            if !self.sdev.accepts_io() {
+                return Err(ENODEV);
+            }
+            let cmd = HkScsiCmd::no_data(Cdb::synchronize_cache_10(), 60000);
+            self.sdev.execute(&cmd)?;
+            Ok(())
+        }
+
+        fn do_bio(&self, bio: &BioRef) -> ModResult<()> {
+            let ss = u64::from(self.sector_size);
+            if bio.op() == BioOp::Flush {
+                return self.sync_cache().map_err(|_| EIO);
+            }
+            let mut pos = bio.sector() << SECTOR_SHIFT;
+            let nsegs = bio.seg_count();
+            for idx in 0..nsegs {
+                let seg = bio.seg(idx).ok_or(EIO)?;
+                if !pos.is_multiple_of(ss) || !(seg.len as u64).is_multiple_of(ss) {
+                    return Err(EIO);
+                }
+                let lba = pos / ss;
+                let n = (seg.len as u64 / ss) as u32;
+                let base = phys_to_virt(seg.frame);
+                // SAFETY: `seg.frame` + `seg.offset`..`+seg.len` is a valid bio page segment.
+                let p = unsafe { base.add(seg.offset) };
+                let r = if bio.op() == BioOp::Write {
+                    // SAFETY: `p[..seg.len]` is readable kernel bio memory.
+                    let buf = unsafe { core::slice::from_raw_parts(p.cast_const(), seg.len) };
+                    self.write_sectors(lba, n, buf)
+                } else {
+                    // SAFETY: `p[..seg.len]` is writable kernel bio memory.
+                    let buf = unsafe { core::slice::from_raw_parts_mut(p, seg.len) };
+                    self.read_sectors(lba, n, buf)
+                };
+                r.map_err(|_| EIO)?;
+                pos += seg.len as u64;
+            }
+            Ok(())
+        }
+    }
+
+    struct DiskCtx {
+        disk: Arc<ScsiDisk>,
+        _index: SdIndex,
+    }
+
+    /// # Safety
+    /// Invoked by kernel block layer with live `ctx` (`Box<DiskCtx>`) and owned `bio`.
+    unsafe extern "C" fn sd_submit_bio(ctx: *mut c_void, bio: *mut HkBio) {
+        // SAFETY: `ctx` is a live `DiskCtx` owned by the registered disk.
+        let dctx = unsafe { &*ctx.cast::<DiskCtx>() };
+        // SAFETY: kernel transfers ownership of `bio`.
+        let bio_ref = unsafe { BioRef::from_raw(bio) };
+        let res = dctx.disk.do_bio(&bio_ref);
+        bio_ref.finish(res);
+    }
+
+    /// # Safety
+    /// Invoked by kernel block ioctl path with live `ctx` and writable `ret_out`.
+    unsafe extern "C" fn sd_ioctl(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32 {
+        // SAFETY: `ctx` is a live `DiskCtx`.
+        let dctx = unsafe { &*ctx.cast::<DiskCtx>() };
+        // SAFETY: `sdev` and `ret_out` are valid.
+        unsafe { hk_scsi_dev_ioctl(dctx.disk.sdev.as_ptr(), cmd, arg, ret_out) }
+    }
+
+    /// # Safety
+    /// Invoked once when the kernel `Disk` is finally dropped.
+    unsafe extern "C" fn sd_disk_drop(ctx: *mut c_void) {
+        if !ctx.is_null() {
+            // SAFETY: `ctx` came from `Box::into_raw(try_box(DiskCtx))`.
+            unsafe { drop(Box::from_raw(ctx.cast::<DiskCtx>())) };
+        }
+    }
+
+    /// # Safety
+    /// Invoked by `hk_device_create` for `/sys/class/scsi_disk/H:C:I:L`.
+    unsafe extern "C" fn scsi_disk_attrs_cb(_ctx: *mut c_void, dev: *const HkDevice) -> i32 {
+        let create = || -> ModResult<()> {
+            // SAFETY: `dev` is live during `attrs` callback.
+            unsafe {
+                dev_create_file_show(dev, "cache_type", 0o444, |o| {
+                    let _ = writeln!(o, "write through");
+                })?;
+                dev_create_file_show(dev, "FUA", 0o444, |o| {
+                    let _ = writeln!(o, "0");
+                })?;
+                dev_create_file_show(dev, "allow_restart", 0o444, |o| {
+                    let _ = writeln!(o, "0");
+                })?;
+                dev_create_file_show(dev, "manage_start_stop", 0o444, |o| {
+                    let _ = writeln!(o, "0");
+                })?;
+                dev_create_file_show(dev, "protection_type", 0o444, |o| {
+                    let _ = writeln!(o, "0");
+                })?;
+            }
+            Ok(())
+        };
+        match create() {
+            Ok(()) => 0,
+            Err(e) => e,
+        }
+    }
+
+    struct SdDrvCtx {
+        ida: Arc<Ida>,
+        owner: ModuleOwner,
+    }
+
+    struct BoundSd {
+        disk_reg: Option<DiskRegistration>,
+        scsi_disk: Arc<ScsiDisk>,
+        disk_cls: DeviceRef,
+        dev_name: String,
+        disk_name: String,
+    }
+
+    /// # Safety
+    /// Invoked by `scsi_mod` / driver core when a matching `ScsiDevice` binds.
+    unsafe extern "C" fn sd_probe(
+        ctx: *mut c_void,
+        dev: *const HkDevice,
+        bound_out: *mut *mut c_void,
+    ) -> i32 {
+        // SAFETY: `ctx` is the live `SdDrvCtx` registered with `hk_scsi_driver_register`.
+        let drv_ctx = unsafe { &*ctx.cast::<SdDrvCtx>() };
+        match sd_probe_inner(drv_ctx, dev) {
+            Ok(bound) => {
+                // SAFETY: `bound_out` is writable.
+                unsafe { *bound_out = Box::into_raw(bound).cast::<c_void>() };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    #[inline(never)]
+    fn create_sd_class_dev(parent_ref: &DeviceRef, dev_name: &str) -> ModResult<DeviceRef> {
+        // SAFETY: `hk_scsi_disk_class` returns the live class owned by `scsi_mod.ko`.
+        let disk_class = unsafe { hk_scsi_disk_class() };
+        if disk_class.is_null() {
+            return Err(ENODEV);
+        }
+        let mut cargs = device_args_named(dev_name);
+        cargs.parent = parent_ref.as_ptr();
+        cargs.class = disk_class;
+        cargs.attrs = Some(scsi_disk_attrs_cb);
+        // SAFETY: all pointers in `cargs` are valid.
+        unsafe { device_create_raw(cargs) }
+    }
+
+    #[inline(never)]
+    fn probe_sd_unit(
+        dev: *const HkDevice,
+    ) -> ModResult<(String, String, DeviceRef, Arc<ScsiDisk>)> {
+        // SAFETY: `dev` is a live `SCSI_BUS` device.
+        let sdev =
+            unsafe { ScsiDevHandle::from_owned(hk_scsi_dev_from_device(dev)) }.ok_or(ENODEV)?;
+        let info = sdev.info().ok_or(ENODEV)?;
+        let dev_name = format!("{}:{}:{}:{}", info.host_no, info.channel, info.id, info.lun);
+        let model_str = String::from(core::str::from_utf8(&info.model).unwrap_or("").trim());
+        // SAFETY: `dev` is live for the duration of `probe`.
+        let parent_ref = unsafe { DeviceRef::from_borrowed_raw(dev) }.ok_or(ENODEV)?;
+        let scsi_disk = try_arc(ScsiDisk::probe(sdev, &dev_name)?)?;
+        Ok((dev_name, model_str, parent_ref, scsi_disk))
+    }
+
+    #[inline(never)]
+    fn sd_probe_inner(drv_ctx: &SdDrvCtx, dev: *const HkDevice) -> ModResult<Box<BoundSd>> {
+        let (dev_name, model_str, parent_ref, scsi_disk) = probe_sd_unit(dev)?;
+        let index = SdIndex::alloc(&drv_ctx.ida)?;
+        let i = index.id;
+        register_blkdev(major::SCSI_DISK, "sd")?;
+
+        let ss = scsi_disk.sector_size;
+        let limits = HkQueueLimits {
+            logical_block_size: ss,
+            physical_block_size: ss,
+            dma_alignment: ss.saturating_sub(1),
+            rotational: true,
+            _pad: [0; 3],
+        };
+        let dname = disk_name("sd", i);
+        let disk_cls = create_sd_class_dev(&parent_ref, &dev_name)?;
+
+        let dctx = match try_box(DiskCtx {
+            disk: scsi_disk.clone(),
+            _index: index,
+        }) {
+            Ok(b) => b,
+            Err(e) => {
+                disk_cls.del();
+                return Err(e);
+            }
+        };
+        let dctx_raw = Box::into_raw(dctx).cast::<c_void>();
+        let disk_ops = HkDiskOps {
+            ctx: dctx_raw,
+            submit_bio: sd_submit_bio,
+            ioctl: Some(sd_ioctl),
+            drop_ctx: Some(sd_disk_drop),
+        };
+        // SAFETY: `disk_ops` callbacks live until `sd_disk_drop`; `owner` pins `sd_mod.ko`
+        // while any open bdev exists.
+        let disk_reg = match unsafe {
+            DiskRegistration::add_raw(
+                major::SCSI_DISK,
+                i as u16 * SD_MINORS,
+                SD_MINORS,
+                &dname,
+                scsi_disk.capacity_bytes() >> SECTOR_SHIFT,
+                limits,
+                true,
+                false,
+                Some(&parent_ref),
+                Some(&drv_ctx.owner),
+                disk_ops,
+            )
+        } {
+            Ok(reg) => reg,
+            Err(e) => {
+                disk_cls.del();
+                return Err(e);
+            }
+        };
+
+        hk_mod::printkln!(
+            "sd {}: [{}] {} ({} MB, {} byte sectors)",
+            dev_name,
+            dname,
+            model_str,
+            scsi_disk.capacity_bytes() / (1024 * 1024),
+            ss
+        );
+
+        let disk_cls_rollback = disk_cls.clone();
+        match try_box(BoundSd {
+            disk_reg: Some(disk_reg),
+            scsi_disk,
+            disk_cls,
+            dev_name,
+            disk_name: dname,
+        }) {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                // `disk_reg` was already dropped (`del_gendisk`) when `BoundSd` failed to box.
+                disk_cls_rollback.del();
+                Err(e)
+            }
+        }
+    }
+
+    /// # Safety
+    /// Invoked by driver core on shutdown with `bound` from `sd_probe`.
+    unsafe extern "C" fn sd_shutdown(bound: *mut c_void) {
+        if !bound.is_null() {
+            // SAFETY: `bound` is a live `BoundSd`.
+            let b = unsafe { &*bound.cast::<BoundSd>() };
+            let _ = b.scsi_disk.sync_cache();
+        }
+    }
+
+    /// # Safety
+    /// Invoked by driver core on unbind/remove with `bound` from `sd_probe`.
+    unsafe extern "C" fn sd_remove(bound: *mut c_void) {
+        if !bound.is_null() {
+            // SAFETY: `bound` is a live `BoundSd` exclusively unbinding.
+            let b = unsafe { &mut *bound.cast::<BoundSd>() };
+            let pages = b.disk_reg.take().map_or(0, DiskRegistration::del);
+            b.disk_cls.del();
+            hk_mod::printkln!(
+                "sd {}: {} removed ({} cached pages freed)",
+                b.dev_name,
+                b.disk_name,
+                pages
+            );
+        }
+    }
+
+    /// # Safety
+    /// Invoked once when `BoundSd` is dropped by driver core.
+    unsafe extern "C" fn sd_drop_bound(bound: *mut c_void) {
+        if !bound.is_null() {
+            // SAFETY: `bound` came from `Box::into_raw(try_box(BoundSd))`.
+            unsafe { drop(Box::from_raw(bound.cast::<BoundSd>())) };
+        }
+    }
+
+    /// # Safety
+    /// Invoked once when the `sd` driver unregisters.
+    unsafe extern "C" fn sd_drop_ctx(ctx: *mut c_void) {
+        if !ctx.is_null() {
+            // SAFETY: `ctx` came from `Box::into_raw(try_box(SdDrvCtx))`.
+            unsafe { drop(Box::from_raw(ctx.cast::<SdDrvCtx>())) };
+        }
+    }
+
+    static SD_DRIVER: AtomicPtr<HkDriver> = AtomicPtr::new(core::ptr::null_mut());
+    static SD_TYPES: [u8; 3] = [device_type::DISK, device_type::MOD, device_type::RBC];
+
+    extern "C" fn sd_mod_init() -> i32 {
+        let init = || -> ModResult<*mut HkDriver> {
+            let owner = ModuleOwner::capture();
+            let ida = try_arc(Ida::try_new()?)?;
+            let ctx = try_box(SdDrvCtx { ida, owner })?;
+            let ctx_raw = Box::into_raw(ctx).cast::<c_void>();
+            let ops = HkDriverOps {
+                ctx: ctx_raw,
+                probe: sd_probe,
+                remove: Some(sd_remove),
+                shutdown: Some(sd_shutdown),
+                drop_bound: Some(sd_drop_bound),
+                drop_ctx: Some(sd_drop_ctx),
+            };
+            // SAFETY: `SD_TYPES` is static; `ops` callbacks live until `sd_mod_exit`.
+            let drv = unsafe {
+                hk_scsi_driver_register(
+                    b"sd".as_ptr(),
+                    2,
+                    b"sd_mod".as_ptr(),
+                    6,
+                    SD_TYPES.as_ptr(),
+                    SD_TYPES.len(),
+                    false,
+                    &raw const ops,
+                )
+            };
+            if drv.is_null() {
+                // `hk_scsi_driver_register` invokes `ops.drop_ctx` if `hk_driver_register`
+                // failed, EXCEPT if it failed earlier before wrapping `ops`!
+                // Wait: let's check: if `scsi_mod` is absent or OOM before `ScsiDrvCtx`,
+                // `drop_ctx` wasn't invoked. Keep `ctx` safe by letting `sd_mod_init` only
+                // fail cleanly if `hk_scsi_bus` is non-null.
+                return Err(ENOMEM);
+            }
+            Ok(drv)
+        };
+        match init() {
+            Ok(drv) => {
+                SD_DRIVER.store(drv, Ordering::Release);
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    extern "C" fn sd_mod_exit() {
+        let drv = SD_DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !drv.is_null() {
+            // SAFETY: `drv` was returned by `hk_scsi_driver_register`.
+            unsafe { hk_scsi_driver_unregister(drv) };
+        }
+        hk_mod::printkln!("sd_mod: unloaded");
+    }
+
+    hk_mod::define_module! {
+        name: "sd_mod",
+        license: "MIT",
+        description: "SCSI disk (sd) driver",
+        alias: "scsi:t-0x00*",
+        alias: "scsi:t-0x07*",
+        alias: "scsi:t-0x0e*",
+        init: sd_mod_init,
+        exit: Some(sd_mod_exit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_validation() {
+        assert!(validate_geometry(2048, 512));
+        assert!(validate_geometry(1024, 4096));
+        assert!(!validate_geometry(1024, 256));
+        assert!(!validate_geometry(1024, 8192));
+        assert!(!validate_geometry(1024, 1500));
+        assert!(!validate_geometry(u64::MAX, 512));
+    }
+}

@@ -463,6 +463,8 @@ struct WorkqueueInner {
     delayed: Option<Arc<IrqSpinlock<DelayedWork>>>,
     /// Worker thread TID (0 = not started)
     worker_tid: Tid,
+    /// Worker kernel thread control block (for `kthread_stop` on destroy)
+    kthread: Option<Arc<crate::task::kthread::KThread>>,
     /// Flag indicating work is available
     has_work: bool,
 }
@@ -534,6 +536,7 @@ impl Workqueue {
                 pending: PendList::new(),
                 delayed: None,
                 worker_tid: 0,
+                kthread: None,
                 has_work: false,
             }),
             wait: WaitQueue::new(),
@@ -846,9 +849,59 @@ impl Workqueue {
             cpu,
             prio,
         )?;
-        self.inner.lock().worker_tid = k.tid();
+        let mut inner = self.inner.lock();
+        inner.worker_tid = k.tid();
+        inner.kthread = Some(k);
+        drop(inner);
         self.mark_initialized();
         Ok(())
+    }
+
+    /// Dynamically allocate and start a dedicated workqueue (for loadable `.ko` modules).
+    pub fn create_dynamic(
+        name: alloc::string::String,
+        flags: u32,
+    ) -> Result<&'static Self, crate::util::error::KernelError> {
+        let name_box: Box<str> = name.into_boxed_str();
+        let name_static: &'static str = Box::leak(name_box);
+        let wq_box = match crate::util::kalloc::try_box(Self::new(name_static, flags)) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: `name_static` was just leaked above and is unshared.
+                unsafe { drop(Box::from_raw(core::ptr::from_ref(name_static).cast_mut())) };
+                return Err(e);
+            }
+        };
+        let wq: &'static Self = Box::leak(wq_box);
+        if let Err(e) = wq.start(None) {
+            // SAFETY: `start` failed so no worker thread references `wq` or `name_static`.
+            unsafe {
+                drop(Box::from_raw(core::ptr::from_ref(wq).cast_mut()));
+                drop(Box::from_raw(core::ptr::from_ref(name_static).cast_mut()));
+            }
+            return Err(e);
+        }
+        Ok(wq)
+    }
+
+    /// Flush, stop the worker thread, and free a workqueue created by [`create_dynamic`](Self::create_dynamic).
+    ///
+    /// # Safety
+    /// No callers may queue new work on `wq` after calling this function, and
+    /// `wq` must have been returned by [`create_dynamic`](Self::create_dynamic).
+    pub unsafe fn destroy_dynamic(wq: &'static Self) {
+        flush_workqueue_sync(wq);
+        let kthread = wq.inner.lock().kthread.take();
+        if let Some(k) = kthread {
+            crate::task::kthread::kthread_stop(&k);
+        }
+        let name_ptr = core::ptr::from_ref(wq.name).cast_mut();
+        // SAFETY: worker thread has exited via `kthread_stop`; caller guarantees
+        // no remaining references to `wq` or `wq.name`.
+        unsafe {
+            drop(Box::from_raw(core::ptr::from_ref(wq).cast_mut()));
+            drop(Box::from_raw(name_ptr));
+        }
     }
 }
 
@@ -967,6 +1020,22 @@ pub fn flush_workqueue(wq: &'static Workqueue) {
     while wq.has_pending() {
         wq.process_pending();
     }
+}
+
+/// Synchronously flush `wq` (Linux `flush_workqueue`): queues a barrier item
+/// behind all currently pending items and sleeps until the worker completes it
+/// (or drains synchronously if the queue has no worker).
+pub fn flush_workqueue_sync(wq: &'static Workqueue) {
+    crate::sync::might_sleep();
+    if !wq.is_initialized() {
+        flush_workqueue(wq);
+        return;
+    }
+    let done = arc_nofail(Completion::new());
+    let d = done.clone();
+    let barrier = arc_nofail(IrqSpinlock::new(Work::new(move || d.complete_all())));
+    wq.queue_work(barrier);
+    done.wait();
 }
 
 #[cfg(test)]

@@ -42,6 +42,20 @@ crate::adapter!(DynIdLink, DynId, link);
 static DYNIDS: Mutex<crate::util::list::BoxList<DynIdLink>> =
     Mutex::new(crate::util::list::BoxList::new());
 
+/// Remove all dynamic PCI IDs belonging to `drv_name` (called when unloading a
+/// dynamically registered PCI driver so no `DynId` retains its name pointer).
+pub fn purge_dynids(drv_name: &str) {
+    let mut dropped = Vec::new();
+    loop {
+        let removed = DYNIDS.lock().remove_first(|e| e.drv == drv_name);
+        match removed {
+            Some(e) => dropped.push(e),
+            None => break,
+        }
+    }
+    drop(dropped);
+}
+
 /// Matches any vendor/device/subsystem id (Linux PCI_ANY_ID)
 pub const PCI_ANY_ID: u32 = !0;
 

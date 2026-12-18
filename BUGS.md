@@ -531,16 +531,16 @@ hub6, where Linux moves the port (uart_change_port).
 - No power/ directories (Linux dpm_sysfs_add: control, runtime_status,
   wakeup ...), no /sys/power, /sys/firmware/{acpi,dmi,efi} or
   /sys/class/dmi/id: the directories exist empty.
-- Missing classes: rtc (PL031 has no /dev/rtc0), input (Phase V),
+- Missing classes: input (Phase V),
   misc, graphics/drm, pci_bus; no /sys/kernel/{security,debug,config}
   mount points (hk has none of those filesystems).
 - Topology: places differ from Linux on QEMU: COM1's ttyS0 sits below
   /sys/devices/platform/serial8250 (Linux binds 8250_pnp to the ACPI
-  PNP0501 device), PL011/PL031 are platform devices (Linux: amba bus),
-  SCSI disks of USB storage are virtual (Linux: host/target/device
-  below the interface), RAM disks are rdN (Linux brd: ramN).
-- SCSI disks: no device/vendor, device/model or other scsi_device
-  attributes (Linux sdev_attrs: sdev_show_vendor, sdev_show_model).
+  PNP0501 device, Phase D), RAM disks are rdN (Linux brd: ramN).
+- SCSI disks: basic `scsi_device` attributes (`vendor`, `model`, `rev`,
+  `type`, `scsi_level`, `state`, `queue_depth`, `timeout`, `delete`,
+  `modalias`) are implemented; no `queue_ramp_up_period`, `eh_timeout`,
+  `vpd_pg80`/`vpd_pg83`, or `bsg`.
 - PCI: no resource/resourceN/rom/enable/numa_node/local_cpus files;
   config is 256 bytes even for PCIe functions (no extended space).
 - cpu: no cpuN/topology, cache/ or online files and no MODALIAS
@@ -900,11 +900,11 @@ up memory.
 
 ## xHCI driver gaps on real hardware
 
-**Location**: `hw/usb/xhci.rs`, `hw/usb/xhci_ring.rs`, `hw/usb/msc.rs`
+**Location**: `modules/drivers/usb/host/xhci_hcd/xhci.rs`,
+`modules/drivers/usb/host/xhci_hcd/xhci_ring.rs`,
+`modules/drivers/usb/storage/lib.rs`
 
 QEMU's xHCI hides all of them.
-- No hub support (route string 0): devices behind a hub are not
-  enumerated.
 - Only bulk and interrupt endpoints are added to the controller
   (`configure_endpoints`): isochronous and non-default control
   endpoints are skipped.
@@ -915,18 +915,11 @@ QEMU's xHCI hides all of them.
 
 ## USB core gaps
 
-**Location**: `hw/usb/usbcore.rs`, `hw/usb/xhci.rs`, `hw/usb/msc.rs`,
-`hw/usb/serial.rs`
+**Location**: `modules/drivers/usb/core/lib.rs`,
+`modules/drivers/usb/host/xhci_hcd/xhci.rs`,
+`modules/drivers/usb/storage/lib.rs`,
+`modules/drivers/usb/serial/ftdi_sio/lib.rs`
 
-- One root hub: Linux gives an xHCI two (`usb1` USB 2.0 and `usb2`
-  USB 3.0, from the Supported Protocol capabilities, each numbering
-  its own ports); hk has `usb1` only and names every device
-  `1-<xHCI port>`, SuperSpeed ones too (Linux: `2-<port>`).
-- No hub driver (Linux "hub", hub_probe/hub_event): the root hub's
-  interface `1-0:1.0` stays unbound, `maxchild` is 0, and devices are
-  found once by the xHCI probe (no connect/disconnect handling).
-- No usbfs: no /dev/bus/usb/BBB/DDD (char major 189), so usb_device
-  uevents lack MAJOR/MINOR/DEVNAME; no "usbfs" interface driver.
 - sysfs subset: no string descriptors (`manufacturer`, `product`,
   `serial`, `configuration`, interface `interface`), no `descriptors`,
   `authorized`, `removable`, `quirks`, `urbnum`, `power/`, `ep_XX/`;
@@ -934,14 +927,14 @@ QEMU's xHCI hides all of them.
   configuration).
 - The configuration is always the first (Linux
   usb_choose_configuration) and is set at enumeration, not by the
-  generic driver's probe; no SET_INTERFACE (alternate settings stay at
-  0).
+  generic driver's probe; `SET_INTERFACE` is wired through `usbfs` only
+  (kernel drivers stay at altsetting 0); `usbfs` lacks isochronous URBs,
+  `USBDEVFS_ALLOC_STREAMS`, and `USBDEVFS_DROP_PRIVILEGES`.
 - usb-storage: SCSI transparent command set over Bulk-Only Transport
   only (no CB/CBI, RBC/UFI/8070 subclasses, UAS, or unusual_devs
-  quirks). A failed command's sense is not fetched (Linux
-  usb_stor_invoke_transport's REQUEST SENSE), and past a Bulk-Only
-  reset there is no port reset (Linux usb_stor_port_reset,
-  usb_reset_device) or SCSI error handler.
+  quirks). Automatic `REQUEST SENSE` runs on `CHECK CONDITION`, but
+  past a Bulk-Only reset there is no port reset (Linux
+  `usb_stor_port_reset`, `usb_reset_device`) or SCSI error handler.
 - ftdi_sio: single-port output-only driver for the FT232 (0403:6001):
   exposes `/dev/ttyUSB0` (major 188, minor 0) and registers as console
   `ttyUSB0`, but has no usb-serial bus, no baud rate or modem control
@@ -950,7 +943,7 @@ QEMU's xHCI hides all of them.
 ## No DMA for 32-bit devices with RAM above 4GB
 
 **Location**: `hw/dma.rs`, `mm/frame_alloc.rs`,
-`hw/net/e1000.rs`, `hw/usb/xhci.rs`
+`hw/net/e1000.rs`, `modules/drivers/usb/host/xhci_hcd/xhci.rs`
 
 `DirectDmaOps` only checks the mask: a buffer or coherent frame above
 the device's mask fails (`None`) instead of being bounced (Linux

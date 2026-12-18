@@ -1,6 +1,7 @@
 //! Device model (Linux drivers/base): devices, classes, and their
 //! sysfs presence under /sys/{devices,class,dev}
 
+pub mod amba;
 pub mod bus;
 pub mod class;
 pub mod core;

@@ -15,4 +15,5 @@ pub mod procfs_access;
 pub mod sysctl;
 pub mod sysfs;
 pub mod sysinfo;
+pub mod topology;
 pub mod tracefs;
