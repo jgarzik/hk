@@ -106,11 +106,12 @@ mod driver {
     }
 
     struct Slot {
-        bio: Option<BioRef>,
-        table: Vec<Desc>,
+        // Drop order: unmap DMA before freeing backing `table` / `bio` pages.
+        table_dma: Option<DmaMapping>,
         maps: Vec<DmaMapping>,
         small: Option<(Vec<Desc>, Vec<DmaMapping>)>,
-        table_dma: Option<DmaMapping>,
+        table: Vec<Desc>,
+        bio: Option<BioRef>,
     }
 
     const RESET_NONE: u8 = 0;

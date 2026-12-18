@@ -18,7 +18,6 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, align_of, size_of};
 use core::ptr::{NonNull, read_volatile, write_volatile};
-use core::sync::atomic::{Ordering, fence};
 
 use crate::arch::{CurrentArch, DmaSyncOps, barrier, phys_to_virt, virt_to_phys};
 use crate::mm::frame_alloc::{FRAME_SIZE, FrameAllocator};
@@ -331,10 +330,11 @@ impl DmaCoherent {
     }
 }
 
-// SAFETY: an owned allocation; the pointer is only an address until a
-// caller derefs it under its own (unsafe) rules
+// SAFETY: an owned allocation; safe `&self` accessors use bounds-checked
+// volatile reads/writes (like `IoMem`), and raw pointer access is unsafe.
 unsafe impl Send for DmaCoherent {}
-// SAFETY: as above (no access through &DmaCoherent)
+// SAFETY: concurrent volatile reads/writes to distinct offsets are sound;
+// higher-level device synchronization is the caller's responsibility.
 unsafe impl Sync for DmaCoherent {}
 
 /// A single scatter-gather entry after DMA mapping
@@ -1085,9 +1085,10 @@ impl<T: Pod> DmaRing<T> {
         (idx < self.len).then_some(idx)
     }
 
-    /// Non-owning volatile view over all slots in this ring
+    /// Non-owning volatile view over all slots in this ring (private so callers
+    /// cannot outlive `self` via the `Copy` view).
     #[inline]
-    pub fn view(&self) -> DmaRingView<T> {
+    fn view(&self) -> DmaRingView<T> {
         let base = NonNull::new(self.mem.as_ptr::<T>()).expect("DmaRing non-null");
         // SAFETY: `self.mem` is live, aligned, and covers `self.len` entries (type invariant).
         unsafe { DmaRingView::from_raw_parts(base, self.len) }
@@ -1147,10 +1148,11 @@ impl<T: Pod> DmaRing<T> {
         barrier::dma_rmb();
     }
 
-    /// Full memory barrier synchronizing ring visibility between CPU and device
+    /// Full outer-shareable DMA barrier synchronizing ring visibility between CPU and device
     #[inline]
     pub fn sync(&self) {
-        fence(Ordering::SeqCst);
+        barrier::dma_wmb();
+        barrier::dma_rmb();
     }
 }
 
@@ -1360,7 +1362,7 @@ mod tests {
     use super::*;
     use core::alloc::Layout;
     use core::mem::offset_of;
-    use core::sync::atomic::AtomicUsize;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     /// Counts coherent allocations/frees and streaming maps/unmaps
     struct CountOps {

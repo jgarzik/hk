@@ -436,8 +436,11 @@ impl VpDevice {
         let lay = Layout::new(num);
         let mem = DmaCoherent::alloc(DMA_MASK_64, lay.size, FRAME_SIZE, false).ok_or(ENODEV)?;
         let base = mem.dma_addr();
-        let avail = base.offset(lay.avail).ok_or(ENODEV)?;
-        let used = base.offset(lay.used).ok_or(ENODEV)?;
+        let (Some(avail), Some(used)) = (base.offset(lay.avail), base.offset(lay.used)) else {
+            // SAFETY: never handed to the device.
+            unsafe { mem.free() };
+            return Err(ENODEV);
+        };
         self.w16(common::Q_SIZE, num);
         self.w64(common::Q_DESC, base.raw());
         self.w64(common::Q_AVAIL, avail.raw());

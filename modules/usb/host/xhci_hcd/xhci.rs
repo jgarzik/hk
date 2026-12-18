@@ -381,10 +381,10 @@ pub mod imp {
                 .write_field(i, offset_of!(Trb, parameter), trb.parameter);
             self.ring
                 .write_field(i, offset_of!(Trb, status), trb.status);
-            fence(Ordering::SeqCst);
+            self.ring.sync_for_device();
             self.ring
                 .write_field(i, offset_of!(Trb, control), trb.control);
-            fence(Ordering::SeqCst);
+            self.ring.sync_for_device();
             self.enqueue += 1;
             if self.enqueue == Self::SIZE - 1 {
                 self.enqueue = 0;
@@ -485,7 +485,7 @@ pub mod imp {
             if (control & 1 != 0) != self.cycle {
                 return None;
             }
-            fence(Ordering::Acquire);
+            self.ring.sync_for_cpu();
             let trb = self.ring.read(self.dequeue);
             self.dequeue += 1;
             if self.dequeue >= Self::SIZE {

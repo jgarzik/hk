@@ -3,6 +3,7 @@
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::ptr::{NonNull, read_volatile, write_volatile};
+#[cfg(not(target_os = "none"))]
 use core::sync::atomic::{Ordering, fence};
 
 use crate::drv_abi::{
@@ -11,9 +12,11 @@ use crate::drv_abi::{
 };
 #[cfg(not(test))]
 use crate::drv_abi::{
-    hk_dma_alloc_coherent, hk_dma_free_coherent, hk_dma_map_single, hk_dma_rmb,
-    hk_dma_sync_for_cpu, hk_dma_sync_for_device, hk_dma_unmap_single, hk_dma_wmb, hk_wmb,
+    hk_dma_alloc_coherent, hk_dma_free_coherent, hk_dma_map_single, hk_dma_sync_for_cpu,
+    hk_dma_sync_for_device, hk_dma_unmap_single,
 };
+#[cfg(target_os = "none")]
+use crate::drv_abi::{hk_dma_rmb, hk_dma_wmb, hk_wmb};
 pub use crate::pod::Pod;
 
 /// Standard page size (4 KiB).
@@ -219,41 +222,40 @@ impl Drop for DmaMapping {
 /// DMA read memory barrier.
 #[inline]
 pub fn dma_rmb() {
-    #[cfg(not(test))]
+    #[cfg(target_os = "none")]
     // SAFETY: memory barrier instruction.
     unsafe {
         hk_dma_rmb()
     };
-    #[cfg(test)]
+    #[cfg(not(target_os = "none"))]
     fence(Ordering::Acquire);
 }
 
 /// DMA write memory barrier.
 #[inline]
 pub fn dma_wmb() {
-    #[cfg(not(test))]
+    #[cfg(target_os = "none")]
     // SAFETY: memory barrier instruction.
     unsafe {
         hk_dma_wmb()
     };
-    #[cfg(test)]
+    #[cfg(not(target_os = "none"))]
     fence(Ordering::Release);
 }
 
 /// Write memory barrier.
 #[inline]
 pub fn wmb() {
-    #[cfg(not(test))]
+    #[cfg(target_os = "none")]
     // SAFETY: memory barrier instruction.
     unsafe {
         hk_wmb()
     };
-    #[cfg(test)]
+    #[cfg(not(target_os = "none"))]
     fence(Ordering::SeqCst);
 }
 
 /// Coherent DMA allocation (not freed on drop — use `DmaBox` for RAII ownership).
-#[derive(Clone, Copy)]
 pub struct DmaCoherent {
     cpu_addr: *mut u8,
     dma_addr: DmaAddr,
@@ -475,16 +477,20 @@ impl DmaCoherent {
 
 /// RAII coherent DMA allocation freed on `Drop`.
 pub struct DmaBox {
-    mem: DmaCoherent,
+    mem: core::mem::ManuallyDrop<DmaCoherent>,
 }
 
 impl DmaBox {
     pub fn alloc(dma_mask: u64, size: usize, atomic: bool) -> Option<Self> {
-        DmaCoherent::alloc(dma_mask, size, FRAME_SIZE, atomic).map(|mem| Self { mem })
+        DmaCoherent::alloc(dma_mask, size, FRAME_SIZE, atomic).map(|mem| Self {
+            mem: core::mem::ManuallyDrop::new(mem),
+        })
     }
 
     pub fn alloc_aligned(dma_mask: u64, size: usize, align: usize, atomic: bool) -> Option<Self> {
-        DmaCoherent::alloc(dma_mask, size, align, atomic).map(|mem| Self { mem })
+        DmaCoherent::alloc(dma_mask, size, align, atomic).map(|mem| Self {
+            mem: core::mem::ManuallyDrop::new(mem),
+        })
     }
 }
 
@@ -498,8 +504,10 @@ impl core::ops::Deref for DmaBox {
 
 impl Drop for DmaBox {
     fn drop(&mut self) {
-        // SAFETY: `DmaBox` exclusively owns `self.mem`.
-        unsafe { self.mem.free() };
+        // SAFETY: `DmaBox` exclusively owns `self.mem` and `drop` runs once.
+        let mem = unsafe { core::mem::ManuallyDrop::take(&mut self.mem) };
+        // SAFETY: exclusive ownership transferred to `free`.
+        unsafe { mem.free() };
     }
 }
 
@@ -731,9 +739,10 @@ impl<T: Pod> DmaRing<T> {
         (idx < self.len).then_some(idx)
     }
 
-    /// Non-owning volatile view over all slots in this ring.
+    /// Non-owning volatile view over all slots in this ring (private so callers
+    /// cannot outlive `self` via the `Copy` view).
     #[inline]
-    pub fn view(&self) -> DmaRingView<T> {
+    fn view(&self) -> DmaRingView<T> {
         let base = NonNull::new(self.mem.as_ptr::<T>()).expect("DmaRing non-null");
         // SAFETY: `self.mem` is live, aligned, and covers `self.len` entries (type invariant).
         unsafe { DmaRingView::from_raw_parts(base, self.len) }
@@ -793,10 +802,11 @@ impl<T: Pod> DmaRing<T> {
         dma_rmb();
     }
 
-    /// Full memory barrier synchronizing ring visibility between CPU and device.
+    /// Full outer-shareable DMA barrier synchronizing ring visibility between CPU and device.
     #[inline]
     pub fn sync(&self) {
-        fence(Ordering::SeqCst);
+        dma_wmb();
+        dma_rmb();
     }
 }
 

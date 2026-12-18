@@ -2,11 +2,12 @@
 
 use alloc::vec::Vec;
 use core::mem::offset_of;
-use core::sync::atomic::{Ordering, fence};
 
 #[cfg(not(test))]
 use hk_mod::dma::DmaRing;
-use hk_mod::dma::{DmaRingView, FRAME_SIZE};
+#[cfg(test)]
+use hk_mod::dma::DmaRingView;
+use hk_mod::dma::FRAME_SIZE;
 #[cfg(not(test))]
 use hk_mod::sync::with_gfp_atomic;
 
@@ -234,21 +235,60 @@ enum Segment {
     Dma(DmaRing<Trb>),
     #[cfg(test)]
     Heap {
-        #[expect(dead_code, reason = "owns heap TRB backing for unit tests")]
-        mem: alloc::boxed::Box<[Trb]>,
-        view: DmaRingView<Trb>,
+        ptr: core::ptr::NonNull<Trb>,
+        len: usize,
         dma: u64,
     },
 }
 
+#[cfg(test)]
+impl Drop for Segment {
+    fn drop(&mut self) {
+        if let Self::Heap { ptr, len, .. } = *self {
+            let slice = core::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len);
+            // SAFETY: `ptr`/`len` came from `Box::into_raw` in `heap_seg` and are freed once here.
+            unsafe { drop(alloc::boxed::Box::from_raw(slice)) };
+        }
+    }
+}
+
 impl Segment {
+    #[cfg(test)]
     #[inline]
-    fn view(&self) -> DmaRingView<Trb> {
+    fn heap_view(ptr: core::ptr::NonNull<Trb>, len: usize) -> DmaRingView<Trb> {
+        // SAFETY: `ptr` owns `len` live `Trb` slots until `Segment::drop`.
+        unsafe { DmaRingView::from_raw_parts(ptr, len) }
+    }
+
+    #[inline]
+    fn clear(&self) {
         match self {
             #[cfg(not(test))]
-            Self::Dma(r) => r.view(),
+            Self::Dma(r) => r.clear(),
             #[cfg(test)]
-            Self::Heap { view, .. } => *view,
+            Self::Heap { ptr, len, .. } => Self::heap_view(*ptr, *len).clear(),
+        }
+    }
+
+    #[inline]
+    fn read(&self, idx: usize) -> Trb {
+        match self {
+            #[cfg(not(test))]
+            Self::Dma(r) => r.read(idx),
+            #[cfg(test)]
+            Self::Heap { ptr, len, .. } => Self::heap_view(*ptr, *len).read(idx),
+        }
+    }
+
+    #[inline]
+    fn write_field<F: hk_mod::pod::Pod>(&self, idx: usize, byte_off: usize, val: F) {
+        match self {
+            #[cfg(not(test))]
+            Self::Dma(r) => r.write_field(idx, byte_off, val),
+            #[cfg(test)]
+            Self::Heap { ptr, len, .. } => {
+                Self::heap_view(*ptr, *len).write_field(idx, byte_off, val)
+            }
         }
     }
 
@@ -308,11 +348,10 @@ impl TransferRing {
     }
 
     fn fill_seg(s: &Segment, seg: usize, pcs: bool) {
-        let view = s.view();
-        view.clear();
+        s.clear();
         if !pcs {
             for i in 0..=seg {
-                view.write_field(i, offset_of!(Trb, control), 1u32);
+                s.write_field(i, offset_of!(Trb, control), 1u32);
             }
         }
     }
@@ -342,17 +381,17 @@ impl TransferRing {
 
     fn raw(&self, k: usize, off: usize) -> Trb {
         assert!(off <= self.seg);
-        self.segs[k].view().read(off)
+        self.segs[k].read(off)
     }
 
     fn raw_put(&self, k: usize, off: usize, trb: Trb) {
         assert!(off <= self.seg);
-        let view = self.segs[k].view();
-        view.write_field(off, offset_of!(Trb, parameter), trb.parameter);
-        view.write_field(off, offset_of!(Trb, status), trb.status);
-        fence(Ordering::SeqCst);
-        view.write_field(off, offset_of!(Trb, control), trb.control);
-        fence(Ordering::SeqCst);
+        let seg = &self.segs[k];
+        seg.write_field(off, offset_of!(Trb, parameter), trb.parameter);
+        seg.write_field(off, offset_of!(Trb, status), trb.status);
+        hk_mod::dma::dma_wmb();
+        seg.write_field(off, offset_of!(Trb, control), trb.control);
+        hk_mod::dma::dma_wmb();
     }
 
     fn get(&self, i: usize) -> Trb {
@@ -535,13 +574,12 @@ impl TransferRing {
 
     #[cfg(test)]
     fn heap_seg(seg: usize, base: u64, pcs: bool) -> Segment {
-        let mut mem = alloc::vec![Trb::new(); seg + 1].into_boxed_slice();
-        let ptr = core::ptr::NonNull::new(mem.as_mut_ptr()).expect("non-empty test segment");
-        // SAFETY: `mem` stays pinned inside `Segment::Heap` for the lifetime of `view`.
-        let view = unsafe { DmaRingView::from_raw_parts(ptr, seg + 1) };
+        let len = seg + 1;
+        let raw = alloc::boxed::Box::into_raw(alloc::vec![Trb::new(); len].into_boxed_slice());
+        let ptr = core::ptr::NonNull::new(raw.cast::<Trb>()).expect("non-empty test segment");
         let s = Segment::Heap {
-            mem,
-            view,
+            ptr,
+            len,
             dma: base,
         };
         Self::fill_seg(&s, seg, pcs);
