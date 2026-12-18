@@ -424,6 +424,7 @@ mod tests {
             &cdb.bytes[..6],
             SCSI_DIR_FROM_DEV,
             &mut buf[..36],
+            36,
         );
         assert_eq!(r, SatTranslation::Simulated { transferred: 36 });
         assert_eq!(buf[0], 0);
@@ -439,6 +440,7 @@ mod tests {
             &[0x12, 0x01, 0x00, 0, 16, 0],
             SCSI_DIR_FROM_DEV,
             &mut vpd[..16],
+            16,
         );
         assert_eq!(r, SatTranslation::Simulated { transferred: 10 });
         assert_eq!(vpd[3], 6);
@@ -449,6 +451,7 @@ mod tests {
             &[0x12, 0x01, 0x80, 0, 24, 0],
             SCSI_DIR_FROM_DEV,
             &mut vpd[..24],
+            24,
         );
         assert_eq!(r, SatTranslation::Simulated { transferred: 24 });
         assert_eq!(&vpd[4..11], b"QM00001");
@@ -459,6 +462,7 @@ mod tests {
             &[0x12, 0x01, 0x83, 0, 128, 0],
             SCSI_DIR_FROM_DEV,
             &mut vpd[..128],
+            128,
         );
         assert_eq!(
             r,
@@ -473,6 +477,7 @@ mod tests {
             &[0x12, 0x01, 0x89, 0x02, 0x3C, 0],
             SCSI_DIR_FROM_DEV,
             &mut vpd,
+            572,
         );
         assert_eq!(r, SatTranslation::Simulated { transferred: 572 });
         assert_eq!(vpd[56], ata_cmd::IDENTIFY);
@@ -485,6 +490,7 @@ mod tests {
             &Cdb::read_capacity_10().bytes[..10],
             SCSI_DIR_FROM_DEV,
             &mut cap10,
+            8,
         );
         assert_eq!(r, SatTranslation::Simulated { transferred: 8 });
         assert_eq!(u32::from_be_bytes(cap10[0..4].try_into().unwrap()), 2047);
@@ -498,6 +504,7 @@ mod tests {
             &Cdb::read_capacity_10().bytes[..10],
             SCSI_DIR_FROM_DEV,
             &mut cap10,
+            8,
         );
         assert_eq!(
             u32::from_be_bytes(cap10[0..4].try_into().unwrap()),
@@ -510,13 +517,14 @@ mod tests {
             &Cdb::read_capacity_16().bytes,
             SCSI_DIR_FROM_DEV,
             &mut cap16,
+            32,
         );
         assert_eq!(
             u64::from_be_bytes(cap16[0..8].try_into().unwrap()),
             0x0000_0001_FFFF_FFFF
         );
 
-        // READ (10) -> READ DMA (LBA28), READ (16) high LBA -> READ DMA EXT (LBA48)
+        // READ (10) -> READ DMA (LBA28), WRITE (16) high LBA -> WRITE DMA EXT (LBA48)
         let mut io_buf = [0u8; 4096];
         match sat_translate(
             &id,
@@ -524,6 +532,7 @@ mod tests {
             &Cdb::read_10(10, 8).bytes[..10],
             SCSI_DIR_FROM_DEV,
             &mut io_buf,
+            4096,
         ) {
             SatTranslation::ExecuteAta {
                 tf,
@@ -547,7 +556,8 @@ mod tests {
             &raw_big,
             &Cdb::rw_16(true, big_lba, 4).bytes,
             SCSI_DIR_TO_DEV,
-            &mut io_buf,
+            &mut [],
+            4096,
         ) {
             SatTranslation::ExecuteAta {
                 tf,
@@ -573,7 +583,8 @@ mod tests {
                 &raw,
                 &Cdb::read_10(2040, 16).bytes[..10],
                 SCSI_DIR_FROM_DEV,
-                &mut io_buf
+                &mut io_buf,
+                4096,
             ),
             SatTranslation::SenseError {
                 sense_key: sense_key::ILLEGAL_REQUEST,
@@ -589,6 +600,7 @@ mod tests {
             &Cdb::synchronize_cache_10().bytes[..10],
             SCSI_DIR_NONE,
             &mut [],
+            0,
         ) {
             SatTranslation::ExecuteAta { tf, data_dir, .. } => {
                 assert_eq!(tf.command, ata_cmd::FLUSH_CACHE_EXT);
@@ -605,6 +617,7 @@ mod tests {
             &[sat_opcode::MODE_SENSE_6, 0x08, 0x08, 0, 64, 0],
             SCSI_DIR_FROM_DEV,
             &mut ms,
+            64,
         ) {
             SatTranslation::Simulated { transferred } => {
                 assert_eq!(transferred, 24);
@@ -634,7 +647,7 @@ mod tests {
             0,
         ];
         let mut id_buf = [0u8; 512];
-        match sat_translate(&id, &raw, &pt16, SCSI_DIR_FROM_DEV, &mut id_buf) {
+        match sat_translate(&id, &raw, &pt16, SCSI_DIR_FROM_DEV, &mut id_buf, 512) {
             SatTranslation::ExecuteAta {
                 tf,
                 data_dir,
@@ -683,15 +696,24 @@ mod tests {
             (sense_key::ABORTED_COMMAND, 0x00, 0x00)
         );
 
-        // Direction mismatch rejected in sat_rw
+        // Direction mismatch rejected in sat_rw and simulated data-in CDBs
         assert_eq!(
             sat_translate(
                 &id,
                 &raw,
                 &Cdb::write_10(0, 1).bytes[..10],
                 SCSI_DIR_FROM_DEV,
-                &mut io_buf
+                &mut io_buf,
+                4096,
             ),
+            SatTranslation::SenseError {
+                sense_key: sense_key::ILLEGAL_REQUEST,
+                asc: 0x24,
+                ascq: 0x00,
+            }
+        );
+        assert_eq!(
+            sat_translate(&id, &raw, &cdb.bytes[..6], SCSI_DIR_TO_DEV, &mut [], 36,),
             SatTranslation::SenseError {
                 sense_key: sense_key::ILLEGAL_REQUEST,
                 asc: 0x24,
@@ -706,6 +728,7 @@ mod tests {
             &Cdb::read_10(0x0FFF_FFFE, 2).bytes[..10],
             SCSI_DIR_FROM_DEV,
             &mut io_buf,
+            4096,
         ) {
             SatTranslation::ExecuteAta { tf, .. } => {
                 assert_eq!(tf.command, ata_cmd::READ_DMA_EXT);
@@ -719,7 +742,7 @@ mod tests {
         ver10[0] = sat_opcode::VERIFY_10;
         ver10[2..6].copy_from_slice(&0x0FFF_FFFEu32.to_be_bytes());
         ver10[7..9].copy_from_slice(&4u16.to_be_bytes());
-        match sat_translate(&id_big, &raw_big, &ver10, SCSI_DIR_NONE, &mut []) {
+        match sat_translate(&id_big, &raw_big, &ver10, SCSI_DIR_NONE, &mut [], 0) {
             SatTranslation::ExecuteAta { tf, .. } => {
                 assert_eq!(tf.command, ata_cmd::VERIFY_EXT);
                 assert!(tf.is_lba48());
@@ -727,7 +750,8 @@ mod tests {
             other => panic!("expected VERIFY_EXT, got {other:?}"),
         }
 
-        // ATA PASS-THROUGH protocol/direction mismatch and undersized buffer rejected
+        // ATA PASS-THROUGH protocol/direction mismatch, undersized buffer, and
+        // T_LENGTH==3 with 0-byte buffer all rejected
         let bad_pt = [
             sat_opcode::ATA_PASS_THROUGH_16,
             4 << 1, // PIO-In
@@ -747,7 +771,7 @@ mod tests {
             0,
         ];
         assert_eq!(
-            sat_translate(&id, &raw, &bad_pt, SCSI_DIR_TO_DEV, &mut id_buf),
+            sat_translate(&id, &raw, &bad_pt, SCSI_DIR_TO_DEV, &mut [], 512),
             SatTranslation::SenseError {
                 sense_key: sense_key::ILLEGAL_REQUEST,
                 asc: 0x24,
@@ -755,7 +779,17 @@ mod tests {
             }
         );
         assert_eq!(
-            sat_translate(&id, &raw, &pt16, SCSI_DIR_FROM_DEV, &mut id_buf[..256]),
+            sat_translate(&id, &raw, &pt16, SCSI_DIR_FROM_DEV, &mut id_buf[..256], 256),
+            SatTranslation::SenseError {
+                sense_key: sense_key::ILLEGAL_REQUEST,
+                asc: 0x24,
+                ascq: 0x00,
+            }
+        );
+        let mut pt16_tlen3 = pt16;
+        pt16_tlen3[2] = 0x2F; // CK_COND=1, T_DIR=1, BYT_BLOK=1, T_LENGTH=3
+        assert_eq!(
+            sat_translate(&id, &raw, &pt16_tlen3, SCSI_DIR_FROM_DEV, &mut [], 0),
             SatTranslation::SenseError {
                 sense_key: sense_key::ILLEGAL_REQUEST,
                 asc: 0x24,

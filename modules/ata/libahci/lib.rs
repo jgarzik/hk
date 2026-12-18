@@ -531,6 +531,7 @@ mod ko {
                 break;
             }
             mdelay(1);
+            hk_mod::sync::cond_resched();
         }
 
         clear_port_pending(&port.io);
@@ -543,7 +544,10 @@ mod ko {
 
         // Wait for device BSY | DRQ to clear after COMRESET (initial D2H Register FIS).
         let ready = poll_timeout(
-            || (port.io.read32(port_reg::TFD) & 0xFF) as u8,
+            || {
+                hk_mod::sync::cond_resched();
+                (port.io.read32(port_reg::TFD) & 0xFF) as u8
+            },
             |&sts| (sts & (ata_sts::BSY | ata_sts::DRQ)) == 0,
             1000,
             5_000_000,
@@ -732,17 +736,20 @@ mod ko {
             ata_err_flags::OK
         };
 
-        let mut result_tf = if proto.is_pio_in() && err_flags == ata_err_flags::OK {
-            let mut raw = [0u8; PioSetup::SIZE];
-            // SAFETY: `RX_FIS_PIO_SETUP + 20 <= 256` inside `port.cl_fis`.
-            unsafe { dma_read_bytes(port.rx_fis_cpu().add(rx_fis_off::PIO_SETUP), &mut raw) };
-            AtaTaskfile::from_pio_setup_fis(&PioSetup::from_bytes(&raw))
-        } else {
-            let mut raw = [0u8; RegD2H::SIZE];
-            // SAFETY: `RX_FIS_D2H_REG + 20 <= 256` inside `port.cl_fis`.
-            unsafe { dma_read_bytes(port.rx_fis_cpu().add(rx_fis_off::D2H_REG), &mut raw) };
-            AtaTaskfile::from_d2h_fis(&RegD2H::from_bytes(&raw))
-        };
+        // Per AHCI 1.3.1 & Linux `ahci_qc_fill_rtf`: only ATA PIO-In omits a
+        // trailing D2H Register FIS; ATAPI PACKET always finishes with D2H.
+        let mut result_tf =
+            if proto == hk_ata_abi::fis::AtaProtocol::PioIn && err_flags == ata_err_flags::OK {
+                let mut raw = [0u8; PioSetup::SIZE];
+                // SAFETY: `RX_FIS_PIO_SETUP + 20 <= 256` inside `port.cl_fis`.
+                unsafe { dma_read_bytes(port.rx_fis_cpu().add(rx_fis_off::PIO_SETUP), &mut raw) };
+                AtaTaskfile::from_pio_setup_fis(&PioSetup::from_bytes(&raw))
+            } else {
+                let mut raw = [0u8; RegD2H::SIZE];
+                // SAFETY: `RX_FIS_D2H_REG + 20 <= 256` inside `port.cl_fis`.
+                unsafe { dma_read_bytes(port.rx_fis_cpu().add(rx_fis_off::D2H_REG), &mut raw) };
+                AtaTaskfile::from_d2h_fis(&RegD2H::from_bytes(&raw))
+            };
 
         if err_flags != ata_err_flags::OK {
             let tfd = port.io.read32(port_reg::TFD);
@@ -759,19 +766,6 @@ mod ko {
             });
         }
 
-        if proto.is_read() && data_len > 0 {
-            // SAFETY: caller (`libata`) warrants `cmd.data[..data_len]` is writable.
-            let dst = unsafe { core::slice::from_raw_parts_mut(cmd.data, data_len) };
-            let mut off = 0usize;
-            for page in pool.pages.iter().take(n_pages) {
-                let cpu = page.cpu_addr();
-                let take = (data_len - off).min(FRAME_SIZE);
-                // SAFETY: `cpu` is a live `FRAME_SIZE` coherent DMA page.
-                unsafe { dma_read_bytes(cpu.cast_const(), &mut dst[off..off + take]) };
-                off += take;
-            }
-        }
-
         // AHCI 1.3.1 §4.2.2 notes PRDBC is optional for non-ATAPI commands on
         // some HBAs; on clean non-ATAPI completion report `data_len` if PRDBC==0.
         let transferred = if !proto.is_atapi()
@@ -783,6 +777,23 @@ mod ko {
         } else {
             prdbc.min(data_len)
         };
+
+        // Copy only `transferred` bytes out of reused bounce pages so short
+        // reads never overwrite trailing caller bytes with stale DMA data.
+        if proto.is_read() && transferred > 0 {
+            // SAFETY: caller (`libata`) warrants `cmd.data[..data_len]` is writable
+            // and `transferred <= data_len`.
+            let dst = unsafe { core::slice::from_raw_parts_mut(cmd.data, transferred) };
+            let copy_pages = transferred.div_ceil(FRAME_SIZE).min(n_pages);
+            let mut off = 0usize;
+            for page in pool.pages.iter().take(copy_pages) {
+                let cpu = page.cpu_addr();
+                let take = (transferred - off).min(FRAME_SIZE);
+                // SAFETY: `cpu` is a live `FRAME_SIZE` coherent DMA page.
+                unsafe { dma_read_bytes(cpu.cast_const(), &mut dst[off..off + take]) };
+                off += take;
+            }
+        }
 
         Ok(HkAtaCmdResult {
             result_tf,

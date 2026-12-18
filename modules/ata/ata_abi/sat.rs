@@ -136,13 +136,18 @@ pub fn build_sat_fixed_sense(sk: u8, asc: u8, ascq: u8) -> ([u8; SCSI_SENSE_BUFF
 }
 
 /// Translate one SCSI CDB into either a simulated response (written directly
-/// into `data`) or an ATA taskfile command.
+/// into `data_in`) or an ATA taskfile command.
+///
+/// `data_in` is ONLY populated when `data_dir == SCSI_DIR_FROM_DEV` (empty
+/// slice for `SCSI_DIR_TO_DEV` / `SCSI_DIR_NONE`), while `data_len` carries
+/// the caller's total buffer length so writes never require aliasing `&mut [u8]`.
 pub fn sat_translate(
     id: &AtaIdentify,
     raw_id: &[u16; 256],
     cdb: &[u8],
     data_dir: u8,
-    data: &mut [u8],
+    data_in: &mut [u8],
+    data_len: usize,
 ) -> SatTranslation {
     let Some(&op) = cdb.first() else {
         return SatTranslation::SenseError {
@@ -154,24 +159,59 @@ pub fn sat_translate(
 
     match op {
         opcode::TEST_UNIT_READY => SatTranslation::Simulated { transferred: 0 },
-        opcode::REQUEST_SENSE => sat_request_sense(cdb, data),
-        opcode::INQUIRY => sat_inquiry(id, raw_id, cdb, data),
-        opcode::REPORT_LUNS => sat_report_luns(cdb, data),
-        opcode::READ_CAPACITY_10 => sat_read_capacity_10(id, data),
-        opcode::SERVICE_ACTION_IN_16 => sat_service_action_in_16(id, cdb, data),
-        sat_opcode::MODE_SENSE_6 => sat_mode_sense(id, cdb, data, true),
-        sat_opcode::MODE_SENSE_10 => sat_mode_sense(id, cdb, data, false),
+        opcode::REQUEST_SENSE => {
+            if data_dir == SCSI_DIR_TO_DEV {
+                return invalid_cdb();
+            }
+            sat_request_sense(cdb, data_in)
+        }
+        opcode::INQUIRY => {
+            if data_dir == SCSI_DIR_TO_DEV {
+                return invalid_cdb();
+            }
+            sat_inquiry(id, raw_id, cdb, data_in)
+        }
+        opcode::REPORT_LUNS => {
+            if data_dir == SCSI_DIR_TO_DEV {
+                return invalid_cdb();
+            }
+            sat_report_luns(cdb, data_in)
+        }
+        opcode::READ_CAPACITY_10 => {
+            if data_dir == SCSI_DIR_TO_DEV {
+                return invalid_cdb();
+            }
+            sat_read_capacity_10(id, data_in)
+        }
+        opcode::SERVICE_ACTION_IN_16 => {
+            if data_dir == SCSI_DIR_TO_DEV {
+                return invalid_cdb();
+            }
+            sat_service_action_in_16(id, cdb, data_in)
+        }
+        sat_opcode::MODE_SENSE_6 => {
+            if data_dir == SCSI_DIR_TO_DEV {
+                return invalid_cdb();
+            }
+            sat_mode_sense(id, cdb, data_in, true)
+        }
+        sat_opcode::MODE_SENSE_10 => {
+            if data_dir == SCSI_DIR_TO_DEV {
+                return invalid_cdb();
+            }
+            sat_mode_sense(id, cdb, data_in, false)
+        }
         sat_opcode::START_STOP_UNIT => sat_start_stop(cdb),
         sat_opcode::READ_6 | opcode::READ_10 | opcode::READ_16 => {
-            sat_rw(id, cdb, false, data_dir, data.len())
+            sat_rw(id, cdb, false, data_dir, data_len)
         }
         sat_opcode::WRITE_6 | opcode::WRITE_10 | opcode::WRITE_16 => {
-            sat_rw(id, cdb, true, data_dir, data.len())
+            sat_rw(id, cdb, true, data_dir, data_len)
         }
         opcode::SYNCHRONIZE_CACHE_10 | sat_opcode::SYNCHRONIZE_CACHE_16 => sat_flush(id),
         sat_opcode::VERIFY_10 | sat_opcode::VERIFY_16 => sat_verify(id, cdb),
         sat_opcode::ATA_PASS_THROUGH_12 | sat_opcode::ATA_PASS_THROUGH_16 => {
-            sat_ata_passthru(id, cdb, data_dir, data.len())
+            sat_ata_passthru(id, cdb, data_dir, data_len)
         }
         _ => SatTranslation::SenseError {
             sense_key: sense_key::ILLEGAL_REQUEST,
@@ -599,7 +639,7 @@ fn sat_rw(
     };
 
     let use_lba48 = if !lba28_ok(lba, n_blocks) {
-        if !id.has_lba48 {
+        if !id.has_lba48 || !lba48_ok(lba, n_blocks) {
             return lba_out_of_range();
         }
         true
@@ -698,7 +738,7 @@ fn sat_verify(id: &AtaIdentify, cdb: &[u8]) -> SatTranslation {
         return lba_out_of_range();
     }
     let use_lba48 = if !lba28_ok(lba, n_blocks) {
-        if !id.has_lba48 {
+        if !id.has_lba48 || !lba48_ok(lba, n_blocks) {
             return lba_out_of_range();
         }
         true
@@ -896,7 +936,7 @@ fn sat_ata_passthru(id: &AtaIdentify, cdb: &[u8], data_dir: u8, buf_len: usize) 
         _ => buf_len, // T_LENGTH == 3: length in TPSIU / caller buffer length
     };
 
-    if transfer_bytes > buf_len {
+    if (t_length != 0 && transfer_bytes == 0) || transfer_bytes > buf_len {
         return invalid_cdb();
     }
 
@@ -906,6 +946,15 @@ fn sat_ata_passthru(id: &AtaIdentify, cdb: &[u8], data_dir: u8, buf_len: usize) 
         transfer_bytes,
         ck_cond,
         is_passthru: true,
+    }
+}
+
+/// True if `[lba, lba + n_blocks)` fits within the 48-bit LBA48 range
+/// (`0 .. 2^48`; Linux `lba_48_ok`).
+const fn lba48_ok(lba: u64, n_blocks: u32) -> bool {
+    match lba.checked_add(n_blocks as u64) {
+        Some(end) => end <= (1u64 << 48),
+        None => false,
     }
 }
 

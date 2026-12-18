@@ -141,7 +141,12 @@ pub fn translate_atapi_result(res: &HkAtaCmdResult, expected_bytes: usize) -> Hk
 }
 
 /// Build an `ATA_CMD_PACKET` (0xA0) taskfile for an ATAPI SCSI command.
-pub fn build_atapi_packet_tf(direction: u8, byte_len: usize) -> AtaTaskfile {
+///
+/// Matches Linux `ata_scsi_pass_thru` / `atapi_xlat`: caps byte-count limit
+/// at 63 KiB, rounds odd byte lengths up to even (AHCI Data FIS 4-byte
+/// alignment), and only sets `ATAPI_DMADIR` (bit 2) when IDENTIFY PACKET
+/// DEVICE word 62 bit 15 (`atapi_dmadir`) is set.
+pub fn build_atapi_packet_tf(direction: u8, byte_len: usize, atapi_dmadir: bool) -> AtaTaskfile {
     let proto = match direction {
         SCSI_DIR_FROM_DEV if byte_len > 0 => AtaProtocol::AtapiDmaIn,
         SCSI_DIR_TO_DEV if byte_len > 0 => AtaProtocol::AtapiDmaOut,
@@ -152,14 +157,14 @@ pub fn build_atapi_packet_tf(direction: u8, byte_len: usize) -> AtaTaskfile {
         tf.flags |= tf_flags::WRITE;
     }
     if byte_len > 0 && direction != SCSI_DIR_NONE {
-        // ATAPI_PKT_DMA (bit 0) | ATAPI_DMADIR (bit 2, 1 = to host)
+        // ATAPI_PKT_DMA (bit 0) | optional ATAPI_DMADIR (bit 2, 1 = to host)
         tf.feature = 0x01
-            | if direction == SCSI_DIR_FROM_DEV {
+            | if atapi_dmadir && direction == SCSI_DIR_FROM_DEV {
                 0x04
             } else {
                 0
             };
-        let bcl = byte_len.min(0xFFFE) as u16;
+        let bcl = ((byte_len.min(63 * 1024) + 1) & !1) as u16;
         tf.lbam = (bcl & 0xFF) as u8;
         tf.lbah = (bcl >> 8) as u8;
     }
@@ -179,7 +184,7 @@ mod ko {
     use hk_ata_abi::fis::{
         AtaDevClass, AtaProtocol, AtaTaskfile, cmd as ata_cmd, status as ata_sts,
     };
-    use hk_ata_abi::identify::{AtaIdentify, bytes_to_words};
+    use hk_ata_abi::identify::{AtaIdentify, bytes_to_words_into};
     use hk_ata_abi::sat::{SatTranslation, build_sat_fixed_sense, sat_translate};
     use hk_ata_abi::{
         HkAtaCmd, HkAtaCmdResult, HkAtaHost, HkAtaHostOps, HkAtaPortProbe, ata_err_flags,
@@ -190,16 +195,16 @@ mod ko {
     use hk_mod::work::Work;
     use hk_mod::{try_arc, try_box};
     use hk_scsi_abi::{
-        HkScsiCmd, HkScsiCompletion, HkScsiHost, HkScsiHostOps, SCSI_DIR_NONE, hk_scsi_host_add,
-        hk_scsi_host_alloc, hk_scsi_host_put, hk_scsi_host_remove, hk_scsi_host_scan, host_status,
-        sam_status,
+        HkScsiCmd, HkScsiCompletion, HkScsiHost, HkScsiHostOps, SCSI_DIR_FROM_DEV, SCSI_DIR_NONE,
+        hk_scsi_host_add, hk_scsi_host_alloc, hk_scsi_host_put, hk_scsi_host_remove,
+        hk_scsi_host_scan, host_status, sam_status,
     };
 
     use crate::{build_atapi_packet_tf, translate_ata_result, translate_atapi_result};
 
     struct AtaDevInfo {
         identify: AtaIdentify,
-        raw_id: [u16; 256],
+        raw_id: Box<[u16; 256]>,
     }
 
     struct AtaPortState {
@@ -254,8 +259,18 @@ mod ko {
     unsafe impl Sync for AtaHostHandle {}
 
     #[inline(never)]
+    fn alloc_raw_id_box() -> ModResult<Box<[u16; 256]>> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(256).map_err(|_| ENOMEM)?;
+        v.resize(256, 0u16);
+        v.into_boxed_slice().try_into().map_err(|_| ENOMEM)
+    }
+
+    #[inline(never)]
     fn exec_identify(ops: &HkAtaHostOps, port_no: u8, ata_op: u8) -> ModResult<Box<AtaDevInfo>> {
-        let mut buf = try_box([0u8; 512])?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(512).map_err(|_| ENOMEM)?;
+        buf.resize(512, 0u8);
         let tf = AtaTaskfile::new_cmd(ata_op, AtaProtocol::PioIn);
         let cmd = HkAtaCmd {
             tf,
@@ -274,7 +289,9 @@ mod ko {
         {
             return Err(if rc != 0 { rc } else { hk_mod::err::EIO });
         }
-        let raw_id = bytes_to_words(&buf);
+        let mut raw_id = alloc_raw_id_box()?;
+        bytes_to_words_into(&buf, &mut raw_id);
+        drop(buf);
         let identify = AtaIdentify::parse(&raw_id);
         try_box(AtaDevInfo { identify, raw_id })
     }
@@ -375,6 +392,7 @@ mod ko {
         ops: &HkAtaHostOps,
         port_no: u8,
         cmd: &HkScsiCmd,
+        atapi_dmadir: bool,
     ) -> ModResult<HkScsiCompletion> {
         let mut atapi_cdb = [0u8; 16];
         let clen = usize::from(cmd.cdb_len).min(16);
@@ -389,7 +407,7 @@ mod ko {
         } else {
             core::ptr::null_mut()
         };
-        let tf = build_atapi_packet_tf(cmd.direction, data_len);
+        let tf = build_atapi_packet_tf(cmd.direction, data_len, atapi_dmadir);
         let ata_cmd = HkAtaCmd {
             tf,
             atapi_cdb,
@@ -430,7 +448,8 @@ mod ko {
         }
 
         if st.class == AtaDevClass::Atapi {
-            return execute_atapi(&inner.ops, port.port_no, cmd);
+            let atapi_dmadir = st.info.as_ref().is_some_and(|i| i.identify.atapi_dmadir);
+            return execute_atapi(&inner.ops, port.port_no, cmd, atapi_dmadir);
         }
 
         let Some(ref info) = st.info else {
@@ -442,15 +461,29 @@ mod ko {
 
         let cdb_len = usize::from(cmd.cdb_len).min(16);
         let cdb = &cmd.cdb[..cdb_len];
-        let data_slice: &mut [u8] =
-            if cmd.direction != SCSI_DIR_NONE && !cmd.data.is_null() && cmd.data_len > 0 {
-                // SAFETY: caller (`scsi_mod`) warrants `cmd.data[..cmd.data_len]` is valid.
-                unsafe { core::slice::from_raw_parts_mut(cmd.data, cmd.data_len) }
-            } else {
-                &mut []
-            };
+        let data_len = if cmd.direction != SCSI_DIR_NONE && !cmd.data.is_null() {
+            cmd.data_len
+        } else {
+            0
+        };
+        // Only construct `&mut [u8]` for `SCSI_DIR_FROM_DEV` (writable output
+        // buffer). For `SCSI_DIR_TO_DEV` writes, `cmd.data` may alias a live
+        // `&[u8]` in `sd_mod`, so never create `&mut [u8]` over it.
+        let data_in: &mut [u8] = if cmd.direction == SCSI_DIR_FROM_DEV && data_len > 0 {
+            // SAFETY: caller (`scsi_mod`) warrants `cmd.data[..data_len]` is uniquely writable.
+            unsafe { core::slice::from_raw_parts_mut(cmd.data, data_len) }
+        } else {
+            &mut []
+        };
 
-        match sat_translate(&info.identify, &info.raw_id, cdb, cmd.direction, data_slice) {
+        match sat_translate(
+            &info.identify,
+            &info.raw_id,
+            cdb,
+            cmd.direction,
+            data_in,
+            data_len,
+        ) {
             SatTranslation::Simulated { transferred } => Ok(HkScsiCompletion {
                 transferred,
                 sam_status: sam_status::GOOD,
@@ -816,11 +849,15 @@ mod tests {
         assert!(c.is_good());
         assert_eq!(c.transferred, 0);
 
-        // ATAPI packet taskfile & ATAPI sense key decoding
-        let tf = build_atapi_packet_tf(SCSI_DIR_FROM_DEV, 2048);
+        // ATAPI packet taskfile (DMADIR gating & odd byte-count rounding) & sense decoding
+        let tf = build_atapi_packet_tf(SCSI_DIR_FROM_DEV, 2048, true);
         assert_eq!(tf.command, ata_cmd::PACKET);
         assert_eq!(tf.feature, 0x05);
         assert_eq!(u16::from_le_bytes([tf.lbam, tf.lbah]), 2048);
+
+        let tf_nodir = build_atapi_packet_tf(SCSI_DIR_FROM_DEV, 13, false);
+        assert_eq!(tf_nodir.feature, 0x01); // DMADIR clear when word 62 bit 15 is 0
+        assert_eq!(u16::from_le_bytes([tf_nodir.lbam, tf_nodir.lbah]), 14); // rounded to even
 
         let mut atapi_err = HkAtaCmdResult::default();
         atapi_err.err_flags = ata_err_flags::DEV;

@@ -9,6 +9,7 @@ pub mod word {
     pub const PROD: usize = 27; // 20 words = 40 chars
     pub const CAPABILITY: usize = 49;
     pub const LBA_CAPACITY: usize = 60; // words 60..61
+    pub const ATAPI_DMADIR: usize = 62; // bit 15: DMADIR required for ATAPI DMA
     pub const QUEUE_DEPTH: usize = 75;
     pub const SATA_CAP: usize = 76;
     pub const MAJOR_VER: usize = 80;
@@ -33,6 +34,7 @@ pub const ATA_SECT_SIZE: u32 = 512;
 pub struct AtaIdentify {
     pub is_atapi: bool,
     pub atapi_dev_type: u8,
+    pub atapi_dmadir: bool,
     pub removable: bool,
     pub has_lba: bool,
     pub has_lba48: bool,
@@ -62,6 +64,7 @@ impl Default for AtaIdentify {
         Self {
             is_atapi: false,
             atapi_dev_type: 0,
+            atapi_dmadir: false,
             removable: false,
             has_lba: false,
             has_lba48: false,
@@ -88,14 +91,25 @@ impl Default for AtaIdentify {
     }
 }
 
+/// Convert a 512-byte little-endian IDENTIFY buffer into `out` in place without
+/// placing a 512-byte `[u16; 256]` array on the kernel stack.
+pub fn bytes_to_words_into(raw: &[u8], out: &mut [u16; 256]) {
+    let n = (raw.len() / 2).min(256);
+    let mut i = 0;
+    while i < n {
+        out[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+        i += 1;
+    }
+    while i < 256 {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
 /// Convert a 512-byte little-endian IDENTIFY buffer to 256 `u16` words.
 pub fn bytes_to_words(raw: &[u8; 512]) -> [u16; 256] {
     let mut words = [0u16; 256];
-    let mut i = 0;
-    while i < 256 {
-        words[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
-        i += 1;
-    }
+    bytes_to_words_into(raw, &mut words);
     words
 }
 
@@ -144,6 +158,8 @@ impl AtaIdentify {
         } else {
             0
         };
+        // ACS-3 / Linux `ata_id_has_dmadir`: IDENTIFY PACKET word 62 bit 15.
+        let atapi_dmadir = is_atapi && (id[word::ATAPI_DMADIR] & (1 << 15)) != 0;
         let removable = (cfg & (1 << 7)) != 0;
 
         let cap = id[word::CAPABILITY];
@@ -152,7 +168,8 @@ impl AtaIdentify {
 
         let cs2 = id[word::CMD_SET_2];
         let cs2_valid = (cs2 & 0xC000) == 0x4000;
-        let lba48_cap = id_u64(id, word::LBA48_CAPACITY);
+        // ACS-3 LBA48 capacity occupies bits 0..47 of words 100..103.
+        let lba48_cap = id_u64(id, word::LBA48_CAPACITY) & ((1u64 << 48) - 1);
         let has_lba48 = cs2_valid && (cs2 & (1 << 10)) != 0 && lba48_cap != 0;
 
         let lba28_cap = u64::from(id_u32(id, word::LBA_CAPACITY));
@@ -242,6 +259,7 @@ impl AtaIdentify {
         Self {
             is_atapi,
             atapi_dev_type,
+            atapi_dmadir,
             removable,
             has_lba,
             has_lba48,
