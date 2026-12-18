@@ -56,8 +56,9 @@ rm -rf "$MOD_WORK" "$ROOTFS"
 mkdir -p "$MOD_WORK" "$MOD_DIR"
 cp "$SYMVERS" "$WORK_SYMVERS"
 
-# Build all staticlib crates in modules/ in one cargo invocation.
-cargo build --manifest-path "$TOP/modules/Cargo.toml" --release --target "$RUST_TARGET"
+# Build all staticlib crates in modules/ in one cargo invocation (from modules/
+# so modules/.cargo/config.toml sets KBUILD rustflags and target-dir).
+(cd "$TOP/modules" && cargo build --release --target "$RUST_TARGET")
 
 # Ordered list: "<crate_pkg>:<lib_name>:<mod_name>:<subdir>"
 # Dependency modules MUST come before their consumers so Module.symvers picks
@@ -79,7 +80,7 @@ MODULES=(
 
 for spec in "${MODULES[@]}"; do
     IFS=: read -r pkg lib mod subdir <<< "$spec"
-    afile="$TOP/modules/target/$RUST_TARGET/release/lib${lib}.a"
+    afile="$TOP/target/modules-build/$RUST_TARGET/release/lib${lib}.a"
     pre_o="$MOD_WORK/${mod}.pre.o"
     mod_s="$MOD_WORK/${mod}.mod.S"
     mod_o="$MOD_WORK/${mod}.mod.o"

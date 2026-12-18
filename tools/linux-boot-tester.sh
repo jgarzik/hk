@@ -164,7 +164,7 @@ fi
 # Initramfs: host build of boot_tester, same layout as user/Makefile
 # (busybox and /etc from tools/busybox-root.sh)
 make -s -C user host ARCH=$ARCH
-BIN=user/target-host/$ARCH-unknown-linux-gnu/release
+BIN=target/user-host/$ARCH-unknown-linux-gnu/release
 ROOT=$WORK/root
 rm -rf "$ROOT"
 mkdir -p "$ROOT/bin" "$ROOT/mnt"

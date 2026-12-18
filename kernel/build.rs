@@ -70,7 +70,7 @@ fn main() {
         println!("cargo:rerun-if-changed=arch/x86_64/kernel.ld");
         println!("cargo:rerun-if-changed=arch/x86_64/boot.S");
         println!("cargo:rerun-if-changed=arch/x86_64/trampoline.S");
-        println!("cargo:rerun-if-changed=initramfs-x86_64.cpio");
+        println!("cargo:rerun-if-changed=../target/user/initramfs-x86_64.cpio");
     }
 
     // aarch64 bare-metal target
@@ -142,6 +142,6 @@ fn main() {
         println!("cargo:rerun-if-changed=arch/aarch64/boot.S");
         println!("cargo:rerun-if-changed=arch/aarch64/vectors.S");
         println!("cargo:rerun-if-changed=arch/aarch64/switch_to.S");
-        println!("cargo:rerun-if-changed=../user/initramfs-aarch64.cpio");
+        println!("cargo:rerun-if-changed=../target/user/initramfs-aarch64.cpio");
     }
 }

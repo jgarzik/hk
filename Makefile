@@ -78,14 +78,14 @@ help:
 	@echo "  make info     - Show kernel binary info"
 
 build:
-	cargo build -p hk-kernel --target $(TARGET) --release $(KERNEL_FEATURES)
+	cd kernel && cargo build -p hk-kernel --target $(TARGET) --release $(KERNEL_FEATURES)
 	python3 tools/genmodcrc.py patch-kernel $(KERNEL) --symvers target/$(TARGET)/Module.symvers
 
 modules: build
 	./tools/build-modules.sh x86_64
 
 debug:
-	cargo build -p hk-kernel --target $(TARGET) $(KERNEL_FEATURES)
+	cd kernel && cargo build -p hk-kernel --target $(TARGET) $(KERNEL_FEATURES)
 
 user:
 	$(MAKE) -C user
@@ -110,7 +110,7 @@ $(DISK_IMAGE): tools/mkdisk.sh
 iso: build modules user vfat-image
 	@mkdir -p target/iso/boot/grub
 	@objcopy --strip-debug $(KERNEL) target/iso/boot/kernel
-	@cat user/initramfs-x86_64.cpio target/modules/x86_64/modules.cpio > target/iso/boot/initramfs.cpio
+	@cat target/user/initramfs-x86_64.cpio target/modules/x86_64/modules.cpio > target/iso/boot/initramfs.cpio
 	@cp $(VFAT_IMAGE) target/iso/boot/vfat.img
 ifdef MACHINE
 	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
@@ -129,7 +129,7 @@ endif
 iso-debug: debug user vfat-image
 	@mkdir -p target/iso/boot/grub
 	@cp $(KERNEL_DEBUG) target/iso/boot/kernel
-	@cp user/initramfs-x86_64.cpio target/iso/boot/initramfs.cpio
+	@cp target/user/initramfs-x86_64.cpio target/iso/boot/initramfs.cpio
 	@cp $(VFAT_IMAGE) target/iso/boot/vfat.img
 ifdef MACHINE
 	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
@@ -169,14 +169,14 @@ run-debug: iso-debug disk-image
 	./run-qemu.sh -d
 
 test:
-	cargo test -p hk-kernel
-	cargo test --manifest-path modules/Cargo.toml --lib
+	cd kernel && cargo test -p hk-kernel
+	cd modules && cargo test --lib
 
 # Host unit tests built for arm64 (on an x86-64 host they run under
 # qemu-user: packages qemu-user, qemu-user-binfmt, libc6-dev-arm64-cross)
 # (QEMU_CPU, meant for qemu-system, would also steer qemu-user)
 test-arm:
-	env -u QEMU_CPU CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+	cd kernel && env -u QEMU_CPU CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 	QEMU_LD_PREFIX=/usr/aarch64-linux-gnu \
 	cargo test -p hk-kernel --target aarch64-unknown-linux-gnu
 
@@ -248,8 +248,7 @@ check: $(call nobuild,iso disk-image)
 	fi
 
 clean:
-	cargo clean
-	$(MAKE) -C user clean
+	cd kernel && cargo clean
 
 info: build
 	@echo "Kernel: $(KERNEL)"
@@ -264,13 +263,13 @@ user-arm:
 	$(MAKE) -C user ARCH=aarch64
 
 build-arm: user-arm
-	cargo build -p hk-kernel --target $(TARGET_ARM) --release $(KERNEL_FEATURES)
+	cd kernel && cargo build -p hk-kernel --target $(TARGET_ARM) --release $(KERNEL_FEATURES)
 	python3 tools/genmodcrc.py patch-kernel $(KERNEL_ARM) --symvers target/$(TARGET_ARM)/Module.symvers
 	aarch64-linux-gnu-objcopy -O binary $(KERNEL_ARM) target/$(TARGET_ARM)/release/Image
 
 modules-arm: build-arm
 	./tools/build-modules.sh aarch64
-	@cat user/initramfs-aarch64.cpio target/modules/aarch64/modules.cpio > target/modules/aarch64/initramfs.cpio
+	@cat target/user/initramfs-aarch64.cpio target/modules/aarch64/modules.cpio > target/modules/aarch64/initramfs.cpio
 
 run-arm: build-arm modules-arm vfat-image disk-image
 	./run-qemu.sh --arch arm
@@ -353,27 +352,27 @@ CLIPPY_FEATURES ?=
 
 # Run clippy for x86-64 kernel (and modules workspace when no kernel-only features set)
 clippy:
-	cargo clippy --target $(TARGET) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
+	cd kernel && cargo clippy --target $(TARGET) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
 	@if [ -z "$(CLIPPY_FEATURES)" ]; then \
-		cargo clippy --manifest-path modules/Cargo.toml --target $(TARGET) --workspace -- $(CLIPPY_FLAGS); \
+		(cd modules && cargo clippy --target $(TARGET) --workspace -- $(CLIPPY_FLAGS)); \
 	fi
 
 # Run clippy for aarch64 kernel and modules workspace
 clippy-arm: user-arm
-	cargo clippy --target $(TARGET_ARM) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
+	cd kernel && cargo clippy --target $(TARGET_ARM) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
 	@if [ -z "$(CLIPPY_FEATURES)" ]; then \
-		cargo clippy --manifest-path modules/Cargo.toml --target $(TARGET_ARM) --workspace -- $(CLIPPY_FLAGS); \
+		(cd modules && cargo clippy --target $(TARGET_ARM) --workspace -- $(CLIPPY_FLAGS)); \
 	fi
 
-# Format all code (kernel crate, modules/ and user/ workspaces)
+# Format all code (kernel/, modules/, and user/ areas)
 fmt:
-	cargo fmt
+	cd kernel && cargo fmt
 	cd user && cargo fmt
 	cd modules && cargo fmt
 
 # Check formatting without modifying
 fmt-check:
-	cargo fmt --check
+	cd kernel && cargo fmt --check
 	cd user && cargo fmt --check
 	cd modules && cargo fmt --check
 

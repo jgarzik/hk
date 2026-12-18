@@ -1,5 +1,5 @@
-# The hk kernel crate (its sources are the repo root's .rs files and
-# module directories) and the workspace it heads
+# The hk core kernel crate (`kernel/`). Loadable `.ko` modules live in
+# `../modules/` and userspace test binaries in `../user/`.
 [package]
 name = "hk-kernel"
 version.workspace = true
@@ -29,11 +29,6 @@ workspace = true
 
 [workspace]
 resolver = "2"
-exclude = [
-    "user",    # Separate target (Linux userspace, not bare metal)
-    "tools",   # Host-side tools, built separately
-    "modules", # Separate top-level .ko module workspace (never linked into kernel)
-]
 
 # Full DWARF type DIEs in the kernel ELF for build-time MODVERSIONS CRC
 # calculation (tools/genmodcrc.py). .debug_* sections are NOLOAD and never

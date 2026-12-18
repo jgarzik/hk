@@ -241,7 +241,7 @@ setup_arm_config() {
     if [ -f "target/modules/aarch64/initramfs.cpio" ]; then
         INITRAMFS="target/modules/aarch64/initramfs.cpio"
     else
-        INITRAMFS="user/initramfs-aarch64.cpio"
+        INITRAMFS="target/user/initramfs-aarch64.cpio"
     fi
     SERIAL_LOG="$QEMU_LOG_DIR/serial_arm.log"
 

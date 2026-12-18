@@ -704,7 +704,7 @@ impl InitramfsOps for Aarch64Arch {
 
 /// Embedded initramfs for aarch64 (fallback when DTB doesn't provide initramfs)
 /// This embeds the initramfs directly into the kernel binary.
-static EMBEDDED_INITRAMFS: &[u8] = include_bytes!("../../user/initramfs-aarch64.cpio");
+static EMBEDDED_INITRAMFS: &[u8] = include_bytes!("../../../target/user/initramfs-aarch64.cpio");
 
 impl VfsInitOps for Aarch64Arch {
     fn init_vfs_extras() {
