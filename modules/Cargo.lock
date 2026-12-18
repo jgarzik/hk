@@ -7,6 +7,13 @@ name = "hk-mod"
 version = "0.3.0"
 
 [[package]]
+name = "hk-mod-atkbd"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-brd"
 version = "0.3.0"
 dependencies = [
@@ -37,6 +44,13 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-jbd2"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-pcspkr"
 version = "0.3.0"
 dependencies = [
  "hk-mod",
@@ -84,6 +98,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-usbhid"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-usb-abi",
+]
+
+[[package]]
 name = "hk-mod-vfat"
 version = "0.3.0"
 dependencies = [
@@ -100,6 +122,14 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-virtio-blk"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-virtio-abi",
+]
+
+[[package]]
+name = "hk-mod-virtio-input"
 version = "0.3.0"
 dependencies = [
  "hk-mod",

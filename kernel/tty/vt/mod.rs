@@ -9,6 +9,7 @@ pub mod console;
 pub mod consolemap;
 pub mod consw;
 pub mod dummycon;
+pub mod font;
 pub mod ioctl;
 pub mod keyboard;
 pub mod keymap;
@@ -40,7 +41,7 @@ use crate::util::kalloc::arc_nofail;
 
 use self::consw::Consw;
 use self::dummycon::DUMMY_CON;
-use self::vc::{KD_TEXT, Vc};
+use self::vc::{DEFAULT_PALETTE, KD_TEXT, Vc};
 
 /// Maximum number of virtual consoles (Linux `MAX_NR_CONSOLES`, `tty1..tty63`).
 pub const MAX_NR_CONSOLES: usize = 63;
@@ -62,6 +63,8 @@ pub struct VtGlobal {
     pub kmsg_redirect: usize,
     /// Console switching locked via `VT_LOCKSWITCH`.
     pub lock_switch: bool,
+    /// Global default 16-color RGB palette (`GIO_CMAP`/`PIO_CMAP`).
+    pub default_cmap: [u8; 48],
 }
 
 impl VtGlobal {
@@ -73,6 +76,7 @@ impl VtGlobal {
             conswitchp: &DUMMY_CON,
             kmsg_redirect: 0,
             lock_switch: false,
+            default_cmap: DEFAULT_PALETTE,
         }
     }
 }
@@ -244,6 +248,7 @@ pub fn vc_allocate_locked(vc_idx: usize, g: &mut VtGlobal) -> Result<Arc<Vc>, Ke
     }
     let sw = g.con_driver_map[vc_idx];
     let vc = Vc::try_new(vc_idx, sw)?;
+    vc.draw.lock().palette = g.default_cmap;
     VC_TABLE.lock()[vc_idx] = Some(vc.clone());
     if vc_idx >= 1 {
         vcs::vcs_make_sysfs(vc_idx);

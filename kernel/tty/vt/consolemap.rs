@@ -1,10 +1,60 @@
-//! Console character maps: CP437 Unicode table and VT100 DEC Special Graphics
+//! Console character maps: CP437 Unicode table, VT100 DEC Special Graphics,
+//! user screen-maps (`GIO_SCRNMAP`/`PIO_SCRNMAP`/`GIO_UNISCRNMAP`/`PIO_UNISCRNMAP`),
+//! and per-VC Unicode-to-font unimaps (`GIO_UNIMAP`/`PIO_UNIMAP`/`PIO_UNIMAPCLR`)
 //! (`consolemap.rs`, Linux `drivers/tty/vt/consolemap.c`).
 
-/// Default Latin-1 8-bit byte to Unicode conversion (Linux `conv_8bit_to_uni`).
+use alloc::vec::Vec;
+
+use crate::sync::IrqSpinlock;
+
+/// Start of Linux Direct Font Region (`UNI_DIRECT_BASE`).
+pub const UNI_DIRECT_BASE: u16 = 0xF000;
+/// Direct Font Region bitmask (`UNI_DIRECT_MASK`, up to 512 glyphs).
+pub const UNI_DIRECT_MASK: u16 = 0x01FF;
+
+/// Build the default Linux `USER_MAP` (`0xF000..=0xF0FF` direct-to-font).
+const fn default_user_scrnmap() -> [u16; 256] {
+    let mut t = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = UNI_DIRECT_BASE | (i as u16);
+        i += 1;
+    }
+    t
+}
+
+/// Customizable 256-entry screen translation table (`USER_MAP`, Linux `translations[USER_MAP]`).
+/// Leaf `IrqSpinlock` readable under `Vc.draw` and updated under `CONSOLE_SEM`.
+static USER_SCRNMAP: IrqSpinlock<[u16; 256]> = IrqSpinlock::new(default_user_scrnmap());
+
+/// Read a snapshot of the 256-entry Unicode screen map (`GIO_UNISCRNMAP`).
+pub fn get_user_uniscrnmap() -> [u16; 256] {
+    *USER_SCRNMAP.lock()
+}
+
+/// Replace the 256-entry Unicode screen map (`PIO_UNISCRNMAP`).
+pub fn set_user_uniscrnmap(map: [u16; 256]) {
+    *USER_SCRNMAP.lock() = map;
+}
+
+/// Replace the 256-entry 8-bit screen map (`PIO_SCRNMAP`, direct-to-font `0xF000 | b`).
+pub fn set_user_scrnmap(map: &[u8; 256]) {
+    let mut u = [0u16; 256];
+    for i in 0..256 {
+        u[i] = UNI_DIRECT_BASE | u16::from(map[i]);
+    }
+    *USER_SCRNMAP.lock() = u;
+}
+
+/// Default 8-bit byte to Unicode conversion (Linux `conv_8bit_to_uni`).
 #[inline]
-pub const fn conv_8bit_to_uni(c: u8) -> u32 {
-    c as u32
+pub fn conv_8bit_to_uni(c: u8) -> u32 {
+    let u = USER_SCRNMAP.lock()[usize::from(c)];
+    if u == (UNI_DIRECT_BASE | u16::from(c)) {
+        u32::from(c)
+    } else {
+        u32::from(u)
+    }
 }
 
 /// Default Unicode to 8-bit Latin-1 conversion (Linux `conv_uni_to_8bit`).
@@ -123,10 +173,55 @@ pub fn dec_graf_to_uni(ch: u8) -> u32 {
 #[inline]
 pub fn translate_byte(ch: u8, map: CharsetMap) -> u32 {
     match map {
-        CharsetMap::Lat1 | CharsetMap::User => u32::from(ch),
+        CharsetMap::Lat1 => u32::from(ch),
+        CharsetMap::User => {
+            let u = USER_SCRNMAP.lock()[usize::from(ch)];
+            u32::from(u)
+        }
         CharsetMap::Graf => dec_graf_to_uni(ch),
         CharsetMap::IbmPc => CP437_TO_UNI[usize::from(ch)],
     }
+}
+
+/// Build the default sorted `(unicode, fontpos)` unimap pairs from CP437.
+pub fn default_unimap_pairs() -> Result<Vec<(u16, u16)>, crate::util::error::KernelError> {
+    let mut pairs = Vec::new();
+    pairs
+        .try_reserve_exact(256)
+        .map_err(|_| crate::util::error::KernelError::OutOfMemory)?;
+    for (pos, &uni) in CP437_TO_UNI.iter().enumerate() {
+        pairs.push((uni as u16, pos as u16));
+    }
+    pairs.sort_unstable_by_key(|&(u, _)| u);
+    Ok(pairs)
+}
+
+/// Map a Unicode codepoint to a glyph index (`0..512`) using an optional custom
+/// sorted unimap table (Linux `conv_uni_to_pc`).
+pub fn uni_to_glyph_with(ch: u32, custom: Option<&[(u16, u16)]>, hi_font: bool) -> u16 {
+    let max_glyph: u16 = if hi_font { 511 } else { 255 };
+    // Linux Direct Font Region (`0xF000..=0xF1FF`)
+    if (u32::from(UNI_DIRECT_BASE)..=u32::from(UNI_DIRECT_BASE | UNI_DIRECT_MASK)).contains(&ch) {
+        let g = (ch as u16) & UNI_DIRECT_MASK;
+        return if g <= max_glyph { g } else { u16::from(b'?') };
+    }
+    if let Some(table) = custom {
+        if ch <= u32::from(u16::MAX)
+            && let Ok(idx) = table.binary_search_by_key(&(ch as u16), |&(u, _)| u)
+        {
+            let g = table[idx].1;
+            if g <= max_glyph {
+                return g;
+            }
+        }
+        if let Ok(idx) = table.binary_search_by_key(&0xFFFDu16, |&(u, _)| u)
+            && table[idx].1 <= max_glyph
+        {
+            return table[idx].1;
+        }
+        return u16::from(b'?');
+    }
+    u16::from(uni_to_glyph(ch))
 }
 
 /// Map a Unicode codepoint to the nearest CP437 font glyph byte (Linux `conv_uni_to_pc`).

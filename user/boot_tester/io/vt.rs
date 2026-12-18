@@ -2,11 +2,12 @@
 //!
 //! Runs identically on both hk and reference Linux (x86-64 and arm64).
 
+use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
-    O_NONBLOCK, O_RDONLY, O_RDWR, POLLPRI, PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, Stat,
-    Timespec, sys_close, sys_exit, sys_fork, sys_ioctl, sys_lseek, sys_nanosleep, sys_open,
+    O_NONBLOCK, O_RDONLY, O_RDWR, POLLIN, POLLPRI, PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK,
+    Stat, Timespec, sys_close, sys_exit, sys_fork, sys_ioctl, sys_lseek, sys_nanosleep, sys_open,
     sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask, sys_stat, sys_wait4, sys_write,
 };
 
@@ -36,6 +37,111 @@ const VT_LOCKSWITCH: u64 = 0x560B;
 const VT_UNLOCKSWITCH: u64 = 0x560C;
 const VT_WAITEVENT: u64 = 0x560E;
 const TIOCGWINSZ: u64 = 0x5413;
+const KIOCSOUND: u64 = 0x4B2F;
+const KDMKTONE: u64 = 0x4B30;
+const GIO_SCRNMAP: u64 = 0x4B40;
+const PIO_SCRNMAP: u64 = 0x4B41;
+const GIO_UNIMAP: u64 = 0x4B66;
+const PIO_UNIMAP: u64 = 0x4B67;
+const PIO_UNIMAPCLR: u64 = 0x4B68;
+const GIO_UNISCRNMAP: u64 = 0x4B69;
+const PIO_UNISCRNMAP: u64 = 0x4B6A;
+const GIO_CMAP: u64 = 0x4B70;
+const PIO_CMAP: u64 = 0x4B71;
+const KDFONTOP: u64 = 0x4B72;
+const VT_GETHIFONTMASK: u64 = 0x560D;
+
+const KD_FONT_OP_SET: u32 = 0;
+const KD_FONT_OP_GET: u32 = 1;
+const KD_FONT_OP_SET_DEFAULT: u32 = 2;
+const KD_FONT_OP_COPY: u32 = 3;
+#[cfg(target_arch = "x86_64")]
+const KD_FONT_FLAG_DONT_RECALC: u32 = 1;
+
+const ENOMEM: i64 = -12;
+const EINVAL: i64 = -22;
+const ENOSYS: i64 = -38;
+
+const fn ioc(dir: u64, ty: u8, nr: u8, size: usize) -> u64 {
+    (dir << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64)
+}
+const fn io(ty: u8, nr: u8) -> u64 {
+    ioc(0, ty, nr, 0)
+}
+const fn iow(ty: u8, nr: u8, size: usize) -> u64 {
+    ioc(1, ty, nr, size)
+}
+
+const EV_SND: u16 = 0x12;
+const SND_BELL: u16 = 1;
+const SND_TONE: u16 = 2;
+const BUS_VIRTUAL: u16 = 0x06;
+const UI_DEV_CREATE: u64 = io(b'U', 1);
+const UI_DEV_DESTROY: u64 = io(b'U', 2);
+const UI_DEV_SETUP: u64 = iow(b'U', 3, size_of::<UinputSetup>());
+const UI_SET_EVBIT: u64 = iow(b'U', 100, 4);
+const UI_SET_SNDBIT: u64 = iow(b'U', 106, 4);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ConsoleFontOp {
+    op: u32,
+    flags: u32,
+    width: u32,
+    height: u32,
+    charcount: u32,
+    data: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Unipair {
+    unicode: u16,
+    fontpos: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UnimapDesc {
+    entry_ct: u16,
+    pad: [u16; 3],
+    entries: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UnimapInit {
+    advised_hashsize: u16,
+    advised_hashstep: u16,
+    advised_hashlevel: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct InputId {
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UinputSetup {
+    id: InputId,
+    name: [u8; 80],
+    ff_effects_max: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct InputEvent {
+    tv_sec: i64,
+    tv_usec: i64,
+    type_: u16,
+    code: u16,
+    value: i32,
+}
 
 const KD_GRAPHICS: i32 = 0x01;
 const VT_AUTO: u8 = 0x00;
@@ -883,9 +989,400 @@ fn test_vt_switch() -> R {
     res
 }
 
+/// Poll `ufd` up to `timeout_ms` for an `(EV_SND, SND_TONE, val)` event matching `pred`.
+fn wait_snd_tone<F: Fn(i32) -> bool>(ufd: i32, timeout_ms: i32, pred: F) -> Option<i32> {
+    let mut elapsed = 0i32;
+    let step = 20i32;
+    while elapsed < timeout_ms {
+        let mut pfd = PollFd {
+            fd: ufd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let pr = sys_poll(&raw mut pfd, 1, step);
+        if pr > 0 && (pfd.revents & POLLIN) != 0 {
+            let mut ev = InputEvent::default();
+            loop {
+                let n = sys_read(
+                    ufd as u64,
+                    (&raw mut ev).cast::<u8>(),
+                    size_of::<InputEvent>() as u64,
+                );
+                if n != size_of::<InputEvent>() as i64 {
+                    break;
+                }
+                if ev.type_ == EV_SND && ev.code == SND_TONE && pred(ev.value) {
+                    return Some(ev.value);
+                }
+            }
+        }
+        elapsed += step;
+    }
+    None
+}
+
+/// Phase 7.V P8 differential test: colormap (`GIO_CMAP`/`PIO_CMAP`),
+/// screen-maps (`GIO_SCRNMAP`/`PIO_SCRNMAP`/`GIO_UNISCRNMAP`/`PIO_UNISCRNMAP`),
+/// Unicode-to-font unimaps (`GIO_UNIMAP`/`PIO_UNIMAP`/`PIO_UNIMAPCLR`),
+/// console fonts (`KDFONTOP`, `VT_GETHIFONTMASK`), and PC speaker tone
+/// (`KIOCSOUND`/`KDMKTONE` via `/dev/uinput` `EV_SND`).
+fn test_vt_p8() -> R {
+    let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    check(b"p8_open_tty0", fd0 >= 0, fd0)?;
+
+    let res: R = (|| {
+        // 1. GIO_CMAP / PIO_CMAP roundtrip + restore
+        let mut orig_cmap = [0u8; 48];
+        let r = sys_ioctl(fd0 as i32, GIO_CMAP, orig_cmap.as_mut_ptr() as u64);
+        check(b"p8_gio_cmap", r == 0, r)?;
+        let mut mod_cmap = orig_cmap;
+        mod_cmap[0] ^= 0x55;
+        mod_cmap[47] ^= 0xAA;
+        let r = sys_ioctl(fd0 as i32, PIO_CMAP, mod_cmap.as_ptr() as u64);
+        check(b"p8_pio_cmap", r == 0, r)?;
+        let mut got_cmap = [0u8; 48];
+        let r = sys_ioctl(fd0 as i32, GIO_CMAP, got_cmap.as_mut_ptr() as u64);
+        check(
+            b"p8_cmap_rt",
+            r == 0 && got_cmap[0] == mod_cmap[0] && got_cmap[47] == mod_cmap[47],
+            r,
+        )?;
+        let _ = sys_ioctl(fd0 as i32, PIO_CMAP, orig_cmap.as_ptr() as u64);
+
+        // 2. GIO_UNISCRNMAP / PIO_SCRNMAP / GIO_SCRNMAP / PIO_UNISCRNMAP roundtrip + restore
+        let mut orig_umap = [0u16; 256];
+        let r = sys_ioctl(fd0 as i32, GIO_UNISCRNMAP, orig_umap.as_mut_ptr() as u64);
+        check(b"p8_gio_uniscrnmap", r == 0, r)?;
+
+        let mut smap_in = [0u8; 256];
+        for (i, b) in smap_in.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(1);
+        }
+        let r = sys_ioctl(fd0 as i32, PIO_SCRNMAP, smap_in.as_ptr() as u64);
+        check(b"p8_pio_scrnmap", r == 0, r)?;
+
+        let mut umap_mid = [0u16; 256];
+        let r = sys_ioctl(fd0 as i32, GIO_UNISCRNMAP, umap_mid.as_mut_ptr() as u64);
+        check(
+            b"p8_uniscrnmap_after_old",
+            r == 0 && umap_mid[0] == 0xF001 && umap_mid[64] == 0xF041,
+            i64::from(umap_mid[0]),
+        )?;
+
+        let mut smap_out = [0u8; 256];
+        let r = sys_ioctl(fd0 as i32, GIO_SCRNMAP, smap_out.as_mut_ptr() as u64);
+        check(
+            b"p8_gio_scrnmap",
+            r == 0 && smap_out[0] == 1 && smap_out[64] == 65,
+            i64::from(smap_out[0]),
+        )?;
+
+        let mut umap_custom = orig_umap;
+        umap_custom[65] = 0x2603; // snowman
+        let r = sys_ioctl(fd0 as i32, PIO_UNISCRNMAP, umap_custom.as_ptr() as u64);
+        check(b"p8_pio_uniscrnmap", r == 0, r)?;
+        let mut umap_got = [0u16; 256];
+        let r = sys_ioctl(fd0 as i32, GIO_UNISCRNMAP, umap_got.as_mut_ptr() as u64);
+        check(
+            b"p8_uniscrnmap_rt",
+            r == 0 && umap_got[65] == 0x2603,
+            i64::from(umap_got[65]),
+        )?;
+        let _ = sys_ioctl(fd0 as i32, PIO_UNISCRNMAP, orig_umap.as_ptr() as u64);
+
+        // 3. GIO_UNIMAP / PIO_UNIMAPCLR / PIO_UNIMAP roundtrip + restore
+        let mut probe_desc = UnimapDesc::default();
+        let r = sys_ioctl(fd0 as i32, GIO_UNIMAP, (&raw mut probe_desc) as u64);
+        check(
+            b"p8_gio_unimap_probe",
+            r == ENOMEM && probe_desc.entry_ct >= 256,
+            if r != ENOMEM {
+                r
+            } else {
+                i64::from(probe_desc.entry_ct)
+            },
+        )?;
+        let orig_ct = usize::from(probe_desc.entry_ct);
+        check(b"p8_unimap_ct_cap", orig_ct <= 1024, orig_ct as i64)?;
+        let mut orig_pairs = [Unipair::default(); 1024];
+        let mut save_desc = UnimapDesc {
+            entry_ct: orig_pairs.len() as u16,
+            pad: [0; 3],
+            entries: orig_pairs.as_mut_ptr() as u64,
+        };
+        let r = sys_ioctl(fd0 as i32, GIO_UNIMAP, (&raw mut save_desc) as u64);
+        check(
+            b"p8_gio_unimap_save",
+            r == 0 && usize::from(save_desc.entry_ct) == orig_ct,
+            r,
+        )?;
+
+        let init = UnimapInit::default();
+        let r = sys_ioctl(fd0 as i32, PIO_UNIMAPCLR, (&raw const init) as u64);
+        check(b"p8_pio_unimapclr", r == 0, r)?;
+
+        let mut tmp_pairs = [Unipair::default(); 16];
+        let mut clr_desc = UnimapDesc {
+            entry_ct: tmp_pairs.len() as u16,
+            pad: [0; 3],
+            entries: tmp_pairs.as_mut_ptr() as u64,
+        };
+        let r = sys_ioctl(fd0 as i32, GIO_UNIMAP, (&raw mut clr_desc) as u64);
+        check(
+            b"p8_unimap_empty",
+            r == 0 && clr_desc.entry_ct == 0,
+            i64::from(clr_desc.entry_ct),
+        )?;
+
+        let custom_pairs = [
+            Unipair {
+                unicode: 0x0041,
+                fontpos: 65,
+            },
+            Unipair {
+                unicode: 0x2603,
+                fontpos: 1,
+            },
+        ];
+        let set_desc = UnimapDesc {
+            entry_ct: custom_pairs.len() as u16,
+            pad: [0; 3],
+            entries: custom_pairs.as_ptr() as u64,
+        };
+        let r = sys_ioctl(fd0 as i32, PIO_UNIMAP, (&raw const set_desc) as u64);
+        check(b"p8_pio_unimap", r == 0, r)?;
+
+        let mut get_desc = UnimapDesc {
+            entry_ct: tmp_pairs.len() as u16,
+            pad: [0; 3],
+            entries: tmp_pairs.as_mut_ptr() as u64,
+        };
+        let r = sys_ioctl(fd0 as i32, GIO_UNIMAP, (&raw mut get_desc) as u64);
+        let mut has_a = false;
+        let mut has_snow = false;
+        for p in tmp_pairs.iter().take(usize::from(get_desc.entry_ct)) {
+            if p.unicode == 0x0041 && p.fontpos == 65 {
+                has_a = true;
+            }
+            if p.unicode == 0x2603 && p.fontpos == 1 {
+                has_snow = true;
+            }
+        }
+        check(
+            b"p8_unimap_rt",
+            r == 0 && get_desc.entry_ct == 2 && has_a && has_snow,
+            i64::from(get_desc.entry_ct),
+        )?;
+
+        // Restore original unimap
+        let _ = sys_ioctl(fd0 as i32, PIO_UNIMAPCLR, (&raw const init) as u64);
+        let rest_desc = UnimapDesc {
+            entry_ct: orig_ct as u16,
+            pad: [0; 3],
+            entries: orig_pairs.as_ptr() as u64,
+        };
+        let _ = sys_ioctl(fd0 as i32, PIO_UNIMAP, (&raw const rest_desc) as u64);
+
+        // 4. VT_GETHIFONTMASK + KDFONTOP
+        let mut himask: u16 = 0xFFFF;
+        let r = sys_ioctl(fd0 as i32, VT_GETHIFONTMASK, (&raw mut himask) as u64);
+        check(b"p8_hifontmask", r == 0 && himask == 0, i64::from(himask))?;
+
+        let mut copy_op = ConsoleFontOp {
+            op: KD_FONT_OP_COPY,
+            flags: 0,
+            width: 0,
+            height: 0,
+            charcount: 0,
+            data: 0,
+        };
+        let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut copy_op) as u64);
+        check(b"p8_font_copy_einval", r == EINVAL, r)?;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            // x86-64 vgacon: GET -> modify glyph 1 -> SET -> GET verify -> restore
+            let mut font_buf = [0u8; 32 * 512];
+            let mut fop = ConsoleFontOp {
+                op: KD_FONT_OP_GET,
+                flags: 0,
+                width: 8,
+                height: 32,
+                charcount: 512,
+                data: font_buf.as_mut_ptr() as u64,
+            };
+            let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut fop) as u64);
+            check(
+                b"p8_vgacon_font_get",
+                r == 0 && fop.width == 8 && fop.height == 16 && fop.charcount == 256,
+                if r != 0 { r } else { i64::from(fop.height) },
+            )?;
+
+            let orig_byte = font_buf[32];
+            let mut mod_buf = [0u8; 32 * 256];
+            mod_buf.copy_from_slice(&font_buf[..32 * 256]);
+            mod_buf[32] ^= 0x55;
+            let mut sop = ConsoleFontOp {
+                op: KD_FONT_OP_SET,
+                flags: KD_FONT_FLAG_DONT_RECALC,
+                width: 8,
+                height: 16,
+                charcount: 256,
+                data: mod_buf.as_mut_ptr() as u64,
+            };
+            let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut sop) as u64);
+            check(b"p8_vgacon_font_set", r == 0, r)?;
+
+            let mut chk_buf = [0u8; 32 * 512];
+            let mut gop = ConsoleFontOp {
+                op: KD_FONT_OP_GET,
+                flags: 0,
+                width: 8,
+                height: 32,
+                charcount: 512,
+                data: chk_buf.as_mut_ptr() as u64,
+            };
+            let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut gop) as u64);
+            check(
+                b"p8_vgacon_font_rt",
+                r == 0 && chk_buf[32] == (orig_byte ^ 0x55),
+                i64::from(chk_buf[32]),
+            )?;
+
+            // Restore original font
+            let mut rop = ConsoleFontOp {
+                op: KD_FONT_OP_SET,
+                flags: KD_FONT_FLAG_DONT_RECALC,
+                width: 8,
+                height: 16,
+                charcount: 256,
+                data: font_buf.as_mut_ptr() as u64,
+            };
+            let _ = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut rop) as u64);
+
+            // vgacon SET_DEFAULT returns ENOSYS on Linux
+            let mut dop = ConsoleFontOp {
+                op: KD_FONT_OP_SET_DEFAULT,
+                flags: 0,
+                width: 0,
+                height: 0,
+                charcount: 0,
+                data: 0,
+            };
+            let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut dop) as u64);
+            check(b"p8_vgacon_setdef_enosys", r == ENOSYS, r)?;
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            // arm64 dummycon: KDFONTOP GET/SET_DEFAULT return ENOSYS
+            let mut fop = ConsoleFontOp {
+                op: KD_FONT_OP_GET,
+                flags: 0,
+                width: 8,
+                height: 32,
+                charcount: 256,
+                data: 0,
+            };
+            let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut fop) as u64);
+            check(b"p8_dummy_font_enosys", r == ENOSYS, r)?;
+            let mut dop = ConsoleFontOp {
+                op: KD_FONT_OP_SET_DEFAULT,
+                flags: 0,
+                width: 0,
+                height: 0,
+                charcount: 0,
+                data: 0,
+            };
+            let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut dop) as u64);
+            check(b"p8_dummy_setdef_enosys", r == ENOSYS, r)?;
+            let _ = KD_FONT_OP_SET;
+        }
+
+        // 5. KIOCSOUND & KDMKTONE via /dev/uinput EV_SND device
+        let ufd = sys_open(b"/dev/uinput\0".as_ptr(), O_RDWR | O_NONBLOCK, 0);
+        if ufd >= 0 {
+            let sres: R = (|| {
+                let r = sys_ioctl(ufd as i32, UI_SET_EVBIT, u64::from(EV_SND));
+                check(b"p8_ui_ev_snd", r == 0, r)?;
+                let r = sys_ioctl(ufd as i32, UI_SET_SNDBIT, u64::from(SND_TONE));
+                check(b"p8_ui_snd_tone", r == 0, r)?;
+                let r = sys_ioctl(ufd as i32, UI_SET_SNDBIT, u64::from(SND_BELL));
+                check(b"p8_ui_snd_bell", r == 0, r)?;
+                let mut name = [0u8; 80];
+                let tag = b"hk-p8-spkr";
+                name[..tag.len()].copy_from_slice(tag);
+                let setup = UinputSetup {
+                    id: InputId {
+                        bustype: BUS_VIRTUAL,
+                        vendor: 0x1234,
+                        product: 0x5678,
+                        version: 1,
+                    },
+                    name,
+                    ff_effects_max: 0,
+                };
+                let r = sys_ioctl(ufd as i32, UI_DEV_SETUP, (&raw const setup) as u64);
+                check(b"p8_ui_setup", r == 0, r)?;
+                let r = sys_ioctl(ufd as i32, UI_DEV_CREATE, 0);
+                check(b"p8_ui_create", r == 0, r)?;
+
+                // KIOCSOUND(1193) -> ~1000 Hz
+                let r = sys_ioctl(fd0 as i32, KIOCSOUND, 1193);
+                check(b"p8_kiocsound_on", r == 0, r)?;
+                let tone = wait_snd_tone(ufd as i32, 400, |v| (990..=1010).contains(&v));
+                check(
+                    b"p8_kiocsound_ev",
+                    tone.is_some(),
+                    i64::from(tone.unwrap_or(-1)),
+                )?;
+
+                // KIOCSOUND(0) -> stop (0 Hz)
+                let r = sys_ioctl(fd0 as i32, KIOCSOUND, 0);
+                check(b"p8_kiocsound_off", r == 0, r)?;
+                let off = wait_snd_tone(ufd as i32, 400, |v| v == 0);
+                check(
+                    b"p8_kiocsound_off_ev",
+                    off.is_some(),
+                    i64::from(off.unwrap_or(-1)),
+                )?;
+
+                // KDMKTONE: 60ms at divisor 2711 (~440 Hz) -> start 440, then auto-stop 0
+                let arg = (60u64 << 16) | 2711u64;
+                let r = sys_ioctl(fd0 as i32, KDMKTONE, arg);
+                check(b"p8_kdmktone", r == 0, r)?;
+                let on2 = wait_snd_tone(ufd as i32, 400, |v| (435..=445).contains(&v));
+                check(
+                    b"p8_kdmktone_on",
+                    on2.is_some(),
+                    i64::from(on2.unwrap_or(-1)),
+                )?;
+                let auto_off = wait_snd_tone(ufd as i32, 600, |v| v == 0);
+                check(
+                    b"p8_kdmktone_autostop",
+                    auto_off.is_some(),
+                    i64::from(auto_off.unwrap_or(-1)),
+                )?;
+
+                Ok(())
+            })();
+            let _ = sys_ioctl(fd0 as i32, KIOCSOUND, 0);
+            let _ = sys_ioctl(ufd as i32, UI_DEV_DESTROY, 0);
+            let _ = sys_close(ufd as u64);
+            sres?;
+        }
+
+        Ok(())
+    })();
+
+    let _ = sys_close(fd0 as u64);
+    res
+}
+
 pub fn run_tests() {
     report_r(b"VT_NODES", test_vt_nodes());
     report_r(b"VT_IOCTLS", test_vt_ioctls_p1());
     report_r(b"VT_ESC", test_vt_esc());
     report_r(b"VT_SWITCH", test_vt_switch());
+    report_r(b"VT_P8", test_vt_p8());
 }

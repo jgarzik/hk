@@ -14,7 +14,7 @@ use crate::task::pid::Pid;
 use crate::util::error::KernelError;
 use crate::util::kmem::try_vec;
 
-use super::consolemap::CharsetMap;
+use super::consolemap::{CharsetMap, uni_to_glyph_with};
 use super::consw::{CellAttrSpec, Consw, ScrollDir};
 use super::dummycon::{DUMMY_COLS, DUMMY_ROWS};
 use super::parse::{EsState, NPAR, SavedCursor};
@@ -92,6 +92,8 @@ pub struct VcCtl {
     pub vt_newvt: Option<usize>,
     /// Active renderer backend for this VC.
     pub sw: &'static dyn Consw,
+    /// Per-VC custom sorted `(unicode, fontpos)` map (`None` = default CP437).
+    pub unimap: Option<Vec<(u16, u16)>>,
 }
 
 /// Draw-locked state for one virtual console (Linux `struct vc_data` screen fields).
@@ -170,6 +172,10 @@ pub struct VcState {
     pub kd_graphics: bool,
     /// 16-entry RGB palette (48 bytes).
     pub palette: [u8; 48],
+    /// High-font bitmask for 512-glyph fonts (`0` for 256-glyph, `0x0800` on vgacon, `0x0100` on fbcon).
+    pub hi_font_mask: u16,
+    /// Mirror of `VcCtl.unimap` for zero-alloc lookup under `Vc.draw` (`None` = default CP437).
+    pub unimap: Option<Vec<(u16, u16)>>,
     /// Dirty row bitset (rows 0..128; rows >= 128 mark full redraw).
     dirty_lo: u64,
     dirty_hi: u64,
@@ -244,6 +250,8 @@ impl VcState {
             can_do_color: true,
             kd_graphics: false,
             palette: DEFAULT_PALETTE,
+            hi_font_mask: 0,
+            unimap: None,
             dirty_lo: 0,
             dirty_hi: 0,
             dirty_all: true,
@@ -366,7 +374,7 @@ impl VcState {
         } else {
             self.color
         };
-        self.erase_char = (u16::from(erase_attr) << 8) | u16::from(b' ');
+        self.erase_char = self.encode_cell(u16::from(b' '), erase_attr);
     }
 
     /// Reset SGR attributes to defaults (Linux `default_attr`).
@@ -679,15 +687,75 @@ impl VcState {
         self.need_wrap = false;
     }
 
-    /// Write one glyph byte and Unicode codepoint at the cursor, handling autowrap.
-    pub fn put_cell(&mut self, glyph: u8, uni_ch: u32, sw: Option<&dyn Consw>) {
+    /// Map Unicode codepoint `ch` to a font glyph index using this VC's unimap.
+    #[inline]
+    pub fn conv_uni_to_glyph(&self, ch: u32) -> u16 {
+        uni_to_glyph_with(ch, self.unimap.as_deref(), self.hi_font_mask != 0)
+    }
+
+    /// Encode glyph `0..512` and VGA attribute byte into a 16-bit screen cell.
+    #[inline]
+    pub fn encode_cell(&self, glyph: u16, attr: u8) -> u16 {
+        Self::encode_cell_with(self.hi_font_mask, glyph, attr)
+    }
+
+    #[inline]
+    pub fn encode_cell_with(hi_font_mask: u16, glyph: u16, attr: u8) -> u16 {
+        if hi_font_mask == 0x0800 {
+            let a = attr & !0x08;
+            let hi = if glyph >= 256 { 0x0800 } else { 0 };
+            (u16::from(a) << 8) | (glyph & 0xff) | hi
+        } else if hi_font_mask == 0x0100 {
+            let a = u16::from(attr & 0x7f) << 9;
+            (glyph & 0x1ff) | a
+        } else {
+            (u16::from(attr) << 8) | (glyph & 0xff)
+        }
+    }
+
+    /// Decode a 16-bit screen cell into `(glyph, attr)` given `hi_font_mask`.
+    #[inline]
+    pub fn decode_cell_with(hi_font_mask: u16, cell: u16) -> (u16, u8) {
+        if hi_font_mask == 0x0800 {
+            let g = (cell & 0xff) | if (cell & 0x0800) != 0 { 0x100 } else { 0 };
+            (g, ((cell >> 8) as u8) & !0x08)
+        } else if hi_font_mask == 0x0100 {
+            (cell & 0x1ff, ((cell >> 9) & 0x7f) as u8)
+        } else {
+            (cell & 0xff, (cell >> 8) as u8)
+        }
+    }
+
+    /// Update `hi_font_mask`, converting existing screen cells and `erase_char`
+    /// between 256-glyph and 512-glyph encodings.
+    pub fn set_hi_font_mask(&mut self, new_mask: u16) {
+        let old_mask = self.hi_font_mask;
+        if old_mask == new_mask {
+            return;
+        }
+        for cell in &mut self.screen {
+            let (g, a) = Self::decode_cell_with(old_mask, *cell);
+            let g2 = if new_mask == 0 && g >= 256 {
+                u16::from(b'?')
+            } else {
+                g
+            };
+            *cell = Self::encode_cell_with(new_mask, g2, a);
+        }
+        let (eg, ea) = Self::decode_cell_with(old_mask, self.erase_char);
+        self.erase_char = Self::encode_cell_with(new_mask, eg, ea);
+        self.hi_font_mask = new_mask;
+    }
+
+    /// Write one glyph (`0..512`) and Unicode codepoint at the cursor, handling autowrap.
+    pub fn put_cell(&mut self, glyph: u16, uni_ch: u32, sw: Option<&dyn Consw>) {
         if self.need_wrap {
             self.cr();
             self.lf(sw);
         }
         let pos = self.y * self.cols + self.x;
         if pos < self.screen.len() {
-            self.screen[pos] = (u16::from(self.attr) << 8) | u16::from(glyph);
+            self.screen[pos] = self.encode_cell(glyph, self.attr);
             self.uni[pos] = uni_ch;
             self.mark_dirty_row(self.y);
         }
@@ -714,10 +782,10 @@ impl VcState {
                 }
             }
             0x0d => self.cr(),
-            0x20..=0x7e => self.put_cell(b, u32::from(b), sw),
+            0x20..=0x7e => self.put_cell(u16::from(b), u32::from(b), sw),
             _ => {
                 if !raw_printk && b >= 0x80 {
-                    self.put_cell(b, u32::from(b), sw);
+                    self.put_cell(u16::from(b), u32::from(b), sw);
                 }
             }
         }
@@ -843,6 +911,7 @@ impl Vc {
                 vt_pid: None,
                 vt_newvt: None,
                 sw,
+                unimap: None,
             }),
         })
     }

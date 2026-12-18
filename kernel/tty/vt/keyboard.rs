@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::input::codes::{
     BTN_MISC, BUS_I8042, EV_KEY, EV_LED, EV_MSC, EV_REP, EV_SND, EV_SYN, InputKeymapEntry, KEY_MAX,
-    LED_CAPSL, LED_NUML, LED_SCROLLL, REP_DELAY, REP_PERIOD, SYN_REPORT,
+    LED_CAPSL, LED_NUML, LED_SCROLLL, REP_DELAY, REP_PERIOD, SND_BELL, SND_TONE, SYN_REPORT,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::input::codes::{KEY_LEFTALT, KEY_PAUSE, KEY_RIGHTALT, KEY_SYSRQ};
@@ -24,7 +24,7 @@ use crate::input::{
 use crate::signal::{PidType, SIGKILL, SendInfo, Signal, kill_pid_info_type};
 use crate::sync::{IrqSpinlock, Mutex};
 use crate::task::pid::Pid;
-use crate::task::workqueue::{SYSTEM_WQ, Work};
+use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 use crate::task::{CAP_KILL, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, CAP_SYS_TTY_CONFIG, capable};
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user, strncpy_from_user};
 use crate::util::error::KernelError;
@@ -322,8 +322,58 @@ static KBD_LED_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
 /// Deferred `K_SPAWNCONSOLE` signal delivery work item on `SYSTEM_WQ`.
 static SPAWN_CON_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
 
+/// Delayed auto-stop work item for `KDMKTONE` (Linux `kd_mksound_timer`).
+static KBD_NOSOUND_WORK: spin::Once<Arc<IrqSpinlock<DelayedWork>>> = spin::Once::new();
+
 /// True once `kbd_init()` has completed.
 static KBD_READY: AtomicBool = AtomicBool::new(false);
+
+fn kd_sound_dispatch(hz: u32) {
+    let handles: Vec<Arc<InputHandle>> = KBD_HANDLES.lock().clone();
+    for h in &handles {
+        let (has_snd, has_tone, has_bell) = {
+            let st = h.dev.event_lock.lock();
+            (
+                st.caps.evbit.test(usize::from(EV_SND)),
+                st.caps.sndbit.test(usize::from(SND_TONE)),
+                st.caps.sndbit.test(usize::from(SND_BELL)),
+            )
+        };
+        if !has_snd {
+            continue;
+        }
+        if has_tone {
+            input_inject_event(h, EV_SND, SND_TONE, hz as i32);
+            if hz != 0 {
+                continue;
+            }
+        }
+        if has_bell {
+            input_inject_event(h, EV_SND, SND_BELL, i32::from(hz != 0));
+        }
+    }
+}
+
+fn kd_nosound_work() {
+    kd_sound_dispatch(0);
+}
+
+/// Emit a tone (`hz` Hz) or silence (`hz == 0`) on all `EV_SND`-capable input
+/// devices, scheduling automatic shutoff after `duration_ms` when both are non-zero
+/// (Linux `kd_mksound`).
+pub fn kd_mksound(hz: u32, duration_ms: u32) {
+    if let Some(dw) = KBD_NOSOUND_WORK.get() {
+        SYSTEM_WQ.cancel_delayed_work(dw);
+    }
+    kd_sound_dispatch(hz);
+    if hz != 0
+        && duration_ms != 0
+        && let Some(dw) = KBD_NOSOUND_WORK.get()
+    {
+        let ticks = crate::task::percpu::ms_to_ticks(u64::from(duration_ms)).max(1);
+        SYSTEM_WQ.mod_delayed_work(dw, ticks);
+    }
+}
 
 fn schedule_led_work() {
     if let Some(w) = KBD_LED_WORK.get() {
@@ -1231,6 +1281,7 @@ pub fn kbd_init() {
     crate::power::init_cad();
     KBD_LED_WORK.call_once(|| arc_nofail(IrqSpinlock::new(Work::new(kbd_led_work))));
     SPAWN_CON_WORK.call_once(|| arc_nofail(IrqSpinlock::new(Work::new(spawn_con_work))));
+    KBD_NOSOUND_WORK.call_once(|| arc_nofail(IrqSpinlock::new(DelayedWork::new(kd_nosound_work))));
     KBD_READY.store(true, Ordering::Release);
     if let Err(e) = input_register_handler(&KBD_HANDLER) {
         crate::printkln!("vt/kbd: failed to register input handler: {:?}", e);
