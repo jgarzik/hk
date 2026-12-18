@@ -85,6 +85,61 @@ pub fn translate_ata_result(
     }
 }
 
+/// Convert an HBA [`HkAtaCmdResult`] into a SCSI [`HkScsiCompletion`] for an
+/// ATAPI `PACKET` command, decoding the ATAPI sense key from the upper nibble
+/// of the ATA error register (`result_tf.feature >> 4`).
+pub fn translate_atapi_result(res: &HkAtaCmdResult, expected_bytes: usize) -> HkScsiCompletion {
+    if (res.err_flags & ata_err_flags::LINK_DOWN) != 0 {
+        return HkScsiCompletion {
+            host_status: host_status::DID_NO_CONNECT,
+            ..HkScsiCompletion::default()
+        };
+    }
+    if (res.err_flags & ata_err_flags::TIMEOUT) != 0 {
+        return HkScsiCompletion {
+            host_status: host_status::DID_TIME_OUT,
+            ..HkScsiCompletion::default()
+        };
+    }
+    if (res.err_flags & (ata_err_flags::HBUS | ata_err_flags::IF_ERR)) != 0 {
+        return HkScsiCompletion {
+            host_status: host_status::DID_ERROR,
+            ..HkScsiCompletion::default()
+        };
+    }
+
+    let dev_err = (res.err_flags & ata_err_flags::DEV) != 0
+        || (res.result_tf.command & (ata_sts::ERR | ata_sts::DF)) != 0;
+    let transferred = res.transferred.min(expected_bytes);
+
+    if dev_err {
+        let sk_raw = (res.result_tf.feature >> 4) & 0x0F;
+        let sk = if sk_raw != 0 {
+            sk_raw
+        } else {
+            hk_scsi_abi::sense_key::ABORTED_COMMAND
+        };
+        let (sense, sense_len) = build_sat_fixed_sense(sk, 0x00, 0x00);
+        return HkScsiCompletion {
+            transferred,
+            sam_status: sam_status::CHECK_CONDITION,
+            _pad0: 0,
+            host_status: host_status::DID_OK,
+            sense_len,
+            sense,
+        };
+    }
+
+    HkScsiCompletion {
+        transferred,
+        sam_status: sam_status::GOOD,
+        _pad0: 0,
+        host_status: host_status::DID_OK,
+        sense_len: 0,
+        sense: [0; hk_scsi_abi::SCSI_SENSE_BUFFERSIZE],
+    }
+}
+
 /// Build an `ATA_CMD_PACKET` (0xA0) taskfile for an ATAPI SCSI command.
 pub fn build_atapi_packet_tf(direction: u8, byte_len: usize) -> AtaTaskfile {
     let proto = match direction {
@@ -121,8 +176,10 @@ mod ko {
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicI32, Ordering};
 
-    use hk_ata_abi::fis::{AtaDevClass, AtaProtocol, AtaTaskfile, cmd as ata_cmd};
-    use hk_ata_abi::identify::{ATA_SECT_SIZE, AtaIdentify, bytes_to_words};
+    use hk_ata_abi::fis::{
+        AtaDevClass, AtaProtocol, AtaTaskfile, cmd as ata_cmd, status as ata_sts,
+    };
+    use hk_ata_abi::identify::{AtaIdentify, bytes_to_words};
     use hk_ata_abi::sat::{SatTranslation, build_sat_fixed_sense, sat_translate};
     use hk_ata_abi::{
         HkAtaCmd, HkAtaCmdResult, HkAtaHost, HkAtaHostOps, HkAtaPortProbe, ata_err_flags,
@@ -138,7 +195,7 @@ mod ko {
         sam_status,
     };
 
-    use crate::{build_atapi_packet_tf, translate_ata_result};
+    use crate::{build_atapi_packet_tf, translate_ata_result, translate_atapi_result};
 
     struct AtaDevInfo {
         identify: AtaIdentify,
@@ -180,6 +237,12 @@ mod ko {
     /// Owned host handle returned as `*mut HkAtaHost` to the HBA module.
     /// Keeps `shost` outside `Arc<AtaHostInner>` so there is no reference cycle
     /// between `ScsiHostDev` and `AtaHostInner`.
+    ///
+    /// # Invariants
+    /// - `shost` is either null or a live `HkScsiHost` owned by this handle until
+    ///   `hk_ata_host_unregister` calls `hk_scsi_host_remove` and `hk_scsi_host_put`.
+    /// - `inner` holds the `HkAtaHostOps` context until all SCSI transport references
+    ///   and this handle are dropped.
     struct AtaHostHandle {
         inner: Arc<AtaHostInner>,
         shost: *mut HkScsiHost,
@@ -205,7 +268,10 @@ mod ko {
         let mut res = HkAtaCmdResult::default();
         // SAFETY: `ops.ctx`, `cmd`, and `res` are valid for the synchronous call.
         let rc = unsafe { (ops.exec_cmd)(ops.ctx, port_no, &raw const cmd, &raw mut res) };
-        if rc != 0 || res.err_flags != ata_err_flags::OK {
+        if rc != 0
+            || res.err_flags != ata_err_flags::OK
+            || (res.result_tf.command & (ata_sts::ERR | ata_sts::DF)) != 0
+        {
             return Err(if rc != 0 { rc } else { hk_mod::err::EIO });
         }
         let raw_id = bytes_to_words(&buf);
@@ -313,12 +379,22 @@ mod ko {
         let mut atapi_cdb = [0u8; 16];
         let clen = usize::from(cmd.cdb_len).min(16);
         atapi_cdb[..clen].copy_from_slice(&cmd.cdb[..clen]);
-        let tf = build_atapi_packet_tf(cmd.direction, cmd.data_len);
+        let data_len = if cmd.direction == SCSI_DIR_NONE || cmd.data.is_null() {
+            0
+        } else {
+            cmd.data_len
+        };
+        let data_ptr = if data_len > 0 {
+            cmd.data
+        } else {
+            core::ptr::null_mut()
+        };
+        let tf = build_atapi_packet_tf(cmd.direction, data_len);
         let ata_cmd = HkAtaCmd {
             tf,
             atapi_cdb,
-            data: cmd.data,
-            data_len: cmd.data_len,
+            data: data_ptr,
+            data_len,
             timeout_ms: cmd.timeout_ms.max(5000),
             _pad: 0,
         };
@@ -328,13 +404,7 @@ mod ko {
         if rc != 0 {
             return Err(rc);
         }
-        Ok(translate_ata_result(
-            &res,
-            cmd.data_len,
-            false,
-            false,
-            false,
-        ))
+        Ok(translate_atapi_result(&res, data_len))
     }
 
     #[inline(never)]
@@ -437,14 +507,9 @@ mod ko {
                 if rc != 0 {
                     return Err(rc);
                 }
-                let expected = if transfer_bytes > 0 {
-                    transfer_bytes
-                } else {
-                    usize::try_from(ATA_SECT_SIZE).unwrap_or(512)
-                };
                 Ok(translate_ata_result(
                     &res,
-                    expected,
+                    transfer_bytes,
                     ck_cond,
                     is_passthru,
                     tf.is_lba48(),
@@ -593,7 +658,7 @@ mod ko {
         if add_rc != 0 {
             // SAFETY: release owned `shost`.
             unsafe { hk_scsi_host_put(shost) };
-            return check(add_rc).map(|()| unreachable!());
+            return Err(add_rc);
         }
 
         if let Err(e) = scan_host_on_wq(shost) {
@@ -746,10 +811,26 @@ mod tests {
         let c = translate_ata_result(&tmo, 512, false, false, false);
         assert_eq!(c.host_status, host_status::DID_TIME_OUT);
 
-        // ATAPI packet taskfile
+        // Zero-byte command (e.g. FLUSH CACHE) must report 0 transferred bytes
+        let c = translate_ata_result(&ok, 0, false, false, false);
+        assert!(c.is_good());
+        assert_eq!(c.transferred, 0);
+
+        // ATAPI packet taskfile & ATAPI sense key decoding
         let tf = build_atapi_packet_tf(SCSI_DIR_FROM_DEV, 2048);
         assert_eq!(tf.command, ata_cmd::PACKET);
         assert_eq!(tf.feature, 0x05);
         assert_eq!(u16::from_le_bytes([tf.lbam, tf.lbah]), 2048);
+
+        let mut atapi_err = HkAtaCmdResult::default();
+        atapi_err.err_flags = ata_err_flags::DEV;
+        atapi_err.result_tf.command = ata_sts::DRDY | ata_sts::ERR;
+        atapi_err.result_tf.feature = sense_key::UNIT_ATTENTION << 4;
+        let c = translate_atapi_result(&atapi_err, 2048);
+        assert_eq!(c.sam_status, sam_status::CHECK_CONDITION);
+        assert_eq!(
+            parse_sense_hdr(&c.sense, c.sense_len as usize),
+            (sense_key::UNIT_ATTENTION, 0x00, 0x00)
+        );
     }
 }

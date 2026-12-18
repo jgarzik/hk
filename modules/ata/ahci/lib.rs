@@ -47,8 +47,9 @@ mod ko {
         HkAhciCtrl, hk_ahci_free_controller, hk_ahci_handle_irq, hk_ahci_init_controller,
         hk_ahci_port_map, hk_ahci_quiesce_controller, hk_ahci_start_host,
     };
+    use hk_mod::dev::DeviceRef;
     use hk_mod::drv_abi::{HkDevice, HkDriverOps};
-    use hk_mod::err::{ENODEV, ENOMEM, ModResult};
+    use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
     use hk_mod::irq::{IrqRegistration, IrqReturn};
     use hk_mod::pci::{MsixHandler, MsixVectors, PciDev, PciDriver, PciId};
     use hk_mod::try_box;
@@ -67,8 +68,18 @@ mod ko {
         },
     }
 
+    /// Driver-private bound state for one AHCI PCI function.
+    ///
+    /// # Invariants
+    /// - `_dev_ref` keeps the underlying PCI `HkDevice` alive for the lifetime of
+    ///   `pci_dev` (including `pci_dev.disable_device()` after `ctrl` is freed).
+    /// - `teardown()` always runs in strict order: `hk_ahci_quiesce_controller` ->
+    ///   drop `irq` -> `hk_ahci_free_controller` -> `pci_dev.disable_device()`.
+    /// - `ctrl` is atomically replaced with null on first teardown so `remove`,
+    ///   `shutdown`, and `Drop` are idempotent.
     struct BoundAhci {
         pci_dev: PciDev,
+        _dev_ref: DeviceRef,
         ctrl: *mut HkAhciCtrl,
         irq: Option<AhciIrq>,
     }
@@ -107,9 +118,10 @@ mod ko {
     }
 
     #[inline(never)]
-    fn wire_irq(pci_dev: &PciDev, ctrl: *const HkAhciCtrl) -> ModResult<AhciIrq> {
+    fn wire_irq(pci_dev: &PciDev, ctrl: *const HkAhciCtrl, flags: u32) -> ModResult<AhciIrq> {
         let ptr = IrqCtrlPtr(ctrl);
-        if let Ok(vecs) = pci_dev.enable_msix(&[0])
+        if (flags & hflags::NO_MSI) == 0
+            && let Ok(vecs) = pci_dev.enable_msix(&[0])
             && let Ok(handler) = vecs.request(0, move |_irq| {
                 // SAFETY: `ptr` remains live until `AhciIrq` drops.
                 IrqReturn::from(unsafe { hk_ahci_handle_irq(ptr.as_ptr()) })
@@ -130,7 +142,9 @@ mod ko {
     #[inline(never)]
     fn ahci_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundAhci>> {
         // SAFETY: `dev` is a live PCI `HkDevice` for the duration of `probe`.
-        let pci_dev = unsafe { PciDev::from_raw(dev) };
+        let dev_ref = unsafe { DeviceRef::from_borrowed_raw(dev) }.ok_or(ENODEV)?;
+        // SAFETY: `dev_ref` keeps `dev` alive for the lifetime of `BoundAhci`.
+        let pci_dev = unsafe { PciDev::from_raw(dev_ref.as_ptr()) };
         let vendor = pci_dev.vendor_id();
         let device = pci_dev.device_id();
         let bus_id = pci_dev.bus_id();
@@ -185,11 +199,14 @@ mod ko {
 
         apply_intel_pcs_quirk(&pci_dev, ctrl.cast_const(), flags);
 
-        let irq = match wire_irq(&pci_dev, ctrl.cast_const()) {
+        let irq = match wire_irq(&pci_dev, ctrl.cast_const(), flags) {
             Ok(i) => i,
             Err(e) => {
-                // SAFETY: IRQ was never armed; free controller cleanly.
-                unsafe { hk_ahci_free_controller(ctrl) };
+                // SAFETY: quiesce HBA before freeing controller.
+                unsafe {
+                    hk_ahci_quiesce_controller(ctrl);
+                    hk_ahci_free_controller(ctrl);
+                }
                 pci_dev.disable_device();
                 return Err(e);
             }
@@ -210,6 +227,7 @@ mod ko {
         // If `try_box` returns `ENOMEM`, `BoundAhci::drop` runs `teardown()` cleanly.
         try_box(BoundAhci {
             pci_dev,
+            _dev_ref: dev_ref,
             ctrl,
             irq: Some(irq),
         })
@@ -241,15 +259,20 @@ mod ko {
     }
 
     /// # Safety
-    /// Invoked by PCI bus core during device bind.
+    /// - Invoked by the PCI bus core during device bind.
+    /// - `dev` must be a live PCI `HkDevice` pointer for the duration of the call.
+    /// - `bound_out` must be a valid writable pointer.
     unsafe extern "C" fn ahci_probe(
         _ctx: *mut c_void,
         dev: *const HkDevice,
         bound_out: *mut *mut c_void,
     ) -> i32 {
+        if dev.is_null() || bound_out.is_null() {
+            return EINVAL;
+        }
         match ahci_probe_inner(dev) {
             Ok(b) => {
-                // SAFETY: `bound_out` is writable.
+                // SAFETY: `bound_out` is non-null and writable per caller contract.
                 unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
                 0
             }
@@ -258,7 +281,8 @@ mod ko {
     }
 
     /// # Safety
-    /// Invoked by PCI bus core on unbind / `rmmod ahci`.
+    /// - Invoked by the PCI bus core on unbind / `rmmod ahci`.
+    /// - `bound` must be null or a pointer previously stored via `ahci_probe` and not yet dropped.
     unsafe extern "C" fn ahci_remove(bound: *mut c_void) {
         if !bound.is_null() {
             // SAFETY: `bound` is a live `BoundAhci` exclusively unbinding.
@@ -267,7 +291,8 @@ mod ko {
     }
 
     /// # Safety
-    /// Invoked by PCI bus core on system shutdown.
+    /// - Invoked by the PCI bus core on system shutdown.
+    /// - `bound` must be null or a pointer previously stored via `ahci_probe` and not yet dropped.
     unsafe extern "C" fn ahci_shutdown(bound: *mut c_void) {
         if !bound.is_null() {
             // SAFETY: `bound` is a live `BoundAhci`.
@@ -276,7 +301,8 @@ mod ko {
     }
 
     /// # Safety
-    /// Invoked once when driver core drops `bound`.
+    /// - Invoked at most once when the driver core drops `bound`.
+    /// - `bound` must be null or a pointer previously stored via `ahci_probe`.
     unsafe extern "C" fn ahci_drop_bound(bound: *mut c_void) {
         if !bound.is_null() {
             // SAFETY: `bound` came from `Box::into_raw`.

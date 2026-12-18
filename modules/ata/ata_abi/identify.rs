@@ -136,7 +136,9 @@ impl AtaIdentify {
     /// Parse a 256-word IDENTIFY DEVICE / IDENTIFY PACKET DEVICE block.
     pub fn parse(id: &[u16; 256]) -> Self {
         let cfg = id[word::CONFIG];
-        let is_atapi = (cfg & (1 << 15)) != 0;
+        // ACS-3 / Linux `ata_id_is_atapi`: bits 15:14 == 10b (excludes 0xFFFF garbage
+        // and CFA magic 0x848A).
+        let is_atapi = (cfg & 0xC000) == 0x8000 && cfg != 0x848A;
         let atapi_dev_type = if is_atapi {
             ((cfg >> 8) & 0x1F) as u8
         } else {

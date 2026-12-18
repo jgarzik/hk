@@ -373,25 +373,39 @@ impl Default for AhciRxFis {
     }
 }
 
-/// Validate that an AHCI MMIO BAR is large enough for all ports reported by `CAP`.
-pub const fn validate_bar_size(bar_len: usize, cap_val: u32) -> bool {
-    let nr_ports = cap::nr_ports(cap_val);
-    let min_len = host_reg::PORT_BASE + nr_ports * host_reg::PORT_STRIDE;
-    bar_len >= min_len
-}
-
-/// Compute the effective implemented port mask (`PI` clamped to `CAP.NP`, falling back
-/// to all `NP` ports if firmware left `PI == 0`, matching Linux `ahci_save_initial_config`).
+/// Compute the effective implemented port mask (`PI`), matching Linux
+/// `ahci_save_initial_config`: `CAP.NP + 1` is the count of implemented ports
+/// (which may be sparse, e.g. `0x33` on Intel PCH). Only fabricate a contiguous
+/// mask if firmware left `PI == 0` or enabled more ports than `CAP.NP + 1`.
 pub const fn effective_port_map(cap_val: u32, raw_pi: u32) -> u32 {
     let nr_ports = cap::nr_ports(cap_val);
-    let cap_mask = if nr_ports >= 32 {
+    let fallback = if nr_ports >= 32 {
         u32::MAX
     } else {
         (1u32 << nr_ports) - 1
     };
-    if raw_pi == 0 {
-        cap_mask
+    if raw_pi == 0 || (raw_pi.count_ones() as usize) > nr_ports {
+        fallback
     } else {
-        raw_pi & cap_mask
+        raw_pi
     }
+}
+
+/// Number of port register slots to index (`max(CAP.NP + 1, fls(port_map))`).
+pub const fn max_port_slots(cap_val: u32, port_map: u32) -> usize {
+    let nr_ports = cap::nr_ports(cap_val);
+    let highest = (32 - port_map.leading_zeros()) as usize;
+    if highest > nr_ports {
+        highest
+    } else {
+        nr_ports
+    }
+}
+
+/// Validate that an AHCI MMIO BAR is large enough for all ports up to
+/// `max_port_slots(cap_val, port_map)`.
+pub const fn validate_bar_size(bar_len: usize, cap_val: u32, port_map: u32) -> bool {
+    let slots = max_port_slots(cap_val, port_map);
+    let min_len = host_reg::PORT_BASE + slots * host_reg::PORT_STRIDE;
+    bar_len >= min_len
 }

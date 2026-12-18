@@ -46,9 +46,13 @@ pub const fn ahci_dma_mask(cap_val: u32, ctrl_hflags: u32) -> u64 {
     }
 }
 
-/// Round a transfer byte length up to AHCI's even-byte PRDT requirement.
-pub const fn prdt_even_len(byte_len: usize) -> usize {
-    (byte_len + 1) & !1
+/// Round a transfer byte length up to AHCI's even-byte PRDT requirement,
+/// returning `None` on `usize` overflow.
+pub const fn prdt_even_len(byte_len: usize) -> Option<usize> {
+    match byte_len.checked_add(1) {
+        Some(v) => Some(v & !1),
+        None => None,
+    }
 }
 
 #[cfg(not(test))]
@@ -63,9 +67,9 @@ mod ko {
     use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
     use hk_ata_abi::ahci::{
-        AHCI_CMD_TBL_CDB, AHCI_CMD_TBL_HDR_SZ, AHCI_MAX_SG, AhciCmdHdr, AhciPrdtEntry, bohc, cap,
-        cap2, cmd_hdr_opts, effective_port_map, ghc, hflags, host_reg, port_cmd, port_irq,
-        port_reg, rx_fis_off, ssts, validate_bar_size,
+        AHCI_CMD_TBL_CDB, AHCI_CMD_TBL_HDR_SZ, AHCI_MAX_CMDS, AHCI_MAX_SG, AhciCmdHdr,
+        AhciPrdtEntry, bohc, cap, cap2, cmd_hdr_opts, effective_port_map, ghc, hflags, host_reg,
+        max_port_slots, port_cmd, port_irq, port_reg, rx_fis_off, ssts, validate_bar_size,
     };
     use hk_ata_abi::fis::{AtaDevClass, AtaTaskfile, PioSetup, RegD2H, RegH2D, status as ata_sts};
     use hk_ata_abi::{
@@ -73,7 +77,7 @@ mod ko {
         ata_err_flags, hk_ata_host_register, hk_ata_host_unregister,
     };
     use hk_mod::dev::DeviceRef;
-    use hk_mod::dma::{DmaBox, FRAME_SIZE, IoMem, IoRemap, dma_rmb, dma_wmb};
+    use hk_mod::dma::{DmaBox, FRAME_SIZE, IoMem, IoRemap, dma_rmb, dma_wmb, wmb};
     use hk_mod::drv_abi::HkDevice;
     use hk_mod::err::{EBUSY, EINVAL, EIO, ENODEV, ENOMEM, ModResult};
     use hk_mod::sync::{IrqSpinlock, WaitQueue, mdelay, poll_timeout};
@@ -148,6 +152,16 @@ mod ko {
         err_status: u32,
     }
 
+    /// Per-port AHCI state and coherent DMA rings.
+    ///
+    /// # Invariants
+    /// - `cl_fis` is a 4 KiB coherent page holding `PxCLB` (`0..1024`) and `PxFB`
+    ///   (`1024..1280`); `cmd_tbl` is a 4 KiB coherent page holding the 128-byte
+    ///   Command Table header plus `AHCI_MAX_SG` 16-byte PRDT entries.
+    /// - `Drop` halts `PxCMD.ST` and `PxCMD.FRE` before `cl_fis`, `cmd_tbl`, or
+    ///   `bounce_pages` are freed, ensuring the HBA cannot DMA into freed pages.
+    /// - `irq_lock` is a pure leaf `IrqSpinlock` (class 3); `cmd_wq` wakes occur
+    ///   only after releasing `irq_lock`.
     struct AhciPort {
         port_no: u8,
         io: IoMem,
@@ -163,6 +177,15 @@ mod ko {
         /// Wait queue woken after releasing `irq_lock` when a command finishes.
         cmd_wq: WaitQueue,
         online: AtomicBool,
+    }
+
+    impl Drop for AhciPort {
+        fn drop(&mut self) {
+            // Ensure command and FIS-RX DMA engines are stopped before `DmaBox`
+            // fields drop, even on partial initialization error paths.
+            let _ = stop_engine(&self.io);
+            let _ = stop_fis_rx(&self.io);
+        }
     }
 
     impl AhciPort {
@@ -184,7 +207,8 @@ mod ko {
         }
 
         fn write_cmd_hdr(&self, slot: usize, hdr: AhciCmdHdr) {
-            // SAFETY: `slot < 32`, each `AhciCmdHdr` is 32 bytes inside 1024-byte `PxCLB`.
+            assert!(slot < AHCI_MAX_CMDS, "AHCI command slot out of bounds");
+            // SAFETY: `slot < AHCI_MAX_CMDS`, each `AhciCmdHdr` is 32 bytes inside 1024-byte `PxCLB`.
             let base = unsafe { self.cmd_list_cpu().add(slot * 32) }.cast::<u32>();
             // SAFETY: `base` is 32-byte aligned inside `self.cl_fis`.
             unsafe {
@@ -196,13 +220,15 @@ mod ko {
         }
 
         fn read_cmd_prdbc(&self, slot: usize) -> u32 {
-            // SAFETY: `slot < 32`, DW1 (`+4`) is `PRDBC` inside `self.cl_fis`.
+            assert!(slot < AHCI_MAX_CMDS, "AHCI command slot out of bounds");
+            // SAFETY: `slot < AHCI_MAX_CMDS`, DW1 (`+4`) is `PRDBC` inside `self.cl_fis`.
             let ptr = unsafe { self.cmd_list_cpu().add(slot * 32 + 4) }.cast::<u32>();
             // SAFETY: 4-byte aligned inside `self.cl_fis`.
             u32::from_le(unsafe { dma_read_u32(ptr) })
         }
 
         fn write_prdt_entry(&self, idx: usize, entry: AhciPrdtEntry) {
+            assert!(idx < AHCI_MAX_SG, "AHCI PRDT index out of bounds");
             // SAFETY: `idx < AHCI_MAX_SG`, `0x80 + 168 * 16 = 2816 <= 4096` inside `self.cmd_tbl`.
             let base = unsafe { self.cmd_tbl.cpu_addr().add(AHCI_CMD_TBL_HDR_SZ + idx * 16) }
                 .cast::<u32>();
@@ -221,8 +247,6 @@ mod ko {
         parent: Option<DeviceRef>,
         io: IoRemap,
         cap: u32,
-        cap2: u32,
-        version: u32,
         port_map: u32,
         nr_ports: usize,
         nr_slots: usize,
@@ -403,7 +427,15 @@ mod ko {
     /// Recover a port after a timeout or `TFES` error (AHCI 1.3.1 6.2.2.1 /
     /// Linux `ahci_kick_engine`).
     fn kick_engine(ctrl: &AhciController, port: &AhciPort) {
-        let _ = stop_engine(&port.io);
+        if let Err(e) = stop_engine(&port.io) {
+            hk_mod::printkln!(
+                "libahci: port {} failed to stop engine ({}) — taking port offline",
+                port.port_no,
+                e
+            );
+            port.online.store(false, Ordering::Release);
+            return;
+        }
         clear_port_pending(&port.io);
 
         let tfd = (port.io.read32(port_reg::TFD) & 0xFF) as u8;
@@ -438,15 +470,13 @@ mod ko {
     impl Drop for BouncePoolGuard<'_> {
         fn drop(&mut self) {
             let mut returned = core::mem::take(&mut self.pages);
-            let mut slot = self.port.bounce_pages.lock();
-            if slot.is_empty() {
-                *slot = returned;
-                return;
+            {
+                let mut slot = self.port.bounce_pages.lock();
+                if slot.is_empty() || returned.len() > slot.len() {
+                    core::mem::swap(&mut *slot, &mut returned);
+                }
             }
-            if returned.len() > slot.len() {
-                core::mem::swap(&mut *slot, &mut returned);
-            }
-            drop(slot);
+            // Any displaced `Vec` (if non-empty) is freed outside the spinlock.
             drop(returned);
         }
     }
@@ -466,6 +496,8 @@ mod ko {
         d2h_seed[2] = ata_sts::BSY;
         // SAFETY: `RX_FIS_D2H_REG + 20 <= 256` inside `port.cl_fis`.
         unsafe { dma_write_bytes(port.rx_fis_cpu().add(rx_fis_off::D2H_REG), &d2h_seed) };
+        dma_wmb();
+        wmb();
 
         clear_port_pending(&port.io);
 
@@ -480,16 +512,15 @@ mod ko {
             .write32(port_reg::SCTL, base_sctl | ssts::SCTL_DET_NONE);
         let _ = port.io.read32(port_reg::SCTL);
 
-        // Wait for PHY detection: empty ports settle at DET=0 within a few ms;
-        // connected drives transition DET=1 -> DET=3.
+        // Wait for PHY detection: empty ports settle at DET=0; connected drives
+        // transition DET=1 -> DET=3 with IPM=1 (active).
         let mut cur_ssts = 0u32;
         for step in 0..200u32 {
             cur_ssts = port.io.read32(port_reg::SSTS);
-            let det = ssts::det(cur_ssts);
-            if det == ssts::DET_ONLINE {
+            if ssts::link_online(cur_ssts) {
                 break;
             }
-            if det == ssts::DET_NONE && step >= 10 {
+            if ssts::det(cur_ssts) == ssts::DET_NONE && step >= 100 {
                 break;
             }
             mdelay(1);
@@ -564,8 +595,15 @@ mod ko {
         }
 
         let proto = cmd.tf.proto();
-        let data_len = if cmd.data.is_null() { 0 } else { cmd.data_len };
-        let dma_len = prdt_even_len(data_len);
+        let data_len = if (!proto.is_read() && !proto.is_write()) || cmd.data.is_null() {
+            0
+        } else {
+            cmd.data_len
+        };
+        if data_len > AHCI_MAX_SG * FRAME_SIZE {
+            return Err(EINVAL);
+        }
+        let dma_len = prdt_even_len(data_len).ok_or(EINVAL)?;
         let n_pages = dma_len.div_ceil(FRAME_SIZE);
         if n_pages > AHCI_MAX_SG {
             return Err(EINVAL);
@@ -621,9 +659,7 @@ mod ko {
         let mut rem = dma_len;
         for (i, page) in pool.pages.iter().take(n_pages).enumerate() {
             let seg_len = rem.min(FRAME_SIZE);
-            let is_last = i + 1 == n_pages;
-            let prd =
-                AhciPrdtEntry::new(page.dma_addr().as_u64(), seg_len, is_last).ok_or(EINVAL)?;
+            let prd = AhciPrdtEntry::new(page.dma_addr().as_u64(), seg_len, false).ok_or(EINVAL)?;
             port.write_prdt_entry(i, prd);
             rem -= seg_len;
         }
@@ -638,8 +674,10 @@ mod ko {
         let opts = cmd_hdr_opts::build(RegH2D::DWORDS, hdr_flags, 0, n_pages as u16);
         port.write_cmd_hdr(0, AhciCmdHdr::new(opts, port.cmd_tbl.dma_addr().as_u64()));
 
-        // Order all DMA descriptor/payload writes before ringing `PxCI`.
+        // Order all normal-memory DMA descriptor/payload writes before the device
+        // MMIO doorbell write to `PxCI` (aarch64 `dsb st` via `wmb()`).
         dma_wmb();
+        wmb();
 
         {
             let mut st = port.irq_lock.lock();
@@ -727,9 +765,21 @@ mod ko {
             }
         }
 
+        // AHCI 1.3.1 §4.2.2 notes PRDBC is optional for non-ATAPI commands on
+        // some HBAs; on clean non-ATAPI completion report `data_len` if PRDBC==0.
+        let transferred = if !proto.is_atapi()
+            && (result_tf.command & (ata_sts::ERR | ata_sts::DF)) == 0
+            && data_len > 0
+            && prdbc == 0
+        {
+            data_len
+        } else {
+            prdbc.min(data_len)
+        };
+
         Ok(HkAtaCmdResult {
             result_tf,
-            transferred: prdbc.min(data_len),
+            transferred,
             err_flags: ata_err_flags::OK,
             _pad: 0,
         })
@@ -829,25 +879,27 @@ mod ko {
         };
         let raw_pi = io.read32(host_reg::PI);
 
-        if !validate_bar_size(mmio_len, cap_val) {
+        let port_map = effective_port_map(cap_val, raw_pi);
+        let nr_ports = max_port_slots(cap_val, port_map);
+        let nr_slots = cap::nr_cmd_slots(cap_val);
+        let dma_mask = ahci_dma_mask(cap_val, ctrl_hflags);
+
+        if !validate_bar_size(mmio_len, cap_val, port_map) {
             hk_mod::printkln!(
-                "libahci: BAR too small ({:#x}) for {} ports",
+                "libahci: BAR too small ({:#x}) for {} port slots (PI={:#x})",
                 mmio_len,
-                cap::nr_ports(cap_val)
+                nr_ports,
+                port_map
             );
             return Err(ENODEV);
         }
 
         bios_handoff(&io, version, cap2_val);
 
-        let nr_ports = cap::nr_ports(cap_val);
-        let nr_slots = cap::nr_cmd_slots(cap_val);
-        let port_map = effective_port_map(cap_val, raw_pi);
-        let dma_mask = ahci_dma_mask(cap_val, ctrl_hflags);
-
         reset_hba(&io, port_map)?;
 
-        // Keep global IRQs masked until the caller installs its IRQ handler.
+        // Keep global IRQs masked and ports idle until `hk_ahci_start_host`
+        // (after PCI quirks and IRQ handler installation).
         let cur_ghc = io.read32(host_reg::GHC);
         io.write32(host_reg::GHC, (cur_ghc & !ghc::IE) | ghc::AE);
         let _ = io.read32(host_reg::GHC);
@@ -887,9 +939,6 @@ mod ko {
                 cmd_wq: WaitQueue::try_new()?,
                 online: AtomicBool::new(false),
             };
-            start_fis_rx(&port, cap_val, ctrl_hflags);
-            power_up_port(&port.io, cap_val);
-            clear_port_pending(&port.io);
             ports.push(Some(port));
         }
 
@@ -898,6 +947,12 @@ mod ko {
         if stale_is != 0 {
             io.write32(host_reg::IS, stale_is);
         }
+
+        let mut owned_name = String::new();
+        owned_name
+            .try_reserve_exact(name.len())
+            .map_err(|_| ENOMEM)?;
+        owned_name.push_str(name);
 
         hk_mod::printkln!(
             "libahci: AHCI {}.{} ({} ports, {} slots, port_map={:#x}, {}-bit DMA)",
@@ -910,12 +965,10 @@ mod ko {
         );
 
         try_arc(AhciController {
-            name: String::from(name),
+            name: owned_name,
             parent: parent_ref,
             io,
             cap: cap_val,
-            cap2: cap2_val,
-            version,
             port_map,
             nr_ports,
             nr_slots,
@@ -1021,13 +1074,18 @@ mod ko {
                     let mut st = port.irq_lock.lock();
                     let px_is = port.io.read32(port_reg::IS);
                     port.io.write32(port_reg::IS, px_is);
-                    if (px_is & port_irq::ERROR) != 0 {
+                    let eff_is = if (c.hflags & hflags::IGN_IRQ_IF_ERR) != 0 {
+                        px_is & !port_irq::IF_ERR
+                    } else {
+                        px_is
+                    };
+                    if (eff_is & port_irq::ERROR) != 0 {
                         let serr = port.io.read32(port_reg::SERR);
                         if serr != 0 {
                             port.io.write32(port_reg::SERR, serr);
                         }
                         if st.active_slot.is_some() {
-                            st.err_status = px_is;
+                            st.err_status = eff_is;
                             st.completed = true;
                             st.active_slot = None;
                             true
@@ -1054,10 +1112,10 @@ mod ko {
             }
         }
 
-        // Clear global `HOST_IRQ_STAT` AFTER clearing all `PxIS` (AHCI 1.1 10.6.2).
+        // Clear global `HOST_IRQ_STAT` AFTER clearing all `PxIS` (AHCI 1.1 10.6.2)
+        // and flush the posted PCIe write so shared INTx deasserts before EOI.
         c.io.write32(host_reg::IS, irq_stat);
-        let _ = c.cap2;
-        let _ = c.version;
+        let _ = c.io.read32(host_reg::IS);
         handled
     }
     hk_mod::export_symbol!(hk_ahci_handle_irq);
@@ -1075,6 +1133,14 @@ mod ko {
         // SAFETY: borrow `Arc<AhciController>` without consuming caller's reference.
         let c =
             core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(ctrl.cast::<AhciController>()) });
+
+        // Arm per-port FIS reception and spin-up now that PCI quirks (e.g.
+        // Intel PCS) and the IRQ handler are in place.
+        for port in c.ports.iter().flatten() {
+            start_fis_rx(port, c.cap, c.hflags);
+            power_up_port(&port.io, c.cap);
+            clear_port_pending(&port.io);
+        }
 
         // Clear stale global IRQ status and enable `GHC.IE`.
         let stale = c.io.read32(host_reg::IS);
@@ -1211,10 +1277,11 @@ mod tests {
         assert_eq!(ahci_dma_mask(cap::S64A, hflags::ONLY_32BIT), 0xFFFF_FFFFu64);
         assert_eq!(ahci_dma_mask(0, hflags::NONE), u64::from(u32::MAX));
 
-        assert_eq!(prdt_even_len(0), 0);
-        assert_eq!(prdt_even_len(1), 2);
-        assert_eq!(prdt_even_len(512), 512);
-        assert_eq!(prdt_even_len(513), 514);
+        assert_eq!(prdt_even_len(0), Some(0));
+        assert_eq!(prdt_even_len(1), Some(2));
+        assert_eq!(prdt_even_len(512), Some(512));
+        assert_eq!(prdt_even_len(513), Some(514));
+        assert_eq!(prdt_even_len(usize::MAX), None);
 
         assert_eq!(
             classify_port_irq_error(port_irq::TF_ERR, hflags::NONE),

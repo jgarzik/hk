@@ -239,13 +239,27 @@ fn verify_sat_sg_io(sg_path: &[u8]) -> Result<(), (&'static [u8], i64)> {
 
         let hdr = sg_exec(
             fd as i32,
+            &[0x12, 0x01, 0x83, 0, 128, 0],
+            SG_DXFER_FROM_DEV,
+            &mut vpd[..128],
+            &mut sense,
+        )
+        .map_err(|e| (&b"SG_IO VPD 83"[..], e))?;
+        if hdr.status != 0 || vpd[1] != 0x83 || vpd[3] < 8 {
+            return Err((b"SG_IO VPD 83 data", i64::from(vpd[3])));
+        }
+
+        let hdr = sg_exec(
+            fd as i32,
             &[0x12, 0x01, 0x89, 0x02, 0x3C, 0],
             SG_DXFER_FROM_DEV,
             &mut vpd,
             &mut sense,
         )
         .map_err(|e| (&b"SG_IO VPD 89"[..], e))?;
-        if hdr.status != 0 || vpd[1] != 0x89 || vpd[56] != 0xEC {
+        // Verify VPD 0x89 header, ATA Device Signature FIS (byte 36 == 0x34), and
+        // ATA command code (byte 56 == 0xEC IDENTIFY DEVICE).
+        if hdr.status != 0 || vpd[1] != 0x89 || vpd[36] != 0x34 || vpd[56] != 0xEC {
             return Err((b"SG_IO VPD 89 data", i64::from(vpd[56])));
         }
 
@@ -348,6 +362,52 @@ fn verify_sat_sg_io(sg_path: &[u8]) -> Result<(), (&'static [u8], i64)> {
         .map_err(|e| (&b"SG_IO invalid CDB"[..], e))?;
         if hdr.status != 0x02 || hdr.sb_len_wr < 14 || (sense[2] & 0x0F) != 0x05 {
             return Err((b"SG_IO invalid CDB sense", i64::from(hdr.status)));
+        }
+
+        // 8. ATA PASS-THROUGH (16) invalid ATA command (0xFF) -> device ERR / TFES
+        //    -> CHECK_CONDITION + ATA descriptor sense (0x72/0x09 with ERR bit set),
+        //    followed by a clean IDENTIFY proving `kick_engine` recovered the port.
+        sense.fill(0);
+        let bad_ata = [
+            0x85,
+            3 << 1, // Non-data
+            0x00,   // CK_COND=0, T_LENGTH=0
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0x40,
+            0xFF, // Invalid ATA command -> ABRT / TFES
+            0,
+        ];
+        let hdr = sg_exec(fd as i32, &bad_ata, SG_DXFER_NONE, &mut [], &mut sense)
+            .map_err(|e| (&b"SG_IO ATA_PT_16 bad cmd"[..], e))?;
+        if hdr.status != 0x02
+            || hdr.sb_len_wr < 22
+            || sense[0] != 0x72
+            || sense[8] != 0x09
+            || (sense[21] & 0x01) == 0
+        {
+            return Err((
+                b"SG_IO ATA_PT_16 bad cmd sense",
+                i64::from(hdr.status) * 1000 + i64::from(sense[21]),
+            ));
+        }
+
+        id_buf.fill(0);
+        sense.fill(0);
+        let hdr = sg_exec(fd as i32, &pt16, SG_DXFER_FROM_DEV, &mut id_buf, &mut sense)
+            .map_err(|e| (&b"SG_IO ATA_PT_16 post-err"[..], e))?;
+        let lba28_after = u32::from(u16::from_le_bytes([id_buf[120], id_buf[121]]))
+            | (u32::from(u16::from_le_bytes([id_buf[122], id_buf[123]])) << 16);
+        if hdr.status != 0x02 || lba28_after != 2048 {
+            return Err((b"SG_IO post-TFES recovery", i64::from(lba28_after)));
         }
 
         Ok(())

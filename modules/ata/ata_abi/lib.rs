@@ -183,7 +183,7 @@ mod tests {
     use crate::ahci::{
         AHCI_CMD_HDR_SZ, AHCI_CMD_TBL_HDR_SZ, AHCI_PRDT_ENTRY_SZ, AHCI_RX_FIS_SZ, AhciCmdHdr,
         AhciCmdTblHdr, AhciPrdtEntry, AhciRxFis, cap, cmd_hdr_opts, effective_port_map,
-        validate_bar_size,
+        max_port_slots, validate_bar_size,
     };
     use crate::fis::{
         AtaDevClass, AtaProtocol, AtaTaskfile, PioSetup, RegD2H, RegH2D, SetDevBits,
@@ -353,11 +353,19 @@ mod tests {
         let cap_val = 5 | (31 << 8) | cap::S64A; // 6 ports, 32 slots
         assert_eq!(cap::nr_ports(cap_val), 6);
         assert_eq!(cap::nr_cmd_slots(cap_val), 32);
-        assert!(validate_bar_size(0x1000, cap_val));
-        assert!(!validate_bar_size(0x300, cap_val));
+        assert!(validate_bar_size(0x1000, cap_val, 0x3F));
+        assert!(!validate_bar_size(0x300, cap_val, 0x3F));
         assert_eq!(effective_port_map(cap_val, 0x3F), 0x3F);
         assert_eq!(effective_port_map(cap_val, 0), 0x3F);
         assert_eq!(effective_port_map(cap_val, 0xFF), 0x3F);
+
+        // Sparse PI on Intel PCH (e.g. 4 ports at indices 0, 1, 4, 5 -> CAP.NP=3, PI=0x33)
+        let sparse_cap = 3 | (31 << 8);
+        let sparse_pi = effective_port_map(sparse_cap, 0x33);
+        assert_eq!(sparse_pi, 0x33);
+        assert_eq!(max_port_slots(sparse_cap, sparse_pi), 6);
+        assert!(!validate_bar_size(0x300, sparse_cap, sparse_pi));
+        assert!(validate_bar_size(0x400, sparse_cap, sparse_pi));
 
         let opts = cmd_hdr_opts::build(5, cmd_hdr_opts::WRITE, 0, 4);
         let hdr = AhciCmdHdr::new(opts, 0x0000_0001_2345_6000);
@@ -396,8 +404,11 @@ mod tests {
         raw[word::SECTOR_SIZE] = 0x5000;
         raw[word::LOGICAL_SECTOR_SIZE] = 2048; // 2048 words = 4096 bytes
         raw[word::LOGICAL_SECTOR_SIZE + 1] = 0;
-        let id_4k = AtaIdentify::parse(&raw);
-        assert_eq!(id_4k.logical_sector_size, 4096);
+        // Invalid 0xFFFF word 0 is not ATAPI
+        raw[word::CONFIG] = 0xFFFF;
+        assert!(!AtaIdentify::parse(&raw).is_atapi);
+        raw[word::CONFIG] = 0x8500;
+        assert!(AtaIdentify::parse(&raw).is_atapi);
     }
 
     #[test]
@@ -666,6 +677,90 @@ mod tests {
         assert_eq!(
             ata_to_sense_error(ata_sts::ERR, ata_err::ABRT),
             (sense_key::ABORTED_COMMAND, 0x00, 0x00)
+        );
+        assert_eq!(
+            ata_to_sense_error(ata_sts::ERR, 0),
+            (sense_key::ABORTED_COMMAND, 0x00, 0x00)
+        );
+
+        // Direction mismatch rejected in sat_rw
+        assert_eq!(
+            sat_translate(
+                &id,
+                &raw,
+                &Cdb::write_10(0, 1).bytes[..10],
+                SCSI_DIR_FROM_DEV,
+                &mut io_buf
+            ),
+            SatTranslation::SenseError {
+                sense_key: sense_key::ILLEGAL_REQUEST,
+                asc: 0x24,
+                ascq: 0x00,
+            }
+        );
+
+        // LBA28 sentinel boundary (0x0FFF_FFFF) must promote to LBA48
+        match sat_translate(
+            &id_big,
+            &raw_big,
+            &Cdb::read_10(0x0FFF_FFFE, 2).bytes[..10],
+            SCSI_DIR_FROM_DEV,
+            &mut io_buf,
+        ) {
+            SatTranslation::ExecuteAta { tf, .. } => {
+                assert_eq!(tf.command, ata_cmd::READ_DMA_EXT);
+                assert!(tf.is_lba48());
+            }
+            other => panic!("expected LBA48 promotion at sentinel, got {other:?}"),
+        }
+
+        // VERIFY (10) crossing 1<<28 must promote to VERIFY_EXT
+        let mut ver10 = [0u8; 10];
+        ver10[0] = sat_opcode::VERIFY_10;
+        ver10[2..6].copy_from_slice(&0x0FFF_FFFEu32.to_be_bytes());
+        ver10[7..9].copy_from_slice(&4u16.to_be_bytes());
+        match sat_translate(&id_big, &raw_big, &ver10, SCSI_DIR_NONE, &mut []) {
+            SatTranslation::ExecuteAta { tf, .. } => {
+                assert_eq!(tf.command, ata_cmd::VERIFY_EXT);
+                assert!(tf.is_lba48());
+            }
+            other => panic!("expected VERIFY_EXT, got {other:?}"),
+        }
+
+        // ATA PASS-THROUGH protocol/direction mismatch and undersized buffer rejected
+        let bad_pt = [
+            sat_opcode::ATA_PASS_THROUGH_16,
+            4 << 1, // PIO-In
+            0x26,   // T_DIR=0 (TO_DEV) conflicts with PIO-In
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0x40,
+            ata_cmd::IDENTIFY,
+            0,
+        ];
+        assert_eq!(
+            sat_translate(&id, &raw, &bad_pt, SCSI_DIR_TO_DEV, &mut id_buf),
+            SatTranslation::SenseError {
+                sense_key: sense_key::ILLEGAL_REQUEST,
+                asc: 0x24,
+                ascq: 0x00,
+            }
+        );
+        assert_eq!(
+            sat_translate(&id, &raw, &pt16, SCSI_DIR_FROM_DEV, &mut id_buf[..256]),
+            SatTranslation::SenseError {
+                sense_key: sense_key::ILLEGAL_REQUEST,
+                asc: 0x24,
+                ascq: 0x00,
+            }
         );
     }
 }

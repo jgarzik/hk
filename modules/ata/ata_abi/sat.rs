@@ -86,7 +86,7 @@ pub fn ata_to_sense_error(drv_stat: u8, mut drv_err: u8) -> (u8, u8, u8) {
     if (drv_stat & ata_sts::CORR) != 0 {
         return (sense_key::RECOVERED_ERROR, 0x00, 0x00);
     }
-    if (drv_err & ata_err::ABRT) != 0 {
+    if (drv_err & ata_err::ABRT) != 0 || (drv_stat & ata_sts::ERR) != 0 {
         return (sense_key::ABORTED_COMMAND, 0x00, 0x00);
     }
     (sense_key::NO_SENSE, 0x00, 0x00)
@@ -163,10 +163,10 @@ pub fn sat_translate(
         sat_opcode::MODE_SENSE_10 => sat_mode_sense(id, cdb, data, false),
         sat_opcode::START_STOP_UNIT => sat_start_stop(cdb),
         sat_opcode::READ_6 | opcode::READ_10 | opcode::READ_16 => {
-            sat_rw(id, cdb, false, data.len())
+            sat_rw(id, cdb, false, data_dir, data.len())
         }
         sat_opcode::WRITE_6 | opcode::WRITE_10 | opcode::WRITE_16 => {
-            sat_rw(id, cdb, true, data.len())
+            sat_rw(id, cdb, true, data_dir, data.len())
         }
         opcode::SYNCHRONIZE_CACHE_10 | sat_opcode::SYNCHRONIZE_CACHE_16 => sat_flush(id),
         sat_opcode::VERIFY_10 | sat_opcode::VERIFY_16 => sat_verify(id, cdb),
@@ -310,6 +310,12 @@ fn sat_inquiry(
             hdr[8..16].copy_from_slice(b"hk      ");
             hdr[16..32].copy_from_slice(b"libata          ");
             hdr[32..36].copy_from_slice(b"0.3 ");
+            // SAT-2 Table 84: 20-byte ATA Device Signature (D2H Register FIS at bytes 36..56)
+            hdr[36] = crate::fis::fis_type::REG_D2H;
+            hdr[37] = 0x80;
+            hdr[38] = ata_sts::DRDY;
+            hdr[40] = 0x01; // LBA low = 1
+            hdr[48] = 0x01; // Sector count = 1
             hdr[56] = ata_cmd::IDENTIFY;
             let hcopy = n.min(hdr.len());
             data[..hcopy].copy_from_slice(&hdr[..hcopy]);
@@ -379,9 +385,6 @@ fn sat_service_action_in_16(id: &AtaIdentify, cdb: &[u8], data: &mut [u8]) -> Sa
     rbuf[13] = id.log2_per_phys;
     rbuf[14] = ((id.lowest_aligned >> 8) & 0x3F) as u8;
     rbuf[15] = (id.lowest_aligned & 0xFF) as u8;
-    if id.has_trim {
-        rbuf[14] |= 0x80; // LBPME
-    }
     let transferred = copy_response(&rbuf, data, alloc_len);
     SatTranslation::Simulated { transferred }
 }
@@ -508,8 +511,24 @@ fn sat_start_stop(cdb: &[u8]) -> SatTranslation {
     }
 }
 
+/// ACS-3 / Linux `lba_28_ok`: LBA28 commands must stay strictly below the
+/// `0x0FFF_FFFF` LBA48 sentinel and transfer at most 256 sectors.
+const fn lba28_ok(lba: u64, n_blocks: u32) -> bool {
+    n_blocks <= 256
+        && match lba.checked_add(n_blocks as u64) {
+            Some(end) => end < ((1u64 << 28) - 1),
+            None => false,
+        }
+}
+
 #[inline(never)]
-fn sat_rw(id: &AtaIdentify, cdb: &[u8], write: bool, buf_len: usize) -> SatTranslation {
+fn sat_rw(
+    id: &AtaIdentify,
+    cdb: &[u8],
+    write: bool,
+    data_dir: u8,
+    buf_len: usize,
+) -> SatTranslation {
     let (lba, n_blocks, fua) = match cdb[0] {
         sat_opcode::READ_6 | sat_opcode::WRITE_6 => {
             if cdb.len() < 6 {
@@ -554,11 +573,20 @@ fn sat_rw(id: &AtaIdentify, cdb: &[u8], write: bool, buf_len: usize) -> SatTrans
         }
         return SatTranslation::Simulated { transferred: 0 };
     }
-    let end = match lba.checked_add(u64::from(n_blocks)) {
-        Some(e) if e <= id.n_sectors => e,
-        _ => return lba_out_of_range(),
+    let expected_dir = if write {
+        SCSI_DIR_TO_DEV
+    } else {
+        SCSI_DIR_FROM_DEV
     };
-    let _ = end;
+    if data_dir != expected_dir {
+        return invalid_cdb();
+    }
+    if lba
+        .checked_add(u64::from(n_blocks))
+        .is_none_or(|e| e > id.n_sectors)
+    {
+        return lba_out_of_range();
+    }
 
     let max_blocks = if id.has_lba48 { 65535u32 } else { 256u32 };
     if n_blocks > max_blocks {
@@ -570,11 +598,14 @@ fn sat_rw(id: &AtaIdentify, cdb: &[u8], write: bool, buf_len: usize) -> SatTrans
         _ => return invalid_cdb(),
     };
 
-    let use_lba48 = id.has_lba48
-        && (lba >= (1u64 << 28)
-            || n_blocks > 256
-            || lba.saturating_add(u64::from(n_blocks)) > (1u64 << 28)
-            || (write && fua && id.has_fua));
+    let use_lba48 = if !lba28_ok(lba, n_blocks) {
+        if !id.has_lba48 {
+            return lba_out_of_range();
+        }
+        true
+    } else {
+        id.has_lba48 && write && fua && id.has_fua
+    };
 
     let (ata_op, proto) = if write {
         let op = if use_lba48 {
@@ -608,11 +639,7 @@ fn sat_rw(id: &AtaIdentify, cdb: &[u8], write: bool, buf_len: usize) -> SatTrans
 
     SatTranslation::ExecuteAta {
         tf,
-        data_dir: if write {
-            SCSI_DIR_TO_DEV
-        } else {
-            SCSI_DIR_FROM_DEV
-        },
+        data_dir: expected_dir,
         transfer_bytes,
         ck_cond: false,
         is_passthru: false,
@@ -670,10 +697,14 @@ fn sat_verify(id: &AtaIdentify, cdb: &[u8]) -> SatTranslation {
     {
         return lba_out_of_range();
     }
-    let use_lba48 = id.has_lba48 && (lba >= (1u64 << 28) || n_blocks > 256);
-    if !use_lba48 && n_blocks > 256 {
-        return invalid_cdb();
-    }
+    let use_lba48 = if !lba28_ok(lba, n_blocks) {
+        if !id.has_lba48 {
+            return lba_out_of_range();
+        }
+        true
+    } else {
+        false
+    };
     if use_lba48 && n_blocks > 65535 {
         return invalid_cdb();
     }
@@ -715,12 +746,27 @@ fn sat_ata_passthru(id: &AtaIdentify, cdb: &[u8], data_dir: u8, buf_len: usize) 
     let t_dir_in = (cdb[2] & 0x08) != 0;
     let ck_cond = (cdb[2] & 0x20) != 0;
 
-    // Map SAT-2 protocol field (Table 105)
+    // Map SAT-2 protocol field (Table 105) and enforce protocol/direction consistency.
     let proto = match proto_code {
-        3 => AtaProtocol::NoData,
-        4 => AtaProtocol::PioIn,
-        5 => AtaProtocol::PioOut,
-        6 | 10 | 11 => {
+        3 => {
+            if t_length != 0 {
+                return invalid_cdb();
+            }
+            AtaProtocol::NoData
+        }
+        4 => {
+            if t_length == 0 || !t_dir_in {
+                return invalid_cdb();
+            }
+            AtaProtocol::PioIn
+        }
+        5 => {
+            if t_length == 0 || t_dir_in {
+                return invalid_cdb();
+            }
+            AtaProtocol::PioOut
+        }
+        6 => {
             if t_length == 0 {
                 AtaProtocol::NoData
             } else if t_dir_in {
@@ -729,10 +775,29 @@ fn sat_ata_passthru(id: &AtaIdentify, cdb: &[u8], data_dir: u8, buf_len: usize) 
                 AtaProtocol::DmaOut
             }
         }
+        10 => {
+            if t_length == 0 || !t_dir_in {
+                return invalid_cdb();
+            }
+            AtaProtocol::DmaIn
+        }
+        11 => {
+            if t_length == 0 || t_dir_in {
+                return invalid_cdb();
+            }
+            AtaProtocol::DmaOut
+        }
         _ => return invalid_cdb(),
     };
 
-    if t_length == 0 && data_dir != SCSI_DIR_NONE {
+    let expected_dir = if t_length == 0 {
+        SCSI_DIR_NONE
+    } else if t_dir_in {
+        SCSI_DIR_FROM_DEV
+    } else {
+        SCSI_DIR_TO_DEV
+    };
+    if data_dir != expected_dir {
         return invalid_cdb();
     }
 
@@ -767,13 +832,6 @@ fn sat_ata_passthru(id: &AtaIdentify, cdb: &[u8], data_dir: u8, buf_len: usize) 
         tf.command = cdb[9];
     }
 
-    let expected_dir = if t_length == 0 {
-        SCSI_DIR_NONE
-    } else if t_dir_in {
-        SCSI_DIR_FROM_DEV
-    } else {
-        SCSI_DIR_TO_DEV
-    };
     if expected_dir == SCSI_DIR_TO_DEV {
         tf.flags |= tf_flags::WRITE;
     }
@@ -799,20 +857,48 @@ fn sat_ata_passthru(id: &AtaIdentify, cdb: &[u8], data_dir: u8, buf_len: usize) 
             } else {
                 usize::from(tf.feature)
             };
-            if byt_blok { units * block_sz } else { units }
+            if units == 0 {
+                return invalid_cdb();
+            }
+            let Some(bytes) = (if byt_blok {
+                units.checked_mul(block_sz)
+            } else {
+                Some(units)
+            }) else {
+                return invalid_cdb();
+            };
+            bytes
         }
         2 => {
-            let units = if extend {
+            let raw_units = if extend {
                 usize::from(u16::from_le_bytes([tf.nsect, tf.hob_nsect]))
             } else {
                 usize::from(tf.nsect)
             };
-            if byt_blok { units * block_sz } else { units }
+            // LBA28 encodes 256 sectors as nsect == 0 when BYT_BLOK == 1.
+            let units = if raw_units == 0 && !extend && byt_blok && buf_len >= 256 * block_sz {
+                256
+            } else {
+                raw_units
+            };
+            if units == 0 {
+                return invalid_cdb();
+            }
+            let Some(bytes) = (if byt_blok {
+                units.checked_mul(block_sz)
+            } else {
+                Some(units)
+            }) else {
+                return invalid_cdb();
+            };
+            bytes
         }
         _ => buf_len, // T_LENGTH == 3: length in TPSIU / caller buffer length
     };
 
-    let transfer_bytes = transfer_bytes.min(buf_len);
+    if transfer_bytes > buf_len {
+        return invalid_cdb();
+    }
 
     SatTranslation::ExecuteAta {
         tf,
