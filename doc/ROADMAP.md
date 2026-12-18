@@ -227,7 +227,7 @@ Enforce the micro-macrokernel boundary (`DESIGN.md`):
 - Separate top-level driver subtree building exclusively to `.ko` modules
   (no compile-time option to build into `hk-kernel`), packaged into the
   initramfs and `/lib/modules`.
-- Move existing hardware drivers out of `hw/` into the `.ko` subtree,
+- Move existing hardware drivers out of `kernel/hw/` into `modules/`,
   leaving only arch support, core subsystems, generic class cores, and
   essential virtual filesystems in the kernel image.
 

@@ -1,7 +1,7 @@
 //! C ABI types, constants, and `extern "C"` kernel imports for loadable
 //! filesystem and block modules (`__ksymtab`).
 //!
-//! All struct layouts MUST match `hk-kernel`'s `module/fs_abi.rs`. Any
+//! All struct layouts MUST match `hk-kernel`'s `kernel/module/fs_abi.rs`. Any
 //! mismatch is caught at module load time by `tools/genmodcrc.py` DWARF CRCs.
 
 use core::ffi::c_void;

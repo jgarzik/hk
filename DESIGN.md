@@ -32,7 +32,7 @@ resident kernel from loadable hardware drivers:
 +----------------------------------------------------------------------+
                      Linux syscall ABI (x86-64, aarch64)
 +----------------------------------------------------------------------+
-|                Core Kernel Image (`kernel/`, Always Built In)        |
+|                Core Kernel Image (kernel/, Always Built In)          |
 |                                                                      |
 |  Core:     mm, task/sched, sync/rcu, signal, ipc, ns, cgroup, bpf    |
 |  VFS:      vfs core + ramfs, tmpfs, devtmpfs, devpts, procfs, sysfs  |
@@ -42,7 +42,7 @@ resident kernel from loadable hardware drivers:
 +----------------------------------------------------------------------+
                      Versioned Kernel/Driver C-ABI
 +----------------------------------------------------------------------+
-|          Separate Module Tree (`modules/`, Unconditionally .ko)      |
+|          Separate Module Tree (modules/, Unconditionally .ko)        |
 |            No compile-time option to build into the kernel           |
 |                                                                      |
 |  SCSI (scsi_mod, sd_mod, sg)   | USB (usbcore, xhci_hcd, storage,    |
@@ -132,8 +132,9 @@ the same boundary:
 
 - Hardware-touching code stays in `kernel/hw/` or `kernel/arch/`; generic
   protocol and policy layers stay out of `kernel/hw/`.
-- Drivers register through generic subsystem interfaces (`base/`, `block/`,
-  `net/`, `tty/`) rather than hardcoding cross-subsystem hooks.
+- Drivers register through generic subsystem interfaces (`kernel/base/`,
+  `kernel/block/`, `kernel/net/`, `kernel/tty/`) rather than hardcoding
+  cross-subsystem hooks.
 - Avoid introducing compile-time coupling between `kernel/hw/` and core
   internals that would block moving drivers across the dynamic `.ko` ABI.
 

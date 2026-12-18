@@ -1,7 +1,7 @@
 //! `#[repr(C)]` driver ABI types and `extern "C"` kernel imports for loadable
 //! driver `.ko` modules (`__ksymtab`).
 //!
-//! All struct layouts MUST match `hk-kernel`'s `module/drv_abi.rs`. Any
+//! All struct layouts MUST match `hk-kernel`'s `kernel/module/drv_abi.rs`. Any
 //! mismatch is caught at module load time by `tools/genmodcrc.py` DWARF CRCs.
 
 use core::ffi::c_void;

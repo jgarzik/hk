@@ -248,7 +248,7 @@ check: $(call nobuild,iso disk-image)
 	fi
 
 clean:
-	cd kernel && cargo clean
+	rm -rf target
 
 info: build
 	@echo "Kernel: $(KERNEL)"

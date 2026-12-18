@@ -6,7 +6,7 @@ Rust-for-Linux safety standard (`Documentation/rust/coding-guidelines.rst`),
 Asterinas's rule of confining `unsafe` to a small core, and the safe-mmio
 model of device memory. The rules apply to the core kernel (`kernel/`),
 loadable modules (`modules/`), and `tools/`; `user/` is a temporary exception
-(see the end).
+(see the end). Unqualified subsystem paths below are relative to `kernel/`.
 
 `make unsafe-stats` prints the `unsafe` count and `// SAFETY:` coverage per
 directory.
@@ -161,8 +161,9 @@ Give no `options(...)` without a comment that justifies each one.
 
 ### 11. Lints
 
-The workspace `[lints]` table in `Cargo.toml` and `clippy.toml`
-(`check-private-items`) enforce these rules. The gate runs clippy with
+The workspace `[lints]` tables (`kernel/Cargo.toml`, `modules/Cargo.toml`)
+and `clippy.toml` (`kernel/clippy.toml`, `modules/clippy.toml`, with
+`check-private-items`) enforce these rules. The gate runs clippy with
 `-D warnings`, so every lint listed there, warn-level included, blocks
 a commit. Do not silence an `unsafe` lint locally without a comment
 saying why.

@@ -91,7 +91,8 @@ make debug          # Core kernel debug build
 make build-arm      # Core kernel release build + Image + Module.symvers
 make modules-arm    # Build all .ko modules + combined initramfs
 
-# Or directly with cargo from kernel/ or modules/:
+# Or build the kernel ELF directly with cargo (note: `make build` also runs
+# `tools/genmodcrc.py patch-kernel` to generate Module.symvers for .ko modules):
 cd kernel && cargo build -p hk-kernel --target x86_64-unknown-none --release
 cd kernel && cargo build -p hk-kernel --target aarch64-unknown-none-softfloat --release
 ```
@@ -232,7 +233,7 @@ The default QEMU setup:
   `NO_KVM=1` forces TCG, as on CI);
   aarch64 `-cpu neoverse-n1` (PAN) under TCG, `-cpu host` under KVM on
   arm64 hosts. SMAP/PAN make any kernel access to
-  user memory outside `uaccess.rs` fault, so the boot tests catch
+  user memory outside `kernel/uaccess.rs` fault, so the boot tests catch
   it. Override with `QEMU_CPU`, e.g. `make check QEMU_CPU=qemu64` or
   `make check-arm QEMU_CPU=cortex-a72` (no SMAP/PAN).
 
