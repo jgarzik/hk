@@ -65,28 +65,38 @@ pub struct MsiCapInfo {
 
 impl MsiCapInfo {
     /// Decode MSI capability geometry from capability offset `cap` and raw
-    /// Message Control word `ctrl`.
-    pub const fn decode(cap: u8, ctrl: u16) -> Self {
+    /// Message Control word `ctrl`. Returns `None` if the capability extends
+    /// past the 256-byte legacy PCI configuration header.
+    pub const fn decode(cap: u8, ctrl: u16) -> Option<Self> {
         let mmc = ((ctrl & CTRL_MMC_MASK) >> CTRL_MMC_SHIFT) as u32;
         // Values 6 and 7 are reserved per PCI 3.0 spec; cap at 5 (32 vectors).
         let shift = if mmc > 5 { 5 } else { mmc };
         let max_vectors = 1usize << shift;
         let is_64bit = ctrl & CTRL_64BIT != 0;
         let has_pvm = ctrl & CTRL_PVM != 0;
+        let needed: u16 = match (is_64bit, has_pvm) {
+            (false, false) => 10, // up to data (u16 at +8)
+            (true, false) => 14,  // up to data (u16 at +12)
+            (false, true) => 20,  // up to pending (u32 at +16)
+            (true, true) => 24,   // up to pending (u32 at +20)
+        };
+        if (cap as u16) + needed > 0x100 {
+            return None;
+        }
         let data_off = cap + if is_64bit { MSI_DATA_64 } else { MSI_DATA_32 };
         let mask_off = if has_pvm {
             Some(cap + if is_64bit { MSI_MASK_64 } else { MSI_MASK_32 })
         } else {
             None
         };
-        Self {
+        Some(Self {
             cap,
             max_vectors,
             is_64bit,
             has_pvm,
             data_off,
             mask_off,
-        }
+        })
     }
 }
 
@@ -145,8 +155,12 @@ impl MsiVectors {
             .caps()
             .find(|&(_, id)| id == cap_id::MSI)
             .map(|(pos, _)| pos)?;
-        let ctrl = pci.cfg_read16(cap + MSI_CTRL);
-        Some(MsiCapInfo::decode(cap, ctrl))
+        let ctrl_off = cap.checked_add(MSI_CTRL)?;
+        if u16::from(ctrl_off) + 2 > 0x100 {
+            return None;
+        }
+        let ctrl = pci.cfg_read16(ctrl_off);
+        MsiCapInfo::decode(cap, ctrl)
     }
 
     /// Enable classic PCI MSI with `min_vecs..=max_vecs` contiguous vectors
@@ -452,7 +466,7 @@ mod tests {
     #[test]
     fn decodes_32bit_and_64bit_msi_caps() {
         // 32-bit, 1 vector, no PVM
-        let c32 = MsiCapInfo::decode(0x50, 0x0000);
+        let c32 = MsiCapInfo::decode(0x50, 0x0000).unwrap();
         assert_eq!(c32.max_vectors, 1);
         assert!(!c32.is_64bit);
         assert!(!c32.has_pvm);
@@ -461,7 +475,7 @@ mod tests {
 
         // 64-bit, 8 vectors (MMC=3), with PVM (Intel e1000e / AHCI / RTL8168g style)
         let ctrl = (3 << CTRL_MMC_SHIFT) | CTRL_64BIT | CTRL_PVM;
-        let c64 = MsiCapInfo::decode(0x80, ctrl);
+        let c64 = MsiCapInfo::decode(0x80, ctrl).unwrap();
         assert_eq!(c64.max_vectors, 8);
         assert!(c64.is_64bit);
         assert!(c64.has_pvm);
@@ -469,8 +483,12 @@ mod tests {
         assert_eq!(c64.mask_off, Some(0x90));
 
         // Reserved MMC=7 clamped to 32 vectors
-        let c_max = MsiCapInfo::decode(0x40, 7 << CTRL_MMC_SHIFT);
+        let c_max = MsiCapInfo::decode(0x40, 7 << CTRL_MMC_SHIFT).unwrap();
         assert_eq!(c_max.max_vectors, 32);
+
+        // Near-end capability offset overflowing 256-byte config space rejected
+        assert!(MsiCapInfo::decode(0xf0, CTRL_64BIT | CTRL_PVM).is_none());
+        assert!(MsiCapInfo::decode(0xf8, 0).is_none());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::fs::flags::O_RDONLY;
-use crate::fs::namei::{LookupFlags, path_lookupat};
+use crate::fs::namei::{LookupFlags, filename_lookup_from};
 use crate::fs::open::file_open_root;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -114,16 +114,16 @@ fn load_firmware(name: &str, warn: bool) -> KernelResult<Firmware> {
 
     for dir in SEARCH_PATHS {
         let rel = build_rel_path(dir, name)?;
-        let path = match path_lookupat(Some(root.clone()), &rel, LookupFlags::open()) {
+        let path = match filename_lookup_from(Some(root.clone()), &rel, LookupFlags::open()) {
             Ok(p) => p,
             Err(KernelError::NotFound | KernelError::NotDirectory) => continue,
             Err(e) => return Err(e),
         };
-        let file = file_open_root(&path, O_RDONLY)?;
-        let inode = file.get_inode().ok_or(KernelError::NotFound)?;
+        let inode = path.get_inode().ok_or(KernelError::NotFound)?;
         if !inode.mode().is_file() {
             return Err(KernelError::InvalidArgument);
         }
+        let file = file_open_root(&path, O_RDONLY)?;
         let size = usize::try_from(inode.get_size()).map_err(|_| KernelError::InvalidArgument)?;
         if size > MAX_FIRMWARE_SIZE {
             return Err(KernelError::FileTooLarge);

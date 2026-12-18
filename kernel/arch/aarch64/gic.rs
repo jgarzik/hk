@@ -148,12 +148,13 @@ pub fn gicr_typer(cpu: u32) -> u64 {
 }
 
 /// Program `GICR_PROPBASER`/`GICR_PENDBASER` and enable LPIs on CPU `cpu`'s
-/// redistributor (called once during ITS bring-up).
-pub fn gicr_enable_lpis(cpu: u32, propbaser: u64, pendbaser: u64) {
+/// redistributor (called once during ITS bring-up). Returns `false` if
+/// firmware already locked `GICR_CTLR.EnableLPIs` (tables cannot be reprogrammed).
+pub fn gicr_enable_lpis(cpu: u32, propbaser: u64, pendbaser: u64) -> bool {
     let base = GICR_BASE + u64::from(cpu) * GICR_STRIDE;
     let ctlr = read32(base + GICR_CTLR);
     if ctlr & GICR_CTLR_ENABLE_LPIS != 0 {
-        return;
+        return false;
     }
     write64(base + GICR_PROPBASER, propbaser);
     write64(base + GICR_PENDBASER, pendbaser);
@@ -163,6 +164,7 @@ pub fn gicr_enable_lpis(cpu: u32, propbaser: u64, pendbaser: u64) {
         timeout -= 1;
         core::hint::spin_loop();
     }
+    true
 }
 
 /// Initialize the GIC for the current CPU

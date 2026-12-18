@@ -327,21 +327,27 @@ impl ItsState {
     }
 
     /// Ring `GITS_CWRITER` and poll `GITS_CREADR` until the ITS drains the
-    /// command queue.
-    fn submit_and_wait(&self) {
+    /// command queue (or stalls). Returns `true` on clean completion.
+    fn submit_and_wait(&self) -> bool {
         let Some(regs) = self.regs else {
-            return;
+            return false;
         };
         let target = self.cmdq_write as u64;
         regs.write64(GITS_CWRITER, target);
         let mut spins = 1_000_000u32;
-        while regs.read64(GITS_CREADR) != target && spins > 0 {
+        while spins > 0 {
+            let creadr = regs.read64(GITS_CREADR);
+            if creadr == target {
+                return true;
+            }
+            // Bit 0 is GITS_CREADR.Stalled: hardware stopped on a command fault.
+            if creadr & 1 != 0 {
+                return false;
+            }
             spins -= 1;
             core::hint::spin_loop();
         }
-        if spins == 0 {
-            crate::printkln!("GIC-ITS: command queue timeout (writer={:#x})", target);
-        }
+        false
     }
 
     /// Update one byte in the shared LPI property table and clean its cache line.
@@ -387,7 +393,8 @@ fn alloc_zeroed_table(order: u32) -> Option<u64> {
 
 /// Configure one `GITS_BASERn` table (Devices or Collections) with a flat
 /// 64 KiB allocation, probing hardware-supported page size.
-fn setup_baser(regs: &IoMem, idx: usize) -> Option<(u64, usize)> {
+/// Returns `(type, capacity, phys)` so the caller can roll back on later failure.
+fn setup_baser(regs: &IoMem, idx: usize) -> Option<(u64, usize, u64)> {
     let off = GITS_BASER + idx * 8;
     let orig = regs.read64(off);
     let ty = (orig >> 56) & 0x7;
@@ -415,10 +422,21 @@ fn setup_baser(regs: &IoMem, idx: usize) -> Option<(u64, usize)> {
         }
     }
     let Some(capacity) = chosen else {
+        regs.write64(off, 0);
         crate::FRAME_ALLOCATOR.free_pages(phys, BASER_ORDER);
         return None;
     };
-    Some((ty, capacity))
+    Some((ty, capacity, phys))
+}
+
+/// Clear all programmed `GITS_BASERn` slots and free their allocations.
+fn rollback_basers(regs: &IoMem, basers: &[(usize, u64)]) {
+    for &(idx, phys) in basers {
+        if phys != 0 {
+            regs.write64(GITS_BASER + idx * 8, 0);
+            crate::FRAME_ALLOCATOR.free_pages(phys, BASER_ORDER);
+        }
+    }
 }
 
 /// Initialize the GICv3 ITS and per-CPU redistributor LPI tables once all
@@ -427,6 +445,15 @@ pub fn init(nr_cpus: u32) {
     let Some(dt) = super::dtb::extract_gic_its() else {
         return;
     };
+    let gicd_idbits = gic::gicd_idbits();
+    if gicd_idbits < PROP_IDBITS + 1 {
+        crate::printkln!(
+            "GIC-ITS: distributor IDbits {} too small for LPIs",
+            gicd_idbits
+        );
+        return;
+    }
+
     let map_len = (dt.size as usize).max(0x2_0000);
     // SAFETY: `dt.phys_base` / `dt.size` come from the live DTB's
     // `arm,gic-v3-its` node `reg` property (device MMIO registers).
@@ -444,39 +471,36 @@ pub fn init(nr_cpus: u32) {
     let pta = typer & GITS_TYPER_PTA != 0;
 
     // Allocate and program Device and Collection tables.
+    let mut basers = [(0usize, 0u64); GITS_BASER_COUNT];
+    let mut baser_cnt = 0usize;
     let mut max_dev_cap = 0usize;
     for i in 0..GITS_BASER_COUNT {
-        if let Some((ty, cap)) = setup_baser(&regs, i)
-            && ty == BASER_TYPE_DEVICES
-        {
-            max_dev_cap = cap;
+        if let Some((ty, cap, phys)) = setup_baser(&regs, i) {
+            basers[baser_cnt] = (i, phys);
+            baser_cnt += 1;
+            if ty == BASER_TYPE_DEVICES {
+                max_dev_cap = cap;
+            }
         }
     }
     if max_dev_cap == 0 {
+        rollback_basers(&regs, &basers[..baser_cnt]);
         crate::printkln!("GIC-ITS: no Device table BASER found");
         return;
     }
     let hw_dev_cap = 1usize.checked_shl(devbits as u32).unwrap_or(usize::MAX);
     let max_dev_id = max_dev_cap.min(hw_dev_cap).min(u32::MAX as usize) as u32;
 
-    // Allocate and program the 64 KiB command queue.
+    // Allocate command queue, LPI property table, and per-CPU pending tables
+    // before enabling either the ITS or any redistributor LPIs.
     let Some(cmdq_phys) = alloc_zeroed_table(CMDQ_ORDER) else {
+        rollback_basers(&regs, &basers[..baser_cnt]);
         crate::printkln!("GIC-ITS: failed to allocate command queue");
         return;
     };
-    let cbaser = BASER_VALID
-        | BASER_INNER_WB
-        | BASER_INNER_SHAREABLE
-        | cmdq_phys
-        | ((CMDQ_SIZE / 4096 - 1) as u64);
-    regs.write64(GITS_CBASER, cbaser);
-    regs.write64(GITS_CWRITER, 0);
-
-    // Enable the ITS.
-    regs.write32(GITS_CTLR, GITS_CTLR_ENABLED);
-
-    // Allocate shared LPI property table (8 KiB, initialized to disabled + priority 0x80).
     let Some(prop_phys) = alloc_zeroed_table(PROP_ORDER) else {
+        crate::FRAME_ALLOCATOR.free_pages(cmdq_phys, CMDQ_ORDER);
+        rollback_basers(&regs, &basers[..baser_cnt]);
         crate::printkln!("GIC-ITS: failed to allocate LPI property table");
         return;
     };
@@ -487,35 +511,65 @@ pub fn init(nr_cpus: u32) {
     }
     cache_clean_range(prop_va, PROP_SIZE);
 
-    let gicd_idbits = gic::gicd_idbits();
-    if gicd_idbits < PROP_IDBITS + 1 {
-        crate::printkln!(
-            "GIC-ITS: distributor IDbits {} too small for LPIs",
-            gicd_idbits
-        );
-        return;
-    }
-    let propbaser = prop_phys | GICR_INNER_SHAREABLE | GICR_INNER_WB | u64::from(PROP_IDBITS);
-
-    // Enable LPIs on every online CPU's redistributor and record its RDbase target.
     let cpu_count = (nr_cpus as usize).min(NR_CPUS);
-    let mut rd_targets = [0u64; NR_CPUS];
-    let mut cpu_mapped = [false; NR_CPUS];
+    let mut pend_tables = [0u64; NR_CPUS];
     for cpu in 0..cpu_count {
         let Some(pend_phys) = alloc_zeroed_table(PEND_ORDER) else {
+            for &p in &pend_tables[..cpu] {
+                crate::FRAME_ALLOCATOR.free_pages(p, PEND_ORDER);
+            }
+            crate::FRAME_ALLOCATOR.free_pages(prop_phys, PROP_ORDER);
+            crate::FRAME_ALLOCATOR.free_pages(cmdq_phys, CMDQ_ORDER);
+            rollback_basers(&regs, &basers[..baser_cnt]);
             crate::printkln!(
                 "GIC-ITS: failed to allocate LPI pending table for CPU {}",
                 cpu
             );
             return;
         };
-        let pendbaser = GICR_PENDBASER_PTZ | pend_phys | GICR_INNER_SHAREABLE | GICR_INNER_WB;
-        gic::gicr_enable_lpis(cpu as u32, propbaser, pendbaser);
+        pend_tables[cpu] = pend_phys;
+    }
+
+    // Enable LPIs on every online CPU's redistributor and record its RDbase target.
+    let propbaser = prop_phys | GICR_INNER_SHAREABLE | GICR_INNER_WB | u64::from(PROP_IDBITS);
+    let mut rd_targets = [0u64; NR_CPUS];
+    let mut cpu_mapped = [false; NR_CPUS];
+    for cpu in 0..cpu_count {
+        let pendbaser =
+            GICR_PENDBASER_PTZ | pend_tables[cpu] | GICR_INNER_SHAREABLE | GICR_INNER_WB;
+        if !gic::gicr_enable_lpis(cpu as u32, propbaser, pendbaser) {
+            // Leave any already-enabled redistributor's pending/prop tables
+            // allocated (hardware cannot disable LPIs once enabled), free the
+            // unused ones and roll back ITS tables cleanly.
+            for &p in &pend_tables[cpu..cpu_count] {
+                crate::FRAME_ALLOCATOR.free_pages(p, PEND_ORDER);
+            }
+            if cpu == 0 {
+                crate::FRAME_ALLOCATOR.free_pages(prop_phys, PROP_ORDER);
+            }
+            crate::FRAME_ALLOCATOR.free_pages(cmdq_phys, CMDQ_ORDER);
+            rollback_basers(&regs, &basers[..baser_cnt]);
+            crate::printkln!(
+                "GIC-ITS: redistributor CPU {} already had EnableLPIs set; disabling ITS",
+                cpu
+            );
+            return;
+        }
         let rd_phys = gic::gicr_phys_base(cpu as u32);
         let rd_typer = gic::gicr_typer(cpu as u32);
         rd_targets[cpu] = compute_rd_target(pta, rd_phys, rd_typer);
         cpu_mapped[cpu] = true;
     }
+
+    // Program command queue and enable the ITS now that all tables are ready.
+    let cbaser = BASER_VALID
+        | BASER_INNER_WB
+        | BASER_INNER_SHAREABLE
+        | cmdq_phys
+        | ((CMDQ_SIZE / 4096 - 1) as u64);
+    regs.write64(GITS_CBASER, cbaser);
+    regs.write64(GITS_CWRITER, 0);
+    regs.write32(GITS_CTLR, GITS_CTLR_ENABLED);
 
     // Store state and map one collection per online CPU (`MAPC` + `INVALL` + `SYNC`).
     {
