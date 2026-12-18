@@ -101,37 +101,67 @@ fn node_of(cpu: u32, idx: u32) -> &'static QNode {
     &QNODES.get(cpu).0[idx as usize]
 }
 
-// Host unit tests: each thread is a "CPU" with nodes of its own
+// Host unit tests: each thread is a "CPU" with nodes of its own.
+// Registered once per thread in a lock-free table so contended host tests do
+// not serialize on a global std::sync::Mutex.
+#[cfg(test)]
+const MAX_TEST_CPUS: usize = 1024;
+
+#[cfg(test)]
+static TEST_REG: [core::sync::atomic::AtomicUsize; MAX_TEST_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_TEST_CPUS];
+
+#[cfg(test)]
+static TEST_NEXT_CPU: AtomicU32 = AtomicU32::new(0);
+
 #[cfg(test)]
 std::thread_local! {
-    static TEST_NODES: &'static [QNode; MAX_NODES] =
-        Box::leak(Box::new([const { QNode::new() }; MAX_NODES]));
+    static TEST_NODES: (&'static [QNode; MAX_NODES], u32) = {
+        let n: &'static [QNode; MAX_NODES] =
+            Box::leak(Box::new([const { QNode::new() }; MAX_NODES]));
+        let id = TEST_NEXT_CPU.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            (id as usize) < MAX_TEST_CPUS,
+            "too many host test threads for qspinlock"
+        );
+        TEST_REG[id as usize].store(core::ptr::from_ref(n) as usize, Ordering::Release);
+        (n, id)
+    };
 }
 
 #[cfg(test)]
-static TEST_REG: std::sync::Mutex<alloc::vec::Vec<usize>> =
-    std::sync::Mutex::new(alloc::vec::Vec::new());
-
-#[cfg(test)]
 fn this_nodes() -> (&'static [QNode; MAX_NODES], u32) {
-    let n = TEST_NODES.with(|n| *n);
-    let mut reg = TEST_REG.lock().unwrap();
-    let p = n as *const _ as usize;
-    let id = match reg.iter().position(|&x| x == p) {
-        Some(i) => i,
-        None => {
-            reg.push(p);
-            reg.len() - 1
-        }
-    };
-    (n, id as u32)
+    TEST_NODES.with(|&x| x)
 }
 
 #[cfg(test)]
 fn node_of(cpu: u32, idx: u32) -> &'static QNode {
-    let p = TEST_REG.lock().unwrap()[cpu as usize];
-    // SAFETY: a leaked thread's nodes, never freed
+    let p = TEST_REG[cpu as usize].load(Ordering::Acquire);
+    debug_assert!(p != 0);
+    // SAFETY: a leaked thread's nodes, published with Release before `cpu`
+    // can appear in any lock tail, and never freed.
     unsafe { &(*(p as *const [QNode; MAX_NODES]))[idx as usize] }
+}
+
+/// Yield while spinning. In the kernel this is a plain CPU pause; in host
+/// unit tests, threads can oversubscribe VM vCPUs (e.g. 8 threads on a 4-vCPU
+/// CI runner), so yield periodically to avoid lock-holder preemption stalls.
+#[inline]
+fn spin_wait(spins: &mut u32) {
+    #[cfg(not(test))]
+    {
+        let _ = spins;
+        core::hint::spin_loop();
+    }
+    #[cfg(test)]
+    {
+        *spins = spins.wrapping_add(1);
+        if *spins & 63 == 0 {
+            std::thread::yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// The tail code of CPU `cpu`'s node `idx` (Linux encode_tail)
@@ -150,12 +180,13 @@ fn decode_tail(tail: u32) -> &'static QNode {
 /// atomic_cond_read_relaxed / _acquire)
 #[inline]
 fn cond_read(a: &AtomicU32, ord: Ordering, mut cond: impl FnMut(u32) -> bool) -> u32 {
+    let mut spins = 0u32;
     loop {
         let v = a.load(ord);
         if cond(v) {
             return v;
         }
-        core::hint::spin_loop();
+        spin_wait(&mut spins);
     }
 }
 
@@ -299,8 +330,9 @@ impl QSpinLock {
         head.count.store(idx + 1, Ordering::Relaxed);
         if idx as usize >= MAX_NODES {
             // Nested past the nodes (Linux lock_no_node): spin on trylock
+            let mut spins = 0u32;
             while !self.try_lock() {
-                core::hint::spin_loop();
+                spin_wait(&mut spins);
             }
             head.count.store(idx, Ordering::Relaxed);
             return;
@@ -351,12 +383,13 @@ impl QSpinLock {
         self.set_locked();
         if next.is_null() {
             // Linux smp_cond_load_relaxed(&node->next, VAL)
+            let mut spins = 0u32;
             loop {
                 next = node.next.load(Ordering::Relaxed);
                 if !next.is_null() {
                     break;
                 }
-                core::hint::spin_loop();
+                spin_wait(&mut spins);
             }
         }
         // SAFETY: the successor's node, queued behind ours: it spins on
