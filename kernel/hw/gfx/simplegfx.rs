@@ -94,7 +94,7 @@ impl SimpleGfxDevice {
         // Create the boot framebuffer
         let bpp = fb_info.format.bytes_per_pixel() * 8;
         let depth = match fb_info.format {
-            PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => 24,
+            PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 | PixelFormat::Rgb888 => 24,
             PixelFormat::Rgb565 => 16,
         };
         let mut boot_fb = GfxFramebuffer::new(

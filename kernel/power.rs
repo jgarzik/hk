@@ -7,7 +7,10 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI32, Ordering};
 
+use crate::signal::{PidType, SIGINT, SendInfo, kill_pid_info_type};
+use crate::sync::IrqSpinlock;
 use crate::task::pid::Pid;
+use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::error::{KernelError, KernelResult};
 
 /// Linux reboot syscall command constants
@@ -48,6 +51,46 @@ static C_A_D: AtomicI32 = AtomicI32::new(1);
 /// init's, set as it starts, changed through kernel.cad_pid); a spin
 /// leaf, its reference dropped after it
 static CAD_PID: crate::sync::spin::Mutex<Option<Arc<Pid>>> = crate::sync::spin::Mutex::new(None);
+
+/// Deferred work item for Ctrl-Alt-Del triggered from keyboard IRQ context
+/// (Linux `cad_work` / `deferred_cad`).
+static CAD_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
+
+/// Initialize the deferred Ctrl-Alt-Del work item (called during boot).
+pub fn init_cad() {
+    CAD_WORK
+        .call_once(|| crate::util::kalloc::arc_nofail(IrqSpinlock::new(Work::new(deferred_cad))));
+}
+
+/// Handle a Ctrl-Alt-Del keypress (IRQ-safe, Linux `ctrl_alt_del`).
+///
+/// When `C_A_D` is non-zero, queues an immediate orderly restart on
+/// `SYSTEM_WQ`. When `C_A_D` is zero, queues `SIGINT` delivery to `CAD_PID`
+/// (normally PID 1 / init).
+pub fn ctrl_alt_del() {
+    if let Some(w) = CAD_WORK.get() {
+        SYSTEM_WQ.queue_work(Arc::clone(w));
+    }
+}
+
+/// Workqueue handler for Ctrl-Alt-Del (Linux `deferred_cad` / `kill_cad_pid`).
+fn deferred_cad() {
+    if C_A_D.load(Ordering::Relaxed) != 0 {
+        let _transition = SYSTEM_TRANSITION.lock();
+        let _ = do_power_transition(cmd::RESTART);
+    } else {
+        let pid = CAD_PID.lock().clone();
+        if let Some(p) = pid {
+            let _ = kill_pid_info_type(
+                &p,
+                Ok(Some(SIGINT)),
+                SendInfo::Kernel,
+                PidType::Tgid,
+                |_, _| Ok(()),
+            );
+        }
+    }
+}
 
 /// Init starts (Linux kernel_init: cad_pid = get_pid(task_pid(current)))
 pub fn set_cad_pid(pid: Arc<Pid>) {
@@ -170,6 +213,12 @@ pub fn sys_reboot(magic1: u32, magic2: u32, cmd: u32, arg: u64) -> KernelResult<
         c => c,
     };
 
+    do_power_transition(cmd)
+}
+
+/// Execute a validated power transition (`POWER_OFF`, `RESTART`, or `HALT`)
+/// under `SYSTEM_TRANSITION`.
+fn do_power_transition(cmd: u32) -> KernelResult<()> {
     // Devices quiesce first (Linux kernel_shutdown_prepare and
     // kernel_restart_prepare: device_shutdown), then the other CPUs stop
     // (Linux machine_shutdown -> stop_other_cpus), so nothing goes on

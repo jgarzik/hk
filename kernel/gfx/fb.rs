@@ -1,0 +1,190 @@
+//! Linear framebuffer drawing surface (`FbSurface`, backed by write-combining `IoMem`).
+//!
+//! Used by [`crate::gfx::fbcon`] to render VT character cells onto firmware
+//! (UEFI GOP / Multiboot2 / DTB simple-framebuffer) or DRM linear framebuffers.
+
+use crate::gfx::font::Font;
+use crate::gfx::{Color, FramebufferInfo, PixelFormat};
+use crate::hw::mmio::IoMem;
+
+/// Linear scanout surface backed by an `IoMem` window.
+///
+/// # Invariants
+/// `pitch * height` bytes fit inside `io`, and a row's `width` pixels fit in
+/// `pitch`.
+pub struct FbSurface {
+    /// Mapped framebuffer window (write-combining `IoMem`).
+    io: IoMem,
+    /// Width in pixels.
+    width: u32,
+    /// Height in pixels.
+    height: u32,
+    /// Bytes per scanline (pitch).
+    pitch: u32,
+    /// Pixel format.
+    format: PixelFormat,
+}
+
+impl FbSurface {
+    /// Create a new framebuffer surface from descriptor and mapped `IoMem`.
+    pub fn new(fb_info: &FramebufferInfo, io: IoMem) -> Self {
+        // INVARIANT: bound usable rows and columns to the mapped `IoMem` window
+        // so malformed firmware modes never write out of bounds.
+        let bpp = fb_info.format.bytes_per_pixel().max(1);
+        let pitch = fb_info.pitch.max(1);
+        let avail = (io.len() as u64).min(fb_info.size);
+        let rows = (avail / u64::from(pitch)).min(u64::from(u32::MAX)) as u32;
+        Self {
+            io,
+            width: fb_info.width.min(pitch / bpp),
+            height: fb_info.height.min(rows),
+            pitch,
+            format: fb_info.format,
+        }
+    }
+
+    /// Surface width in pixels.
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Surface height in pixels.
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Bytes per pixel for this surface's format.
+    #[inline]
+    pub fn bytes_per_pixel(&self) -> u32 {
+        self.format.bytes_per_pixel()
+    }
+
+    /// Fill a pixel rectangle `(x, y, w, h)` with `color`.
+    pub fn fill_rect(&self, x: u32, y: u32, w: u32, h: u32, color: Color) {
+        let pixel = color.to_pixel(self.format);
+        let bpp = self.bytes_per_pixel();
+        let x_end = x.saturating_add(w).min(self.width);
+        if x >= x_end {
+            return;
+        }
+        let cols = (x_end - x) as usize;
+        let x_off = (x * bpp) as usize;
+
+        let mut rgb24_chunk = [0u8; 64 * 3];
+        if self.format == PixelFormat::Rgb888 {
+            let bgr = [color.b, color.g, color.r];
+            for px in rgb24_chunk.as_chunks_mut::<3>().0 {
+                *px = bgr;
+            }
+        }
+
+        for row in y..y.saturating_add(h).min(self.height) {
+            let offset = (row as usize) * (self.pitch as usize) + x_off;
+            match self.format {
+                PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => {
+                    self.io.fill32(offset, pixel, cols);
+                }
+                PixelFormat::Rgb888 => {
+                    let mut rem = cols;
+                    let mut cur = offset;
+                    while rem > 0 {
+                        let n = rem.min(64);
+                        self.io.copy_to(cur, &rgb24_chunk[..n * 3]);
+                        cur += n * 3;
+                        rem -= n;
+                    }
+                }
+                PixelFormat::Rgb565 => {
+                    self.io.fill16(offset, pixel as u16, cols);
+                }
+            }
+        }
+    }
+
+    /// Blit a 1-bit-per-pixel glyph at character cell `(char_x, char_y)`.
+    ///
+    /// Assembles each glyph scanline into a stack buffer and flushes it with a
+    /// single bulk `IoMem::copy_to` (64-bit aligned volatile stores) to maximize
+    /// write-combining throughput and avoid per-pixel MMIO overhead.
+    pub fn blit_glyph(
+        &self,
+        char_x: u32,
+        char_y: u32,
+        font: &Font,
+        glyph: &[u8],
+        fg: Color,
+        bg: Color,
+    ) {
+        let start_x = char_x.saturating_mul(u32::from(font.width));
+        let start_y = char_y.saturating_mul(u32::from(font.height));
+        if start_x >= self.width || start_y >= self.height {
+            return;
+        }
+        let vis_w = u32::from(font.width).min(self.width - start_x).min(8) as usize;
+        let fg_px = fg.to_pixel(self.format);
+        let bg_px = bg.to_pixel(self.format);
+        let bpp = self.bytes_per_pixel() as usize;
+        let x_off = (start_x as usize) * bpp;
+
+        // Up to 8 pixels * 4 bytes = 32 bytes per glyph scanline.
+        let mut row_buf = [0u8; 32];
+        let row_bytes = vis_w * bpp;
+
+        for (row_idx, &row_bits) in glyph.iter().enumerate() {
+            let y = start_y + row_idx as u32;
+            if y >= self.height {
+                break;
+            }
+            match self.format {
+                PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => {
+                    let fg_b = fg_px.to_ne_bytes();
+                    let bg_b = bg_px.to_ne_bytes();
+                    for bit_idx in 0..vis_w {
+                        let px = if (row_bits >> (7 - bit_idx)) & 1 != 0 {
+                            fg_b
+                        } else {
+                            bg_b
+                        };
+                        let off = bit_idx * 4;
+                        row_buf[off..off + 4].copy_from_slice(&px);
+                    }
+                }
+                PixelFormat::Rgb888 => {
+                    let fg_b = [fg.b, fg.g, fg.r];
+                    let bg_b = [bg.b, bg.g, bg.r];
+                    for bit_idx in 0..vis_w {
+                        let px = if (row_bits >> (7 - bit_idx)) & 1 != 0 {
+                            fg_b
+                        } else {
+                            bg_b
+                        };
+                        let off = bit_idx * 3;
+                        row_buf[off..off + 3].copy_from_slice(&px);
+                    }
+                }
+                PixelFormat::Rgb565 => {
+                    let fg_b = (fg_px as u16).to_ne_bytes();
+                    let bg_b = (bg_px as u16).to_ne_bytes();
+                    for bit_idx in 0..vis_w {
+                        let px = if (row_bits >> (7 - bit_idx)) & 1 != 0 {
+                            fg_b
+                        } else {
+                            bg_b
+                        };
+                        let off = bit_idx * 2;
+                        row_buf[off..off + 2].copy_from_slice(&px);
+                    }
+                }
+            }
+            let offset = (y as usize) * (self.pitch as usize) + x_off;
+            self.io.copy_to(offset, &row_buf[..row_bytes]);
+        }
+    }
+
+    /// Clear the entire surface to `color`.
+    pub fn clear(&self, color: Color) {
+        self.fill_rect(0, 0, self.width, self.height, color);
+    }
+}

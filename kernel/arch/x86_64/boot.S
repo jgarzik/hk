@@ -28,7 +28,27 @@ multiboot_header:
     .long multiboot_header_end - multiboot_header  /* header length */
     .long -(0xE85250D6 + 0 + (multiboot_header_end - multiboot_header))  /* checksum */
 
+    /* Optional console flags tag: advertise EGA text support (bit 1) so GRUB
+     * keeps VGA 80x25 text mode when gfxpayload=text or serial console is used. */
+    .align 8
+    .short 4                            /* type: console flags */
+    .short 1                            /* flags: optional */
+    .long 12                            /* size */
+    .long 2                             /* EGA text support */
+
+    /* Optional framebuffer tag: allow GRUB to hand over a linear RGB
+     * framebuffer when gfxpayload=keep (qemu-gfx, UEFI GOP), while keeping
+     * VGA text mode when gfxpayload=text or no video module is loaded. */
+    .align 8
+    .short 5                            /* type: framebuffer */
+    .short 1                            /* flags: optional */
+    .long 20                            /* size */
+    .long 0                             /* width: no preference */
+    .long 0                             /* height: no preference */
+    .long 0                             /* depth: no preference */
+
     /* End tag */
+    .align 8
     .short 0                            /* type */
     .short 0                            /* flags */
     .long 8                             /* size */

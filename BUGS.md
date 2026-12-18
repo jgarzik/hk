@@ -534,9 +534,9 @@ hub6, where Linux moves the port (uart_change_port).
 - No power/ directories (Linux dpm_sysfs_add: control, runtime_status,
   wakeup ...), no /sys/power, /sys/firmware/{acpi,dmi,efi} or
   /sys/class/dmi/id: the directories exist empty.
-- Missing classes: input (Phase V),
-  misc, graphics/drm, pci_bus; no /sys/kernel/{security,debug,config}
-  mount points (hk has none of those filesystems).
+- Missing classes: misc, graphics/drm, pci_bus; no
+  `/sys/kernel/{security,config}` mount points (hk has none of those
+  filesystems).
 - Topology: places differ from Linux on QEMU: COM1's ttyS0 sits below
   /sys/devices/platform/serial8250 (Linux binds 8250_pnp to the ACPI
   PNP0501 device, Phase D), RAM disks are rdN (Linux brd: ramN).
@@ -550,8 +550,9 @@ hub6, where Linux moves the port (uart_change_port).
   (CONFIG_GENERIC_CPU_AUTOPROBE); node: no meminfo/numastat/vmstat.
 - net: no queues/, phys_port_*, speed/duplex or gro files; ifalias
   is read-only (Linux ifalias_store under rtnl_trylock).
-- /sys/module lists built-in modules with drivers only; no parameters
-  or version files (hk has no module parameters).
+- `/sys/module/<name>/` exposes `initstate`, `refcnt`, and `holders/` for
+  loaded modules and built-in drivers, without `parameters/` or `version`
+  files.
 
 ## uevent gaps
 
@@ -577,12 +578,11 @@ hub6, where Linux moves the port (uart_change_port).
   PL011 has no startup or
   shutdown (Linux pl011_startup/pl011_shutdown): its interrupts stay
   on while the port is down.
-- **No virtual terminals:** the framebuffer and VGA consoles are not
-  ttys (Linux: fbcon/vgacon draw VTs, tty0..tty63, fed by the
-  keyboard), so /dev/console is always a serial tty. With a screen
-  console (console=tty0), Linux's /dev/console is the VT; on hk user
-  console I/O stays on the serial port and the screen shows only
-  printk.
+- **Virtual terminal gaps (Phase 7.V P7–P9):** hardware keyboard `.ko`
+  drivers (`usbhid`, `i8042`/`atkbd`, `virtio_input`), font/unimap/
+  screen-map/colormap/tone ioctls (`KDFONTOP`, `GIO_UNIMAP`/`PIO_UNIMAP`,
+  `GIO_SCRNMAP`/`PIO_SCRNMAP`, `GIO_CMAP`/`PIO_CMAP`,
+  `KIOCSOUND`/`KDMKTONE`), and `virtio-gpu` 2D are not implemented.
 
 ## Futex gaps
 
@@ -1210,7 +1210,7 @@ adjtimex keeps and reports the NTP frequency (ADJ_FREQUENCY) and the
 tick, but neither changes how fast the clock runs (Linux
 ntp_update_frequency).
 
-## Phase 2 (SD — systemd) neighbouring gaps
+## Systemd neighbouring gaps
 
 Non-fatal gaps observed during Debian L7 (`DEB_SYSTEMD`) bring-up that
 systemd degrades around cleanly:

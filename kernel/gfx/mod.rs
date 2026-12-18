@@ -36,11 +36,14 @@
 extern crate alloc;
 
 pub mod dumb;
+pub mod fb;
+pub mod fbcon;
 pub mod font;
 pub mod ioctl;
 pub mod mode;
 
-use crate::sync::spin::{Mutex, RwLock};
+use crate::sync::RwSem;
+use crate::sync::spin::Mutex;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -238,8 +241,8 @@ impl CharDevice for GfxCharDevice {
     }
 }
 
-/// Global DRM device registry
-static GFX_DEVICES: RwLock<Vec<Arc<GfxCharDevice>>> = RwLock::new(Vec::new());
+/// Global DRM device registry (thread-only sleeping lock)
+static GFX_DEVICES: RwSem<Vec<Arc<GfxCharDevice>>> = RwSem::new(Vec::new());
 
 /// Next available minor number
 static NEXT_MINOR: Mutex<u32> = Mutex::new(0);
@@ -263,13 +266,10 @@ pub fn register_gfx_device(driver: Arc<dyn GfxDriver>) -> Result<u32, GfxError> 
         .map_err(|_| GfxError::NoMemory)?;
 
     // Add to our registry
-    GFX_DEVICES.write().push(chardev);
+    let drv_name = chardev.driver.name();
+    GFX_DEVICES.write().push(chardev.clone());
 
-    crate::printkln!(
-        "gfx: registered {} (card{})",
-        GFX_DEVICES.read().last().unwrap().driver.name(),
-        minor
-    );
+    crate::printkln!("gfx: registered {} (card{})", drv_name, minor);
 
     Ok(minor)
 }
@@ -304,6 +304,8 @@ pub enum PixelFormat {
     Xrgb8888,
     /// 32-bit XBGR: 0x00BBGGRR (X ignored, then B, G, R)
     Xbgr8888,
+    /// 24-bit RGB888 (3 bytes per pixel in memory: B, G, R; common VBE mode)
+    Rgb888,
     /// 16-bit RGB565: RRRRRGGGGGGBBBBB
     Rgb565,
 }
@@ -313,6 +315,7 @@ impl PixelFormat {
     pub const fn bytes_per_pixel(&self) -> u32 {
         match self {
             PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => 4,
+            PixelFormat::Rgb888 => 3,
             PixelFormat::Rgb565 => 2,
         }
     }
@@ -421,7 +424,7 @@ impl Color {
     /// Convert to pixel value for given format
     pub const fn to_pixel(&self, format: PixelFormat) -> u32 {
         match format {
-            PixelFormat::Xrgb8888 => {
+            PixelFormat::Xrgb8888 | PixelFormat::Rgb888 => {
                 ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
             }
             PixelFormat::Xbgr8888 => {

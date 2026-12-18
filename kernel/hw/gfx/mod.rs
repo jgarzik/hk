@@ -1,5 +1,4 @@
-//! Framebuffer hardware: the boot framebuffer driver and the console
-//! that draws into it (the generic DRM-style interface is gfx/)
+//! Framebuffer hardware: the boot framebuffer driver (SimpleDRM); generic
+//! DRM and framebuffer console rendering live in `gfx/`.
 
-pub mod console;
 pub mod simplegfx;

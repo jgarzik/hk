@@ -44,6 +44,7 @@ pub mod uaccess;
 pub mod dt;
 pub mod gfx;
 pub mod hw;
+pub mod input;
 pub mod io;
 pub mod net;
 pub mod tty;
@@ -357,6 +358,8 @@ pub(crate) fn kmain() -> ! {
         printkln!("ERR: anon_inodefs: {:?}", e);
     }
     chr_dev_init();
+    input::init();
+    tty::vt::keyboard::kbd_init();
 
     // Device initcalls (Linux order: buses scanned, drivers registered,
     // each registration probing what it matches; a probe may register
@@ -406,15 +409,13 @@ pub(crate) fn kmain() -> ! {
     init_flush_fput();
 
     // ========================================================================
-    // Phase 6b: Graphics Console Initialization
+    // Phase 6b: Framebuffer Console Takeover (`fbcon`)
     // ========================================================================
-    // Initialize graphics console if framebuffer was discovered
-    // This happens after VFS init so we can create /dev/dri if needed later
-    // SAFETY: once, at boot, after ioremap is up (its contract)
+    // Take over virtual consoles (`tty1..tty63`) from `vgacon`/`dummycon`
+    // when a firmware linear framebuffer (UEFI GOP / Multiboot2 / DTB) exists.
+    // SAFETY: once, at boot, after ioremap is up and boot framebuffer is reserved.
     unsafe {
-        if hw::gfx::console::init_graphics_console() {
-            hw::gfx::console::register_graphics_console();
-        }
+        gfx::fbcon::init_fbcon();
     }
 
     // ========================================================================

@@ -27,18 +27,21 @@ under QEMU. A shared test harness (`user/boot_tester`) and a Debian trixie
 image validate behavior directly against a real Linux kernel.
 
 Working subsystems include an SMP scheduler (stop, RT, EEVDF fair, idle),
-buddy/slab/vmalloc memory management (CoW, shared memory, swap, TLB
-shootdown), VFS (`ramfs`, `tmpfs`, `devtmpfs`, `devpts`, `procfs`, `sysfs`,
-`cgroup2`, `tracefs`, `debugfs`), `blk-mq`, IPv4 networking (TCP, UDP, ICMP,
-`AF_UNIX`, `AF_PACKET`, netlink), dynamic ELF execution, `io_uring`,
-`seccomp`, and a verified BPF interpreter.
+buddy/slab/vmalloc memory management (CoW, shared memory, swap, reclaim,
+OOM, TLB shootdown), VFS (`ramfs`, `tmpfs`, `devtmpfs`, `devpts`, `procfs`,
+`sysfs`, `cgroup2`, `tracefs`, `debugfs`, `autofs4`), virtual terminals
+(`tty0..tty63`, `vgacon`, `fbcon`, `/dev/vcs*`), input (`evdev`, `uinput`,
+VT keyboard), `blk-mq`, IPv4 networking (TCP, UDP, ICMP, `AF_UNIX`,
+`AF_PACKET`, netlink), dynamic ELF execution, `io_uring`, `seccomp`, and a
+verified BPF interpreter.
 
 The repository separates three independent build areas with unified output
 under `target/`:
 - `kernel/` — core resident kernel image and versioned driver C-ABI.
-- `modules/` — unconditional loadable `.ko` modules (`vfat`, `jbd2`, `ext4`,
-  full SCSI stack `scsi_mod`/`sd_mod`/`sg`, and full USB stack
-  `usbcore`/`xhci_hcd`/`usb_storage`/`ftdi_sio`) built on `modules/hk_mod/`.
+- `modules/` — unconditional loadable `.ko` modules (block `brd`/`virtio_blk`,
+  network `e1000`/`virtio_net`, virtio `virtio`/`virtio_pci`, SCSI
+  `scsi_mod`/`sd_mod`/`sg`, USB `usbcore`/`xhci_hcd`/`usb_storage`/`ftdi_sio`,
+  and filesystems `vfat`/`jbd2`/`ext4`) built on `modules/hk_mod/`.
 - `user/` — `no_std` differential boot test harness (`boot_tester`).
 
 ## Quick start
