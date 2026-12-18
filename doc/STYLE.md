@@ -54,11 +54,10 @@ code-level design and style.
 - **Per-CPU before global.** Prefer per-CPU state, queues, caches and
   counters. Every global needs a reason (true system-wide state, or
   measured as cheaper) and a documented lock.
-- **Keep the kernel/driver seam clean.** Generic subsystem cores (`base/`,
-  `block/`, `net/`, `tty/`, `io/`, `gfx/`) must not depend on concrete
-  drivers in `hw/`, and drivers must register through subsystem traits
-  rather than core internals. This keeps drivers ready to move into the
-  separate `.ko` subtree.
+- **Keep the kernel/driver seam clean.** Generic subsystem cores under
+  `kernel/` (`base/`, `block/`, `net/`, `tty/`, `io/`, `gfx/`) must not
+  depend on concrete drivers in `kernel/hw/`. New drivers belong in
+  `modules/` against `modules/hk_mod/`.
 - **Small pieces.** Keep functions small, with short Linux-style names
   (`tcp_rcv`, `fib::lookup`); the module path gives the context. Modules
   cover one subsystem piece; split a file when it mixes unrelated parts.
@@ -89,8 +88,9 @@ code-level design and style.
 Do not add Kconfig-style options or Cargo feature flags for subsystems,
 filesystems, or drivers. Restrict `#[cfg]` to three places:
 
-- Architecture dispatch in `arch/mod.rs` (never scatter `#[cfg(target_arch)]`
-  in generic code; call arch traits in `arch/{x86_64,aarch64}/`).
+- Architecture dispatch in `kernel/arch/mod.rs` (never scatter
+  `#[cfg(target_arch)]` in generic code; call arch traits in
+  `kernel/arch/{x86_64,aarch64}/`).
 - Host unit tests (`#[cfg(test)]` / `#[cfg(not(test))]`).
 - Narrow debug instrumentation (`lockdep`, `mmcheck`).
 

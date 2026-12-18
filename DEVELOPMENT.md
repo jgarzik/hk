@@ -1,10 +1,10 @@
-# Development Guide
+# Development guide
 
-This guide covers building, testing, and running the hk kernel on Linux (Ubuntu).
+This guide covers building, testing, and running hk on Linux (Ubuntu).
 
 ## Prerequisites
 
-### Required Packages
+### Required packages
 
 ```bash
 # Rust toolchain (if not installed)
@@ -32,7 +32,7 @@ sudo apt install curl gpgv xz-utils ubuntu-keyring python3 binutils zstd
 sudo apt install mmdebstrap uidmap debian-archive-keyring
 ```
 
-### Rust Components
+### Rust components
 
 The project uses stable Rust (no nightly features). Toolchain, components and targets are specified in `rust-toolchain.toml` and should be installed automatically. If needed:
 
@@ -46,7 +46,7 @@ rustup target add aarch64-unknown-linux-gnu
 The arm64 kernel builds for `aarch64-unknown-none-softfloat`: no FP/SIMD
 code generation (Linux `-mgeneral-regs-only`).
 
-## Quick Start
+## Quick start
 
 ```bash
 # Build and test x86-64 (primary workflow)
@@ -77,24 +77,26 @@ make run            # x86-64 in QEMU
 make run-arm        # aarch64 in QEMU
 ```
 
-## Build Commands
+## Build commands
 
-### Kernel
+### Kernel and modules
 
 ```bash
 # x86-64
-make build          # Release build (optimized)
-make debug          # Debug build
+make build          # Core kernel release build + Module.symvers
+make modules        # Build all .ko modules into target/modules/x86_64/modules.cpio
+make debug          # Core kernel debug build
 
 # aarch64
-make build-arm      # Release build
+make build-arm      # Core kernel release build + Image + Module.symvers
+make modules-arm    # Build all .ko modules + combined initramfs
 
-# Or directly with cargo:
-cargo build -p hk-kernel --target x86_64-unknown-none --release
-cargo build -p hk-kernel --target aarch64-unknown-none-softfloat --release
+# Or directly with cargo from kernel/ or modules/:
+cd kernel && cargo build -p hk-kernel --target x86_64-unknown-none --release
+cd kernel && cargo build -p hk-kernel --target aarch64-unknown-none-softfloat --release
 ```
 
-The kernel binary is output to:
+The kernel binaries are written to:
 - x86-64: `target/x86_64-unknown-none/release/kernel`
 - aarch64: `target/aarch64-unknown-none-softfloat/release/kernel`
 
@@ -103,13 +105,13 @@ The kernel binary is output to:
 Userspace builds automatically as part of `make check`/`make check-arm`:
 
 ```bash
-cd user && make             # x86-64 userspace
-cd user && make ARCH=aarch64 # aarch64 userspace
+make user           # x86-64 userspace
+make user-arm       # aarch64 userspace
 ```
 
-The userspace build creates:
-- `user/initramfs-x86_64.cpio` - x86-64 initramfs
-- `user/initramfs-aarch64.cpio` - aarch64 initramfs
+The userspace build writes all outputs under repo-root `target/user/`:
+- `target/user/initramfs-x86_64.cpio` — x86-64 initramfs
+- `target/user/initramfs-aarch64.cpio` — aarch64 initramfs
 
 Both initramfs images (and the one `make check-linux*` boots on Linux)
 also hold Ubuntu's static busybox (`/bin/busybox` plus applet links) and
@@ -138,7 +140,7 @@ the tests need built in (`CONFIG_VIRTIO_BLK`, `EFI_PARTITION`,
 `DEVTMPFS`, `VFAT_FS`, `NLS_CODEPAGE_437` =y, from its linux-buildinfo
 package).
 
-### Full Build + Test (Recommended)
+### Full build and test (recommended)
 
 ```bash
 make gate           # The per-commit gate (SUCCESS criteria: GATE-OK)
@@ -198,14 +200,14 @@ is set.
 
 ## Running in QEMU
 
-### Basic Run
+### Basic run
 
 ```bash
 make run            # x86-64
 make run-arm        # aarch64
 ```
 
-### Direct QEMU Scripts
+### Direct QEMU scripts
 
 ```bash
 # x86-64
@@ -218,7 +220,7 @@ make run-arm        # aarch64
 ./run-qemu.sh --arch arm -d  # Debug mode
 ```
 
-### QEMU Configuration
+### QEMU configuration
 
 The default QEMU setup:
 - Memory: 512MB, 4 CPUs (`QEMU_MEM=SIZE` and `QEMU_SMP=N` override, for hk and the Linux reference; `make check-bigmem` boots x86 with 6GB, RAM above 4GB)
@@ -234,13 +236,13 @@ The default QEMU setup:
   it. Override with `QEMU_CPU`, e.g. `make check QEMU_CPU=qemu64` or
   `make check-arm QEMU_CPU=cortex-a72` (no SMAP/PAN).
 
-### Boot Test
+### Boot test
 
 A successful boot shows `BOOT_COMPLETE` in the serial log. The `make check` and `make check-arm` targets automatically verify this.
 
 ## Testing
 
-### Boot Tests (Primary Testing Method)
+### Boot tests (primary testing method)
 
 The kernel includes a comprehensive boot_tester that runs syscall and subsystem tests during boot:
 
@@ -257,74 +259,62 @@ are in `helpers.rs`, the verdict printers in `harness.rs`.
 
 A successful boot shows all tests passing and ends with `BOOT_COMPLETE`.
 
-### Kernel Unit Tests
+### Kernel and module unit tests
 
-Some kernel modules have unit tests that run on the host:
+Run host unit tests for both `kernel/` and `modules/`:
 
 ```bash
-make test           # cargo test -p hk-kernel (host target)
+make test           # Host unit tests (kernel/ + modules/)
+make test-arm       # aarch64 kernel host unit tests via qemu-user
 ```
 
-Note: Most testing is done via boot tests since bare-metal kernel code requires QEMU.
-
-## Code Quality
+## Code quality
 
 ```bash
-# Linting (must specify target for no_std kernel)
-make clippy         # Run clippy for x86-64
-make clippy-arm     # Run clippy for aarch64
+# Linting (must specify target for no_std crates)
+make clippy         # Run clippy for x86-64 (kernel/ + modules/)
+make clippy-arm     # Run clippy for aarch64 (kernel/ + modules/)
 
 # Formatting
-make fmt            # Format code (kernel and user/)
-make fmt-check      # Check formatting (kernel and user/) without modifying
+make fmt            # Format kernel/, modules/, and user/
+make fmt-check      # Check formatting across kernel/, modules/, and user/
 ```
 
-**IMPORTANT**: Do NOT run bare `cargo clippy` - it will fail on this no_std kernel.
-Always use the Makefile targets which specify the correct `--target` flags.
+Do not run bare `cargo clippy` without `--target`; always use the Makefile
+targets.
 
-## Project Structure
+## Project structure
 
-```
-hk/                      # The kernel crate (no_std, no_main) is the repo root
-├── Cargo.toml           # hk-kernel package + workspace
-├── main.rs              # Entry point and kernel init
-├── build.rs             # Assembles arch/*/ .S files, links kernel.ld
-├── arch/                # Architecture-specific code
-│   ├── x86_64/          # x86-64: boot, interrupts, paging, syscalls
-│   └── aarch64/         # aarch64: boot, exceptions, paging, syscalls
-├── mm/                  # Memory management (mmap, vma, page tables, heap, frames)
-├── task/                # Processes/threads, scheduler, futex, workqueues, exec
-├── fs/                  # VFS + filesystem implementations, char devices
-├── io/                  # fd-backed I/O and events (poll, epoll, pipes, inotify, io_uring)
-├── time/                # Timekeeping, timers, hrtimers, POSIX/CPU timers, timerfd
-├── sync/                # Locks, wait queues, completions
-├── util/                # Lists, cpumasks, Pod, errors, ELF parsing
-├── signal/              # Signal handling
-├── base/                # Generic driver model (buses, drivers, platform)
-├── block/               # Block layer (blk-mq, partitions, ramdisk, SCSI disk)
-├── hw/                  # Hardware: code that touches a chip or device
-│   ├── pci/  usb/  virtio/  acpi/
-│   ├── net/             # NIC drivers (e1000, virtio-net)
-│   ├── gfx/             # Framebuffer driver and console
-│   └── mmio.rs dma.rs serial.rs
-├── net/                 # Networking (sockets, IPv4, TCP/UDP, netlink)
-├── gfx/                 # DRM-style graphics interface
-├── tty/                 # TTY subsystem
-├── ns/                  # Namespaces
-├── dt/                  # Device tree parsing
-├── *.rs                 # Core: entry, cpu/smp, irq, printk/kmsg, console, uaccess, ...
-├── user/                # Userspace test binaries (separate workspace)
-│   ├── boot_tester/     # Boot tests: main.rs (run_all_tests), harness.rs, helpers.rs,
-│   │                    #   boot_tester2.rs; one dir per subsystem (fs/, mm/, net/, ...)
-│   ├── syscall/         # Syscall wrappers (x86_64.rs, aarch64.rs)
-│   └── rootfs/          # /etc files for the initramfs
-├── tools/               # gate, disk image, busybox, Linux reference scripts
+All three Cargo areas (`kernel/`, `modules/`, `user/`) are pure source trees
+with flat crate roots (no `src/` directories) and isolated build directories
+under repo-root `target/`:
+
+```text
+hk/
+├── kernel/              # Core resident kernel image (hk-kernel, no_std)
+│   ├── Cargo.toml       # Standalone manifest (.cargo/config.toml -> ../target)
+│   ├── main.rs          # Entry point and kernel init
+│   ├── build.rs         # Assembles arch/*/*.S and links kernel.ld
+│   ├── arch/            # x86_64/ and aarch64/ boot, traps, paging, syscalls
+│   ├── module/          # .ko ELF loader and versioned driver C-ABI exports
+│   └── base/ block/ bpf/ cgroup/ dt/ fs/ gfx/ hw/ io/ ipc/ keys/ mm/
+│       net/ ns/ seccomp/ signal/ sync/ task/ time/ tty/ util/ *.rs
+├── modules/             # Unconditional loadable .ko workspace
+│   ├── Cargo.toml       # .cargo/config.toml -> ../target/modules-build
+│   ├── hk_mod/          # no_std driver/fs SDK against kernel C-ABI
+│   ├── drivers/         # scsi/ (scsi_mod, sd_mod, sg) and usb/ (usbcore,
+│   │                    #   xhci_hcd, usb_storage, ftdi_sio)
+│   ├── fs/              # vfat, jbd2, ext4
+│   └── test/            # hk_modtest, hk_modtest_dep
+├── user/                # Userspace test binaries (.cargo -> ../target/user)
+│   ├── boot_tester/     # Differential boot test suite (hk and Linux)
+│   ├── syscall/         # Per-arch raw syscall wrappers
+│   └── rootfs/          # /etc files staged into initramfs
 ├── boot/                # GRUB configuration (x86-64; machines/ per MACHINE=)
-├── doc/                 # Documentation
-└── target/              # Build output
+├── tools/               # Gate, module packaging, disk, Debian, Linux scripts
+├── doc/                 # Architecture, locking, unsafe, syscall, roadmap docs
+└── target/              # Unified build output (kernel, modules, user, QEMU)
 ```
-
-**Note**: Source files are placed directly in crate roots (no `src/` directories).
 
 ## Debugging with GDB
 
@@ -340,39 +330,28 @@ hk/                      # The kernel crate (no_std, no_main) is the repo root
    (gdb) continue
    ```
 
-## Build Artifacts
+## Build artifacts
 
-After a full build:
+After a full build, all generated files live under `target/`:
 
-```
-# x86-64
-target/x86_64-unknown-none/release/kernel    # Kernel binary (ELF)
-target/hk-x86_64.iso                         # Bootable ISO image
-target/disk.img                              # virtio-blk test disk (both arches)
-target/vfat.img                              # FAT32 USB mass-storage image (both arches)
-user/initramfs-x86_64.cpio                   # Userspace CPIO archive
-
-# aarch64
-target/aarch64-unknown-none-softfloat/release/kernel   # Kernel binary (ELF)
-user/initramfs-aarch64.cpio                  # Userspace CPIO archive
-
-# Userspace binaries
-user/target/x86_64-unknown-linux-gnu/release/boot_tester
-user/target/aarch64-unknown-linux-gnu/release/boot_tester
-user/target-host/<arch>-unknown-linux-gnu/release/boot_tester  # check-linux* build
+```text
+target/
+├── x86_64-unknown-none/release/kernel              # x86-64 kernel ELF
+├── aarch64-unknown-none-softfloat/release/kernel   # aarch64 kernel ELF
+├── hk-x86_64.iso                                   # Bootable x86-64 ISO
+├── disk.img                                        # virtio-blk test disk
+├── vfat.img                                        # FAT32 USB test image
+├── modules/<arch>/modules.cpio                     # Packaged .ko + depmod
+├── modules-build/                                  # modules/ Cargo artifacts
+├── user/initramfs-<arch>.cpio                      # Base userspace initramfs
+├── user/<triple>/release/boot_tester               # hk userspace binaries
+└── user-host/<triple>/release/boot_tester          # check-linux* binaries
 ```
 
 ## Cleaning
 
 ```bash
-make clean      # Clean all build artifacts
-```
-
-Or separately:
-
-```bash
-cargo clean             # Clean kernel build
-cd user && make clean   # Clean userspace build
+make clean      # Remove repo-root target/ (all kernel, module, and user outputs)
 ```
 
 ## Troubleshooting
@@ -422,7 +401,7 @@ Or enable GDB for step-by-step debugging:
 
 ## Debian differential workload
 
-`nice make gate` runs `check-debian` and `check-debian-arm` through L5 on
+`nice make gate` runs `check-debian` and `check-debian-arm` through L7 on
 every commit. Install qemu-user-binfmt for foreign-architecture rootfs
 builds. The rootfs builder clears `QEMU_CPU` so QEMU system CPU options
 do not affect user emulation. The builder needs unprivileged user namespaces and subordinate

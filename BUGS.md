@@ -1,4 +1,7 @@
-# Known Bugs
+# Known bugs
+
+Unqualified kernel source paths below (e.g., `mm/frame_alloc.rs`, `hw/dma.rs`)
+are relative to `kernel/`; loadable module paths start with `modules/`.
 
 ## Seen on both hk and the Linux reference
 

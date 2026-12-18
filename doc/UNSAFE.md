@@ -4,9 +4,9 @@ A kernel needs `unsafe`, but most of it can live in a few small, well-checked
 wrappers. Everything else should then be safe Rust. This policy follows the
 Rust-for-Linux safety standard (`Documentation/rust/coding-guidelines.rst`),
 Asterinas's rule of confining `unsafe` to a small core, and the safe-mmio
-model of device memory. The rules apply to the kernel crate (the repo root's .rs tree) and
-`tools/`; `user/`
-is a temporary exception (see the end).
+model of device memory. The rules apply to the core kernel (`kernel/`),
+loadable modules (`modules/`), and `tools/`; `user/` is a temporary exception
+(see the end).
 
 `make unsafe-stats` prints the `unsafe` count and `// SAFETY:` coverage per
 directory.

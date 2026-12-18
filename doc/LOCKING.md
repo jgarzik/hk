@@ -1,7 +1,9 @@
-# hk Kernel Locking Documentation
+# hk kernel locking
 
-This document describes the locking primitives, lock ordering rules, and per-subsystem
-locking strategies used in the hk kernel.
+This document describes the locking primitives, lock ordering rules, and
+per-subsystem locking strategies in hk. Unqualified subsystem paths (e.g.,
+`mm/slab.rs`, `base/driver.rs`) are relative to `kernel/`; loadable module
+paths are prefixed with `modules/`.
 
 ---
 
@@ -5765,7 +5767,7 @@ Linux drivers/usb/core; `host/xhci_hcd/{xhci,xhci_ring}.rs`: Linux
 drivers/usb/host/xhci.c, xhci-ring.c; `storage/lib.rs`: Linux
 drivers/usb/storage; `serial/ftdi_sio/lib.rs`: Linux
 drivers/usb/serial/ftdi_sio.c) — built unconditionally as loadable `.ko`
-modules against `module/drv_abi.rs` and `modules/hk_mod/`.
+modules against `kernel/module/drv_abi.rs` and `modules/hk_mod/`.
 
 Linux model: a driver submits an URB (`usb_submit_urb`), the host
 controller queues its TD on the endpoint ring under its IRQ-safe lock,
