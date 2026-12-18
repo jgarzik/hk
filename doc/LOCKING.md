@@ -5656,6 +5656,9 @@ change in between; the pid lookup (under RCU) comes before TASKLIST.
 | `VT_EVENT_LOCK` (`tty/vt/switch.rs`) | `IrqSpinlock<VtEventRing>` | Thread / under `CONSOLE_SEM` (`vt_event_post`, `vt_event_wait`, `vt_waitactive`) | Leaf; `VT_EVENT_WQ.wake_all()` called after unlock |
 | `CONSOLE_WORK` (`tty/vt/switch.rs`) | `Work` on `SYSTEM_WQ` | Queued IRQ-safe via `set_console()` (`WANT_CONSOLE` atomic); runs in kworker thread | Acquires `CONSOLE_SEM` -> `change_console_locked` |
 | `VT_TTYS` (`tty/vt/mod.rs`) | `spin::Mutex<[Option<Arc<Tty>>; 63]>` | Thread only (lazy allocation on first open / `con_init`) | Leaf (`Tty::alloc_dyn` runs unlocked before insertion); lock-free `VT_TTY_PTRS` read in IRQ |
+| `KBD` (`tty/vt/keyboard.rs`) | `IrqSpinlock<KbdState>` | Any context (`KbdHandler::event` under `InputDev.event_lock`, `KD*` ioctls, VT switch under `CONSOLE_SEM`) | Leaf; below `InputDev.event_lock` and `CONSOLE_SEM`; zero heap allocation under `KBD` (pre-allocated keymap/func buffers swapped in and old slots dropped after unlock); lock-free `KBD_MODEFLAGS` atomics updated by `parse.rs` under `Vc.draw` |
+| `KBD_HANDLES` (`tty/vt/keyboard.rs`) | sleeping `sync::Mutex<Vec<Arc<InputHandle>>>` | Thread only (`KbdHandler::connect`/`disconnect`, `KBD_LED_WORK`, `KDGETKEYCODE`/`KDSETKEYCODE`/`KDKBDREP`) | Below `INPUT_MUTEX`; clones handle list before calling `input_inject_event` (`InputDev.event_lock`) |
+| `KBD_LED_WORK` / `SPAWN_CON_WORK` (`tty/vt/keyboard.rs`), `CAD_WORK` (`power.rs`) | `Work` on `SYSTEM_WQ` | Queued IRQ-safe from `KbdHandler::event`; runs in kworker thread | `KBD_LED_WORK`: `KBD` (drop) -> `KBD_HANDLES` (clone/drop) -> `input_inject_event`; `CAD_WORK`: `SYSTEM_TRANSITION` (restart) or `CAD_PID` (clone/drop) -> `kill_pid_info_type` |
 
 #### Lock Ordering
 

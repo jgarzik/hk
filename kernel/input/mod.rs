@@ -620,6 +620,9 @@ pub fn input_inject_event(handle: &InputHandle, type_: u16, code: u16, value: i3
                 return;
             }
             let on = value != 0;
+            if st.led.test(code_u) == on {
+                return;
+            }
             st.led.change(code_u, on);
             let _ = dev.ops.event(dev, type_, code, i32::from(on));
             pass_event_locked(&st, type_, code, i32::from(on));
@@ -633,7 +636,7 @@ pub fn input_inject_event(handle: &InputHandle, type_: u16, code: u16, value: i3
             pass_event_locked(&st, type_, code, value);
         }
         EV_REP => {
-            if code_u <= 1 && value >= 0 {
+            if code_u <= 1 && value >= 0 && st.rep[code_u] != value as u32 {
                 st.rep[code_u] = value as u32;
                 let _ = dev.ops.event(dev, type_, code, value);
                 pass_event_locked(&st, type_, code, value);

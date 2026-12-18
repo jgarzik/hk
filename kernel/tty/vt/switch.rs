@@ -2,7 +2,7 @@
 //! blanking, `VT_DISALLOCATE`, and `VT_RESIZE` (Linux `drivers/tty/vt/vt_ioctl.c`).
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 
 use crate::signal::{PidType, SendInfo, Signal, kill_pid_info_type};
 use crate::sync::IrqSpinlock;
@@ -234,6 +234,10 @@ pub fn do_unblank_screen_locked(_g: &VtGlobal) {
 
 /// Pending switch target (`-1` = none, `0..63` = VC index).
 static WANT_CONSOLE: AtomicIsize = AtomicIsize::new(-1);
+/// Previous foreground console index (lock-free mirror for `fn_lastcons`).
+static LAST_CONSOLE: AtomicUsize = AtomicUsize::new(0);
+/// Pending unblank request from keyboard input (Linux `do_poke_blanked_console`).
+static POKE_BLANKED: AtomicBool = AtomicBool::new(false);
 /// Deferred switch work item queued on `SYSTEM_WQ`.
 static CONSOLE_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
 
@@ -242,6 +246,34 @@ pub fn init() {
     CONSOLE_WORK.call_once(|| {
         crate::util::kalloc::arc_nofail(IrqSpinlock::new(Work::new(console_callback)))
     });
+}
+
+/// Return the previous foreground VC index (IRQ-safe).
+#[inline]
+pub fn last_console() -> usize {
+    LAST_CONSOLE.load(Ordering::Acquire)
+}
+
+/// Return the pending switch target if any, else the current foreground VC index (IRQ-safe).
+#[inline]
+pub fn want_console_or_fg() -> usize {
+    let w = WANT_CONSOLE.load(Ordering::Acquire);
+    if w >= 0 && (w as usize) < MAX_NR_CONSOLES {
+        w as usize
+    } else {
+        FG_CONSOLE.load(Ordering::Acquire).min(MAX_NR_CONSOLES - 1)
+    }
+}
+
+/// Schedule unblanking if the console is currently blanked (IRQ-safe).
+pub fn poke_blanked_console() {
+    if !CONSOLE_BLANKED.load(Ordering::Acquire) {
+        return;
+    }
+    POKE_BLANKED.store(true, Ordering::Release);
+    if let Some(w) = CONSOLE_WORK.get() {
+        SYSTEM_WQ.queue_work(Arc::clone(w));
+    }
 }
 
 /// Request a foreground switch to 0-based VC `vc_idx` (IRQ-safe, Linux `set_console`).
@@ -259,16 +291,21 @@ pub fn set_console(vc_idx: usize) {
 fn console_callback() {
     loop {
         let want = WANT_CONSOLE.swap(-1, Ordering::AcqRel);
-        if want < 0 {
+        let poke = POKE_BLANKED.swap(false, Ordering::AcqRel);
+        if want < 0 && !poke {
             break;
         }
-        let target = want as usize;
-        if target >= MAX_NR_CONSOLES {
-            continue;
-        }
         let mut g = CONSOLE_SEM.lock();
-        g.want_console = None;
-        change_console_locked(target, &mut g);
+        if want >= 0 {
+            let target = want as usize;
+            if target < MAX_NR_CONSOLES {
+                g.want_console = None;
+                change_console_locked(target, &mut g);
+            }
+        }
+        if poke && CONSOLE_BLANKED.load(Ordering::Acquire) {
+            do_unblank_screen_locked(&g);
+        }
     }
 }
 
@@ -298,6 +335,7 @@ pub fn reset_vc_locked(vc: &Vc) {
     ctl.vt_pid = None;
     ctl.vt_newvt = None;
     vc.kd_mode.store(KD_TEXT, Ordering::Release);
+    super::keyboard::vt_reset_unicode(vc.num);
     let mut st = vc.draw.lock();
     st.kd_graphics = false;
     st.palette = DEFAULT_PALETTE;
@@ -379,6 +417,7 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
     }
 
     g.last_console = old_idx;
+    LAST_CONSOLE.store(old_idx, Ordering::Release);
     FG_CONSOLE.store(new_vc_idx, Ordering::Release);
 
     // Activate renderer for incoming VC.
@@ -421,6 +460,7 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
         }
     }
 
+    super::keyboard::vt_set_leds_compute_shiftstate();
     vt_event_post(VT_EVENT_SWITCH, old_idx, new_vc_idx);
     tty0_active_changed();
 }

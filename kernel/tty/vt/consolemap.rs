@@ -1,6 +1,18 @@
 //! Console character maps: CP437 Unicode table and VT100 DEC Special Graphics
 //! (`consolemap.rs`, Linux `drivers/tty/vt/consolemap.c`).
 
+/// Default Latin-1 8-bit byte to Unicode conversion (Linux `conv_8bit_to_uni`).
+#[inline]
+pub const fn conv_8bit_to_uni(c: u8) -> u32 {
+    c as u32
+}
+
+/// Default Unicode to 8-bit Latin-1 conversion (Linux `conv_uni_to_8bit`).
+#[inline]
+pub const fn conv_uni_to_8bit(uni: u32) -> Option<u8> {
+    if uni < 0x100 { Some(uni as u8) } else { None }
+}
+
 /// Translation map selector for G0/G1 character sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharsetMap {

@@ -360,8 +360,15 @@ fn do_escape_state(vc: &mut VcState, b: u8, sw: Option<&dyn Consw>, resp: &mut R
                 }
                 b'7' => vc.save_cur(),
                 b'8' => vc.restore_cur(sw),
-                b'c' => vc.reset_terminal(sw),
-                b'>' | b'=' => {} // DECPNM / DECPAM (keyboard keypad mode in P6)
+                b'c' => {
+                    vc.reset_terminal(sw);
+                    super::keyboard::clr_kbd_mode_bit(vc.vc_num, super::keyboard::VC_APPLIC);
+                    super::keyboard::clr_kbd_mode_bit(vc.vc_num, super::keyboard::VC_CKMODE);
+                    super::keyboard::clr_kbd_mode_bit(vc.vc_num, super::keyboard::VC_CRLF);
+                    super::keyboard::set_kbd_mode_bit(vc.vc_num, super::keyboard::VC_REPEAT);
+                }
+                b'>' => super::keyboard::clr_kbd_mode_bit(vc.vc_num, super::keyboard::VC_APPLIC),
+                b'=' => super::keyboard::set_kbd_mode_bit(vc.vc_num, super::keyboard::VC_APPLIC),
                 _ => {}
             }
         }
@@ -679,7 +686,14 @@ fn set_mode(vc: &mut VcState, priv_mode: bool, on: bool, sw: Option<&dyn Consw>)
         let p = vc.par[i];
         if priv_mode {
             match p {
-                1 => vc.decckm = on, // DECCKM (cursor keys mode, used by P6)
+                1 => {
+                    vc.decckm = on;
+                    if on {
+                        super::keyboard::set_kbd_mode_bit(vc.vc_num, super::keyboard::VC_CKMODE);
+                    } else {
+                        super::keyboard::clr_kbd_mode_bit(vc.vc_num, super::keyboard::VC_CKMODE);
+                    }
+                }
                 5 => {
                     // DECSCNM (reverse screen)
                     if vc.decscnm != on {
@@ -705,7 +719,14 @@ fn set_mode(vc: &mut VcState, priv_mode: bool, on: bool, sw: Option<&dyn Consw>)
         } else {
             match p {
                 4 => vc.decim = on, // DECIM (insert mode)
-                20 => vc.lnm = on,  // LNM (newline mode)
+                20 => {
+                    vc.lnm = on;
+                    if on {
+                        super::keyboard::set_kbd_mode_bit(vc.vc_num, super::keyboard::VC_CRLF);
+                    } else {
+                        super::keyboard::clr_kbd_mode_bit(vc.vc_num, super::keyboard::VC_CRLF);
+                    }
+                }
                 _ => {}
             }
         }

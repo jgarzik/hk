@@ -10,6 +10,8 @@ pub mod consolemap;
 pub mod consw;
 pub mod dummycon;
 pub mod ioctl;
+pub mod keyboard;
+pub mod keymap;
 pub mod parse;
 pub mod switch;
 pub mod vc;

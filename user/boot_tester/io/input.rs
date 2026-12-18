@@ -3,14 +3,17 @@
 //! Runs identically on both hk and reference Linux (x86-64 and arm64).
 
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
-    O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, PollFd, Timespec, sys_close, sys_ioctl,
-    sys_nanosleep, sys_open, sys_poll, sys_read, sys_write,
+    O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK,
+    Timespec, sys_close, sys_ioctl, sys_nanosleep, sys_open, sys_poll, sys_read, sys_reboot_ret,
+    sys_rt_sigaction, sys_rt_sigprocmask, sys_write,
 };
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{print, println};
+use crate::signal::signals::restorer_addr;
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
@@ -543,4 +546,680 @@ pub fn run_tests() {
         }
         Err(e) => report_r(b"INPUT", Err(e)),
     }
+    match test_kbd() {
+        Ok(None) => report_r(b"KBD", Ok(())),
+        Ok(Some(reason)) => {
+            print(b"KBD:SKIP ");
+            println(reason);
+        }
+        Err(e) => report_r(b"KBD", Err(e)),
+    }
+}
+
+// =============================================================================
+// P6 VT Keyboard Handler & Keymap Differential Test (`KBD`)
+// =============================================================================
+
+const O_NOCTTY: u32 = 0o400;
+const TCGETS: u64 = 0x5401;
+const TCSETS: u64 = 0x5402;
+const TCFLSH: u64 = 0x540B;
+const TCIFLUSH: u64 = 0;
+const KDGETLED: u64 = 0x4B31;
+const KDSETLED: u64 = 0x4B32;
+const KDGKBMODE: u64 = 0x4B44;
+const KDSKBMODE: u64 = 0x4B45;
+const KDGKBENT: u64 = 0x4B46;
+const KDSKBENT: u64 = 0x4B47;
+const KDGKBSENT: u64 = 0x4B48;
+const KDSKBSENT: u64 = 0x4B49;
+const KDKBDREP: u64 = 0x4B52;
+const KDGKBMETA: u64 = 0x4B62;
+const KDSKBMETA: u64 = 0x4B63;
+const KDGKBLED: u64 = 0x4B64;
+const KDGKBDIACRUC: u64 = 0x4BFA;
+const VT_GETSTATE: u64 = 0x5603;
+const VT_ACTIVATE: u64 = 0x5606;
+const VT_WAITACTIVE: u64 = 0x5607;
+
+const K_RAW: u64 = 0;
+const K_MEDIUMRAW: u64 = 2;
+const K_UNICODE: u64 = 3;
+const K_OFF: u64 = 4;
+const K_METABIT: u64 = 3;
+const K_ESCPREFIX: u64 = 4;
+
+const KEY_ENTER: u16 = 28;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_LEFTSHIFT: u16 = 42;
+const KEY_X: u16 = 45;
+const KEY_C: u16 = 46;
+const KEY_LEFTALT: u16 = 56;
+const KEY_CAPSLOCK: u16 = 58;
+const KEY_F1: u16 = 59;
+const KEY_F2: u16 = 60;
+const KEY_UP: u16 = 103;
+const KEY_LEFT: u16 = 105;
+const KEY_DELETE: u16 = 111;
+
+const LED_NUML: u16 = 0;
+const LED_SCROLLL: u16 = 2;
+
+const SIGINT: u32 = 2;
+const LINUX_REBOOT_MAGIC1: u64 = 0xfee1dead;
+const LINUX_REBOOT_MAGIC2: u64 = 0x28121969;
+const LINUX_REBOOT_CMD_CAD_ON: u64 = 0x89abcdef;
+const LINUX_REBOOT_CMD_CAD_OFF: u64 = 0x0000_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Termios {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; 19],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KbEntry {
+    kb_table: u8,
+    kb_index: u8,
+    kb_value: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KbSEntry {
+    kb_func: u8,
+    kb_string: [u8; 512],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KbDiacrUc {
+    diacr: u32,
+    base: u32,
+    result: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KbDiacrsUc {
+    kb_cnt: u32,
+    kbdiacruc: [KbDiacrUc; 256],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KbdRepeat {
+    delay: i32,
+    period: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigAction {
+    handler: u64,
+    flags: u64,
+    restorer: u64,
+    mask: u64,
+}
+
+static CAD_SIGINT_HITS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn on_cad_sigint(_: i32) {
+    CAD_SIGINT_HITS.store(
+        CAD_SIGINT_HITS.load(Ordering::Relaxed) + 1,
+        Ordering::Relaxed,
+    );
+}
+
+fn press_key(ufd: i64, code: u16) -> R {
+    emit(ufd, EV_KEY, code, 1)?;
+    emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+    emit(ufd, EV_KEY, code, 0)?;
+    emit(ufd, EV_SYN, SYN_REPORT, 0)
+}
+
+fn read_tty_exact(tfd: i64, tag: &'static [u8], expected: &[u8]) -> R {
+    let mut got = [0u8; 32];
+    let mut total = 0usize;
+    let mut pfd = PollFd {
+        fd: tfd as i32,
+        events: POLLIN,
+        revents: 0,
+    };
+    for _ in 0..25 {
+        if total >= expected.len() {
+            break;
+        }
+        pfd.revents = 0;
+        let pr = sys_poll(&mut pfd, 1, 20);
+        if pr > 0 && (pfd.revents & POLLIN) != 0 {
+            let n = sys_read(
+                tfd as u64,
+                got[total..].as_mut_ptr(),
+                (expected.len() - total) as u64,
+            );
+            if n > 0 {
+                total += n as usize;
+            }
+        }
+    }
+    let detail = if total > 0 {
+        ((total as i64) << 8) | i64::from(got[0])
+    } else {
+        0
+    };
+    check(
+        tag,
+        total == expected.len() && &got[..total] == expected,
+        detail,
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VtStat {
+    v_active: u16,
+    v_signal: u16,
+    v_state: u16,
+}
+
+fn wait_vt_active(tfd: i64, tag: &'static [u8], expected: u16) -> R {
+    let mut st = VtStat::default();
+    let ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 10_000_000,
+    };
+    for _ in 0..50 {
+        if sys_ioctl(tfd as i32, VT_GETSTATE, (&raw mut st) as u64) == 0 && st.v_active == expected
+        {
+            return Ok(());
+        }
+        let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+    }
+    Err((tag, i64::from(st.v_active)))
+}
+
+fn drain_tty(tfd: i64) {
+    let mut tmp = [0u8; 64];
+    for _ in 0..8 {
+        if sys_read(tfd as u64, tmp.as_mut_ptr(), tmp.len() as u64) <= 0 {
+            break;
+        }
+    }
+}
+
+fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
+    let ufd = sys_open(b"/dev/uinput\0".as_ptr(), O_RDWR | O_NONBLOCK, 0);
+    if ufd == ENOENT {
+        return Ok(Some(b"no /dev/uinput"));
+    }
+    check(b"kbd_open_uinput", ufd >= 0, ufd)?;
+
+    let tfd = sys_open(b"/dev/tty1\0".as_ptr(), O_RDWR | O_NONBLOCK | O_NOCTTY, 0);
+    if tfd == ENOENT {
+        let _ = sys_close(ufd as u64);
+        return Ok(Some(b"no /dev/tty1"));
+    }
+    check(b"kbd_open_tty1", tfd >= 0, tfd)?;
+
+    // Allocate tty2 so Alt+F2 has an allocated target VC (matching Linux set_console).
+    let tfd2 = sys_open(b"/dev/tty2\0".as_ptr(), O_RDWR | O_NONBLOCK | O_NOCTTY, 0);
+    if tfd2 < 0 {
+        let _ = sys_close(tfd as u64);
+        let _ = sys_close(ufd as u64);
+        return Err((b"kbd_open_tty2", tfd2));
+    }
+
+    // Save termios and put tty1 in raw mode (no ICANON/ECHO/ISIG/ICRNL).
+    let mut orig_tio = Termios {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0,
+        c_lflag: 0,
+        c_line: 0,
+        c_cc: [0; 19],
+    };
+    let r = sys_ioctl(tfd as i32, TCGETS, (&raw mut orig_tio) as u64);
+    if r < 0 {
+        let _ = sys_close(tfd2 as u64);
+        let _ = sys_close(tfd as u64);
+        let _ = sys_close(ufd as u64);
+        return Err((b"kbd_tcgets", r));
+    }
+
+    let res = (|| -> R {
+        let mut raw_tio = orig_tio;
+        raw_tio.c_iflag &= !(0o000_0400 | 0o000_0200 | 0o000_0100 | 0o000_2000 | 0o000_0040);
+        raw_tio.c_lflag &= !(0o000_0001 | 0o000_0002 | 0o000_0010 | 0o010_0000);
+        raw_tio.c_cc[6] = 1; // VMIN
+        raw_tio.c_cc[5] = 0; // VTIME
+        check(
+            b"kbd_tcsets",
+            sys_ioctl(tfd as i32, TCSETS, (&raw const raw_tio) as u64) == 0,
+            0,
+        )?;
+        check(b"kbd_act1", sys_ioctl(tfd as i32, VT_ACTIVATE, 1) == 0, 0)?;
+        check(
+            b"kbd_wait1",
+            sys_ioctl(tfd as i32, VT_WAITACTIVE, 1) == 0,
+            0,
+        )?;
+        // Allow any pre-open flip-buffer bytes (e.g. from test_input_core on Linux)
+        // to flush into n_tty, then discard them so test_kbd starts with a clean tty1.
+        let settle = Timespec {
+            tv_sec: 0,
+            tv_nsec: 30_000_000,
+        };
+        let _ = sys_nanosleep(&raw const settle, core::ptr::null_mut());
+        let _ = sys_ioctl(tfd as i32, TCFLSH, TCIFLUSH);
+        drain_tty(tfd);
+
+        // Register virtual keyboard via uinput
+        for ev in [EV_KEY, EV_LED, EV_REP] {
+            check(
+                b"kbd_evbit",
+                sys_ioctl(ufd as i32, UI_SET_EVBIT, u64::from(ev)) == 0,
+                i64::from(ev),
+            )?;
+        }
+        for key in [
+            KEY_A,
+            KEY_C,
+            KEY_X,
+            KEY_ENTER,
+            KEY_LEFTCTRL,
+            KEY_LEFTSHIFT,
+            KEY_LEFTALT,
+            KEY_CAPSLOCK,
+            KEY_F1,
+            KEY_F2,
+            KEY_UP,
+            KEY_LEFT,
+            KEY_DELETE,
+        ] {
+            check(
+                b"kbd_keybit",
+                sys_ioctl(ufd as i32, UI_SET_KEYBIT, u64::from(key)) == 0,
+                i64::from(key),
+            )?;
+        }
+        for led in [LED_SCROLLL, LED_NUML, LED_CAPSL] {
+            check(
+                b"kbd_ledbit",
+                sys_ioctl(ufd as i32, UI_SET_LEDBIT, u64::from(led)) == 0,
+                i64::from(led),
+            )?;
+        }
+
+        let mut setup = UinputSetup {
+            id: InputId {
+                bustype: BUS_VIRTUAL,
+                vendor: 0x1234,
+                product: 0x9999,
+                version: 1,
+            },
+            name: [0; 80],
+            ff_effects_max: 0,
+        };
+        let nm = b"hk-virtual-kbd";
+        setup.name[..nm.len()].copy_from_slice(nm);
+        check(
+            b"kbd_ui_setup",
+            sys_ioctl(ufd as i32, UI_DEV_SETUP, (&raw const setup) as u64) == 0,
+            0,
+        )?;
+        check(
+            b"kbd_ui_create",
+            sys_ioctl(ufd as i32, UI_DEV_CREATE, 0) == 0,
+            0,
+        )?;
+
+        // 1. Plain key + Shift + CapsLock + LED feedback
+        press_key(ufd, KEY_A)?;
+        read_tty_exact(tfd, b"kbd_a", b"a")?;
+
+        emit(ufd, EV_KEY, KEY_LEFTSHIFT, 1)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        press_key(ufd, KEY_A)?;
+        emit(ufd, EV_KEY, KEY_LEFTSHIFT, 0)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        read_tty_exact(tfd, b"kbd_shift_a", b"A")?;
+
+        press_key(ufd, KEY_CAPSLOCK)?;
+        let mut kbled: u8 = 0;
+        check(
+            b"kbd_gkbled",
+            sys_ioctl(tfd as i32, KDGKBLED, (&raw mut kbled) as u64) == 0 && (kbled & 4) != 0,
+            i64::from(kbled),
+        )?;
+        let mut led: u8 = 0;
+        for _ in 0..10 {
+            if sys_ioctl(tfd as i32, KDGETLED, (&raw mut led) as u64) == 0 && (led & 4) != 0 {
+                break;
+            }
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+        }
+        check(b"kbd_getled", (led & 4) != 0, i64::from(led))?;
+
+        // KDSETLED override to LED_NUM (2), then restore LED_SHOW_FLAGS (0xff)
+        check(b"kbd_setled", sys_ioctl(tfd as i32, KDSETLED, 2) == 0, 0)?;
+        for _ in 0..10 {
+            if sys_ioctl(tfd as i32, KDGETLED, (&raw mut led) as u64) == 0 && led == 2 {
+                break;
+            }
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+        }
+        check(b"kbd_getled_ovr", led == 2, i64::from(led))?;
+        check(
+            b"kbd_setled_rst",
+            sys_ioctl(tfd as i32, KDSETLED, 0xff) == 0,
+            0,
+        )?;
+        for _ in 0..10 {
+            if sys_ioctl(tfd as i32, KDGETLED, (&raw mut led) as u64) == 0 && (led & 4) != 0 {
+                break;
+            }
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+        }
+        check(b"kbd_getled_rst", (led & 4) != 0, i64::from(led))?;
+
+        press_key(ufd, KEY_A)?;
+        read_tty_exact(tfd, b"kbd_caps_a", b"A")?;
+        press_key(ufd, KEY_CAPSLOCK)?;
+        check(
+            b"kbd_gkbled_off",
+            sys_ioctl(tfd as i32, KDGKBLED, (&raw mut kbled) as u64) == 0 && (kbled & 4) == 0,
+            i64::from(kbled),
+        )?;
+        press_key(ufd, KEY_A)?;
+        read_tty_exact(tfd, b"kbd_caps_off_a", b"a")?;
+
+        // 2. Ctrl+C, Alt+X (K_ESCPREFIX & K_METABIT), F1, Up, Enter
+        emit(ufd, EV_KEY, KEY_LEFTCTRL, 1)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        press_key(ufd, KEY_C)?;
+        emit(ufd, EV_KEY, KEY_LEFTCTRL, 0)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        read_tty_exact(tfd, b"kbd_ctrl_c", &[0x03])?;
+
+        let mut meta: i32 = 0;
+        check(
+            b"kbd_gkbmeta",
+            sys_ioctl(tfd as i32, KDGKBMETA, (&raw mut meta) as u64) == 0
+                && meta == K_ESCPREFIX as i32,
+            i64::from(meta),
+        )?;
+        emit(ufd, EV_KEY, KEY_LEFTALT, 1)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        press_key(ufd, KEY_X)?;
+        emit(ufd, EV_KEY, KEY_LEFTALT, 0)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        read_tty_exact(tfd, b"kbd_alt_x_esc", b"\x1bx")?;
+
+        check(
+            b"kbd_skbmeta_bit",
+            sys_ioctl(tfd as i32, KDSKBMETA, K_METABIT) == 0,
+            0,
+        )?;
+        emit(ufd, EV_KEY, KEY_LEFTALT, 1)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        press_key(ufd, KEY_X)?;
+        emit(ufd, EV_KEY, KEY_LEFTALT, 0)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        read_tty_exact(tfd, b"kbd_alt_x_meta", &[b'x' | 0x80])?;
+        check(
+            b"kbd_skbmeta_restore",
+            sys_ioctl(tfd as i32, KDSKBMETA, K_ESCPREFIX) == 0,
+            0,
+        )?;
+
+        press_key(ufd, KEY_F1)?;
+        read_tty_exact(tfd, b"kbd_f1", b"\x1b[[A")?;
+        press_key(ufd, KEY_UP)?;
+        read_tty_exact(tfd, b"kbd_up", b"\x1b[A")?;
+        press_key(ufd, KEY_ENTER)?;
+        read_tty_exact(tfd, b"kbd_enter", b"\r")?;
+
+        // 3. Keymap (KDGKBENT/KDSKBENT), diacritics (KDGKBDIACRUC), func strings (KDGKBSENT/KDSKBSENT), KDKBDREP
+        let mut kbe = KbEntry {
+            kb_table: 0,
+            kb_index: KEY_A as u8,
+            kb_value: 0,
+        };
+        check(
+            b"kbd_gkbent",
+            sys_ioctl(tfd as i32, KDGKBENT, (&raw mut kbe) as u64) == 0 && kbe.kb_value == 0x0b61,
+            i64::from(kbe.kb_value),
+        )?;
+
+        let mut diacrs = KbDiacrsUc {
+            kb_cnt: 0,
+            kbdiacruc: [KbDiacrUc::default(); 256],
+        };
+        check(
+            b"kbd_gkbdiacruc",
+            sys_ioctl(tfd as i32, KDGKBDIACRUC, (&raw mut diacrs) as u64) == 0
+                && diacrs.kb_cnt == 68,
+            i64::from(diacrs.kb_cnt),
+        )?;
+
+        // Map KEY_X to K_DGRAVE (0x0400), compose ` + a -> UTF-8 'à' (0xc3 0xa0), restore
+        let mut orig_x = KbEntry {
+            kb_table: 0,
+            kb_index: KEY_X as u8,
+            kb_value: 0,
+        };
+        check(
+            b"kbd_gkbent_x",
+            sys_ioctl(tfd as i32, KDGKBENT, (&raw mut orig_x) as u64) == 0,
+            0,
+        )?;
+        let set_dgrave = KbEntry {
+            kb_table: 0,
+            kb_index: KEY_X as u8,
+            kb_value: 0x0400, // K_DGRAVE
+        };
+        check(
+            b"kbd_skbent_dgrave",
+            sys_ioctl(tfd as i32, KDSKBENT, (&raw const set_dgrave) as u64) == 0,
+            0,
+        )?;
+        press_key(ufd, KEY_X)?;
+        press_key(ufd, KEY_A)?;
+        let diacr_res = read_tty_exact(tfd, b"kbd_diacr_a", &[0xc3, 0xa0]);
+        let _ = sys_ioctl(tfd as i32, KDSKBENT, (&raw const orig_x) as u64);
+        diacr_res?;
+
+        // Function string roundtrip
+        let mut orig_f1 = KbSEntry {
+            kb_func: 0,
+            kb_string: [0; 512],
+        };
+        check(
+            b"kbd_gkbsent",
+            sys_ioctl(tfd as i32, KDGKBSENT, (&raw mut orig_f1) as u64) == 0
+                && &orig_f1.kb_string[..5] == b"\x1b[[A\0",
+            0,
+        )?;
+        let mut custom_f1 = KbSEntry {
+            kb_func: 0,
+            kb_string: [0; 512],
+        };
+        custom_f1.kb_string[..5].copy_from_slice(b"TEST\0");
+        check(
+            b"kbd_skbsent",
+            sys_ioctl(tfd as i32, KDSKBSENT, (&raw const custom_f1) as u64) == 0,
+            0,
+        )?;
+        press_key(ufd, KEY_F1)?;
+        let fn_res = read_tty_exact(tfd, b"kbd_f1_custom", b"TEST");
+        let _ = sys_ioctl(tfd as i32, KDSKBSENT, (&raw const orig_f1) as u64);
+        fn_res?;
+
+        // KDKBDREP read current repeat settings
+        let mut rep = KbdRepeat {
+            delay: 0,
+            period: 0,
+        };
+        check(
+            b"kbd_rep_get",
+            sys_ioctl(tfd as i32, KDKBDREP, (&raw mut rep) as u64) == 0
+                && rep.delay > 0
+                && rep.period > 0,
+            i64::from(rep.delay),
+        )?;
+
+        // 4. Modes: K_MEDIUMRAW, K_RAW, K_OFF, restore K_UNICODE
+        check(
+            b"kbd_mode_medraw",
+            sys_ioctl(tfd as i32, KDSKBMODE, K_MEDIUMRAW) == 0,
+            0,
+        )?;
+        press_key(ufd, KEY_A)?;
+        read_tty_exact(tfd, b"kbd_medraw_a", &[KEY_A as u8, (KEY_A as u8) | 0x80])?;
+
+        check(
+            b"kbd_mode_raw",
+            sys_ioctl(tfd as i32, KDSKBMODE, K_RAW) == 0,
+            0,
+        )?;
+        press_key(ufd, KEY_A)?;
+        read_tty_exact(tfd, b"kbd_raw_a", &[KEY_A as u8, (KEY_A as u8) | 0x80])?;
+
+        check(
+            b"kbd_mode_off",
+            sys_ioctl(tfd as i32, KDSKBMODE, K_OFF) == 0,
+            0,
+        )?;
+        press_key(ufd, KEY_A)?;
+        let mut pfd = PollFd {
+            fd: tfd as i32,
+            events: POLLIN,
+            revents: 0,
+        };
+        let pr = sys_poll(&mut pfd, 1, 30);
+        check(b"kbd_off_silent", pr == 0, pr)?;
+
+        check(
+            b"kbd_mode_uni",
+            sys_ioctl(tfd as i32, KDSKBMODE, K_UNICODE) == 0,
+            0,
+        )?;
+        let mut kbmode: i32 = -1;
+        check(
+            b"kbd_gkbmode_uni",
+            sys_ioctl(tfd as i32, KDGKBMODE, (&raw mut kbmode) as u64) == 0
+                && kbmode == K_UNICODE as i32,
+            i64::from(kbmode),
+        )?;
+
+        // 5. Keyboard VT switch: Alt+F2 -> tty2, Alt+Left -> tty1
+        emit(ufd, EV_KEY, KEY_LEFTALT, 1)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        press_key(ufd, KEY_F2)?;
+        emit(ufd, EV_KEY, KEY_LEFTALT, 0)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        wait_vt_active(tfd, b"kbd_alt_f2", 2)?;
+
+        emit(ufd, EV_KEY, KEY_LEFTALT, 1)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        press_key(ufd, KEY_LEFT)?;
+        emit(ufd, EV_KEY, KEY_LEFTALT, 0)?;
+        emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+        wait_vt_active(tfd, b"kbd_alt_left", 1)?;
+
+        // 6. Ctrl+Alt+Del with CAD_OFF delivers SIGINT to PID 1
+        let mut old_mask: u64 = 0;
+        let unblock: u64 = 1u64 << (SIGINT - 1);
+        let _ = sys_rt_sigprocmask(
+            SIG_UNBLOCK,
+            &unblock as *const u64 as u64,
+            &mut old_mask as *mut u64 as u64,
+            8,
+        );
+        let mut old_act = SigAction {
+            handler: 0,
+            flags: 0,
+            restorer: 0,
+            mask: 0,
+        };
+        let new_act = SigAction {
+            handler: on_cad_sigint as *const () as u64,
+            flags: SA_RESTORER,
+            restorer: restorer_addr(),
+            mask: 0,
+        };
+        let _ = sys_rt_sigaction(
+            SIGINT,
+            &new_act as *const SigAction as u64,
+            &mut old_act as *mut SigAction as u64,
+            8,
+        );
+        CAD_SIGINT_HITS.store(0, Ordering::Relaxed);
+
+        let cad_r = sys_reboot_ret(
+            LINUX_REBOOT_MAGIC1,
+            LINUX_REBOOT_MAGIC2,
+            LINUX_REBOOT_CMD_CAD_OFF,
+        );
+        let cad_res = (|| -> R {
+            check(b"kbd_cad_off", cad_r == 0, cad_r)?;
+            emit(ufd, EV_KEY, KEY_LEFTCTRL, 1)?;
+            emit(ufd, EV_KEY, KEY_LEFTALT, 1)?;
+            emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+            press_key(ufd, KEY_DELETE)?;
+            emit(ufd, EV_KEY, KEY_LEFTALT, 0)?;
+            emit(ufd, EV_KEY, KEY_LEFTCTRL, 0)?;
+            emit(ufd, EV_SYN, SYN_REPORT, 0)?;
+
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            };
+            for _ in 0..50 {
+                if CAD_SIGINT_HITS.load(Ordering::Relaxed) > 0 {
+                    break;
+                }
+                let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+            }
+            let hits = CAD_SIGINT_HITS.load(Ordering::Relaxed);
+            check(b"kbd_cad_sigint", hits >= 1, i64::from(hits))
+        })();
+
+        let _ = sys_reboot_ret(
+            LINUX_REBOOT_MAGIC1,
+            LINUX_REBOOT_MAGIC2,
+            LINUX_REBOOT_CMD_CAD_ON,
+        );
+        let _ = sys_rt_sigaction(SIGINT, &old_act as *const SigAction as u64, 0, 8);
+        let _ = sys_rt_sigprocmask(SIG_SETMASK, &old_mask as *const u64 as u64, 0, 8);
+        cad_res
+    })();
+
+    let _ = sys_ioctl(tfd as i32, KDSKBMODE, K_UNICODE);
+    let _ = sys_ioctl(tfd as i32, KDSKBMETA, K_ESCPREFIX);
+    let _ = sys_ioctl(tfd as i32, TCSETS, (&raw const orig_tio) as u64);
+    let _ = sys_ioctl(ufd as i32, UI_DEV_DESTROY, 0);
+    let _ = sys_close(tfd2 as u64);
+    let _ = sys_close(tfd as u64);
+    let _ = sys_close(ufd as u64);
+    res.map(|()| None)
 }

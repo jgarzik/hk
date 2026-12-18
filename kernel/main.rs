@@ -359,6 +359,7 @@ pub(crate) fn kmain() -> ! {
     }
     chr_dev_init();
     input::init();
+    tty::vt::keyboard::kbd_init();
 
     // Device initcalls (Linux order: buses scanned, drivers registered,
     // each registration probing what it matches; a probe may register

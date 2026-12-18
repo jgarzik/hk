@@ -96,6 +96,8 @@ pub struct VcCtl {
 
 /// Draw-locked state for one virtual console (Linux `struct vc_data` screen fields).
 pub struct VcState {
+    /// 0-based VC index (`0..63`, set by `Vc::try_new`).
+    pub vc_num: usize,
     pub cols: usize,
     pub rows: usize,
     /// Character/attribute cells: low byte = glyph (CP437/font index), high byte = attr.
@@ -182,6 +184,7 @@ impl VcState {
         let screen = try_vec(cells, erase_char)?;
         let uni = try_vec(cells, u32::from(b' '))?;
         Ok(Self {
+            vc_num: 0,
             cols,
             rows,
             screen,
@@ -818,6 +821,7 @@ impl Vc {
     pub fn try_new(num: usize, sw: &'static dyn Consw) -> Result<Arc<Self>, KernelError> {
         let (cols, rows) = sw.default_size();
         let mut state = VcState::try_new(cols, rows)?;
+        state.vc_num = num;
         sw.con_init(&mut state, true);
         if state.cols != cols || state.rows != rows {
             state.resize(state.cols, state.rows)?;

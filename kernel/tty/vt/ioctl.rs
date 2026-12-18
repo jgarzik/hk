@@ -1,8 +1,8 @@
 //! VT and keyboard ioctls (Linux `drivers/tty/vt/vt_ioctl.c`, `vt.c` `tioclinux`).
 //!
-//! Implements P1 discovery/state ioctls, P4 VT switching, mode, resize,
-//! disallocate, lockswitch, event waiting, and `TIOCLINUX` subcodes.
-//! P6 extends this module with full keyboard/keymap/LED ioctls.
+//! Implements discovery/state ioctls, VT switching, mode, resize, disallocate,
+//! lockswitch, event waiting, `TIOCLINUX` subcodes, and full `KD*` keyboard,
+//! keymap, function string, diacritic, LED, and repeat-rate ioctls.
 
 use core::sync::atomic::Ordering;
 
@@ -12,6 +12,11 @@ use crate::tty::Tty;
 use crate::uaccess::{get_user, put_user};
 use crate::util::error::KernelError;
 
+use super::keyboard::{
+    shift_state, vt_do_diacrit, vt_do_kbkeycode_ioctl, vt_do_kdgetled, vt_do_kdgkb_ioctl,
+    vt_do_kdgkbled, vt_do_kdgkbmeta, vt_do_kdgkbmode, vt_do_kdkbdrep, vt_do_kdsetled,
+    vt_do_kdsigaccept, vt_do_kdsk_ioctl, vt_do_kdskbled, vt_do_kdskbmeta, vt_do_kdskbmode,
+};
 use super::switch::{
     VtEvent, do_blank_screen_locked, do_unblank_screen_locked, is_blanked, set_console,
     set_vesa_blank_mode, vt_disallocate, vt_event_wait, vt_kdsetmode_locked, vt_reldisp_locked,
@@ -24,6 +29,10 @@ use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, vc_allocate_lock
 // Linux uapi ioctl numbers (include/uapi/linux/kd.h, vt.h, ioctls.h, tiocl.h)
 // =============================================================================
 
+/// Get current LED lights (`LED_SCR` | `LED_NUM` | `LED_CAP`).
+pub const KDGETLED: u32 = 0x4B31;
+/// Set current LED lights (`<= 7` enters `LED_SHOW_IOCTL`; `> 7` reverts to flags).
+pub const KDSETLED: u32 = 0x4B32;
 /// Get keyboard type (returns `KB_101`).
 pub const KDGKBTYPE: u32 = 0x4B33;
 /// Set display mode (`KD_TEXT` / `KD_GRAPHICS`).
@@ -32,6 +41,40 @@ pub const KDSETMODE: u32 = 0x4B3A;
 pub const KDGETMODE: u32 = 0x4B3B;
 /// Get keyboard mode (`K_RAW` / `K_XLATE` / `K_MEDIUMRAW` / `K_UNICODE` / `K_OFF`).
 pub const KDGKBMODE: u32 = 0x4B44;
+/// Set keyboard mode.
+pub const KDSKBMODE: u32 = 0x4B45;
+/// Get one keymap entry (`struct kbentry`).
+pub const KDGKBENT: u32 = 0x4B46;
+/// Set one keymap entry (`struct kbentry`).
+pub const KDSKBENT: u32 = 0x4B47;
+/// Get one function-key string (`struct kbsentry`).
+pub const KDGKBSENT: u32 = 0x4B48;
+/// Set one function-key string (`struct kbsentry`).
+pub const KDSKBSENT: u32 = 0x4B49;
+/// Get 8-bit accent/diacritic table (`struct kbdiacrs`).
+pub const KDGKBDIACR: u32 = 0x4B4A;
+/// Set 8-bit accent/diacritic table (`struct kbdiacrs`).
+pub const KDSKBDIACR: u32 = 0x4B4B;
+/// Read scancode->keycode mapping (`struct kbkeycode`).
+pub const KDGETKEYCODE: u32 = 0x4B4C;
+/// Write scancode->keycode mapping (`struct kbkeycode`).
+pub const KDSETKEYCODE: u32 = 0x4B4D;
+/// Register signal for `K_SPAWNCONSOLE`.
+pub const KDSIGACCEPT: u32 = 0x4B4E;
+/// Get/set keyboard autorepeat delay and period (`struct kbd_repeat`).
+pub const KDKBDREP: u32 = 0x4B52;
+/// Get meta key mode (`K_METABIT` / `K_ESCPREFIX`).
+pub const KDGKBMETA: u32 = 0x4B62;
+/// Set meta key mode (`K_METABIT` / `K_ESCPREFIX`).
+pub const KDSKBMETA: u32 = 0x4B63;
+/// Get keyboard LED flags (`K_SCROLLLOCK`/`K_NUMLOCK`/`K_CAPSLOCK` + defaults).
+pub const KDGKBLED: u32 = 0x4B64;
+/// Set keyboard LED flags.
+pub const KDSKBLED: u32 = 0x4B65;
+/// Get Unicode accent/diacritic table (`struct kbdiacrsuc`).
+pub const KDGKBDIACRUC: u32 = 0x4BFA;
+/// Set Unicode accent/diacritic table (`struct kbdiacrsuc`).
+pub const KDSKBDIACRUC: u32 = 0x4BFB;
 
 /// Linux console sub-ioctl (`TIOCLINUX`).
 pub const TIOCLINUX: u32 = 0x541C;
@@ -83,8 +126,6 @@ pub const VT_GETCONSIZECSRPOS: u32 = 0x8008_5610;
 
 /// Linux `KB_101` (include/uapi/linux/kd.h).
 pub const KB_101: u8 = 0x02;
-/// Linux `K_UNICODE` (default keyboard mode when `default_utf8=1`).
-pub const K_UNICODE: i32 = 0x03;
 
 /// Linux `struct vt_sizes` (include/uapi/linux/vt.h).
 #[repr(C)]
@@ -159,8 +200,7 @@ fn tioclinux(tty: &Tty, arg: u64) -> Result<i64, KernelError> {
             Ok(0)
         }
         TIOCL_GETSHIFTSTATE => {
-            // Shift state wired to keyboard driver in P6; 0 until then.
-            put_user(arg, 0u8)?;
+            put_user(arg, shift_state())?;
             Ok(0)
         }
         TIOCL_GETMOUSEREPORTING => {
@@ -229,6 +269,28 @@ pub fn vt_ioctl(
             put_user(arg, KB_101)?;
             Ok(0)
         }
+        KDGETLED => {
+            put_user(arg, vt_do_kdgetled())?;
+            Ok(0)
+        }
+        KDSETLED => {
+            if !perm {
+                return Err(KernelError::NotPermitted);
+            }
+            vt_do_kdsetled(vc_idx, arg);
+            Ok(0)
+        }
+        KDGKBLED => {
+            put_user(arg, vt_do_kdgkbled(vc_idx))?;
+            Ok(0)
+        }
+        KDSKBLED => {
+            if !perm {
+                return Err(KernelError::NotPermitted);
+            }
+            vt_do_kdskbled(vc_idx, arg)?;
+            Ok(0)
+        }
         KDGETMODE => {
             let mode = super::vc_kd_mode(vc_idx);
             put_user(arg, i32::from(mode))?;
@@ -243,9 +305,74 @@ pub fn vt_ioctl(
             Ok(0)
         }
         KDGKBMODE => {
-            // Full per-VC keyboard mode state arrives in P6; default matches
-            // Linux `default_utf8=1` (`K_UNICODE`).
-            put_user(arg, K_UNICODE)?;
+            put_user(arg, vt_do_kdgkbmode(vc_idx))?;
+            Ok(0)
+        }
+        KDSKBMODE => {
+            if !perm {
+                return Err(KernelError::NotPermitted);
+            }
+            vt_do_kdskbmode(vc_idx, arg)?;
+            tty.flush_input();
+            Ok(0)
+        }
+        KDGKBMETA => {
+            put_user(arg, vt_do_kdgkbmeta(vc_idx))?;
+            Ok(0)
+        }
+        KDSKBMETA => {
+            if !perm {
+                return Err(KernelError::NotPermitted);
+            }
+            vt_do_kdskbmeta(vc_idx, arg)?;
+            Ok(0)
+        }
+        KDGKBENT => {
+            vt_do_kdsk_ioctl(vc_idx, false, arg, perm)?;
+            Ok(0)
+        }
+        KDSKBENT => {
+            vt_do_kdsk_ioctl(vc_idx, true, arg, perm)?;
+            Ok(0)
+        }
+        KDGKBSENT => {
+            vt_do_kdgkb_ioctl(false, arg, perm)?;
+            Ok(0)
+        }
+        KDSKBSENT => {
+            vt_do_kdgkb_ioctl(true, arg, perm)?;
+            Ok(0)
+        }
+        KDGKBDIACR => {
+            vt_do_diacrit(false, false, arg, perm)?;
+            Ok(0)
+        }
+        KDSKBDIACR => {
+            vt_do_diacrit(true, false, arg, perm)?;
+            Ok(0)
+        }
+        KDGKBDIACRUC => {
+            vt_do_diacrit(false, true, arg, perm)?;
+            Ok(0)
+        }
+        KDSKBDIACRUC => {
+            vt_do_diacrit(true, true, arg, perm)?;
+            Ok(0)
+        }
+        KDGETKEYCODE => {
+            vt_do_kbkeycode_ioctl(false, arg, perm)?;
+            Ok(0)
+        }
+        KDSETKEYCODE => {
+            vt_do_kbkeycode_ioctl(true, arg, perm)?;
+            Ok(0)
+        }
+        KDKBDREP => {
+            vt_do_kdkbdrep(arg)?;
+            Ok(0)
+        }
+        KDSIGACCEPT => {
+            vt_do_kdsigaccept(arg, perm, current_task_pid())?;
             Ok(0)
         }
         TIOCLINUX => tioclinux(tty, arg),
