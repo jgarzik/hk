@@ -96,6 +96,8 @@ pub mod major {
     pub const TTYS: DevMajor = 4;
     /// TTY special devices (/dev/tty, /dev/console, /dev/ptmx)
     pub const TTYAUX: DevMajor = 5;
+    /// Virtual console capture devices (/dev/vcs*, /dev/vcsu*, /dev/vcsa*, Linux VCS_MAJOR)
+    pub const VCS: DevMajor = 7;
     /// Miscellaneous character devices (/dev/autofs, etc., Linux MISC_MAJOR)
     pub const MISC: DevMajor = 10;
     /// SCSI generic devices (/dev/sg*, Linux SCSI_GENERIC_MAJOR)

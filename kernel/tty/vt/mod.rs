@@ -6,10 +6,13 @@
 //! and the `vt` kernel console driver (`console=tty0` / `console=ttyN`).
 
 pub mod console;
+pub mod consolemap;
 pub mod consw;
 pub mod dummycon;
 pub mod ioctl;
+pub mod parse;
 pub mod vc;
+pub mod vcs;
 
 use alloc::format;
 use alloc::sync::Arc;
@@ -233,6 +236,9 @@ pub fn vc_allocate_locked(vc_idx: usize, g: &mut VtGlobal) -> Result<Arc<Vc>, Ke
     let sw = g.con_driver_map[vc_idx];
     let vc = Vc::try_new(vc_idx, sw)?;
     VC_TABLE.lock()[vc_idx] = Some(vc.clone());
+    if vc_idx >= 1 {
+        vcs::vcs_make_sysfs(vc_idx);
+    }
     Ok(vc)
 }
 
@@ -262,26 +268,32 @@ pub fn con_write(vc_idx: usize, data: &[u8]) -> usize {
     if vc_idx >= MAX_NR_CONSOLES || data.is_empty() {
         return 0;
     }
-    let g = CONSOLE_SEM.lock();
-    let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
-        return data.len();
-    };
-    let fg = FG_CONSOLE.load(Ordering::Acquire);
-    // SAFETY: `CONSOLE_SEM` is held.
-    let sw = unsafe { vc.ctl() }.sw;
-    let visible = vc_idx == fg;
-
     for chunk in data.chunks(CON_WRITE_CHUNK) {
-        let mut st = vc.draw.lock();
-        let draw_sw = visible.then_some(sw);
-        for &b in chunk {
-            st.write_basic_byte(b, draw_sw, false);
+        let mut resp = parse::RespBuf::new();
+        {
+            let g = CONSOLE_SEM.lock();
+            let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
+                return data.len();
+            };
+            let fg = FG_CONSOLE.load(Ordering::Acquire);
+            // SAFETY: `CONSOLE_SEM` is held.
+            let sw = unsafe { vc.ctl() }.sw;
+            let visible = vc_idx == fg;
+            let mut st = vc.draw.lock();
+            let draw_sw = visible.then_some(sw);
+            parse::write_parsed(&mut st, chunk, draw_sw, &mut resp);
+            if visible {
+                st.flush_to(sw);
+            }
+            drop(st);
+            drop(g);
         }
-        if visible {
-            st.flush_to(sw);
+        if !resp.as_slice().is_empty()
+            && let Some(tty) = vt_tty_ptr(vc_idx)
+        {
+            crate::tty::flip::receive(tty, resp.as_slice());
         }
     }
-    drop(g);
     data.len()
 }
 
@@ -504,4 +516,5 @@ pub fn vty_init() {
             ..DeviceInfo::named(&name)
         });
     }
+    vcs::vcs_init();
 }

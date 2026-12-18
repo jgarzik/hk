@@ -14,8 +14,10 @@ use crate::task::pid::Pid;
 use crate::util::error::KernelError;
 use crate::util::kmem::try_vec;
 
-use super::consw::{Consw, ScrollDir};
+use super::consolemap::CharsetMap;
+use super::consw::{CellAttrSpec, Consw, ScrollDir};
 use super::dummycon::{DUMMY_COLS, DUMMY_ROWS};
+use super::parse::{EsState, NPAR, SavedCursor};
 
 /// Linux `KD_TEXT` / `KD_GRAPHICS` display modes.
 pub const KD_TEXT: u8 = 0x00;
@@ -108,16 +110,48 @@ pub struct VcState {
     pub def_color: u8,
     /// Current color byte (before intensity/reverse).
     pub color: u8,
+    /// SGR intensity: 0 = half-bright, 1 = normal, 2 = bold.
+    pub intensity: u8,
+    pub italic: bool,
+    pub underline: bool,
+    pub blink: bool,
+    pub reverse: bool,
+    /// Italic/underline/half-bright fallback colors (Linux `vc_itcolor`/`ulcolor`/`halfcolor`).
+    pub itcolor: u8,
+    pub ulcolor: u8,
+    pub halfcolor: u8,
     /// Erase cell (`(attr << 8) | 0x20`).
     pub erase_char: u16,
     /// Tab stops bitmask (256 columns, every 8 cols by default).
     pub tab_stop: [u32; 8],
+    /// Active charset slot (`0` = G0, `1` = G1).
+    pub charset: u8,
+    pub g0: CharsetMap,
+    pub g1: CharsetMap,
+    pub disp_ctrl: bool,
+    pub toggle_meta: bool,
     /// UTF-8 input mode enabled (Linux `vc_utf`, default true).
     pub utf: bool,
-    /// Autowrap enabled (`DECAWM`, default true).
+    pub utf_count: u8,
+    pub utf_char: u32,
+    pub utf_min: u32,
+    /// Parser state machine + CSI parameter accumulator.
+    pub state: EsState,
+    pub par: [u32; NPAR],
+    pub npar: usize,
+    pub priv_mode: u8,
+    /// Terminal mode flags.
     pub decawm: bool,
-    /// Cursor visible (`DECCM`, default true).
+    pub decom: bool,
+    pub decscnm: bool,
+    pub decim: bool,
     pub deccm: bool,
+    pub decckm: bool,
+    pub lnm: bool,
+    /// Software cursor shape (`ESC [ ? Nc`).
+    pub cursor_type: u32,
+    /// Saved cursor + attributes (`DECSC`/`DECRC`).
+    pub saved: SavedCursor,
     /// Color capable display.
     pub can_do_color: bool,
     /// True when in `KD_GRAPHICS` mode (suppresses kernel rendering & printk).
@@ -152,6 +186,14 @@ impl VcState {
             attr: 0x07,
             def_color: 0x07,
             color: 0x07,
+            intensity: 1,
+            italic: false,
+            underline: false,
+            blink: false,
+            reverse: false,
+            itcolor: 2,
+            ulcolor: 15,
+            halfcolor: 8,
             erase_char,
             tab_stop: [
                 0x0101_0100,
@@ -163,9 +205,28 @@ impl VcState {
                 0x0101_0101,
                 0x0101_0101,
             ],
+            charset: 0,
+            g0: CharsetMap::Lat1,
+            g1: CharsetMap::Graf,
+            disp_ctrl: false,
+            toggle_meta: false,
             utf: true,
+            utf_count: 0,
+            utf_char: 0,
+            utf_min: 0,
+            state: EsState::Normal,
+            par: [0; NPAR],
+            npar: 0,
+            priv_mode: 0,
             decawm: true,
+            decom: false,
+            decscnm: false,
+            decim: false,
             deccm: true,
+            decckm: false,
+            lnm: false,
+            cursor_type: 0,
+            saved: SavedCursor::default(),
             can_do_color: true,
             kd_graphics: false,
             palette: DEFAULT_PALETTE,
@@ -236,6 +297,245 @@ impl VcState {
         }
         self.clear_dirty();
         sw.con_cursor(self, self.deccm);
+    }
+
+    /// Return the currently selected G0/G1 character map.
+    #[inline]
+    pub fn active_charset(&self) -> CharsetMap {
+        if self.charset == 0 { self.g0 } else { self.g1 }
+    }
+
+    /// Recompute `attr` and `erase_char` from SGR fields (Linux `build_attr` / `update_attr`).
+    pub fn update_attr(&mut self, sw: Option<&dyn Consw>) {
+        let rev = self.reverse ^ self.decscnm;
+        let spec = CellAttrSpec {
+            color: self.color,
+            intensity: self.intensity,
+            blink: self.blink,
+            underline: self.underline,
+            reverse: rev,
+            italic: self.italic,
+        };
+        let attr = sw
+            .and_then(|s| s.con_build_attr(self, spec))
+            .unwrap_or_else(|| {
+                if !self.can_do_color {
+                    return self.intensity
+                        | (u8::from(self.italic) << 1)
+                        | (u8::from(self.underline) << 2)
+                        | (u8::from(rev) << 3)
+                        | (u8::from(self.blink) << 7);
+                }
+                let mut a = self.color;
+                if self.italic {
+                    a = (a & 0xf0) | self.itcolor;
+                } else if self.underline {
+                    a = (a & 0xf0) | self.ulcolor;
+                } else if self.intensity == 0 {
+                    a = (a & 0xf0) | self.halfcolor;
+                }
+                if rev {
+                    a = (a & 0x88) | (a.rotate_left(4) & 0x77);
+                }
+                if self.blink {
+                    a ^= 0x80;
+                }
+                if self.intensity == 2 {
+                    a ^= 0x08;
+                }
+                a
+            });
+        self.attr = attr;
+        // Linux update_attr: erase_char uses color + decscnm (no bold/underline/italic/reverse).
+        let erase_attr = if self.decscnm {
+            (self.color & 0x88) | (self.color.rotate_left(4) & 0x77)
+        } else {
+            self.color
+        };
+        self.erase_char = (u16::from(erase_attr) << 8) | u16::from(b' ');
+    }
+
+    /// Reset SGR attributes to defaults (Linux `default_attr`).
+    pub fn default_attr(&mut self) {
+        self.intensity = 1;
+        self.italic = false;
+        self.underline = false;
+        self.reverse = false;
+        self.blink = false;
+        self.color = self.def_color;
+    }
+
+    /// Invert foreground/background on every cell (Linux `invert_screen`, DECSCNM).
+    pub fn invert_screen(&mut self) {
+        for cell in &mut self.screen {
+            let a = (*cell >> 8) as u8;
+            let inv = (a & 0x88) | (a.rotate_left(4) & 0x77);
+            *cell = (u16::from(inv) << 8) | (*cell & 0xff);
+        }
+        self.update_attr(None);
+        self.mark_dirty_all();
+    }
+
+    /// Move cursor honoring `DECOM` origin mode (Linux `gotoxay`).
+    pub fn gotoxay(&mut self, new_x: usize, new_y: usize) {
+        if self.decom {
+            let y = self
+                .top
+                .saturating_add(new_y)
+                .min(self.bottom.saturating_sub(1));
+            self.gotoxy(new_x, y);
+        } else {
+            self.gotoxy(new_x, new_y);
+        }
+    }
+
+    /// Reverse index (`ESC M`): move up one line or scroll `top..bottom` down by 1.
+    pub fn ri(&mut self, sw: Option<&dyn Consw>) {
+        if self.y == self.top {
+            self.scrdown(self.top, self.bottom, 1, sw);
+        } else if self.y > 0 {
+            self.y -= 1;
+        }
+        self.need_wrap = false;
+    }
+
+    /// Erase in Display (`CSI J`, Linux `csi_J`).
+    pub fn csi_j(&mut self, vpar: usize) {
+        let pos = self.y * self.cols + self.x;
+        let total = self.screen.len();
+        match vpar {
+            0 => self.erase_cells(pos, total.saturating_sub(pos)),
+            1 => self.erase_cells(0, pos + 1),
+            2 | 3 => self.erase_cells(0, total),
+            _ => {}
+        }
+        self.need_wrap = false;
+    }
+
+    /// Erase in Line (`CSI K`, Linux `csi_K`).
+    pub fn csi_k(&mut self, vpar: usize) {
+        let row_start = self.y * self.cols;
+        let pos = row_start + self.x;
+        match vpar {
+            0 => self.erase_cells(pos, self.cols - self.x),
+            1 => self.erase_cells(row_start, self.x + 1),
+            2 => self.erase_cells(row_start, self.cols),
+            _ => {}
+        }
+        self.need_wrap = false;
+    }
+
+    /// Insert `nr` blank characters at cursor, shifting rest of line right (`CSI @`, `ICH`).
+    pub fn insert_char(&mut self, nr: usize) {
+        let rem = self.cols - self.x;
+        let nr = nr.min(rem);
+        if nr == 0 {
+            return;
+        }
+        let row_start = self.y * self.cols;
+        let start = row_start + self.x;
+        let end = row_start + self.cols;
+        if nr < rem {
+            self.screen.copy_within(start..end - nr, start + nr);
+            self.uni.copy_within(start..end - nr, start + nr);
+        }
+        self.screen[start..start + nr].fill(self.erase_char);
+        self.uni[start..start + nr].fill(u32::from(b' '));
+        self.mark_dirty_row(self.y);
+        self.need_wrap = false;
+    }
+
+    /// Delete `nr` characters at cursor, shifting rest of line left (`CSI P`, `DCH`).
+    pub fn delete_char(&mut self, nr: usize) {
+        let rem = self.cols - self.x;
+        let nr = nr.min(rem);
+        if nr == 0 {
+            return;
+        }
+        let row_start = self.y * self.cols;
+        let start = row_start + self.x;
+        let end = row_start + self.cols;
+        if nr < rem {
+            self.screen.copy_within(start + nr..end, start);
+            self.uni.copy_within(start + nr..end, start);
+        }
+        self.screen[end - nr..end].fill(self.erase_char);
+        self.uni[end - nr..end].fill(u32::from(b' '));
+        self.mark_dirty_row(self.y);
+        self.need_wrap = false;
+    }
+
+    /// Save cursor and attributes (`DECSC`, `ESC 7`).
+    pub fn save_cur(&mut self) {
+        self.saved = SavedCursor {
+            x: self.x,
+            y: self.y,
+            intensity: self.intensity,
+            italic: self.italic,
+            underline: self.underline,
+            blink: self.blink,
+            reverse: self.reverse,
+            color: self.color,
+            charset: self.charset,
+            g0: self.g0,
+            g1: self.g1,
+        };
+    }
+
+    /// Restore cursor and attributes (`DECRC`, `ESC 8`).
+    pub fn restore_cur(&mut self, sw: Option<&dyn Consw>) {
+        let s = self.saved;
+        self.gotoxy(s.x, s.y);
+        self.intensity = s.intensity;
+        self.italic = s.italic;
+        self.underline = s.underline;
+        self.blink = s.blink;
+        self.reverse = s.reverse;
+        self.color = s.color;
+        self.charset = s.charset;
+        self.g0 = s.g0;
+        self.g1 = s.g1;
+        self.update_attr(sw);
+    }
+
+    /// Full terminal reset (`RIS`, `ESC c`).
+    pub fn reset_terminal(&mut self, sw: Option<&dyn Consw>) {
+        self.top = 0;
+        self.bottom = self.rows;
+        self.state = EsState::Normal;
+        self.utf = true;
+        self.utf_count = 0;
+        self.decawm = true;
+        self.decom = false;
+        self.decscnm = false;
+        self.decim = false;
+        self.deccm = true;
+        self.decckm = false;
+        self.lnm = false;
+        self.charset = 0;
+        self.g0 = CharsetMap::Lat1;
+        self.g1 = CharsetMap::Graf;
+        self.disp_ctrl = false;
+        self.toggle_meta = false;
+        self.tab_stop = [
+            0x0101_0100,
+            0x0101_0101,
+            0x0101_0101,
+            0x0101_0101,
+            0x0101_0101,
+            0x0101_0101,
+            0x0101_0101,
+            0x0101_0101,
+        ];
+        self.palette = DEFAULT_PALETTE;
+        if let Some(s) = sw {
+            s.con_set_palette(self);
+        }
+        self.default_attr();
+        self.update_attr(sw);
+        self.gotoxy(0, 0);
+        self.save_cur();
+        self.csi_j(2);
     }
 
     /// Recompute `erase_char` from `attr`.
