@@ -5731,6 +5731,8 @@ ISRs only ack the device, set atomics and use IRQ-safe deferral
 | `UsbHidKbd.old_report` (`modules/input/usbhid/lib.rs`) | `IrqSpinlock<[u8; 8]>` | `usb_bh` URB completion (`intr_complete`) | Leaf; released before calling `InputDev::event` / `sync`; `LedOps::event` is lock-free (`AtomicU8` + `Work::queue_system`) |
 | `ViShared.evt` (`modules/input/virtio_input/lib.rs`) | `SpinLock<Option<EventQueue>>` | VirtIO IRQ handler (`vq_interrupt`) and `remove` | Leaf; drains completed events to a stack buffer and drops lock before calling `InputDev::event` |
 | `ViShared.sts` (`modules/input/virtio_input/lib.rs`) | `SpinLock<Option<StatusQueue>>` | `InputDevOps::event` (under `InputDev.event_lock`), VirtIO `statusq` IRQ, and `remove` | Leaf under `InputDev.event_lock`; pre-allocated DMA slots with zero allocation |
+| `AtkbdShared.hw` (`modules/input/atkbd/lib.rs`) | `IrqSpinlock<HwState>` | IRQ 1 handler and `SYSTEM_WQ` LED write work | Leaf; drains raw bytes to a stack buffer and drops lock before calling `InputDev::lookup_keycode`/`event`/`sync`; `AtkbdLedOps::event` is lock-free (`AtomicU8` + `Work::queue_system`) |
+| `PitSpeaker.lock` (`modules/input/pcspkr/lib.rs`) | `IrqSpinlock<()>` | `InputDevOps::event` (under `InputDev.event_lock`) and `pcspkr_exit` | Leaf under `InputDev.event_lock`; serializes PIT channel 2 port writes (`0x42`/`0x43`/`0x61`) |
 
 #### Device IRQ Registration (irq.rs)
 

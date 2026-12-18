@@ -86,6 +86,13 @@ MODULES=(
     "hk-mod-virtio-input:hk_mod_virtio_input:virtio_input:drivers/virtio"
 )
 
+if [ "$ARCH" = "x86_64" ]; then
+    MODULES+=(
+        "hk-mod-atkbd:hk_mod_atkbd:atkbd:drivers/input/keyboard"
+        "hk-mod-pcspkr:hk_mod_pcspkr:pcspkr:drivers/input/misc"
+    )
+fi
+
 for spec in "${MODULES[@]}"; do
     IFS=: read -r pkg lib mod subdir <<< "$spec"
     afile="$TOP/target/modules-build/$RUST_TARGET/release/lib${lib}.a"
