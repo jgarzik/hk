@@ -408,7 +408,7 @@ impl NetDeviceOps for VirtioNetOps {
     fn ethtool_info(&self) -> crate::net::ethtool::EthtoolInfo {
         use crate::net::ethtool::{EthtoolChannels, EthtoolInfo, EthtoolRing};
         EthtoolInfo {
-            driver: Some("virtio_net"),
+            driver: Some(crate::net::ethtool::DriverName::new("virtio_net")),
             has_link_settings: true,
             ring: Some(EthtoolRing {
                 rx_max_pending: self.device.rx_ring_num,

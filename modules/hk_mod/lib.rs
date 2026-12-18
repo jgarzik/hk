@@ -22,6 +22,7 @@ pub mod err;
 pub mod fs;
 pub mod gendisk;
 pub mod irq;
+pub mod net;
 pub mod pci;
 pub mod sync;
 pub mod trace;
@@ -68,6 +69,49 @@ pub fn try_to_vec<T: Clone>(s: &[T]) -> err::ModResult<Vec<T>> {
     v.try_reserve_exact(s.len()).map_err(|_| err::ENOMEM)?;
     v.extend_from_slice(s);
     Ok(v)
+}
+
+/// Look up module parameter `param` for `modname` (`init_module` params first,
+/// then kernel command line `<modname>.<param>=<val>`).
+pub fn modparam_get(modname: &str, param: &str) -> Option<alloc::string::String> {
+    let mut buf = [0u8; 128];
+    let mut found = false;
+    // SAFETY: `modname`, `param`, `buf`, and `found` are valid.
+    let len = unsafe {
+        drv_abi::hk_modparam_get(
+            modname.as_ptr(),
+            modname.len(),
+            param.as_ptr(),
+            param.len(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &raw mut found,
+        )
+    };
+    if !found {
+        return None;
+    }
+    let n = len.min(buf.len());
+    core::str::from_utf8(&buf[..n])
+        .ok()
+        .map(alloc::string::String::from)
+}
+
+/// Look up a `u32` module parameter for `modname`.
+pub fn modparam_u32(modname: &str, param: &str) -> Option<u32> {
+    modparam_get(modname, param)?.parse().ok()
+}
+
+/// Return the number of possible CPUs (`nr_cpu_ids`).
+pub fn nr_cpu_ids() -> u32 {
+    // SAFETY: pure kernel getter.
+    unsafe { drv_abi::hk_nr_cpu_ids() }
+}
+
+/// First CPU in `group` when `nr_cpus` are split into `nr_groups`.
+pub fn group_cpus_first_cpu(group: u32, nr_cpus: u32, nr_groups: u32) -> u32 {
+    // SAFETY: pure kernel helper.
+    unsafe { drv_abi::hk_group_cpus_first_cpu(group, nr_cpus, nr_groups) }
 }
 
 /// Maximum module name length (must match `hk_kernel::module::MODULE_NAME_LEN`).

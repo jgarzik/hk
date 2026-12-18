@@ -10,6 +10,7 @@
 pub mod blk_exports;
 pub mod drv_abi;
 pub mod drv_exports;
+pub mod drv_extra_exports;
 pub mod elf;
 pub mod exports;
 pub mod fs_abi;
@@ -32,8 +33,8 @@ use crate::util::error::KernelError;
 
 pub use kmod::request_module;
 pub use loader::{
-    Module, ModuleRef, delete_module, find_symbol, init, load_module, modules_disabled,
-    proc_modules, set_modules_disabled, try_module_get,
+    Module, ModuleRef, delete_module, find_symbol, init, load_module, modparam_get,
+    modules_disabled, proc_modules, set_modules_disabled, try_module_get,
 };
 
 /// Maximum module name length (Linux `MODULE_NAME_LEN`, including NUL).

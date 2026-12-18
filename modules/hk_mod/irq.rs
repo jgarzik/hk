@@ -4,8 +4,8 @@ use alloc::boxed::Box;
 use core::ffi::c_void;
 
 use crate::drv_abi::{
-    HK_IRQ_HANDLED, HK_IRQ_NONE, HkDevice, HkIrqHandle, hk_free_irq, hk_pci_request_irq,
-    hk_request_irq,
+    HK_IRQ_HANDLED, HK_IRQ_NONE, HkDevice, HkIrqHandle, hk_free_irq, hk_pci_irq_num,
+    hk_pci_request_irq, hk_request_irq,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::try_box;
@@ -34,6 +34,12 @@ unsafe impl Send for IrqRegistration {}
 unsafe impl Sync for IrqRegistration {}
 
 impl IrqRegistration {
+    /// Return the IRQ number owned by this registration.
+    pub fn irq(&self) -> u32 {
+        // SAFETY: `self.raw` is a live `HkIrqHandle`.
+        unsafe { hk_pci_irq_num(self.raw) }
+    }
+
     /// Request shared IRQ line `irq` with `handler`.
     pub fn request<F: Fn(u32) -> IrqReturn + Send + Sync + 'static>(
         irq: u32,

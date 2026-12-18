@@ -93,6 +93,7 @@ pub fn find_symbol(name: &str) -> Option<ResolvedSymbol> {
 /// A loaded kernel module (Linux `struct module`).
 pub struct Module {
     pub name: String,
+    args: String,
     state: AtomicU8,
     refcnt: AtomicI32,
     mem: ModMemory,
@@ -236,7 +237,7 @@ fn remove_sysfs(m: &Arc<Module>) {
 }
 
 /// Load a `.ko` module from `elf_bytes` (Linux `load_module`).
-pub fn load_module(elf_bytes: &[u8], _uargs: &str, flags: u32) -> Result<(), KernelError> {
+pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), KernelError> {
     if !crate::task::capable(crate::task::CAP_SYS_MODULE) {
         return Err(KernelError::NotPermitted);
     }
@@ -269,6 +270,7 @@ pub fn load_module(elf_bytes: &[u8], _uargs: &str, flags: u32) -> Result<(), Ker
     let init_fn = loaded.init_fn;
     let m = try_arc(Module {
         name: loaded.name,
+        args: String::from(uargs),
         state: AtomicU8::new(STATE_COMING),
         refcnt: AtomicI32::new(0),
         mem: loaded.mem,
@@ -435,4 +437,84 @@ pub fn proc_modules() -> Vec<u8> {
         );
     }
     out.into_bytes()
+}
+
+/// Compare two Linux module/parameter names treating `-` and `_` as equivalent
+/// (Linux `parameq` / `module_name_eq`).
+fn param_name_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes().zip(b.bytes()).all(|(x, y)| {
+        let nx = if x == b'-' { b'_' } else { x };
+        let ny = if y == b'-' { b'_' } else { y };
+        nx == ny
+    })
+}
+
+/// Find the last `<key>=<val>` assignment in a whitespace-separated argument
+/// string; if `prefix` is `Some(m)`, matches `<m>.<key>=<val>`.
+fn find_param_value<'a>(src: &'a str, prefix: Option<&str>, param: &str) -> Option<&'a str> {
+    let mut found = None;
+    for tok in src.split_whitespace() {
+        let Some((lhs, rhs)) = tok.split_once('=') else {
+            continue;
+        };
+        let matched = match prefix {
+            Some(m) => lhs
+                .split_once('.')
+                .is_some_and(|(lm, lp)| param_name_eq(lm, m) && param_name_eq(lp, param)),
+            None => param_name_eq(lhs, param),
+        };
+        if matched {
+            found = Some(rhs);
+        }
+    }
+    found
+}
+
+/// Look up module parameter `param` for module `modname` (Linux `kernel/params.c`).
+///
+/// Checks `init_module(2)`/`finit_module(2)` `param_values` for the currently
+/// loading module first (`<param>=<val>`), falling back to the kernel command
+/// line (`<modname>.<param>=<val>`). Hyphens and underscores are equivalent.
+pub fn modparam_get(modname: &str, param: &str) -> Option<String> {
+    let tid = crate::task::percpu::current_tid();
+    let loading_args = {
+        let l = LOADING.lock();
+        l.iter()
+            .rev()
+            .find(|(t, m)| *t == tid && param_name_eq(&m.name, modname))
+            .map(|(_, m)| m.args.clone())
+    };
+    if let Some(args) = loading_args
+        && let Some(v) = find_param_value(&args, None, param)
+    {
+        return Some(String::from(v));
+    }
+    find_param_value(crate::cmdline::saved(), Some(modname), param).map(String::from)
+}
+
+#[cfg(test)]
+mod param_tests {
+    use super::*;
+
+    #[test]
+    fn param_matching_handles_dash_underscore_and_override() {
+        assert!(param_name_eq("virtio-blk", "virtio_blk"));
+        assert!(!param_name_eq("virtio_blk", "virtio_net"));
+        assert_eq!(
+            find_param_value(
+                "console=ttyS0 virtio-blk.poll_queues=1 virtio_blk.poll-queues=2",
+                Some("virtio_blk"),
+                "poll_queues",
+            ),
+            Some("2")
+        );
+        assert_eq!(
+            find_param_value("rd_nr=4 rd_size=8192", None, "rd_size"),
+            Some("8192")
+        );
+        assert_eq!(find_param_value("rd_nr=4", None, "missing"), None);
+    }
 }

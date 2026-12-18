@@ -667,7 +667,7 @@ impl NetDeviceOps for E1000Ops {
             | link_mode::BIT_AUTONEG
             | link_mode::BIT_TP;
         EthtoolInfo {
-            driver: Some("e1000"),
+            driver: Some(crate::net::ethtool::DriverName::new("e1000")),
             has_link_settings: true,
             speed: if up { 1000 } else { SPEED_UNKNOWN },
             duplex: if up { DUPLEX_FULL } else { DUPLEX_UNKNOWN },

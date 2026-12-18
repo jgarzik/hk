@@ -113,6 +113,16 @@ pub struct HkIrqHandle {
 }
 
 #[repr(C)]
+pub struct HkMsixVectors {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct HkMsixHandler {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub struct HkIovDest {
     _opaque: [u8; 0],
 }
@@ -128,7 +138,37 @@ pub struct HkBio {
 }
 
 #[repr(C)]
+pub struct HkBioList {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct HkBlkMq {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub struct HkDiskHandle {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct HkNetDev {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct HkNetDevWeak {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct HkNapi {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct HkSkb {
     _opaque: [u8; 0],
 }
 
@@ -170,6 +210,14 @@ pub const HK_IRQ_HANDLED: i32 = 1;
 pub const HK_BIO_READ: u32 = 0;
 pub const HK_BIO_WRITE: u32 = 1;
 pub const HK_BIO_FLUSH: u32 = 2;
+
+pub const HK_MQ_STARTED: i32 = 0;
+pub const HK_MQ_BUSY: i32 = 1;
+pub const HK_MQ_FAILED: i32 = 2;
+
+pub const HK_NAPI_POLL_WEIGHT: usize = 64;
+pub const HK_NET_SKB_PAD: usize = 64;
+pub const HK_ETH_GSTRING_LEN: usize = 32;
 
 pub const HK_CON_ENABLED: u16 = 1 << 0;
 pub const HK_CON_BOOT: u16 = 1 << 1;
@@ -365,9 +413,125 @@ pub struct HkCharDevOps {
 pub struct HkQueueLimits {
     pub logical_block_size: u32,
     pub physical_block_size: u32,
+    pub max_sectors: u32,
+    pub max_hw_sectors: u32,
+    pub max_segments: u32,
+    pub max_segment_size: u32,
     pub dma_alignment: u32,
+    pub io_min: u32,
+    pub io_opt: u32,
+    pub alignment_offset: u32,
     pub rotational: bool,
-    pub _pad: [u8; 3],
+    pub nowait: bool,
+    pub _pad: [u8; 2],
+}
+
+impl Default for HkQueueLimits {
+    fn default() -> Self {
+        Self {
+            logical_block_size: 0,
+            physical_block_size: 0,
+            max_sectors: 0,
+            max_hw_sectors: 0,
+            max_segments: 0,
+            max_segment_size: 0,
+            dma_alignment: 0,
+            io_min: 0,
+            io_opt: 0,
+            alignment_offset: 0,
+            rotational: true,
+            nowait: false,
+            _pad: [0; 2],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkHdGeometry {
+    pub heads: u8,
+    pub sectors: u8,
+    pub cylinders: u16,
+    pub _pad: u32,
+    pub start: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkMqOps {
+    pub ctx: *mut c_void,
+    pub queue_rq: unsafe extern "C" fn(ctx: *mut c_void, bio: *mut HkBio, err_out: *mut i32) -> i32,
+    pub commit: unsafe extern "C" fn(ctx: *mut c_void),
+    pub complete: unsafe extern "C" fn(ctx: *mut c_void, done: *mut HkBioList),
+    pub depth: usize,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkMqDiskCallbacks {
+    pub ctx: *mut c_void,
+    pub getgeo: Option<unsafe extern "C" fn(ctx: *mut c_void, geo_out: *mut HkHdGeometry) -> i32>,
+    pub ioctl: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
+    >,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkEthtoolRing {
+    pub rx_max_pending: u32,
+    pub tx_max_pending: u32,
+    pub rx_pending: u32,
+    pub tx_pending: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkEthtoolChannels {
+    pub max_rx: u32,
+    pub max_tx: u32,
+    pub max_other: u32,
+    pub max_combined: u32,
+    pub rx_count: u32,
+    pub tx_count: u32,
+    pub other_count: u32,
+    pub combined_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HkEthtoolInfo {
+    pub driver: [u8; HK_ETH_GSTRING_LEN],
+    pub driver_len: u8,
+    pub has_driver: bool,
+    pub has_link_settings: bool,
+    pub duplex: u8,
+    pub port: u8,
+    pub autoneg: u8,
+    pub has_ring: bool,
+    pub has_channels: bool,
+    pub speed: u32,
+    pub supported: u32,
+    pub advertising: u32,
+    pub ring: HkEthtoolRing,
+    pub channels: HkEthtoolChannels,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkNetDevOps {
+    pub ctx: *mut c_void,
+    pub xmit: unsafe extern "C" fn(ctx: *mut c_void, skb: *mut HkSkb) -> i32,
+    pub open: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
+    pub stop: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
+    pub set_promisc: Option<unsafe extern "C" fn(ctx: *mut c_void, enable: bool)>,
+    pub ethtool_info: Option<unsafe extern "C" fn(ctx: *mut c_void, out: *mut HkEthtoolInfo)>,
+    pub post_alloc: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev)>,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub mtu: u32,
+    pub max_mtu: u32,
 }
 
 #[repr(C)]
@@ -760,6 +924,132 @@ unsafe extern "C" {
     pub fn hk_trace_unregister_system(sys: *mut HkTraceSystem);
     pub fn hk_trace_event_enabled(ev: *const HkTraceEvent) -> bool;
     pub fn hk_trace_emit(ev: *const HkTraceEvent, msg: *const u8, len: usize);
+
+    // Module parameters, CPU topology, barriers
+    pub fn hk_modparam_get(
+        modname: *const u8,
+        modname_len: usize,
+        param: *const u8,
+        param_len: usize,
+        buf: *mut u8,
+        cap: usize,
+        found_out: *mut bool,
+    ) -> usize;
+    pub fn hk_nr_cpu_ids() -> u32;
+    pub fn hk_group_cpus_first_cpu(group: u32, nr_cpus: u32, nr_groups: u32) -> u32;
+    pub fn hk_dma_rmb();
+    pub fn hk_dma_wmb();
+    pub fn hk_wmb();
+
+    // Extended PCI / MSI-X / Streaming DMA
+    pub fn hk_pci_cfg_read8(dev: *const HkDevice, off: u8) -> u8;
+    pub fn hk_pci_cfg_read16(dev: *const HkDevice, off: u8) -> u16;
+    pub fn hk_pci_cfg_write16(dev: *const HkDevice, off: u8, val: u16);
+    pub fn hk_pci_cap_next(dev: *const HkDevice, prev_pos: u8, cap_id_out: *mut u8) -> u8;
+    pub fn hk_pci_irq_num(handle: *const HkIrqHandle) -> u32;
+    pub fn hk_pci_msix_enable(
+        dev: *const HkDevice,
+        cpus: *const u32,
+        nr_cpus: usize,
+        err_out: *mut i32,
+    ) -> *mut HkMsixVectors;
+    pub fn hk_pci_msix_len(vecs: *const HkMsixVectors) -> usize;
+    pub fn hk_pci_msix_request(
+        vecs: *const HkMsixVectors,
+        index: usize,
+        handler: unsafe extern "C" fn(u32, *mut c_void) -> i32,
+        ctx: *mut c_void,
+        drop_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
+        err_out: *mut i32,
+    ) -> *mut HkMsixHandler;
+    pub fn hk_pci_msix_free_handler(handle: *mut HkMsixHandler);
+    pub fn hk_pci_msix_free_vectors(vecs: *mut HkMsixVectors);
+    pub fn hk_dma_map_single(dma_mask: u64, cpu_addr: *const u8, size: usize, dir: u32) -> u64;
+    pub fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32);
+
+    // Block major unregister & blk-mq
+    pub fn hk_unregister_blkdev(major: u16, name: *const u8, name_len: usize);
+    pub fn hk_bio_set_status(bio: *mut HkBio, errno: i32);
+    pub fn hk_bio_rq_nr_segs(bio: *const HkBio) -> usize;
+    pub fn hk_bio_rq_seg(
+        bio: *const HkBio,
+        idx: usize,
+        frame_out: *mut u64,
+        offset_out: *mut usize,
+        len_out: *mut usize,
+    ) -> bool;
+    pub fn hk_bio_list_push(list: *mut HkBioList, bio: *mut HkBio);
+    pub fn hk_blkmq_create(
+        hw_ops: *const HkMqOps,
+        nr_hw: usize,
+        poll_ops: *const HkMqOps,
+        nr_poll: usize,
+        err_out: *mut i32,
+    ) -> *mut HkBlkMq;
+    pub fn hk_blkmq_complete(mq: *const HkBlkMq, hctx_idx: usize);
+    pub fn hk_blkmq_poll_all(mq: *const HkBlkMq);
+    pub fn hk_blkmq_release(mq: *const HkBlkMq);
+    pub fn hk_blkmq_free(mq: *mut HkBlkMq);
+    pub fn hk_disk_add_mq(
+        major: u16,
+        first_minor: u16,
+        minors: u16,
+        name: *const u8,
+        name_len: usize,
+        sectors: u64,
+        limits: *const HkQueueLimits,
+        volatile_cache: bool,
+        read_only: bool,
+        parent: *const HkDevice,
+        owner: *const HkModWeak,
+        mq: *const HkBlkMq,
+        cbs: *const HkMqDiskCallbacks,
+        err_out: *mut i32,
+    ) -> *mut HkDiskHandle;
+
+    // SkBuff, NetDevice, NAPI
+    pub fn hk_skb_alloc(headroom: usize, data_len: usize, gfp_atomic: bool) -> *mut HkSkb;
+    pub fn hk_skb_put(skb: *mut HkSkb, len: usize) -> *mut u8;
+    pub fn hk_skb_data(skb: *const HkSkb) -> *const u8;
+    pub fn hk_skb_len(skb: *const HkSkb) -> usize;
+    pub fn hk_skb_free(skb: *mut HkSkb);
+    pub fn hk_netif_receive_skb(dev: *const HkNetDev, skb: *mut HkSkb);
+    pub fn hk_netdev_register(
+        template: *const u8,
+        template_len: usize,
+        mac: *const u8,
+        parent: *const HkDevice,
+        init_carrier_off: bool,
+        ops: *const HkNetDevOps,
+        err_out: *mut i32,
+    ) -> *mut HkNetDev;
+    pub fn hk_netdev_unregister(dev: *mut HkNetDev);
+    pub fn hk_netdev_downgrade(dev: *const HkNetDev) -> *mut HkNetDevWeak;
+    pub fn hk_netdev_weak_upgrade(weak: *const HkNetDevWeak) -> *mut HkNetDev;
+    pub fn hk_netdev_put(dev: *mut HkNetDev);
+    pub fn hk_netdev_weak_free(weak: *mut HkNetDevWeak);
+    pub fn hk_netdev_name(dev: *const HkNetDev, buf: *mut u8, cap: usize) -> usize;
+    pub fn hk_netdev_carrier_ok(dev: *const HkNetDev) -> bool;
+    pub fn hk_netdev_carrier_on(dev: *const HkNetDev);
+    pub fn hk_netdev_carrier_off(dev: *const HkNetDev);
+    pub fn hk_netdev_running(dev: *const HkNetDev) -> bool;
+    pub fn hk_netdev_rx_packet(dev: *const HkNetDev, len: usize);
+    pub fn hk_netdev_inc_multicast(dev: *const HkNetDev);
+    pub fn hk_netdev_inc_rx_errors(dev: *const HkNetDev);
+    pub fn hk_netdev_inc_rx_dropped(dev: *const HkNetDev);
+    pub fn hk_napi_create(
+        weight: usize,
+        poll_fn: unsafe extern "C" fn(*mut c_void, usize) -> usize,
+        ctx: *mut c_void,
+        drop_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
+        err_out: *mut i32,
+    ) -> *mut HkNapi;
+    pub fn hk_napi_enable(napi: *const HkNapi);
+    pub fn hk_napi_disable(napi: *const HkNapi);
+    pub fn hk_napi_schedule(napi: *const HkNapi);
+    pub fn hk_napi_complete_done(napi: *const HkNapi, work_done: usize) -> bool;
+    pub fn hk_napi_polls(napi: *const HkNapi) -> u64;
+    pub fn hk_napi_destroy(napi: *mut HkNapi);
 }
 
 #[cfg(test)]
@@ -782,7 +1072,21 @@ mod tests {
         assert_eq!(size_of::<HkCharDevOps>(), 80);
         assert_eq!(offset_of!(HkCharDevOps, can_poll), 72);
         assert_eq!(offset_of!(HkCharDevOps, positional), 73);
-        assert_eq!(size_of::<HkQueueLimits>(), 16);
+        assert_eq!(size_of::<HkQueueLimits>(), 44);
+        assert_eq!(offset_of!(HkQueueLimits, rotational), 40);
+        assert_eq!(offset_of!(HkQueueLimits, nowait), 41);
+        assert_eq!(size_of::<HkHdGeometry>(), 16);
+        assert_eq!(offset_of!(HkHdGeometry, start), 8);
+        assert_eq!(size_of::<HkMqOps>(), 48);
+        assert_eq!(size_of::<HkMqDiskCallbacks>(), 32);
+        assert_eq!(size_of::<HkEthtoolRing>(), 16);
+        assert_eq!(size_of::<HkEthtoolChannels>(), 32);
+        assert_eq!(size_of::<HkEthtoolInfo>(), 100);
+        assert_eq!(offset_of!(HkEthtoolInfo, speed), 40);
+        assert_eq!(offset_of!(HkEthtoolInfo, ring), 52);
+        assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);
+        assert_eq!(size_of::<HkNetDevOps>(), 72);
+        assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
         assert_eq!(size_of::<HkDiskOps>(), 32);
         assert_eq!(size_of::<HkTtyOps>(), 104);
     }

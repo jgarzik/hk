@@ -1,0 +1,1593 @@
+//! Extended generic `extern "C"` exports for loadable driver `.ko` modules
+//! (`__ksymtab`): module parameters, PCI caps/MSI-X, streaming DMA, blk-mq,
+//! network devices, NAPI, and opaque `SkBuff`.
+//!
+//! Strictly generic kernel-wide primitives only — zero driver-specific or
+//! bus-specific (virtio, e1000, etc.) symbols live here.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use core::ffi::c_void;
+
+use crate::block::blk_mq::{BlkMq, MqOps, Queued};
+use crate::block::blkdev::{self, Bio, BioList, Disk, HdGeometry, RequestQueue};
+use crate::block::genhd::add_disk;
+use crate::export_symbol;
+use crate::hw::dma::{self, DmaDirection};
+use crate::hw::pci::driver::pci_dev;
+use crate::hw::pci::msix::{MsixHandler, MsixVectors};
+use crate::irq::IrqRegistration;
+use crate::mm::page_alloc::Gfp;
+use crate::net::dev::{
+    self as netdev_core, Napi, NapiPoll, napi_complete_done, napi_disable, napi_enable,
+    napi_schedule, netif_napi_add, netif_napi_del,
+};
+use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
+use crate::net::ethtool::{DriverName, EthtoolChannels, EthtoolInfo, EthtoolRing};
+use crate::net::skb::SkBuff;
+use crate::util::error::KernelError;
+use crate::util::kalloc::{try_arc, try_box};
+use crate::util::kmem::KVec;
+
+use super::drv_abi::*;
+use super::drv_exports::{
+    DropCtx, ModDiskHandle, ModIrqHandler, copy_str_out, device_arc_borrow, errno_to_err,
+    owner_upgrade, queue_limits_from_abi, set_err, str_from_raw,
+};
+
+// ============================================================================
+// 1. Module parameters, CPU topology, and memory barriers
+// ============================================================================
+
+/// Look up module parameter `param` for `modname` (checking `init_module` args
+/// first, then kernel cmdline `<modname>.<param>=<val>`).
+///
+/// Copies up to `cap` bytes into `buf`, sets `*found_out = true` when present,
+/// and returns the full byte length of the value.
+///
+/// # Safety
+/// `modname[..modname_len]` and `param[..param_len]` must be valid UTF-8;
+/// `buf` (when `cap > 0`) and `found_out` (when non-null) must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_modparam_get(
+    modname: *const u8,
+    modname_len: usize,
+    param: *const u8,
+    param_len: usize,
+    buf: *mut u8,
+    cap: usize,
+    found_out: *mut bool,
+) -> usize {
+    if !found_out.is_null() {
+        // SAFETY: caller contract.
+        unsafe { *found_out = false };
+    }
+    // SAFETY: caller contract.
+    let Ok(m) = (unsafe { str_from_raw(modname, modname_len) }) else {
+        return 0;
+    };
+    // SAFETY: caller contract.
+    let Ok(p) = (unsafe { str_from_raw(param, param_len) }) else {
+        return 0;
+    };
+    let Some(val) = crate::module::modparam_get(m, p) else {
+        return 0;
+    };
+    if !found_out.is_null() {
+        // SAFETY: caller contract.
+        unsafe { *found_out = true };
+    }
+    // SAFETY: caller contract.
+    unsafe { copy_str_out(&val, buf, cap) }
+}
+export_symbol!(hk_modparam_get);
+
+/// Return the number of possible CPUs (`nr_cpu_ids`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_nr_cpu_ids() -> u32 {
+    crate::cpu::nr_cpu_ids()
+}
+export_symbol!(hk_nr_cpu_ids);
+
+/// First CPU belonging to `group` when `nr_cpus` are split into `nr_groups`
+/// (`util::group_cpus::first_cpu`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_group_cpus_first_cpu(group: u32, nr_cpus: u32, nr_groups: u32) -> u32 {
+    if nr_groups == 0 || nr_cpus == 0 {
+        return 0;
+    }
+    crate::util::group_cpus::first_cpu(group, nr_cpus, nr_groups)
+}
+export_symbol!(hk_group_cpus_first_cpu);
+
+/// DMA read memory barrier (`arch::barrier::dma_rmb`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_dma_rmb() {
+    crate::arch::barrier::dma_rmb();
+}
+export_symbol!(hk_dma_rmb);
+
+/// DMA write memory barrier (`arch::barrier::dma_wmb`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_dma_wmb() {
+    crate::arch::barrier::dma_wmb();
+}
+export_symbol!(hk_dma_wmb);
+
+/// Write memory barrier (`arch::barrier::wmb`).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_wmb() {
+    crate::arch::barrier::wmb();
+}
+export_symbol!(hk_wmb);
+
+// ============================================================================
+// 2. PCI config space, capabilities, MSI-X, IRQ number, and streaming DMA
+// ============================================================================
+
+/// Read an 8-bit PCI config register of `dev`.
+///
+/// # Safety
+/// `dev` must be a valid PCI `*const HkDevice`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_cfg_read8(dev: *const HkDevice, off: u8) -> u8 {
+    if dev.is_null() {
+        return u8::MAX;
+    }
+    // SAFETY: caller contract.
+    pci_dev(unsafe { &*dev.cast::<crate::base::Device>() }).map_or(u8::MAX, |p| p.cfg_read8(off))
+}
+export_symbol!(hk_pci_cfg_read8);
+
+/// Read a 16-bit PCI config register of `dev`.
+///
+/// # Safety
+/// `dev` must be a valid PCI `*const HkDevice`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_cfg_read16(dev: *const HkDevice, off: u8) -> u16 {
+    if dev.is_null() {
+        return u16::MAX;
+    }
+    // SAFETY: caller contract.
+    pci_dev(unsafe { &*dev.cast::<crate::base::Device>() }).map_or(u16::MAX, |p| p.cfg_read16(off))
+}
+export_symbol!(hk_pci_cfg_read16);
+
+/// Write a 16-bit PCI config register of `dev`.
+///
+/// # Safety
+/// `dev` must be a valid PCI `*const HkDevice`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_cfg_write16(dev: *const HkDevice, off: u8, val: u16) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        if let Some(p) = pci_dev(unsafe { &*dev.cast::<crate::base::Device>() }) {
+            p.cfg_write16(off, val);
+        }
+    }
+}
+export_symbol!(hk_pci_cfg_write16);
+
+/// Walk the PCI capability list of `dev`.
+///
+/// Pass `prev_pos == 0` to get the first capability, or the previous return
+/// value to advance. Returns the capability config offset (non-zero) and writes
+/// its capability ID to `cap_id_out`, or returns `0` when no more capabilities
+/// exist.
+///
+/// # Safety
+/// `dev` must be a valid PCI `*const HkDevice`; `cap_id_out` may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_cap_next(
+    dev: *const HkDevice,
+    prev_pos: u8,
+    cap_id_out: *mut u8,
+) -> u8 {
+    if dev.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    let Some(p) = pci_dev(unsafe { &*dev.cast::<crate::base::Device>() }) else {
+        return 0;
+    };
+    let mut iter = p.caps();
+    if prev_pos != 0 {
+        for (pos, _) in iter.by_ref() {
+            if pos == prev_pos {
+                break;
+            }
+        }
+    }
+    match iter.next() {
+        Some((pos, id)) => {
+            if !cap_id_out.is_null() {
+                // SAFETY: caller contract.
+                unsafe { *cap_id_out = id };
+            }
+            pos
+        }
+        None => 0,
+    }
+}
+export_symbol!(hk_pci_cap_next);
+
+/// Return the IRQ number owned by `handle` (`IrqRegistration::irq`).
+///
+/// # Safety
+/// `handle` must be a valid pointer returned by `hk_pci_request_irq` or `hk_request_irq`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_irq_num(handle: *const HkIrqHandle) -> u32 {
+    if handle.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    unsafe { &*handle.cast::<IrqRegistration<ModIrqHandler>>() }.irq()
+}
+export_symbol!(hk_pci_irq_num);
+
+/// Enable MSI-X on PCI device `dev` with one vector per element of `cpus[..nr_cpus]`.
+///
+/// # Safety
+/// `dev` must be a valid PCI `*const HkDevice`; `cpus` must point to `nr_cpus` readable `u32`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_msix_enable(
+    dev: *const HkDevice,
+    cpus: *const u32,
+    nr_cpus: usize,
+    err_out: *mut i32,
+) -> *mut HkMsixVectors {
+    if dev.is_null() || cpus.is_null() || nr_cpus == 0 {
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let Some(p) = pci_dev(unsafe { &*dev.cast::<crate::base::Device>() }) else {
+        set_err(err_out, KernelError::NoDevice);
+        return core::ptr::null_mut();
+    };
+    // SAFETY: caller contract.
+    let cpu_slice = unsafe { core::slice::from_raw_parts(cpus, nr_cpus) };
+    let vecs = match MsixVectors::enable(p, cpu_slice) {
+        Ok(v) => v,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    match try_arc(vecs) {
+        Ok(a) => Arc::into_raw(a).cast_mut().cast::<HkMsixVectors>(),
+        Err(e) => {
+            set_err(err_out, e);
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_pci_msix_enable);
+
+/// Return the number of MSI-X vectors in `vecs`.
+///
+/// # Safety
+/// `vecs` must be a valid pointer returned by `hk_pci_msix_enable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_msix_len(vecs: *const HkMsixVectors) -> usize {
+    if vecs.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    unsafe { &*vecs.cast::<MsixVectors>() }.len()
+}
+export_symbol!(hk_pci_msix_len);
+
+/// Register an IRQ handler on MSI-X vector `index` and unmask it.
+///
+/// On failure, `drop_ctx(ctx)` is invoked before returning null.
+///
+/// # Safety
+/// `vecs` must be a valid pointer from `hk_pci_msix_enable`; `handler` must be IRQ-safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_msix_request(
+    vecs: *const HkMsixVectors,
+    index: usize,
+    handler: unsafe extern "C" fn(u32, *mut c_void) -> i32,
+    ctx: *mut c_void,
+    drop_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
+    err_out: *mut i32,
+) -> *mut HkMsixHandler {
+    let mut ctx_guard = DropCtx {
+        ptr: ctx,
+        drop_fn: drop_ctx,
+    };
+    if vecs.is_null() {
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `vecs` is a live `Arc<MsixVectors>`; borrow without altering refcount.
+    let v_arc = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(vecs.cast::<MsixVectors>()) });
+    ctx_guard.disarm();
+    let h = match try_arc(ModIrqHandler {
+        func: handler,
+        ctx: DropCtx {
+            ptr: ctx,
+            drop_fn: drop_ctx,
+        },
+    }) {
+        Ok(a) => a,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    match v_arc.request(index, h) {
+        Ok(reg) => match try_box(reg) {
+            Ok(b) => Box::into_raw(b).cast::<HkMsixHandler>(),
+            Err(e) => {
+                set_err(err_out, e);
+                core::ptr::null_mut()
+            }
+        },
+        Err(e) => {
+            set_err(err_out, e);
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_pci_msix_request);
+
+/// Mask and unregister an MSI-X vector handler returned by `hk_pci_msix_request`.
+///
+/// # Safety
+/// `handle` must be null or an owned pointer returned by `hk_pci_msix_request`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_msix_free_handler(handle: *mut HkMsixHandler) {
+    if !handle.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Box::from_raw(handle.cast::<MsixHandler<ModIrqHandler>>()) });
+    }
+}
+export_symbol!(hk_pci_msix_free_handler);
+
+/// Release the driver's reference to `vecs` returned by `hk_pci_msix_enable`.
+///
+/// # Safety
+/// `vecs` must be null or an owned pointer returned by `hk_pci_msix_enable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_pci_msix_free_vectors(vecs: *mut HkMsixVectors) {
+    if !vecs.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Arc::from_raw(vecs.cast::<MsixVectors>()) });
+    }
+}
+export_symbol!(hk_pci_msix_free_vectors);
+
+#[inline]
+fn dma_dir_from_abi(dir: u32) -> DmaDirection {
+    match dir {
+        HK_DMA_TO_DEVICE => DmaDirection::ToDevice,
+        HK_DMA_FROM_DEVICE => DmaDirection::FromDevice,
+        _ => DmaDirection::Bidirectional,
+    }
+}
+
+/// Map a buffer for streaming DMA respecting `dma_mask`. Returns `0` on failure.
+///
+/// # Safety
+/// `[cpu_addr, cpu_addr + size)` must stay allocated and not be accessed
+/// against `dir` until `hk_dma_unmap_single`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_dma_map_single(
+    dma_mask: u64,
+    cpu_addr: *const u8,
+    size: usize,
+    dir: u32,
+) -> u64 {
+    if cpu_addr.is_null() || size == 0 {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    unsafe { dma::dma_map_single_raw(dma_mask, cpu_addr, size, dma_dir_from_abi(dir)) }.unwrap_or(0)
+}
+export_symbol!(hk_dma_map_single);
+
+/// Unmap a streaming DMA mapping returned by `hk_dma_map_single`.
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32) {
+    if dma_addr != 0 && size > 0 {
+        dma::dma_unmap_single_raw(dma_addr, size, dma_dir_from_abi(dir));
+    }
+}
+export_symbol!(hk_dma_unmap_single);
+
+// ============================================================================
+// 3. Block major unregister & blk-mq C-ABI
+// ============================================================================
+
+/// Unregister a block major number previously registered under `name`.
+///
+/// # Safety
+/// `name[..name_len]` must be valid UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_unregister_blkdev(major: u16, name: *const u8, name_len: usize) {
+    // SAFETY: caller contract.
+    if let Ok(n) = unsafe { str_from_raw(name, name_len) } {
+        blkdev::unregister_blkdev(major, n);
+    }
+}
+export_symbol!(hk_unregister_blkdev);
+
+/// Set completion status on `bio` (`0` = Ok, negative errno = Err).
+///
+/// # Safety
+/// `bio` must be a valid exclusively owned `*mut HkBio`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_bio_set_status(bio: *mut HkBio, errno: i32) {
+    if bio.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let b = unsafe { &mut *bio.cast::<Bio>() };
+    b.status = if errno == 0 {
+        Ok(())
+    } else {
+        Err(errno_to_err(errno))
+    };
+}
+export_symbol!(hk_bio_set_status);
+
+/// Total physical segments across `bio` and any bios merged behind it
+/// (`Bio::rq_nr_segs`, for blk-mq drivers).
+///
+/// # Safety
+/// `bio` must be a valid `*const HkBio`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_bio_rq_nr_segs(bio: *const HkBio) -> usize {
+    if bio.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    unsafe { &*bio.cast::<Bio>() }.rq_nr_segs()
+}
+export_symbol!(hk_bio_rq_nr_segs);
+
+/// Read the `idx`-th segment across `bio` and its merged bios (`Bio::rq_segs`).
+///
+/// # Safety
+/// `bio` must be a valid `*const HkBio`; output pointers must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_bio_rq_seg(
+    bio: *const HkBio,
+    idx: usize,
+    frame_out: *mut u64,
+    offset_out: *mut usize,
+    len_out: *mut usize,
+) -> bool {
+    if bio.is_null() {
+        return false;
+    }
+    // SAFETY: caller contract.
+    let b = unsafe { &*bio.cast::<Bio>() };
+    let Some(s) = b.rq_segs().nth(idx) else {
+        return false;
+    };
+    if !frame_out.is_null() {
+        // SAFETY: caller contract.
+        unsafe { *frame_out = s.frame };
+    }
+    if !offset_out.is_null() {
+        // SAFETY: caller contract.
+        unsafe { *offset_out = s.offset };
+    }
+    if !len_out.is_null() {
+        // SAFETY: caller contract.
+        unsafe { *len_out = s.len };
+    }
+    true
+}
+export_symbol!(hk_bio_rq_seg);
+
+/// Append a completed `bio` (with status already set via `hk_bio_set_status`)
+/// onto `list` inside `HkMqOps::complete`.
+///
+/// # Safety
+/// `list` must be the `*mut HkBioList` passed to `HkMqOps::complete`; `bio`
+/// must be an owned `*mut HkBio` previously accepted by `HkMqOps::queue_rq`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_bio_list_push(list: *mut HkBioList, bio: *mut HkBio) {
+    if list.is_null() || bio.is_null() {
+        return;
+    }
+    // SAFETY: caller contract transfers ownership of `bio` into `list`.
+    let b = unsafe { Box::from_raw(bio.cast::<Bio>()) };
+    // SAFETY: caller contract.
+    unsafe { &mut *list.cast::<BioList>() }.push(b);
+}
+export_symbol!(hk_bio_list_push);
+
+struct ModMqOps {
+    ops: HkMqOps,
+}
+
+// SAFETY: module warrants blk-mq hardware queue context is Send.
+unsafe impl Send for ModMqOps {}
+
+impl MqOps for ModMqOps {
+    fn queue_rq(&mut self, bio: Box<Bio>) -> Queued {
+        let raw = Box::into_raw(bio).cast::<HkBio>();
+        let mut err = KernelError::Io.to_errno_neg();
+        // SAFETY: `queue_rq` runs under the hctx IrqSpinlock; if it returns
+        // STARTED it keeps `raw`, otherwise we reclaim ownership below.
+        let rc = unsafe { (self.ops.queue_rq)(self.ops.ctx, raw, &raw mut err) };
+        match rc {
+            HK_MQ_STARTED => Queued::Started,
+            HK_MQ_BUSY => {
+                // SAFETY: driver returned BUSY and did not retain `raw`.
+                Queued::Busy(unsafe { Box::from_raw(raw.cast::<Bio>()) })
+            }
+            _ => {
+                // SAFETY: driver returned FAILED and did not retain `raw`.
+                Queued::Failed(
+                    unsafe { Box::from_raw(raw.cast::<Bio>()) },
+                    errno_to_err(err),
+                )
+            }
+        }
+    }
+
+    fn commit(&mut self) {
+        // SAFETY: module callback contract.
+        unsafe { (self.ops.commit)(self.ops.ctx) };
+    }
+
+    fn complete(&mut self, done: &mut BioList) {
+        let list = core::ptr::from_mut(done).cast::<HkBioList>();
+        // SAFETY: `list` is valid for the duration of this call.
+        unsafe { (self.ops.complete)(self.ops.ctx, list) };
+    }
+
+    fn depth(&self) -> usize {
+        self.ops.depth
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
+        self
+    }
+}
+
+impl Drop for ModMqOps {
+    fn drop(&mut self) {
+        if let Some(f) = self.ops.drop_ctx {
+            // SAFETY: module drop callback matches `ops.ctx`.
+            unsafe { f(self.ops.ctx) };
+        }
+    }
+}
+
+/// Create a `BlkMq` from `nr_hw` interrupt hardware queues and `nr_poll` poll queues.
+///
+/// On failure, `drop_ctx` is invoked on every entry in `hw_ops` and `poll_ops`
+/// before returning null.
+///
+/// # Safety
+/// `hw_ops[..nr_hw]` and (if `nr_poll > 0`) `poll_ops[..nr_poll]` must be readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_blkmq_create(
+    hw_ops: *const HkMqOps,
+    nr_hw: usize,
+    poll_ops: *const HkMqOps,
+    nr_poll: usize,
+    err_out: *mut i32,
+) -> *mut HkBlkMq {
+    if hw_ops.is_null() || nr_hw == 0 || (nr_poll > 0 && poll_ops.is_null()) {
+        // Clean up any valid entries so callers have uniform ownership semantics.
+        if !hw_ops.is_null() {
+            // SAFETY: caller contract.
+            let slice = unsafe { core::slice::from_raw_parts(hw_ops, nr_hw) };
+            for o in slice {
+                if let Some(f) = o.drop_ctx {
+                    // SAFETY: caller contract.
+                    unsafe { f(o.ctx) };
+                }
+            }
+        }
+        if !poll_ops.is_null() && nr_poll > 0 {
+            // SAFETY: caller contract.
+            let slice = unsafe { core::slice::from_raw_parts(poll_ops, nr_poll) };
+            for o in slice {
+                if let Some(f) = o.drop_ctx {
+                    // SAFETY: caller contract.
+                    unsafe { f(o.ctx) };
+                }
+            }
+        }
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let hw_slice = unsafe { core::slice::from_raw_parts(hw_ops, nr_hw) };
+    let poll_slice = if nr_poll > 0 {
+        // SAFETY: caller contract.
+        unsafe { core::slice::from_raw_parts(poll_ops, nr_poll) }
+    } else {
+        &[]
+    };
+
+    let mut hw_vec = match KVec::try_with_capacity(nr_hw) {
+        Ok(v) => v,
+        Err(e) => {
+            for o in hw_slice.iter().chain(poll_slice.iter()) {
+                if let Some(f) = o.drop_ctx {
+                    // SAFETY: caller contract.
+                    unsafe { f(o.ctx) };
+                }
+            }
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    let mut poll_vec = match KVec::try_with_capacity(nr_poll) {
+        Ok(v) => v,
+        Err(e) => {
+            for o in hw_slice.iter().chain(poll_slice.iter()) {
+                if let Some(f) = o.drop_ctx {
+                    // SAFETY: caller contract.
+                    unsafe { f(o.ctx) };
+                }
+            }
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+
+    let mut idx = 0usize;
+    for o in hw_slice {
+        match try_box(ModMqOps { ops: *o }) {
+            Ok(b) => {
+                let _ = hw_vec.try_push(b as Box<dyn MqOps>);
+                idx += 1;
+            }
+            Err(e) => {
+                for rem in hw_slice[idx..].iter().chain(poll_slice.iter()) {
+                    if let Some(f) = rem.drop_ctx {
+                        // SAFETY: caller contract.
+                        unsafe { f(rem.ctx) };
+                    }
+                }
+                set_err(err_out, e);
+                return core::ptr::null_mut();
+            }
+        }
+    }
+    let mut pidx = 0usize;
+    for o in poll_slice {
+        match try_box(ModMqOps { ops: *o }) {
+            Ok(b) => {
+                let _ = poll_vec.try_push(b as Box<dyn MqOps>);
+                pidx += 1;
+            }
+            Err(e) => {
+                for rem in &poll_slice[pidx..] {
+                    if let Some(f) = rem.drop_ctx {
+                        // SAFETY: caller contract.
+                        unsafe { f(rem.ctx) };
+                    }
+                }
+                set_err(err_out, e);
+                return core::ptr::null_mut();
+            }
+        }
+    }
+
+    let mq = match BlkMq::with_polls(hw_vec.into_vec(), poll_vec.into_vec()) {
+        Ok(m) => m,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    match try_arc(mq) {
+        Ok(a) => Arc::into_raw(a).cast_mut().cast::<HkBlkMq>(),
+        Err(e) => {
+            set_err(err_out, e);
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_blkmq_create);
+
+/// Reap completions on hardware queue `hctx_idx` (IRQ-safe).
+///
+/// # Safety
+/// `mq` must be a valid pointer returned by `hk_blkmq_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_blkmq_complete(mq: *const HkBlkMq, hctx_idx: usize) {
+    if mq.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let m = unsafe { &*mq.cast::<BlkMq>() };
+    if hctx_idx < m.nr_hw_queues() {
+        m.complete(hctx_idx);
+    }
+}
+export_symbol!(hk_blkmq_complete);
+
+/// Reap completions on all hardware queues (INTx IRQ-safe).
+///
+/// # Safety
+/// `mq` must be a valid pointer returned by `hk_blkmq_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_blkmq_poll_all(mq: *const HkBlkMq) {
+    if mq.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    unsafe { &*mq.cast::<BlkMq>() }.poll();
+}
+export_symbol!(hk_blkmq_poll_all);
+
+/// Detach and drop all `HkMqOps` queues from `mq` after `hk_disk_del` has drained I/O.
+///
+/// # Safety
+/// `mq` must be a valid pointer returned by `hk_blkmq_create`; must be called in
+/// thread context after draining.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_blkmq_release(mq: *const HkBlkMq) {
+    if mq.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let queues = unsafe { &*mq.cast::<BlkMq>() }.release();
+    drop(queues);
+}
+export_symbol!(hk_blkmq_release);
+
+/// Release the driver's `Arc<BlkMq>` handle returned by `hk_blkmq_create`.
+///
+/// # Safety
+/// `mq` must be null or an owned pointer returned by `hk_blkmq_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_blkmq_free(mq: *mut HkBlkMq) {
+    if !mq.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Arc::from_raw(mq.cast::<BlkMq>()) });
+    }
+}
+export_symbol!(hk_blkmq_free);
+
+struct ModMqDiskState {
+    cbs: HkMqDiskCallbacks,
+}
+
+// SAFETY: module warrants disk callback context is Send + Sync.
+unsafe impl Send for ModMqDiskState {}
+// SAFETY: same as Send.
+unsafe impl Sync for ModMqDiskState {}
+
+impl Drop for ModMqDiskState {
+    fn drop(&mut self) {
+        if let Some(f) = self.cbs.drop_ctx {
+            // SAFETY: module drop callback matches `cbs.ctx`.
+            unsafe { f(self.cbs.ctx) };
+        }
+    }
+}
+
+fn mod_mq_disk_getgeo(disk: &Disk, geo: &mut HdGeometry) -> Result<(), KernelError> {
+    let st = disk
+        .private
+        .get()
+        .and_then(|p| p.downcast_ref::<ModMqDiskState>())
+        .ok_or(KernelError::NotTty)?;
+    let Some(f) = st.cbs.getgeo else {
+        return Err(KernelError::NotTty);
+    };
+    let mut out = HkHdGeometry::default();
+    // SAFETY: `out` is valid; `disk.private` keeps `cbs.ctx` alive.
+    let rc = unsafe { f(st.cbs.ctx, &raw mut out) };
+    if rc == 0 {
+        geo.heads = out.heads;
+        geo.sectors = out.sectors;
+        geo.cylinders = out.cylinders;
+        geo.start = out.start;
+        Ok(())
+    } else {
+        Err(errno_to_err(rc))
+    }
+}
+
+fn mod_mq_disk_ioctl(disk: &Disk, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    let st = disk
+        .private
+        .get()
+        .and_then(|p| p.downcast_ref::<ModMqDiskState>())
+        .ok_or(KernelError::NotTty)?;
+    let Some(f) = st.cbs.ioctl else {
+        return Err(KernelError::NotTty);
+    };
+    let mut ret = 0i64;
+    // SAFETY: `ret` is valid; `disk.private` keeps `cbs.ctx` alive.
+    let rc = unsafe { f(st.cbs.ctx, cmd, arg, &raw mut ret) };
+    if rc == 0 {
+        Ok(ret)
+    } else {
+        Err(errno_to_err(rc))
+    }
+}
+
+/// Allocate and publish a blk-mq `Disk` (`add_disk`).
+///
+/// On failure, if `cbs` is non-null, `cbs.drop_ctx(cbs.ctx)` is invoked before
+/// returning null.
+///
+/// # Safety
+/// `name[..name_len]`, `limits`, `mq` must be valid; `parent`, `owner`, `cbs` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_disk_add_mq(
+    major: u16,
+    first_minor: u16,
+    minors: u16,
+    name: *const u8,
+    name_len: usize,
+    sectors: u64,
+    limits: *const HkQueueLimits,
+    volatile_cache: bool,
+    read_only: bool,
+    parent: *const HkDevice,
+    owner: *const HkModWeak,
+    mq: *const HkBlkMq,
+    cbs: *const HkMqDiskCallbacks,
+    err_out: *mut i32,
+) -> *mut HkDiskHandle {
+    let mut cbs_guard = if cbs.is_null() {
+        None
+    } else {
+        // SAFETY: caller contract.
+        let c = unsafe { *cbs };
+        Some((
+            c,
+            DropCtx {
+                ptr: c.ctx,
+                drop_fn: c.drop_ctx,
+            },
+        ))
+    };
+    if limits.is_null() || mq.is_null() {
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let dname = match unsafe { str_from_raw(name, name_len) } {
+        Ok(s) => String::from(s),
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    // SAFETY: caller contract.
+    let ql = queue_limits_from_abi(unsafe { *limits });
+    // SAFETY: `mq` is a live `Arc<BlkMq>`; borrow and clone a new ref.
+    let mq_borrow = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(mq.cast::<BlkMq>()) });
+    let q = RequestQueue::new_mq_arc(Arc::clone(&mq_borrow), ql, volatile_cache);
+    let disk = match Disk::new(major, first_minor, minors, dname, sectors, q, read_only) {
+        Ok(d) => d,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    // SAFETY: caller contract.
+    if let Some(m) = unsafe { owner_upgrade(owner) } {
+        disk.owner.call_once(|| m);
+    }
+    if let Some((c, mut guard)) = cbs_guard.take() {
+        let has_getgeo = c.getgeo.is_some();
+        let has_ioctl = c.ioctl.is_some();
+        guard.disarm();
+        match try_box(ModMqDiskState { cbs: c }) {
+            Ok(priv_state) => {
+                disk.private.call_once(|| priv_state);
+                if has_getgeo {
+                    disk.getgeo.call_once(|| mod_mq_disk_getgeo);
+                }
+                if has_ioctl {
+                    disk.ioctl.call_once(|| mod_mq_disk_ioctl);
+                }
+            }
+            Err(e) => {
+                set_err(err_out, e);
+                return core::ptr::null_mut();
+            }
+        }
+    }
+    let parent_guard = if parent.is_null() {
+        None
+    } else {
+        // SAFETY: caller contract.
+        Some(unsafe { device_arc_borrow(parent) })
+    };
+    let bdev = match add_disk(disk, parent_guard.as_deref()) {
+        Ok(b) => b,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    match try_box(ModDiskHandle { bdev: bdev.clone() }) {
+        Ok(h) => Box::into_raw(h).cast::<HkDiskHandle>(),
+        Err(e) => {
+            crate::block::genhd::del_gendisk(&bdev.disk);
+            set_err(err_out, e);
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_disk_add_mq);
+
+// ============================================================================
+// 4. Opaque SkBuff, Network Device, and NAPI C-ABI
+// ============================================================================
+
+/// Allocate an `SkBuff` with `headroom` and `data_len` bytes of tailroom.
+/// Returns null on OOM.
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_skb_alloc(headroom: usize, data_len: usize, gfp_atomic: bool) -> *mut HkSkb {
+    let gfp = if gfp_atomic { Gfp::ATOMIC } else { Gfp::KERNEL };
+    match SkBuff::alloc(headroom, data_len, gfp) {
+        Some(skb) => Box::into_raw(skb).cast::<HkSkb>(),
+        None => core::ptr::null_mut(),
+    }
+}
+export_symbol!(hk_skb_alloc);
+
+/// Append `len` bytes to `skb` and return a writable pointer to the appended region,
+/// or null if `skb` lacks sufficient tailroom.
+///
+/// # Safety
+/// `skb` must be an exclusively owned `*mut HkSkb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_put(skb: *mut HkSkb, len: usize) -> *mut u8 {
+    if skb.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let s = unsafe { &mut *skb.cast::<SkBuff>() };
+    match s.put(len) {
+        Some(slice) => slice.as_mut_ptr(),
+        None => core::ptr::null_mut(),
+    }
+}
+export_symbol!(hk_skb_put);
+
+/// Return a pointer to the packet bytes of `skb`.
+///
+/// # Safety
+/// `skb` must be a valid `*const HkSkb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_data(skb: *const HkSkb) -> *const u8 {
+    if skb.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: caller contract.
+    unsafe { &*skb.cast::<SkBuff>() }.data().as_ptr()
+}
+export_symbol!(hk_skb_data);
+
+/// Return the packet length in bytes of `skb`.
+///
+/// # Safety
+/// `skb` must be a valid `*const HkSkb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_len(skb: *const HkSkb) -> usize {
+    if skb.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    unsafe { &*skb.cast::<SkBuff>() }.len()
+}
+export_symbol!(hk_skb_len);
+
+/// Free an owned `SkBuff`.
+///
+/// # Safety
+/// `skb` must be null or an owned `*mut HkSkb` (from `hk_skb_alloc` or `xmit`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_free(skb: *mut HkSkb) {
+    if !skb.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Box::from_raw(skb.cast::<SkBuff>()) });
+    }
+}
+export_symbol!(hk_skb_free);
+
+/// Deliver an owned received `SkBuff` to the network stack (`netif_receive_skb`),
+/// attaching `dev` as `skb.dev`.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`; `skb` must be an owned `*mut HkSkb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netif_receive_skb(dev: *const HkNetDev, skb: *mut HkSkb) {
+    if skb.is_null() {
+        return;
+    }
+    // SAFETY: caller transfers ownership of `skb`.
+    let mut s = unsafe { Box::from_raw(skb.cast::<SkBuff>()) };
+    if !dev.is_null() {
+        // SAFETY: `dev` is a live `Arc<NetDevice>`; borrow and clone.
+        let d = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(dev.cast::<NetDevice>()) });
+        s.dev = Some(Arc::clone(&d));
+    }
+    netdev_core::netif_receive_skb(s);
+}
+export_symbol!(hk_netif_receive_skb);
+
+struct ModNetDevOps {
+    ops: HkNetDevOps,
+    mac: [u8; 6],
+}
+
+// SAFETY: module warrants netdev ops context is Send + Sync.
+unsafe impl Send for ModNetDevOps {}
+// SAFETY: same as Send.
+unsafe impl Sync for ModNetDevOps {}
+
+impl Drop for ModNetDevOps {
+    fn drop(&mut self) {
+        if let Some(f) = self.ops.drop_ctx {
+            // SAFETY: module drop callback matches `ops.ctx`.
+            unsafe { f(self.ops.ctx) };
+        }
+    }
+}
+
+impl NetDeviceOps for ModNetDevOps {
+    fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError> {
+        let raw = Box::into_raw(skb).cast::<HkSkb>();
+        // SAFETY: transfers ownership of `raw` to module `xmit`, which frees it via `hk_skb_free`.
+        let rc = unsafe { (self.ops.xmit)(self.ops.ctx, raw) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(errno_to_err(rc))
+        }
+    }
+
+    fn mac_address(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    fn mtu(&self) -> u32 {
+        if self.ops.mtu != 0 {
+            self.ops.mtu
+        } else {
+            1500
+        }
+    }
+
+    fn max_mtu(&self) -> u32 {
+        if self.ops.max_mtu != 0 {
+            self.ops.max_mtu
+        } else {
+            self.mtu()
+        }
+    }
+
+    fn open(&self, dev: &NetDevice) -> Result<(), KernelError> {
+        let Some(f) = self.ops.open else {
+            return Ok(());
+        };
+        // SAFETY: `dev` is live for the duration of `open`.
+        let rc = unsafe { f(self.ops.ctx, core::ptr::from_ref(dev).cast::<HkNetDev>()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(errno_to_err(rc))
+        }
+    }
+
+    fn stop(&self, dev: &NetDevice) -> Result<(), KernelError> {
+        let Some(f) = self.ops.stop else {
+            return Ok(());
+        };
+        // SAFETY: `dev` is live for the duration of `stop`.
+        let rc = unsafe { f(self.ops.ctx, core::ptr::from_ref(dev).cast::<HkNetDev>()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(errno_to_err(rc))
+        }
+    }
+
+    fn set_promisc(&self, enable: bool) {
+        if let Some(f) = self.ops.set_promisc {
+            // SAFETY: module callback contract.
+            unsafe { f(self.ops.ctx, enable) };
+        }
+    }
+
+    fn ethtool_info(&self) -> EthtoolInfo {
+        let Some(f) = self.ops.ethtool_info else {
+            return EthtoolInfo::default();
+        };
+        let mut raw = HkEthtoolInfo {
+            driver: [0; HK_ETH_GSTRING_LEN],
+            driver_len: 0,
+            has_driver: false,
+            has_link_settings: false,
+            duplex: crate::net::ethtool::DUPLEX_UNKNOWN,
+            port: crate::net::ethtool::PORT_OTHER,
+            autoneg: crate::net::ethtool::AUTONEG_DISABLE,
+            has_ring: false,
+            has_channels: false,
+            speed: crate::net::ethtool::SPEED_UNKNOWN,
+            supported: 0,
+            advertising: 0,
+            ring: HkEthtoolRing::default(),
+            channels: HkEthtoolChannels::default(),
+        };
+        // SAFETY: `raw` is a valid writable `HkEthtoolInfo`.
+        unsafe { f(self.ops.ctx, &raw mut raw) };
+        let driver = if raw.has_driver {
+            let n = usize::from(raw.driver_len).min(HK_ETH_GSTRING_LEN);
+            core::str::from_utf8(&raw.driver[..n])
+                .ok()
+                .map(DriverName::new)
+        } else {
+            None
+        };
+        EthtoolInfo {
+            driver,
+            has_link_settings: raw.has_link_settings,
+            speed: raw.speed,
+            duplex: raw.duplex,
+            port: raw.port,
+            autoneg: raw.autoneg,
+            supported: raw.supported,
+            advertising: raw.advertising,
+            ring: raw.has_ring.then_some(EthtoolRing {
+                rx_max_pending: raw.ring.rx_max_pending,
+                tx_max_pending: raw.ring.tx_max_pending,
+                rx_pending: raw.ring.rx_pending,
+                tx_pending: raw.ring.tx_pending,
+            }),
+            channels: raw.has_channels.then_some(EthtoolChannels {
+                max_rx: raw.channels.max_rx,
+                max_tx: raw.channels.max_tx,
+                max_other: raw.channels.max_other,
+                max_combined: raw.channels.max_combined,
+                rx_count: raw.channels.rx_count,
+                tx_count: raw.channels.tx_count,
+                other_count: raw.channels.other_count,
+                combined_count: raw.channels.combined_count,
+            }),
+        }
+    }
+}
+
+/// Allocate and register an Ethernet `NetDevice` in `init_net_ns`.
+///
+/// If `ops.post_alloc` is set, it is invoked with the allocated `*const HkNetDev`
+/// after `parent` is attached and before `register_netdev` publishes the interface,
+/// allowing the driver to capture a `HkNetDevWeak` before `open()`/`xmit()` can run.
+///
+/// On failure, `ops.drop_ctx(ops.ctx)` is invoked before returning null.
+///
+/// # Safety
+/// `template[..template_len]`, `mac` (6 bytes), and `ops` must be valid; `parent` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_register(
+    template: *const u8,
+    template_len: usize,
+    mac: *const u8,
+    parent: *const HkDevice,
+    init_carrier_off: bool,
+    ops: *const HkNetDevOps,
+    err_out: *mut i32,
+) -> *mut HkNetDev {
+    if ops.is_null() {
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    if mac.is_null() {
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let tmpl = match unsafe { str_from_raw(template, template_len) } {
+        Ok(s) => s,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    let mut mac_arr = [0u8; 6];
+    // SAFETY: caller contract (`mac` points to 6 readable bytes).
+    unsafe { core::ptr::copy_nonoverlapping(mac, mac_arr.as_mut_ptr(), 6) };
+    ctx_guard.disarm();
+    let mod_ops = match try_arc(ModNetDevOps {
+        ops: ops_val,
+        mac: mac_arr,
+    }) {
+        Ok(a) => a,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    let (rtnl, dev) = crate::net::alloc_netdev(tmpl, mac_arr, LinkInfo::ETHER, mod_ops);
+    if !parent.is_null() {
+        // SAFETY: caller contract.
+        let p = unsafe { device_arc_borrow(parent) };
+        dev.parent.call_once(|| Arc::clone(&p));
+    }
+    if init_carrier_off {
+        dev.init_carrier_off();
+    }
+    if let Some(post) = ops_val.post_alloc {
+        // SAFETY: `dev` is a live `Arc<NetDevice>` for the duration of `post_alloc`.
+        unsafe { post(ops_val.ctx, Arc::as_ptr(&dev).cast::<HkNetDev>()) };
+    }
+    let out = Arc::clone(&dev);
+    crate::net::register_netdev(rtnl, dev);
+    Arc::into_raw(out).cast_mut().cast::<HkNetDev>()
+}
+export_symbol!(hk_netdev_register);
+
+/// Unregister `dev` (`unregister_netdev`, synchronously waiting for all other
+/// references to drain) and release the caller's `Arc<NetDevice>`.
+///
+/// # Safety
+/// `dev` must be null or an owned pointer returned by `hk_netdev_register`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_unregister(dev: *mut HkNetDev) {
+    if dev.is_null() {
+        return;
+    }
+    // SAFETY: caller transfers ownership of the registration's `Arc<NetDevice>`.
+    let d = unsafe { Arc::from_raw(dev.cast::<NetDevice>()) };
+    crate::net::unregister_netdev(&d);
+    drop(d);
+}
+export_symbol!(hk_netdev_unregister);
+
+/// Create a weak reference (`Box<Weak<NetDevice>>`) from a borrowed `*const HkNetDev`.
+///
+/// # Safety
+/// `dev` must be a live `*const HkNetDev` owned by an `Arc<NetDevice>`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_downgrade(dev: *const HkNetDev) -> *mut HkNetDevWeak {
+    if dev.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `dev` is a live `Arc<NetDevice>`.
+    let d = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(dev.cast::<NetDevice>()) });
+    match try_box(Arc::downgrade(&d)) {
+        Ok(b) => Box::into_raw(b).cast::<HkNetDevWeak>(),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+export_symbol!(hk_netdev_downgrade);
+
+/// Upgrade a `HkNetDevWeak` to a strong `*mut HkNetDev` (must be released with
+/// `hk_netdev_put`). Returns null if the device has been unregistered.
+///
+/// # Safety
+/// `weak` must be null or a valid pointer from `hk_netdev_downgrade`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_weak_upgrade(weak: *const HkNetDevWeak) -> *mut HkNetDev {
+    if weak.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    match unsafe { &*weak.cast::<Weak<NetDevice>>() }.upgrade() {
+        Some(a) => Arc::into_raw(a).cast_mut().cast::<HkNetDev>(),
+        None => core::ptr::null_mut(),
+    }
+}
+export_symbol!(hk_netdev_weak_upgrade);
+
+/// Drop a strong `*mut HkNetDev` obtained from `hk_netdev_weak_upgrade`.
+///
+/// # Safety
+/// `dev` must be null or an owned pointer returned by `hk_netdev_weak_upgrade`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_put(dev: *mut HkNetDev) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Arc::from_raw(dev.cast::<NetDevice>()) });
+    }
+}
+export_symbol!(hk_netdev_put);
+
+/// Free a `HkNetDevWeak` returned by `hk_netdev_downgrade`.
+///
+/// # Safety
+/// `weak` must be null or an owned pointer from `hk_netdev_downgrade`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_weak_free(weak: *mut HkNetDevWeak) {
+    if !weak.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Box::from_raw(weak.cast::<Weak<NetDevice>>()) });
+    }
+}
+export_symbol!(hk_netdev_weak_free);
+
+/// Copy the interface name of `dev` into `(buf, cap)`, returning its full length.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`; `buf` must be writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_name(dev: *const HkNetDev, buf: *mut u8, cap: usize) -> usize {
+    if dev.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    let name = unsafe { &*dev.cast::<NetDevice>() }.name();
+    // SAFETY: caller contract.
+    unsafe { copy_str_out(&name, buf, cap) }
+}
+export_symbol!(hk_netdev_name);
+
+/// Return `dev.carrier_ok()`.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_carrier_ok(dev: *const HkNetDev) -> bool {
+    if dev.is_null() {
+        return false;
+    }
+    // SAFETY: caller contract.
+    unsafe { &*dev.cast::<NetDevice>() }.carrier_ok()
+}
+export_symbol!(hk_netdev_carrier_ok);
+
+/// Signal carrier on (`netif_carrier_on`).
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_carrier_on(dev: *const HkNetDev) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*dev.cast::<NetDevice>() }.netif_carrier_on();
+    }
+}
+export_symbol!(hk_netdev_carrier_on);
+
+/// Signal carrier off (`netif_carrier_off`).
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_carrier_off(dev: *const HkNetDev) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*dev.cast::<NetDevice>() }.netif_carrier_off();
+    }
+}
+export_symbol!(hk_netdev_carrier_off);
+
+/// Return `dev.netif_running()`.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_running(dev: *const HkNetDev) -> bool {
+    if dev.is_null() {
+        return false;
+    }
+    // SAFETY: caller contract.
+    unsafe { &*dev.cast::<NetDevice>() }.netif_running()
+}
+export_symbol!(hk_netdev_running);
+
+/// Account a received packet of `len` bytes on `dev.stats`.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_rx_packet(dev: *const HkNetDev, len: usize) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*dev.cast::<NetDevice>() }.stats.rx_packet(len);
+    }
+}
+export_symbol!(hk_netdev_rx_packet);
+
+/// Increment `dev.stats.multicast`.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_inc_multicast(dev: *const HkNetDev) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*dev.cast::<NetDevice>() }.stats.inc_multicast();
+    }
+}
+export_symbol!(hk_netdev_inc_multicast);
+
+/// Increment `dev.stats.rx_errors`.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_inc_rx_errors(dev: *const HkNetDev) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*dev.cast::<NetDevice>() }.stats.inc_rx_errors();
+    }
+}
+export_symbol!(hk_netdev_inc_rx_errors);
+
+/// Increment `dev.stats.rx_dropped`.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_inc_rx_dropped(dev: *const HkNetDev) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*dev.cast::<NetDevice>() }.stats.inc_rx_dropped();
+    }
+}
+export_symbol!(hk_netdev_inc_rx_dropped);
+
+struct ModNapiPoller {
+    poll_fn: unsafe extern "C" fn(*mut c_void, usize) -> usize,
+    ctx: DropCtx,
+}
+
+impl NapiPoll for ModNapiPoller {
+    fn poll(&self, _napi: &Napi, budget: usize) -> usize {
+        // SAFETY: module poll callback contract (softnet thread context).
+        unsafe { (self.poll_fn)(self.ctx.as_ptr(), budget) }
+    }
+}
+
+struct ModNapiHandle {
+    napi: Arc<Napi>,
+    _poller: Arc<dyn NapiPoll>,
+}
+
+/// Create a NAPI polling context attached to `poll_fn(ctx, budget)`.
+///
+/// On failure, `drop_ctx(ctx)` is invoked before returning null.
+///
+/// # Safety
+/// `poll_fn` must be sound while the NAPI handle is enabled.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_napi_create(
+    weight: usize,
+    poll_fn: unsafe extern "C" fn(*mut c_void, usize) -> usize,
+    ctx: *mut c_void,
+    drop_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
+    err_out: *mut i32,
+) -> *mut HkNapi {
+    let mut ctx_guard = DropCtx {
+        ptr: ctx,
+        drop_fn: drop_ctx,
+    };
+    ctx_guard.disarm();
+    let poller: Arc<dyn NapiPoll> = match try_arc(ModNapiPoller {
+        poll_fn,
+        ctx: DropCtx {
+            ptr: ctx,
+            drop_fn: drop_ctx,
+        },
+    }) {
+        Ok(a) => a,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    let napi = Napi::new(weight);
+    let weak = Arc::downgrade(&poller);
+    netif_napi_add(&napi, weak);
+    match try_box(ModNapiHandle {
+        napi,
+        _poller: poller,
+    }) {
+        Ok(b) => Box::into_raw(b).cast::<HkNapi>(),
+        Err(e) => {
+            set_err(err_out, e);
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_napi_create);
+
+/// Enable `napi` (`napi_enable`).
+///
+/// # Safety
+/// `napi` must be a valid pointer returned by `hk_napi_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_napi_enable(napi: *const HkNapi) {
+    if !napi.is_null() {
+        // SAFETY: caller contract.
+        let h = unsafe { &*napi.cast::<ModNapiHandle>() };
+        napi_enable(&h.napi);
+    }
+}
+export_symbol!(hk_napi_enable);
+
+/// Disable `napi` (`napi_disable`; sleeps until any running poll completes).
+///
+/// # Safety
+/// `napi` must be a valid pointer returned by `hk_napi_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_napi_disable(napi: *const HkNapi) {
+    if !napi.is_null() {
+        // SAFETY: caller contract.
+        let h = unsafe { &*napi.cast::<ModNapiHandle>() };
+        napi_disable(&h.napi);
+    }
+}
+export_symbol!(hk_napi_disable);
+
+/// Schedule `napi` for polling on this CPU's softnet thread (IRQ-safe).
+///
+/// # Safety
+/// `napi` must be a valid pointer returned by `hk_napi_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_napi_schedule(napi: *const HkNapi) {
+    if !napi.is_null() {
+        // SAFETY: caller contract.
+        let h = unsafe { &*napi.cast::<ModNapiHandle>() };
+        napi_schedule(&h.napi);
+    }
+}
+export_symbol!(hk_napi_schedule);
+
+/// Complete a NAPI poll from inside `poll_fn` (`napi_complete_done`).
+///
+/// # Safety
+/// `napi` must be a valid pointer returned by `hk_napi_create`, called while
+/// `poll_fn` is executing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_napi_complete_done(napi: *const HkNapi, work_done: usize) -> bool {
+    if napi.is_null() {
+        return false;
+    }
+    // SAFETY: caller contract.
+    let h = unsafe { &*napi.cast::<ModNapiHandle>() };
+    napi_complete_done(&h.napi, work_done)
+}
+export_symbol!(hk_napi_complete_done);
+
+/// Return the number of polls executed on `napi`.
+///
+/// # Safety
+/// `napi` must be a valid pointer returned by `hk_napi_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_napi_polls(napi: *const HkNapi) -> u64 {
+    if napi.is_null() {
+        return 0;
+    }
+    // SAFETY: caller contract.
+    unsafe { &*napi.cast::<ModNapiHandle>() }.napi.polls()
+}
+export_symbol!(hk_napi_polls);
+
+/// Destroy a disabled NAPI handle (`netif_napi_del` + drop poller/ctx).
+///
+/// # Safety
+/// `napi` must be null or an owned pointer from `hk_napi_create` that has been
+/// disabled via `hk_napi_disable`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_napi_destroy(napi: *mut HkNapi) {
+    if !napi.is_null() {
+        // SAFETY: caller contract.
+        let h = unsafe { Box::from_raw(napi.cast::<ModNapiHandle>()) };
+        netif_napi_del(&h.napi);
+        drop(h);
+    }
+}
+export_symbol!(hk_napi_destroy);

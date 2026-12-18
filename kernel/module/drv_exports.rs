@@ -70,12 +70,12 @@ use super::fs_abi::HkFile;
 // ============================================================================
 
 #[inline]
-fn errno_to_err(rc: i32) -> KernelError {
+pub(super) fn errno_to_err(rc: i32) -> KernelError {
     KernelError::from_errno(rc.unsigned_abs() as i32).unwrap_or(KernelError::Io)
 }
 
 #[inline]
-fn set_err(err_out: *mut i32, e: KernelError) {
+pub(super) fn set_err(err_out: *mut i32, e: KernelError) {
     if !err_out.is_null() {
         // SAFETY: caller provided a valid writable `err_out`.
         unsafe { *err_out = e.to_errno_neg() };
@@ -86,7 +86,7 @@ fn set_err(err_out: *mut i32, e: KernelError) {
 ///
 /// # Safety
 /// If `len > 0`, `ptr` must point to `len` readable bytes.
-unsafe fn str_from_raw<'a>(ptr: *const u8, len: usize) -> Result<&'a str, KernelError> {
+pub(super) unsafe fn str_from_raw<'a>(ptr: *const u8, len: usize) -> Result<&'a str, KernelError> {
     if len == 0 {
         return Ok("");
     }
@@ -102,7 +102,7 @@ unsafe fn str_from_raw<'a>(ptr: *const u8, len: usize) -> Result<&'a str, Kernel
 ///
 /// # Safety
 /// If `cap > 0`, `buf` must be writable for `cap` bytes.
-unsafe fn copy_str_out(src: &str, buf: *mut u8, cap: usize) -> usize {
+pub(super) unsafe fn copy_str_out(src: &str, buf: *mut u8, cap: usize) -> usize {
     let bytes = src.as_bytes();
     if !buf.is_null() && cap > 0 {
         let n = bytes.len().min(cap);
@@ -116,7 +116,9 @@ unsafe fn copy_str_out(src: &str, buf: *mut u8, cap: usize) -> usize {
 ///
 /// # Safety
 /// `dev` must point to a live `Device` owned by an `Arc<Device>`.
-unsafe fn device_arc_borrow(dev: *const HkDevice) -> core::mem::ManuallyDrop<Arc<Device>> {
+pub(super) unsafe fn device_arc_borrow(
+    dev: *const HkDevice,
+) -> core::mem::ManuallyDrop<Arc<Device>> {
     // SAFETY: `Device` is always allocated inside `Arc<Device>`.
     core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(dev.cast::<Device>()) })
 }
@@ -125,7 +127,7 @@ unsafe fn device_arc_borrow(dev: *const HkDevice) -> core::mem::ManuallyDrop<Arc
 ///
 /// # Safety
 /// `owner` must be null or a valid pointer returned by `hk_this_module_weak`.
-unsafe fn owner_upgrade(owner: *const HkModWeak) -> Option<Arc<Module>> {
+pub(super) unsafe fn owner_upgrade(owner: *const HkModWeak) -> Option<Arc<Module>> {
     if owner.is_null() {
         return None;
     }
@@ -134,18 +136,18 @@ unsafe fn owner_upgrade(owner: *const HkModWeak) -> Option<Arc<Module>> {
 }
 
 /// Owned raw context pointer with optional drop callback.
-struct DropCtx {
-    ptr: *mut c_void,
-    drop_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+pub(super) struct DropCtx {
+    pub(super) ptr: *mut c_void,
+    pub(super) drop_fn: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
 impl DropCtx {
     #[inline]
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.drop_fn = None;
     }
     #[inline]
-    fn as_ptr(&self) -> *mut c_void {
+    pub(super) fn as_ptr(&self) -> *mut c_void {
         self.ptr
     }
 }
@@ -2625,9 +2627,9 @@ pub unsafe extern "C" fn hk_pci_cfg_write32(dev: *const HkDevice, off: u8, val: 
 }
 export_symbol!(hk_pci_cfg_write32);
 
-struct ModIrqHandler {
-    func: unsafe extern "C" fn(u32, *mut c_void) -> i32,
-    ctx: DropCtx,
+pub(super) struct ModIrqHandler {
+    pub(super) func: unsafe extern "C" fn(u32, *mut c_void) -> i32,
+    pub(super) ctx: DropCtx,
 }
 
 impl IrqHandler for ModIrqHandler {
@@ -3533,8 +3535,54 @@ fn mod_disk_ioctl(disk: &Disk, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     }
 }
 
-struct ModDiskHandle {
-    bdev: Arc<BlockDevice>,
+pub(super) struct ModDiskHandle {
+    pub(super) bdev: Arc<BlockDevice>,
+}
+
+pub(super) fn queue_limits_from_abi(lim: HkQueueLimits) -> QueueLimits {
+    let def = QueueLimits::default();
+    QueueLimits {
+        logical_block_size: if lim.logical_block_size != 0 {
+            lim.logical_block_size
+        } else {
+            def.logical_block_size
+        },
+        physical_block_size: if lim.physical_block_size != 0 {
+            lim.physical_block_size
+        } else {
+            def.physical_block_size
+        },
+        max_sectors: if lim.max_sectors != 0 {
+            lim.max_sectors
+        } else {
+            def.max_sectors
+        },
+        max_hw_sectors: if lim.max_hw_sectors != 0 {
+            lim.max_hw_sectors
+        } else {
+            def.max_hw_sectors
+        },
+        max_segments: if lim.max_segments != 0 {
+            lim.max_segments
+        } else {
+            def.max_segments
+        },
+        max_segment_size: if lim.max_segment_size != 0 {
+            lim.max_segment_size
+        } else {
+            def.max_segment_size
+        },
+        dma_alignment: if lim.dma_alignment != 0 {
+            lim.dma_alignment
+        } else {
+            def.dma_alignment
+        },
+        io_min: lim.io_min,
+        io_opt: lim.io_opt,
+        alignment_offset: lim.alignment_offset,
+        rotational: lim.rotational,
+        nowait: lim.nowait,
+    }
 }
 
 /// Allocate and publish a bio-based `Disk` (`add_disk`).
@@ -3580,14 +3628,7 @@ pub unsafe extern "C" fn hk_disk_add(
         }
     };
     // SAFETY: caller contract.
-    let lim = unsafe { *limits };
-    let ql = QueueLimits {
-        logical_block_size: lim.logical_block_size,
-        physical_block_size: lim.physical_block_size,
-        dma_alignment: lim.dma_alignment,
-        rotational: lim.rotational,
-        ..QueueLimits::default()
-    };
+    let ql = queue_limits_from_abi(unsafe { *limits });
     ctx_guard.disarm();
     let drv = match try_arc(ModBlockDriver { ops: ops_val }) {
         Ok(a) => a,

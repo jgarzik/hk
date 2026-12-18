@@ -114,6 +114,15 @@ pub fn register_blkdev_dyn(
     Ok(major)
 }
 
+/// Unregister block major `major` previously registered under `name`
+/// (Linux `unregister_blkdev`).
+pub fn unregister_blkdev(major: DevMajor, name: &str) {
+    let mut m = MAJORS.lock();
+    if m.get(&major).is_some_and(|n| n.as_ref() == name) {
+        m.remove(&major);
+    }
+}
+
 // ============================================================================
 // Bios
 // ============================================================================
@@ -535,10 +544,15 @@ impl RequestQueue {
 
     /// Queue of a blk-mq driver
     pub fn new_mq(mq: BlkMq, limits: QueueLimits, write_cache: bool) -> Self {
+        Self::new_mq_arc(arc_nofail(mq), limits, write_cache)
+    }
+
+    /// Queue of a blk-mq driver sharing an existing `Arc<BlkMq>`
+    pub fn new_mq_arc(mq: Arc<BlkMq>, limits: QueueLimits, write_cache: bool) -> Self {
         let fqs = flush_queues(mq.nr_hw_queues());
         Self {
             limits,
-            kind: QueueKind::Mq(arc_nofail(mq)),
+            kind: QueueKind::Mq(mq),
             write_cache,
             fua: false,
             fqs,

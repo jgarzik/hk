@@ -563,6 +563,33 @@ pub fn dma_sync_for_device_raw(dma_addr: u64, size: usize, direction: DmaDirecti
     }
 }
 
+/// Map a raw buffer for streaming DMA respecting `dma_mask`.
+///
+/// # Safety
+/// `size` bytes at `cpu_addr` stay allocated, and are not otherwise accessed
+/// against `direction`, until [`dma_unmap_single_raw`].
+pub unsafe fn dma_map_single_raw(
+    dma_mask: u64,
+    cpu_addr: *const u8,
+    size: usize,
+    direction: DmaDirection,
+) -> Option<u64> {
+    let cfg = DmaConfig {
+        dma_mask,
+        coherent_dma_mask: dma_mask,
+    };
+    ops()?
+        .map_single(&cfg, cpu_addr, size, direction)
+        .map(|a| a.as_u64())
+}
+
+/// Unmap a streaming DMA mapping previously created by [`dma_map_single_raw`].
+pub fn dma_unmap_single_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
+    if let Some(ops) = ops() {
+        ops.unmap_single(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction);
+    }
+}
+
 /// Free coherent DMA memory
 ///
 /// # Safety
