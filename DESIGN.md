@@ -48,7 +48,9 @@ resident kernel from loadable hardware drivers:
 |  Block (brd, virtio_blk)        | Net (e1000, virtio_net)            |
 |  Virtio (virtio, virtio_pci)    | SCSI (scsi_mod, sd_mod, sg)        |
 |  USB (usbcore, xhci_hcd,        | Filesystems (vfat, jbd2, ext4)     |
-|       usb_storage, ftdi_sio)    | Future: AHCI, NVMe, graphics, hid  |
+|       usb_storage, ftdi_sio)    | Graphics (simpledrm, virtio_gpu)   |
+|  ATA (libata, libahci, ahci)    | Input (atkbd, pcspkr, usbhid,      |
+|                                 |        virtio_input); Future: NVMe |
 +----------------------------------------------------------------------+
 ```
 
@@ -129,11 +131,13 @@ The versioned `#[repr(C)]` kernel/driver ABI (`kernel/module/drv_abi.rs`,
 into independent Cargo workspaces with zero crate dependency from `modules/`
 on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
 `virtio_blk`), network (`e1000`, `virtio_net`), virtio (`virtio`,
-`virtio_pci`), SCSI (`scsi_mod`, `sd_mod`, `sg`), USB (`usbcore`,
-`xhci_hcd`, `usb_storage`, `ftdi_sio`), and filesystems (`vfat`, `jbd2`,
+`virtio_pci`), SCSI (`scsi_mod`, `sd_mod`, `sg`), ATA (`libata`,
+`libahci`, `ahci`), USB (`usbcore`, `xhci_hcd`, `usb_storage`,
+`ftdi_sio`), input (`atkbd`, `pcspkr`, `usbhid`, `virtio_input`),
+graphics (`simpledrm`, `virtio_gpu`), and filesystems (`vfat`, `jbd2`,
 `ext4`)—build and ship unconditionally as `.ko` modules under `modules/`.
-`kernel/hw/` retains only bus cores, DMA/MMIO primitives, ACPI, RTC, early
-serial, and early GOP console support:
+`kernel/hw/` retains only bus cores, DMA/MMIO primitives, firmware
+loading, ACPI, RTC, and early serial console support:
 
 - Hardware-touching bus cores and early boot consoles stay in `kernel/hw/`
   or `kernel/arch/`; generic protocol and policy layers stay out of

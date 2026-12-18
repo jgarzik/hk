@@ -25,7 +25,7 @@ are gated on both architectures against the reference Linux kernel.
 |---|-------|----------|
 | 9 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
 | 10 | M3 — rest of the bus/DT cleanup | after the drivers settle |
-| 11 | K — remaining `.ko` driver ABI & graphics split | micro-macrokernel boundary (`DESIGN.md`) |
+| 11 | K — remaining `.ko` driver ABI | micro-macrokernel boundary (`DESIGN.md`) |
 | 12 | M5 — split functions over 150 lines | pure moves |
 | 13 | S1 — idioms | small, wide |
 | 14 | S2 — docs | last: describes the final code |
@@ -52,15 +52,15 @@ verification pending on Dell OptiPlex 3020); UEFI boot; RTL8168g.
 - aarch64 DT information in its own type, not AcpiInfo; remaining
   "(stub for now)" banners.
 
-## 11. K — remaining `.ko` driver ABI & graphics split
+## 11. K — remaining `.ko` driver ABI
 
 Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
 
-- Extend the `#[repr(C)]` driver ABI for future driver classes (NVMe,
-  firmware loading).
-- Move `SimpleDRM` and future real-hardware drivers into `modules/` as they
-  are implemented, leaving only arch support, core subsystems, generic class
-  cores, early consoles, and essential virtual filesystems in `kernel/`.
+- Extend the `#[repr(C)]` driver ABI for future driver classes (NVMe).
+- Place new real-hardware graphics and peripheral drivers under `modules/`
+  as they are implemented, leaving only arch support, core subsystems,
+  generic class cores (`kernel/gfx/` DRM/fbcon core), early consoles, and
+  essential virtual filesystems in `kernel/`.
 
 ## 12–14. M5, S1, S2
 

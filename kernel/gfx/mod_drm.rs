@@ -563,7 +563,6 @@ impl GfxDriver for ModDrmDev {
             handle,
             pitch,
             size,
-            phys_addr: 0,
         })
     }
 
@@ -586,10 +585,6 @@ impl GfxDriver for ModDrmDev {
         entry.handle_closed = true;
         st.reap_dead_dumbs();
         Ok(())
-    }
-
-    fn get_fb_mmap_info(&self, _offset: u64) -> Option<(u64, u64)> {
-        None
     }
 
     fn has_fb(&self, file_id: u64, fb_id: u32) -> bool {

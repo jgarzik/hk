@@ -559,6 +559,165 @@ def run_virtio_gpu_case(arch: str, timeout_s: float = 60.0) -> None:
                     proc.kill()
 
 
+def run_simpledrm_case(timeout_s: float = 60.0) -> None:
+    """Verify simpledrm.ko modalias autoload (platform:simple-framebuffer),
+    /dev/dri/card0 lifecycle (modprobe -> rmmod -> reload), and fbcon output on
+    a 1024x768 firmware framebuffer."""
+    name = "simpledrm"
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    serial_log = LOG_DIR / f"gfx_{name}.serial.log"
+    ppm_path = LOG_DIR / f"gfx_{name}.ppm"
+    if serial_log.exists():
+        serial_log.unlink()
+    if ppm_path.exists():
+        ppm_path.unlink()
+
+    iso_tree = ROOT / "target" / "iso"
+    if not (iso_tree / "boot" / "kernel").exists():
+        raise RuntimeError("target/iso not populated; run 'make iso MACHINE=qemu-gfx' first")
+
+    script = (
+        "#!/bin/sh\n"
+        "/bin/mkdir -p /dev /proc /sys\n"
+        "/sbin/mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n"
+        "/sbin/mount -t proc proc /proc 2>/dev/null || true\n"
+        "/sbin/mount -t sysfs sysfs /sys 2>/dev/null || true\n"
+        "ma=$(/bin/cat /sys/bus/platform/devices/simple-framebuffer/modalias 2>/dev/null)\n"
+        "if [ \"$ma\" != 'platform:simple-framebuffer' ]; then\n"
+        "    /bin/echo \"SIMPLEDRM_FAIL:modalias=$ma\" > /dev/ttyS0\n"
+        "    /bin/sleep 5\n"
+        "    exit 1\n"
+        "fi\n"
+        "/sbin/modprobe \"$ma\"\n"
+        "if [ ! -e /dev/dri/card0 ]; then\n"
+        "    /bin/echo 'SIMPLEDRM_FAIL:no_card0_after_modprobe' > /dev/ttyS0\n"
+        "    /bin/sleep 5\n"
+        "    exit 1\n"
+        "fi\n"
+        "/sbin/rmmod simpledrm\n"
+        "if [ -e /dev/dri/card0 ]; then\n"
+        "    /bin/echo 'SIMPLEDRM_FAIL:card0_survived_rmmod' > /dev/ttyS0\n"
+        "    /bin/sleep 5\n"
+        "    exit 1\n"
+        "fi\n"
+        "/sbin/modprobe simpledrm\n"
+        "if [ ! -e /dev/dri/card0 ]; then\n"
+        "    /bin/echo 'SIMPLEDRM_FAIL:no_card0_after_reload' > /dev/ttyS0\n"
+        "    /bin/sleep 5\n"
+        "    exit 1\n"
+        "fi\n"
+        "/bin/echo 'Hello from hk simpledrm.ko + fbcon!' > /dev/tty1\n"
+        "/bin/echo 'SIMPLEDRM_READY' > /dev/ttyS0\n"
+        "/bin/sleep 15\n"
+    ).encode("ascii")
+
+    with tempfile.TemporaryDirectory(prefix="hk-gfx-simpledrm-") as tmpdir:
+        tmp = Path(tmpdir)
+        mon_sock = tmp / "monitor.sock"
+        stage = tmp / "iso"
+        shutil.copytree(iso_tree, stage)
+        with (stage / "boot" / "initramfs.cpio").open("ab") as f:
+            f.write(build_cpio_newc_file("simpledrm-init", script, 0o100755))
+        (stage / "boot" / "grub" / "grub.cfg").write_text(
+            "insmod all_video\n"
+            "insmod font\n"
+            "insmod gfxterm\n"
+            "loadfont unicode\n"
+            "set gfxmode=1024x768x32,auto\n"
+            "set gfxpayload=keep\n"
+            "terminal_output gfxterm\n"
+            "set timeout=0\n"
+            "set default=0\n"
+            "insmod multiboot2\n"
+            'menuentry "hk simpledrm" {\n'
+            "    multiboot2 /boot/kernel console=ttyS0 console=tty0 root=/dev/ram0 rdinit=/simpledrm-init\n"
+            "    module2 /boot/initramfs.cpio initramfs\n"
+            "    boot\n"
+            "}\n"
+        )
+        iso_path = tmp / "simpledrm-x86.iso"
+        subprocess.run(
+            ["grub-mkrescue", "-o", str(iso_path), str(stage)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        accel = ["-enable-kvm", "-cpu", "host"] if (
+            os.path.exists("/dev/kvm")
+            and os.access("/dev/kvm", os.R_OK | os.W_OK)
+            and not os.environ.get("NO_KVM")
+        ) else ["-cpu", "max"]
+        cmd = [
+            "qemu-system-x86_64",
+            "-m", "512M",
+            "-smp", "2",
+            *accel,
+            "-cdrom", str(iso_path),
+            "-boot", "d",
+            "-vga", "std",
+            "-display", "none",
+            "-serial", f"file:{serial_log}",
+            "-monitor", f"unix:{mon_sock},server,nowait",
+            "-no-reboot",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + timeout_s
+            matched = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                if serial_log.exists():
+                    text = serial_log.read_text(errors="replace")
+                    if (
+                        "KERNEL PANIC" in text
+                        or "MIGHT_ALLOC:FAIL" in text
+                        or "LOCKDEP:FAIL" in text
+                        or "SIMPLEDRM_FAIL:" in text
+                    ):
+                        raise RuntimeError(f"{name}: guest failed:\n{text}")
+                    if "simpledrm: " in text and "SIMPLEDRM_READY" in text:
+                        matched = True
+                        break
+                time.sleep(0.1)
+            if not matched:
+                text = serial_log.read_text(errors="replace") if serial_log.exists() else ""
+                raise RuntimeError(f"{name}: timed out waiting for SIMPLEDRM_READY:\n{text}")
+
+            time.sleep(0.5)
+            send_monitor_cmd(mon_sock, f"screendump {ppm_path}")
+            for _ in range(20):
+                if ppm_path.exists() and ppm_path.stat().st_size > 100:
+                    break
+                time.sleep(0.1)
+            if not ppm_path.exists():
+                raise RuntimeError(f"{name}: QEMU did not produce screendump {ppm_path}")
+
+            w, h, non_black, ncolors = parse_ppm(ppm_path)
+            print(
+                f"check-gfx [{name}]: screendump {w}x{h}, "
+                f"non_black_pixels={non_black}, colors={ncolors}"
+            )
+            if w < 800 or h < 600:
+                raise RuntimeError(f"{name}: unexpected screen geometry {w}x{h}")
+            if non_black < 500 or ncolors < 2:
+                raise RuntimeError(
+                    f"{name}: screen appears blank (non_black={non_black}, colors={ncolors})"
+                )
+        finally:
+            try:
+                if proc.poll() is None and mon_sock.exists():
+                    send_monitor_cmd(mon_sock, "quit")
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
 def main() -> int:
     gfx_iso = ROOT / "target" / "qemu-gfx.iso"
     if not gfx_iso.exists():
@@ -614,12 +773,13 @@ def main() -> int:
         expect_text="vio",
     )
 
+    run_simpledrm_case()
     run_virtio_gpu_case("x86_64")
     run_virtio_gpu_case("aarch64")
 
     print(
         "check-gfx: PASSED (fbcon + vgacon + sendkey[atkbd,usbhid,virtio_input] "
-        "+ virtio-gpu[x86_64,aarch64])"
+        "+ simpledrm + virtio-gpu[x86_64,aarch64])"
     )
     return 0
 

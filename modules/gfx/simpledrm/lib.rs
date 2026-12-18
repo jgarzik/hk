@@ -147,7 +147,9 @@ pub fn blit_sg_rect(
 
         while rem > 0 && run_idx < src_runs.len() {
             let run = &src_runs[run_idx];
-            let in_run = src_off - run_start;
+            let Some(in_run) = src_off.checked_sub(run_start) else {
+                break;
+            };
             let avail = run.len().saturating_sub(in_run);
             let dst_avail = dst.len().saturating_sub(dst_off);
             let take = rem.min(avail).min(dst_avail).min(chunk.len());
@@ -175,7 +177,7 @@ mod ko {
     use core::sync::atomic::{AtomicPtr, Ordering};
 
     use hk_mod::dma::{IoMem, IoRemap, phys_to_virt};
-    use hk_mod::drm::{DrmDev, DrmOps, boot_fb_info, format as drm_fmt};
+    use hk_mod::drm::{DrmDev, DrmOps, boot_fb_info};
     use hk_mod::drv_abi::HkDrmSgEntry;
     use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
     use hk_mod::sync::SleepMutex;
@@ -207,6 +209,7 @@ mod ko {
         fb_width: u32,
         fb_height: u32,
         fb_pitch: u32,
+        fb_format: u32,
         fb_bpp: u32,
         state: SleepMutex<SimpleDrmState>,
     }
@@ -223,7 +226,7 @@ mod ko {
             if resource_id == 0 || width == 0 || height == 0 || sg.is_empty() {
                 return EINVAL;
             }
-            if drm_fmt::bytes_per_pixel(format) != Some(self.fb_bpp) {
+            if format != self.fb_format {
                 return EINVAL;
             }
             let Some(pitch) = dumb_pitch(width, self.fb_bpp) else {
@@ -373,6 +376,7 @@ mod ko {
             fb_width: fb.width,
             fb_height: fb.height,
             fb_pitch: fb.pitch,
+            fb_format: fb.format,
             fb_bpp,
             state,
         };

@@ -114,6 +114,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-simpledrm"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-usb-storage"
 version = "0.3.0"
 dependencies = [

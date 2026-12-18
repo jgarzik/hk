@@ -7,15 +7,9 @@
 //! ## Architecture
 //!
 //! ```text
-//! Firmware (GRUB/DTB) → FramebufferInfo
-//!                         ↓
-//! Userspace (libdrm) → /dev/dri/cardX
-//!                         ↓
-//!                   SimpleDRM Driver
-//!                         ↓
-//!                   DRM Text Console → ConsoleDriver
-//!                         ↓
-//!                   Screen Output
+//! Firmware (GRUB/DTB) → FramebufferInfo → fbcon / simple-framebuffer platform device
+//!                                               ↓
+//! Userspace (libdrm) → /dev/dri/cardX ← loadable .ko DRM drivers (simpledrm, virtio_gpu)
 //! ```
 //!
 //! ## Minimum ioctls for dumb buffer path
@@ -109,7 +103,7 @@ impl From<GfxError> for KernelError {
 /// Drivers implement this trait to provide hardware-specific functionality.
 /// The core DRM subsystem handles ioctl dispatch and object management.
 pub trait GfxDriver: Send + Sync {
-    /// Driver name (e.g., "simplegfx")
+    /// Driver name (e.g., "simpledrm", "virtio_gpu")
     fn name(&self) -> &str;
 
     /// Driver description
@@ -180,9 +174,6 @@ pub trait GfxDriver: Send + Sync {
 
     /// Destroy a dumb buffer owned by `file_id`
     fn destroy_dumb(&self, file_id: u64, handle: u32) -> Result<(), GfxError>;
-
-    /// Get framebuffer physical address for mmap
-    fn get_fb_mmap_info(&self, offset: u64) -> Option<(u64, u64)>;
 
     /// True if framebuffer `fb_id` exists and is accessible to `file_id`.
     fn has_fb(&self, _file_id: u64, _fb_id: u32) -> bool {
@@ -466,9 +457,37 @@ pub fn get_gfx_device(minor: u32) -> Option<Arc<GfxCharDevice>> {
         .cloned()
 }
 
+/// Publish the `simple-framebuffer` platform device with a `modalias` sysfs
+/// attribute (`platform:simple-framebuffer`) so userspace coldplug / `udev`
+/// autoloads `simpledrm.ko` when firmware provided a linear framebuffer.
+fn register_simple_framebuffer_device(fb: &FramebufferInfo) {
+    use crate::base::platform::{PlatformDevice, platform_device_register};
+    use crate::fs::kernfs;
+    use core::fmt::Write as _;
+
+    let Ok(dev) = platform_device_register(PlatformDevice {
+        name: "simple-framebuffer",
+        compatible: &[],
+        base: Some(fb.phys_addr),
+        irq: None,
+    }) else {
+        return;
+    };
+    let _ = dev.create_file(
+        b"modalias",
+        0o444,
+        kernfs::show(|o| {
+            let _ = writeln!(o, "platform:simple-framebuffer");
+        }),
+    );
+}
+
 /// Initialize the DRM subsystem
 pub fn init() {
     DRM_CLASS.register();
+    if let Some(fb) = get_boot_framebuffer() {
+        register_simple_framebuffer_device(fb);
+    }
     crate::printkln!("gfx: subsystem initialized");
 }
 

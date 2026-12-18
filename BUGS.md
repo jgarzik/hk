@@ -1158,15 +1158,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
     (`net/tcp/timewait.rs` `TimeWait::new`, its timer, bhash owner and
     ehash entries) before touching the bound.
 
-## DRM dumb buffers are the boot framebuffer only
-
-**Location**: `hw/gfx/simplegfx.rs` (`create_dumb`)
-
-DRM_IOCTL_MODE_CREATE_DUMB returns the firmware framebuffer when the
-size and depth match it, else ENOMEM; Linux simpledrm allocates any
-dumb buffer from shmem and blits it on page flip
-(drm_gem_shmem_dumb_create).
-
 ## Namespace file gaps
 
 **Location**: `fs/pseudo/nsfs.rs`, `ns/setns.rs`

@@ -216,8 +216,6 @@ pub struct GfxFramebuffer {
     pub depth: u32,
     /// Handle to backing buffer (GEM handle in real DRM)
     pub handle: u32,
-    /// Physical address (for simplegfx)
-    pub phys_addr: u64,
 }
 
 impl GfxFramebuffer {
@@ -239,7 +237,6 @@ impl GfxFramebuffer {
             bpp,
             depth,
             handle,
-            phys_addr: 0,
         }
     }
 }

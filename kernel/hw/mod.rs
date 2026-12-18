@@ -5,7 +5,6 @@
 pub mod acpi;
 pub mod dma;
 pub mod firmware;
-pub mod gfx;
 pub mod mmio;
 pub mod pci;
 pub mod rtc;
