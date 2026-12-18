@@ -435,17 +435,19 @@ impl VpDevice {
         let notify = self.notify.sub(off, 2).ok_or(ENODEV)?;
         let lay = Layout::new(num);
         let mem = DmaCoherent::alloc(DMA_MASK_64, lay.size, FRAME_SIZE, false).ok_or(ENODEV)?;
-        let d = mem.dma_addr().raw();
+        let base = mem.dma_addr();
+        let avail = base.offset(lay.avail).ok_or(ENODEV)?;
+        let used = base.offset(lay.used).ok_or(ENODEV)?;
         self.w16(common::Q_SIZE, num);
-        self.w64(common::Q_DESC, d);
-        self.w64(common::Q_AVAIL, d + lay.avail as u64);
-        self.w64(common::Q_USED, d + lay.used as u64);
+        self.w64(common::Q_DESC, base.raw());
+        self.w64(common::Q_AVAIL, avail.raw());
+        self.w64(common::Q_USED, used.raw());
         self.w16(common::Q_ENABLE, 1);
 
         Ok(HkVirtqueueInfo {
             mem: HkVqMem {
                 cpu_addr: mem.cpu_addr(),
-                dma_addr: d,
+                dma_addr: base.raw(),
                 size: lay.size,
                 owner: core::ptr::from_ref::<Self>(self) as usize,
             },

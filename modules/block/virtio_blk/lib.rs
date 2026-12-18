@@ -14,11 +14,11 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
+use core::mem::{MaybeUninit, offset_of};
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use hk_mod::dev::DeviceRef;
-use hk_mod::dma::{DmaCoherent, DmaDirection, DmaMapping, FRAME_SIZE, phys_to_virt};
+use hk_mod::dma::{DmaAddr, DmaDirection, DmaMapping, DmaRing, phys_to_virt};
 use hk_mod::drv_abi::{
     HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice, HkHdGeometry,
     HkMqDiskCallbacks, HkMqOps, HkQueueLimits,
@@ -69,7 +69,6 @@ const T_FLUSH: u32 = 4;
 const S_OK: u8 = 0;
 const S_UNSUPP: u8 = 2;
 
-const SLOT: usize = 32;
 const PAGE: u32 = 4096;
 const VD_MINORS: u16 = 16;
 const MAX_SEGS: u32 = 4096 / 16 - 2;
@@ -118,11 +117,32 @@ mod driver {
     const RESET_OK: u8 = 1;
     const RESET_FAILED: u8 = 2;
 
+    /// One coherent request header + status byte slot in `VbQueue::pool` (32 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BlkSlot {
+        ty: u32,
+        reserved: u32,
+        sector: u64,
+        status: u8,
+        _pad: [u8; 15],
+    }
+
+    const _: () = assert!(core::mem::size_of::<BlkSlot>() == 32);
+
+    hk_mod::pod!(BlkSlot {
+        ty,
+        reserved,
+        sector,
+        status,
+        _pad,
+    });
+
     struct VbQueue {
         vdev: VirtioDevRef,
         dma_mask: u64,
         vq: Option<Virtqueue>,
-        pool: Option<DmaCoherent>,
+        pool: Option<DmaRing<BlkSlot>>,
         reset_state: Arc<AtomicU8>,
         slots: Vec<Slot>,
         free: Vec<u16>,
@@ -158,10 +178,10 @@ mod driver {
                 if let Some(q) = vq {
                     let _ = self.vdev.del_vqs([q]);
                 }
-                if let Some(p) = pool {
-                    // SAFETY: device was reset before freeing this queue's header pool.
-                    unsafe { p.free() };
-                }
+                drop(pool);
+            } else if let Some(p) = pool {
+                // Device ignored reset: leak header pool so hardware cannot DMA into freed pages.
+                core::mem::forget(p);
             }
         }
     }
@@ -180,30 +200,17 @@ mod driver {
                 vq_ref.num() / 2
             };
             let dma_mask = vdev.dma_mask();
-            let pool = DmaCoherent::alloc(dma_mask, tags as usize * SLOT, FRAME_SIZE, false)
-                .ok_or(ENOMEM)?;
+            let pool =
+                DmaRing::<BlkSlot>::alloc(dma_mask, usize::from(tags), false).ok_or(ENOMEM)?;
             let mut slots = Vec::new();
-            if slots.try_reserve_exact(tags as usize).is_err() {
-                // SAFETY: `pool` was never given to the device.
-                unsafe { pool.free() };
-                return Err(ENOMEM);
-            }
+            slots
+                .try_reserve_exact(usize::from(tags))
+                .map_err(|_| ENOMEM)?;
             for _ in 0..tags {
                 let inline_cap = INLINE_SEGS.min(max_segs);
-                let tbl = match try_vec(inline_cap + 2, Desc::default()) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        // SAFETY: `pool` was never given to the device.
-                        unsafe { pool.free() };
-                        return Err(e);
-                    }
-                };
+                let tbl = try_vec(inline_cap + 2, Desc::default())?;
                 let mut maps = Vec::new();
-                if maps.try_reserve_exact(inline_cap).is_err() {
-                    // SAFETY: `pool` was never given to the device.
-                    unsafe { pool.free() };
-                    return Err(ENOMEM);
-                }
+                maps.try_reserve_exact(inline_cap).map_err(|_| ENOMEM)?;
                 slots.push(Slot {
                     bio: None,
                     table: tbl,
@@ -213,30 +220,13 @@ mod driver {
                 });
             }
             let mut free = Vec::new();
-            if free.try_reserve_exact(tags as usize).is_err() {
-                // SAFETY: `pool` was never given to the device.
-                unsafe { pool.free() };
-                return Err(ENOMEM);
-            }
+            free.try_reserve_exact(usize::from(tags))
+                .map_err(|_| ENOMEM)?;
             for t in (0..tags).rev() {
                 free.push(t);
             }
-            let big = match BigTables::new(BIG_TABLES, max_segs + 2, max_segs) {
-                Ok(b) => b,
-                Err(e) => {
-                    // SAFETY: `pool` was never given to the device.
-                    unsafe { pool.free() };
-                    return Err(e);
-                }
-            };
-            let segs = match try_vec(max_segs, HkBioSeg::default()) {
-                Ok(s) => s,
-                Err(e) => {
-                    // SAFETY: `pool` was never given to the device.
-                    unsafe { pool.free() };
-                    return Err(e);
-                }
-            };
+            let big = BigTables::new(BIG_TABLES, max_segs + 2, max_segs)?;
+            let segs = try_vec(max_segs, HkBioSeg::default())?;
             Ok(Self {
                 vdev: vdev.clone(),
                 dma_mask,
@@ -262,29 +252,38 @@ mod driver {
         }
 
         #[inline]
-        fn pool(&self) -> DmaCoherent {
-            self.pool.expect("VbQueue::pool live until drop")
+        fn pool(&self) -> &DmaRing<BlkSlot> {
+            self.pool.as_ref().expect("VbQueue::pool live until drop")
         }
 
-        fn hdr_dma(&self, t: u16) -> u64 {
-            self.pool().dma_addr().raw() + (t as usize * SLOT) as u64
+        fn hdr_dma(&self, t: u16) -> DmaAddr {
+            self.pool()
+                .dma_addr_of(usize::from(t))
+                .expect("virtio-blk tag in bounds")
         }
 
-        fn status_ptr(&self, t: u16) -> *mut u8 {
-            // SAFETY: slot `t` status byte lies inside coherent `pool`.
-            unsafe { self.pool().cpu_addr().add(t as usize * SLOT + 16) }
+        fn status_dma(&self, t: u16) -> DmaAddr {
+            self.hdr_dma(t)
+                .offset(offset_of!(BlkSlot, status))
+                .expect("virtio-blk status offset")
         }
 
         fn write_hdr(&self, t: u16, ty: u32, sector: u64) {
-            // SAFETY: slot `t` header lies inside coherent `pool`.
-            let h = unsafe { self.pool().cpu_addr().add(t as usize * SLOT) };
-            // SAFETY: writing 16-byte virtio_blk_outhdr + 1-byte status sentinel.
-            unsafe {
-                core::ptr::write_volatile(h.cast::<u32>(), ty.to_le());
-                core::ptr::write_volatile(h.add(4).cast::<u32>(), 0);
-                core::ptr::write_volatile(h.add(8).cast::<u64>(), sector.to_le());
-                core::ptr::write_volatile(self.status_ptr(t), 0xff);
-            }
+            self.pool().write(
+                usize::from(t),
+                BlkSlot {
+                    ty: ty.to_le(),
+                    reserved: 0,
+                    sector: sector.to_le(),
+                    status: 0xff,
+                    _pad: [0; 15],
+                },
+            );
+        }
+
+        fn read_status(&self, t: u16) -> u8 {
+            self.pool()
+                .read_field(usize::from(t), offset_of!(BlkSlot, status))
         }
 
         fn fill(
@@ -299,15 +298,7 @@ mod driver {
             let d = dma_dir(op);
             let write = op == BioOp::Read;
             maps.clear();
-            set_chain(
-                table,
-                0,
-                Sg {
-                    addr: self.hdr_dma(t),
-                    len: 16,
-                },
-                false,
-            );
+            set_chain(table, 0, Sg::new(self.hdr_dma(t), 16), false);
             let got = bio.rq_fill_segs(&mut self.segs[..n]);
             if got != n {
                 return false;
@@ -321,27 +312,11 @@ mod driver {
                     maps.clear();
                     return false;
                 };
-                let addr = m.dma_addr().raw();
+                let addr = m.dma_addr();
                 maps.push(m);
-                set_chain(
-                    table,
-                    k + 1,
-                    Sg {
-                        addr,
-                        len: seg.len as u32,
-                    },
-                    write,
-                );
+                set_chain(table, k + 1, Sg::new(addr, seg.len as u32), write);
             }
-            set_chain(
-                table,
-                table.len() - 1,
-                Sg {
-                    addr: self.hdr_dma(t) + 16,
-                    len: 1,
-                },
-                true,
-            );
+            set_chain(table, table.len() - 1, Sg::new(self.status_dma(t), 1), true);
             true
         }
 
@@ -377,7 +352,7 @@ mod driver {
             .ok_or(())?;
             if self
                 .vq_mut()
-                .add_indirect(m.dma_addr().raw(), table.len() as u16, t as usize)
+                .add_indirect(m.dma_addr(), table.len() as u16, t as usize)
                 .is_err()
             {
                 return Err(());
@@ -461,8 +436,7 @@ mod driver {
                         self.big.put((big_tbl, big_maps));
                     }
                 }
-                // SAFETY: device wrote status byte before pushing `t` to used ring.
-                let st = unsafe { core::ptr::read_volatile(self.status_ptr(t)) };
+                let st = self.read_status(t);
                 let res = match st {
                     S_OK => Ok(()),
                     S_UNSUPP => Err(EOPNOTSUPP),

@@ -168,6 +168,65 @@ pub struct VirtioGpuMemEntry {
     pub padding: u32,
 }
 
+hk_mod::pod!(
+    VirtioGpuCtrlHdr {
+        type_,
+        flags,
+        fence_id,
+        ctx_id,
+        ring_idx,
+        padding,
+    };
+    VirtioGpuRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    VirtioGpuDisplayOne { r, enabled, flags };
+    VirtioGpuResourceCreate2d {
+        hdr,
+        resource_id,
+        format,
+        width,
+        height,
+    };
+    VirtioGpuResourceUnref {
+        hdr,
+        resource_id,
+        padding,
+    };
+    VirtioGpuSetScanout {
+        hdr,
+        r,
+        scanout_id,
+        resource_id,
+    };
+    VirtioGpuResourceFlush {
+        hdr,
+        r,
+        resource_id,
+        padding,
+    };
+    VirtioGpuTransferToHost2d {
+        hdr,
+        r,
+        offset,
+        resource_id,
+        padding,
+    };
+    VirtioGpuResourceAttachBacking {
+        hdr,
+        resource_id,
+        nr_entries,
+    };
+    VirtioGpuMemEntry {
+        addr,
+        length,
+        padding,
+    };
+);
+
 /// Map kernel `hk_mod::drm::format` tag to VirtIO GPU 2D format + bytes/pixel.
 pub const fn map_gpu_format(abi_fmt: u32) -> (u32, u32) {
     match abi_fmt {
@@ -204,12 +263,10 @@ mod driver {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::ffi::c_void;
-    use core::mem::size_of;
-    use core::ptr::{copy_nonoverlapping, read_volatile, write_bytes};
-    use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use core::mem::{offset_of, size_of};
+    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
-    use core::sync::atomic::AtomicU32;
-    use hk_mod::dma::{DmaBox, dma_rmb, dma_wmb};
+    use hk_mod::dma::{DmaAddr, DmaBox, Pod, dma_rmb, dma_wmb};
     use hk_mod::drm::{DrmDev, DrmOps, format as drm_fmt};
     use hk_mod::drv_abi::{HkDevice, HkDrmSgEntry};
     use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ETIMEDOUT, ModResult};
@@ -221,7 +278,7 @@ mod driver {
     };
 
     use super::{
-        MAX_SCANOUTS, VirtioGpuCtrlHdr, VirtioGpuMemEntry, VirtioGpuRect,
+        MAX_SCANOUTS, VirtioGpuCtrlHdr, VirtioGpuDisplayOne, VirtioGpuMemEntry, VirtioGpuRect,
         VirtioGpuResourceAttachBacking, VirtioGpuResourceCreate2d, VirtioGpuResourceFlush,
         VirtioGpuResourceUnref, VirtioGpuRespDisplayInfo, VirtioGpuSetScanout,
         VirtioGpuTransferToHost2d, cmd, map_gpu_format, valid_scanout_mode,
@@ -270,28 +327,23 @@ mod driver {
         fn exec_raw(
             &self,
             st: &mut CtrlState,
-            cmd_dma: u64,
+            cmd_dma: DmaAddr,
             cmd_len: u32,
-            resp_dma: u64,
             resp_len: u32,
-            resp_cpu: *mut u8,
         ) -> ModResult<u32> {
             if self.unloading.load(Ordering::Acquire) {
                 return Err(ENODEV);
             }
-            // SAFETY: `resp_cpu` is a live coherent DMA buffer of `resp_len` bytes.
-            unsafe { write_bytes(resp_cpu, 0, resp_len as usize) };
+            let resp_dma = {
+                let resp = st.resp_buf.as_ref().ok_or(ENODEV)?;
+                resp.zero_range(0, resp_len as usize);
+                resp.dma_addr()
+            };
             self.done.reinit();
             dma_wmb();
 
-            let out_sg = [Sg {
-                addr: cmd_dma,
-                len: cmd_len,
-            }];
-            let in_sg = [Sg {
-                addr: resp_dma,
-                len: resp_len,
-            }];
+            let out_sg = [Sg::new(cmd_dma, cmd_len)];
+            let in_sg = [Sg::new(resp_dma, resp_len)];
             {
                 let mut q = self.vqs.lock();
                 let Some(vq) = q.ctrl_vq.as_mut() else {
@@ -322,36 +374,26 @@ mod driver {
                 return Err(ENODEV);
             }
             dma_rmb();
-            // SAFETY: `resp_cpu` holds at least `size_of::<VirtioGpuCtrlHdr>()` bytes.
-            let hdr = unsafe { read_volatile(resp_cpu.cast::<VirtioGpuCtrlHdr>()) };
+            let hdr: VirtioGpuCtrlHdr = st.resp_buf.as_ref().ok_or(ENODEV)?.read_volatile(0);
             Ok(u32::from_le(hdr.type_))
         }
 
         /// Submit a POD command `req` expecting `VIRTIO_GPU_RESP_OK_NODATA`.
-        fn exec_nodata<T: Copy>(&self, st: &mut CtrlState, req: &T) -> ModResult<()> {
+        fn exec_nodata<T: Pod>(&self, st: &mut CtrlState, req: &T) -> ModResult<()> {
             let cmd_len = size_of::<T>();
-            let (cmd_cpu, cmd_dma, cmd_sz) = match st.cmd_buf.as_ref() {
-                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64(), b.size()),
-                None => return Err(ENODEV),
+            let cmd_dma = {
+                let cmd_buf = st.cmd_buf.as_ref().ok_or(ENODEV)?;
+                if cmd_len > cmd_buf.size() {
+                    return Err(ENOMEM);
+                }
+                cmd_buf.copy_from_slice(0, req.as_bytes());
+                cmd_buf.dma_addr()
             };
-            let (resp_cpu, resp_dma) = match st.resp_buf.as_ref() {
-                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64()),
-                None => return Err(ENODEV),
-            };
-            if cmd_len > cmd_sz {
-                return Err(ENOMEM);
-            }
-            // SAFETY: `cmd_buf` is coherent DMA memory of `CMD_DMA_BYTES >= cmd_len`.
-            unsafe {
-                copy_nonoverlapping(core::ptr::from_ref(req).cast::<u8>(), cmd_cpu, cmd_len);
-            }
             let rtype = self.exec_raw(
                 st,
                 cmd_dma,
                 cmd_len as u32,
-                resp_dma,
                 size_of::<VirtioGpuCtrlHdr>() as u32,
-                resp_cpu,
             )?;
             if rtype == cmd::RESP_OK_NODATA {
                 Ok(())
@@ -362,40 +404,26 @@ mod driver {
 
         fn query_display_info(&self, num_scanouts: u32) -> ModResult<(u32, u32, u32)> {
             let mut st = self.ctrl.lock();
-            let (cmd_cpu, cmd_dma) = match st.cmd_buf.as_ref() {
-                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64()),
-                None => return Err(ENODEV),
-            };
-            let (resp_cpu, resp_dma) = match st.resp_buf.as_ref() {
-                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64()),
-                None => return Err(ENODEV),
-            };
             let req = VirtioGpuCtrlHdr::new(cmd::GET_DISPLAY_INFO);
             let cmd_len = size_of::<VirtioGpuCtrlHdr>();
-            // SAFETY: `cmd_buf` is large enough for `VirtioGpuCtrlHdr`.
-            unsafe {
-                copy_nonoverlapping(core::ptr::from_ref(&req).cast::<u8>(), cmd_cpu, cmd_len);
-            }
+            let cmd_dma = {
+                let cmd_buf = st.cmd_buf.as_ref().ok_or(ENODEV)?;
+                cmd_buf.write_volatile(0, req);
+                cmd_buf.dma_addr()
+            };
             let resp_len = size_of::<VirtioGpuRespDisplayInfo>();
-            let rtype = self.exec_raw(
-                &mut st,
-                cmd_dma,
-                cmd_len as u32,
-                resp_dma,
-                resp_len as u32,
-                resp_cpu,
-            )?;
+            let rtype = self.exec_raw(&mut st, cmd_dma, cmd_len as u32, resp_len as u32)?;
             if rtype != cmd::RESP_OK_DISPLAY_INFO {
                 return Err(EIO);
             }
             // Read scanout modes directly from DMA `resp_buf` without copying
             // the 408-byte `VirtioGpuRespDisplayInfo` onto the kernel stack.
-            let resp_ptr = resp_cpu.cast::<VirtioGpuRespDisplayInfo>();
+            let resp = st.resp_buf.as_ref().ok_or(ENODEV)?;
+            let pmodes_off = offset_of!(VirtioGpuRespDisplayInfo, pmodes);
             let limit = (num_scanouts as usize).min(MAX_SCANOUTS);
             for idx in 0..limit {
-                // SAFETY: `resp_buf` holds `VirtioGpuRespDisplayInfo` (408 <= 4096 B)
-                // and `idx < MAX_SCANOUTS`.
-                let pm = unsafe { read_volatile(core::ptr::addr_of!((*resp_ptr).pmodes[idx])) };
+                let pm: VirtioGpuDisplayOne =
+                    resp.read_volatile(pmodes_off + idx * size_of::<VirtioGpuDisplayOne>());
                 if let Some((w, h)) = valid_scanout_mode(&pm) {
                     return Ok((idx as u32, w, h));
                 }
@@ -412,14 +440,7 @@ mod driver {
             if sg.is_empty() {
                 return Err(EINVAL);
             }
-            let (base_cmd_cpu, base_cmd_dma, base_cmd_sz) = match st.cmd_buf.as_ref() {
-                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64(), b.size()),
-                None => return Err(ENODEV),
-            };
-            let (resp_cpu, resp_dma) = match st.resp_buf.as_ref() {
-                Some(b) => (b.cpu_addr(), b.dma_addr().as_u64()),
-                None => return Err(ENODEV),
-            };
+            let base_cmd_sz = st.cmd_buf.as_ref().ok_or(ENODEV)?.size();
             let nr_entries = u32::try_from(sg.len()).map_err(|_| EINVAL)?;
             let hdr_sz = size_of::<VirtioGpuResourceAttachBacking>();
             let ent_sz = size_of::<VirtioGpuMemEntry>();
@@ -434,36 +455,39 @@ mod driver {
             };
 
             let mut temp_dma: Option<DmaBox> = None;
-            let (cmd_cpu, cmd_dma) = if total <= base_cmd_sz {
-                (base_cmd_cpu, base_cmd_dma)
+            let cmd_dma = if total <= base_cmd_sz {
+                let cmd_buf = st.cmd_buf.as_ref().ok_or(ENODEV)?;
+                cmd_buf.write_volatile(0, hdr);
+                for (i, e) in sg.iter().enumerate() {
+                    cmd_buf.write_volatile(
+                        hdr_sz + i * ent_sz,
+                        VirtioGpuMemEntry {
+                            addr: e.addr.to_le(),
+                            length: e.len.to_le(),
+                            padding: 0,
+                        },
+                    );
+                }
+                cmd_buf.dma_addr()
             } else {
                 let d = DmaBox::alloc(self.vdev.dma_mask(), total, false).ok_or(ENOMEM)?;
-                let pair = (d.cpu_addr(), d.dma_addr().as_u64());
+                d.write_volatile(0, hdr);
+                for (i, e) in sg.iter().enumerate() {
+                    d.write_volatile(
+                        hdr_sz + i * ent_sz,
+                        VirtioGpuMemEntry {
+                            addr: e.addr.to_le(),
+                            length: e.len.to_le(),
+                            padding: 0,
+                        },
+                    );
+                }
+                let addr = d.dma_addr();
                 temp_dma = Some(d);
-                pair
+                addr
             };
 
-            // SAFETY: `cmd_cpu` has at least `total` bytes of coherent DMA memory.
-            unsafe {
-                copy_nonoverlapping(core::ptr::from_ref(&hdr).cast::<u8>(), cmd_cpu, hdr_sz);
-                let entries_ptr = cmd_cpu.add(hdr_sz).cast::<VirtioGpuMemEntry>();
-                for (i, e) in sg.iter().enumerate() {
-                    entries_ptr.add(i).write(VirtioGpuMemEntry {
-                        addr: e.addr.to_le(),
-                        length: e.len.to_le(),
-                        padding: 0,
-                    });
-                }
-            }
-
-            let res = self.exec_raw(
-                st,
-                cmd_dma,
-                total_u32,
-                resp_dma,
-                size_of::<VirtioGpuCtrlHdr>() as u32,
-                resp_cpu,
-            );
+            let res = self.exec_raw(st, cmd_dma, total_u32, size_of::<VirtioGpuCtrlHdr>() as u32);
             if let Some(d) = temp_dma {
                 if self.reset_failed.load(Ordering::Acquire) {
                     core::mem::forget(d);
