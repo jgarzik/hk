@@ -376,8 +376,6 @@ pub(crate) fn kmain() -> ! {
     hw::net::virtio_net::VIRTIO_NET_DRIVER.register();
     hw::virtio::blk::VIRTIO_BLK_DRIVER.register();
 
-    // RAM disk rd0 (Linux brd_init, a device initcall)
-    let _ = crate::block::create_ramdisk(0, DEFAULT_RAMDISK_SIZE_MB);
     // Late initcalls: shrinker registry, kswapd0 daemon, and fault-injection
     // knobs (Linux failslab_debugfs_init, fail_page_alloc_debugfs)
     mm::shrinker::init();
@@ -524,9 +522,6 @@ fn init_flush_fput() {
     fs::file::flush_delayed_fput();
     task::task_work::task_work_run();
 }
-
-/// Default RAM disk size in MB
-const DEFAULT_RAMDISK_SIZE_MB: u64 = 8;
 
 /// The VFS core (Linux mnt_init): filesystem types, kernfs/sysfs, the
 /// mount tree with /dev

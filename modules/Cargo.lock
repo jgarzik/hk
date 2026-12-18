@@ -7,6 +7,13 @@ name = "hk-mod"
 version = "0.3.0"
 
 [[package]]
+name = "hk-mod-brd"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-ext4"
 version = "0.3.0"
 dependencies = [

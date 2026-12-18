@@ -7,6 +7,7 @@ members = [
     "fs/vfat",
     "fs/jbd2",
     "fs/ext4",
+    "block/brd",
     "scsi/scsi_abi",
     "scsi/scsi_mod",
     "scsi/sd_mod",

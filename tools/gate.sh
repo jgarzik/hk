@@ -49,7 +49,7 @@ serial clippy-lockdep clippy "CLIPPY_FLAGS=-D warnings" "CLIPPY_FEATURES=--featu
 serial test test
 serial test-arm test-arm
 serial test-debian test-debian
-serial build iso build-arm modules-arm disk-image
+serial build iso build-arm modules-arm vfat-image disk-image
 serial build-host-x86_64 -C user host ARCH=x86_64
 serial build-host-aarch64 -C user host ARCH=aarch64
 
