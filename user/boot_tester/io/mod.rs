@@ -12,6 +12,7 @@ pub mod fd_leak;
 pub mod fd_scale;
 pub mod fdget;
 pub mod gencalls;
+pub mod input;
 pub mod last_close;
 pub mod nonblock;
 pub mod nr_open;

@@ -5711,6 +5711,17 @@ Device drivers use thread-context locks (Mutex, RwLock) for their state.
 ISRs only ack the device, set atomics and use IRQ-safe deferral
 (`napi_schedule`, `WaitQueue::wake_*`), deferring work to thread context.
 
+#### 3.10.0 Input Subsystem Locks (`input/`)
+
+| Lock | Type | Context | Order |
+|------|------|---------|-------|
+| `INPUT_MUTEX` (`input/mod.rs`, Linux `input_mutex`) | sleeping `sync::Mutex` | Thread only (`input_register_device`, `input_unregister_device`, `input_register_handler`) | Above `InputDev.mutex`, `InputDev.sysfs_dev`, `EVDEV_TABLE`, `CHARDEV_REGISTRY` |
+| `InputDev.mutex` (`input/mod.rs`) | sleeping `sync::Mutex` | Thread only (`open`/`close`/`grab`/`register_handle`) | Below `INPUT_MUTEX`; above `InputDev.event_lock` |
+| `InputDev.event_lock` (`input/mod.rs`) | `IrqSpinlock<InputDevState>` | Any context (`input_event` from IRQ, `ktimers/N` repeat timer, `input_inject_event`) | Below `InputDev.mutex`; above `Evdev.clients`, `EvdevClient.ring`, `UinputFeedback.ring`, and `InputDevOps::event` (zero allocation under `event_lock`) |
+| `Evdev.clients` -> `EvdevClient.ring` (`input/evdev.rs`) | `IrqSpinlock` | Under `InputDev.event_lock` or `evdev` syscalls | Leaf under `event_lock`; `WaitQueue::wake_all` called after dropping both |
+| `UinputFile.state` (`input/uinput.rs`) | sleeping `sync::Mutex` | Thread only (`uinput` ioctl/write/release) | Above `INPUT_MUTEX` (acquired on `UI_DEV_CREATE` / `UI_DEV_DESTROY` / `release`) |
+| `UinputFeedback.ring` (`input/uinput.rs`) | `IrqSpinlock<FeedbackRing>` | Any context (`InputDevOps::event` under `event_lock`, `uinput` `read`/`poll`) | Leaf under `InputDev.event_lock` |
+
 #### Device IRQ Registration (irq.rs)
 
 | Lock | Type | IRQ class | Order |

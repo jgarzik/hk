@@ -469,6 +469,7 @@ pub fn run_all_tests() {
     io::tty_mode::run_tests();
     io::pty::run_tests();
     io::vt::run_tests();
+    io::input::run_tests();
     proc::cgroup::run_tests();
     proc::cgroup_race::run_tests();
     mm::mempolicy::run_tests();

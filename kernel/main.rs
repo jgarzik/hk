@@ -44,6 +44,7 @@ pub mod uaccess;
 pub mod dt;
 pub mod gfx;
 pub mod hw;
+pub mod input;
 pub mod io;
 pub mod net;
 pub mod tty;
@@ -357,6 +358,7 @@ pub(crate) fn kmain() -> ! {
         printkln!("ERR: anon_inodefs: {:?}", e);
     }
     chr_dev_init();
+    input::init();
 
     // Device initcalls (Linux order: buses scanned, drivers registered,
     // each registration probing what it matches; a probe may register
