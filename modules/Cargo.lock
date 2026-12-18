@@ -15,6 +15,14 @@ name = "hk-mod"
 version = "0.3.0"
 
 [[package]]
+name = "hk-mod-ahci"
+version = "0.3.0"
+dependencies = [
+ "hk-ata-abi",
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-atkbd"
 version = "0.3.0"
 dependencies = [
@@ -54,6 +62,14 @@ dependencies = [
 name = "hk-mod-jbd2"
 version = "0.3.0"
 dependencies = [
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-libahci"
+version = "0.3.0"
+dependencies = [
+ "hk-ata-abi",
  "hk-mod",
 ]
 

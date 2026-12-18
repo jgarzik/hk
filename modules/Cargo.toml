@@ -20,6 +20,8 @@ members = [
     "scsi/sg",
     "ata/ata_abi",
     "ata/libata",
+    "ata/libahci",
+    "ata/ahci",
     "usb/usb_abi",
     "usb/core",
     "usb/host/xhci_hcd",
