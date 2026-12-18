@@ -623,7 +623,12 @@ mod driver {
             let mut q = core.vqs.lock();
             (q.ctrl_vq.take(), q.cursor_vq.take())
         };
-        let _ = core.vdev.del_vqs(cq.into_iter().chain(kq));
+        if core.reset_failed.load(Ordering::Acquire) {
+            // Device ignored reset; leak ring DMA memory so hardware cannot DMA into freed pages.
+            core::mem::forget((cq, kq));
+        } else {
+            let _ = core.vdev.del_vqs(cq.into_iter().chain(kq));
+        }
     }
 
     fn probe_inner(vdev_raw: *const HkVirtioDev) -> ModResult<Box<GpuBound>> {

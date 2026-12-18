@@ -582,6 +582,7 @@ fn handle_event_locked(
         EV_REP if code_u <= 1 && value >= 0 && st.rep[code_u] != value as u32 => {
             st.rep[code_u] = value as u32;
             let _ = dev.ops.event(dev, type_, code, value);
+            st.sync = false;
             pass_event_locked(st, type_, code, value);
         }
         _ => {}

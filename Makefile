@@ -30,7 +30,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 # Usage: make iso MACHINE=dell
 MACHINE ?=
 
-.PHONY: all build debug user modules modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
+.PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
 .PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-gfx
 
 # Default: build everything (kernel, user binaries, ISO)

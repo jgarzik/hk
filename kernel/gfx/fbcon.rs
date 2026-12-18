@@ -33,8 +33,11 @@ pub trait FbFlushOps: Send + Sync {
     fn flush(&self, x: u32, y: u32, w: u32, h: u32);
 
     /// Restore the `fbcon` hardware scanout (e.g. on VT switch / `KD_TEXT`
-    /// while a DRM client still holds its card fd open).
-    fn restore_scanout(&self) {}
+    /// while a DRM client still holds its card fd open). Returns `true` if the
+    /// scanout restore already flushed the full framebuffer.
+    fn restore_scanout(&self) -> bool {
+        false
+    }
 }
 
 /// Coalesced pixel damage bounding box (`[x1, x2) x [y1, y2)`).
@@ -118,10 +121,8 @@ fn fbcon_flush_worker() {
         }
     };
     if let Some((restore, rect, ops)) = item {
-        if restore {
-            ops.restore_scanout();
-        }
-        if let Some(r) = rect {
+        let already_flushed = restore && ops.restore_scanout();
+        if !already_flushed && let Some(r) = rect {
             let (x, y, w, h) = r.as_xywh();
             if w > 0 && h > 0 {
                 ops.flush(x, y, w, h);

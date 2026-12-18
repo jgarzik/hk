@@ -631,7 +631,9 @@ impl VcState {
         if bottom > self.rows || top >= bottom || nr == 0 {
             return;
         }
-        if let Some(s) = sw {
+        if let Some(s) = sw
+            && s.supports_hw_scroll()
+        {
             self.flush_dirty_for_scroll(s, top, bottom);
         }
         let region = bottom - top;
@@ -663,7 +665,9 @@ impl VcState {
         if bottom > self.rows || top >= bottom || nr == 0 {
             return;
         }
-        if let Some(s) = sw {
+        if let Some(s) = sw
+            && s.supports_hw_scroll()
+        {
             self.flush_dirty_for_scroll(s, top, bottom);
         }
         let region = bottom - top;
@@ -1063,6 +1067,9 @@ mod tests {
                 }
             }
             fn con_cursor(&self, _vc: &VcState, _enable: bool) {}
+            fn supports_hw_scroll(&self) -> bool {
+                true
+            }
             fn con_scroll(
                 &self,
                 vc: &VcState,

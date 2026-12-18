@@ -250,8 +250,8 @@ impl FbFlushOps for ModFbFlush {
         }
     }
 
-    fn restore_scanout(&self) {
-        let _ = self.dev.state.lock().restore_fbcon_scanout();
+    fn restore_scanout(&self) -> bool {
+        self.dev.state.lock().restore_fbcon_scanout()
     }
 }
 

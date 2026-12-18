@@ -1668,7 +1668,7 @@ impl FileOps for CharDevFileOps {
     }
 
     fn maps_driver_pages(&self, file: &File) -> bool {
-        Self::dev(file).is_ok_and(|d| d.maps_driver_pages())
+        Self::dev(file).is_ok_and(|d| d.maps_driver_pages(file))
     }
 
     unsafe fn map_page(&self, file: &File, off: u64, idx: u64) -> Option<Result<u64, KernelError>> {

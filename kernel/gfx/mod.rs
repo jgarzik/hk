@@ -343,8 +343,8 @@ impl CharDevice for GfxCharDevice {
         Ok(())
     }
 
-    fn maps_driver_pages(&self) -> bool {
-        self.driver.maps_driver_pages()
+    fn maps_driver_pages(&self, file: &File) -> bool {
+        Self::bound_file(file).is_some_and(|(drv, _)| drv.maps_driver_pages())
     }
 
     fn mmap_range(&self, file: &File, offset: u64, len: u64) -> Result<(), KernelError> {

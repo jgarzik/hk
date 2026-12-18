@@ -205,6 +205,8 @@ pub fn con_set_uniscrnmap(arg: u64, perm: bool) -> Result<(), KernelError> {
 // Unicode-to-font maps (`GIO_UNIMAP` / `PIO_UNIMAP` / `PIO_UNIMAPCLR`)
 // =============================================================================
 
+type SharedUnimap = alloc::sync::Arc<Vec<(u16, u16)>>;
+
 pub fn con_clear_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelError> {
     if !perm {
         return Err(KernelError::NotPermitted);
@@ -213,25 +215,27 @@ pub fn con_clear_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), Kerne
     let mut ui = [0u8; 6];
     copy_from_user(&mut ui, arg, 6)?;
     let empty = crate::util::kalloc::try_arc(Vec::new())?;
-    let mut old_maps: Vec<alloc::sync::Arc<Vec<(u16, u16)>>> = Vec::new();
-    {
+    let mut old_maps: [Option<SharedUnimap>; super::MAX_NR_CONSOLES] =
+        [const { None }; super::MAX_NR_CONSOLES];
+    let old_global = {
         let mut g = CONSOLE_SEM.lock();
         if VC_TABLE.lock()[vc_idx].is_none() {
             return Err(KernelError::NoDeviceOrAddress);
         }
-        g.unimap = Some(alloc::sync::Arc::clone(&empty));
-        let tbl = VC_TABLE.lock();
-        for vc in tbl.iter().flatten() {
-            if let Some(prev) = vc
+        let prev_g = g.unimap.replace(alloc::sync::Arc::clone(&empty));
+        for (i, slot) in old_maps.iter_mut().enumerate() {
+            let Some(vc) = VC_TABLE.lock()[i].clone() else {
+                continue;
+            };
+            *slot = vc
                 .draw
                 .lock()
                 .unimap
-                .replace(alloc::sync::Arc::clone(&empty))
-            {
-                let _ = old_maps.try_reserve(1).map(|()| old_maps.push(prev));
-            }
+                .replace(alloc::sync::Arc::clone(&empty));
         }
-    }
+        prev_g
+    };
+    drop(old_global);
     drop(old_maps);
     Ok(())
 }
@@ -261,8 +265,9 @@ pub fn con_set_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
         }
     }
 
-    let mut old_maps: Vec<alloc::sync::Arc<Vec<(u16, u16)>>> = Vec::new();
-    {
+    let mut old_maps: [Option<SharedUnimap>; super::MAX_NR_CONSOLES] =
+        [const { None }; super::MAX_NR_CONSOLES];
+    let old_global = {
         let mut g = CONSOLE_SEM.lock();
         if VC_TABLE.lock()[vc_idx].is_none() {
             return Err(KernelError::NoDeviceOrAddress);
@@ -307,19 +312,20 @@ pub fn con_set_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
             }
         }
         let shared = crate::util::kalloc::try_arc(new_pairs)?;
-        g.unimap = Some(alloc::sync::Arc::clone(&shared));
-        let tbl = VC_TABLE.lock();
-        for vc in tbl.iter().flatten() {
-            if let Some(prev) = vc
+        let prev_g = g.unimap.replace(alloc::sync::Arc::clone(&shared));
+        for (i, slot) in old_maps.iter_mut().enumerate() {
+            let Some(vc) = VC_TABLE.lock()[i].clone() else {
+                continue;
+            };
+            *slot = vc
                 .draw
                 .lock()
                 .unimap
-                .replace(alloc::sync::Arc::clone(&shared))
-            {
-                let _ = old_maps.try_reserve(1).map(|()| old_maps.push(prev));
-            }
+                .replace(alloc::sync::Arc::clone(&shared));
         }
-    }
+        prev_g
+    };
+    drop(old_global);
     drop(old_maps);
     Ok(())
 }

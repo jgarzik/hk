@@ -368,6 +368,10 @@ impl Consw for VgaCon {
         }
     }
 
+    fn supports_hw_scroll(&self) -> bool {
+        true
+    }
+
     fn con_scroll(
         &self,
         vc: &VcState,

@@ -290,6 +290,13 @@ impl GfxDriver for SimpleGfxDevice {
 
         state.framebuffers.remove(pos);
         state.resources.fb_ids.retain(|&id| id != fb_id);
+        if state.crtc.fb_id == fb_id {
+            state.crtc.fb_id = 0;
+            state.crtc.x = 0;
+            state.crtc.y = 0;
+            state.crtc.mode = None;
+            state.crtc.mode_valid = false;
+        }
 
         Ok(())
     }
@@ -366,11 +373,30 @@ impl GfxDriver for SimpleGfxDevice {
         None
     }
 
+    fn has_fb(&self, file_id: u64, fb_id: u32) -> bool {
+        let state = self.state.lock();
+        state
+            .framebuffers
+            .iter()
+            .any(|(owner, fb)| (*owner == 0 || *owner == file_id) && fb.id == fb_id)
+    }
+
     fn file_close(&self, file_id: u64) {
         let mut state = self.state.lock();
+        let active_owned = state
+            .framebuffers
+            .iter()
+            .any(|(owner, fb)| *owner == file_id && fb.id == state.crtc.fb_id);
         state.framebuffers.retain(|(owner, _)| *owner != file_id);
         state.dumb_buffers.retain(|(owner, _, _)| *owner != file_id);
         state.resources.fb_ids = state.framebuffers.iter().map(|(_, fb)| fb.id).collect();
+        if active_owned {
+            state.crtc.fb_id = 0;
+            state.crtc.x = 0;
+            state.crtc.y = 0;
+            state.crtc.mode = None;
+            state.crtc.mode_valid = false;
+        }
     }
 }
 

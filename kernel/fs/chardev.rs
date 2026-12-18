@@ -190,7 +190,7 @@ pub trait CharDevice: Send + Sync {
     }
 
     /// The device maps driver-owned RAM frames via `map_page` (`VM_MIXEDMAP`).
-    fn maps_driver_pages(&self) -> bool {
+    fn maps_driver_pages(&self, _file: &File) -> bool {
         false
     }
 
