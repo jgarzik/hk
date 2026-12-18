@@ -589,14 +589,16 @@ fn prog_info(
     info_out(&info, len, attr.info, uattr)
 }
 
-/// Get object info by fd
+/// Get object info by fd (Linux `bpf_obj_get_info_by_fd`: `EBADF` if closed,
+/// `EINVAL` if open fd is neither a BPF map nor a BPF program).
 fn bpf_obj_get_info_by_fd(attr_buf: &[u8], uattr: u64) -> KernelResult<()> {
     let attr = ObjGetInfoAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
-    if let Ok(map) = get_bpf_map_from_fd(attr.bpf_fd as i32) {
-        map_info(&map, &attr, uattr)
-    } else if let Ok((prog, prog_type)) = get_bpf_prog_info_from_fd(attr.bpf_fd as i32) {
-        prog_info(&prog, prog_type, &attr, uattr)
-    } else {
-        Err(KernelError::BadFd)
+    match get_bpf_map_from_fd(attr.bpf_fd as i32) {
+        Ok(map) => map_info(&map, &attr, uattr),
+        Err(KernelError::BadFd) => Err(KernelError::BadFd),
+        Err(_) => {
+            let (prog, prog_type) = get_bpf_prog_info_from_fd(attr.bpf_fd as i32)?;
+            prog_info(&prog, prog_type, &attr, uattr)
+        }
     }
 }

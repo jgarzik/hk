@@ -843,15 +843,6 @@ with no interpreter (hk relocates it in the kernel, so its pages are
 private copies; Linux applies no relocations at all) and the partial
 last page and bss of each segment (copied).
 
-## BPF map memory is not charged
-
-**Location**: `bpf/map.rs`
-
-An array or hash map refuses a size over half of free memory at
-creation, but nothing adds maps up: no RLIMIT_MEMLOCK or memcg charge (Linux
-bpf_map_charge_memlock / memcg accounting), so many maps can still use
-up memory.
-
 ## Deferred file release gaps
 
 **Location**: `fs/file.rs` (`FileRef`, `fput`), `task/task_work.rs`,
