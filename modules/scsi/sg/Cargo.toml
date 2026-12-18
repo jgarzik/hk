@@ -1,0 +1,17 @@
+[package]
+name = "hk-mod-sg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Loadable SCSI Generic (/dev/sgN) character driver module (sg.ko)"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+hk-scsi-abi = { path = "../scsi_abi" }
+
+[lints]
+workspace = true

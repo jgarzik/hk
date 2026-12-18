@@ -70,7 +70,7 @@ KEY=$( (
     echo "$(uname -m) $(test -w /dev/kvm && echo kvm || echo tcg) ${TIMEOUT:-default}"
     echo "$REFERENCE ${NIC:-virtio} ${QEMU_SMP:-4} ${NO_KVM:-0} ${QEMU_NET_EXTRA:-}"
     "qemu-system-$ARCH" --version
-    sha256sum "$TOP/user/initramfs-$ARCH.cpio" "$MOD_CPIO" "$TOP/tools/qemu-net.sh" "$TOP/tools/netpeer/apt.py"
+    sha256sum "$TOP/target/user/initramfs-$ARCH.cpio" "$MOD_CPIO" "$TOP/tools/qemu-net.sh" "$TOP/tools/netpeer/apt.py"
     sha256sum "$HK_KERNEL" "$TOP/tools/debian-check.sh" "$TOP/tools/debian-boot.sh" \
         "$TOP/tools/debian-disk.sh" "$TOP/tools/busybox-root.sh" \
         "$TOP/tools/debian-size-test.sh" "$TOP/tools/debian-guest-test.sh" \

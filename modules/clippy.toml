@@ -1,0 +1,8 @@
+check-private-items = true
+# Module objects are built fallibly (hk_mod::try_box / try_arc): an allocation
+# the kernel allocator cannot meet panics, where Linux returns ENOMEM
+disallowed-methods = [
+    { path = "alloc::boxed::Box::new", reason = "use hk_mod::try_box (ENOMEM instead of a panic)" },
+    { path = "alloc::sync::Arc::new", reason = "use hk_mod::try_arc (ENOMEM instead of a panic)" },
+    { path = "alloc::sync::Arc::new_cyclic", reason = "avoid infallible Arc::new_cyclic in modules" },
+]

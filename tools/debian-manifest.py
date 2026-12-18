@@ -144,7 +144,7 @@ class HkIndex:
         self.fstypes: set[str] = set()
 
         arch_dir = "x86_64" if arch in ("x86_64", "amd64") else "aarch64"
-        sc_file = hk_root / "arch" / arch_dir / "syscall.rs"
+        sc_file = hk_root / "kernel" / "arch" / arch_dir / "syscall.rs"
         if sc_file.is_file():
             text = sc_file.read_text(encoding="utf-8", errors="replace")
             for m in SYS_MAP_RE.finditer(text):

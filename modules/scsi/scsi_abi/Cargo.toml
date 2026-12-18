@@ -1,0 +1,15 @@
+[package]
+name = "hk-scsi-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared #[repr(C)] SCSI midlayer C-ABI types and constants for hk .ko modules"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+
+[lints]
+workspace = true

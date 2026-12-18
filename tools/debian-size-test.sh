@@ -36,13 +36,13 @@ TARGET_BYTES=$(cat "$TOP/target/debian/debian-$ARCH.size")
 # Ensure hk kernel + busybox initramfs exist for this arch
 if [ "$ARCH" = x86_64 ]; then
     HK_KERNEL="$TOP/target/x86_64-unknown-none/release/kernel"
-    BASE_CPIO="$TOP/user/initramfs-x86_64.cpio"
+    BASE_CPIO="$TOP/target/user/initramfs-x86_64.cpio"
     [ -f "$HK_KERNEL" ] || nice make build
     [ -f "$BASE_CPIO" ] || nice make user
 else
     HK_ELF="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
     HK_KERNEL="$TOP/target/debian/Image-l0b-$ARCH"
-    BASE_CPIO="$TOP/user/initramfs-aarch64.cpio"
+    BASE_CPIO="$TOP/target/user/initramfs-aarch64.cpio"
     [ -f "$HK_ELF" ] || nice make build-arm
     [ -f "$BASE_CPIO" ] || nice make user-arm
     aarch64-linux-gnu-objcopy -O binary "$HK_ELF" "$HK_KERNEL"

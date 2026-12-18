@@ -3,6 +3,9 @@
 # - x86-64: kernel code model + static relocation model (loaded into MODULES_VADDR)
 # - aarch64: static relocation model (loaded into MODULES_VADDR, PLT veneers for far calls)
 
+[build]
+target-dir = "../target/modules-build"
+
 [target.x86_64-unknown-none]
 rustflags = [
     "-C", "code-model=kernel",

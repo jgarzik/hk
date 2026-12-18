@@ -32,21 +32,22 @@ resident kernel from loadable hardware drivers:
 +----------------------------------------------------------------------+
                      Linux syscall ABI (x86-64, aarch64)
 +----------------------------------------------------------------------+
-|                   Core Kernel Image (Always Built In)                |
+|                Core Kernel Image (kernel/, Always Built In)          |
 |                                                                      |
 |  Core:     mm, task/sched, sync/rcu, signal, ipc, ns, cgroup, bpf    |
 |  VFS:      vfs core + ramfs, tmpfs, devtmpfs, devpts, procfs, sysfs  |
 |  Classes:  base (device model), block (blk-mq), net, tty, io, gfx    |
 |  Arch:     x86-64 / aarch64 boot, paging, traps, IRQ, timers, early  |
-|  Loader:   module loader + versioned kernel/driver ABI               |
+|  Loader:   module loader + versioned kernel/driver C-ABI             |
 +----------------------------------------------------------------------+
-                     Versioned Kernel/Driver ABI
+                     Versioned Kernel/Driver C-ABI
 +----------------------------------------------------------------------+
-|            Separate Driver Subtree (Unconditionally .ko)             |
+|          Separate Module Tree (modules/, Unconditionally .ko)        |
 |            No compile-time option to build into the kernel           |
 |                                                                      |
-|  NICs (e1000, virtio-net, ...) | Storage (virtio-blk, AHCI, NVMe)    |
-|  USB (xHCI, hub, msc, hid)     | Graphics, input, platform drivers   |
+|  SCSI (scsi_mod, sd_mod, sg)   | USB (usbcore, xhci_hcd, storage,    |
+|  Filesystems (vfat, jbd2, ext4)|      ftdi_sio)                      |
+|  Future: NICs, virtio-blk, AHCI, NVMe, graphics, input               |
 +----------------------------------------------------------------------+
 ```
 
@@ -60,9 +61,9 @@ hk targets 64-bit `x86-64` and `aarch64` exclusively:
   hardware through the device tree.
 - Both architectures enumerate expansion devices via PCI/PCIe.
 
-Architecture-specific code lives in `arch/x86_64/` and `arch/aarch64/`
-behind traits defined in `arch/mod.rs`. Generic subsystems call arch traits
-rather than branching on architecture.
+Architecture-specific code lives in `kernel/arch/x86_64/` and
+`kernel/arch/aarch64/` behind traits defined in `kernel/arch/mod.rs`. Generic
+subsystems call arch traits rather than branching on architecture.
 
 ## Kernel and driver separation
 
@@ -78,17 +79,20 @@ resident kernel image:
 
 - **Architecture support**: boot entry, paging/MMU, traps, SMP bring-up,
   interrupt controller and timer primitives, early boot console.
-- **Core subsystems**: `mm/`, `task/`, `sync/`, `signal/`, `ipc/`, `ns/`,
-  `cgroup/` (v2), `seccomp/`, `bpf/`, `keys/`, `time/`, `printk`/`kmsg`.
+- **Core subsystems**: `kernel/mm/`, `kernel/task/`, `kernel/sync/`,
+  `kernel/signal/`, `kernel/ipc/`, `kernel/ns/`, `kernel/cgroup/` (v2),
+  `kernel/seccomp/`, `kernel/bpf/`, `kernel/keys/`, `kernel/time/`,
+  `printk`/`kmsg`.
 - **VFS and essential virtual filesystems**: VFS core plus `ramfs`, `tmpfs`,
   `devtmpfs`, `devpts`, `procfs`, `sysfs`, `cgroup2`, `nsfs`, `debugfs`, and
   `tracefs`.
-- **Generic subsystem cores**: device model (`base/`), `block/` (`blk-mq`
-  and partition/SCSI midlayers), `net/` (protocol stack and NAPI), `tty/`,
-  `io/` (`epoll`, pipes, `io_uring`), and `gfx/` core.
-- **Module loader and driver ABI**: module validation, relocation,
-  lifecycle management (`init_module`, `finit_module`, `delete_module`), and
-  the versioned kernel/driver ABI.
+- **Generic subsystem cores**: device model (`kernel/base/`), `kernel/block/`
+  (`blk-mq`, gendisk, and partitions), `kernel/net/` (protocol stack and
+  NAPI), `kernel/tty/`, `kernel/io/` (`epoll`, pipes, `io_uring`), and
+  `kernel/gfx/` core.
+- **Module loader and driver ABI**: `kernel/module/` handles validation,
+  relocation, lifecycle management (`init_module`, `finit_module`,
+  `delete_module`), and the versioned `#[repr(C)]` kernel/driver C-ABI.
 
 ### Always built as loadable `.ko` modules
 
@@ -117,21 +121,22 @@ This hard split serves three purposes:
 
 ### Enforcing the boundary in tree
 
-The versioned `#[repr(C)]` kernel/driver ABI (`module/drv_abi.rs`,
-`module/drv_exports.rs`) and `no_std` driver SDK (`modules/hk_mod/`) are live
-in tree, and the entire SCSI and USB stacks (`scsi_mod`, `sd_mod`, `sg`,
-`usbcore`, `xhci_hcd`, `usb_storage`, `ftdi_sio`) plus `vfat`, `jbd2`, and
-`ext4` already build and ship unconditionally as `.ko` modules under
-`modules/` with zero crate dependency on `hk-kernel` and zero in-kernel build
-option. Remaining drivers still in `hw/` adhere to the same boundary while
-queued for migration:
+The versioned `#[repr(C)]` kernel/driver ABI (`kernel/module/drv_abi.rs`,
+`kernel/module/drv_exports.rs`) and `no_std` driver SDK (`modules/hk_mod/`)
+separate `kernel/` and `modules/` into independent Cargo workspaces with zero
+crate dependency from `modules/` on `hk-kernel`. The entire SCSI and USB
+stacks (`scsi_mod`, `sd_mod`, `sg`, `usbcore`, `xhci_hcd`, `usb_storage`,
+`ftdi_sio`) plus `vfat`, `jbd2`, and `ext4` build and ship unconditionally as
+`.ko` modules under `modules/`. Remaining drivers in `kernel/hw/` adhere to
+the same boundary:
 
-- Hardware-touching code stays in `hw/` or `arch/`; generic protocol and
-  policy layers stay out of `hw/`.
-- Drivers register through generic subsystem interfaces (`base/`, `block/`,
-  `net/`, `tty/`) rather than hardcoding cross-subsystem hooks.
-- Avoid introducing tight compile-time coupling between `hw/` and core
-  internals that would block moving drivers across a dynamic `.ko` ABI.
+- Hardware-touching code stays in `kernel/hw/` or `kernel/arch/`; generic
+  protocol and policy layers stay out of `kernel/hw/`.
+- Drivers register through generic subsystem interfaces (`kernel/base/`,
+  `kernel/block/`, `kernel/net/`, `kernel/tty/`) rather than hardcoding
+  cross-subsystem hooks.
+- Avoid introducing compile-time coupling between `kernel/hw/` and core
+  internals that would block moving drivers across the dynamic `.ko` ABI.
 
 ## Minimal conditional compilation
 
@@ -140,11 +145,11 @@ filesystems, or drivers. Each architecture has one canonical kernel build.
 
 Permitted uses of `#[cfg]` are strictly bounded:
 
-1. **Architecture selection** in `arch/mod.rs` (never scattered across
+1. **Architecture selection** in `kernel/arch/mod.rs` (never scattered across
    generic subsystems).
 2. **Host unit tests** (`#[cfg(test)]` / `#[cfg(not(test))]`).
 3. **Narrow debug instrumentation** that does not alter kernel ABI or
-   feature sets (currently `lockdep` and `mmcheck` in `Cargo.toml`).
+   feature sets (`lockdep` and `mmcheck` in `kernel/Cargo.toml`).
 
 Runtime mechanisms—kernel command-line parameters, `sysctl`, and loading
 `.ko` modules—replace compile-time configuration.
@@ -193,9 +198,10 @@ hk designs for high core counts from the start:
 ## Safety and verification
 
 hk uses stable Rust (`no_std`, no nightly features) and confines `unsafe` to
-a small set of audited wrappers (`arch/`, `mm/` core, `sync/`, `uaccess`,
-and MMIO/DMA primitives). Subsystems and drivers above those wrappers stay
-in safe Rust; see `doc/UNSAFE.md` and `doc/STYLE.md`.
+a small set of audited wrappers (`kernel/arch/`, `kernel/mm/` core,
+`kernel/sync/`, `kernel/uaccess.rs`, and MMIO/DMA primitives). Subsystems and
+drivers above those wrappers stay in safe Rust; see `doc/UNSAFE.md` and
+`doc/STYLE.md`.
 
 Every commit must pass `make gate` independently: formatting, warning-free
 Clippy on `x86-64`, `aarch64`, and `lockdep`, host unit tests, and parallel

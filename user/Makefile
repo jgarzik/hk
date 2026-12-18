@@ -10,20 +10,22 @@
 # Architecture selection (default: x86_64)
 ARCH ?= x86_64
 
+OUT_DIR = ../target/user
+
 ifeq ($(ARCH),aarch64)
     TARGET = aarch64-unknown-linux-gnu
-    INITRAMFS = initramfs-aarch64.cpio
+    INITRAMFS = $(OUT_DIR)/initramfs-aarch64.cpio
 else
     TARGET = x86_64-unknown-linux-gnu
-    INITRAMFS = initramfs-x86_64.cpio
+    INITRAMFS = $(OUT_DIR)/initramfs-x86_64.cpio
 endif
 
 CARGO = cargo
 
-# Output files (now built from workspace)
-BOOT_TESTER = target/$(TARGET)/release/boot_tester
-BOOT_TESTER2 = target/$(TARGET)/release/boot_tester2
-INITRD_ROOT = initrd-root
+# Output files (under repo-root target/user)
+BOOT_TESTER = $(OUT_DIR)/$(TARGET)/release/boot_tester
+BOOT_TESTER2 = $(OUT_DIR)/$(TARGET)/release/boot_tester2
+INITRD_ROOT = $(OUT_DIR)/initrd-root
 
 .PHONY: all clean boot_tester initramfs host
 
@@ -54,7 +56,7 @@ $(INITRAMFS): $(BOOT_TESTER) $(BOOT_TESTER2) $(ROOTFS_DEPS)
 	ln -sf boot_tester $(INITRD_ROOT)/bin/init
 	echo -n "Hello from ramfs!" > $(INITRD_ROOT)/test.txt
 	../tools/cpio-test.sh tree $(INITRD_ROOT)
-	cd $(INITRD_ROOT) && find . | cpio -o -H newc > ../$(INITRAMFS) 2>/dev/null
+	cd $(INITRD_ROOT) && find . | cpio -o -H newc > ../$(notdir $(INITRAMFS)) 2>/dev/null
 	../tools/cpio-test.sh append $(INITRAMFS)
 	@rm -rf $(INITRD_ROOT)
 	@echo "Created $(INITRAMFS)"
@@ -63,7 +65,7 @@ $(INITRAMFS): $(BOOT_TESTER) $(BOOT_TESTER2) $(ROOTFS_DEPS)
 # Linux-host build for differential testing (../tools/linux-boot-tester.sh).
 # Non-PIE static: Linux does not relocate an interpreter-less static-pie,
 # while hk's ELF loader does. RUSTFLAGS replaces .cargo/config.toml rustflags.
-HOST_TARGET_DIR = target-host
+HOST_TARGET_DIR = ../target/user-host
 HOST_RUSTFLAGS = -C relocation-model=static -C target-feature=+crt-static -C link-arg=-nostartfiles
 # x86-64: shrink-wrapping off, as .cargo/config.toml (rust-lang/rust#165958)
 ifneq ($(findstring x86_64,$(TARGET)),)
@@ -74,7 +76,4 @@ host:
 	RUSTFLAGS="$(HOST_RUSTFLAGS)" CARGO_TARGET_DIR=$(HOST_TARGET_DIR) $(CARGO) build --release --target $(TARGET)
 
 clean:
-	$(CARGO) clean
-	rm -rf $(HOST_TARGET_DIR)
-	rm -f initramfs-*.cpio
-	rm -rf $(INITRD_ROOT)
+	rm -rf $(OUT_DIR) $(HOST_TARGET_DIR)

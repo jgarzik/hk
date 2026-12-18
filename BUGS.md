@@ -1,4 +1,7 @@
-# Known Bugs
+# Known bugs
+
+Unqualified kernel source paths below (e.g., `mm/frame_alloc.rs`, `hw/dma.rs`)
+are relative to `kernel/`; loadable module paths start with `modules/`.
 
 ## Seen on both hk and the Linux reference
 
@@ -900,9 +903,9 @@ up memory.
 
 ## xHCI driver gaps on real hardware
 
-**Location**: `modules/drivers/usb/host/xhci_hcd/xhci.rs`,
-`modules/drivers/usb/host/xhci_hcd/xhci_ring.rs`,
-`modules/drivers/usb/storage/lib.rs`
+**Location**: `modules/usb/host/xhci_hcd/xhci.rs`,
+`modules/usb/host/xhci_hcd/xhci_ring.rs`,
+`modules/usb/storage/lib.rs`
 
 QEMU's xHCI hides all of them.
 - Only bulk and interrupt endpoints are added to the controller
@@ -915,10 +918,10 @@ QEMU's xHCI hides all of them.
 
 ## USB core gaps
 
-**Location**: `modules/drivers/usb/core/lib.rs`,
-`modules/drivers/usb/host/xhci_hcd/xhci.rs`,
-`modules/drivers/usb/storage/lib.rs`,
-`modules/drivers/usb/serial/ftdi_sio/lib.rs`
+**Location**: `modules/usb/core/lib.rs`,
+`modules/usb/host/xhci_hcd/xhci.rs`,
+`modules/usb/storage/lib.rs`,
+`modules/usb/serial/ftdi_sio/lib.rs`
 
 - sysfs subset: no string descriptors (`manufacturer`, `product`,
   `serial`, `configuration`, interface `interface`), no `descriptors`,
@@ -943,7 +946,7 @@ QEMU's xHCI hides all of them.
 ## No DMA for 32-bit devices with RAM above 4GB
 
 **Location**: `hw/dma.rs`, `mm/frame_alloc.rs`,
-`hw/net/e1000.rs`, `modules/drivers/usb/host/xhci_hcd/xhci.rs`
+`hw/net/e1000.rs`, `modules/usb/host/xhci_hcd/xhci.rs`
 
 `DirectDmaOps` only checks the mask: a buffer or coherent frame above
 the device's mask fails (`None`) instead of being bounced (Linux

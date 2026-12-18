@@ -136,7 +136,7 @@ Missing intermediate subsystems built in Linux's shape:
   `REQUEST SENSE`.
 - **T2 USB dual root hubs, `"hub"` driver, and `usbfs`**: xHCI `CAP_PROTOCOL`
   parsing into separate USB 2.0 (`usb1`, `1d6b:0002`) and USB 3.0 (`usb2`,
-  `1d6b:0003`) root hubs; `"hub"` driver (`modules/drivers/usb/core/hub.rs`)
+  `1d6b:0003`) root hubs; `"hub"` driver (`modules/usb/core/hub.rs`)
   for root and external hubs with port devices (`<hub>-portN`), `maxchild`,
   xHCI route strings / TT hub slot & port (`SlotTopology`), `B-P.P` topology
   naming, and `usb_hub_wq` hotplug; full `usbfs` (`/dev/bus/usb/BBB/DDD`, char
@@ -151,15 +151,15 @@ Missing intermediate subsystems built in Linux's shape:
   (`rtc-pl031`) moved onto `AMBA_BUS`; `/sys/class/rtc/rtcN` and `/dev/rtcN`
   (`RTC_RD_TIME` / `RTC_SET_TIME`) wired to PL031 (arm64) and `rtc_cmos` (x86).
 - **Modular kernel/driver boundary (unconditional `.ko` SCSI & USB stacks)**:
-  versioned `#[repr(C)]` kernel/driver C-ABI (`module/drv_abi.rs`,
-  `module/drv_exports.rs`) and `no_std` driver SDK (`modules/hk_mod/`) with
-  dynamic bus/class/driver/tracepoint unregistration (`ProbeGate`), open-fd /
-  open-bdev / open-tty `ModuleOwner` refcounting (`-EAGAIN` on busy `rmmod`),
-  and all 7 SCSI/USB modules (`scsi_mod`, `sd_mod`, `sg`, `usbcore`,
-  `xhci_hcd`, `usb_storage`, `ftdi_sio`) moved unconditionally out of
-  `hk-kernel` into `modules/drivers/{scsi,usb}/` and autoloaded via standard
-  `MODALIAS` + `depmod` + `/sbin/modprobe` (verified end-to-end with
-  `MODULE_USB_SCSI_LIFECYCLE` unload/reload + refcount tests).
+  core kernel isolated in `kernel/` with versioned `#[repr(C)]` kernel/driver
+  C-ABI (`kernel/module/drv_abi.rs`, `kernel/module/drv_exports.rs`) and
+  `no_std` driver SDK (`modules/hk_mod/`), dynamic bus/class/driver/tracepoint
+  unregistration (`ProbeGate`), open-fd / open-bdev / open-tty `ModuleOwner`
+  refcounting (`-EAGAIN` on busy `rmmod`), and all 7 SCSI/USB modules
+  (`scsi_mod`, `sd_mod`, `sg`, `usbcore`, `xhci_hcd`, `usb_storage`,
+  `ftdi_sio`) built unconditionally under `modules/{scsi,usb}/` and
+  autoloaded via standard `MODALIAS` + `depmod` + `/sbin/modprobe` (verified
+  end-to-end with `MODULE_USB_SCSI_LIFECYCLE` unload/reload + refcount tests).
 - x86 `ttyS0` below the ACPI `PNP0501` device waits for ACPI namespace
   enumeration (Phase D). Verified with differential boot tests (`SYSFS_BUS_SCSI`,
   `SCSI_SG_IO`, `USB_TOPOLOGY`, `USBFS_DEVIO`, `SYSFS_BUS_AMBA`, `RTC_CLASS`,
@@ -227,7 +227,7 @@ Enforce the micro-macrokernel boundary (`DESIGN.md`):
 - Separate top-level driver subtree building exclusively to `.ko` modules
   (no compile-time option to build into `hk-kernel`), packaged into the
   initramfs and `/lib/modules`.
-- Move existing hardware drivers out of `hw/` into the `.ko` subtree,
+- Move existing hardware drivers out of `kernel/hw/` into `modules/`,
   leaving only arch support, core subsystems, generic class cores, and
   essential virtual filesystems in the kernel image.
 

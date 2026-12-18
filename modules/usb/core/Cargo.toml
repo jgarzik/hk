@@ -1,0 +1,17 @@
+[package]
+name = "hk-mod-usbcore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Loadable USB core module (usbcore.ko: bus, hub, URBs, usbfs)"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+hk-usb-abi = { path = "../usb_abi" }
+
+[lints]
+workspace = true
