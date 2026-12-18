@@ -140,6 +140,10 @@ pub struct SkBuff {
     /// A zero-length datagram was peeked at an offset (Linux
     /// skb->peeked, skb_set_peeked): later offset peeks skip it
     pub peeked: core::sync::atomic::AtomicBool,
+    /// Packet mark (`SO_MARK`, preserved across same-netns loopback)
+    pub mark: u32,
+    /// Packet priority (`SO_PRIORITY`, preserved across same-netns loopback)
+    pub priority: u32,
     /// Per-layer data of a queued skb (Linux skb->cb)
     pub cb: SkbCb,
 }
@@ -542,6 +546,8 @@ impl SkBuff {
             tstamp: self.tstamp,
             dropcount: self.dropcount,
             peeked: core::sync::atomic::AtomicBool::new(false),
+            mark: self.mark,
+            priority: self.priority,
             cb,
         })
         .ok()
@@ -579,6 +585,8 @@ impl SkBuff {
             tstamp: self.tstamp,
             dropcount: self.dropcount,
             peeked: core::sync::atomic::AtomicBool::new(false),
+            mark: self.mark,
+            priority: self.priority,
             cb: self.cb.dup(),
         })
     }

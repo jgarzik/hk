@@ -46,11 +46,47 @@ const MAX_PER_TARGET: usize = 16;
 /// Most paths waiting to be followed (E2BIG past it)
 const MAX_PENDING: usize = 4096;
 
+/// Size of Linux `struct __sk_buff` (`include/uapi/linux/bpf.h`)
+pub const SK_BUFF_SIZE: usize = 192;
+
 /// Context access policy for a program type
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CtxAccess {
     /// Flat read-only context of `size` bytes with natural alignment
     Flat(usize),
+    /// Linux `BPF_PROG_TYPE_SOCKET_FILTER` `struct __sk_buff`
+    /// (`sk_filter_is_valid_access` + `bpf_skb_is_valid_access`)
+    SkBuff,
+}
+
+/// Validate a read or write of `size` bytes at byte offset `off` into
+/// `struct __sk_buff` for `BPF_PROG_TYPE_SOCKET_FILTER` (Linux
+/// `net/core/filter.c` `sk_filter_is_valid_access` + `bpf_skb_is_valid_access`).
+fn sk_filter_is_valid_access(off: i64, size: i64, write: bool) -> bool {
+    if off < 0 || off >= SK_BUFF_SIZE as i64 || size <= 0 || off % size != 0 {
+        return false;
+    }
+    let off = off as usize;
+    let size = size as usize;
+    // cb[0..5]: offsets 48..68 — readable and writable at 1/2/4/8-byte aligned
+    // offsets that stay within cb[0..5].
+    if (48..68).contains(&off) {
+        return off + size <= 68;
+    }
+    if write {
+        return false;
+    }
+    // Readable 32-bit fields for BPF_PROG_TYPE_SOCKET_FILTER (narrow 1/2/4-byte
+    // aligned reads allowed; 8-byte wide reads rejected).
+    let readable_u32 = matches!(
+        off,
+        0..48     // len, pkt_type, mark, queue_mapping, protocol, vlan_*, priority, ingress_ifindex, ifindex, tc_index
+        | 68..72  // hash
+        | 84..88  // napi_id
+        | 164..168 // gso_segs
+        | 176..180 // gso_size
+    );
+    readable_u32 && size <= 4
 }
 
 /// Expected argument class for a BPF helper (Linux `enum bpf_arg_type`)
@@ -556,6 +592,13 @@ impl Checker<'_> {
             Region::Ctx => match self.kind.ctx {
                 CtxAccess::Flat(ctx_size) => {
                     if !write && at >= 0 && at + size <= ctx_size as i64 && at % size == 0 {
+                        Ok((r, at as usize))
+                    } else {
+                        acces()
+                    }
+                }
+                CtxAccess::SkBuff => {
+                    if sk_filter_is_valid_access(at, size, write) {
                         Ok((r, at as usize))
                     } else {
                         acces()

@@ -1255,3 +1255,95 @@ fn interp_map_helpers_and_atomics() {
     assert_eq!(interp::run(&del_prog, &mut menv), Ok(42));
     assert!(!hash.lookup(&7u32.to_ne_bytes(), &mut out8));
 }
+
+#[test]
+fn verifier_sk_buff_access_rules() {
+    let sk_kind = Kind {
+        ctx: CtxAccess::SkBuff,
+        helpers: MAP_HELPERS,
+        unreachable_ok: false,
+    };
+    let check_sk = |p: &[BpfInsn]| verify(p, &sk_kind, BPF_MAXINSNS);
+    let ld = |sz: u8, off: i16| [i(BPF_LDX | BPF_MEM | sz, 0, 1, off, 0), EXIT];
+    let st = |sz: u8, off: i16| [i(BPF_ST | BPF_MEM | sz, 1, 0, off, 1), mov64(0, 0), EXIT];
+
+    // All valid readable 32-bit fields in SOCKET_FILTER
+    for off in [
+        0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 68, 84, 164, 176,
+    ] {
+        assert!(check_sk(&ld(BPF_W, off)).is_ok(), "off={off} u32 read");
+        assert!(check_sk(&ld(BPF_H, off)).is_ok(), "off={off} u16 read");
+        assert!(
+            check_sk(&ld(BPF_H, off + 2)).is_ok(),
+            "off={off}+2 u16 read"
+        );
+        assert!(check_sk(&ld(BPF_B, off)).is_ok(), "off={off} u8 read");
+        assert!(check_sk(&ld(BPF_B, off + 3)).is_ok(), "off={off}+3 u8 read");
+        // 8-byte wide read on 4-byte field is rejected (Linux bpf_ctx_narrow_access_ok)
+        assert_eq!(check_sk(&ld(BPF_DW, off)), ACCES, "off={off} u64 read");
+        // Write to read-only field is rejected
+        assert_eq!(check_sk(&st(BPF_W, off)), ACCES, "off={off} u32 write");
+    }
+
+    // Misaligned reads rejected
+    assert_eq!(check_sk(&ld(BPF_W, 2)), ACCES);
+    assert_eq!(check_sk(&ld(BPF_H, 1)), ACCES);
+
+    // cb[0..5] (48..68): readable AND writable with 1/2/4/8-byte aligned accesses
+    assert!(check_sk(&st(BPF_W, 48)).is_ok());
+    assert!(check_sk(&st(BPF_DW, 48)).is_ok());
+    assert!(check_sk(&st(BPF_DW, 56)).is_ok());
+    assert!(check_sk(&st(BPF_W, 64)).is_ok());
+    assert!(check_sk(&ld(BPF_DW, 48)).is_ok());
+    assert!(check_sk(&ld(BPF_DW, 56)).is_ok());
+    // cb[4] + hash (64..72) straddles end of cb -> rejected
+    assert_eq!(check_sk(&ld(BPF_DW, 64)), ACCES);
+    assert_eq!(check_sk(&st(BPF_DW, 64)), ACCES);
+    // Writing pointer into cb is rejected (no pointer leaks)
+    assert_eq!(
+        check_sk(&[
+            i(BPF_STX | BPF_MEM | BPF_DW, 1, 10, 48, 0),
+            mov64(0, 0),
+            EXIT
+        ]),
+        ACCES
+    );
+    // Atomic on ctx is rejected
+    assert_eq!(
+        check_sk(&[
+            mov64(2, 1),
+            i(BPF_STX | BPF_ATOMIC | BPF_W, 1, 2, 48, BPF_ADD as i32),
+            mov64(0, 0),
+            EXIT
+        ]),
+        ACCES
+    );
+
+    // Forbidden SOCKET_FILTER fields rejected (Linux sk_filter_is_valid_access)
+    for off in [
+        72,  // tc_classid
+        76,  // data
+        80,  // data_end
+        88,  // family
+        92,  // remote_ip4
+        96,  // local_ip4
+        100, // remote_ip6[0]
+        116, // local_ip6[0]
+        132, // remote_port
+        136, // local_port
+        140, // data_meta
+        144, // flow_keys
+        152, // tstamp
+        160, // wire_len
+        168, // sk
+        180, // tstamp_type
+        184, // hwtstamp
+        192, // past end
+    ] {
+        assert_eq!(check_sk(&ld(BPF_W, off)), ACCES, "forbidden off={off} u32");
+    }
+    assert_eq!(check_sk(&ld(BPF_DW, 152)), ACCES);
+    assert_eq!(check_sk(&ld(BPF_DW, 184)), ACCES);
+    assert_eq!(check_sk(&ld(BPF_B, 180)), ACCES);
+    assert_eq!(check_sk(&ld(BPF_B, 181)), ACCES);
+}

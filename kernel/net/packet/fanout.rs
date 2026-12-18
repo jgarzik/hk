@@ -235,15 +235,21 @@ fn ctx<'a>(t: &'a Tap<'_>, proto: u16) -> Ctx<'a> {
     } else {
         &t.frame[crate::net::ethernet::ETH_HLEN..]
     };
+    let ifindex = t.dev.ifindex();
     Ctx {
         data,
         frame: t.frame,
         net_off: crate::net::ethernet::ETH_HLEN,
         protocol: proto,
         pkt_type: t.pkt_type.num(),
-        ifindex: t.dev.ifindex(),
+        ifindex,
+        ingress_ifindex: if t.pkt_type == PktType::Outgoing {
+            0
+        } else {
+            ifindex
+        },
         hatype: t.dev.link().dev_type,
-        mark: 0,
+        ..Default::default()
     }
 }
 

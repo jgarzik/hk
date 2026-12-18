@@ -608,7 +608,7 @@ fn bpf_prog_load(attr_buf: &[u8]) -> KernelResult<i32> {
     let (used_maps, map_metas) = resolve_map_fds(&mut insns)?;
 
     const SOCKET_FILTER: Kind = Kind {
-        ctx: CtxAccess::Flat(64),
+        ctx: CtxAccess::SkBuff,
         helpers: SOCKET_FILTER_HELPERS,
         unreachable_ok: false,
     };
