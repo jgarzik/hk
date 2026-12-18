@@ -689,7 +689,193 @@ pub fn extract_primecell_devices() -> Option<Vec<PrimeCellDt>> {
     Some(out)
 }
 
+/// GICv3 ITS controller and PCI `msi-map` translation discovered from DTB
+/// (`compatible = "arm,gic-v3-its"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItsDtInfo {
+    /// Physical base address of the ITS control frame (`GITS_TRANSLATER` is at `+0x10040`).
+    pub phys_base: u64,
+    /// Register region size in bytes (at least `0x20000`).
+    pub size: u64,
+    /// PCI `msi-map` Requester ID base (default 0).
+    pub rid_base: u32,
+    /// PCI `msi-map` ITS DeviceID base (default 0).
+    pub msi_base: u32,
+    /// PCI `msi-map` length in Requester IDs (default `0x10000`).
+    pub rid_len: u32,
+}
+
+/// Extract the first enabled `"arm,gic-v3-its"` node and optional PCI
+/// `msi-map` from `dt`.
+pub fn parse_gic_its_from_dt(dt: &DeviceTree<'_>) -> Option<ItsDtInfo> {
+    let its = dt
+        .find_compatible("arm,gic-v3-its")
+        .into_iter()
+        .find(|n| n.property("status").and_then(|p| p.as_str()) != Some("disabled"))?;
+    let (Some(phys_base), size_opt) = its.reg()? else {
+        return None;
+    };
+    let size = size_opt.unwrap_or(0x2_0000).max(0x2_0000);
+    let its_phandle = its.property("phandle").and_then(|p| p.as_u32());
+
+    let (mut rid_base, mut msi_base, mut rid_len) = (0u32, 0u32, 0x1_0000u32);
+    if let Some(pci) = dt
+        .find_compatible("pci-host-ecam-generic")
+        .into_iter()
+        .next()
+        && let Some(map) = pci.property("msi-map")
+    {
+        let d = map.data();
+        let mut off = 0usize;
+        while off + 16 <= d.len() {
+            let rb = u32::from_be_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]]);
+            let ph = u32::from_be_bytes([d[off + 4], d[off + 5], d[off + 6], d[off + 7]]);
+            let mb = u32::from_be_bytes([d[off + 8], d[off + 9], d[off + 10], d[off + 11]]);
+            let len = u32::from_be_bytes([d[off + 12], d[off + 13], d[off + 14], d[off + 15]]);
+            if its_phandle.is_none() || its_phandle == Some(ph) {
+                rid_base = rb;
+                msi_base = mb;
+                rid_len = len;
+                break;
+            }
+            off += 16;
+        }
+    }
+
+    Some(ItsDtInfo {
+        phys_base,
+        size,
+        rid_base,
+        msi_base,
+        rid_len,
+    })
+}
+
+/// Extract GICv3 ITS configuration from the live boot DTB, if present.
+pub fn extract_gic_its() -> Option<ItsDtInfo> {
+    let dtb_data = blob()?;
+    let dt = DeviceTree::from_fdt(dtb_data).ok()?;
+    parse_gic_its_from_dt(&dt)
+}
+
 #[cfg(test)]
 mod tests {
-    // Tests would go here, but require std for the test framework
+    use super::*;
+
+    /// Build a minimal valid FDT containing an optional `arm,gic-v3-its` node
+    /// and a `pci-host-ecam-generic` node with `msi-map`.
+    fn build_its_fdt(with_its: bool) -> alloc::vec::Vec<u8> {
+        let mut strings = alloc::vec::Vec::new();
+        let mut add_str = |s: &str| -> u32 {
+            let off = strings.len() as u32;
+            strings.extend_from_slice(s.as_bytes());
+            strings.push(0);
+            off
+        };
+        let s_addr = add_str("#address-cells");
+        let s_size = add_str("#size-cells");
+        let s_compat = add_str("compatible");
+        let s_reg = add_str("reg");
+        let s_phandle = add_str("phandle");
+        let s_msimap = add_str("msi-map");
+
+        let mut st = alloc::vec::Vec::new();
+        let push_u32 = |v: &mut alloc::vec::Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
+        let pad4 = |v: &mut alloc::vec::Vec<u8>| {
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+        };
+        let begin_node = |v: &mut alloc::vec::Vec<u8>, name: &str| {
+            push_u32(v, 1);
+            v.extend_from_slice(name.as_bytes());
+            v.push(0);
+            pad4(v);
+        };
+        let end_node = |v: &mut alloc::vec::Vec<u8>| push_u32(v, 2);
+        let prop = |v: &mut alloc::vec::Vec<u8>, name_off: u32, data: &[u8]| {
+            push_u32(v, 3);
+            push_u32(v, data.len() as u32);
+            push_u32(v, name_off);
+            v.extend_from_slice(data);
+            pad4(v);
+        };
+
+        // Root node
+        begin_node(&mut st, "");
+        prop(&mut st, s_addr, &2u32.to_be_bytes());
+        prop(&mut st, s_size, &2u32.to_be_bytes());
+
+        // PCIe host bridge with msi-map = <0 0x8006 0x100 0x2000>
+        begin_node(&mut st, "pcie@10000000");
+        prop(&mut st, s_compat, b"pci-host-ecam-generic\0");
+        let mut mmap = alloc::vec::Vec::new();
+        push_u32(&mut mmap, 0);
+        push_u32(&mut mmap, 0x8006);
+        push_u32(&mut mmap, 0x100);
+        push_u32(&mut mmap, 0x2000);
+        prop(&mut st, s_msimap, &mmap);
+        end_node(&mut st);
+
+        if with_its {
+            begin_node(&mut st, "intc@8000000");
+            prop(&mut st, s_addr, &2u32.to_be_bytes());
+            prop(&mut st, s_size, &2u32.to_be_bytes());
+            begin_node(&mut st, "its@8080000");
+            prop(&mut st, s_compat, b"arm,gic-v3-its\0");
+            prop(&mut st, s_phandle, &0x8006u32.to_be_bytes());
+            let mut reg = alloc::vec::Vec::new();
+            reg.extend_from_slice(&0x0808_0000u64.to_be_bytes());
+            reg.extend_from_slice(&0x0002_0000u64.to_be_bytes());
+            prop(&mut st, s_reg, &reg);
+            end_node(&mut st);
+            end_node(&mut st);
+        }
+
+        end_node(&mut st);
+        push_u32(&mut st, 9); // FDT_END
+
+        // Header (40 bytes) + empty memrsvmap (16 bytes) + struct + strings
+        let off_mem_rsvmap = 40u32;
+        let off_dt_struct = off_mem_rsvmap + 16;
+        let off_dt_strings = off_dt_struct + st.len() as u32;
+        let totalsize = off_dt_strings + strings.len() as u32;
+
+        let mut fdt = alloc::vec::Vec::new();
+        push_u32(&mut fdt, 0xd00d_feed);
+        push_u32(&mut fdt, totalsize);
+        push_u32(&mut fdt, off_dt_struct);
+        push_u32(&mut fdt, off_dt_strings);
+        push_u32(&mut fdt, off_mem_rsvmap);
+        push_u32(&mut fdt, 17); // version
+        push_u32(&mut fdt, 16); // last_comp_version
+        push_u32(&mut fdt, 0); // boot_cpuid_phys
+        push_u32(&mut fdt, strings.len() as u32);
+        push_u32(&mut fdt, st.len() as u32);
+        fdt.extend_from_slice(&[0u8; 16]); // memrsvmap terminator
+        fdt.extend_from_slice(&st);
+        fdt.extend_from_slice(&strings);
+        fdt
+    }
+
+    #[test]
+    fn parses_gic_v3_its_and_msi_map() {
+        let blob = build_its_fdt(true);
+        let dt = DeviceTree::from_fdt(&blob).unwrap();
+        let info = parse_gic_its_from_dt(&dt).unwrap();
+        assert_eq!(
+            info,
+            ItsDtInfo {
+                phys_base: 0x0808_0000,
+                size: 0x2_0000,
+                rid_base: 0,
+                msi_base: 0x100,
+                rid_len: 0x2000,
+            }
+        );
+
+        let no_its_blob = build_its_fdt(false);
+        let dt2 = DeviceTree::from_fdt(&no_its_blob).unwrap();
+        assert_eq!(parse_gic_its_from_dt(&dt2), None);
+    }
 }
