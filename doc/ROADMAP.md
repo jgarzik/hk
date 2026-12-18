@@ -23,7 +23,6 @@ are gated on both architectures against the reference Linux kernel.
 
 | # | Phase | Why here |
 |---|-------|----------|
-| 8 | M4 — DMA and MMIO | typed DMA for the real-hardware drivers |
 | 9 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
 | 10 | M3 — rest of the bus/DT cleanup | after the drivers settle |
 | 11 | K — remaining `.ko` driver ABI & graphics split | micro-macrokernel boundary (`DESIGN.md`) |
@@ -35,17 +34,8 @@ are gated on both architectures against the reference Linux kernel.
 Not scheduled: HADL proper (`doc/ideas/HADL-driver-architecture-research.md`:
 declarative DSL, `.hkd` data packages, and native escape modules). The
 active driver architecture targets unconditional `.ko` modules in a
-separate driver subtree (`modules/`, `DESIGN.md`); `M4` and `D`'s firmware
-loading remain as general prerequisites.
-
-## 8. M4 — DMA and MMIO
-
-The streaming DMA API kept and typed (no raw physical addresses, unmap
-on completion), `DmaAddr` with a private constructor, `DmaRing<T: Pod>`
-with volatile access (e1000, then virtio, xHCI), xHCI rings through
-the DMA API, ordered IoMem writes plus `_relaxed` variants, PL011/
-PL031 registers on IoMem, xHCI quirks as bitflags; releases the
-matching BUGS.md "unsafe not yet wrapped" items.
+separate driver subtree (`modules/`, `DESIGN.md`); `D`'s firmware
+loading remains as a general prerequisite.
 
 ## 9. D — Dell OptiPlex 3020 bring-up
 
