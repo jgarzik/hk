@@ -432,6 +432,7 @@ fn cow_race_child() -> u64 {
 
 static REG_BAD: AtomicU64 = AtomicU64::new(0);
 static REG_TIDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static REG_READY: AtomicU64 = AtomicU64::new(0);
 static REG_STOP: AtomicU64 = AtomicU64::new(0);
 static SIGNALS: AtomicU64 = AtomicU64::new(0);
 
@@ -669,15 +670,26 @@ extern "C" fn reg_worker(idx: u64) -> ! {
     // The boot tester may run with SIGUSR1 blocked
     let set = 1u64 << (SIGUSR1 - 1);
     hk_syscall::sys_rt_sigprocmask(SIG_UNBLOCK, &raw const set as u64, 0, 8);
-    REG_TIDS[idx as usize].store(hk_syscall::sys_gettid() as u64, Ordering::Relaxed);
+    REG_TIDS[idx as usize].store(hk_syscall::sys_gettid() as u64, Ordering::Release);
+    // Wait until the disturber thread has actually entered its loop so fast
+    // sched_yield() loops on another CPU cannot finish before any signal fires.
+    let start_ms = mono_ms();
+    while REG_READY.load(Ordering::Acquire) == 0 && mono_ms() - start_ms < 5000 {
+        sleep_ms(1);
+    }
     let pat = 0x5a5a_0000_0000_0000 | (idx + 1) << 32;
-    // At least 40 rounds, and on until signals have arrived
+    // At least 40 rounds, and on until signals have arrived (wall-clock bound
+    // so TCG scheduling jitter cannot exhaust a pure round counter early)
+    let t0 = mono_ms();
     let mut round = 0u64;
-    while round < 40 || (SIGNALS.load(Ordering::Relaxed) < 4 && round < 4000) {
+    while round < 40 || (SIGNALS.load(Ordering::Relaxed) < 4 && mono_ms() - t0 < 5000) {
         if regs_loop(pat | (round & 0xff) << 8, 50) != 0 {
             bump(&REG_BAD, 1);
         }
         round += 1;
+        if round >= 40 && SIGNALS.load(Ordering::Relaxed) < 4 && round % 64 == 0 {
+            sleep_ms(1);
+        }
     }
     sys_exit(0)
 }
@@ -686,9 +698,10 @@ extern "C" fn reg_worker(idx: u64) -> ! {
 /// shootdowns) until stopped
 extern "C" fn reg_disturber(_: u64) -> ! {
     let pid = sys_getpid();
+    REG_READY.store(1, Ordering::Release);
     while REG_STOP.load(Ordering::Relaxed) == 0 {
         for t in &REG_TIDS {
-            let tid = t.load(Ordering::Relaxed);
+            let tid = t.load(Ordering::Acquire);
             if tid != 0 {
                 sys_tgkill(pid, tid as i64, SIGUSR1);
             }
@@ -718,6 +731,7 @@ fn test_regs_survive() {
     let mut old = [0u64; 4];
     sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, old.as_mut_ptr() as u64, 8);
     REG_BAD.store(0, Ordering::Relaxed);
+    REG_READY.store(0, Ordering::Relaxed);
     REG_STOP.store(0, Ordering::Relaxed);
     SIGNALS.store(0, Ordering::Relaxed);
     for t in &REG_TIDS {
