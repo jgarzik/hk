@@ -7,7 +7,6 @@
 //!
 //! Locking: `POWER` is a `spin::Once`, set at boot before any caller
 //! can power off and read-only after.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use core::arch::asm;
 
@@ -15,7 +14,7 @@ use super::io::{inb, inw, outb, outw};
 use crate::arch::PowerInfo;
 use crate::hw::acpi::aml::SleepType;
 use crate::hw::acpi::hw::{self, PmRegs, PortIo, ResetReg, Space};
-use crate::mm::ioremap::ioremap;
+use crate::hw::mmio::IoMem;
 use crate::printkln;
 use crate::time::delay::Monotonic;
 
@@ -27,12 +26,12 @@ struct Power {
     reset: Option<Reset>,
 }
 
-/// The FADT reset register, ready to write: a port, or a mapped
-/// address (as usize, so `Power` is Sync), and the reset value
+/// The FADT reset register, ready to write: a port or an MMIO window,
+/// and the reset value
 #[derive(Clone, Copy)]
 enum Reset {
     Io(u16, u8),
-    Mem(usize, u8),
+    Mem(IoMem, u8),
 }
 
 static POWER: spin::Once<Power> = spin::Once::new();
@@ -70,9 +69,7 @@ fn reset_map(r: ResetReg) -> Option<Reset> {
     match r.space {
         Space::Io => Some(Reset::Io(r.addr as u16, r.value)),
         // SAFETY: the FADT reset register, chipset MMIO
-        Space::Mem => unsafe { ioremap(r.addr, 1) }
-            .ok()
-            .map(|virt| Reset::Mem(virt as usize, r.value)),
+        Space::Mem => unsafe { IoMem::ioremap(r.addr, 1) }.map(|io| Reset::Mem(io, r.value)),
     }
 }
 
@@ -136,8 +133,7 @@ fn acpi_reset() {
     };
     match reset {
         Reset::Io(port, val) => outb(port, val),
-        // SAFETY: mapped by init for this register
-        Reset::Mem(virt, val) => unsafe { core::ptr::write_volatile(virt as *mut u8, val) },
+        Reset::Mem(io, val) => io.write8(0, val),
     }
     crate::time::delay::mdelay(15);
 }
@@ -195,8 +191,10 @@ fn cf9_reset() {
 /// The system will remain powered on but idle.
 pub fn halt() -> ! {
     loop {
+        // SAFETY: terminal system halt in ring 0; `cli` masks IRQs and `hlt`
+        // idles the core without touching the stack.
         unsafe {
-            asm!("cli; hlt", options(nomem, nostack));
+            asm!("cli; hlt", options(nostack));
         }
     }
 }

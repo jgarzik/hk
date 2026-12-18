@@ -912,80 +912,162 @@ impl IoMem {
         unsafe { self.base.as_ptr().add(off) }.cast::<T>()
     }
 
+    /// Ordered volatile 8-bit read (Linux `readb`).
     #[inline]
     pub fn read8(&self, off: usize) -> u8 {
         // SAFETY: aligned register inside checked window.
-        unsafe { read_volatile(self.reg::<u8>(off)) }
+        let v = unsafe { read_volatile(self.reg::<u8>(off)) };
+        dma_rmb();
+        v
     }
 
+    /// Ordered volatile 8-bit write (Linux `writeb`).
     #[inline]
     pub fn write8(&self, off: usize, v: u8) {
+        dma_wmb();
         // SAFETY: aligned register inside checked window.
         unsafe { write_volatile(self.reg::<u8>(off), v) };
     }
 
+    /// Ordered volatile 16-bit read (Linux `readw`).
     #[inline]
     pub fn read16(&self, off: usize) -> u16 {
         // SAFETY: aligned register inside checked window.
-        unsafe { read_volatile(self.reg::<u16>(off)) }
+        let v = unsafe { read_volatile(self.reg::<u16>(off)) };
+        dma_rmb();
+        v
     }
 
+    /// Ordered volatile 16-bit write (Linux `writew`).
     #[inline]
     pub fn write16(&self, off: usize, v: u16) {
+        dma_wmb();
         // SAFETY: aligned register inside checked window.
         unsafe { write_volatile(self.reg::<u16>(off), v) };
     }
 
+    /// Ordered volatile 32-bit read (Linux `readl`).
     #[inline]
     pub fn read32(&self, off: usize) -> u32 {
         // SAFETY: aligned register inside checked window.
-        unsafe { read_volatile(self.reg::<u32>(off)) }
+        let v = unsafe { read_volatile(self.reg::<u32>(off)) };
+        dma_rmb();
+        v
     }
 
+    /// Ordered volatile 32-bit write (Linux `writel`).
     #[inline]
     pub fn write32(&self, off: usize, v: u32) {
+        dma_wmb();
         // SAFETY: aligned register inside checked window.
         unsafe { write_volatile(self.reg::<u32>(off), v) };
     }
 
+    /// Ordered volatile 64-bit read (Linux `readq`).
     #[inline]
     pub fn read64(&self, off: usize) -> u64 {
+        // SAFETY: aligned register inside checked window.
+        let v = unsafe { read_volatile(self.reg::<u64>(off)) };
+        dma_rmb();
+        v
+    }
+
+    /// Ordered volatile 64-bit write (Linux `writeq`).
+    #[inline]
+    pub fn write64(&self, off: usize, v: u64) {
+        dma_wmb();
+        // SAFETY: aligned register inside checked window.
+        unsafe { write_volatile(self.reg::<u64>(off), v) };
+    }
+
+    /// Relaxed volatile 8-bit read (Linux `readb_relaxed`).
+    #[inline]
+    pub fn read8_relaxed(&self, off: usize) -> u8 {
+        // SAFETY: aligned register inside checked window.
+        unsafe { read_volatile(self.reg::<u8>(off)) }
+    }
+
+    /// Relaxed volatile 8-bit write (Linux `writeb_relaxed`).
+    #[inline]
+    pub fn write8_relaxed(&self, off: usize, v: u8) {
+        // SAFETY: aligned register inside checked window.
+        unsafe { write_volatile(self.reg::<u8>(off), v) };
+    }
+
+    /// Relaxed volatile 16-bit read (Linux `readw_relaxed`).
+    #[inline]
+    pub fn read16_relaxed(&self, off: usize) -> u16 {
+        // SAFETY: aligned register inside checked window.
+        unsafe { read_volatile(self.reg::<u16>(off)) }
+    }
+
+    /// Relaxed volatile 16-bit write (Linux `writew_relaxed`).
+    #[inline]
+    pub fn write16_relaxed(&self, off: usize, v: u16) {
+        // SAFETY: aligned register inside checked window.
+        unsafe { write_volatile(self.reg::<u16>(off), v) };
+    }
+
+    /// Relaxed volatile 32-bit read (Linux `readl_relaxed`).
+    #[inline]
+    pub fn read32_relaxed(&self, off: usize) -> u32 {
+        // SAFETY: aligned register inside checked window.
+        unsafe { read_volatile(self.reg::<u32>(off)) }
+    }
+
+    /// Relaxed volatile 32-bit write (Linux `writel_relaxed`).
+    #[inline]
+    pub fn write32_relaxed(&self, off: usize, v: u32) {
+        // SAFETY: aligned register inside checked window.
+        unsafe { write_volatile(self.reg::<u32>(off), v) };
+    }
+
+    /// Relaxed volatile 64-bit read (Linux `readq_relaxed`).
+    #[inline]
+    pub fn read64_relaxed(&self, off: usize) -> u64 {
         // SAFETY: aligned register inside checked window.
         unsafe { read_volatile(self.reg::<u64>(off)) }
     }
 
+    /// Relaxed volatile 64-bit write (Linux `writeq_relaxed`).
     #[inline]
-    pub fn write64(&self, off: usize, v: u64) {
+    pub fn write64_relaxed(&self, off: usize, v: u64) {
         // SAFETY: aligned register inside checked window.
         unsafe { write_volatile(self.reg::<u64>(off), v) };
     }
 
     #[inline]
+    fn check_reg<T>(&self, off: usize) -> bool {
+        let size = core::mem::size_of::<T>();
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        addr.is_multiple_of(core::mem::align_of::<T>())
+            && off.is_multiple_of(size)
+            && off.checked_add(size).is_some_and(|e| e <= self.len)
+    }
+
+    #[inline]
     pub fn try_read8(&self, off: usize) -> Option<u8> {
-        (off < self.len).then(|| self.read8(off))
+        self.check_reg::<u8>(off).then(|| self.read8(off))
     }
 
     #[inline]
     pub fn try_read16(&self, off: usize) -> Option<u16> {
-        let addr = self.base.as_ptr().addr().wrapping_add(off);
-        (addr.is_multiple_of(2)
-            && off.is_multiple_of(2)
-            && off.checked_add(2).is_some_and(|e| e <= self.len))
-        .then(|| self.read16(off))
+        self.check_reg::<u16>(off).then(|| self.read16(off))
     }
 
     #[inline]
     pub fn try_read32(&self, off: usize) -> Option<u32> {
-        let addr = self.base.as_ptr().addr().wrapping_add(off);
-        (addr.is_multiple_of(4)
-            && off.is_multiple_of(4)
-            && off.checked_add(4).is_some_and(|e| e <= self.len))
-        .then(|| self.read32(off))
+        self.check_reg::<u32>(off).then(|| self.read32(off))
+    }
+
+    #[inline]
+    pub fn try_read64(&self, off: usize) -> Option<u64> {
+        self.check_reg::<u64>(off).then(|| self.read64(off))
     }
 
     #[inline]
     pub fn try_write8(&self, off: usize, v: u8) -> bool {
-        if off < self.len {
+        if self.check_reg::<u8>(off) {
             self.write8(off, v);
             true
         } else {
@@ -995,11 +1077,7 @@ impl IoMem {
 
     #[inline]
     pub fn try_write16(&self, off: usize, v: u16) -> bool {
-        let addr = self.base.as_ptr().addr().wrapping_add(off);
-        if addr.is_multiple_of(2)
-            && off.is_multiple_of(2)
-            && off.checked_add(2).is_some_and(|e| e <= self.len)
-        {
+        if self.check_reg::<u16>(off) {
             self.write16(off, v);
             true
         } else {
@@ -1009,12 +1087,78 @@ impl IoMem {
 
     #[inline]
     pub fn try_write32(&self, off: usize, v: u32) -> bool {
-        let addr = self.base.as_ptr().addr().wrapping_add(off);
-        if addr.is_multiple_of(4)
-            && off.is_multiple_of(4)
-            && off.checked_add(4).is_some_and(|e| e <= self.len)
-        {
+        if self.check_reg::<u32>(off) {
             self.write32(off, v);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn try_write64(&self, off: usize, v: u64) -> bool {
+        if self.check_reg::<u64>(off) {
+            self.write64(off, v);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn try_read8_relaxed(&self, off: usize) -> Option<u8> {
+        self.check_reg::<u8>(off).then(|| self.read8_relaxed(off))
+    }
+
+    #[inline]
+    pub fn try_read16_relaxed(&self, off: usize) -> Option<u16> {
+        self.check_reg::<u16>(off).then(|| self.read16_relaxed(off))
+    }
+
+    #[inline]
+    pub fn try_read32_relaxed(&self, off: usize) -> Option<u32> {
+        self.check_reg::<u32>(off).then(|| self.read32_relaxed(off))
+    }
+
+    #[inline]
+    pub fn try_read64_relaxed(&self, off: usize) -> Option<u64> {
+        self.check_reg::<u64>(off).then(|| self.read64_relaxed(off))
+    }
+
+    #[inline]
+    pub fn try_write8_relaxed(&self, off: usize, v: u8) -> bool {
+        if self.check_reg::<u8>(off) {
+            self.write8_relaxed(off, v);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn try_write16_relaxed(&self, off: usize, v: u16) -> bool {
+        if self.check_reg::<u16>(off) {
+            self.write16_relaxed(off, v);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn try_write32_relaxed(&self, off: usize, v: u32) -> bool {
+        if self.check_reg::<u32>(off) {
+            self.write32_relaxed(off, v);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn try_write64_relaxed(&self, off: usize, v: u64) -> bool {
+        if self.check_reg::<u64>(off) {
+            self.write64_relaxed(off, v);
             true
         } else {
             false
@@ -1157,5 +1301,37 @@ mod tests {
         m.sync_for_device();
         m.sync_for_cpu();
         m.unmap();
+    }
+
+    #[test]
+    fn iomem_ordered_and_relaxed() {
+        let mut backing = [0u64; 4];
+        let ptr = backing.as_mut_ptr().cast::<u8>();
+        let len = core::mem::size_of_val(&backing);
+        // SAFETY: `backing` is 8-byte aligned and lives for the duration of this test.
+        let io = unsafe { IoMem::new(NonNull::new(ptr).unwrap(), len) };
+
+        io.write8(1, 0x11);
+        assert_eq!(io.read8(1), 0x11);
+        io.write8_relaxed(2, 0x22);
+        assert_eq!(io.read8_relaxed(2), 0x22);
+
+        io.write16(4, 0x3344);
+        assert_eq!(io.read16(4), 0x3344);
+        io.write16_relaxed(6, 0x5566);
+        assert_eq!(io.read16_relaxed(6), 0x5566);
+
+        io.write32(8, 0xAABB_CCDD);
+        assert_eq!(io.read32(8), 0xAABB_CCDD);
+        io.write32_relaxed(12, 0xEEFF_0011);
+        assert_eq!(io.read32_relaxed(12), 0xEEFF_0011);
+
+        io.write64(16, 0x1122_3344_5566_7788);
+        assert_eq!(io.read64(16), 0x1122_3344_5566_7788);
+        io.write64_relaxed(24, 0x8877_6655_4433_2211);
+        assert_eq!(io.read64_relaxed(24), 0x8877_6655_4433_2211);
+
+        assert_eq!(io.try_read64_relaxed(28), None);
+        assert!(!io.try_write32_relaxed(10, 0));
     }
 }
