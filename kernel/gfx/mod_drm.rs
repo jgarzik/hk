@@ -53,6 +53,16 @@ pub fn pixel_format_from_abi(tag: u32) -> Option<PixelFormat> {
     }
 }
 
+/// Convert [`PixelFormat`] to its C-ABI pixel format tag (`0..=3`).
+pub const fn pixel_format_to_abi(fmt: PixelFormat) -> u32 {
+    match fmt {
+        PixelFormat::Xrgb8888 => 0,
+        PixelFormat::Xbgr8888 => 1,
+        PixelFormat::Rgb888 => 2,
+        PixelFormat::Rgb565 => 3,
+    }
+}
+
 /// Convert `SharedRegion::sg_runs()` into a `Vec<HkDrmSgEntry>`.
 fn region_to_sg(region: &SharedRegion) -> Result<Vec<HkDrmSgEntry>, KernelError> {
     let runs = region.sg_runs()?;
@@ -690,7 +700,9 @@ impl GfxDriver for ModDrmDev {
                     st.crtc.y = 0;
                     st.crtc.mode = None;
                     st.crtc.mode_valid = false;
-                    false
+                    // Drivers sharing the boot firmware framebuffer (`attach_fbcon == 0`)
+                    // need `fbcon_restore()` to repaint the foreground VT.
+                    st.fbcon_res_id == 0
                 }
             } else {
                 false
@@ -704,7 +716,23 @@ impl GfxDriver for ModDrmDev {
     }
 
     fn lastclose(&self) {
-        let restored = self.state.lock().restore_fbcon_scanout();
+        let restored = {
+            let mut st = self.state.lock();
+            if st.restore_fbcon_scanout() {
+                true
+            } else if st.fbcon_res_id == 0 && st.active_scanout_res != 0 {
+                let _ = st.call_set_scanout(0, 0, 0, 0, 0);
+                st.active_scanout_res = 0;
+                st.crtc.fb_id = 0;
+                st.crtc.x = 0;
+                st.crtc.y = 0;
+                st.crtc.mode = None;
+                st.crtc.mode_valid = false;
+                true
+            } else {
+                false
+            }
+        };
         if restored {
             fbcon_restore();
         }
@@ -960,5 +988,25 @@ impl ModDrmHandle {
 impl Drop for ModDrmHandle {
     fn drop(&mut self) {
         self.unregister();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_format_abi_round_trip() {
+        for (tag, fmt) in [
+            (0, PixelFormat::Xrgb8888),
+            (1, PixelFormat::Xbgr8888),
+            (2, PixelFormat::Rgb888),
+            (3, PixelFormat::Rgb565),
+        ] {
+            assert_eq!(pixel_format_to_abi(fmt), tag);
+            assert_eq!(pixel_format_from_abi(tag), Some(fmt));
+        }
+        assert_eq!(pixel_format_from_abi(4), None);
+        assert_eq!(pixel_format_from_abi(u32::MAX), None);
     }
 }

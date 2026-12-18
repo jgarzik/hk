@@ -2337,6 +2337,35 @@ export_symbol!(hk_input_lookup_keycode);
 // 2D DRM / fbcon scanout exports (`gfx/mod_drm.rs`)
 // ============================================================================
 
+/// Query the firmware boot framebuffer descriptor (`BOOT_FRAMEBUFFER`), if any.
+///
+/// Writes the descriptor into `out` and returns `0` when present, `-ENODEV`
+/// when no firmware framebuffer exists, or `-EINVAL` if `out` is null.
+///
+/// # Safety
+/// `out` must be null or point to a valid writable `HkBootFbInfo`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_boot_fb_info(out: *mut super::drv_abi::HkBootFbInfo) -> i32 {
+    if out.is_null() {
+        return KernelError::InvalidArgument.to_errno_neg();
+    }
+    let Some(fb) = crate::gfx::get_boot_framebuffer() else {
+        return KernelError::NoDevice.to_errno_neg();
+    };
+    let info = super::drv_abi::HkBootFbInfo {
+        phys_addr: fb.phys_addr,
+        size: fb.size,
+        width: fb.width,
+        height: fb.height,
+        pitch: fb.pitch,
+        format: crate::gfx::mod_drm::pixel_format_to_abi(fb.format),
+    };
+    // SAFETY: `out` is non-null and writable per caller contract.
+    unsafe { *out = info };
+    0
+}
+export_symbol!(hk_boot_fb_info);
+
 /// Register a loadable 2D DRM/KMS device (and optionally take over `fbcon`).
 ///
 /// Unconditionally takes ownership of `ops.ctx` (calling `ops.drop_ctx` on

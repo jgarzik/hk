@@ -653,6 +653,17 @@ pub struct HkInputDevOps {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkBootFbInfo {
+    pub phys_addr: u64,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub format: u32,
+}
+
+#[repr(C)]
 pub struct HkDrmDev {
     _opaque: [u8; 0],
 }
@@ -944,6 +955,7 @@ unsafe extern "C" {
 
     // MMIO / DMA / IRQ
     pub fn hk_ioremap(phys: u64, len: usize) -> *mut u8;
+    pub fn hk_ioremap_wc(phys: u64, len: usize) -> *mut u8;
     pub fn hk_iounmap(virt: *mut u8, len: usize);
     pub fn hk_dma_alloc_coherent(
         dma_mask: u64,
@@ -1261,6 +1273,7 @@ unsafe extern "C" {
     pub fn hk_input_lookup_keycode(dev: *const HkInputDev, index: usize) -> u16;
 
     // 2D DRM / fbcon scanout devices
+    pub fn hk_boot_fb_info(out: *mut HkBootFbInfo) -> i32;
     pub fn hk_drm_register(
         cfg: *const HkDrmConfig,
         ops: *const HkDrmOps,
@@ -1326,6 +1339,8 @@ mod tests {
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);
         assert_eq!(size_of::<HkInputDevOps>(), 40);
+        assert_eq!(size_of::<HkBootFbInfo>(), 32);
+        assert_eq!(offset_of!(HkBootFbInfo, format), 28);
         assert_eq!(size_of::<HkDrmSgEntry>(), 16);
         assert_eq!(size_of::<HkDrmConfig>(), 56);
         assert_eq!(offset_of!(HkDrmConfig, attach_fbcon), 48);

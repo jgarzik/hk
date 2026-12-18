@@ -4,7 +4,8 @@ use alloc::boxed::Box;
 use core::ffi::c_void;
 
 use crate::drv_abi::{
-    HkDrmConfig, HkDrmDev, HkDrmOps, HkDrmSgEntry, hk_drm_put, hk_drm_register, hk_drm_unregister,
+    HkBootFbInfo, HkDrmConfig, HkDrmDev, HkDrmOps, HkDrmSgEntry, hk_boot_fb_info, hk_drm_put,
+    hk_drm_register, hk_drm_unregister,
 };
 use crate::err::{ENODEV, ModResult};
 use crate::try_box;
@@ -15,6 +16,24 @@ pub mod format {
     pub const XBGR8888: u32 = 1;
     pub const RGB888: u32 = 2;
     pub const RGB565: u32 = 3;
+
+    /// Bytes per pixel for a C-ABI pixel format tag, or `None` if unknown.
+    pub const fn bytes_per_pixel(tag: u32) -> Option<u32> {
+        match tag {
+            XRGB8888 | XBGR8888 => Some(4),
+            RGB888 => Some(3),
+            RGB565 => Some(2),
+            _ => None,
+        }
+    }
+}
+
+/// Query the firmware boot framebuffer descriptor (`BOOT_FRAMEBUFFER`), if any.
+pub fn boot_fb_info() -> Option<HkBootFbInfo> {
+    let mut info = HkBootFbInfo::default();
+    // SAFETY: `info` is valid writable memory for `HkBootFbInfo`.
+    let rc = unsafe { hk_boot_fb_info(&raw mut info) };
+    (rc == 0).then_some(info)
 }
 
 /// Hardware callbacks implemented by a loadable 2D DRM/KMS `.ko` driver.
@@ -197,5 +216,19 @@ impl Drop for DrmDev {
             unsafe { hk_drm_put(self.raw) };
             self.raw = core::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format;
+
+    #[test]
+    fn drm_format_bpp() {
+        assert_eq!(format::bytes_per_pixel(format::XRGB8888), Some(4));
+        assert_eq!(format::bytes_per_pixel(format::XBGR8888), Some(4));
+        assert_eq!(format::bytes_per_pixel(format::RGB888), Some(3));
+        assert_eq!(format::bytes_per_pixel(format::RGB565), Some(2));
+        assert_eq!(format::bytes_per_pixel(4), None);
     }
 }

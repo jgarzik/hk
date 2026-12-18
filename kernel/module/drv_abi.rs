@@ -720,6 +720,24 @@ pub struct HkInputDevOps {
 // 2D DRM / fbcon scanout devices (`gfx/mod_drm.rs`)
 // ============================================================================
 
+/// Firmware-provided linear framebuffer descriptor (`BOOT_FRAMEBUFFER`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkBootFbInfo {
+    /// Physical base address of the firmware framebuffer.
+    pub phys_addr: u64,
+    /// Total framebuffer size in bytes.
+    pub size: u64,
+    /// Display width in pixels.
+    pub width: u32,
+    /// Display height in pixels.
+    pub height: u32,
+    /// Bytes per scanline (may exceed `width * bytes_per_pixel`).
+    pub pitch: u32,
+    /// Pixel format: 0 = Xrgb8888, 1 = Xbgr8888, 2 = Rgb888, 3 = Rgb565.
+    pub format: u32,
+}
+
 /// Opaque handle returned by `hk_drm_register`.
 #[repr(C)]
 pub struct HkDrmDev {
@@ -835,6 +853,8 @@ mod tests {
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);
         assert_eq!(size_of::<HkInputDevOps>(), 40);
+        assert_eq!(size_of::<HkBootFbInfo>(), 32);
+        assert_eq!(offset_of!(HkBootFbInfo, format), 28);
         assert_eq!(size_of::<HkDrmSgEntry>(), 16);
         assert_eq!(size_of::<HkDrmConfig>(), 56);
         assert_eq!(offset_of!(HkDrmConfig, attach_fbcon), 48);

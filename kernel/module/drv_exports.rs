@@ -2708,6 +2708,22 @@ pub unsafe extern "C" fn hk_ioremap(phys: u64, len: usize) -> *mut u8 {
 }
 export_symbol!(hk_ioremap);
 
+/// Map `len` bytes of write-combining MMIO/framebuffer memory at physical
+/// address `phys` (`ioremap_wc`).
+///
+/// # Safety
+/// `[phys, phys + len)` must be valid device/framebuffer memory supporting
+/// write-combining.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_ioremap_wc(phys: u64, len: usize) -> *mut u8 {
+    // SAFETY: caller contract.
+    match unsafe { crate::mm::ioremap::ioremap_wc(phys, len as u64) } {
+        Ok(p) => p,
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+export_symbol!(hk_ioremap_wc);
+
 /// Unmap MMIO previously returned by `hk_ioremap`.
 ///
 /// # Safety
