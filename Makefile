@@ -374,9 +374,10 @@ fmt-check:
 	cd user && cargo fmt --check
 	cd modules && cargo fmt --check
 
-# Graphics/text VT renderer verification (fbcon 1024x768 + vgacon 80x25 screendump)
+# Graphics/text VT renderer verification (fbcon + vgacon + sendkey + virtio-gpu x86/arm64)
 check-gfx:
 	@$(MAKE) iso MACHINE=qemu-gfx
+	@$(MAKE) build-arm modules-arm user-arm
 	python3 -B tools/check-gfx.py
 
 # x86 boot test with RAM above 4GB (DMA addressing); by hand, not in

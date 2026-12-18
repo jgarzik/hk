@@ -396,6 +396,169 @@ def build_vgacon_iso(dest_iso: Path) -> None:
         )
 
 
+def build_vgpu_script(serial_dev: str) -> bytes:
+    return (
+        "#!/bin/sh\n"
+        "/bin/mkdir -p /dev /proc /sys\n"
+        "/sbin/mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n"
+        "/sbin/mount -t proc proc /proc 2>/dev/null || true\n"
+        "/sbin/mount -t sysfs sysfs /sys 2>/dev/null || true\n"
+        "/sbin/modprobe virtio_pci\n"
+        "/sbin/modprobe virtio_gpu\n"
+        "/bin/echo 'Hello from hk virtio-gpu 2D fbcon!' > /dev/tty1\n"
+        "/bin/echo 'VirtIO GPU 1280x800 XRGB8888 scanout OK' > /dev/tty1\n"
+        f"/bin/echo 'VGPU_READY' > {serial_dev}\n"
+        "/bin/sleep 15\n"
+    ).encode("ascii")
+
+
+def run_virtio_gpu_case(arch: str, timeout_s: float = 60.0) -> None:
+    """Verify virtio_gpu.ko 2D scanout renders visible fbcon glyph pixels on
+    x86_64 or aarch64 via QEMU monitor screendump (PPM)."""
+    name = f"virtio-gpu-{arch}"
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    serial_log = LOG_DIR / f"gfx_{name}.serial.log"
+    ppm_path = LOG_DIR / f"gfx_{name}.ppm"
+    if serial_log.exists():
+        serial_log.unlink()
+    if ppm_path.exists():
+        ppm_path.unlink()
+
+    with tempfile.TemporaryDirectory(prefix=f"hk-gfx-{name}-") as tmpdir:
+        tmp = Path(tmpdir)
+        mon_sock = tmp / "monitor.sock"
+
+        if arch == "x86_64":
+            iso_tree = ROOT / "target" / "iso"
+            if not (iso_tree / "boot" / "kernel").exists():
+                raise RuntimeError("target/iso not populated; run 'make iso MACHINE=qemu-gfx' first")
+            stage = tmp / "iso"
+            shutil.copytree(iso_tree, stage)
+            with (stage / "boot" / "initramfs.cpio").open("ab") as f:
+                f.write(build_cpio_newc_file("vgpu-init", build_vgpu_script("/dev/ttyS0"), 0o100755))
+            (stage / "boot" / "grub" / "grub.cfg").write_text(
+                "set timeout=0\n"
+                "set default=0\n"
+                "insmod multiboot2\n"
+                'menuentry "hk virtio-gpu" {\n'
+                "    terminal_output console\n"
+                "    multiboot2 /boot/kernel console=ttyS0 console=tty0 root=/dev/ram0 rdinit=/vgpu-init\n"
+                "    module2 /boot/initramfs.cpio initramfs\n"
+                "    set gfxpayload=text\n"
+                "    boot\n"
+                "}\n"
+            )
+            iso_path = tmp / "vgpu-x86.iso"
+            subprocess.run(
+                ["grub-mkrescue", "-o", str(iso_path), str(stage)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            accel = ["-enable-kvm", "-cpu", "host"] if (
+                os.path.exists("/dev/kvm")
+                and os.access("/dev/kvm", os.R_OK | os.W_OK)
+                and not os.environ.get("NO_KVM")
+            ) else ["-cpu", "max"]
+            cmd = [
+                "qemu-system-x86_64",
+                "-m", "512M",
+                "-smp", "2",
+                *accel,
+                "-cdrom", str(iso_path),
+                "-boot", "d",
+                "-vga", "none",
+                "-device", "virtio-gpu-pci,disable-legacy=on",
+                "-display", "none",
+                "-serial", f"file:{serial_log}",
+                "-monitor", f"unix:{mon_sock},server,nowait",
+                "-no-reboot",
+            ]
+        else:
+            kernel_img = ROOT / "target" / "aarch64-unknown-none-softfloat" / "release" / "Image"
+            user_initrd = ROOT / "target" / "user" / "initramfs-aarch64.cpio"
+            mods_initrd = ROOT / "target" / "modules" / "aarch64" / "modules.cpio"
+            for req in (kernel_img, user_initrd, mods_initrd):
+                if not req.exists():
+                    raise RuntimeError(
+                        f"Missing {req}; run 'make build-arm modules-arm user-arm' first"
+                    )
+            initrd_path = tmp / "vgpu-arm64.cpio"
+            with initrd_path.open("wb") as out:
+                out.write(user_initrd.read_bytes())
+                out.write(mods_initrd.read_bytes())
+                out.write(build_cpio_newc_file("vgpu-init", build_vgpu_script("/dev/ttyAMA0"), 0o100755))
+            cmd = [
+                "qemu-system-aarch64",
+                "-machine", "virt,gic-version=3",
+                "-cpu", "max",
+                "-m", "512M",
+                "-smp", "2",
+                "-kernel", str(kernel_img),
+                "-initrd", str(initrd_path),
+                "-append", "console=ttyAMA0 console=tty0 root=/dev/ram0 rdinit=/vgpu-init",
+                "-device", "virtio-gpu-pci,disable-legacy=on",
+                "-display", "none",
+                "-serial", f"file:{serial_log}",
+                "-monitor", f"unix:{mon_sock},server,nowait",
+                "-no-reboot",
+            ]
+
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + timeout_s
+            matched = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                if serial_log.exists():
+                    text = serial_log.read_text(errors="replace")
+                    if "KERNEL PANIC" in text or "MIGHT_ALLOC:FAIL" in text or "LOCKDEP:FAIL" in text:
+                        raise RuntimeError(f"{name}: kernel error in serial log:\n{text}")
+                    if "fbcon: attached dynamic scanout" in text and "VGPU_READY" in text:
+                        matched = True
+                        break
+                time.sleep(0.1)
+            if not matched:
+                text = serial_log.read_text(errors="replace") if serial_log.exists() else ""
+                raise RuntimeError(f"{name}: timed out waiting for VGPU_READY:\n{text}")
+
+            # Wait briefly for SYSTEM_WQ flush work to complete host transfer.
+            time.sleep(0.6)
+            send_monitor_cmd(mon_sock, f"screendump {ppm_path}")
+
+            for _ in range(20):
+                if ppm_path.exists() and ppm_path.stat().st_size > 100:
+                    break
+                time.sleep(0.1)
+            if not ppm_path.exists():
+                raise RuntimeError(f"{name}: QEMU did not produce screendump {ppm_path}")
+
+            w, h, non_black, ncolors = parse_ppm(ppm_path)
+            print(
+                f"check-gfx [{name}]: screendump {w}x{h}, "
+                f"non_black_pixels={non_black}, colors={ncolors}"
+            )
+            if w < 640 or h < 480:
+                raise RuntimeError(f"{name}: unexpected screen geometry {w}x{h}")
+            if non_black < 500 or ncolors < 2:
+                raise RuntimeError(
+                    f"{name}: screen appears blank (non_black={non_black}, colors={ncolors})"
+                )
+        finally:
+            try:
+                if proc.poll() is None and mon_sock.exists():
+                    send_monitor_cmd(mon_sock, "quit")
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
 def main() -> int:
     gfx_iso = ROOT / "target" / "qemu-gfx.iso"
     if not gfx_iso.exists():
@@ -451,7 +614,13 @@ def main() -> int:
         expect_text="vio",
     )
 
-    print("check-gfx: PASSED (fbcon + vgacon + sendkey[atkbd,usbhid,virtio_input])")
+    run_virtio_gpu_case("x86_64")
+    run_virtio_gpu_case("aarch64")
+
+    print(
+        "check-gfx: PASSED (fbcon + vgacon + sendkey[atkbd,usbhid,virtio_input] "
+        "+ virtio-gpu[x86_64,aarch64])"
+    )
     return 0
 
 
