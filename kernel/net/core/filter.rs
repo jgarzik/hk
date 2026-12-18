@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use crate::bpf::classic::{self, SKF_AD_OFF, SKF_LL_OFF, SKF_NET_OFF, ad};
 pub use crate::bpf::classic::{BPF_MAXINSNS, Insn};
-use crate::bpf::{BpfInsn, BpfProg, convert, interp};
+use crate::bpf::{BpfInsn, BpfMap, BpfProg, convert, interp};
 use crate::util::error::KernelError;
 
 /// What a program may inspect besides the packet bytes
@@ -81,10 +81,13 @@ impl classic::Env for Ctx<'_> {
 
 /// 64-byte prefix of Linux `struct __sk_buff` passed as `R1` to native
 /// `BPF_PROG_TYPE_SOCKET_FILTER` eBPF programs (`SO_ATTACH_BPF`).
-struct SkBuffEnv([u8; 64]);
+struct SkBuffEnv<'a> {
+    buf: [u8; 64],
+    maps: &'a [Arc<BpfMap>],
+}
 
-impl SkBuffEnv {
-    fn from_ctx(c: &Ctx<'_>) -> Self {
+impl<'a> SkBuffEnv<'a> {
+    fn from_ctx(c: &Ctx<'_>, maps: &'a [Arc<BpfMap>]) -> Self {
         let mut b = [0u8; 64];
         b[0..4].copy_from_slice(&(c.data.len() as u32).to_ne_bytes()); // len
         b[4..8].copy_from_slice(&u32::from(c.pkt_type).to_ne_bytes()); // pkt_type
@@ -93,13 +96,17 @@ impl SkBuffEnv {
         b[16..20].copy_from_slice(&u32::from(c.protocol.to_be()).to_ne_bytes());
         b[36..40].copy_from_slice(&c.ifindex.to_ne_bytes()); // ingress_ifindex
         b[40..44].copy_from_slice(&c.ifindex.to_ne_bytes()); // ifindex
-        Self(b)
+        Self { buf: b, maps }
     }
 }
 
-impl interp::Env for SkBuffEnv {
+impl interp::Env for SkBuffEnv<'_> {
     fn ctx(&self) -> &[u8] {
-        &self.0
+        &self.buf
+    }
+
+    fn maps(&self) -> &[Arc<BpfMap>] {
+        self.maps
     }
 }
 
@@ -152,7 +159,7 @@ impl Filter {
         match &self.inner {
             FilterProg::Classic { prog, .. } => convert::run(prog, &[], c),
             FilterProg::Ebpf(prog) => {
-                let mut env = SkBuffEnv::from_ctx(c);
+                let mut env = SkBuffEnv::from_ctx(c, prog.maps());
                 interp::run(prog.insns(), &mut env).unwrap_or(0) as u32
             }
         }

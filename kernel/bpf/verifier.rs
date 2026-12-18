@@ -46,13 +46,84 @@ const MAX_PER_TARGET: usize = 16;
 /// Most paths waiting to be followed (E2BIG past it)
 const MAX_PENDING: usize = 4096;
 
+/// Context access policy for a program type
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtxAccess {
+    /// Flat read-only context of `size` bytes with natural alignment
+    Flat(usize),
+}
+
+/// Expected argument class for a BPF helper (Linux `enum bpf_arg_type`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgType {
+    /// Unused argument register
+    DontCare,
+    /// Any initialized scalar (`ARG_ANYTHING`)
+    Scalar,
+    /// Context pointer at offset 0 (`ARG_PTR_TO_CTX`)
+    PtrToCtx,
+    /// Constant map pointer (`ARG_CONST_MAP_PTR`)
+    ConstMapPtr,
+    /// Pointer to initialized memory of size `map.key_size` (`ARG_PTR_TO_MAP_KEY`)
+    PtrToMapKey,
+    /// Pointer to initialized memory of size `map.value_size` (`ARG_PTR_TO_MAP_VALUE`)
+    PtrToMapValue,
+    /// Pointer to writable memory (stack/map value, may be uninit); size in next arg
+    PtrToUninitMem,
+    /// Positive constant byte length for the preceding `PtrToUninitMem`
+    MemSize,
+}
+
+/// Return value class for a BPF helper (Linux `enum bpf_return_type`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetType {
+    /// Unknown scalar integer (`RET_INTEGER`)
+    Integer,
+    /// Nullable pointer to value of the map passed in `ConstMapPtr`
+    PtrToMapValueOrNull,
+}
+
+/// Verifier prototype for one callable helper (Linux `struct bpf_func_proto`)
+#[derive(Clone, Copy, Debug)]
+pub struct HelperProto {
+    pub id: i32,
+    pub args: [ArgType; 5],
+    pub ret: RetType,
+}
+
+impl HelperProto {
+    /// Helper taking `n` scalar arguments and returning an integer
+    pub const fn scalar(id: i32, n: u8) -> Self {
+        let mut args = [ArgType::DontCare; 5];
+        let mut i = 0;
+        while i < n as usize && i < 5 {
+            args[i] = ArgType::Scalar;
+            i += 1;
+        }
+        Self {
+            id,
+            args,
+            ret: RetType::Integer,
+        }
+    }
+}
+
+/// Resolved metadata for a map referenced via `BPF_PSEUDO_MAP_FD` / `BPF_PSEUDO_MAP_VALUE`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapMeta {
+    pub map_type: u32,
+    pub key_size: u32,
+    pub value_size: u32,
+    pub max_entries: u32,
+}
+
 /// What a program type allows
 #[derive(Clone, Copy, Debug)]
 pub struct Kind {
-    /// Bytes of the context R1 points to (read-only)
-    pub ctx_size: usize,
-    /// Callable helpers: (id, number of scalar arguments)
-    pub helpers: &'static [(i32, u8)],
+    /// Context access rules for R1
+    pub ctx: CtxAccess,
+    /// Callable helper prototypes
+    pub helpers: &'static [HelperProto],
     /// Unreachable instructions are allowed (converted classic
     /// programs: Linux accepts dead classic code)
     pub unreachable_ok: bool,
@@ -69,6 +140,26 @@ pub struct Verified {
 enum Region {
     Ctx,
     Stack,
+    /// Non-null pointer into `maps[idx]`'s value (`PTR_TO_MAP_VALUE`)
+    MapVal(u16),
+}
+
+/// Compact representation of a pointer spilled to an 8-byte aligned stack slot
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpillPtr {
+    Ptr(Region, i32),
+    MapPtr(u16),
+    MapValOrNull { map: u16, id: u32 },
+}
+
+impl SpillPtr {
+    const fn into_val(self) -> Val {
+        match self {
+            Self::Ptr(r, o) => Val::Ptr(r, o),
+            Self::MapPtr(m) => Val::MapPtr(m),
+            Self::MapValOrNull { map, id } => Val::MapValOrNull { map, id },
+        }
+    }
 }
 
 /// What a register holds
@@ -77,8 +168,26 @@ enum Val {
     Uninit,
     /// A number, with its value if known
     Scalar(Option<u64>),
-    /// A pointer at a known offset into a region (stack: from its end)
+    /// A non-null pointer at a known offset into a region (stack: from its end)
     Ptr(Region, i32),
+    /// Constant map pointer from `BPF_PSEUDO_MAP_FD` (`CONST_PTR_TO_MAP`)
+    MapPtr(u16),
+    /// Nullable map value pointer from `bpf_map_lookup_elem` (`PTR_TO_MAP_VALUE_OR_NULL`)
+    MapValOrNull {
+        map: u16,
+        id: u32,
+    },
+}
+
+impl Val {
+    const fn as_spill(self) -> Option<SpillPtr> {
+        match self {
+            Self::Ptr(r, o) => Some(SpillPtr::Ptr(r, o)),
+            Self::MapPtr(m) => Some(SpillPtr::MapPtr(m)),
+            Self::MapValOrNull { map, id } => Some(SpillPtr::MapValOrNull { map, id }),
+            Self::Uninit | Self::Scalar(_) => None,
+        }
+    }
 }
 
 const UNKNOWN: Val = Val::Scalar(None);
@@ -91,7 +200,7 @@ struct State {
     /// One bit per written stack byte (bit i: offset i from the base)
     init: [u64; BPF_STACK_SIZE / 64],
     /// The pointer spilled to each 8-byte slot
-    spill: [Option<(Region, i32)>; SLOTS],
+    spill: [Option<SpillPtr>; SLOTS],
 }
 
 impl State {
@@ -123,6 +232,34 @@ impl State {
     fn mark(&mut self, at: usize, size: usize) {
         for b in at..at + size {
             self.init[b / 64] |= 1 << (b % 64);
+        }
+    }
+
+    /// Refine all registers and spilled stack slots carrying `MapValOrNull`
+    /// with `id` after a 64-bit `JEQ`/`JNE` comparison against 0
+    /// (Linux `mark_ptr_or_null_regs`).
+    fn mark_ptr_or_null(&mut self, id: u32, is_null: bool) {
+        for r in &mut self.regs {
+            if let Val::MapValOrNull { map, id: rid } = *r
+                && rid == id
+            {
+                *r = if is_null {
+                    Val::Scalar(Some(0))
+                } else {
+                    Val::Ptr(Region::MapVal(map), 0)
+                };
+            }
+        }
+        for s in &mut self.spill {
+            if let Some(SpillPtr::MapValOrNull { map, id: rid }) = *s
+                && rid == id
+            {
+                *s = if is_null {
+                    None
+                } else {
+                    Some(SpillPtr::Ptr(Region::MapVal(map), 0))
+                };
+            }
         }
     }
 }
@@ -201,7 +338,7 @@ fn jmp_ok(insn: &BpfInsn, kind: &Kind) -> bool {
                 && dst == 0
                 && src == 0
                 && off == 0
-                && kind.helpers.iter().any(|h| h.0 == imm)
+                && kind.helpers.iter().any(|h| h.id == imm)
         }
         BPF_JEQ | BPF_JNE | BPF_JGT | BPF_JGE | BPF_JLT | BPF_JLE | BPF_JSET | BPF_JSGT
         | BPF_JSGE | BPF_JSLT | BPF_JSLE => {
@@ -236,7 +373,7 @@ fn successors(insns: &[BpfInsn], pc: usize) -> (Option<usize>, Option<isize>) {
 }
 
 /// Pass 1: shape, forward jumps, reachability; the jump targets
-fn check_cfg(insns: &[BpfInsn], kind: &Kind) -> Result<Vec<bool>, KernelError> {
+fn check_cfg(insns: &[BpfInsn], kind: &Kind, maps: &[MapMeta]) -> Result<Vec<bool>, KernelError> {
     let len = insns.len();
     let mut reach = crate::util::kmem::try_vec(len, false)?;
     let mut target = crate::util::kmem::try_vec(len, false)?;
@@ -255,10 +392,28 @@ fn check_cfg(insns: &[BpfInsn], kind: &Kind) -> Result<Vec<bool>, KernelError> {
             _ if second[pc] => true,
             _ => {
                 let hi = insns.get(pc + 1);
-                insn.code == BPF_LD | BPF_IMM | BPF_DW
-                    && insn.src_reg() == 0
+                let pair_ok = insn.code == BPF_LD | BPF_IMM | BPF_DW
                     && insn.off == 0
-                    && hi.is_some_and(|h| h.code == 0 && h.regs == 0 && h.off == 0)
+                    && hi.is_some_and(|h| h.code == 0 && h.regs == 0 && h.off == 0);
+                pair_ok
+                    && match insn.src_reg() {
+                        0 => true,
+                        BPF_PSEUDO_MAP_FD => {
+                            insn.imm >= 0
+                                && (insn.imm as usize) < maps.len()
+                                && hi.is_some_and(|h| h.imm == 0)
+                        }
+                        BPF_PSEUDO_MAP_VALUE => {
+                            let off = hi.map_or(u32::MAX, |h| h.imm as u32);
+                            insn.imm >= 0
+                                && maps.get(insn.imm as usize).is_some_and(|m| {
+                                    m.map_type == super::map::BPF_MAP_TYPE_ARRAY
+                                        && m.max_entries == 1
+                                        && off < m.value_size
+                                })
+                        }
+                        _ => false,
+                    }
             }
         };
         if !ok {
@@ -308,6 +463,7 @@ fn check_cfg(insns: &[BpfInsn], kind: &Kind) -> Result<Vec<bool>, KernelError> {
 struct Checker<'a> {
     insns: &'a [BpfInsn],
     kind: &'a Kind,
+    maps: &'a [MapMeta],
     /// Jump targets: where states are kept for pruning
     target: Vec<bool>,
     /// Checked states at each jump target (boxed so `prune` never copies 752 B
@@ -397,14 +553,25 @@ impl Checker<'_> {
         let at = i64::from(o) + i64::from(off);
         let size = size as i64;
         match r {
-            Region::Ctx if !write && at >= 0 && at + size <= self.kind.ctx_size as i64 => {
-                if at % size != 0 {
-                    return acces();
+            Region::Ctx => match self.kind.ctx {
+                CtxAccess::Flat(ctx_size) => {
+                    if !write && at >= 0 && at + size <= ctx_size as i64 && at % size == 0 {
+                        Ok((r, at as usize))
+                    } else {
+                        acces()
+                    }
                 }
-                Ok((r, at as usize))
-            }
+            },
             Region::Stack if at >= -(BPF_STACK_SIZE as i64) && at + size <= 0 => {
                 Ok((r, (at + BPF_STACK_SIZE as i64) as usize))
+            }
+            Region::MapVal(m) => {
+                let vlen = i64::from(self.maps[m as usize].value_size);
+                if at >= 0 && at + size <= vlen {
+                    Ok((r, at as usize))
+                } else {
+                    acces()
+                }
             }
             _ => acces(),
         }
@@ -414,14 +581,14 @@ impl Checker<'_> {
         let size = interp::size_bytes(insn.code);
         let (r, at) = self.place(st.regs[insn.src_reg() as usize], insn.off, size, false)?;
         let v = match r {
-            Region::Ctx => UNKNOWN,
+            Region::Ctx | Region::MapVal(_) => UNKNOWN,
             Region::Stack => {
                 if !st.written(at, size) {
                     return acces();
                 }
                 let spilled = st.spill[at / 8].filter(|_| size == 8 && at.is_multiple_of(8));
                 match spilled {
-                    Some((r, o)) if bpf_mode(insn.code) == BPF_MEM => Val::Ptr(r, o),
+                    Some(sp) if bpf_mode(insn.code) == BPF_MEM => sp.into_val(),
                     _ => UNKNOWN,
                 }
             }
@@ -432,32 +599,52 @@ impl Checker<'_> {
 
     fn store(&mut self, insn: &BpfInsn, st: &mut State, v: Val) -> Result<(), KernelError> {
         let size = interp::size_bytes(insn.code);
-        let (_, at) = self.place(st.regs[insn.dst_reg() as usize], insn.off, size, true)?;
-        read(v)?;
-        st.spill[at / 8] = None;
-        st.spill[(at + size - 1) / 8] = None;
-        if let Val::Ptr(r, o) = v {
-            // Only whole, aligned pointer spills
-            if size != 8 || !at.is_multiple_of(8) {
-                return acces();
+        let (r, at) = self.place(st.regs[insn.dst_reg() as usize], insn.off, size, true)?;
+        let v = read(v)?;
+        match r {
+            Region::Stack => {
+                st.spill[at / 8] = None;
+                st.spill[(at + size - 1) / 8] = None;
+                if let Some(sp) = v.as_spill() {
+                    // Only whole, aligned pointer spills
+                    if size != 8 || !at.is_multiple_of(8) {
+                        return acces();
+                    }
+                    st.spill[at / 8] = Some(sp);
+                }
+                st.mark(at, size);
+                self.depth = self.depth.max(BPF_STACK_SIZE - at);
+                Ok(())
             }
-            st.spill[at / 8] = Some((r, o));
+            Region::MapVal(_) | Region::Ctx => {
+                // Never leak pointers into map values or writable context fields
+                if !matches!(v, Val::Scalar(_)) {
+                    return acces();
+                }
+                Ok(())
+            }
         }
-        st.mark(at, size);
-        self.depth = self.depth.max(BPF_STACK_SIZE - at);
-        Ok(())
     }
 
     fn atomic(&mut self, insn: &BpfInsn, st: &mut State) -> Result<(), KernelError> {
         let size = interp::size_bytes(insn.code);
         let (r, at) = self.place(st.regs[insn.dst_reg() as usize], insn.off, size, true)?;
         let s = insn.src_reg() as usize;
-        if r != Region::Stack
-            || !st.written(at, size)
-            || st.spill[at / 8].is_some()
-            || st.spill[(at + size - 1) / 8].is_some()
-        {
-            return acces();
+        match r {
+            Region::Stack => {
+                if !st.written(at, size)
+                    || st.spill[at / 8].is_some()
+                    || st.spill[(at + size - 1) / 8].is_some()
+                {
+                    return acces();
+                }
+            }
+            Region::MapVal(_) => {
+                if !at.is_multiple_of(size) {
+                    return acces();
+                }
+            }
+            Region::Ctx => return acces(),
         }
         if !matches!(read(st.regs[s])?, Val::Scalar(_)) {
             return acces();
@@ -473,23 +660,142 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn call(&self, insn: &BpfInsn, st: &mut State) -> Result<(), KernelError> {
-        let n = self
+    /// Validate a pointer argument referencing `size` bytes of stack or map value memory.
+    fn check_helper_mem(
+        &mut self,
+        st: &mut State,
+        reg: Val,
+        size: usize,
+        write: bool,
+        uninit_ok: bool,
+    ) -> Result<(), KernelError> {
+        if size == 0 {
+            return acces();
+        }
+        match read(reg)? {
+            Val::Ptr(Region::Stack, o) => {
+                let at = i64::from(o) + BPF_STACK_SIZE as i64;
+                if at < 0 || at + (size as i64) > BPF_STACK_SIZE as i64 {
+                    return acces();
+                }
+                let at = at as usize;
+                if !uninit_ok && !st.written(at, size) {
+                    return acces();
+                }
+                if write {
+                    st.spill[(at / 8)..=((at + size - 1) / 8)].fill(None);
+                    st.mark(at, size);
+                    self.depth = self.depth.max(BPF_STACK_SIZE - at);
+                }
+                Ok(())
+            }
+            Val::Ptr(Region::MapVal(m), o) => {
+                let at = i64::from(o);
+                let vlen = i64::from(self.maps[m as usize].value_size);
+                if at < 0 || at + (size as i64) > vlen {
+                    return acces();
+                }
+                Ok(())
+            }
+            _ => acces(),
+        }
+    }
+
+    fn call(&mut self, pc: usize, insn: &BpfInsn, st: &mut State) -> Result<(), KernelError> {
+        let proto = self
             .kind
             .helpers
             .iter()
-            .find(|h| h.0 == insn.imm)
-            .map_or(0, |h| h.1);
-        for &r in &st.regs[1..=n as usize] {
-            if !matches!(read(r)?, Val::Scalar(_)) {
-                return acces();
+            .find(|h| h.id == insn.imm)
+            .ok_or(KernelError::InvalidArgument)?;
+        let mut map_idx: Option<u16> = None;
+        for i in 0..5 {
+            let reg = st.regs[i + 1];
+            match proto.args[i] {
+                ArgType::DontCare | ArgType::MemSize => {}
+                ArgType::Scalar => {
+                    if !matches!(read(reg)?, Val::Scalar(_)) {
+                        return acces();
+                    }
+                }
+                ArgType::PtrToCtx => {
+                    if read(reg)? != Val::Ptr(Region::Ctx, 0) {
+                        return acces();
+                    }
+                }
+                ArgType::ConstMapPtr => {
+                    let Val::MapPtr(m) = read(reg)? else {
+                        return acces();
+                    };
+                    map_idx = Some(m);
+                }
+                ArgType::PtrToMapKey => {
+                    let m = map_idx.ok_or(KernelError::InvalidArgument)?;
+                    let ksize = self.maps[m as usize].key_size as usize;
+                    self.check_helper_mem(st, reg, ksize, false, false)?;
+                }
+                ArgType::PtrToMapValue => {
+                    let m = map_idx.ok_or(KernelError::InvalidArgument)?;
+                    let vsize = self.maps[m as usize].value_size as usize;
+                    self.check_helper_mem(st, reg, vsize, false, false)?;
+                }
+                ArgType::PtrToUninitMem => {
+                    if i + 1 >= 5 || proto.args[i + 1] != ArgType::MemSize {
+                        return inval();
+                    }
+                    let Val::Scalar(Some(sz)) = read(st.regs[i + 2])? else {
+                        return acces();
+                    };
+                    if sz == 0 || sz > i32::MAX as u64 {
+                        return acces();
+                    }
+                    self.check_helper_mem(st, reg, sz as usize, true, true)?;
+                }
             }
         }
-        st.regs[0] = UNKNOWN;
+        st.regs[0] = match proto.ret {
+            RetType::Integer => UNKNOWN,
+            RetType::PtrToMapValueOrNull => {
+                let map = map_idx.ok_or(KernelError::InvalidArgument)?;
+                // Forward-only CFG ensures `pc` runs at most once per path, so
+                // `pc + 1` is unique per call site and identical across merged paths.
+                Val::MapValOrNull {
+                    map,
+                    id: (pc as u32) + 1,
+                }
+            }
+        };
         for r in &mut st.regs[1..=5] {
             *r = Val::Uninit;
         }
         Ok(())
+    }
+
+    /// Detect a 64-bit `JEQ`/`JNE` null check on a `MapValOrNull` register
+    /// against 0 (`BPF_K` imm 0 or `BPF_X` known-zero scalar). Returns
+    /// `Some((id, taken_is_null))` when refinement applies.
+    fn null_check(&self, insn: &BpfInsn, st: &State) -> Result<Option<(u32, bool)>, KernelError> {
+        let a = read(st.regs[insn.dst_reg() as usize])?;
+        let b = if bpf_src(insn.code) == BPF_X {
+            read(st.regs[insn.src_reg() as usize])?
+        } else {
+            Val::Scalar(Some(i64::from(insn.imm) as u64))
+        };
+        if bpf_class(insn.code) != BPF_JMP {
+            return Ok(None);
+        }
+        let op = bpf_op(insn.code);
+        if op != BPF_JEQ && op != BPF_JNE {
+            return Ok(None);
+        }
+        let id = match (a, b) {
+            (Val::MapValOrNull { id, .. }, Val::Scalar(Some(0))) => id,
+            (Val::Scalar(Some(0)), Val::MapValOrNull { id, .. }) if bpf_src(insn.code) == BPF_X => {
+                id
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some((id, op == BPF_JEQ)))
     }
 
     /// Whether the jump is taken: Some if decided by constants
@@ -558,8 +864,17 @@ impl Checker<'_> {
                         self.store(insn, &mut st, v)?;
                     }
                     BPF_LD => {
-                        let hi = u64::from(self.insns[pc + 1].imm as u32);
-                        st.regs[d] = Val::Scalar(Some(hi << 32 | u64::from(insn.imm as u32)));
+                        st.regs[d] = match insn.src_reg() {
+                            0 => {
+                                let hi = u64::from(self.insns[pc + 1].imm as u32);
+                                Val::Scalar(Some(hi << 32 | u64::from(insn.imm as u32)))
+                            }
+                            BPF_PSEUDO_MAP_FD => Val::MapPtr(insn.imm as u16),
+                            BPF_PSEUDO_MAP_VALUE => {
+                                Val::Ptr(Region::MapVal(insn.imm as u16), self.insns[pc + 1].imm)
+                            }
+                            _ => return inval(),
+                        };
                     }
                     _ => match bpf_op(insn.code) {
                         BPF_EXIT => {
@@ -569,25 +884,37 @@ impl Checker<'_> {
                             }
                             break;
                         }
-                        BPF_CALL => self.call(insn, &mut st)?,
+                        BPF_CALL => self.call(pc, insn, &mut st)?,
                         BPF_JA => {}
                         _ => {
                             let (_, Some(t)) = successors(self.insns, pc) else {
                                 return inval();
                             };
-                            match self.branch(insn, &st)? {
-                                Some(true) => {
-                                    pc = t as usize;
-                                    continue;
+                            if let Some((id, taken_is_null)) = self.null_check(insn, &st)? {
+                                if work.len() >= MAX_PENDING {
+                                    return Err(KernelError::ArgListTooLong);
                                 }
-                                Some(false) => {}
-                                None => {
-                                    if work.len() >= MAX_PENDING {
-                                        return Err(KernelError::ArgListTooLong);
+                                work.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+                                let mut fork = crate::util::kalloc::try_box_with(|| *st)?;
+                                fork.mark_ptr_or_null(id, taken_is_null);
+                                st.mark_ptr_or_null(id, !taken_is_null);
+                                work.push((t as usize, fork));
+                            } else {
+                                match self.branch(insn, &st)? {
+                                    Some(true) => {
+                                        pc = t as usize;
+                                        continue;
                                     }
-                                    work.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
-                                    let fork = crate::util::kalloc::try_box_with(|| *st)?;
-                                    work.push((t as usize, fork));
+                                    Some(false) => {}
+                                    None => {
+                                        if work.len() >= MAX_PENDING {
+                                            return Err(KernelError::ArgListTooLong);
+                                        }
+                                        work.try_reserve(1)
+                                            .map_err(|_| KernelError::OutOfMemory)?;
+                                        let fork = crate::util::kalloc::try_box_with(|| *st)?;
+                                        work.push((t as usize, fork));
+                                    }
                                 }
                             }
                         }
@@ -605,27 +932,40 @@ impl Checker<'_> {
     }
 }
 
-/// `r + o + c` if it stays a sane offset
+/// `r + o + c` if it stays a sane offset (wide enough for `BPF_MAX_VALUE_SIZE`
+/// without risking `i32` overflow when adding `i16` instruction offsets)
 fn offset(r: Region, o: i32, c: i64) -> Result<Val, KernelError> {
+    const MAX_PTR_OFF: i64 = 1 << 20;
     let Some(v) = i64::from(o).checked_add(c) else {
         return acces();
     };
-    if (i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&v) {
+    if (-MAX_PTR_OFF..=MAX_PTR_OFF).contains(&v) {
         Ok(Val::Ptr(r, v as i32))
     } else {
         acces()
     }
 }
 
-/// Check `insns` for a program of `kind` (Linux bpf_check)
+/// Check `insns` for a program of `kind` without map references (Linux bpf_check)
 pub fn verify(insns: &[BpfInsn], kind: &Kind, max: usize) -> Result<Verified, KernelError> {
+    verify_with_maps(insns, kind, &[], max)
+}
+
+/// Check `insns` for a program of `kind` referencing `maps` (Linux bpf_check)
+pub fn verify_with_maps(
+    insns: &[BpfInsn],
+    kind: &Kind,
+    maps: &[MapMeta],
+    max: usize,
+) -> Result<Verified, KernelError> {
     if insns.is_empty() || insns.len() > max {
         return inval();
     }
-    let target = check_cfg(insns, kind)?;
+    let target = check_cfg(insns, kind, maps)?;
     let mut c = Checker {
         insns,
         kind,
+        maps,
         target,
         seen: BTreeMap::new(),
         stored: 0,

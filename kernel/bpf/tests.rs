@@ -353,12 +353,14 @@ fn calls_and_control() {
 // Verifier
 // ============================================================================
 
-use super::verifier::{Kind, Verified, verify};
+use super::verifier::{
+    ArgType, CtxAccess, HelperProto, Kind, MapMeta, RetType, Verified, verify, verify_with_maps,
+};
 use crate::util::error::KernelError;
 
 const KIND: Kind = Kind {
-    ctx_size: 64,
-    helpers: &[(7, 2)],
+    ctx: CtxAccess::Flat(64),
+    helpers: &[HelperProto::scalar(7, 2)],
     unreachable_ok: false,
 };
 
@@ -837,7 +839,7 @@ fn convert_udhcpc() {
 #[test]
 fn verifier_ptr_overflow_and_cross_slot_atomic() {
     let kind = super::verifier::Kind {
-        ctx_size: 64,
+        ctx: CtxAccess::Flat(64),
         helpers: &[],
         unreachable_ok: false,
     };
@@ -873,4 +875,383 @@ fn verifier_ptr_overflow_and_cross_slot_atomic() {
         BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
     ];
     assert!(super::verifier::verify(&cross_atomic, &kind, 64).is_err());
+}
+
+// ============================================================================
+// Maps in programs: verifier & interpreter
+// ============================================================================
+
+const MAP_HELPERS: &[HelperProto] = &[
+    HelperProto {
+        id: BPF_FUNC_MAP_LOOKUP_ELEM,
+        args: [
+            ArgType::ConstMapPtr,
+            ArgType::PtrToMapKey,
+            ArgType::DontCare,
+            ArgType::DontCare,
+            ArgType::DontCare,
+        ],
+        ret: RetType::PtrToMapValueOrNull,
+    },
+    HelperProto {
+        id: BPF_FUNC_MAP_UPDATE_ELEM,
+        args: [
+            ArgType::ConstMapPtr,
+            ArgType::PtrToMapKey,
+            ArgType::PtrToMapValue,
+            ArgType::Scalar,
+            ArgType::DontCare,
+        ],
+        ret: RetType::Integer,
+    },
+    HelperProto {
+        id: BPF_FUNC_MAP_DELETE_ELEM,
+        args: [
+            ArgType::ConstMapPtr,
+            ArgType::PtrToMapKey,
+            ArgType::DontCare,
+            ArgType::DontCare,
+            ArgType::DontCare,
+        ],
+        ret: RetType::Integer,
+    },
+    HelperProto {
+        id: BPF_FUNC_SKB_LOAD_BYTES,
+        args: [
+            ArgType::PtrToCtx,
+            ArgType::Scalar,
+            ArgType::PtrToUninitMem,
+            ArgType::MemSize,
+            ArgType::DontCare,
+        ],
+        ret: RetType::Integer,
+    },
+];
+
+const MAP_KIND: Kind = Kind {
+    ctx: CtxAccess::Flat(64),
+    helpers: MAP_HELPERS,
+    unreachable_ok: false,
+};
+
+fn ld_map_fd(dst: u8, map_idx: i32) -> [BpfInsn; 2] {
+    [
+        i(
+            BPF_LD | BPF_IMM | BPF_DW,
+            dst,
+            BPF_PSEUDO_MAP_FD,
+            0,
+            map_idx,
+        ),
+        i(0, 0, 0, 0, 0),
+    ]
+}
+
+fn ld_map_val(dst: u8, map_idx: i32, off: i32) -> [BpfInsn; 2] {
+    [
+        i(
+            BPF_LD | BPF_IMM | BPF_DW,
+            dst,
+            BPF_PSEUDO_MAP_VALUE,
+            0,
+            map_idx,
+        ),
+        i(0, 0, 0, 0, off),
+    ]
+}
+
+fn call_helper(id: i32) -> BpfInsn {
+    i(BPF_JMP | BPF_CALL, 0, 0, 0, id)
+}
+
+#[test]
+fn verifier_map_null_check_and_bounds() {
+    use super::map::{BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH};
+    let maps = [
+        MapMeta {
+            map_type: BPF_MAP_TYPE_HASH,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 16,
+        },
+        MapMeta {
+            map_type: BPF_MAP_TYPE_ARRAY,
+            key_size: 4,
+            value_size: 16,
+            max_entries: 1,
+        },
+    ];
+    let check_m = |p: &[BpfInsn]| verify_with_maps(p, &MAP_KIND, &maps, BPF_MAXINSNS);
+
+    // Helper: prologue that writes u32 key=0 at [fp-4] and calls map_lookup_elem(map 0, fp-4)
+    let lookup_prologue = || -> alloc::vec::Vec<BpfInsn> {
+        let mut p = alloc::vec![
+            i(BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 0),
+            i(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
+            i(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4),
+        ];
+        p.extend(ld_map_fd(1, 0));
+        p.push(call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
+        p
+    };
+
+    // 1. Dereferencing MapValOrNull without null check -> EACCES
+    let mut p = lookup_prologue();
+    p.push(i(BPF_LDX | BPF_MEM | BPF_DW, 0, 0, 0, 0));
+    p.push(EXIT);
+    assert_eq!(check_m(&p), ACCES);
+
+    // 2. JMP32 null check does NOT refine 64-bit pointer -> EACCES
+    let mut p = lookup_prologue();
+    p.push(i(BPF_JMP32 | BPF_JEQ | BPF_K, 0, 0, 1, 0));
+    p.push(i(BPF_LDX | BPF_MEM | BPF_DW, 0, 0, 0, 0));
+    p.push(EXIT);
+    assert_eq!(check_m(&p), ACCES);
+
+    // 3. Pointer arithmetic on MapValOrNull before null check -> EACCES
+    let mut p = lookup_prologue();
+    p.push(i(BPF_ALU64 | BPF_ADD | BPF_K, 0, 0, 0, 4));
+    p.push(mov64(0, 0));
+    p.push(EXIT);
+    assert_eq!(check_m(&p), ACCES);
+
+    // 4. Pointer arithmetic on MapPtr -> EACCES
+    let mut p = alloc::vec::Vec::new();
+    p.extend(ld_map_fd(1, 0));
+    p.push(i(BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, 8));
+    p.push(mov64(0, 0));
+    p.push(EXIT);
+    assert_eq!(check_m(&p), ACCES);
+
+    // 5. Proper JEQ 0 refinement with alias in r6 and spilled slot [fp-16]
+    let mut p = lookup_prologue();
+    p.push(i(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0)); // r6 = r0 (same id)
+    p.push(i(BPF_STX | BPF_MEM | BPF_DW, 10, 0, -16, 0)); // spill r0 (same id)
+    p.push(i(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 4, 0)); // if r0 == 0 goto exit
+    p.push(i(BPF_LDX | BPF_MEM | BPF_DW, 7, 10, -16, 0)); // reload spilled ptr -> MapVal
+    p.push(i(BPF_ST | BPF_MEM | BPF_DW, 6, 0, 0, 42)); // write via alias r6
+    p.push(i(BPF_LDX | BPF_MEM | BPF_DW, 0, 7, 0, 0)); // read via reloaded r7
+    p.push(EXIT);
+    p.push(mov64(0, 0));
+    p.push(EXIT);
+    assert!(check_m(&p).is_ok());
+
+    // 6. Dereferencing alias on the NULL branch -> EACCES
+    let mut p = lookup_prologue();
+    p.push(i(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0));
+    p.push(i(BPF_JMP | BPF_JNE | BPF_K, 0, 0, 2, 0)); // if r0 != 0 goto ok
+    p.push(i(BPF_LDX | BPF_MEM | BPF_DW, 0, 6, 0, 0)); // r6 is scalar 0 here -> EACCES!
+    p.push(EXIT);
+    p.push(mov64(0, 1));
+    p.push(EXIT);
+    assert_eq!(check_m(&p), ACCES);
+
+    // 7. BPF_X comparison against known-zero scalar refines MapValOrNull
+    let mut p = lookup_prologue();
+    p.push(mov64(3, 0));
+    p.push(i(BPF_JMP | BPF_JEQ | BPF_X, 0, 3, 2, 0));
+    p.push(i(BPF_LDX | BPF_MEM | BPF_DW, 0, 0, 0, 0));
+    p.push(EXIT);
+    p.push(mov64(0, 0));
+    p.push(EXIT);
+    assert!(check_m(&p).is_ok());
+
+    // 8. Out-of-bounds read/write on MapVal -> EACCES
+    let mut p = lookup_prologue();
+    p.push(i(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1, 0));
+    p.push(i(BPF_LDX | BPF_MEM | BPF_B, 0, 0, 8, 0)); // value_size == 8 -> OOB
+    p.push(EXIT);
+    assert_eq!(check_m(&p), ACCES);
+
+    // 9. Aligned atomic on MapVal -> Ok; unaligned atomic -> EACCES
+    let mut p = lookup_prologue();
+    p.push(i(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2, 0));
+    p.push(mov64(3, 1));
+    p.push(i(BPF_STX | BPF_ATOMIC | BPF_DW, 0, 3, 0, BPF_ADD as i32));
+    p.push(mov64(0, 0));
+    p.push(EXIT);
+    assert!(check_m(&p).is_ok());
+
+    let mut p = lookup_prologue();
+    p.push(i(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2, 0));
+    p.push(mov64(3, 1));
+    p.push(i(BPF_STX | BPF_ATOMIC | BPF_W, 0, 3, 2, BPF_ADD as i32)); // misaligned
+    p.push(mov64(0, 0));
+    p.push(EXIT);
+    assert_eq!(check_m(&p), ACCES);
+
+    // 10. Pointer leak into map value -> EACCES
+    let mut p = lookup_prologue();
+    p.push(i(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1, 0));
+    p.push(i(BPF_STX | BPF_MEM | BPF_DW, 0, 10, 0, 0)); // storing R10 into map value
+    p.push(mov64(0, 0));
+    p.push(EXIT);
+    assert_eq!(check_m(&p), ACCES);
+
+    // 11. Uninitialized key on stack passed to map_lookup_elem -> EACCES
+    let mut p = alloc::vec![
+        i(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
+        i(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4),
+    ];
+    p.extend(ld_map_fd(1, 0));
+    p.push(call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
+    p.push(mov64(0, 0));
+    p.push(EXIT);
+    assert_eq!(check_m(&p), ACCES);
+
+    // 12. BPF_PSEUDO_MAP_VALUE on single-entry array map (map 1): direct deref without null check
+    let mut p = alloc::vec::Vec::new();
+    p.extend(ld_map_val(2, 1, 8));
+    p.push(i(BPF_LDX | BPF_MEM | BPF_DW, 0, 2, 0, 0));
+    p.push(EXIT);
+    assert!(check_m(&p).is_ok());
+
+    // BPF_PSEUDO_MAP_VALUE OOB from offset 8 + 8 -> ACCES
+    let mut p = alloc::vec::Vec::new();
+    p.extend(ld_map_val(2, 1, 8));
+    p.push(i(BPF_LDX | BPF_MEM | BPF_DW, 0, 2, 4, 0)); // 8 + 4 + 8 = 20 > 16
+    p.push(EXIT);
+    assert_eq!(check_m(&p), ACCES);
+
+    // BPF_PSEUDO_MAP_VALUE on hash map (map 0) -> EINVAL
+    let mut p = alloc::vec::Vec::new();
+    p.extend(ld_map_val(2, 0, 0));
+    p.push(mov64(0, 0));
+    p.push(EXIT);
+    assert_eq!(check_m(&p), INVAL);
+}
+
+#[test]
+fn interp_map_helpers_and_atomics() {
+    use super::map::{BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BpfMap, BpfMapOps, create_map};
+    use alloc::sync::Arc;
+
+    struct MapEnv {
+        ctx: [u8; 64],
+        pkt: [u8; 16],
+        maps: [Arc<BpfMap>; 2],
+    }
+    impl Env for MapEnv {
+        fn ctx(&self) -> &[u8] {
+            &self.ctx
+        }
+        fn skb_data(&self) -> Option<&[u8]> {
+            Some(&self.pkt)
+        }
+        fn maps(&self) -> &[Arc<BpfMap>] {
+            &self.maps
+        }
+    }
+
+    let hash = create_map(BPF_MAP_TYPE_HASH, 4, 8, 8, 0).unwrap();
+    let arr = create_map(BPF_MAP_TYPE_ARRAY, 4, 16, 1, 0).unwrap();
+    let metas = [
+        MapMeta {
+            map_type: BPF_MAP_TYPE_HASH,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 8,
+        },
+        MapMeta {
+            map_type: BPF_MAP_TYPE_ARRAY,
+            key_size: 4,
+            value_size: 16,
+            max_entries: 1,
+        },
+    ];
+    let mut menv = MapEnv {
+        ctx: [0; 64],
+        pkt: [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 9, 10, 11, 12, 13, 14, 15, 16,
+        ],
+        maps: [Arc::clone(&hash), Arc::clone(&arr)],
+    };
+
+    // Program:
+    // 1. Insert key=7 -> val=100 into hash map (map 0)
+    // 2. Lookup key=7, atomically add 23 (BPF_ADD | BPF_FETCH) -> old=100, new=123
+    // 3. Load 4 bytes from pkt[0..4] into direct array value map 1 at offset 8 via skb_load_bytes
+    // 4. Atomically add 5 to map 1 offset 0 via BPF_PSEUDO_MAP_VALUE
+    // 5. Return old value (100) from atomic fetch-add
+    let mut prog = alloc::vec![
+        i(BPF_ALU64 | BPF_MOV | BPF_X, 9, 1, 0, 0), // save ctx in r9
+        i(BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 7),  // key = 7
+        i(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -16, 100), // val = 100
+        i(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
+        i(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4),
+        i(BPF_ALU64 | BPF_MOV | BPF_X, 3, 10, 0, 0),
+        i(BPF_ALU64 | BPF_ADD | BPF_K, 3, 0, 0, -16),
+        mov64(4, 0), // BPF_ANY
+    ];
+    prog.extend(ld_map_fd(1, 0));
+    prog.push(call_helper(BPF_FUNC_MAP_UPDATE_ELEM));
+
+    // Lookup key=7
+    prog.extend(ld_map_fd(1, 0));
+    prog.push(i(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0));
+    prog.push(i(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4));
+    prog.push(call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
+    let jmp_pc = prog.len();
+    prog.push(i(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0, 0)); // patched below
+
+    // Atomic fetch-add 23 on *r0 -> r6 gets old (100)
+    prog.push(mov64(6, 23));
+    prog.push(i(
+        BPF_STX | BPF_ATOMIC | BPF_DW,
+        0,
+        6,
+        0,
+        BPF_ADD as i32 | BPF_FETCH,
+    ));
+
+    // Direct map value (map 1): atomic add 5 at off 0, skb_load_bytes 4B at off 8
+    prog.extend(ld_map_val(7, 1, 0));
+    prog.push(mov64(8, 5));
+    prog.push(i(BPF_STX | BPF_ATOMIC | BPF_DW, 7, 8, 0, BPF_ADD as i32));
+    prog.push(i(BPF_ALU64 | BPF_MOV | BPF_X, 1, 9, 0, 0)); // r1 = ctx
+    prog.push(mov64(2, 0)); // pkt off = 0
+    prog.extend(ld_map_val(3, 1, 8)); // to = map1[0] + 8
+    prog.push(mov64(4, 4)); // len = 4
+    prog.push(call_helper(BPF_FUNC_SKB_LOAD_BYTES));
+
+    prog.push(i(BPF_ALU64 | BPF_MOV | BPF_X, 0, 6, 0, 0)); // return old=100
+    prog.push(EXIT);
+    // fail:
+    prog[jmp_pc].off = (prog.len() - jmp_pc - 1) as i16;
+    prog.push(mov64(0, 0));
+    prog.push(EXIT);
+
+    assert!(verify_with_maps(&prog, &MAP_KIND, &metas, BPF_MAXINSNS).is_ok());
+    assert_eq!(interp::run(&prog, &mut menv), Ok(100));
+
+    let mut out8 = [0u8; 8];
+    assert!(hash.lookup(&7u32.to_ne_bytes(), &mut out8));
+    assert_eq!(u64::from_ne_bytes(out8), 123);
+
+    let mut out16 = [0u8; 16];
+    assert!(arr.lookup(&0u32.to_ne_bytes(), &mut out16));
+    assert_eq!(u64::from_ne_bytes(out16[0..8].try_into().unwrap()), 5);
+    assert_eq!(&out16[8..12], &[0x11, 0x22, 0x33, 0x44]);
+
+    // Program deleting key=7 from hash map, then checking lookup returns NULL
+    let mut del_prog = alloc::vec![
+        i(BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 7),
+        i(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
+        i(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4),
+    ];
+    del_prog.extend(ld_map_fd(1, 0));
+    del_prog.push(call_helper(BPF_FUNC_MAP_DELETE_ELEM));
+    del_prog.extend(ld_map_fd(1, 0));
+    del_prog.push(i(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0));
+    del_prog.push(i(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4));
+    del_prog.push(call_helper(BPF_FUNC_MAP_LOOKUP_ELEM));
+    del_prog.push(i(BPF_JMP | BPF_JNE | BPF_K, 0, 0, 2, 0));
+    del_prog.push(mov64(0, 42)); // NULL -> 42
+    del_prog.push(EXIT);
+    del_prog.push(mov64(0, 99));
+    del_prog.push(EXIT);
+
+    assert!(verify_with_maps(&del_prog, &MAP_KIND, &metas, BPF_MAXINSNS).is_ok());
+    assert_eq!(interp::run(&del_prog, &mut menv), Ok(42));
+    assert!(!hash.lookup(&7u32.to_ne_bytes(), &mut out8));
 }
