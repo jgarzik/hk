@@ -84,6 +84,7 @@ MODULES=(
     "hk-mod-ftdi-sio:hk_mod_ftdi_sio:ftdi_sio:drivers/usb/serial"
     "hk-mod-usbhid:hk_mod_usbhid:usbhid:drivers/hid"
     "hk-mod-virtio-input:hk_mod_virtio_input:virtio_input:drivers/virtio"
+    "hk-mod-virtio-gpu:hk_mod_virtio_gpu:virtio_gpu:drivers/gpu/drm/virtio"
 )
 
 if [ "$ARCH" = "x86_64" ]; then

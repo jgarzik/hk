@@ -129,6 +129,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-virtio-gpu"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-virtio-abi",
+]
+
+[[package]]
 name = "hk-mod-virtio-input"
 version = "0.3.0"
 dependencies = [

@@ -27,6 +27,7 @@ members = [
     "input/virtio_input",
     "input/atkbd",
     "input/pcspkr",
+    "gfx/virtio_gpu",
 ]
 
 [workspace.package]

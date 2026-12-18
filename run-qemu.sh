@@ -215,10 +215,11 @@ setup_x86_config() {
 
     QEMU_ARGS+=("${QEMU_DISK[@]}")
 
-    # Hardware input devices (P7): USB HID boot keyboard + VirtIO keyboard
+    # Hardware input devices (P7) and VirtIO GPU 2D (P9)
     QEMU_ARGS+=(
         -device usb-kbd,bus=xhci.0
         -device virtio-keyboard-pci,disable-legacy=on
+        -device virtio-gpu-pci,disable-legacy=on
     )
 
     # Network: virtio-net (or NIC=e1000) on the shared slirp network
@@ -324,10 +325,11 @@ setup_arm_config() {
 
     QEMU_ARGS+=("${QEMU_DISK[@]}")
 
-    # Hardware input devices (P7): USB HID boot keyboard + VirtIO keyboard
+    # Hardware input devices (P7) and VirtIO GPU 2D (P9)
     QEMU_ARGS+=(
         -device usb-kbd,bus=xhci.0
         -device virtio-keyboard-pci,disable-legacy=on
+        -device virtio-gpu-pci,disable-legacy=on
     )
 
     # Network: virtio-net (or NIC=e1000) on the shared slirp network

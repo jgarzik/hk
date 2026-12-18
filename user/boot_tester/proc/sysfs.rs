@@ -302,7 +302,7 @@ fn write_str(path: &[u8], data: &[u8]) -> i64 {
 /// (skipping other devices' events): its length and the sender's
 /// credentials
 fn next_event(fd: i32, head: &[u8], buf: &mut [u8]) -> Option<(usize, (i32, u32, u32))> {
-    for _ in 0..16 {
+    for _ in 0..128 {
         let (n, c) = recv_creds(fd, buf);
         if n <= 0 {
             return None;

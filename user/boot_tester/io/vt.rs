@@ -6,12 +6,14 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
-    O_NONBLOCK, O_RDONLY, O_RDWR, POLLIN, POLLPRI, PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK,
-    Stat, Timespec, sys_close, sys_exit, sys_fork, sys_ioctl, sys_lseek, sys_nanosleep, sys_open,
-    sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask, sys_stat, sys_wait4, sys_write,
+    MAP_SHARED, O_NONBLOCK, O_RDONLY, O_RDWR, POLLIN, POLLPRI, PROT_READ, PROT_WRITE, PollFd,
+    SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, Stat, Timespec, sys_close, sys_delete_module, sys_exit,
+    sys_fork, sys_ioctl, sys_lseek, sys_mmap, sys_munmap, sys_nanosleep, sys_open, sys_poll,
+    sys_read, sys_rt_sigaction, sys_rt_sigprocmask, sys_stat, sys_wait4, sys_write,
 };
 
 use crate::harness::{R, check, report_r};
+use crate::helpers::{host_mode, run_modprobe};
 use crate::signal::signals::restorer_addr;
 
 const O_NOCTTY: u32 = 0o400;
@@ -70,6 +72,186 @@ const fn io(ty: u8, nr: u8) -> u64 {
 }
 const fn iow(ty: u8, nr: u8, size: usize) -> u64 {
     ioc(1, ty, nr, size)
+}
+const fn iowr(ty: u8, nr: u8, size: usize) -> u64 {
+    ioc(3, ty, nr, size)
+}
+
+// DRM / KMS ioctl constants and ABI structs (Linux include/uapi/drm/drm.h & drm_mode.h)
+const DRM_IOCTL_VERSION: u64 = iowr(b'd', 0x00, size_of::<DrmVersion>());
+const DRM_IOCTL_GET_CAP: u64 = iowr(b'd', 0x0c, size_of::<DrmGetCap>());
+const DRM_IOCTL_MODE_GETRESOURCES: u64 = iowr(b'd', 0xa0, size_of::<DrmModeCardRes>());
+const DRM_IOCTL_MODE_GETCRTC: u64 = iowr(b'd', 0xa1, size_of::<DrmModeCrtc>());
+const DRM_IOCTL_MODE_SETCRTC: u64 = iowr(b'd', 0xa2, size_of::<DrmModeCrtc>());
+const DRM_IOCTL_MODE_GETENCODER: u64 = iowr(b'd', 0xa6, size_of::<DrmModeGetEncoder>());
+const DRM_IOCTL_MODE_GETCONNECTOR: u64 = iowr(b'd', 0xa7, size_of::<DrmModeGetConnector>());
+const DRM_IOCTL_MODE_ADDFB: u64 = iowr(b'd', 0xae, size_of::<DrmModeFbCmd>());
+const DRM_IOCTL_MODE_RMFB: u64 = iowr(b'd', 0xaf, size_of::<u32>());
+const DRM_IOCTL_MODE_DIRTYFB: u64 = iowr(b'd', 0xb1, size_of::<DrmModeFbDirtyCmd>());
+const DRM_IOCTL_MODE_CREATE_DUMB: u64 = iowr(b'd', 0xb2, size_of::<DrmModeCreateDumb>());
+const DRM_IOCTL_MODE_MAP_DUMB: u64 = iowr(b'd', 0xb3, size_of::<DrmModeMapDumb>());
+const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = iowr(b'd', 0xb4, size_of::<DrmModeDestroyDumb>());
+const DRM_CAP_DUMB_BUFFER: u64 = 1;
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmVersion {
+    version_major: i32,
+    version_minor: i32,
+    version_patchlevel: i32,
+    _pad: u32,
+    name_len: u64,
+    name: u64,
+    date_len: u64,
+    date: u64,
+    desc_len: u64,
+    desc: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmGetCap {
+    capability: u64,
+    value: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmModeModeinfo {
+    clock: u32,
+    hdisplay: u16,
+    hsync_start: u16,
+    hsync_end: u16,
+    htotal: u16,
+    hskew: u16,
+    vdisplay: u16,
+    vsync_start: u16,
+    vsync_end: u16,
+    vtotal: u16,
+    vscan: u16,
+    vrefresh: u32,
+    flags: u32,
+    type_: u32,
+    name: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeCardRes {
+    fb_id_ptr: u64,
+    crtc_id_ptr: u64,
+    connector_id_ptr: u64,
+    encoder_id_ptr: u64,
+    count_fbs: u32,
+    count_crtcs: u32,
+    count_connectors: u32,
+    count_encoders: u32,
+    min_width: u32,
+    max_width: u32,
+    min_height: u32,
+    max_height: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeCrtc {
+    set_connectors_ptr: u64,
+    count_connectors: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    x: u32,
+    y: u32,
+    gamma_size: u32,
+    mode_valid: u32,
+    mode: DrmModeModeinfo,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeGetEncoder {
+    encoder_id: u32,
+    encoder_type: u32,
+    crtc_id: u32,
+    possible_crtcs: u32,
+    possible_clones: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeGetConnector {
+    encoders_ptr: u64,
+    modes_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_modes: u32,
+    count_props: u32,
+    count_encoders: u32,
+    encoder_id: u32,
+    connector_id: u32,
+    connector_type: u32,
+    connector_type_id: u32,
+    connection: u32,
+    mm_width: u32,
+    mm_height: u32,
+    subpixel: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeFbCmd {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bpp: u32,
+    depth: u32,
+    handle: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmClipRect {
+    x1: u16,
+    y1: u16,
+    x2: u16,
+    y2: u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeFbDirtyCmd {
+    fb_id: u32,
+    flags: u32,
+    color: u32,
+    num_clips: u32,
+    clips_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeCreateDumb {
+    height: u32,
+    width: u32,
+    bpp: u32,
+    flags: u32,
+    handle: u32,
+    pitch: u32,
+    size: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeMapDumb {
+    handle: u32,
+    pad: u32,
+    offset: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeDestroyDumb {
+    handle: u32,
 }
 
 const EV_SND: u16 = 0x12;
@@ -1379,10 +1561,319 @@ fn test_vt_p8() -> R {
     res
 }
 
+/// Phase 7.V P9 test: loadable `virtio_gpu.ko` 2D DRM/KMS + `VM_MIXEDMAP`
+/// dumb-buffer `mmap` + `DIRTYFB` + `fbcon` takeover + `rmmod` fallback.
+///
+/// Runs on hk (both x86-64 and arm64); skipped on reference Linux host mode
+/// where `virtio-gpu.ko` is not packaged in the initramfs.
+fn test_virtio_gpu() -> R {
+    if host_mode() {
+        return Ok(());
+    }
+
+    // Load `virtio_gpu.ko` via VirtIO modalias (device ID 16 = 0x10).
+    let loaded = run_modprobe(b"virtio:d00000010v00001AF4\0");
+    check(b"vgpu_modprobe", loaded, 0)?;
+
+    let res: R = (|| {
+        let drm_fd = sys_open(b"/dev/dri/card0\0".as_ptr(), O_RDWR, 0);
+        check(b"vgpu_open_card0", drm_fd >= 0, drm_fd)?;
+
+        let inner: R = (|| {
+            // 1. DRM_IOCTL_VERSION -> "virtio_gpu"
+            let mut name_buf = [0u8; 32];
+            let mut ver = DrmVersion {
+                name_len: name_buf.len() as u64,
+                name: name_buf.as_mut_ptr() as u64,
+                ..Default::default()
+            };
+            let r = sys_ioctl(drm_fd as i32, DRM_IOCTL_VERSION, (&raw mut ver) as u64);
+            check(
+                b"vgpu_version",
+                r == 0 && ver.name_len == 10 && &name_buf[..10] == b"virtio_gpu",
+                if r != 0 { r } else { ver.name_len as i64 },
+            )?;
+
+            // 2. DRM_IOCTL_GET_CAP(DUMB_BUFFER) == 1
+            let mut cap = DrmGetCap {
+                capability: DRM_CAP_DUMB_BUFFER,
+                value: 0,
+            };
+            let r = sys_ioctl(drm_fd as i32, DRM_IOCTL_GET_CAP, (&raw mut cap) as u64);
+            check(b"vgpu_cap_dumb", r == 0 && cap.value == 1, cap.value as i64)?;
+
+            // 3. GETRESOURCES -> 1 connector, 1 encoder, 1 CRTC
+            let mut conn_ids = [0u32; 4];
+            let mut enc_ids = [0u32; 4];
+            let mut crtc_ids = [0u32; 4];
+            let mut mres = DrmModeCardRes {
+                connector_id_ptr: conn_ids.as_mut_ptr() as u64,
+                encoder_id_ptr: enc_ids.as_mut_ptr() as u64,
+                crtc_id_ptr: crtc_ids.as_mut_ptr() as u64,
+                count_connectors: 4,
+                count_encoders: 4,
+                count_crtcs: 4,
+                ..Default::default()
+            };
+            let r = sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_GETRESOURCES,
+                (&raw mut mres) as u64,
+            );
+            check(
+                b"vgpu_getres",
+                r == 0
+                    && mres.count_connectors == 1
+                    && mres.count_crtcs == 1
+                    && mres.count_encoders == 1,
+                if r != 0 {
+                    r
+                } else {
+                    i64::from(mres.count_connectors)
+                },
+            )?;
+
+            // 4. GETCONNECTOR + GETENCODER + GETCRTC
+            let mut modes = [DrmModeModeinfo::default(); 4];
+            let mut conn = DrmModeGetConnector {
+                connector_id: conn_ids[0],
+                modes_ptr: modes.as_mut_ptr() as u64,
+                count_modes: 4,
+                ..Default::default()
+            };
+            let r = sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_GETCONNECTOR,
+                (&raw mut conn) as u64,
+            );
+            check(
+                b"vgpu_getconn",
+                r == 0
+                    && conn.connection == 1
+                    && conn.count_modes >= 1
+                    && modes[0].hdisplay >= 640
+                    && modes[0].vdisplay >= 480,
+                if r != 0 {
+                    r
+                } else {
+                    i64::from(modes[0].hdisplay)
+                },
+            )?;
+
+            let mut enc = DrmModeGetEncoder {
+                encoder_id: enc_ids[0],
+                ..Default::default()
+            };
+            let r = sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_GETENCODER,
+                (&raw mut enc) as u64,
+            );
+            check(b"vgpu_getenc", r == 0 && enc.crtc_id == crtc_ids[0], r)?;
+
+            let mut crtc = DrmModeCrtc {
+                crtc_id: crtc_ids[0],
+                ..Default::default()
+            };
+            let r = sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_GETCRTC,
+                (&raw mut crtc) as u64,
+            );
+            check(b"vgpu_getcrtc", r == 0 && crtc.crtc_id == crtc_ids[0], r)?;
+
+            // 5. CREATE_DUMB (256x256x32) -> MAP_DUMB -> mmap -> pixel write/readback
+            let mut dumb = DrmModeCreateDumb {
+                width: 256,
+                height: 256,
+                bpp: 32,
+                ..Default::default()
+            };
+            let r = sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_CREATE_DUMB,
+                (&raw mut dumb) as u64,
+            );
+            check(
+                b"vgpu_create_dumb",
+                r == 0 && dumb.handle != 0 && dumb.pitch == 1024 && dumb.size >= 256 * 1024,
+                if r != 0 { r } else { dumb.size as i64 },
+            )?;
+
+            let mut map = DrmModeMapDumb {
+                handle: dumb.handle,
+                pad: 0,
+                offset: 0,
+            };
+            let r = sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_MAP_DUMB,
+                (&raw mut map) as u64,
+            );
+            check(b"vgpu_map_dumb", r == 0 && map.offset != 0, r)?;
+
+            let addr = sys_mmap(
+                0,
+                dumb.size,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                drm_fd as i32,
+                map.offset,
+            );
+            check(b"vgpu_mmap", addr > 0, addr)?;
+            let map_res: R = (|| {
+                // SAFETY: `addr..addr + dumb.size` is a valid RW mapping of the dumb buffer.
+                unsafe {
+                    let p0 = addr as *mut u32;
+                    let p_last = (addr as usize + dumb.size as usize - 4) as *mut u32;
+                    core::ptr::write_volatile(p0, 0x00FF_55AA);
+                    core::ptr::write_volatile(p_last, 0x0033_CC77);
+                    let v0 = core::ptr::read_volatile(p0);
+                    let v1 = core::ptr::read_volatile(p_last);
+                    check(
+                        b"vgpu_mmap_rw",
+                        v0 == 0x00FF_55AA && v1 == 0x0033_CC77,
+                        i64::from(v0),
+                    )?;
+                }
+
+                // 6. ADDFB -> SETCRTC -> DIRTYFB (clipped + full) -> RMFB
+                let mut fb = DrmModeFbCmd {
+                    width: 256,
+                    height: 256,
+                    pitch: dumb.pitch,
+                    bpp: 32,
+                    depth: 24,
+                    handle: dumb.handle,
+                    fb_id: 0,
+                };
+                let r = sys_ioctl(drm_fd as i32, DRM_IOCTL_MODE_ADDFB, (&raw mut fb) as u64);
+                check(b"vgpu_addfb", r == 0 && fb.fb_id != 0, r)?;
+
+                let mut set_c = DrmModeCrtc {
+                    set_connectors_ptr: (&raw const conn_ids[0]) as u64,
+                    count_connectors: 1,
+                    crtc_id: crtc_ids[0],
+                    fb_id: fb.fb_id,
+                    x: 0,
+                    y: 0,
+                    gamma_size: 0,
+                    mode_valid: 1,
+                    mode: modes[0],
+                };
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_SETCRTC,
+                    (&raw mut set_c) as u64,
+                );
+                check(b"vgpu_setcrtc", r == 0, r)?;
+
+                let clip = DrmClipRect {
+                    x1: 0,
+                    y1: 0,
+                    x2: 64,
+                    y2: 64,
+                };
+                let mut dirty_clip = DrmModeFbDirtyCmd {
+                    fb_id: fb.fb_id,
+                    flags: 0,
+                    color: 0,
+                    num_clips: 1,
+                    clips_ptr: (&raw const clip) as u64,
+                };
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_DIRTYFB,
+                    (&raw mut dirty_clip) as u64,
+                );
+                check(b"vgpu_dirtyfb_clip", r == 0, r)?;
+
+                let mut dirty_full = DrmModeFbDirtyCmd {
+                    fb_id: fb.fb_id,
+                    flags: 0,
+                    color: 0,
+                    num_clips: 0,
+                    clips_ptr: 0,
+                };
+                let r = sys_ioctl(
+                    drm_fd as i32,
+                    DRM_IOCTL_MODE_DIRTYFB,
+                    (&raw mut dirty_full) as u64,
+                );
+                check(b"vgpu_dirtyfb_full", r == 0, r)?;
+
+                let mut rm_id = fb.fb_id;
+                let r = sys_ioctl(drm_fd as i32, DRM_IOCTL_MODE_RMFB, (&raw mut rm_id) as u64);
+                check(b"vgpu_rmfb", r == 0, r)?;
+                Ok(())
+            })();
+            let _ = sys_munmap(addr as u64, dumb.size);
+            let mut destroy = DrmModeDestroyDumb {
+                handle: dumb.handle,
+            };
+            let _ = sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_DESTROY_DUMB,
+                (&raw mut destroy) as u64,
+            );
+            map_res?;
+
+            // 7. Verify fbcon took over /dev/tty0 (`KDFONTOP SET_DEFAULT` returns 0 on fbcon)
+            let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+            check(b"vgpu_open_tty0", fd0 >= 0, fd0)?;
+            let mut dop = ConsoleFontOp {
+                op: KD_FONT_OP_SET_DEFAULT,
+                flags: 0,
+                width: 0,
+                height: 0,
+                charcount: 0,
+                data: 0,
+            };
+            let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut dop) as u64);
+            let _ = sys_close(fd0 as u64);
+            check(
+                b"vgpu_fbcon_active",
+                r == 0 && dop.width == 8 && dop.height == 16,
+                r,
+            )?;
+
+            Ok(())
+        })();
+
+        let _ = sys_close(drm_fd as u64);
+        inner
+    })();
+
+    // 8. Unload `virtio_gpu` and verify `/dev/dri/card0` is removed & fallback Consw restored.
+    let rm_rc = sys_delete_module(b"virtio_gpu\0".as_ptr(), 0);
+    res?;
+    check(b"vgpu_rmmod", rm_rc == 0, rm_rc)?;
+
+    let mut st = Stat::default();
+    let st_rc = sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st);
+    check(b"vgpu_card0_gone", st_rc == ENOENT, st_rc)?;
+
+    let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    check(b"vgpu_tty0_after", fd0 >= 0, fd0)?;
+    let mut dop = ConsoleFontOp {
+        op: KD_FONT_OP_SET_DEFAULT,
+        flags: 0,
+        width: 0,
+        height: 0,
+        charcount: 0,
+        data: 0,
+    };
+    let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut dop) as u64);
+    let _ = sys_close(fd0 as u64);
+    check(b"vgpu_fallback_restored", r == ENOSYS, r)?;
+    Ok(())
+}
+
 pub fn run_tests() {
     report_r(b"VT_NODES", test_vt_nodes());
     report_r(b"VT_IOCTLS", test_vt_ioctls_p1());
     report_r(b"VT_ESC", test_vt_esc());
     report_r(b"VT_SWITCH", test_vt_switch());
     report_r(b"VT_P8", test_vt_p8());
+    report_r(b"VIRTIO_GPU", test_virtio_gpu());
 }

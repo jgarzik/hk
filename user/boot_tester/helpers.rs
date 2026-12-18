@@ -209,6 +209,11 @@ pub fn coldplug_modules() {
                         seen_len[seen_n] = alen;
                         seen_n += 1;
                     }
+                    // Defer `virtio_gpu` (device ID 0x10) to the dedicated `VIRTIO_GPU`
+                    // lifecycle test so initial `VT_P8` matches Linux 6.8 (vgacon / dummycon).
+                    if alias[..alen].starts_with(b"virtio:d00000010") {
+                        continue;
+                    }
                     alias[alen] = 0;
                     let _ = run_modprobe(&alias[..=alen]);
                 }
