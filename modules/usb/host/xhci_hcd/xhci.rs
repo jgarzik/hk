@@ -5,35 +5,137 @@ use hk_usb_abi::{EndpointType, UsbEndpoint, UsbSpeed};
 
 pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 
-pub mod quirk {
-    use super::PCI_VENDOR_INTEL;
+/// Typed controller quirk bitflags (Linux `xhci->quirks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct XhciQuirks(u32);
 
-    pub const INTEL_HOST: u32 = 1 << 0;
-    pub const SPURIOUS_REBOOT: u32 = 1 << 1;
-    pub const SPURIOUS_WAKEUP: u32 = 1 << 2;
-    pub const NO_SOFT_RETRY: u32 = 1 << 3;
-    pub const SPURIOUS_SUCCESS: u32 = 1 << 4;
+impl XhciQuirks {
+    pub const EMPTY: Self = Self(0);
+    pub const INTEL_HOST: Self = Self(1 << 0);
+    pub const SPURIOUS_REBOOT: Self = Self(1 << 1);
+    pub const SPURIOUS_WAKEUP: Self = Self(1 << 2);
+    pub const NO_SOFT_RETRY: Self = Self(1 << 3);
+    pub const SPURIOUS_SUCCESS: Self = Self(1 << 4);
 
-    pub fn of_ids(vendor: u16, device: u16, hci_version: u16) -> u32 {
-        let q = if hci_version > 0x96 {
-            SPURIOUS_SUCCESS
+    const ALL: Self = Self(
+        Self::INTEL_HOST.0
+            | Self::SPURIOUS_REBOOT.0
+            | Self::SPURIOUS_WAKEUP.0
+            | Self::NO_SOFT_RETRY.0
+            | Self::SPURIOUS_SUCCESS.0,
+    );
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    #[inline]
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    pub fn of_ids(vendor: u16, device: u16, hci_version: u16) -> Self {
+        let mut q = if hci_version > 0x96 {
+            Self::SPURIOUS_SUCCESS
         } else {
-            0
+            Self::EMPTY
         };
         match (vendor, device) {
-            (0x1b6f, 0x7023 | 0x7052) | (0x1022, 0x43b9 | 0x43bb) => return q | NO_SOFT_RETRY,
-            (0x1b21, 0x1042) => return q | SPURIOUS_SUCCESS,
+            (0x1b6f, 0x7023 | 0x7052) | (0x1022, 0x43b9 | 0x43bb) => {
+                q |= Self::NO_SOFT_RETRY;
+                return q;
+            }
+            (0x1b21, 0x1042) => {
+                q |= Self::SPURIOUS_SUCCESS;
+                return q;
+            }
             _ => {}
         }
         if vendor != PCI_VENDOR_INTEL {
             return q;
         }
-        q | INTEL_HOST
-            | match device {
-                0x1e31 => SPURIOUS_REBOOT,
-                0x9c31 | 0x9cb1 => SPURIOUS_REBOOT | SPURIOUS_WAKEUP,
-                _ => 0,
-            }
+        q |= Self::INTEL_HOST;
+        match device {
+            0x1e31 => q |= Self::SPURIOUS_REBOOT,
+            0x9c31 | 0x9cb1 => q |= Self::SPURIOUS_REBOOT | Self::SPURIOUS_WAKEUP,
+            _ => {}
+        }
+        q
+    }
+}
+
+impl core::ops::BitOr for XhciQuirks {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for XhciQuirks {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl core::ops::BitAnd for XhciQuirks {
+    type Output = Self;
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl core::ops::BitAndAssign for XhciQuirks {
+    #[inline]
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl core::ops::Not for XhciQuirks {
+    type Output = Self;
+    #[inline]
+    fn not(self) -> Self {
+        Self(!self.0 & Self::ALL.0)
     }
 }
 
@@ -115,11 +217,11 @@ pub mod imp {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::ffi::c_void;
-    use core::ptr::{read_volatile, write_volatile};
+    use core::mem::offset_of;
     use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering, fence};
 
     use hk_mod::dev::DeviceRef;
-    use hk_mod::dma::{IoMem, IoRemap, alloc_dma_frame, free_dma_frame, phys_to_virt};
+    use hk_mod::dma::{DmaAddr, DmaBox, DmaRing, FRAME_SIZE, IoMem, IoRemap};
     use hk_mod::drv_abi::{HkDevice, HkDriverOps};
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
     use hk_mod::irq::IrqRegistration;
@@ -133,7 +235,7 @@ pub mod imp {
         hk_usb_register_root_hub, hk_usb_unregister_root_hub, hk_usb_urb_put,
     };
 
-    use super::{ep_params, hcc_dma_mask, hcs_max_scratchpad, portsc, quirk};
+    use super::{XhciQuirks, ep_params, hcc_dma_mask, hcs_max_scratchpad, portsc};
     use crate::context::{
         EpParams, InputContext, OutputDeviceContext, SlotContext, ctx_size, endpoint_to_dci,
     };
@@ -231,15 +333,8 @@ pub mod imp {
         Stopped,
     }
 
-    struct TrbPtr(*mut Trb);
-    // SAFETY: TRBs accessed solely under `Xhci.lock`.
-    unsafe impl Send for TrbPtr {}
-    // SAFETY: same as Send.
-    unsafe impl Sync for TrbPtr {}
-
     pub struct CommandRing {
-        phys: u64,
-        trbs: TrbPtr,
+        ring: DmaRing<Trb>,
         enqueue: usize,
         dequeue: usize,
         cycle: bool,
@@ -248,23 +343,29 @@ pub mod imp {
     impl CommandRing {
         const SIZE: usize = 64;
 
-        fn new(phys: u64) -> Self {
-            let trbs = phys_to_virt(phys).cast::<Trb>();
-            let mut link = Trb::link(phys, true);
+        fn new(dma_mask: u64) -> Result<Self, UsbError> {
+            let ring =
+                DmaRing::<Trb>::alloc(dma_mask, Self::SIZE, false).ok_or(UsbError::NoResources)?;
+            let mut link = Trb::link(ring.dma_addr().raw(), true);
             link.set_cycle(true);
-            // SAFETY: last of `SIZE` TRBs in the zeroed frame at `phys`.
-            unsafe { write_volatile(trbs.add(Self::SIZE - 1), link) };
-            Self {
-                phys,
-                trbs: TrbPtr(trbs),
+            ring.write(Self::SIZE - 1, link);
+            Ok(Self {
+                ring,
                 enqueue: 0,
                 dequeue: 0,
                 cycle: true,
-            }
+            })
+        }
+
+        fn dma_addr(&self) -> DmaAddr {
+            self.ring.dma_addr()
         }
 
         fn dma_of(&self, i: usize) -> u64 {
-            self.phys + (i * 16) as u64
+            self.ring
+                .dma_addr_of(i)
+                .expect("command ring index in bounds")
+                .raw()
         }
 
         pub fn has_room(&self) -> bool {
@@ -275,33 +376,28 @@ pub mod imp {
         pub fn enqueue(&mut self, mut trb: Trb) -> u64 {
             let i = self.enqueue;
             trb.set_cycle(self.cycle);
-            // SAFETY: TRB `i < SIZE - 1` inside command ring frame; write control word last.
-            unsafe {
-                let p = self.trbs.0.add(i);
-                write_volatile(&raw mut (*p).parameter, trb.parameter);
-                write_volatile(&raw mut (*p).status, trb.status);
-                fence(Ordering::SeqCst);
-                write_volatile(&raw mut (*p).control, trb.control);
-            }
+            // Write parameter and status before control (which carries the cycle bit).
+            self.ring
+                .write_field(i, offset_of!(Trb, parameter), trb.parameter);
+            self.ring
+                .write_field(i, offset_of!(Trb, status), trb.status);
+            fence(Ordering::SeqCst);
+            self.ring
+                .write_field(i, offset_of!(Trb, control), trb.control);
             fence(Ordering::SeqCst);
             self.enqueue += 1;
             if self.enqueue == Self::SIZE - 1 {
                 self.enqueue = 0;
-                // SAFETY: Link TRB at `SIZE - 1`.
-                unsafe {
-                    let link = self.trbs.0.add(Self::SIZE - 1);
-                    let mut l = read_volatile(link);
-                    l.set_cycle(self.cycle);
-                    write_volatile(link, l);
-                }
+                let mut l = self.ring.read(Self::SIZE - 1);
+                l.set_cycle(self.cycle);
+                self.ring.write(Self::SIZE - 1, l);
                 self.cycle = !self.cycle;
             }
             self.dma_of(i)
         }
 
         pub fn dequeue_trb(&self) -> (Trb, u64) {
-            // SAFETY: `self.dequeue < SIZE - 1`.
-            let t = unsafe { read_volatile(self.trbs.0.add(self.dequeue)) };
+            let t = self.ring.read(self.dequeue);
             (t, self.dma_of(self.dequeue))
         }
 
@@ -318,22 +414,14 @@ pub mod imp {
         }
 
         pub fn noop_at(&mut self, dma: u64) {
-            let Some(i) = dma
-                .checked_sub(self.phys)
-                .map(|o| (o / 16) as usize)
-                .filter(|&i| i < Self::SIZE - 1)
-            else {
+            let Some(i) = self.ring.index_of_raw(dma).filter(|&i| i < Self::SIZE - 1) else {
                 return;
             };
-            // SAFETY: `i < SIZE - 1` inside command ring frame.
-            unsafe {
-                let p = self.trbs.0.add(i);
-                let cycle = read_volatile(&raw const (*p).control) & 1;
-                let mut t = Trb::new();
-                t.set_type(trb_type::CMD_NOOP);
-                t.control |= cycle;
-                write_volatile(p, t);
-            }
+            let cycle: u32 = self.ring.read_field::<u32>(i, offset_of!(Trb, control)) & 1;
+            let mut t = Trb::new();
+            t.set_type(trb_type::CMD_NOOP);
+            t.control |= cycle;
+            self.ring.write(i, t);
         }
     }
 
@@ -345,44 +433,60 @@ pub mod imp {
         _reserved: [u8; 6],
     }
 
+    const _: () = assert!(core::mem::size_of::<ErstEntry>() == 16);
+
+    hk_mod::pod!(ErstEntry {
+        ring_segment_base,
+        ring_segment_size,
+        _reserved,
+    });
+
     pub struct EventRing {
-        phys: u64,
-        trbs: TrbPtr,
+        ring: DmaRing<Trb>,
+        erst: DmaRing<ErstEntry>,
         dequeue: usize,
         cycle: bool,
-        erst_phys: u64,
     }
 
     impl EventRing {
         const SIZE: usize = 64;
 
-        fn new(phys: u64, erst_phys: u64) -> Self {
-            // SAFETY: entry 0 of the zeroed ERST frame.
-            unsafe {
-                let erst = phys_to_virt(erst_phys).cast::<ErstEntry>();
-                (*erst).ring_segment_base = phys;
-                (*erst).ring_segment_size = Self::SIZE as u16;
-            }
-            Self {
-                phys,
-                trbs: TrbPtr(phys_to_virt(phys).cast::<Trb>()),
+        fn new(dma_mask: u64) -> Result<Self, UsbError> {
+            let ring =
+                DmaRing::<Trb>::alloc(dma_mask, Self::SIZE, false).ok_or(UsbError::NoResources)?;
+            let erst =
+                DmaRing::<ErstEntry>::alloc(dma_mask, 1, false).ok_or(UsbError::NoResources)?;
+            erst.write(
+                0,
+                ErstEntry {
+                    ring_segment_base: ring.dma_addr().raw(),
+                    ring_segment_size: Self::SIZE as u16,
+                    _reserved: [0; 6],
+                },
+            );
+            Ok(Self {
+                ring,
+                erst,
                 dequeue: 0,
                 cycle: true,
-                erst_phys,
-            }
+            })
+        }
+
+        fn dma_addr(&self) -> DmaAddr {
+            self.ring.dma_addr()
+        }
+
+        fn erst_dma(&self) -> DmaAddr {
+            self.erst.dma_addr()
         }
 
         pub fn dequeue(&mut self) -> Option<Trb> {
-            // SAFETY: `self.dequeue < SIZE` inside event ring frame.
-            let trb_ptr = unsafe { self.trbs.0.add(self.dequeue) };
-            // SAFETY: volatile read of cycle bit before full TRB read.
-            let control = unsafe { read_volatile(&raw const (*trb_ptr).control) };
+            let control: u32 = self.ring.read_field(self.dequeue, offset_of!(Trb, control));
             if (control & 1 != 0) != self.cycle {
                 return None;
             }
             fence(Ordering::Acquire);
-            // SAFETY: TRB is now valid.
-            let trb = unsafe { read_volatile(trb_ptr) };
+            let trb = self.ring.read(self.dequeue);
             self.dequeue += 1;
             if self.dequeue >= Self::SIZE {
                 self.dequeue = 0;
@@ -391,8 +495,10 @@ pub mod imp {
             Some(trb)
         }
 
-        pub fn dequeue_phys(&self) -> u64 {
-            self.phys + (self.dequeue * 16) as u64
+        pub fn dequeue_dma(&self) -> DmaAddr {
+            self.ring
+                .dma_addr_of(self.dequeue)
+                .expect("event ring dequeue index in bounds")
         }
     }
 
@@ -435,29 +541,8 @@ pub mod imp {
 
     struct XhciMem {
         _mmio: IoRemap,
-        frames: Vec<u64>,
-    }
-
-    impl XhciMem {
-        fn frame(&mut self) -> Result<u64, UsbError> {
-            self.frames
-                .try_reserve(1)
-                .map_err(|_| UsbError::NoResources)?;
-            let phys = alloc_dma_frame(false).ok_or(UsbError::NoResources)?;
-            // SAFETY: fresh 4 KiB frame in direct map.
-            unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, 4096) };
-            self.frames.push(phys);
-            Ok(phys)
-        }
-    }
-
-    impl Drop for XhciMem {
-        fn drop(&mut self) {
-            for f in self.frames.drain(..) {
-                // SAFETY: `f` came from `alloc_dma_frame` and controller is halted/dropped.
-                unsafe { free_dma_frame(f) };
-            }
-        }
+        _scratchpad_array: Option<DmaRing<u64>>,
+        _scratchpad_bufs: Vec<DmaBox>,
     }
 
     pub struct XhciCommand {
@@ -646,14 +731,17 @@ pub mod imp {
         pci_dev_ref: DeviceRef,
         pub dma_mask: u64,
         pub regs: Regs,
-        pub quirks: u32,
+        pub quirks: XhciQuirks,
         pub hci_version: u16,
         max_slots: u8,
         pub usb2_ports: Vec<u8>,
         pub usb3_ports: Vec<u8>,
         pub ctx_size: usize,
-        dcbaa_phys: u64,
-        #[expect(dead_code, reason = "owns MMIO mapping and DMA frames, freed on drop")]
+        dcbaa: DmaRing<u64>,
+        #[expect(
+            dead_code,
+            reason = "owns MMIO mapping and scratchpad DMA allocations, freed on drop"
+        )]
         mem: XhciMem,
         /// Lock class 0: taken in IRQ handler, URB submission, and command queueing.
         pub lock: IrqSpinlock<Box<XhciState>>,
@@ -700,10 +788,6 @@ pub mod imp {
                 UsbError::NoResources
             })?;
             let bar = mmio.as_iomem();
-            let mut mem = XhciMem {
-                _mmio: mmio,
-                frames: Vec::new(),
-            };
             let Some(hcsparams1) = bar.try_read32(0x04) else {
                 return Err(UsbError::NoResources);
             };
@@ -753,13 +837,19 @@ pub mod imp {
             cmd_list
                 .try_reserve_exact(CommandRing::SIZE)
                 .map_err(|_| UsbError::NoResources)?;
-            let quirks = quirk::of_ids(pci_dev.vendor_id(), pci_dev.device_id(), hciversion);
+            let quirks = XhciQuirks::of_ids(pci_dev.vendor_id(), pci_dev.device_id(), hciversion);
             halt_regs(&regs)?;
             reset_regs(&regs, quirks, XHCI_RESET_LONG_US)?;
-            let dcbaa_phys = mem.frame()?;
-            alloc_scratchpads(&regs, &mut mem, dcbaa_phys)?;
-            let cmd_ring = CommandRing::new(mem.frame()?);
-            let event_ring = EventRing::new(mem.frame()?, mem.frame()?);
+            let dcbaa = DmaRing::<u64>::alloc(dma_mask, usize::from(max_slots) + 1, false)
+                .ok_or(UsbError::NoResources)?;
+            let (scratchpad_array, scratchpad_bufs) = alloc_scratchpads(&regs, dma_mask, &dcbaa)?;
+            let cmd_ring = CommandRing::new(dma_mask)?;
+            let event_ring = EventRing::new(dma_mask)?;
+            let mem = XhciMem {
+                _mmio: mmio,
+                _scratchpad_array: scratchpad_array,
+                _scratchpad_bufs: scratchpad_bufs,
+            };
 
             let state = try_box(XhciState {
                 xhc_state: 0,
@@ -785,7 +875,7 @@ pub mod imp {
                 usb2_ports,
                 usb3_ports,
                 ctx_size: csz,
-                dcbaa_phys,
+                dcbaa,
                 mem,
                 lock,
                 mutex,
@@ -830,15 +920,20 @@ pub mod imp {
 
         fn configure(&self) {
             self.write_op(op::CONFIG, u32::from(self.max_slots));
-            self.write_op(op::DCBAAP, (self.dcbaa_phys & 0xFFFF_FFFF) as u32);
-            self.write_op(op::DCBAAP + 4, (self.dcbaa_phys >> 32) as u32);
+            let dcbaa_dma = self.dcbaa.dma_addr().raw();
+            self.write_op(op::DCBAAP, (dcbaa_dma & 0xFFFF_FFFF) as u32);
+            self.write_op(op::DCBAAP + 4, (dcbaa_dma >> 32) as u32);
             let st = self.lock.lock();
-            let crcr = st.cmd_ring.phys | 1;
+            let crcr = st.cmd_ring.dma_addr().raw() | 1;
             self.write_op(op::CRCR, (crcr & 0xFFFF_FFFF) as u32);
             self.write_op(op::CRCR + 4, (crcr >> 32) as u32);
             self.regs.rt.write32(ir::ERSTSZ, 1);
-            self.regs.rt.write64(ir::ERDP, st.event_ring.phys);
-            self.regs.rt.write64(ir::ERSTBA, st.event_ring.erst_phys);
+            self.regs
+                .rt
+                .write64(ir::ERDP, st.event_ring.dma_addr().raw());
+            self.regs
+                .rt
+                .write64(ir::ERSTBA, st.event_ring.erst_dma().raw());
         }
 
         fn start(self: &Arc<Self>) -> Result<IrqRegistration, UsbError> {
@@ -899,8 +994,8 @@ pub mod imp {
         }
 
         fn shutdown_hc(&self) {
-            let spurious_wakeup = self.quirks & quirk::SPURIOUS_WAKEUP != 0;
-            if self.quirks & quirk::SPURIOUS_REBOOT != 0 {
+            let spurious_wakeup = self.quirks.contains(XhciQuirks::SPURIOUS_WAKEUP);
+            if self.quirks.contains(XhciQuirks::SPURIOUS_REBOOT) {
                 self.pci_dev().disable_intel_ports();
             }
             let mut st = self.lock.lock();
@@ -981,14 +1076,16 @@ pub mod imp {
                 InputContext::new(self.dma_mask, self.ctx_size).ok_or(UsbError::NoResources)?;
             let ep0_ring = TransferRing::new(self.dma_mask).ok_or(UsbError::NoResources)?;
             in_ctx.clear();
-            in_ctx.control_mut().add_slot();
-            in_ctx.control_mut().add_endpoint(1);
-            fill_slot(in_ctx.slot_mut(), speed, topo, None, 1);
+            in_ctx.with_control(|ctrl| {
+                ctrl.add_slot();
+                ctrl.add_endpoint(1);
+            });
+            in_ctx.with_slot(|slot| fill_slot(slot, speed, topo, None, 1));
             let max_packet = speed.default_max_packet_size();
+            let ep0_dma = ep0_ring.dma_addr();
             in_ctx
-                .endpoint_mut(1)
-                .ok_or(UsbError::NoResources)?
-                .configure_control(max_packet, ep0_ring.dma_addr());
+                .with_endpoint(1, |ep| ep.configure_control(max_packet, ep0_dma))
+                .ok_or(UsbError::NoResources)?;
             let in_addr = in_ctx.dma_addr();
             let out_addr = out_ctx.dma_addr();
             let mut eps = Vec::new();
@@ -1012,11 +1109,7 @@ pub mod imp {
                     .get_mut(usize::from(slot_id))
                     .ok_or(UsbError::NoDevice)?;
                 *s = Some(dev);
-                // SAFETY: entry `slot_id <= max_slots` of DCBAA frame.
-                unsafe {
-                    let dcbaa = phys_to_virt(self.dcbaa_phys).cast::<u64>();
-                    write_volatile(dcbaa.add(usize::from(slot_id)), out_addr);
-                }
+                self.dcbaa.write(usize::from(slot_id), out_addr);
             }
             fence(Ordering::SeqCst);
             self.command(
@@ -1063,11 +1156,10 @@ pub mod imp {
                     .ok_or(UsbError::NoDevice)?
                     .dma_addr();
                 dev.eps[0].maxp = mps;
-                dev.in_ctx.control_mut().add_endpoint(1);
+                dev.in_ctx.with_control(|ctrl| ctrl.add_endpoint(1));
                 dev.in_ctx
-                    .endpoint_mut(1)
-                    .ok_or(UsbError::NoResources)?
-                    .configure_control(mps, ring);
+                    .with_endpoint(1, |ep| ep.configure_control(mps, ring))
+                    .ok_or(UsbError::NoResources)?;
                 Ok(())
             })?;
             self.command(
@@ -1123,17 +1215,16 @@ pub mod imp {
             }
             let addr = self.fill_input_ctx(slot_id, |dev| {
                 let ctx = &mut dev.in_ctx;
-                ctx.control_mut().add_slot();
+                ctx.with_control(|ctrl| ctrl.add_slot());
                 let mut last = 1;
                 for (dci, ty, p, vep) in &add {
                     let ring = vep.ring.as_ref().ok_or(UsbError::NoResources)?.dma_addr();
-                    ctx.control_mut().add_endpoint(*dci);
-                    ctx.endpoint_mut(*dci)
-                        .ok_or(UsbError::NoResources)?
-                        .configure(*ty, p, ring);
+                    ctx.with_control(|ctrl| ctrl.add_endpoint(*dci));
+                    ctx.with_endpoint(*dci, |ep| ep.configure(*ty, p, ring))
+                        .ok_or(UsbError::NoResources)?;
                     last = last.max(*dci);
                 }
-                fill_slot(ctx.slot_mut(), dev.speed, &dev.topo, dev.hub_info, last);
+                ctx.with_slot(|slot| fill_slot(slot, dev.speed, &dev.topo, dev.hub_info, last));
                 Ok(())
             })?;
             self.command(
@@ -1216,11 +1307,7 @@ pub mod imp {
                         kill_ep_tds(ep, Err(UsbError::Shutdown));
                     }
                 }
-                // SAFETY: entry `slot_id <= max_slots` of DCBAA frame.
-                unsafe {
-                    let dcbaa = phys_to_virt(self.dcbaa_phys).cast::<u64>();
-                    write_volatile(dcbaa.add(usize::from(slot_id)), 0);
-                }
+                self.dcbaa.write(usize::from(slot_id), 0);
                 st.devs.get_mut(usize::from(slot_id)).and_then(Option::take)
             };
             drop(dev);
@@ -1240,20 +1327,21 @@ pub mod imp {
             let addr = self.fill_input_ctx(slot_id, |dev| {
                 dev.hub_info = Some((num_ports, ttt, mtt));
                 dev.out_ctx.copy_slot_to(csz, &mut dev.in_ctx);
-                dev.in_ctx.control_mut().add_slot();
-                let slot = dev.in_ctx.slot_mut();
-                slot.set_hub(true);
-                if mtt {
-                    slot.set_mtt(true);
-                } else if speed == UsbSpeed::Full {
-                    slot.set_mtt(false);
-                }
-                if ver > 0x95 {
-                    slot.set_num_ports(num_ports);
-                    if ver < 0x100 || speed == UsbSpeed::High {
-                        slot.set_tt_think_time(ttt);
+                dev.in_ctx.with_control(|ctrl| ctrl.add_slot());
+                dev.in_ctx.with_slot(|slot| {
+                    slot.set_hub(true);
+                    if mtt {
+                        slot.set_mtt(true);
+                    } else if speed == UsbSpeed::Full {
+                        slot.set_mtt(false);
                     }
-                }
+                    if ver > 0x95 {
+                        slot.set_num_ports(num_ports);
+                        if ver < 0x100 || speed == UsbSpeed::High {
+                            slot.set_tt_think_time(ttt);
+                        }
+                    }
+                });
                 Ok(())
             })?;
             let trb_ty = if ver > 0x95 {
@@ -1765,7 +1853,7 @@ pub mod imp {
         Ok(())
     }
 
-    fn reset_regs(regs: &Regs, quirks: u32, timeout_us: u64) -> Result<(), UsbError> {
+    fn reset_regs(regs: &Regs, quirks: XhciQuirks, timeout_us: u64) -> Result<(), UsbError> {
         let sts = regs.op.read32(op::USBSTS);
         if sts == !0 {
             hk_mod::printkln!("xHCI: Host not accessible, reset failed.");
@@ -1777,7 +1865,7 @@ pub mod imp {
         }
         let cmd = regs.op.read32(op::USBCMD);
         regs.op.write32(op::USBCMD, cmd | usbcmd::HCRST);
-        if quirks & quirk::INTEL_HOST != 0 {
+        if quirks.contains(XhciQuirks::INTEL_HOST) {
             udelay(1000);
         }
         let reset_done = || regs.op.read32(op::USBCMD) & usbcmd::HCRST == 0;
@@ -1789,10 +1877,14 @@ pub mod imp {
         Ok(())
     }
 
-    fn alloc_scratchpads(regs: &Regs, mem: &mut XhciMem, dcbaa: u64) -> Result<(), UsbError> {
+    fn alloc_scratchpads(
+        regs: &Regs,
+        dma_mask: u64,
+        dcbaa: &DmaRing<u64>,
+    ) -> Result<(Option<DmaRing<u64>>, Vec<DmaBox>), UsbError> {
         let n = hcs_max_scratchpad(regs.cap.read32(0x08));
         if n == 0 {
-            return Ok(());
+            return Ok((None, Vec::new()));
         }
         let pagesize = regs.op.read32(op::PAGESIZE);
         if pagesize & 1 == 0 || n > 512 {
@@ -1803,17 +1895,19 @@ pub mod imp {
             );
             return Err(UsbError::NoResources);
         }
-        let array = mem.frame()?;
-        let entries = phys_to_virt(array).cast::<u64>();
-        for i in 0..n {
-            let buf = mem.frame()?;
-            // SAFETY: entry `i < 512` of the 4 KiB scratchpad array frame.
-            unsafe { write_volatile(entries.add(i as usize), buf) };
+        let array =
+            DmaRing::<u64>::alloc(dma_mask, n as usize, false).ok_or(UsbError::NoResources)?;
+        let mut bufs = Vec::new();
+        bufs.try_reserve_exact(n as usize)
+            .map_err(|_| UsbError::NoResources)?;
+        for i in 0..n as usize {
+            let buf = DmaBox::alloc(dma_mask, FRAME_SIZE, false).ok_or(UsbError::NoResources)?;
+            array.write(i, buf.dma_addr().raw());
+            bufs.push(buf);
         }
-        // SAFETY: entry 0 of the DCBAA frame.
-        unsafe { write_volatile(phys_to_virt(dcbaa).cast::<u64>(), array) };
+        dcbaa.write(0, array.dma_addr().raw());
         hk_mod::printkln!("xHCI: {} scratchpad buffers", n);
-        Ok(())
+        Ok((Some(array), bufs))
     }
 
     pub fn slot_trb(ty: u8, slot: u8, dci: u8, parameter: u64) -> Trb {
@@ -1895,5 +1989,38 @@ mod tests {
             (p.max_packet, p.burst, p.interval, p.esit),
             (1024, 2, 3, 3072)
         );
+    }
+
+    #[test]
+    fn xhci_quirks_bitflags() {
+        assert!(XhciQuirks::empty().is_empty());
+        assert_eq!(XhciQuirks::from_bits_truncate(u32::MAX), !XhciQuirks::EMPTY);
+
+        let mut q = XhciQuirks::INTEL_HOST | XhciQuirks::SPURIOUS_REBOOT;
+        assert!(q.contains(XhciQuirks::INTEL_HOST));
+        assert!(q.intersects(XhciQuirks::SPURIOUS_REBOOT | XhciQuirks::SPURIOUS_WAKEUP));
+        assert!(!q.contains(XhciQuirks::SPURIOUS_WAKEUP));
+        q.insert(XhciQuirks::SPURIOUS_WAKEUP);
+        assert!(q.contains(XhciQuirks::SPURIOUS_WAKEUP));
+        q.remove(XhciQuirks::SPURIOUS_REBOOT);
+        assert!(!q.contains(XhciQuirks::SPURIOUS_REBOOT));
+
+        // Intel Lynx Point / Panther Point / Wildcat Point
+        let pt = XhciQuirks::of_ids(PCI_VENDOR_INTEL, 0x1e31, 0x100);
+        assert!(pt.contains(
+            XhciQuirks::INTEL_HOST | XhciQuirks::SPURIOUS_REBOOT | XhciQuirks::SPURIOUS_SUCCESS
+        ));
+        let lpt_lp = XhciQuirks::of_ids(PCI_VENDOR_INTEL, 0x9c31, 0x100);
+        assert!(lpt_lp.contains(
+            XhciQuirks::INTEL_HOST | XhciQuirks::SPURIOUS_REBOOT | XhciQuirks::SPURIOUS_WAKEUP
+        ));
+
+        // Etron / AMD NO_SOFT_RETRY and ASMedia SPURIOUS_SUCCESS
+        let etron = XhciQuirks::of_ids(0x1b6f, 0x7023, 0x96);
+        assert_eq!(etron, XhciQuirks::NO_SOFT_RETRY);
+        let asm = XhciQuirks::of_ids(0x1b21, 0x1042, 0x96);
+        assert_eq!(asm, XhciQuirks::SPURIOUS_SUCCESS);
+        let generic = XhciQuirks::of_ids(0x1234, 0x5678, 0x96);
+        assert!(generic.is_empty());
     }
 }
