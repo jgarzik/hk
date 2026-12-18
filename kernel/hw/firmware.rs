@@ -14,6 +14,7 @@ use crate::fs::flags::O_RDONLY;
 use crate::fs::namei::{LookupFlags, path_lookupat};
 use crate::fs::open::file_open_root;
 use crate::util::error::{KernelError, KernelResult};
+use crate::util::kalloc::try_arc;
 use crate::util::kmem::KVec;
 
 /// Standard Linux firmware search directories (relative to `init_mnt_ns` root).
@@ -29,20 +30,20 @@ const MAX_NAME_LEN: usize = 255;
 /// (Linux `struct firmware`).
 #[derive(Clone, Debug)]
 pub struct Firmware {
-    data: Arc<[u8]>,
+    data: Arc<Vec<u8>>,
 }
 
 impl Firmware {
-    /// Wrap an immutable byte slice as a `Firmware` handle.
-    fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self {
-            data: Arc::from(bytes.into_boxed_slice()),
-        }
+    /// Wrap an immutable byte vector as a `Firmware` handle without copying.
+    fn from_bytes(bytes: Vec<u8>) -> KernelResult<Self> {
+        Ok(Self {
+            data: try_arc(bytes)?,
+        })
     }
 
     /// Raw firmware image bytes.
     pub fn data(&self) -> &[u8] {
-        &self.data
+        self.data.as_slice()
     }
 
     /// Size of the firmware image in bytes.
@@ -138,7 +139,7 @@ fn load_firmware(name: &str, warn: bool) -> KernelResult<Firmware> {
         }
         let mut vec = buf.into_vec();
         vec.truncate(off);
-        return Ok(Firmware::from_bytes(vec));
+        return Firmware::from_bytes(vec);
     }
 
     if warn {
@@ -217,7 +218,7 @@ mod tests {
 
     #[test]
     fn firmware_buffer_accessors() {
-        let fw = Firmware::from_bytes(alloc::vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        let fw = Firmware::from_bytes(alloc::vec![0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
         assert_eq!(fw.len(), 4);
         assert!(!fw.is_empty());
         assert_eq!(fw.data(), &[0xDE, 0xAD, 0xBE, 0xEF]);
@@ -227,7 +228,7 @@ mod tests {
         release_firmware(fw);
         assert_eq!(cloned.data(), &[0xDE, 0xAD, 0xBE, 0xEF]);
 
-        let empty = Firmware::from_bytes(Vec::new());
+        let empty = Firmware::from_bytes(Vec::new()).unwrap();
         assert!(empty.is_empty());
         assert_eq!(empty.len(), 0);
         assert_eq!(empty.data(), &[]);

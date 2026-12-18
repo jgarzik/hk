@@ -414,7 +414,10 @@ fn setup_baser(regs: &IoMem, idx: usize) -> Option<(u64, usize)> {
             break;
         }
     }
-    let capacity = chosen?;
+    let Some(capacity) = chosen else {
+        crate::FRAME_ALLOCATOR.free_pages(phys, BASER_ORDER);
+        return None;
+    };
     Some((ty, capacity))
 }
 
