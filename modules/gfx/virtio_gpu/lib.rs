@@ -176,16 +176,22 @@ pub const fn map_gpu_format(abi_fmt: u32) -> (u32, u32) {
     }
 }
 
+/// Validate one scanout mode entry, returning `(width, height)` if enabled and
+/// within sane 2D framebuffer bounds (`32..=8192`).
+pub fn valid_scanout_mode(pm: &VirtioGpuDisplayOne) -> Option<(u32, u32)> {
+    let enabled = u32::from_le(pm.enabled);
+    let w = u32::from_le(pm.r.width);
+    let h = u32::from_le(pm.r.height);
+    (enabled != 0 && (32..=8192).contains(&w) && (32..=8192).contains(&h)).then_some((w, h))
+}
+
 /// Pick the first enabled scanout `(scanout_id, width, height)` within
 /// `0..num_scanouts` from a display info response, falling back to
 /// `(0, 1024, 768)` if none is enabled (matching Linux `virtgpu_display.c`).
 pub fn pick_primary_mode(info: &VirtioGpuRespDisplayInfo, num_scanouts: u32) -> (u32, u32, u32) {
     let limit = (num_scanouts as usize).min(info.pmodes.len());
     for (idx, pm) in info.pmodes[..limit].iter().enumerate() {
-        let enabled = u32::from_le(pm.enabled);
-        let w = u32::from_le(pm.r.width);
-        let h = u32::from_le(pm.r.height);
-        if enabled != 0 && (32..=8192).contains(&w) && (32..=8192).contains(&h) {
+        if let Some((w, h)) = valid_scanout_mode(pm) {
             return (idx as u32, w, h);
         }
     }
@@ -218,7 +224,7 @@ mod driver {
         MAX_SCANOUTS, VirtioGpuCtrlHdr, VirtioGpuMemEntry, VirtioGpuRect,
         VirtioGpuResourceAttachBacking, VirtioGpuResourceCreate2d, VirtioGpuResourceFlush,
         VirtioGpuResourceUnref, VirtioGpuRespDisplayInfo, VirtioGpuSetScanout,
-        VirtioGpuTransferToHost2d, cmd, map_gpu_format,
+        VirtioGpuTransferToHost2d, cmd, map_gpu_format, valid_scanout_mode,
     };
 
     const CONTROLQ: u16 = 0;
@@ -390,10 +396,7 @@ mod driver {
                 // SAFETY: `resp_buf` holds `VirtioGpuRespDisplayInfo` (408 <= 4096 B)
                 // and `idx < MAX_SCANOUTS`.
                 let pm = unsafe { read_volatile(core::ptr::addr_of!((*resp_ptr).pmodes[idx])) };
-                let enabled = u32::from_le(pm.enabled);
-                let w = u32::from_le(pm.r.width);
-                let h = u32::from_le(pm.r.height);
-                if enabled != 0 && w > 0 && h > 0 {
+                if let Some((w, h)) = valid_scanout_mode(&pm) {
                     return Ok((idx as u32, w, h));
                 }
             }

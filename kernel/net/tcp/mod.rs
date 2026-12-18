@@ -1756,8 +1756,10 @@ impl TcpSock {
                 rport: dport,
             };
             let range = self.sk.net.port_range.get();
-            // Made as the owner, before the tables' spin locks
+            // Pre-allocate both `Eh` and `Box<TcpCb>` before touching the hash/bind
+            // tables or mutating `self.inet.addr` so OOM leaves socket state untouched.
             let eh = table::Eh::new(&self.sk.net, Ent::Sk(me.clone()), Gfp::KERNEL)?;
+            let cb_slot = crate::util::kalloc::try_box_uninit::<TcpCb>()?;
             let t = self.sk.net.tcp.connect(&me, &eh, want, range)?;
             g.tuple = Some(t);
             g.eh = Some(eh);
@@ -1780,7 +1782,7 @@ impl TcpSock {
             self.sk.store_err(0);
             let mut c = cfg(&self.sk.net);
             c.syn_retries = self.syncnt(&g.cb.opts);
-            let mut cb = TcpCb::try_new_box(c, Arc::clone(&self.live))?;
+            let mut cb = TcpCb::write_box(cb_slot, c, Arc::clone(&self.live));
             cb.mib = Some(Arc::clone(&self.sk.net.mib));
             cb.net = Some(Arc::clone(&self.sk.net.tcp_net));
             cb.opts = g.cb.opts;
