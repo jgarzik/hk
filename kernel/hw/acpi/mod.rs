@@ -6,4 +6,5 @@
 pub mod aml;
 pub mod crs;
 pub mod hw;
+pub mod pnp;
 pub mod prt;

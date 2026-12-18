@@ -229,6 +229,7 @@ pub fn parse_acpi() -> Result<AcpiInfo, KernelError> {
 
     // Find and parse FADT for power management info and DSDT/SSDT AML tables
     let mut prt_entries = Vec::new();
+    let mut pnp_devices = Vec::new();
     if let Ok(fadt_phys) = find_fadt_phys(sdt_phys, is_xsdt)
         && let Ok((mut power, dsdt_phys)) = parse_fadt_mapped(fadt_phys)
     {
@@ -237,9 +238,11 @@ pub fn parse_acpi() -> Result<AcpiInfo, KernelError> {
         let aml_tables = collect_aml_tables(dsdt_phys, sdt_phys, is_xsdt);
         let slices: Vec<&[u8]> = aml_tables.iter().map(Vec::as_slice).collect();
         prt_entries = crate::hw::acpi::prt::parse_prt(&slices);
+        pnp_devices = crate::hw::acpi::pnp::parse_pnp(&slices);
     }
 
     super::ioapic::record_acpi_tables(&info.ioapics, &info.isos, prt_entries);
+    crate::hw::acpi::pnp::record_devices(pnp_devices);
 
     Ok(info)
 }
