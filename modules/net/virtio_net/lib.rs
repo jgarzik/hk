@@ -73,7 +73,7 @@ mod driver {
         }
 
         fn dma(&self, i: usize) -> u64 {
-            self.mem.dma_addr().0 + (i * BUF_SIZE) as u64
+            self.mem.dma_addr().raw() + (i * BUF_SIZE) as u64
         }
     }
 

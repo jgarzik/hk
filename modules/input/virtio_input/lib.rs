@@ -111,7 +111,7 @@ mod driver {
         }
 
         fn dma(&self, idx: usize) -> u64 {
-            self.mem.dma_addr().0 + (idx * core::mem::size_of::<VirtioInputEvent>()) as u64
+            self.mem.dma_addr().raw() + (idx * core::mem::size_of::<VirtioInputEvent>()) as u64
         }
 
         fn read_event(&self, idx: usize) -> VirtioInputEvent {

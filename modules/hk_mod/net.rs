@@ -95,17 +95,25 @@ impl Skb {
 
     /// Append `src` to the packet payload.
     pub fn put_slice(&mut self, src: &[u8]) -> bool {
-        if src.is_empty() {
-            return true;
+        let Some(dst) = self.put_mut(src.len()) else {
+            return false;
+        };
+        dst.copy_from_slice(src);
+        true
+    }
+
+    /// Append `len` bytes to the packet payload and return the writable slice.
+    pub fn put_mut(&mut self, len: usize) -> Option<&mut [u8]> {
+        if len == 0 {
+            return Some(&mut []);
         }
         // SAFETY: `self.raw` is exclusively owned.
-        let dst = unsafe { hk_skb_put(self.raw, src.len()) };
+        let dst = unsafe { hk_skb_put(self.raw, len) };
         if dst.is_null() {
-            return false;
+            return None;
         }
-        // SAFETY: `hk_skb_put` returned `src.len()` writable bytes.
-        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
-        true
+        // SAFETY: `hk_skb_put` returned `len` initialized writable bytes.
+        Some(unsafe { core::slice::from_raw_parts_mut(dst, len) })
     }
 
     /// Read the linear packet payload.

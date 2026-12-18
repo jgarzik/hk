@@ -18,9 +18,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use hk_mod::dev::DeviceRef;
-use hk_mod::dma::{
-    DmaAddr, DmaCoherent, DmaDirection, FRAME_SIZE, dma_map_single, dma_unmap_single, phys_to_virt,
-};
+use hk_mod::dma::{DmaCoherent, DmaDirection, DmaMapping, FRAME_SIZE, phys_to_virt};
 use hk_mod::drv_abi::{
     HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice, HkHdGeometry,
     HkMqDiskCallbacks, HkMqOps, HkQueueLimits,
@@ -83,24 +81,27 @@ mod driver {
     use super::*;
 
     struct BigTables {
-        free: Vec<Vec<Desc>>,
+        free: Vec<(Vec<Desc>, Vec<DmaMapping>)>,
     }
 
     impl BigTables {
-        fn new(n: usize, entries: usize) -> ModResult<Self> {
+        fn new(n: usize, entries: usize, max_segs: usize) -> ModResult<Self> {
             let mut free = Vec::new();
             free.try_reserve_exact(n).map_err(|_| ENOMEM)?;
             for _ in 0..n {
-                free.push(try_vec(entries, Desc::default())?);
+                let tbl = try_vec(entries, Desc::default())?;
+                let mut maps = Vec::new();
+                maps.try_reserve_exact(max_segs).map_err(|_| ENOMEM)?;
+                free.push((tbl, maps));
             }
             Ok(Self { free })
         }
 
-        fn take(&mut self) -> Option<Vec<Desc>> {
+        fn take(&mut self) -> Option<(Vec<Desc>, Vec<DmaMapping>)> {
             self.free.pop()
         }
 
-        fn put(&mut self, t: Vec<Desc>) {
+        fn put(&mut self, t: (Vec<Desc>, Vec<DmaMapping>)) {
             self.free.push(t);
         }
     }
@@ -108,9 +109,9 @@ mod driver {
     struct Slot {
         bio: Option<BioRef>,
         table: Vec<Desc>,
-        small: Option<Vec<Desc>>,
-        n: usize,
-        table_dma: Option<u64>,
+        maps: Vec<DmaMapping>,
+        small: Option<(Vec<Desc>, Vec<DmaMapping>)>,
+        table_dma: Option<DmaMapping>,
     }
 
     const RESET_NONE: u8 = 0;
@@ -188,7 +189,8 @@ mod driver {
                 return Err(ENOMEM);
             }
             for _ in 0..tags {
-                let tbl = match try_vec(INLINE_SEGS.min(max_segs) + 2, Desc::default()) {
+                let inline_cap = INLINE_SEGS.min(max_segs);
+                let tbl = match try_vec(inline_cap + 2, Desc::default()) {
                     Ok(t) => t,
                     Err(e) => {
                         // SAFETY: `pool` was never given to the device.
@@ -196,11 +198,17 @@ mod driver {
                         return Err(e);
                     }
                 };
+                let mut maps = Vec::new();
+                if maps.try_reserve_exact(inline_cap).is_err() {
+                    // SAFETY: `pool` was never given to the device.
+                    unsafe { pool.free() };
+                    return Err(ENOMEM);
+                }
                 slots.push(Slot {
                     bio: None,
                     table: tbl,
+                    maps,
                     small: None,
-                    n: 0,
                     table_dma: None,
                 });
             }
@@ -213,7 +221,7 @@ mod driver {
             for t in (0..tags).rev() {
                 free.push(t);
             }
-            let big = match BigTables::new(BIG_TABLES, max_segs + 2) {
+            let big = match BigTables::new(BIG_TABLES, max_segs + 2, max_segs) {
                 Ok(b) => b,
                 Err(e) => {
                     // SAFETY: `pool` was never given to the device.
@@ -259,7 +267,7 @@ mod driver {
         }
 
         fn hdr_dma(&self, t: u16) -> u64 {
-            self.pool().dma_addr().0 + (t as usize * SLOT) as u64
+            self.pool().dma_addr().raw() + (t as usize * SLOT) as u64
         }
 
         fn status_ptr(&self, t: u16) -> *mut u8 {
@@ -279,10 +287,18 @@ mod driver {
             }
         }
 
-        fn fill(&mut self, t: u16, bio: &BioRef, n: usize, table: &mut [Desc]) -> bool {
+        fn fill(
+            &mut self,
+            t: u16,
+            bio: &BioRef,
+            n: usize,
+            table: &mut [Desc],
+            maps: &mut Vec<DmaMapping>,
+        ) -> bool {
             let op = bio.op();
             let d = dma_dir(op);
             let write = op == BioOp::Read;
+            maps.clear();
             set_chain(
                 table,
                 0,
@@ -300,16 +316,18 @@ mod driver {
                 let seg = self.segs[k];
                 // SAFETY: `seg.frame` + `seg.offset` lies within the kernel bio frame.
                 let p = unsafe { phys_to_virt(seg.frame).add(seg.offset) };
-                // SAFETY: bio frames stay allocated until `complete` unmaps them.
-                let Some(a) = (unsafe { dma_map_single(self.dma_mask, p, seg.len, d) }) else {
-                    self.unmap(&table[1..=k], op);
+                // SAFETY: bio frames stay allocated until `complete` drops `maps`.
+                let Some(m) = (unsafe { DmaMapping::map(self.dma_mask, p, seg.len, d) }) else {
+                    maps.clear();
                     return false;
                 };
+                let addr = m.dma_addr().raw();
+                maps.push(m);
                 set_chain(
                     table,
                     k + 1,
                     Sg {
-                        addr: a.0,
+                        addr,
                         len: seg.len as u32,
                     },
                     write,
@@ -327,23 +345,18 @@ mod driver {
             true
         }
 
-        fn put_table(&mut self, t: u16, table: Vec<Desc>, big: bool) {
+        fn put_table(&mut self, t: u16, table: Vec<Desc>, mut maps: Vec<DmaMapping>, big: bool) {
+            maps.clear();
             if big {
-                self.big.put(table);
+                self.big.put((table, maps));
             } else {
-                self.slots[t as usize].table = table;
+                let s = &mut self.slots[t as usize];
+                s.table = table;
+                s.maps = maps;
             }
         }
 
-        fn unmap(&self, data: &[Desc], op: BioOp) {
-            let d = dma_dir(op);
-            for e in data {
-                let sg = e.sg();
-                dma_unmap_single(DmaAddr(sg.addr), sg.len as usize, d);
-            }
-        }
-
-        fn add(&mut self, t: u16, table: &[Desc]) -> Result<Option<u64>, ()> {
+        fn add(&mut self, t: u16, table: &[Desc]) -> Result<Option<DmaMapping>, ()> {
             if !self.vq().indirect() {
                 return self
                     .vq_mut()
@@ -352,9 +365,9 @@ mod driver {
                     .map_err(|_| ());
             }
             let len = core::mem::size_of_val(table);
-            // SAFETY: `table` stays allocated and untouched until `complete` unmaps it.
-            let a = unsafe {
-                dma_map_single(
+            // SAFETY: `table` stays allocated and untouched until `complete` drops the mapping.
+            let m = unsafe {
+                DmaMapping::map(
                     self.dma_mask,
                     table.as_ptr().cast(),
                     len,
@@ -364,13 +377,12 @@ mod driver {
             .ok_or(())?;
             if self
                 .vq_mut()
-                .add_indirect(a.0, table.len() as u16, t as usize)
+                .add_indirect(m.dma_addr().raw(), table.len() as u16, t as usize)
                 .is_err()
             {
-                dma_unmap_single(a, len, DmaDirection::ToDevice);
                 return Err(());
             }
-            Ok(Some(a.0))
+            Ok(Some(m))
         }
 
         fn queue_rq(&mut self, bio: BioRef) -> Result<(), (BioRef, Option<i32>)> {
@@ -385,14 +397,15 @@ mod driver {
                 return Err((bio, None));
             };
             let big = n > INLINE_SEGS;
-            let mut table = if big {
+            let (mut table, mut maps) = if big {
                 let Some(b) = self.big.take() else {
                     self.free.push(t);
                     return Err((bio, None));
                 };
                 b
             } else {
-                core::mem::take(&mut self.slots[t as usize].table)
+                let s = &mut self.slots[t as usize];
+                (core::mem::take(&mut s.table), core::mem::take(&mut s.maps))
             };
             let op = bio.op();
             let ty = match op {
@@ -401,25 +414,26 @@ mod driver {
                 BioOp::Flush => T_FLUSH,
             };
             self.write_hdr(t, ty, bio.sector());
-            if !self.fill(t, &bio, n, &mut table[..n + 2]) {
-                self.put_table(t, table, big);
+            if !self.fill(t, &bio, n, &mut table[..n + 2], &mut maps) {
+                self.put_table(t, table, maps, big);
                 self.free.push(t);
                 return Err((bio, Some(EIO)));
             }
             let Ok(table_dma) = self.add(t, &table[..n + 2]) else {
-                self.unmap(&table[1..=n], op);
-                self.put_table(t, table, big);
+                self.put_table(t, table, maps, big);
                 self.free.push(t);
                 return Err((bio, None));
             };
             let s = &mut self.slots[t as usize];
             s.bio = Some(bio);
             if big {
-                s.small = Some(core::mem::replace(&mut s.table, table));
+                let small_tbl = core::mem::replace(&mut s.table, table);
+                let small_maps = core::mem::replace(&mut s.maps, maps);
+                s.small = Some((small_tbl, small_maps));
             } else {
                 s.table = table;
+                s.maps = maps;
             }
-            s.n = n + 2;
             s.table_dma = table_dma;
             Ok(())
         }
@@ -436,19 +450,16 @@ mod driver {
                 let Some(mut bio) = self.slots[t as usize].bio.take() else {
                     continue;
                 };
-                let op = bio.op();
-                let (n, table_dma) = (
-                    self.slots[t as usize].n,
-                    self.slots[t as usize].table_dma.take(),
-                );
-                if let Some(a) = table_dma {
-                    let len = n * core::mem::size_of::<Desc>();
-                    dma_unmap_single(DmaAddr(a), len, DmaDirection::ToDevice);
-                }
-                self.unmap(&self.slots[t as usize].table[1..n - 1], op);
-                if let Some(small) = self.slots[t as usize].small.take() {
-                    let b = core::mem::replace(&mut self.slots[t as usize].table, small);
-                    self.big.put(b);
+                {
+                    let s = &mut self.slots[t as usize];
+                    // Dropping `table_dma` and clearing `maps` unmaps all streaming DMA buffers.
+                    s.table_dma = None;
+                    s.maps.clear();
+                    if let Some((small_tbl, small_maps)) = s.small.take() {
+                        let big_tbl = core::mem::replace(&mut s.table, small_tbl);
+                        let big_maps = core::mem::replace(&mut s.maps, small_maps);
+                        self.big.put((big_tbl, big_maps));
+                    }
                 }
                 // SAFETY: device wrote status byte before pushing `t` to used ring.
                 let st = unsafe { core::ptr::read_volatile(self.status_ptr(t)) };

@@ -27,6 +27,7 @@ pub mod ioport;
 pub mod irq;
 pub mod net;
 pub mod pci;
+pub mod pod;
 pub mod sync;
 pub mod trace;
 pub mod tty;

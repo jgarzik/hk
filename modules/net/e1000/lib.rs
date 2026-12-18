@@ -264,13 +264,13 @@ impl E1000 {
                 write_volatile(
                     rx.desc(i),
                     RxDesc {
-                        buffer_addr: rx.bufs[i].dma_addr().0,
+                        buffer_addr: rx.bufs[i].dma_addr().raw(),
                         ..RxDesc::default()
                     },
                 );
             }
         }
-        let phys = rx.desc.dma_addr().0;
+        let phys = rx.desc.dma_addr().raw();
         wmb();
         self.write_reg(reg::RDBAL, phys as u32);
         self.write_reg(reg::RDBAH, (phys >> 32) as u32);
@@ -293,13 +293,13 @@ impl E1000 {
                 write_volatile(
                     tx.desc(i),
                     TxDesc {
-                        buffer_addr: tx.bufs[i].dma_addr().0,
+                        buffer_addr: tx.bufs[i].dma_addr().raw(),
                         ..TxDesc::default()
                     },
                 );
             }
         }
-        let phys = tx.desc.dma_addr().0;
+        let phys = tx.desc.dma_addr().raw();
         wmb();
         self.write_reg(reg::TDBAL, phys as u32);
         self.write_reg(reg::TDBAH, (phys >> 32) as u32);
