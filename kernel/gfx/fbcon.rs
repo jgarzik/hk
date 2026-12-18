@@ -4,19 +4,121 @@
 //! DTB simple-framebuffer). Uses write-only dirty-row rendering (`con_scroll`
 //! returns `false`) to avoid slow reads from write-combining framebuffer memory.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gfx::fb::FbSurface;
 use crate::gfx::font::{DEFAULT_FONT, Font};
-use crate::gfx::{BOOT_FRAMEBUFFER, Color};
+use crate::gfx::{BOOT_FRAMEBUFFER, Color, FramebufferInfo};
 use crate::hw::mmio::IoMem;
+use crate::mm::shared::SharedRegion;
 use crate::sync::IrqSpinlock;
+use crate::task::workqueue::{SYSTEM_WQ, Work, flush_work};
 use crate::tty::vt::consw::{BlankMode, Consw, ScrollDir};
 use crate::tty::vt::font::{FontSetResult, KD_FONT_FLAG_DONT_RECALC, VtFont};
 use crate::tty::vt::parse::COLOR_TABLE;
 use crate::tty::vt::vc::VcState;
-use crate::tty::vt::{MAX_NR_CONSOLES, do_take_over_console, redraw_fg};
+use crate::tty::vt::{MAX_NR_CONSOLES, current_conswitchp, do_take_over_console, redraw_fg};
 use crate::util::error::KernelError;
+use crate::util::kalloc::arc_nofail;
+
+/// Deferred flush callback for scanout backends that require host transfer
+/// (e.g. `virtio-gpu` 2D `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH`).
+///
+/// Always invoked on `SYSTEM_WQ` in sleepable thread context with no `FbCon`
+/// or VT locks held.
+pub trait FbFlushOps: Send + Sync {
+    fn flush(&self, x: u32, y: u32, w: u32, h: u32);
+}
+
+/// Coalesced pixel damage bounding box (`[x1, x2) x [y1, y2)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x1: u32,
+    pub y1: u32,
+    pub x2: u32,
+    pub y2: u32,
+}
+
+impl DirtyRect {
+    /// Merge `[x, x + w) x [y, y + h)` clipped to `max_w x max_h` into `slot`.
+    pub fn union_into(
+        slot: &mut Option<Self>,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        max_w: u32,
+        max_h: u32,
+    ) {
+        if w == 0 || h == 0 || x >= max_w || y >= max_h {
+            return;
+        }
+        let x2 = x.saturating_add(w).min(max_w);
+        let y2 = y.saturating_add(h).min(max_h);
+        if x >= x2 || y >= y2 {
+            return;
+        }
+        match slot {
+            Some(r) => {
+                r.x1 = r.x1.min(x);
+                r.y1 = r.y1.min(y);
+                r.x2 = r.x2.max(x2);
+                r.y2 = r.y2.max(y2);
+            }
+            None => {
+                *slot = Some(Self {
+                    x1: x,
+                    y1: y,
+                    x2,
+                    y2,
+                });
+            }
+        }
+    }
+
+    #[inline]
+    pub fn as_xywh(self) -> (u32, u32, u32, u32) {
+        (
+            self.x1,
+            self.y1,
+            self.x2.saturating_sub(self.x1),
+            self.y2.saturating_sub(self.y1),
+        )
+    }
+}
+
+/// Deferred flush work item on `SYSTEM_WQ` (Linux `fb_deferred_io` / `drm_fb_helper_dirty_work`).
+static FBCON_FLUSH_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
+/// Monotonic attachment token (`0` = firmware boot framebuffer; `>= 1` = dynamic scanout).
+static NEXT_SCANOUT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn fbcon_flush_worker() {
+    let item = {
+        let mut guard = FB_CON.state.lock();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        match (st.dirty.take(), st.flush_ops.as_ref()) {
+            (Some(rect), Some(ops)) => Some((rect, Arc::clone(ops))),
+            _ => None,
+        }
+    };
+    if let Some((rect, ops)) = item {
+        let (x, y, w, h) = rect.as_xywh();
+        if w > 0 && h > 0 {
+            ops.flush(x, y, w, h);
+        }
+    }
+}
+
+fn schedule_fbcon_flush() {
+    if let Some(work) = FBCON_FLUSH_WORK.get() {
+        SYSTEM_WQ.queue_work(Arc::clone(work));
+    }
+}
 
 /// Cursor height in scanlines for the default underline cursor.
 const CURSOR_UNDERLINE_HEIGHT: u32 = 2;
@@ -76,6 +178,17 @@ struct FbConState {
     cursor_drawn: Option<(usize, usize)>,
     /// True while display is blanked.
     blanked: bool,
+    /// Coalesced dirty pixel rectangle pending deferred flush.
+    dirty: Option<DirtyRect>,
+    /// Optional host-transfer flush hook (e.g. VirtIO GPU 2D).
+    flush_ops: Option<Arc<dyn FbFlushOps>>,
+    /// Keeps RAM-backed scanout memory alive while `surface` points into it.
+    /// Always dropped outside `FbCon.state` (since `VmUser::drop` may sleep).
+    _backing: Option<Arc<SharedRegion>>,
+    /// Previous `Consw` restored when a dynamic scanout detaches.
+    prev_sw: Option<&'static dyn Consw>,
+    /// Attachment owner token (`0` = firmware boot framebuffer).
+    token: u64,
 }
 
 impl FbConState {
@@ -90,7 +203,36 @@ impl FbConState {
             rows,
             cursor_drawn: None,
             blanked: false,
+            dirty: None,
+            flush_ops: None,
+            _backing: None,
+            prev_sw: None,
+            token: 0,
         }
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) -> bool {
+        if self.flush_ops.is_none() {
+            return false;
+        }
+        DirtyRect::union_into(
+            &mut self.dirty,
+            x,
+            y,
+            w,
+            h,
+            self.surface.width(),
+            self.surface.height(),
+        );
+        self.dirty.is_some()
+    }
+
+    #[inline]
+    fn mark_dirty_full(&mut self) -> bool {
+        let w = self.surface.width();
+        let h = self.surface.height();
+        self.mark_dirty(0, 0, w, h)
     }
 
     #[inline]
@@ -127,14 +269,22 @@ impl FbConState {
         self.blit_cell_glyph(x as u32, y as u32, glyph, fg, bg);
     }
 
-    fn restore_cursor_cell(&mut self, vc: &VcState) {
+    fn restore_cursor_cell(&mut self, vc: &VcState) -> bool {
         if let Some((ox, oy)) = self.cursor_drawn.take()
             && oy < vc.rows
             && ox < vc.cols
             && let Some(&cell) = vc.screen.get(oy * vc.cols + ox)
         {
             self.draw_cell(vc, ox, oy, cell);
+            let (fw, fh) = self.font_dims();
+            return self.mark_dirty(
+                (ox as u32).saturating_mul(fw),
+                (oy as u32).saturating_mul(fh),
+                fw,
+                fh,
+            );
         }
+        false
     }
 }
 
@@ -198,98 +348,126 @@ impl Consw for FbCon {
     }
 
     fn con_clear(&self, vc: &VcState, sy: usize, sx: usize, height: usize, width: usize) {
-        let Some(mut guard) = self.state.try_lock() else {
-            return;
+        let need_flush = {
+            let Some(mut guard) = self.state.try_lock() else {
+                return;
+            };
+            let Some(st) = guard.as_mut() else {
+                return;
+            };
+            if st.blanked || height == 0 || width == 0 {
+                return;
+            }
+            if let Some((cx, cy)) = st.cursor_drawn
+                && cy >= sy
+                && cy < sy + height
+                && cx >= sx
+                && cx < sx + width
+            {
+                st.cursor_drawn = None;
+            }
+            let (_, erase_attr) = VcState::decode_cell_with(vc.hi_font_mask, vc.erase_char);
+            let (_, bg) = vga_attr_colors(&vc.palette, erase_attr);
+            let (fw, fh) = st.font_dims();
+            let px = (sx as u32).saturating_mul(fw);
+            let py = (sy as u32).saturating_mul(fh);
+            let pw = (width as u32).saturating_mul(fw);
+            let ph = (height as u32).saturating_mul(fh);
+            st.surface.fill_rect(px, py, pw, ph, bg);
+            st.mark_dirty(px, py, pw, ph)
         };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
-        if st.blanked || height == 0 || width == 0 {
-            return;
+        if need_flush {
+            schedule_fbcon_flush();
         }
-        if let Some((cx, cy)) = st.cursor_drawn
-            && cy >= sy
-            && cy < sy + height
-            && cx >= sx
-            && cx < sx + width
-        {
-            st.cursor_drawn = None;
-        }
-        let (_, erase_attr) = VcState::decode_cell_with(vc.hi_font_mask, vc.erase_char);
-        let (_, bg) = vga_attr_colors(&vc.palette, erase_attr);
-        let (fw, fh) = st.font_dims();
-        st.surface.fill_rect(
-            (sx as u32).saturating_mul(fw),
-            (sy as u32).saturating_mul(fh),
-            (width as u32).saturating_mul(fw),
-            (height as u32).saturating_mul(fh),
-            bg,
-        );
     }
 
     fn con_putcs(&self, vc: &VcState, cells: &[u16], ypos: usize, xpos: usize) {
-        let Some(mut guard) = self.state.try_lock() else {
-            return;
-        };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
-        if st.blanked || ypos >= st.rows {
-            return;
-        }
-        if let Some((cx, cy)) = st.cursor_drawn
-            && cy == ypos
-            && cx >= xpos
-            && cx < xpos + cells.len()
-        {
-            st.cursor_drawn = None;
-        }
-        for (i, &cell) in cells.iter().enumerate() {
-            let x = xpos + i;
-            if x >= st.cols {
-                break;
+        let need_flush = {
+            let Some(mut guard) = self.state.try_lock() else {
+                return;
+            };
+            let Some(st) = guard.as_mut() else {
+                return;
+            };
+            if st.blanked || ypos >= st.rows || cells.is_empty() {
+                return;
             }
-            st.draw_cell(vc, x, ypos, cell);
+            if let Some((cx, cy)) = st.cursor_drawn
+                && cy == ypos
+                && cx >= xpos
+                && cx < xpos + cells.len()
+            {
+                st.cursor_drawn = None;
+            }
+            let mut drawn = 0u32;
+            for (i, &cell) in cells.iter().enumerate() {
+                let x = xpos + i;
+                if x >= st.cols {
+                    break;
+                }
+                st.draw_cell(vc, x, ypos, cell);
+                drawn += 1;
+            }
+            if drawn == 0 {
+                false
+            } else {
+                let (fw, fh) = st.font_dims();
+                st.mark_dirty(
+                    (xpos as u32).saturating_mul(fw),
+                    (ypos as u32).saturating_mul(fh),
+                    drawn.saturating_mul(fw),
+                    fh,
+                )
+            }
+        };
+        if need_flush {
+            schedule_fbcon_flush();
         }
     }
 
     fn con_cursor(&self, vc: &VcState, enable: bool) {
-        let Some(mut guard) = self.state.try_lock() else {
-            return;
+        let need_flush = {
+            let Some(mut guard) = self.state.try_lock() else {
+                return;
+            };
+            let Some(st) = guard.as_mut() else {
+                return;
+            };
+            if st.blanked {
+                st.cursor_drawn = None;
+                return;
+            }
+            let mut dirty = st.restore_cursor_cell(vc);
+            // `cursor_type & 0x0f == 1` is Linux CUR_NONE.
+            let cur_shape = vc.cursor_type & 0x0f;
+            if enable && cur_shape != 1 && vc.x < st.cols && vc.y < st.rows {
+                let cell = vc
+                    .screen
+                    .get(vc.y * vc.cols + vc.x)
+                    .copied()
+                    .unwrap_or(vc.erase_char);
+                let (glyph, attr) = VcState::decode_cell_with(vc.hi_font_mask, cell);
+                let (fg, bg) = vga_attr_colors(&vc.palette, attr);
+                let cur_color = if fg == bg { Color::WHITE } else { fg };
+                let (fw, fh) = st.font_dims();
+                let px = (vc.x as u32).saturating_mul(fw);
+                let py = (vc.y as u32).saturating_mul(fh);
+                if cur_shape == 6 {
+                    // CUR_BLOCK: inverted glyph
+                    st.blit_cell_glyph(vc.x as u32, vc.y as u32, glyph, bg, cur_color);
+                } else {
+                    // Default underline cursor (bottom 2 scanlines of cell)
+                    let h = CURSOR_UNDERLINE_HEIGHT.min(fh);
+                    st.surface.fill_rect(px, py + fh - h, fw, h, cur_color);
+                }
+                st.cursor_drawn = Some((vc.x, vc.y));
+                dirty |= st.mark_dirty(px, py, fw, fh);
+            }
+            dirty
         };
-        let Some(st) = guard.as_mut() else {
-            return;
-        };
-        if st.blanked {
-            st.cursor_drawn = None;
-            return;
+        if need_flush {
+            schedule_fbcon_flush();
         }
-        st.restore_cursor_cell(vc);
-        // `cursor_type & 0x0f == 1` is Linux CUR_NONE.
-        let cur_shape = vc.cursor_type & 0x0f;
-        if !enable || cur_shape == 1 || vc.x >= st.cols || vc.y >= st.rows {
-            return;
-        }
-        let cell = vc
-            .screen
-            .get(vc.y * vc.cols + vc.x)
-            .copied()
-            .unwrap_or(vc.erase_char);
-        let (glyph, attr) = VcState::decode_cell_with(vc.hi_font_mask, cell);
-        let (fg, bg) = vga_attr_colors(&vc.palette, attr);
-        let cur_color = if fg == bg { Color::WHITE } else { fg };
-        let (fw, fh) = st.font_dims();
-        let px = (vc.x as u32).saturating_mul(fw);
-        let py = (vc.y as u32).saturating_mul(fh);
-        if cur_shape == 6 {
-            // CUR_BLOCK: inverted glyph
-            st.blit_cell_glyph(vc.x as u32, vc.y as u32, glyph, bg, cur_color);
-        } else {
-            // Default underline cursor (bottom 2 scanlines of cell)
-            let h = CURSOR_UNDERLINE_HEIGHT.min(fh);
-            st.surface.fill_rect(px, py + fh - h, fw, h, cur_color);
-        }
-        st.cursor_drawn = Some((vc.x, vc.y));
     }
 
     fn con_scroll(
@@ -306,39 +484,51 @@ impl Consw for FbCon {
     }
 
     fn con_switch(&self, _vc: &VcState) -> bool {
-        if let Some(mut guard) = self.state.try_lock()
+        let need_flush = if let Some(mut guard) = self.state.try_lock()
             && let Some(st) = guard.as_mut()
         {
             st.cursor_drawn = None;
             st.surface.clear(Color::BLACK);
+            st.mark_dirty_full()
+        } else {
+            false
+        };
+        if need_flush {
+            schedule_fbcon_flush();
         }
         true
     }
 
     fn con_blank(&self, _vc: &VcState, mode: BlankMode) -> bool {
-        let Some(mut guard) = self.state.try_lock() else {
-            return false;
-        };
-        let Some(st) = guard.as_mut() else {
-            return false;
-        };
-        match mode {
-            BlankMode::Unblank => {
-                let was_blanked = st.blanked;
-                st.blanked = false;
-                st.cursor_drawn = None;
-                was_blanked
+        let (redraw, need_flush) = {
+            let Some(mut guard) = self.state.try_lock() else {
+                return false;
+            };
+            let Some(st) = guard.as_mut() else {
+                return false;
+            };
+            match mode {
+                BlankMode::Unblank => {
+                    let was_blanked = st.blanked;
+                    st.blanked = false;
+                    st.cursor_drawn = None;
+                    (was_blanked, false)
+                }
+                BlankMode::Normal
+                | BlankMode::VsyncSuspend
+                | BlankMode::HsyncSuspend
+                | BlankMode::PowerDown => {
+                    st.blanked = true;
+                    st.cursor_drawn = None;
+                    st.surface.clear(Color::BLACK);
+                    (false, st.mark_dirty_full())
+                }
             }
-            BlankMode::Normal
-            | BlankMode::VsyncSuspend
-            | BlankMode::HsyncSuspend
-            | BlankMode::PowerDown => {
-                st.blanked = true;
-                st.cursor_drawn = None;
-                st.surface.clear(Color::BLACK);
-                false
-            }
+        };
+        if need_flush {
+            schedule_fbcon_flush();
         }
+        redraw
     }
 
     fn con_font_get(
@@ -444,7 +634,7 @@ impl Consw for FbCon {
         };
         let hi_font_mask = if font.charcount > 256 { 0x0100 } else { 0 };
         let recalc = (flags & KD_FONT_FLAG_DONT_RECALC) == 0;
-        let (old_font, new_size) = {
+        let (old_font, new_size, need_flush) = {
             let mut guard = self.state.lock();
             let Some(st) = guard.as_mut() else {
                 return Err(KernelError::NoDevice);
@@ -459,9 +649,13 @@ impl Consw for FbCon {
             st.cursor_drawn = None;
             st.surface.clear(Color::BLACK);
             let old = st.custom_font.replace(dyn_font);
-            (old, new_size)
+            let dirty = st.mark_dirty_full();
+            (old, new_size, dirty)
         };
         drop(old_font);
+        if need_flush {
+            schedule_fbcon_flush();
+        }
         Ok(FontSetResult {
             width: font.width,
             height: font.height,
@@ -475,7 +669,7 @@ impl Consw for FbCon {
         _vc_num: usize,
         _name: Option<&str>,
     ) -> Result<FontSetResult, KernelError> {
-        let (old_font, width, height, new_size) = {
+        let (old_font, width, height, new_size, need_flush) = {
             let mut guard = self.state.lock();
             let Some(st) = guard.as_mut() else {
                 return Err(KernelError::NoDevice);
@@ -489,9 +683,13 @@ impl Consw for FbCon {
             st.cursor_drawn = None;
             st.surface.clear(Color::BLACK);
             let old = st.custom_font.take();
-            (old, w, h, Some((cols, rows)))
+            let dirty = st.mark_dirty_full();
+            (old, w, h, Some((cols, rows)), dirty)
         };
         drop(old_font);
+        if need_flush {
+            schedule_fbcon_flush();
+        }
         Ok(FontSetResult {
             width,
             height,
@@ -539,6 +737,108 @@ pub unsafe fn init_fbcon() -> bool {
         fb_info.format
     );
     true
+}
+
+/// Attach a dynamic RAM-backed scanout surface (e.g. from `virtio_gpu.ko`)
+/// to `FB_CON` and take over all virtual consoles (`tty1..tty63`).
+///
+/// Returns `Ok(Some(token))` if `FB_CON` took over, or `Ok(None)` if `FB_CON`
+/// is already bound to another framebuffer (such as a firmware GOP display).
+pub fn attach_scanout(
+    fb_info: &FramebufferInfo,
+    backing: Arc<SharedRegion>,
+    flush_ops: Option<Arc<dyn FbFlushOps>>,
+) -> Result<Option<u64>, KernelError> {
+    let base = NonNull::new(backing.as_ptr()).ok_or(KernelError::InvalidArgument)?;
+    let map_len = backing.len().min(fb_info.size as usize);
+    if map_len == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    FBCON_FLUSH_WORK.call_once(|| arc_nofail(IrqSpinlock::new(Work::new(fbcon_flush_worker))));
+
+    let prev_sw = current_conswitchp();
+    // SAFETY: `backing` stays owned by `FbConState._backing` until after `FbSurface`
+    // is removed from `FB_CON.state`.
+    let io = unsafe { IoMem::new(base, map_len) };
+    let surface = FbSurface::new(fb_info, io);
+    surface.clear(Color::BLACK);
+
+    let token = NEXT_SCANOUT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mut inner = FbConState::new(surface, &DEFAULT_FONT);
+    let (cols, rows) = (inner.cols, inner.rows);
+    inner.flush_ops = flush_ops;
+    inner._backing = Some(backing);
+    inner.prev_sw = Some(prev_sw);
+    inner.token = token;
+    inner.mark_dirty_full();
+
+    {
+        let mut guard = FB_CON.state.lock();
+        if guard.is_some() {
+            // Drop `inner` (with `backing`) after releasing `FB_CON.state`.
+            drop(guard);
+            drop(inner);
+            return Ok(None);
+        }
+        *guard = Some(inner);
+    }
+
+    if !do_take_over_console(&FB_CON, 0, MAX_NR_CONSOLES - 1) {
+        let old = FB_CON.state.lock().take();
+        drop(old);
+        return Ok(None);
+    }
+    schedule_fbcon_flush();
+    crate::printkln!(
+        "fbcon: attached dynamic scanout {}x{} ({}x{} pixels, {:?})",
+        cols,
+        rows,
+        fb_info.width,
+        fb_info.height,
+        fb_info.format
+    );
+    Ok(Some(token))
+}
+
+/// Detach a dynamic scanout previously attached with [`attach_scanout`],
+/// synchronously draining any in-flight `SYSTEM_WQ` flush work and restoring
+/// the previous `Consw` (`vgacon` / `dummycon`) before releasing the backing.
+pub fn detach_scanout(token: u64) {
+    if token == 0 {
+        return;
+    }
+    let (prev_sw, dropped_ops) = {
+        let mut guard = FB_CON.state.lock();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st.token != token {
+            return;
+        }
+        st.dirty = None;
+        let ops = st.flush_ops.take();
+        (st.prev_sw, ops)
+    };
+    drop(dropped_ops);
+
+    // Wait for any in-flight `fbcon_flush_worker` to finish before unbinding/unloading.
+    if let Some(work) = FBCON_FLUSH_WORK.get() {
+        flush_work(work);
+    }
+
+    let fallback = prev_sw.unwrap_or(&crate::tty::vt::dummycon::DUMMY_CON);
+    let _ = do_take_over_console(fallback, 0, MAX_NR_CONSOLES - 1);
+
+    // Drop `FbConState` (and its `SharedRegion` / `VmUser`) outside `FB_CON.state`.
+    let old = {
+        let mut guard = FB_CON.state.lock();
+        if guard.as_ref().is_some_and(|st| st.token == token) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    drop(old);
 }
 
 /// Restore framebuffer console display (for DRM lastclose / `KD_TEXT` recovery).
@@ -700,5 +1000,19 @@ mod tests {
         assert_eq!((dr.width, dr.height, dr.hi_font_mask), (8, 16, 0));
         assert_eq!(dr.new_size, Some((8, 2)));
         assert_eq!(con.default_size(), (8, 2));
+    }
+
+    #[test]
+    fn dirty_rect_coalesces_and_clips() {
+        let mut r: Option<DirtyRect> = None;
+        DirtyRect::union_into(&mut r, 10, 20, 8, 16, 640, 480);
+        assert_eq!(r.unwrap().as_xywh(), (10, 20, 8, 16));
+        DirtyRect::union_into(&mut r, 2, 10, 4, 4, 640, 480);
+        assert_eq!(r.unwrap().as_xywh(), (2, 10, 16, 26));
+        // Clips to framebuffer bounds and ignores empty/out-of-bounds rects
+        DirtyRect::union_into(&mut r, 630, 470, 50, 50, 640, 480);
+        assert_eq!(r.unwrap().as_xywh(), (2, 10, 638, 470));
+        DirtyRect::union_into(&mut r, 700, 500, 10, 10, 640, 480);
+        assert_eq!(r.unwrap().as_xywh(), (2, 10, 638, 470));
     }
 }

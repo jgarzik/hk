@@ -1660,6 +1660,20 @@ impl FileOps for CharDevFileOps {
         }
     }
 
+    fn mmap_offset(&self, file: &File, offset: u64) -> Result<(), KernelError> {
+        Self::dev(file)?.mmap_offset(file, offset)
+    }
+
+    fn maps_driver_pages(&self, file: &File) -> bool {
+        Self::dev(file).is_ok_and(|d| d.maps_driver_pages())
+    }
+
+    unsafe fn map_page(&self, file: &File, off: u64, idx: u64) -> Option<Result<u64, KernelError>> {
+        let dev = Self::dev(file).ok()?;
+        // SAFETY: forwards `FileOps::map_page` contract to `CharDevice::map_page`.
+        unsafe { dev.map_page(file, off, idx) }
+    }
+
     /// Positioned I/O only for a positional device (else ESPIPE from
     /// pread), no RWF_NOWAIT
     fn read_iter(

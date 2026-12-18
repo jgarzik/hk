@@ -49,6 +49,9 @@ pub const GFX_IOCTL_MODE_ADDFB: u32 = gfx_iowr::<GfxModeFbCmd>(0xae);
 /// Remove framebuffer
 pub const GFX_IOCTL_MODE_RMFB: u32 = gfx_iowr::<u32>(0xaf);
 
+/// Mark framebuffer regions dirty (Linux `DRM_IOCTL_MODE_DIRTYFB`)
+pub const GFX_IOCTL_MODE_DIRTYFB: u32 = gfx_iowr::<GfxModeFbDirtyCmd>(0xb1);
+
 /// Create dumb buffer
 pub const GFX_IOCTL_MODE_CREATE_DUMB: u32 = gfx_iowr::<GfxModeCreateDumb>(0xb2);
 
@@ -385,6 +388,38 @@ pub struct GfxModeDestroyDumb {
 }
 crate::pod!(GfxModeDestroyDumb { handle });
 
+/// Clip rectangle for `DRM_IOCTL_MODE_DIRTYFB` (Linux `struct drm_clip_rect`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GfxClipRect {
+    pub x1: u16,
+    pub y1: u16,
+    pub x2: u16,
+    pub y2: u16,
+}
+crate::pod!(GfxClipRect { x1, y1, x2, y2 });
+
+/// Dirty framebuffer command (Linux `struct drm_mode_fb_dirty_cmd`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GfxModeFbDirtyCmd {
+    pub fb_id: u32,
+    pub flags: u32,
+    pub color: u32,
+    pub num_clips: u32,
+    pub clips_ptr: u64,
+}
+crate::pod!(GfxModeFbDirtyCmd {
+    fb_id,
+    flags,
+    color,
+    num_clips,
+    clips_ptr,
+});
+
+/// Maximum clip rectangles accepted by `DRM_IOCTL_MODE_DIRTYFB` (Linux `DRM_MODE_FB_DIRTY_MAX_CLIPS`).
+const MAX_DIRTYFB_CLIPS: usize = 256;
+
 /// Maximum connector IDs accepted in a single `DRM_IOCTL_MODE_SETCRTC`
 /// (bounds user-controlled allocation; Linux caps per-CRTC connectors too)
 const MAX_SETCRTC_CONNECTORS: usize = 64;
@@ -401,6 +436,8 @@ const _: () = {
     assert!(size_of::<GfxModeCreateDumb>() == 32);
     assert!(size_of::<GfxModeMapDumb>() == 16);
     assert!(size_of::<GfxModeDestroyDumb>() == 4);
+    assert!(size_of::<GfxClipRect>() == 8);
+    assert!(size_of::<GfxModeFbDirtyCmd>() == 24);
 };
 
 /// Dispatch a DRM ioctl to the appropriate handler.
@@ -418,6 +455,7 @@ pub fn dispatch_ioctl(driver: &dyn GfxDriver, cmd: u32, arg: u64) -> Result<i64,
         GFX_IOCTL_MODE_GETCONNECTOR => handle_getconnector(driver, UserPtr::new(arg)),
         GFX_IOCTL_MODE_ADDFB => handle_addfb(driver, UserPtr::new(arg)),
         GFX_IOCTL_MODE_RMFB => handle_rmfb(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_DIRTYFB => handle_dirtyfb(driver, UserPtr::new(arg)),
         GFX_IOCTL_MODE_CREATE_DUMB => handle_create_dumb(driver, UserPtr::new(arg)),
         GFX_IOCTL_MODE_MAP_DUMB => handle_map_dumb(driver, UserPtr::new(arg)),
         GFX_IOCTL_MODE_DESTROY_DUMB => handle_destroy_dumb(driver, UserPtr::new(arg)),
@@ -712,6 +750,45 @@ fn handle_destroy_dumb(
 ) -> Result<i64, GfxError> {
     let destroy = read_arg(ptr)?;
     driver.destroy_dumb(destroy.handle)?;
+    Ok(0)
+}
+
+/// Handle `DRM_IOCTL_MODE_DIRTYFB`
+fn handle_dirtyfb(
+    driver: &dyn GfxDriver,
+    ptr: UserPtr<GfxModeFbDirtyCmd>,
+) -> Result<i64, GfxError> {
+    let cmd = read_arg(ptr)?;
+    let num_clips = cmd.num_clips as usize;
+    if num_clips > MAX_DIRTYFB_CLIPS {
+        return Err(GfxError::InvalidArg);
+    }
+    if num_clips == 0 {
+        driver.dirty_fb(cmd.fb_id, &[])?;
+        return Ok(0);
+    }
+    if cmd.clips_ptr == 0 {
+        return Err(GfxError::InvalidArg);
+    }
+    let mut clips: alloc::vec::Vec<(u32, u32, u32, u32)> = alloc::vec::Vec::new();
+    clips
+        .try_reserve_exact(num_clips)
+        .map_err(|_| GfxError::NoMemory)?;
+    let base = UserPtr::<GfxClipRect>::new(cmd.clips_ptr);
+    for i in 0..num_clips {
+        let r = base
+            .offset(i)
+            .ok_or(GfxError::Fault)?
+            .read()
+            .map_err(|_| GfxError::Fault)?;
+        clips.push((
+            u32::from(r.x1),
+            u32::from(r.y1),
+            u32::from(r.x2),
+            u32::from(r.y2),
+        ));
+    }
+    driver.dirty_fb(cmd.fb_id, &clips)?;
     Ok(0)
 }
 

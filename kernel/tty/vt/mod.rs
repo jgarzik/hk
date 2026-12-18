@@ -493,6 +493,11 @@ impl CharDevice for VtCharDevice {
     }
 }
 
+/// Return the current default `Consw` backend (`conswitchp`).
+pub fn current_conswitchp() -> &'static dyn Consw {
+    CONSOLE_SEM.lock().conswitchp
+}
+
 /// Take over virtual consoles `first..=last` with renderer `sw` (Linux
 /// `do_take_over_console` / `do_bind_con_driver`).
 ///
