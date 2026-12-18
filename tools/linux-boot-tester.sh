@@ -52,7 +52,9 @@ case "$ARCH" in
         ;;
     aarch64)
         ARCH=aarch64; DEB_ARCH=arm64; QEMU_BIN=qemu-system-aarch64
-        QEMU_MACHINE=(-machine virt,gic-version=3 -cpu max)
+        # neoverse-n1 (ARMv8.2, PAN) matches run-qemu.sh and avoids QEMU TCG's
+        # software QARMA5 pointer-authentication overhead under -cpu max
+        QEMU_MACHINE=(-machine virt,gic-version=3 -cpu neoverse-n1)
         CONSOLE=ttyAMA0
         SERIAL2=()
         ;;
