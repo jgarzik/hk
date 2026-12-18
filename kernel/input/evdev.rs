@@ -165,6 +165,11 @@ impl ClientRing {
         if !self.masks.allows(ev.type_, ev.code) {
             return false;
         }
+        // Drop empty SYN_REPORT packets when every preceding event was masked out
+        // (Linux `evdev_pass_values`), avoiding spurious reader wakeups.
+        if ev.type_ == EV_SYN && ev.code == SYN_REPORT && self.packet_head == self.head {
+            return false;
+        }
         let mask = CLIENT_RING_CAP - 1;
         self.buf[self.head] = ev;
         self.head = (self.head + 1) & mask;
