@@ -93,6 +93,7 @@ MODULES=(
     "hk-mod-scsi-mod:hk_mod_scsi_mod:scsi_mod:drivers/scsi"
     "hk-mod-sd-mod:hk_mod_sd_mod:sd_mod:drivers/scsi"
     "hk-mod-sg:hk_mod_sg:sg:drivers/scsi"
+    "hk-mod-libata:hk_mod_libata:libata:drivers/ata"
     "hk-mod-usbcore:hk_mod_usbcore:usbcore:drivers/usb/core"
     "hk-mod-xhci-hcd:hk_mod_xhci_hcd:xhci_hcd:drivers/usb/host"
     "hk-mod-usb-storage:hk_mod_usb_storage:usb_storage:drivers/usb/storage"

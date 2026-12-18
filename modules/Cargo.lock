@@ -58,6 +58,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-libata"
+version = "0.3.0"
+dependencies = [
+ "hk-ata-abi",
+ "hk-mod",
+ "hk-scsi-abi",
+]
+
+[[package]]
 name = "hk-mod-pcspkr"
 version = "0.3.0"
 dependencies = [
