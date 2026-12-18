@@ -1,15 +1,12 @@
-//! Hardware: code that touches a chip or device directly (registers,
-//! port I/O, MMIO, device DMA). Generic layers above it (block, SCSI,
-//! the driver model, the DRM-style UAPI) live outside hw/; per-CPU
-//! architecture hardware lives in arch/.
+//! Hardware: early platform/bus/console support that touches chips directly
+//! (PCI, ACPI, MMIO, DMA, early serial/GOP framebuffer, RTC). Hardware device
+//! drivers live unconditionally in loadable `.ko` modules under `modules/`.
 
 pub mod acpi;
 pub mod dma;
 pub mod gfx;
 pub mod mmio;
-pub mod net;
 pub mod pci;
 pub mod rtc;
 #[cfg(target_arch = "x86_64")]
 pub mod serial;
-pub mod virtio;

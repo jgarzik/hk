@@ -646,7 +646,8 @@ pub unsafe extern "C" fn hk_blkmq_create(
                 idx += 1;
             }
             Err(e) => {
-                for rem in hw_slice[idx..].iter().chain(poll_slice.iter()) {
+                // `hw_slice[idx]` was moved into `ModMqOps` and already dropped by `try_box`.
+                for rem in hw_slice[idx + 1..].iter().chain(poll_slice.iter()) {
                     if let Some(f) = rem.drop_ctx {
                         // SAFETY: caller contract.
                         unsafe { f(rem.ctx) };
@@ -665,7 +666,8 @@ pub unsafe extern "C" fn hk_blkmq_create(
                 pidx += 1;
             }
             Err(e) => {
-                for rem in &poll_slice[pidx..] {
+                // `poll_slice[pidx]` was moved into `ModMqOps` and already dropped by `try_box`.
+                for rem in &poll_slice[pidx + 1..] {
                     if let Some(f) = rem.drop_ctx {
                         // SAFETY: caller contract.
                         unsafe { f(rem.ctx) };
@@ -781,14 +783,19 @@ fn mod_mq_disk_getgeo(disk: &Disk, geo: &mut HdGeometry) -> Result<(), KernelErr
     let Some(f) = st.cbs.getgeo else {
         return Err(KernelError::NotTty);
     };
-    let mut out = HkHdGeometry::default();
+    let mut out = HkHdGeometry {
+        heads: geo.heads,
+        sectors: geo.sectors,
+        cylinders: geo.cylinders,
+        start: geo.start,
+        ..HkHdGeometry::default()
+    };
     // SAFETY: `out` is valid; `disk.private` keeps `cbs.ctx` alive.
     let rc = unsafe { f(st.cbs.ctx, &raw mut out) };
     if rc == 0 {
         geo.heads = out.heads;
         geo.sectors = out.sectors;
         geo.cylinders = out.cylinders;
-        geo.start = out.start;
         Ok(())
     } else {
         Err(errno_to_err(rc))

@@ -1426,6 +1426,9 @@ fn mod_driver_probe(dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
     if st_ptr.is_null() {
         return Err(KernelError::NoDevice);
     }
+    // Pre-allocate the `ModBound` wrapper before invoking the module's probe so
+    // an OOM here never leaves a live probed device to roll back.
+    let slot = try_box(core::mem::MaybeUninit::<ModBound>::uninit())?;
     // SAFETY: `priv_ctx` holds a live `ModDriverState` (protected by `ProbeGuard`).
     let st = unsafe { &*st_ptr };
     let mut bound_ptr: *mut c_void = core::ptr::null_mut();
@@ -1440,27 +1443,15 @@ fn mod_driver_probe(dev: &Arc<Device>) -> Result<Box<dyn Bound>, KernelError> {
     if rc != 0 {
         return Err(errno_to_err(rc));
     }
-    let bound = ModBound {
-        ptr: bound_ptr,
-        remove_fn: st.ops.remove,
-        shutdown_fn: st.ops.shutdown,
-        drop_fn: st.ops.drop_bound,
-    };
-    match try_box(bound) {
-        Ok(b) => Ok(b),
-        Err(e) => {
-            // Roll back the driver's newly probed state cleanly on OOM.
-            if let Some(f) = st.ops.remove {
-                // SAFETY: `bound_ptr` was just returned by `probe`.
-                unsafe { f(bound_ptr) };
-            }
-            if let Some(f) = st.ops.drop_bound {
-                // SAFETY: `bound_ptr` is unreferenced.
-                unsafe { f(bound_ptr) };
-            }
-            Err(e)
-        }
-    }
+    Ok(Box::write(
+        slot,
+        ModBound {
+            ptr: bound_ptr,
+            remove_fn: st.ops.remove,
+            shutdown_fn: st.ops.shutdown,
+            drop_fn: st.ops.drop_bound,
+        },
+    ))
 }
 
 /// Register a dynamic `Driver` on `bus`.

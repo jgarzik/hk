@@ -42,6 +42,17 @@ impl HkPciId {
             class_mask: 0,
         }
     }
+
+    pub const fn vendor(vendor: u16) -> Self {
+        Self {
+            vendor: vendor as u32,
+            device: HK_PCI_ANY_ID,
+            subvendor: HK_PCI_ANY_ID,
+            subdevice: HK_PCI_ANY_ID,
+            class: 0,
+            class_mask: 0,
+        }
+    }
 }
 
 /// Registered dynamic PCI driver; unregisters and unbinds all devices on `Drop`.

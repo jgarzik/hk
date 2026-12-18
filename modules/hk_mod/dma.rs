@@ -325,6 +325,20 @@ impl IoMem {
     }
 
     #[inline]
+    pub fn try_read8(&self, off: usize) -> Option<u8> {
+        (off < self.len).then(|| self.read8(off))
+    }
+
+    #[inline]
+    pub fn try_read16(&self, off: usize) -> Option<u16> {
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        (addr.is_multiple_of(2)
+            && off.is_multiple_of(2)
+            && off.checked_add(2).is_some_and(|e| e <= self.len))
+        .then(|| self.read16(off))
+    }
+
+    #[inline]
     pub fn try_read32(&self, off: usize) -> Option<u32> {
         let addr = self.base.as_ptr().addr().wrapping_add(off);
         (addr.is_multiple_of(4)

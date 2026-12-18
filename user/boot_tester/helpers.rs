@@ -124,12 +124,13 @@ fn proc_modules_lines() -> usize {
 }
 
 /// Standard userspace modalias coldplug pass (no udevd in boot_tester PID 1):
-/// reads `/sys/bus/{pci,usb,scsi}/devices/*/modalias` and invokes
+/// reads `/sys/bus/{pci,virtio,usb,scsi}/devices/*/modalias` and invokes
 /// `/sbin/modprobe -q -- <modalias>` until no new modules load, then loads `sg`
 /// if a SCSI bus is present (matching Linux udev's `80-drivers.rules`).
 pub fn coldplug_modules() {
-    const BUS_DIRS: [&[u8]; 3] = [
+    const BUS_DIRS: [&[u8]; 4] = [
         b"/sys/bus/pci/devices",
+        b"/sys/bus/virtio/devices",
         b"/sys/bus/usb/devices",
         b"/sys/bus/scsi/devices",
     ];

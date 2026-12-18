@@ -370,10 +370,6 @@ pub(crate) fn kmain() -> ! {
     CurrentArch::platform_init();
     hw::pci::pci_scan();
     trace::register_system(&trace::compat::TRACE_SYSTEM);
-    hw::virtio::virtio_init();
-    hw::virtio::VIRTIO_PCI_DRIVER.register();
-    hw::net::virtio_net::VIRTIO_NET_DRIVER.register();
-    hw::virtio::blk::VIRTIO_BLK_DRIVER.register();
 
     // Late initcalls: shrinker registry, kswapd0 daemon, and fault-injection
     // knobs (Linux failslab_debugfs_init, fail_page_alloc_debugfs)

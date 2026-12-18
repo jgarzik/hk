@@ -1,0 +1,656 @@
+//! Shared `#[repr(C)]` inter-module ABI and split-ring (`vring`) library for
+//! loadable virtio modules (`virtio.ko`, `virtio_pci.ko`, `virtio_blk.ko`,
+//! `virtio_net.ko`).
+//!
+//! All `hk_virtio_*` symbols are exported by `virtio.ko` via `__ksymtab` and
+//! type-checked across module boundaries by `tools/genmodcrc.py`.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+pub mod ring;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ffi::c_void;
+use core::ops::{Deref, DerefMut};
+use core::ptr::NonNull;
+
+use hk_mod::dma::{IoMem, wmb};
+use hk_mod::drv_abi::HkDevice;
+use hk_mod::err::{ENODEV, ENOMEM, ModResult};
+use hk_mod::try_box;
+
+pub use ring::{Desc, Layout, Sg, VqError, Vring, VringCb, set_chain};
+
+/// Matches any vendor (`VIRTIO_DEV_ANY_ID`).
+pub const VIRTIO_DEV_ANY_ID: u32 = !0;
+
+/// Device status bits (virtio 1.2 section 2.1).
+pub mod status {
+    pub const ACKNOWLEDGE: u8 = 1;
+    pub const DRIVER: u8 = 2;
+    pub const DRIVER_OK: u8 = 4;
+    pub const FEATURES_OK: u8 = 8;
+    pub const NEEDS_RESET: u8 = 0x40;
+    pub const FAILED: u8 = 0x80;
+}
+
+/// Device-independent feature bits (virtio 1.2 section 6).
+pub mod feature {
+    pub const RING_INDIRECT_DESC: u32 = 28;
+    pub const RING_EVENT_IDX: u32 = 29;
+    pub const VERSION_1: u32 = 32;
+    pub const ACCESS_PLATFORM: u32 = 33;
+}
+
+/// Virtio device IDs (virtio 1.2 section 5).
+pub mod id {
+    pub const NET: u32 = 1;
+    pub const BLOCK: u32 = 2;
+}
+
+/// Transport feature bits a driver always accepts when offered.
+pub const fn transport_features() -> u64 {
+    (1 << feature::VERSION_1)
+        | (1 << feature::ACCESS_PLATFORM)
+        | (1 << feature::RING_INDIRECT_DESC)
+        | (1 << feature::RING_EVENT_IDX)
+}
+
+/// Negotiate features supported by both device and driver; requires VERSION_1.
+pub fn negotiate(device: u64, driver: u64) -> ModResult<u64> {
+    let f = device & (driver | transport_features());
+    if f & (1 << feature::VERSION_1) == 0 {
+        return Err(ENODEV);
+    }
+    Ok(f)
+}
+
+// ============================================================================
+// C-ABI types shared between virtio.ko, transports, and device drivers
+// ============================================================================
+
+/// Opaque virtio device handle owned/managed by `virtio.ko`.
+#[repr(C)]
+pub struct HkVirtioDev {
+    _opaque: [u8; 0],
+}
+
+/// Opaque virtio driver registration returned by `hk_virtio_register_driver`.
+#[repr(C)]
+pub struct HkVirtioDrv {
+    _opaque: [u8; 0],
+}
+
+/// One virtio device ID table entry (`struct virtio_device_id`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HkVirtioId {
+    pub device: u32,
+    pub vendor: u32,
+}
+
+/// Descriptor for a single virtqueue's coherent DMA memory (returned to transport
+/// on `del_vqs` to free after device reset).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HkVqMem {
+    pub cpu_addr: *mut u8,
+    pub dma_addr: u64,
+    pub size: usize,
+    pub owner: usize,
+}
+
+/// Setup result for one split virtqueue returned by transport `setup_vq`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HkVirtqueueInfo {
+    pub mem: HkVqMem,
+    pub notify_mmio: *mut u8,
+    pub num: u16,
+    pub index: u16,
+    pub indirect: bool,
+    pub event_idx: bool,
+    pub disable_cb: bool,
+    pub _pad: u8,
+}
+
+/// Driver IRQ callbacks registered with a virtio transport (`VirtioIrq`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkVirtioIrqOps {
+    pub ctx: *mut c_void,
+    pub vq_interrupt: unsafe extern "C" fn(ctx: *mut c_void, has_vq: bool, vq: u16),
+    pub config_changed: unsafe extern "C" fn(ctx: *mut c_void),
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+/// Transport operations implemented by `virtio_pci.ko` (or future transports)
+/// and handed to `virtio.ko` on `hk_virtio_register_device`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkVirtioTransportOps {
+    pub ctx: *mut c_void,
+    pub status: unsafe extern "C" fn(ctx: *mut c_void) -> u8,
+    pub set_status: unsafe extern "C" fn(ctx: *mut c_void, status: u8),
+    pub reset: unsafe extern "C" fn(ctx: *mut c_void) -> i32,
+    pub device_features: unsafe extern "C" fn(ctx: *mut c_void) -> u64,
+    pub finalize_features: unsafe extern "C" fn(ctx: *mut c_void, features: u64) -> i32,
+    pub num_queues: unsafe extern "C" fn(ctx: *mut c_void) -> u16,
+    pub config_generation: unsafe extern "C" fn(ctx: *mut c_void) -> u8,
+    pub cfg_read: unsafe extern "C" fn(ctx: *mut c_void, off: u32, buf: *mut u8, len: usize),
+    pub alloc_vectors: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        cpus: *const u32,
+        nr_cpus: usize,
+        msix_out: *mut bool,
+    ) -> i32,
+    pub msix_enabled: unsafe extern "C" fn(ctx: *mut c_void) -> bool,
+    pub setup_vq: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        index: u16,
+        cb: bool,
+        features: u64,
+        out: *mut HkVirtqueueInfo,
+    ) -> i32,
+    pub del_vqs: unsafe extern "C" fn(ctx: *mut c_void, mems: *const HkVqMem, count: usize) -> i32,
+    pub request_irq: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        ops: *const HkVirtioIrqOps,
+        irq_out: *mut u32,
+    ) -> i32,
+    pub free_irq: unsafe extern "C" fn(ctx: *mut c_void),
+    pub irqs: unsafe extern "C" fn(ctx: *mut c_void) -> u64,
+    pub bus_id: unsafe extern "C" fn(ctx: *mut c_void, buf: *mut u8, cap: usize) -> usize,
+    pub dma_mask: unsafe extern "C" fn(ctx: *mut c_void) -> u64,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+/// Driver operations registered with `virtio.ko` by `virtio_blk.ko` / `virtio_net.ko`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkVirtioDriverOps {
+    pub ctx: *mut c_void,
+    pub features: u64,
+    pub probe: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        dev: *const HkDevice,
+        vdev: *const HkVirtioDev,
+        bound_out: *mut *mut c_void,
+    ) -> i32,
+    pub remove: Option<unsafe extern "C" fn(bound: *mut c_void)>,
+    pub shutdown: Option<unsafe extern "C" fn(bound: *mut c_void)>,
+    pub drop_bound: Option<unsafe extern "C" fn(bound: *mut c_void)>,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    pub fn hk_virtio_register_device(
+        parent: *const HkDevice,
+        device_id: u32,
+        vendor_id: u32,
+        ops: *const HkVirtioTransportOps,
+        err_out: *mut i32,
+    ) -> *mut HkVirtioDev;
+    pub fn hk_virtio_unregister_device(vdev: *mut HkVirtioDev);
+    pub fn hk_virtio_register_driver(
+        name: *const u8,
+        name_len: usize,
+        mod_name: *const u8,
+        mod_name_len: usize,
+        ids: *const HkVirtioId,
+        id_count: usize,
+        ops: *const HkVirtioDriverOps,
+        err_out: *mut i32,
+    ) -> *mut HkVirtioDrv;
+    pub fn hk_virtio_unregister_driver(drv: *mut HkVirtioDrv);
+
+    pub fn hk_virtio_dev_get(vdev: *const HkVirtioDev) -> *mut HkVirtioDev;
+    pub fn hk_virtio_dev_put(vdev: *mut HkVirtioDev);
+    pub fn hk_virtio_dev_id(vdev: *const HkVirtioDev) -> u32;
+    pub fn hk_virtio_dev_vendor(vdev: *const HkVirtioDev) -> u32;
+    pub fn hk_virtio_dev_bus_id(vdev: *const HkVirtioDev, buf: *mut u8, cap: usize) -> usize;
+    pub fn hk_virtio_dev_dma_mask(vdev: *const HkVirtioDev) -> u64;
+    pub fn hk_virtio_dev_features(vdev: *const HkVirtioDev) -> u64;
+    pub fn hk_virtio_dev_status(vdev: *const HkVirtioDev) -> u8;
+    pub fn hk_virtio_dev_reset(vdev: *const HkVirtioDev) -> i32;
+    pub fn hk_virtio_dev_ready(vdev: *const HkVirtioDev);
+    pub fn hk_virtio_dev_num_queues(vdev: *const HkVirtioDev) -> u16;
+    pub fn hk_virtio_dev_config_generation(vdev: *const HkVirtioDev) -> u8;
+    pub fn hk_virtio_dev_cfg_read(vdev: *const HkVirtioDev, off: u32, buf: *mut u8, len: usize);
+    pub fn hk_virtio_dev_alloc_vectors(
+        vdev: *const HkVirtioDev,
+        cpus: *const u32,
+        nr_cpus: usize,
+        msix_out: *mut bool,
+    ) -> i32;
+    pub fn hk_virtio_dev_msix(vdev: *const HkVirtioDev) -> bool;
+    pub fn hk_virtio_dev_setup_vq(
+        vdev: *const HkVirtioDev,
+        index: u16,
+        cb: bool,
+        out: *mut HkVirtqueueInfo,
+    ) -> i32;
+    pub fn hk_virtio_dev_del_vqs(
+        vdev: *const HkVirtioDev,
+        mems: *const HkVqMem,
+        count: usize,
+    ) -> i32;
+    pub fn hk_virtio_dev_request_irq(
+        vdev: *const HkVirtioDev,
+        ops: *const HkVirtioIrqOps,
+        irq_out: *mut u32,
+    ) -> i32;
+    pub fn hk_virtio_dev_free_irq(vdev: *const HkVirtioDev);
+    pub fn hk_virtio_dev_irqs(vdev: *const HkVirtioDev) -> u64;
+}
+
+// ============================================================================
+// Safe Rust client wrappers for virtio device drivers (virtio_blk, virtio_net)
+// ============================================================================
+
+/// A split virtqueue in coherent DMA memory with direct MMIO doorbell.
+///
+/// Freed only via [`VirtioDevRef::del_vqs`] after resetting the device.
+pub struct Virtqueue {
+    ring: Vring,
+    mem: HkVqMem,
+    index: u16,
+    notify: IoMem,
+    indirect: bool,
+}
+
+// SAFETY: ring DMA memory is accessed under the driver's queue lock; doorbell is MMIO.
+unsafe impl Send for Virtqueue {}
+// SAFETY: same as Send.
+unsafe impl Sync for Virtqueue {}
+
+impl Virtqueue {
+    /// Construct a `Virtqueue` from transport `setup_vq` output.
+    ///
+    /// # Safety
+    /// `info.mem.cpu_addr` must point to zeroed coherent DMA memory sized for `info.num`,
+    /// and `info.notify_mmio` must be a valid 2-byte aligned MMIO doorbell address.
+    pub unsafe fn from_info(info: HkVirtqueueInfo) -> Option<Self> {
+        let notify_ptr = NonNull::new(info.notify_mmio)?;
+        // SAFETY: caller contract.
+        let notify = unsafe { IoMem::new(notify_ptr, 2) };
+        // SAFETY: caller contract.
+        let mut ring = unsafe { Vring::new(info.mem.cpu_addr, info.num) };
+        if info.event_idx {
+            ring.set_event_idx();
+        }
+        if info.disable_cb {
+            ring.disable_cb();
+        }
+        Some(Self {
+            ring,
+            mem: info.mem,
+            index: info.index,
+            notify,
+            indirect: info.indirect,
+        })
+    }
+
+    pub fn indirect(&self) -> bool {
+        self.indirect
+    }
+
+    pub fn mem(&self) -> HkVqMem {
+        self.mem
+    }
+
+    /// Notify the device of new buffers if needed (`virtqueue_kick`).
+    pub fn kick(&mut self) {
+        if self.ring.needs_notify() {
+            wmb();
+            self.notify.write16(0, self.index.to_le());
+        }
+    }
+}
+
+impl Deref for Virtqueue {
+    type Target = Vring;
+    fn deref(&self) -> &Vring {
+        &self.ring
+    }
+}
+
+impl DerefMut for Virtqueue {
+    fn deref_mut(&mut self) -> &mut Vring {
+        &mut self.ring
+    }
+}
+
+/// Safe trait for virtio driver interrupt callbacks (IRQ context: lock-free only).
+pub trait VirtioIrq: Send + Sync + 'static {
+    fn vq_interrupt(&self, vq: Option<u16>);
+    fn config_changed(&self);
+}
+
+#[cfg(not(test))]
+/// Owned reference to a `virtio.ko` device (`Arc<VirtioDevCore>`).
+pub struct VirtioDevRef {
+    raw: *mut HkVirtioDev,
+}
+
+#[cfg(not(test))]
+// SAFETY: `HkVirtioDev` wraps an `Arc<VirtioDevCore>` synchronized inside `virtio.ko`.
+unsafe impl Send for VirtioDevRef {}
+#[cfg(not(test))]
+// SAFETY: same as Send.
+unsafe impl Sync for VirtioDevRef {}
+
+#[cfg(not(test))]
+impl Clone for VirtioDevRef {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.raw` is a live `HkVirtioDev`.
+        let raw = unsafe { hk_virtio_dev_get(self.raw) };
+        Self { raw }
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for VirtioDevRef {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` holds a refcount from `hk_virtio_dev_get`.
+            unsafe { hk_virtio_dev_put(self.raw) };
+        }
+    }
+}
+
+#[cfg(not(test))]
+impl VirtioDevRef {
+    /// Clone a strong reference from a borrowed `*const HkVirtioDev` (e.g. in `probe`).
+    ///
+    /// # Safety
+    /// `raw` must point to a live `HkVirtioDev`.
+    pub unsafe fn from_borrowed_raw(raw: *const HkVirtioDev) -> Option<Self> {
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: caller contract.
+        let owned = unsafe { hk_virtio_dev_get(raw) };
+        (!owned.is_null()).then_some(Self { raw: owned })
+    }
+
+    pub fn id(&self) -> u32 {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_virtio_dev_id(self.raw) }
+    }
+
+    pub fn vendor(&self) -> u32 {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_virtio_dev_vendor(self.raw) }
+    }
+
+    pub fn bus_id(&self) -> String {
+        let mut buf = [0u8; 32];
+        // SAFETY: `self.raw` is live; `buf` is writable.
+        let len = unsafe { hk_virtio_dev_bus_id(self.raw, buf.as_mut_ptr(), buf.len()) };
+        let n = len.min(buf.len());
+        String::from(core::str::from_utf8(&buf[..n]).unwrap_or(""))
+    }
+
+    pub fn dma_mask(&self) -> u64 {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_virtio_dev_dma_mask(self.raw) }
+    }
+
+    pub fn features(&self) -> u64 {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_virtio_dev_features(self.raw) }
+    }
+
+    pub fn has_feature(&self, bit: u32) -> bool {
+        self.features() & (1 << bit) != 0
+    }
+
+    pub fn status(&self) -> u8 {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_virtio_dev_status(self.raw) }
+    }
+
+    pub fn reset(&self) -> ModResult<()> {
+        // SAFETY: `self.raw` is live.
+        hk_mod::err::check(unsafe { hk_virtio_dev_reset(self.raw) })
+    }
+
+    pub fn ready(&self) {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_virtio_dev_ready(self.raw) };
+    }
+
+    pub fn num_queues(&self) -> u16 {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_virtio_dev_num_queues(self.raw) }
+    }
+
+    pub fn read_config<T>(&self, f: impl Fn(&Self) -> T) -> T {
+        loop {
+            // SAFETY: `self.raw` is live.
+            let g = unsafe { hk_virtio_dev_config_generation(self.raw) };
+            let v = f(self);
+            // SAFETY: `self.raw` is live.
+            if unsafe { hk_virtio_dev_config_generation(self.raw) } == g {
+                return v;
+            }
+        }
+    }
+
+    pub fn cfg8(&self, off: u32) -> u8 {
+        let mut b = [0u8; 1];
+        // SAFETY: `self.raw` is live; `b` is writable.
+        unsafe { hk_virtio_dev_cfg_read(self.raw, off, b.as_mut_ptr(), 1) };
+        b[0]
+    }
+
+    pub fn cfg16(&self, off: u32) -> u16 {
+        let mut b = [0u8; 2];
+        // SAFETY: `self.raw` is live; `b` is writable.
+        unsafe { hk_virtio_dev_cfg_read(self.raw, off, b.as_mut_ptr(), 2) };
+        u16::from_le_bytes(b)
+    }
+
+    pub fn cfg32(&self, off: u32) -> u32 {
+        let mut b = [0u8; 4];
+        // SAFETY: `self.raw` is live; `b` is writable.
+        unsafe { hk_virtio_dev_cfg_read(self.raw, off, b.as_mut_ptr(), 4) };
+        u32::from_le_bytes(b)
+    }
+
+    pub fn cfg64(&self, off: u32) -> u64 {
+        u64::from(self.cfg32(off)) | (u64::from(self.cfg32(off.saturating_add(4))) << 32)
+    }
+
+    pub fn alloc_vectors(&self, cpus: &[u32]) -> ModResult<bool> {
+        let mut msix = false;
+        // SAFETY: `self.raw` is live; `cpus` is readable; `msix` is writable.
+        let rc = unsafe {
+            hk_virtio_dev_alloc_vectors(self.raw, cpus.as_ptr(), cpus.len(), &raw mut msix)
+        };
+        hk_mod::err::check(rc)?;
+        Ok(msix)
+    }
+
+    pub fn msix(&self) -> bool {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_virtio_dev_msix(self.raw) }
+    }
+
+    pub fn setup_vq(&self, index: u16) -> ModResult<Virtqueue> {
+        self.setup_vq_cb(index, true)
+    }
+
+    pub fn setup_poll_vq(&self, index: u16) -> ModResult<Virtqueue> {
+        self.setup_vq_cb(index, false)
+    }
+
+    fn setup_vq_cb(&self, index: u16, cb: bool) -> ModResult<Virtqueue> {
+        let mut info = HkVirtqueueInfo {
+            mem: HkVqMem {
+                cpu_addr: core::ptr::null_mut(),
+                dma_addr: 0,
+                size: 0,
+                owner: 0,
+            },
+            notify_mmio: core::ptr::null_mut(),
+            num: 0,
+            index: 0,
+            indirect: false,
+            event_idx: false,
+            disable_cb: false,
+            _pad: 0,
+        };
+        // SAFETY: `self.raw` is live; `info` is writable.
+        let rc = unsafe { hk_virtio_dev_setup_vq(self.raw, index, cb, &raw mut info) };
+        hk_mod::err::check(rc)?;
+        // SAFETY: transport initialized `info` on success.
+        unsafe { Virtqueue::from_info(info) }.ok_or(ENODEV)
+    }
+
+    pub fn del_vqs(&self, vqs: impl IntoIterator<Item = Virtqueue>) -> ModResult<()> {
+        let mut mems = Vec::new();
+        for vq in vqs {
+            if mems.try_reserve(1).is_ok() {
+                mems.push(vq.mem());
+            }
+        }
+        // SAFETY: `self.raw` is live; `mems` lists rings to free after reset.
+        let rc = unsafe { hk_virtio_dev_del_vqs(self.raw, mems.as_ptr(), mems.len()) };
+        hk_mod::err::check(rc)
+    }
+
+    pub fn request_irq<T: VirtioIrq>(&self, cb: T) -> ModResult<u32> {
+        /// # Safety
+        /// Invoked in IRQ context with `ctx` from `Box::into_raw(T)`.
+        unsafe extern "C" fn on_vq<T: VirtioIrq>(ctx: *mut c_void, has_vq: bool, vq: u16) {
+            // SAFETY: `ctx` points to live `T`.
+            unsafe { &*ctx.cast::<T>() }.vq_interrupt(has_vq.then_some(vq));
+        }
+        /// # Safety
+        /// Invoked in IRQ context with `ctx` from `Box::into_raw(T)`.
+        unsafe extern "C" fn on_cfg<T: VirtioIrq>(ctx: *mut c_void) {
+            // SAFETY: `ctx` points to live `T`.
+            unsafe { &*ctx.cast::<T>() }.config_changed();
+        }
+        /// # Safety
+        /// Invoked once on `free_irq` or `request_irq` failure.
+        unsafe extern "C" fn drop_cb<T: VirtioIrq>(ctx: *mut c_void) {
+            if !ctx.is_null() {
+                // SAFETY: `ctx` came from `Box::into_raw` below.
+                unsafe { drop(Box::from_raw(ctx.cast::<T>())) };
+            }
+        }
+        let boxed = try_box(cb)?;
+        let ops = HkVirtioIrqOps {
+            ctx: Box::into_raw(boxed).cast::<c_void>(),
+            vq_interrupt: on_vq::<T>,
+            config_changed: on_cfg::<T>,
+            drop_ctx: Some(drop_cb::<T>),
+        };
+        let mut irq = 0u32;
+        // SAFETY: `self.raw` is live; `ops` callbacks match `T` (dropped on error by transport).
+        let rc = unsafe { hk_virtio_dev_request_irq(self.raw, &raw const ops, &raw mut irq) };
+        hk_mod::err::check(rc)?;
+        Ok(irq)
+    }
+
+    pub fn free_irq(&self) {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_virtio_dev_free_irq(self.raw) };
+    }
+
+    pub fn irqs(&self) -> u64 {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_virtio_dev_irqs(self.raw) }
+    }
+}
+
+#[cfg(not(test))]
+/// Registered virtio driver handle; unregisters on `Drop`.
+pub struct VirtioDriverReg {
+    raw: *mut HkVirtioDrv,
+}
+
+#[cfg(not(test))]
+// SAFETY: `HkVirtioDrv` points to a kernel-registered virtio `Driver`.
+unsafe impl Send for VirtioDriverReg {}
+#[cfg(not(test))]
+// SAFETY: same as Send.
+unsafe impl Sync for VirtioDriverReg {}
+
+#[cfg(not(test))]
+impl VirtioDriverReg {
+    /// Register a virtio driver on `virtio.ko`'s `"virtio"` bus.
+    ///
+    /// # Safety
+    /// All callbacks in `ops` must be sound while the driver is registered.
+    pub unsafe fn register_raw(
+        name: &str,
+        mod_name: &str,
+        ids: &[HkVirtioId],
+        ops: HkVirtioDriverOps,
+    ) -> ModResult<Self> {
+        let mut err = ENOMEM;
+        // SAFETY: caller contract.
+        let raw = unsafe {
+            hk_virtio_register_driver(
+                name.as_ptr(),
+                name.len(),
+                mod_name.as_ptr(),
+                mod_name.len(),
+                ids.as_ptr(),
+                ids.len(),
+                &raw const ops,
+                &raw mut err,
+            )
+        };
+        if raw.is_null() {
+            return Err(err);
+        }
+        Ok(Self { raw })
+    }
+}
+
+#[cfg(not(test))]
+impl Drop for VirtioDriverReg {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` came from `hk_virtio_register_driver`.
+            unsafe { hk_virtio_unregister_driver(self.raw) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn negotiation_requires_version_1() {
+        let v1 = 1u64 << feature::VERSION_1;
+        let ap = 1u64 << feature::ACCESS_PLATFORM;
+        let mac = 1u64 << 5;
+        assert!(negotiate(mac, mac).is_err());
+        assert_eq!(negotiate(v1 | mac | (1 << 15), mac).unwrap(), v1 | mac);
+        assert_eq!(negotiate(v1 | ap, 0).unwrap(), v1 | ap);
+        assert_eq!(negotiate(v1, mac).unwrap(), v1);
+    }
+
+    #[test]
+    fn virtio_abi_layouts() {
+        assert_eq!(size_of::<HkVirtioId>(), 8);
+        assert_eq!(size_of::<HkVqMem>(), 32);
+        assert_eq!(size_of::<HkVirtqueueInfo>(), 48);
+        assert_eq!(offset_of!(HkVirtqueueInfo, num), 40);
+        assert_eq!(size_of::<HkVirtioIrqOps>(), 32);
+        assert_eq!(size_of::<HkVirtioDriverOps>(), 56);
+    }
+}

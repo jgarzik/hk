@@ -91,6 +91,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-virtio"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-virtio-abi",
+]
+
+[[package]]
+name = "hk-mod-virtio-blk"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-virtio-abi",
+]
+
+[[package]]
+name = "hk-mod-virtio-net"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-virtio-abi",
+]
+
+[[package]]
+name = "hk-mod-virtio-pci"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-virtio-abi",
+]
+
+[[package]]
 name = "hk-mod-xhci-hcd"
 version = "0.3.0"
 dependencies = [
@@ -121,6 +153,13 @@ dependencies = [
 
 [[package]]
 name = "hk-usb-abi"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-virtio-abi"
 version = "0.3.0"
 dependencies = [
  "hk-mod",
