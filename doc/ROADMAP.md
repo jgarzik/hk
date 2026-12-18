@@ -23,7 +23,7 @@ are gated on both architectures against the reference Linux kernel.
 
 | # | Phase | Why here |
 |---|-------|----------|
-| 7 | V — virtual terminals (P7–P9) | hardware keyboard `.ko` drivers, fonts/maps, `virtio-gpu` 2D |
+| 7 | V — virtual terminals (P9) | `virtio-gpu` 2D |
 | 8 | M4 — DMA and MMIO | typed DMA for the real-hardware drivers |
 | 9 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
 | 10 | M3 — rest of the bus/DT cleanup | after the drivers settle |
@@ -39,12 +39,8 @@ active driver architecture targets unconditional `.ko` modules in a
 separate driver subtree (`modules/`, `DESIGN.md`); `M4` and `D`'s firmware
 loading remain as general prerequisites.
 
-## 7. V — virtual terminals (remaining: P7–P9)
+## 7. V — virtual terminals (remaining: P9)
 
-- **P7 keyboard hardware (`.ko` modules)**: xHCI interrupt endpoints, USB HID
-  boot keyboard (`usbhid`), `i8042`/`atkbd`, and `virtio_input`.
-- **P8 fonts and maps**: `KDFONTOP`, unimap and screen-map ioctls, colormap
-  (`GIO_CMAP`/`PIO_CMAP`), and `KIOCSOUND`/`KDMKTONE`.
 - **P9 `virtio-gpu` 2D** (checked in `make check-gfx`).
 
 ## 8. M4 — DMA and MMIO
@@ -74,7 +70,7 @@ and SAT on the SCSI midlayer; UEFI boot; RTL8168g.
 Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
 
 - Extend the `#[repr(C)]` driver ABI for future driver classes (graphics/DRM,
-  input/evdev, AHCI/libata, NVMe, firmware loading).
+  AHCI/libata, NVMe, firmware loading).
 - Move `SimpleDRM` / `virtio-gpu` and future real-hardware drivers into
   `modules/` as they are implemented, leaving only arch support, core
   subsystems, generic class cores, early consoles, and essential virtual

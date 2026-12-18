@@ -57,6 +57,10 @@ def parse_ppm(path: Path) -> tuple[int, int, int, int]:
 
 
 def send_monitor_cmd(sock_path: Path, cmd: str) -> None:
+    send_monitor_cmds(sock_path, [cmd], delay_s=0.3)
+
+
+def send_monitor_cmds(sock_path: Path, cmds: list[str], delay_s: float = 0.15) -> None:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(5.0)
         s.connect(str(sock_path))
@@ -64,12 +68,195 @@ def send_monitor_cmd(sock_path: Path, cmd: str) -> None:
             s.recv(4096)
         except TimeoutError:
             pass
-        s.sendall((cmd + "\n").encode("ascii"))
-        time.sleep(0.3)
-        try:
-            s.recv(4096)
-        except TimeoutError:
-            pass
+        for cmd in cmds:
+            s.sendall((cmd + "\n").encode("ascii"))
+            time.sleep(delay_s)
+            try:
+                s.recv(4096)
+            except TimeoutError:
+                pass
+
+
+def build_cpio_newc_file(name: str, data: bytes, mode: int = 0o100755) -> bytes:
+    """Build a minimal SVR4 newc cpio archive containing one regular file."""
+    def entry(fname: bytes, payload: bytes, fmode: int) -> bytes:
+        namesize = len(fname) + 1
+        hdr = (
+            f"070701"
+            f"{0:08x}{fmode:08x}{0:08x}{0:08x}"
+            f"{1:08x}{0:08x}{len(payload):08x}"
+            f"{0:08x}{0:08x}{0:08x}{0:08x}"
+            f"{namesize:08x}{0:08x}"
+        ).encode("ascii")
+        out = hdr + fname + b"\x00"
+        out += b"\x00" * ((4 - (len(out) % 4)) % 4)
+        out += payload
+        out += b"\x00" * ((4 - (len(out) % 4)) % 4)
+        return out
+
+    return entry(name.encode("ascii"), data, mode) + entry(b"TRAILER!!!", b"", 0)
+
+
+def build_sendkey_iso(dest_iso: Path, mod_cmds: str) -> None:
+    """Build an ISO with a tiny rdinit script that loads keyboard module(s),
+    signals SENDKEY_READY on ttyS0, reads one line from /dev/tty1, and echoes
+    SENDKEY_GOT:<line> back to ttyS0."""
+    iso_tree = ROOT / "target" / "iso"
+    if not (iso_tree / "boot" / "kernel").exists():
+        raise RuntimeError("target/iso not populated; run 'make iso MACHINE=qemu-gfx' first")
+    script = (
+        "#!/bin/sh\n"
+        "/bin/mkdir -p /dev /proc /sys\n"
+        "/sbin/mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n"
+        "/sbin/mount -t proc proc /proc 2>/dev/null || true\n"
+        "/sbin/mount -t sysfs sysfs /sys 2>/dev/null || true\n"
+        f"{mod_cmds}\n"
+        "i=0\n"
+        "while [ ! -e /dev/input/event0 ] && [ $i -lt 50 ]; do\n"
+        "    /bin/sleep 1\n"
+        "    i=$((i + 1))\n"
+        "done\n"
+        "if [ ! -e /dev/input/event0 ]; then\n"
+        "    /bin/echo 'SENDKEY_FAIL:no_input_event0' > /dev/ttyS0\n"
+        "    /bin/sleep 5\n"
+        "    exit 1\n"
+        "fi\n"
+        "devname=$(/bin/cat /sys/class/input/input0/name 2>/dev/null || /bin/echo unknown)\n"
+        "/bin/echo \"SENDKEY_DEV:$devname\" > /dev/ttyS0\n"
+        "/bin/echo 'SENDKEY_READY' > /dev/ttyS0\n"
+        "IFS= read -r line < /dev/tty1\n"
+        "/bin/echo \"SENDKEY_GOT:$line\" > /dev/ttyS0\n"
+        "/bin/sleep 10\n"
+    ).encode("ascii")
+    extra_cpio = build_cpio_newc_file("sendkey-init", script, 0o100755)
+    with tempfile.TemporaryDirectory(prefix="hk-sendkey-iso-") as tmpdir:
+        stage = Path(tmpdir) / "iso"
+        shutil.copytree(iso_tree, stage)
+        initramfs = stage / "boot" / "initramfs.cpio"
+        with initramfs.open("ab") as f:
+            f.write(extra_cpio)
+        grub_cfg = stage / "boot" / "grub" / "grub.cfg"
+        grub_cfg.write_text(
+            "set timeout=0\n"
+            "set default=0\n"
+            "insmod multiboot2\n"
+            'menuentry "hk sendkey" {\n'
+            "    terminal_output console\n"
+            "    multiboot2 /boot/kernel console=ttyS0 console=tty0 root=/dev/ram0 rdinit=/sendkey-init\n"
+            "    module2 /boot/initramfs.cpio initramfs\n"
+            "    set gfxpayload=text\n"
+            "    boot\n"
+            "}\n"
+        )
+        subprocess.run(
+            ["grub-mkrescue", "-o", str(dest_iso), str(stage)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def run_sendkey_case(
+    name: str,
+    mod_cmds: str,
+    extra_qemu_args: list[str],
+    keys: list[str],
+    expect_text: str,
+    timeout_s: float = 45.0,
+) -> None:
+    """Boot a minimal ISO, inject hardware keystrokes via QEMU monitor sendkey,
+    and verify the decoded text arrives on /dev/tty1."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    serial_log = LOG_DIR / f"gfx_sendkey_{name}.serial.log"
+    iso_path = LOG_DIR / f"sendkey-{name}.iso"
+    if serial_log.exists():
+        serial_log.unlink()
+    build_sendkey_iso(iso_path, mod_cmds)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"hk-sendkey-{name}-") as tmpdir:
+            mon_sock = Path(tmpdir) / "monitor.sock"
+            accel = ["-enable-kvm", "-cpu", "host"] if (
+                os.path.exists("/dev/kvm")
+                and os.access("/dev/kvm", os.R_OK | os.W_OK)
+                and not os.environ.get("NO_KVM")
+            ) else ["-cpu", "max"]
+            cmd = [
+                "qemu-system-x86_64",
+                "-m", "512M",
+                "-smp", "2",
+                *accel,
+                "-cdrom", str(iso_path),
+                "-boot", "d",
+                "-vga", "std",
+                "-display", "none",
+                "-serial", f"file:{serial_log}",
+                "-monitor", f"unix:{mon_sock},server,nowait",
+                "-no-reboot",
+                *extra_qemu_args,
+            ]
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            try:
+                deadline = time.monotonic() + timeout_s
+                ready = False
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    if serial_log.exists():
+                        text = serial_log.read_text(errors="replace")
+                        if "KERNEL PANIC" in text or "SENDKEY_FAIL:" in text:
+                            raise RuntimeError(f"sendkey[{name}]: guest failed:\n{text}")
+                        if "SENDKEY_READY" in text:
+                            ready = True
+                            break
+                    time.sleep(0.1)
+                if not ready:
+                    text = serial_log.read_text(errors="replace") if serial_log.exists() else ""
+                    raise RuntimeError(f"sendkey[{name}]: timed out waiting for SENDKEY_READY:\n{text}")
+
+                # Allow shell `read < /dev/tty1` to open tty1 before injecting keys.
+                time.sleep(0.3)
+                send_monitor_cmds(mon_sock, [f"sendkey {k}" for k in keys], delay_s=0.18)
+
+                want = f"SENDKEY_GOT:{expect_text}"
+                got = False
+                got_deadline = time.monotonic() + 15.0
+                while time.monotonic() < got_deadline:
+                    if proc.poll() is not None:
+                        break
+                    if serial_log.exists():
+                        text = serial_log.read_text(errors="replace")
+                        if "KERNEL PANIC" in text:
+                            raise RuntimeError(f"sendkey[{name}]: kernel panic:\n{text}")
+                        if want in text:
+                            got = True
+                            break
+                    time.sleep(0.1)
+                if not got:
+                    text = serial_log.read_text(errors="replace") if serial_log.exists() else ""
+                    raise RuntimeError(f"sendkey[{name}]: expected {want!r} in serial log:\n{text}")
+                dev_line = ""
+                for ln in serial_log.read_text(errors="replace").splitlines():
+                    if ln.startswith("SENDKEY_DEV:"):
+                        dev_line = ln.split(":", 1)[1].strip()
+                print(f"check-gfx [sendkey-{name}]: {dev_line!r} decoded {expect_text!r}")
+            finally:
+                try:
+                    if proc.poll() is None and mon_sock.exists():
+                        send_monitor_cmd(mon_sock, "quit")
+                except OSError:
+                    pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+    finally:
+        if iso_path.exists():
+            iso_path.unlink()
 
 
 def run_case(
@@ -242,7 +429,29 @@ def main() -> int:
         if vga_iso.exists():
             vga_iso.unlink()
 
-    print("check-gfx: PASSED (fbcon + vgacon)")
+    run_sendkey_case(
+        name="atkbd",
+        mod_cmds="/sbin/modprobe atkbd",
+        extra_qemu_args=[],
+        keys=["h", "k", "ret"],
+        expect_text="hk",
+    )
+    run_sendkey_case(
+        name="usbhid",
+        mod_cmds="/sbin/modprobe xhci_hcd\n/sbin/modprobe usbhid",
+        extra_qemu_args=["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0"],
+        keys=["u", "s", "b", "ret"],
+        expect_text="usb",
+    )
+    run_sendkey_case(
+        name="virtio_input",
+        mod_cmds="/sbin/modprobe virtio_pci\n/sbin/modprobe virtio_input",
+        extra_qemu_args=["-device", "virtio-keyboard-pci,disable-legacy=on"],
+        keys=["v", "i", "o", "ret"],
+        expect_text="vio",
+    )
+
+    print("check-gfx: PASSED (fbcon + vgacon + sendkey[atkbd,usbhid,virtio_input])")
     return 0
 
 
