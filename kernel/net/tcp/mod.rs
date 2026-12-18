@@ -174,7 +174,7 @@ fn orphan(g: &mut Inner) {
 
 /// What `TcpSock.lock` protects
 struct Inner {
-    cb: TcpCb,
+    cb: Box<TcpCb>,
     /// Hashed in ehash under this tuple
     tuple: Option<Tuple>,
     /// Its ehash entry while hashed (set and taken with `tuple`)
@@ -510,7 +510,7 @@ fn route_mss(net: &NetNamespace, daddr: Ipv4Addr, saddr: Ipv4Addr, oif: u32) -> 
 impl TcpSock {
     pub fn new(sk: Sock) -> Result<Arc<Self>, KernelError> {
         let live = try_arc(cb::Live::default())?;
-        let mut cb = TcpCb::new(cfg(&sk.net), live.clone());
+        let mut cb = TcpCb::try_new_box(cfg(&sk.net), live.clone())?;
         cb.mib = Some(Arc::clone(&sk.net.mib));
         cb.net = Some(Arc::clone(&sk.net.tcp_net));
         // Linux tcp_init_sock: tcp_assign_congestion_control
@@ -1349,12 +1349,11 @@ impl TcpSock {
         };
         let mut out = Out::default();
         let o = open(net, &t, self.oif());
-        let mut cb = self.child_cb(&c, opts, caps);
-        cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
+        self.init_child_cb(&mut g.cb, opts, caps);
+        g.cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
         // A backup key's cookie: the SYN-ACK carries the primary's
-        cb.synack_foc = foc;
-        cb.fastopen_open(s, skb, o, now, &mut out);
-        g.cb = cb;
+        g.cb.synack_foc = foc;
+        g.cb.fastopen_open(s, skb, o, now, &mut out);
         if !net.tcp.hash(t, &eh, &c) {
             return fail();
         }
@@ -1541,10 +1540,9 @@ impl TcpSock {
         let Some(g) = c.bh_get(&mut b) else {
             return;
         };
-        let mut cb = self.child_cb(&c, opts, caps);
-        cb.ext_hdr_len = ack_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
-        cb.cookie_open(&syn, o, now);
-        g.cb = cb;
+        self.init_child_cb(&mut g.cb, opts, caps);
+        g.cb.ext_hdr_len = ack_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
+        g.cb.cookie_open(&syn, o, now);
         if !self.sk.net.tcp.hash(t, &eh, &c) {
             return;
         }
@@ -1603,11 +1601,10 @@ impl TcpSock {
         let Some(g) = c.bh_get(&mut b) else {
             return;
         };
-        let mut cb = self.child_cb(&c, opts, caps);
-        cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
-        cb.synack_foc = foc;
-        cb.passive(s, o, now, &mut out);
-        g.cb = cb;
+        self.init_child_cb(&mut g.cb, opts, caps);
+        g.cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
+        g.cb.synack_foc = foc;
+        g.cb.passive(s, o, now, &mut out);
         if !self.sk.net.tcp.hash(t, &eh, &c) {
             self.listen_drop();
             return;
@@ -1657,25 +1654,24 @@ impl TcpSock {
         Some((c, eh))
     }
 
-    /// A closed control block for the child `c` with the listener's
-    /// options `opts` and buffer limits `caps`
-    fn child_cb(&self, c: &TcpSock, opts: cb::Opts, caps: (u32, u32, u8)) -> TcpCb {
+    /// Configure a freshly created child's closed control block in place with
+    /// the listener's options `opts` and buffer limits `caps`, avoiding a
+    /// stack-allocated `TcpCb` on the NAPI RX path.
+    fn init_child_cb(&self, cb: &mut TcpCb, opts: cb::Opts, caps: (u32, u32, u8)) {
         // TCP_SYNCNT of a listener bounds its SYN-ACK retries (Linux
         // reqsk_timer_handler)
-        let mut kc = cfg(&self.sk.net);
         if opts.syncnt != 0 {
-            kc.synack_retries = opts.syncnt;
+            cb.cfg.synack_retries = opts.syncnt;
         }
-        let mut cb = TcpCb::new(kc, Arc::clone(&c.live));
-        cb.mib = Some(Arc::clone(&self.sk.net.mib));
+        cb.net = None;
         cb.opts = opts;
         // Linux tcp_ca_openreq_child: the namespace's default unless the
         // listener chose one (icsk_ca_setsockopt)
         if !cb.opts.ca_set {
             cb.opts.ca = self.sk.net.sysctl.tcp_ca.load(Ordering::Relaxed) as usize;
         }
+        cb.assign_cc(cb.opts.ca);
         (cb.rcvbuf, cb.sndbuf, cb.userlocks) = caps;
-        cb
     }
 
     /// A new child its listener did not take leaves the tables
@@ -1760,8 +1756,10 @@ impl TcpSock {
                 rport: dport,
             };
             let range = self.sk.net.port_range.get();
-            // Made as the owner, before the tables' spin locks
+            // Pre-allocate both `Eh` and `Box<TcpCb>` before touching the hash/bind
+            // tables or mutating `self.inet.addr` so OOM leaves socket state untouched.
             let eh = table::Eh::new(&self.sk.net, Ent::Sk(me.clone()), Gfp::KERNEL)?;
+            let cb_slot = crate::util::kalloc::try_box_uninit::<TcpCb>()?;
             let t = self.sk.net.tcp.connect(&me, &eh, want, range)?;
             g.tuple = Some(t);
             g.eh = Some(eh);
@@ -1784,7 +1782,7 @@ impl TcpSock {
             self.sk.store_err(0);
             let mut c = cfg(&self.sk.net);
             c.syn_retries = self.syncnt(&g.cb.opts);
-            let mut cb = TcpCb::new(c, Arc::clone(&self.live));
+            let mut cb = TcpCb::write_box(cb_slot, c, Arc::clone(&self.live));
             cb.mib = Some(Arc::clone(&self.sk.net.mib));
             cb.net = Some(Arc::clone(&self.sk.net.tcp_net));
             cb.opts = g.cb.opts;

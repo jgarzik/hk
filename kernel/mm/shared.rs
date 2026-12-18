@@ -79,8 +79,51 @@ impl SharedRegion {
     }
 
     /// Its size in bytes
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.pages * PAGE_SIZE as usize
+    }
+
+    /// True if zero bytes (always false for constructed regions)
+    pub fn is_empty(&self) -> bool {
+        self.pages == 0
+    }
+
+    /// Base kernel virtual address of the contiguous mapping
+    pub fn as_ptr(&self) -> *mut u8 {
+        match &self.vm {
+            Some(vm) => vm.base(),
+            None => crate::arch::phys_to_virt(self.phys),
+        }
+    }
+
+    /// Physical address of page `i` without altering its refcount (for DMA SG tables)
+    pub fn frame(&self, i: usize) -> Option<u64> {
+        if i >= self.pages {
+            return None;
+        }
+        match &self.vm {
+            Some(vm) => vm.frame(i),
+            None => Some(self.phys + (i as u64) * PAGE_SIZE),
+        }
+    }
+
+    /// Coalesced `(phys_addr, byte_len)` scatter-gather runs covering all pages.
+    pub fn sg_runs(&self) -> Result<alloc::vec::Vec<(u64, u32)>, KernelError> {
+        let mut runs: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
+        for i in 0..self.pages {
+            let pa = self.frame(i).ok_or(KernelError::InvalidArgument)?;
+            let page_u32 = PAGE_SIZE as u32;
+            if let Some((last_pa, last_len)) = runs.last_mut()
+                && last_pa.checked_add(u64::from(*last_len)) == Some(pa)
+                && let Some(new_len) = last_len.checked_add(page_u32)
+            {
+                *last_len = new_len;
+                continue;
+            }
+            runs.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+            runs.push((pa, page_u32));
+        }
+        Ok(runs)
     }
 
     /// Page `i` for a user mapping, with a reference taken for its PTE;

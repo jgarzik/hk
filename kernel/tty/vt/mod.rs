@@ -65,6 +65,9 @@ pub struct VtGlobal {
     pub lock_switch: bool,
     /// Global default 16-color RGB palette (`GIO_CMAP`/`PIO_CMAP`).
     pub default_cmap: [u8; 48],
+    /// Shared active-renderer Unicode-to-font map (`GIO_UNIMAP`/`PIO_UNIMAP`,
+    /// `None` = default CP437; cleared on renderer takeover).
+    pub unimap: Option<Arc<alloc::vec::Vec<(u16, u16)>>>,
 }
 
 impl VtGlobal {
@@ -77,6 +80,7 @@ impl VtGlobal {
             kmsg_redirect: 0,
             lock_switch: false,
             default_cmap: DEFAULT_PALETTE,
+            unimap: None,
         }
     }
 }
@@ -215,11 +219,10 @@ pub fn vt_in_use(vc_idx: usize) -> bool {
     if vc_idx >= MAX_NR_CONSOLES {
         return false;
     }
-    let allocated = VC_TABLE.lock()[vc_idx].is_some();
-    if !allocated {
+    let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
         return false;
-    }
-    vt_tty_ptr(vc_idx).is_some_and(Tty::is_open)
+    };
+    vc.bound.load(Ordering::Acquire) || vt_tty_ptr(vc_idx).is_some_and(Tty::is_open)
 }
 
 /// Return true if VC `vc_idx` is busy (in use or currently foreground;
@@ -248,7 +251,11 @@ pub fn vc_allocate_locked(vc_idx: usize, g: &mut VtGlobal) -> Result<Arc<Vc>, Ke
     }
     let sw = g.con_driver_map[vc_idx];
     let vc = Vc::try_new(vc_idx, sw)?;
-    vc.draw.lock().palette = g.default_cmap;
+    {
+        let mut st = vc.draw.lock();
+        st.palette = g.default_cmap;
+        st.unimap = g.unimap.clone();
+    }
     VC_TABLE.lock()[vc_idx] = Some(vc.clone());
     if vc_idx >= 1 {
         vcs::vcs_make_sysfs(vc_idx);
@@ -341,6 +348,13 @@ impl TtyDriver for VtTtyDriver {
         Ok(())
     }
 
+    fn uninstall(&self, _tty: &Tty) {
+        let _g = CONSOLE_SEM.lock();
+        if let Some(vc) = VC_TABLE.lock()[self.vc_idx].clone() {
+            vc.bound.store(false, Ordering::Release);
+        }
+    }
+
     fn write(&self, _tty: &Tty, data: &[u8]) -> Result<usize, KernelError> {
         Ok(con_write(self.vc_idx, data))
     }
@@ -355,6 +369,18 @@ impl TtyDriver for VtTtyDriver {
         let cols = usize::from(ws.ws_col);
         let rows = usize::from(ws.ws_row);
         if cols > 0 && rows > 0 {
+            let (max_cols, max_rows) = {
+                let g = CONSOLE_SEM.lock();
+                if let Some(vc) = VC_TABLE.lock()[self.vc_idx].clone() {
+                    // SAFETY: `CONSOLE_SEM` is held.
+                    unsafe { vc.ctl() }.sw.default_size()
+                } else {
+                    g.con_driver_map[self.vc_idx].default_size()
+                }
+            };
+            if cols > max_cols || rows > max_rows {
+                return Err(KernelError::InvalidArgument);
+            }
             let bufs = vc::VcState::alloc_buffers(cols, rows)?;
             let old = {
                 let g = CONSOLE_SEM.lock();
@@ -362,6 +388,12 @@ impl TtyDriver for VtTtyDriver {
                 let dropped = if let Some(vc) = vc {
                     // SAFETY: `CONSOLE_SEM` is held.
                     let sw = unsafe { vc.ctl() }.sw;
+                    let (sw_cols, sw_rows) = sw.default_size();
+                    if cols > sw_cols || rows > sw_rows {
+                        drop(g);
+                        drop(bufs);
+                        return Err(KernelError::InvalidArgument);
+                    }
                     let mut st = vc.draw.lock();
                     let old_b = st.resize_with_buffers(cols, rows, bufs.0, bufs.1);
                     let _ = sw.con_resize(&mut st, cols, rows);
@@ -493,6 +525,11 @@ impl CharDevice for VtCharDevice {
     }
 }
 
+/// Return the current default `Consw` backend (`conswitchp`).
+pub fn current_conswitchp() -> &'static dyn Consw {
+    CONSOLE_SEM.lock().conswitchp
+}
+
 /// Take over virtual consoles `first..=last` with renderer `sw` (Linux
 /// `do_take_over_console` / `do_bind_con_driver`).
 ///
@@ -503,8 +540,8 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
     if first > last {
         return false;
     }
-    let mut resized: [(usize, u16, u16); MAX_NR_CONSOLES] = [(0, 0, 0); MAX_NR_CONSOLES];
-    let mut resized_n = 0usize;
+    let mut resized: alloc::vec::Vec<(usize, u16, u16)> = alloc::vec::Vec::new();
+    let _ = resized.try_reserve_exact(last - first + 1);
 
     {
         let mut g = CONSOLE_SEM.lock();
@@ -513,6 +550,8 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
         }
         if first == 0 && last == MAX_NR_CONSOLES - 1 {
             g.conswitchp = sw;
+            // New renderer brings its own default font; discard stale custom unimap.
+            g.unimap = None;
         }
         for slot in &mut g.con_driver_map[first..=last] {
             *slot = sw;
@@ -527,7 +566,7 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
             // Pre-allocate resize buffers outside `vc.draw` (under `CONSOLE_SEM` only).
             let bufs = vc::VcState::alloc_buffers(new_cols, new_rows).ok();
             let mut old_bufs = None;
-            let (final_cols, final_rows) = {
+            let (final_cols, final_rows, old_unimap) = {
                 // SAFETY: `CONSOLE_SEM` is held.
                 let ctl = unsafe { vc.ctl_mut() };
                 let old_sw = ctl.sw;
@@ -535,6 +574,7 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
                 let mut st = vc.draw.lock();
                 old_sw.con_deinit(&mut st);
                 st.sw = sw;
+                let old_um = st.unimap.take();
                 if let Some((ns, nu)) = bufs {
                     old_bufs = Some(st.resize_with_buffers(new_cols, new_rows, ns, nu));
                 }
@@ -544,18 +584,18 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
                     let _ = sw.con_switch(&st);
                     st.flush_to(sw);
                 }
-                (st.cols as u16, st.rows as u16)
+                (st.cols as u16, st.rows as u16, old_um)
             };
             drop(old_bufs);
-            if resized_n < MAX_NR_CONSOLES {
-                resized[resized_n] = (vc_idx, final_cols, final_rows);
-                resized_n += 1;
+            drop(old_unimap);
+            if resized.len() < resized.capacity() {
+                resized.push((vc_idx, final_cols, final_rows));
             }
         }
     }
 
     // Notify bound ttys after releasing `CONSOLE_SEM` (respects lock order).
-    for &(vc_idx, cols, rows) in &resized[..resized_n] {
+    for &(vc_idx, cols, rows) in &resized {
         if let Some(tty) = vt_tty_ptr(vc_idx) {
             tty.do_resize(Winsize {
                 ws_row: rows,

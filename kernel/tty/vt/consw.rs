@@ -78,6 +78,12 @@ pub trait Consw: Send + Sync {
         let _ = (vc, enable);
     }
 
+    /// True if [`con_scroll`](Self::con_scroll) copies renderer memory directly
+    /// (e.g. `vgacon`), requiring pending dirty rows to be flushed beforehand.
+    fn supports_hw_scroll(&self) -> bool {
+        false
+    }
+
     /// Scroll lines `top..bottom` by `lines` in `dir`.
     /// Returns `true` if the renderer updated the visible display; returns `false`
     /// to ask the VT core to redraw dirty rows via `con_putcs`.

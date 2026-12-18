@@ -362,7 +362,7 @@ pub fn proc_partitions() -> Vec<u8> {
             all.push(b.clone());
         }
     });
-    all.sort_by_key(|b| b.dev);
+    all.sort_unstable_by_key(|b| b.dev);
     let mut s = String::from("major minor  #blocks  name\n\n");
     for b in all {
         let _ = writeln!(

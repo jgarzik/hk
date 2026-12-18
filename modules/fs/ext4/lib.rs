@@ -533,7 +533,15 @@ mod runtime {
         let has_filetype = disk.has_filetype();
         let journal_inum = disk.has_journal().then_some(disk.journal_inum);
 
-        let mut esb_val = Ext4Sb {
+        let state = SleepMutex::try_new(
+            SbState {
+                disk,
+                groups,
+                orphans: Vec::new(),
+            },
+            SB_LOCK_CLASS,
+        )?;
+        let mut esb = hk_mod::try_box(Ext4Sb {
             bdev,
             block_size,
             blocks_count,
@@ -547,35 +555,27 @@ mod runtime {
             rdonly: AtomicBool::new(want_ro),
             noload,
             journal: None,
-            state: SleepMutex::try_new(
-                SbState {
-                    disk,
-                    groups,
-                    orphans: Vec::new(),
-                },
-                SB_LOCK_CLASS,
-            )?,
-        };
+            state,
+        })?;
 
         if let Some(j_ino) = journal_inum {
-            let j = init_journal(&esb_val, j_ino)?;
+            let j = init_journal(&esb, j_ino)?;
             if !want_ro {
                 let was_dirty = j.is_dirty();
                 j.load(false)?;
                 if was_dirty {
-                    esb_val.reload_sb_and_groups()?;
+                    esb.reload_sb_and_groups()?;
                 }
             } else if !noload && j.is_dirty() {
                 if bdev.is_ro() {
                     return Err(EROFS);
                 }
                 j.load(false)?;
-                esb_val.reload_sb_and_groups()?;
+                esb.reload_sb_and_groups()?;
             }
-            esb_val.journal = Some(j);
+            esb.journal = Some(j);
         }
 
-        let esb = hk_mod::try_box(esb_val)?;
         sb.set_data(esb)?;
 
         let esb_ref = sb_data(sb)?;

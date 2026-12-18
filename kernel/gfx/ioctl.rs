@@ -49,6 +49,9 @@ pub const GFX_IOCTL_MODE_ADDFB: u32 = gfx_iowr::<GfxModeFbCmd>(0xae);
 /// Remove framebuffer
 pub const GFX_IOCTL_MODE_RMFB: u32 = gfx_iowr::<u32>(0xaf);
 
+/// Mark framebuffer regions dirty (Linux `DRM_IOCTL_MODE_DIRTYFB`)
+pub const GFX_IOCTL_MODE_DIRTYFB: u32 = gfx_iowr::<GfxModeFbDirtyCmd>(0xb1);
+
 /// Create dumb buffer
 pub const GFX_IOCTL_MODE_CREATE_DUMB: u32 = gfx_iowr::<GfxModeCreateDumb>(0xb2);
 
@@ -385,6 +388,38 @@ pub struct GfxModeDestroyDumb {
 }
 crate::pod!(GfxModeDestroyDumb { handle });
 
+/// Clip rectangle for `DRM_IOCTL_MODE_DIRTYFB` (Linux `struct drm_clip_rect`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GfxClipRect {
+    pub x1: u16,
+    pub y1: u16,
+    pub x2: u16,
+    pub y2: u16,
+}
+crate::pod!(GfxClipRect { x1, y1, x2, y2 });
+
+/// Dirty framebuffer command (Linux `struct drm_mode_fb_dirty_cmd`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GfxModeFbDirtyCmd {
+    pub fb_id: u32,
+    pub flags: u32,
+    pub color: u32,
+    pub num_clips: u32,
+    pub clips_ptr: u64,
+}
+crate::pod!(GfxModeFbDirtyCmd {
+    fb_id,
+    flags,
+    color,
+    num_clips,
+    clips_ptr,
+});
+
+/// Maximum clip rectangles accepted by `DRM_IOCTL_MODE_DIRTYFB` (Linux `DRM_MODE_FB_DIRTY_MAX_CLIPS`).
+const MAX_DIRTYFB_CLIPS: usize = 256;
+
 /// Maximum connector IDs accepted in a single `DRM_IOCTL_MODE_SETCRTC`
 /// (bounds user-controlled allocation; Linux caps per-CRTC connectors too)
 const MAX_SETCRTC_CONNECTORS: usize = 64;
@@ -401,26 +436,34 @@ const _: () = {
     assert!(size_of::<GfxModeCreateDumb>() == 32);
     assert!(size_of::<GfxModeMapDumb>() == 16);
     assert!(size_of::<GfxModeDestroyDumb>() == 4);
+    assert!(size_of::<GfxClipRect>() == 8);
+    assert!(size_of::<GfxModeFbDirtyCmd>() == 24);
 };
 
 /// Dispatch a DRM ioctl to the appropriate handler.
 ///
 /// Matches exact `_IOWR('d', nr, T)` command numbers so magic byte,
 /// direction, and ABI struct size are all verified before touching `arg`.
-pub fn dispatch_ioctl(driver: &dyn GfxDriver, cmd: u32, arg: u64) -> Result<i64, GfxError> {
+pub fn dispatch_ioctl(
+    driver: &dyn GfxDriver,
+    file_id: u64,
+    cmd: u32,
+    arg: u64,
+) -> Result<i64, GfxError> {
     match cmd {
         GFX_IOCTL_VERSION => handle_version(driver, UserPtr::new(arg)),
         GFX_IOCTL_GET_CAP => handle_get_cap(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_GETRESOURCES => handle_getresources(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_GETRESOURCES => handle_getresources(driver, file_id, UserPtr::new(arg)),
         GFX_IOCTL_MODE_GETCRTC => handle_getcrtc(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_SETCRTC => handle_setcrtc(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_SETCRTC => handle_setcrtc(driver, file_id, UserPtr::new(arg)),
         GFX_IOCTL_MODE_GETENCODER => handle_getencoder(driver, UserPtr::new(arg)),
         GFX_IOCTL_MODE_GETCONNECTOR => handle_getconnector(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_ADDFB => handle_addfb(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_RMFB => handle_rmfb(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_CREATE_DUMB => handle_create_dumb(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_MAP_DUMB => handle_map_dumb(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_DESTROY_DUMB => handle_destroy_dumb(driver, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_ADDFB => handle_addfb(driver, file_id, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_RMFB => handle_rmfb(driver, file_id, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_DIRTYFB => handle_dirtyfb(driver, file_id, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_CREATE_DUMB => handle_create_dumb(driver, file_id, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_MAP_DUMB => handle_map_dumb(driver, file_id, UserPtr::new(arg)),
+        GFX_IOCTL_MODE_DESTROY_DUMB => handle_destroy_dumb(driver, file_id, UserPtr::new(arg)),
         _ => Err(GfxError::InvalidIoctl),
     }
 }
@@ -502,10 +545,11 @@ fn handle_get_cap(driver: &dyn GfxDriver, ptr: UserPtr<GfxGetCap>) -> Result<i64
 /// Handle GFX_IOCTL_MODE_GETRESOURCES
 fn handle_getresources(
     driver: &dyn GfxDriver,
+    file_id: u64,
     ptr: UserPtr<GfxModeCardRes>,
 ) -> Result<i64, GfxError> {
     let mut res = read_arg(ptr)?;
-    let resources = driver.get_resources();
+    let resources = driver.get_resources(file_id);
 
     // Copy connector IDs if buffer provided
     if res.connector_id_ptr != 0 && res.count_connectors > 0 {
@@ -564,7 +608,11 @@ fn handle_getcrtc(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeCrtc>) -> Result<i
 }
 
 /// Handle GFX_IOCTL_MODE_SETCRTC
-fn handle_setcrtc(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeCrtc>) -> Result<i64, GfxError> {
+fn handle_setcrtc(
+    driver: &dyn GfxDriver,
+    file_id: u64,
+    ptr: UserPtr<GfxModeCrtc>,
+) -> Result<i64, GfxError> {
     let crtc_cmd = read_arg(ptr)?;
 
     // Read connector IDs (bounded + fallible allocation + checked pointer math)
@@ -589,6 +637,7 @@ fn handle_setcrtc(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeCrtc>) -> Result<i
 
     driver
         .set_crtc(
+            file_id,
             crtc_cmd.crtc_id,
             crtc_cmd.fb_id,
             crtc_cmd.x,
@@ -657,9 +706,14 @@ fn handle_getconnector(
 }
 
 /// Handle GFX_IOCTL_MODE_ADDFB
-fn handle_addfb(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeFbCmd>) -> Result<i64, GfxError> {
+fn handle_addfb(
+    driver: &dyn GfxDriver,
+    file_id: u64,
+    ptr: UserPtr<GfxModeFbCmd>,
+) -> Result<i64, GfxError> {
     let mut fb_cmd = read_arg(ptr)?;
     let fb_id = driver.add_fb(
+        file_id,
         fb_cmd.width,
         fb_cmd.height,
         fb_cmd.pitch,
@@ -674,19 +728,20 @@ fn handle_addfb(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeFbCmd>) -> Result<i6
 }
 
 /// Handle GFX_IOCTL_MODE_RMFB
-fn handle_rmfb(driver: &dyn GfxDriver, ptr: UserPtr<u32>) -> Result<i64, GfxError> {
+fn handle_rmfb(driver: &dyn GfxDriver, file_id: u64, ptr: UserPtr<u32>) -> Result<i64, GfxError> {
     let fb_id = read_arg(ptr)?;
-    driver.rm_fb(fb_id)?;
+    driver.rm_fb(file_id, fb_id)?;
     Ok(0)
 }
 
 /// Handle GFX_IOCTL_MODE_CREATE_DUMB
 fn handle_create_dumb(
     driver: &dyn GfxDriver,
+    file_id: u64,
     ptr: UserPtr<GfxModeCreateDumb>,
 ) -> Result<i64, GfxError> {
     let mut create = read_arg(ptr)?;
-    let dumb = driver.create_dumb(create.width, create.height, create.bpp)?;
+    let dumb = driver.create_dumb(file_id, create.width, create.height, create.bpp)?;
 
     create.handle = dumb.handle;
     create.pitch = dumb.pitch;
@@ -697,9 +752,13 @@ fn handle_create_dumb(
 }
 
 /// Handle GFX_IOCTL_MODE_MAP_DUMB
-fn handle_map_dumb(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeMapDumb>) -> Result<i64, GfxError> {
+fn handle_map_dumb(
+    driver: &dyn GfxDriver,
+    file_id: u64,
+    ptr: UserPtr<GfxModeMapDumb>,
+) -> Result<i64, GfxError> {
     let mut map = read_arg(ptr)?;
-    map.offset = driver.map_dumb(map.handle)?;
+    map.offset = driver.map_dumb(file_id, map.handle)?;
 
     write_arg(ptr, &map)?;
     Ok(0)
@@ -708,10 +767,60 @@ fn handle_map_dumb(driver: &dyn GfxDriver, ptr: UserPtr<GfxModeMapDumb>) -> Resu
 /// Handle GFX_IOCTL_MODE_DESTROY_DUMB
 fn handle_destroy_dumb(
     driver: &dyn GfxDriver,
+    file_id: u64,
     ptr: UserPtr<GfxModeDestroyDumb>,
 ) -> Result<i64, GfxError> {
     let destroy = read_arg(ptr)?;
-    driver.destroy_dumb(destroy.handle)?;
+    driver.destroy_dumb(file_id, destroy.handle)?;
+    Ok(0)
+}
+
+/// Linux `DRM_MODE_FB_DIRTY_ANNOTATE_COPY` (`include/uapi/drm/drm_mode.h`).
+const DRM_MODE_FB_DIRTY_ANNOTATE_COPY: u32 = 0x01;
+
+/// Handle `DRM_IOCTL_MODE_DIRTYFB` (matches Linux `drm_mode_dirtyfb_ioctl`).
+fn handle_dirtyfb(
+    driver: &dyn GfxDriver,
+    file_id: u64,
+    ptr: UserPtr<GfxModeFbDirtyCmd>,
+) -> Result<i64, GfxError> {
+    let cmd = read_arg(ptr)?;
+    if !driver.has_fb(file_id, cmd.fb_id) {
+        return Err(GfxError::NoSuchObject);
+    }
+    let num_clips = cmd.num_clips as usize;
+    if (num_clips == 0) != (cmd.clips_ptr == 0) {
+        return Err(GfxError::InvalidArg);
+    }
+    if (cmd.flags & DRM_MODE_FB_DIRTY_ANNOTATE_COPY) != 0 && (num_clips & 1) != 0 {
+        return Err(GfxError::InvalidArg);
+    }
+    if num_clips == 0 {
+        driver.dirty_fb(file_id, cmd.fb_id, &[])?;
+        return Ok(0);
+    }
+    if num_clips > MAX_DIRTYFB_CLIPS {
+        return Err(GfxError::InvalidArg);
+    }
+    let mut clips: alloc::vec::Vec<(u32, u32, u32, u32)> = alloc::vec::Vec::new();
+    clips
+        .try_reserve_exact(num_clips)
+        .map_err(|_| GfxError::NoMemory)?;
+    let base = UserPtr::<GfxClipRect>::new(cmd.clips_ptr);
+    for i in 0..num_clips {
+        let r = base
+            .offset(i)
+            .ok_or(GfxError::Fault)?
+            .read()
+            .map_err(|_| GfxError::Fault)?;
+        clips.push((
+            u32::from(r.x1),
+            u32::from(r.y1),
+            u32::from(r.x2),
+            u32::from(r.y2),
+        ));
+    }
+    driver.dirty_fb(file_id, cmd.fb_id, &clips)?;
     Ok(0)
 }
 
@@ -765,7 +874,7 @@ mod tests {
         fn get_cap(&self, _cap: u64) -> Result<u64, GfxError> {
             Ok(1)
         }
-        fn get_resources(&self) -> GfxModeResources {
+        fn get_resources(&self, _file_id: u64) -> GfxModeResources {
             GfxModeResources {
                 connector_ids: alloc::vec![10, 20],
                 crtc_ids: alloc::vec![30],
@@ -788,6 +897,7 @@ mod tests {
         }
         fn set_crtc(
             &self,
+            _file_id: u64,
             _crtc_id: u32,
             _fb_id: u32,
             _x: u32,
@@ -797,19 +907,28 @@ mod tests {
         ) -> Result<(), GfxError> {
             Ok(())
         }
-        fn add_fb(&self, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32) -> Result<u32, GfxError> {
+        fn add_fb(
+            &self,
+            _: u64,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+        ) -> Result<u32, GfxError> {
             Ok(1)
         }
-        fn rm_fb(&self, _: u32) -> Result<(), GfxError> {
+        fn rm_fb(&self, _: u64, _: u32) -> Result<(), GfxError> {
             Ok(())
         }
-        fn create_dumb(&self, _: u32, _: u32, _: u32) -> Result<DumbBuffer, GfxError> {
+        fn create_dumb(&self, _: u64, _: u32, _: u32, _: u32) -> Result<DumbBuffer, GfxError> {
             Err(GfxError::NotSupported)
         }
-        fn map_dumb(&self, _: u32) -> Result<u64, GfxError> {
+        fn map_dumb(&self, _: u64, _: u32) -> Result<u64, GfxError> {
             Err(GfxError::NotSupported)
         }
-        fn destroy_dumb(&self, _: u32) -> Result<(), GfxError> {
+        fn destroy_dumb(&self, _: u64, _: u32) -> Result<(), GfxError> {
             Ok(())
         }
         fn get_fb_mmap_info(&self, _: u64) -> Option<(u64, u64)> {
@@ -821,11 +940,20 @@ mod tests {
     fn dispatch_rejects_bad_magic_and_size() {
         let d = StubDriver;
         // Wrong magic ('T' instead of 'd') with nr=0x00 must not match VERSION
-        assert_eq!(dispatch_ioctl(&d, 0x5400, 0), Err(GfxError::InvalidIoctl));
-        assert_eq!(dispatch_ioctl(&d, 0x0000, 0), Err(GfxError::InvalidIoctl));
+        assert_eq!(
+            dispatch_ioctl(&d, 1, 0x5400, 0),
+            Err(GfxError::InvalidIoctl)
+        );
+        assert_eq!(
+            dispatch_ioctl(&d, 1, 0x0000, 0),
+            Err(GfxError::InvalidIoctl)
+        );
         // Wrong struct size for GFX_IOCTL_VERSION
         let bad_size = (3 << 30) | ((b'd' as u32) << 8) | (8 << 16);
-        assert_eq!(dispatch_ioctl(&d, bad_size, 0), Err(GfxError::InvalidIoctl));
+        assert_eq!(
+            dispatch_ioctl(&d, 1, bad_size, 0),
+            Err(GfxError::InvalidIoctl)
+        );
     }
 
     #[test]
@@ -839,7 +967,7 @@ mod tests {
         };
         let m = UserMem::with(req.as_bytes(), 0);
         assert_eq!(
-            dispatch_ioctl(&d, GFX_IOCTL_MODE_SETCRTC, m.addr()),
+            dispatch_ioctl(&d, 1, GFX_IOCTL_MODE_SETCRTC, m.addr()),
             Err(GfxError::InvalidArg)
         );
 
@@ -848,7 +976,7 @@ mod tests {
         req.set_connectors_ptr = u64::MAX - 2;
         let m2 = UserMem::with(req.as_bytes(), 0);
         assert_eq!(
-            dispatch_ioctl(&d, GFX_IOCTL_MODE_SETCRTC, m2.addr()),
+            dispatch_ioctl(&d, 1, GFX_IOCTL_MODE_SETCRTC, m2.addr()),
             Err(GfxError::Fault)
         );
 
@@ -861,7 +989,7 @@ mod tests {
         };
         let mr = UserMem::with(res.as_bytes(), 0);
         assert_eq!(
-            dispatch_ioctl(&d, GFX_IOCTL_MODE_GETRESOURCES, mr.addr()),
+            dispatch_ioctl(&d, 1, GFX_IOCTL_MODE_GETRESOURCES, mr.addr()),
             Ok(0)
         );
         assert_eq!(ids.get::<u32>(0), 10);

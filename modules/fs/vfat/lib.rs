@@ -1208,7 +1208,15 @@ fn lfn_entry_chars(entry: &VfatLfnEntry) -> Vec<u16> {
 /// A long name from its LFN entries' UTF-16 (a pair may span two
 /// entries); unpaired surrogates become U+FFFD
 fn lfn_name(parts: &mut [(u8, Vec<u16>)]) -> String {
-    parts.sort_by_key(|(order, _)| *order);
+    // At most MAX_LFN_SLOTS (20) entries; insertion sort avoids Rust's 4 KiB
+    // driftsort_main / small_sort_general stack scratch buffers.
+    for i in 1..parts.len() {
+        let mut j = i;
+        while j > 0 && parts[j - 1].0 > parts[j].0 {
+            parts.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     char::decode_utf16(parts.iter().flat_map(|(_, u)| u.iter().copied()))
         .map(|r| r.unwrap_or('\u{FFFD}'))
         .collect()

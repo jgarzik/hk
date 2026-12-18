@@ -424,9 +424,16 @@ pub fn dentry_open_chrdev(path: &Path, raw_flags: u32) -> Result<FileRef, Kernel
         .as_ref()
         .and_then(|d| d.fops())
         .unwrap_or(&super::CHAR_FILE_OPS);
-    let mut file = File::new(path.dentry.clone(), Some(path.mnt.clone()), flags, f_op);
-    file.mod_ref = mod_ref;
-    dentry_open(file)
+    File::try_alloc_with(
+        path.dentry.clone(),
+        Some(path.mnt.clone()),
+        flags,
+        f_op,
+        |file| {
+            file.mod_ref = mod_ref;
+            dentry_open_in_place(file)
+        },
+    )
 }
 
 /// O_TMPFILE (Linux do_tmpfile, vfs_tmpfile): an unnamed regular file in
@@ -459,10 +466,11 @@ fn tmpfile_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, 
         .superblock()
         .map(|sb| sb.fs_type.file_ops)
         .unwrap_or(&RAMFS_FILE_OPS);
-    let mut file = File::new(dentry, Some(dir.mnt.clone()), op.flags, f_op);
-    file.write_access = Some(w);
-    file.i_write = Some(iw);
-    dentry_open(file)
+    File::try_alloc_with(dentry, Some(dir.mnt.clone()), op.flags, f_op, |file| {
+        file.write_access = Some(w);
+        file.i_write = Some(iw);
+        dentry_open_in_place(file)
+    })
 }
 
 /// O_PATH (Linux do_o_path + do_dentry_open's FMODE_PATH branch): the
@@ -471,22 +479,21 @@ fn tmpfile_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, 
 /// device or FIFO open, write access or ->open; the file does no I/O
 fn do_o_path(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, KernelError> {
     let p = at.lookup(path, op.lookup)?;
-    let file = File::new(p.dentry.clone(), Some(p.mnt.clone()), op.flags, &EMPTY_FOPS);
-    file.alloc()
+    File::try_alloc(p.dentry.clone(), Some(p.mnt.clone()), op.flags, &EMPTY_FOPS)
 }
 
 /// The end of an open (Linux do_dentry_open): `->open`, then the flags
 /// that only steered the open leave f_flags; O_DIRECT on a file that
 /// cannot take it is EINVAL, after `->open` (the file is released)
-fn dentry_open(mut file: File) -> Result<FileRef, KernelError> {
-    file.f_op.open(&file)?;
+fn dentry_open_in_place(file: &mut File) -> Result<(), KernelError> {
+    file.f_op.open(file)?;
     file.sample_wb_err();
     file.set_can_odirect();
     file.clear_flags(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC);
     if file.get_flags() & O_DIRECT != 0 && !file.can_odirect() {
         return Err(KernelError::InvalidArgument);
     }
-    file.alloc()
+    Ok(())
 }
 
 /// Open `path` (relative to `start`) as a new file (Linux do_filp_open):
@@ -584,13 +591,14 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
             .unwrap_or(&RAMFS_FILE_OPS)
     };
 
-    let mut file = File::new(dentry, Some(path.mnt.clone()), flags, f_op);
-    file.mod_ref = mod_ref;
-    if flags & O_ACCMODE != O_RDONLY {
-        file.write_access = w;
-        file.i_write = iw;
-    }
-    dentry_open(file)
+    File::try_alloc_with(dentry, Some(path.mnt.clone()), flags, f_op, |file| {
+        file.mod_ref = mod_ref;
+        if flags & O_ACCMODE != O_RDONLY {
+            file.write_access = w;
+            file.i_write = iw;
+        }
+        dentry_open_in_place(file)
+    })
 }
 
 /// Give init /dev/console as stdin, stdout and stderr (Linux

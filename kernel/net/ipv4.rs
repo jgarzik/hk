@@ -408,6 +408,8 @@ fn ip_rcv_core(net: &NetNamespace, skb: &mut SkBuff) -> Option<usize> {
 /// and its device accept source routes (IN_DEV_SOURCE_ROUTE) and its
 /// route is spent: hk does not forward, so one with hops left is
 /// dropped (Linux ip_options_rcv_srr routes it on). Whether to go on.
+#[cold]
+#[inline(never)]
 fn ip_rcv_options(
     net: &NetNamespace,
     dev: &crate::net::NetDevice,

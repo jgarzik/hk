@@ -30,7 +30,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 # Usage: make iso MACHINE=dell
 MACHINE ?=
 
-.PHONY: all build debug user modules modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
+.PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
 .PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-gfx
 
 # Default: build everything (kernel, user binaries, ISO)
@@ -86,6 +86,10 @@ modules: build
 
 debug:
 	cd kernel && cargo build -p hk-kernel --target $(TARGET) $(KERNEL_FEATURES)
+	python3 tools/genmodcrc.py patch-kernel $(KERNEL_DEBUG) --symvers target/$(TARGET)/Module-debug.symvers
+
+modules-debug: debug
+	./tools/build-modules.sh x86_64 debug
 
 user:
 	$(MAKE) -C user
@@ -125,10 +129,10 @@ else
 	@grub-mkrescue -o target/hk-x86_64.iso target/iso 2>/dev/null
 endif
 
-iso-debug: debug user
+iso-debug: debug modules-debug user
 	@mkdir -p target/iso/boot/grub
 	@cp $(KERNEL_DEBUG) target/iso/boot/kernel
-	@cp target/user/initramfs-x86_64.cpio target/iso/boot/initramfs.cpio
+	@cat target/user/initramfs-x86_64.cpio target/modules/x86_64-debug/modules.cpio > target/iso/boot/initramfs.cpio
 ifdef MACHINE
 	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
 		echo "Error: Machine '$(MACHINE)' not found (missing boot/machines/$(MACHINE)/grub.cfg)"; \
@@ -374,9 +378,10 @@ fmt-check:
 	cd user && cargo fmt --check
 	cd modules && cargo fmt --check
 
-# Graphics/text VT renderer verification (fbcon 1024x768 + vgacon 80x25 screendump)
+# Graphics/text VT renderer verification (fbcon + vgacon + sendkey + virtio-gpu x86/arm64)
 check-gfx:
 	@$(MAKE) iso MACHINE=qemu-gfx
+	@$(MAKE) build-arm modules-arm user-arm
 	python3 -B tools/check-gfx.py
 
 # x86 boot test with RAM above 4GB (DMA addressing); by hand, not in

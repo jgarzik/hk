@@ -60,6 +60,22 @@ impl Class {
         }
     }
 
+    /// A class with both a devnode callback and a uevent callback
+    pub const fn with_devnode_and_uevent(
+        name: &'static str,
+        devnode: fn(&Device) -> Option<DevNode>,
+        uevent: super::bus::UeventFn,
+    ) -> Self {
+        Self {
+            name,
+            devnode: Some(devnode),
+            blk: false,
+            uevent: Some(uevent),
+            priv_ctx: 0,
+            dir: SpinMutex::new(None),
+        }
+    }
+
     /// A class of block devices
     pub const fn block(name: &'static str, uevent: Option<super::bus::UeventFn>) -> Self {
         Self {

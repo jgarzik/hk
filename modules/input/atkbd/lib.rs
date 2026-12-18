@@ -52,15 +52,20 @@ const ATKBD_UNXLATE_TABLE: [u8; 128] = [
 ];
 
 /// Build the 512-entry translated Set-2 keycode table (matching Linux `atkbd_set_keycode_table`).
-pub fn build_translated_keymap() -> [u16; ATKBD_KEYMAP_SIZE] {
+pub const fn build_translated_keymap() -> [u16; ATKBD_KEYMAP_SIZE] {
     let mut map = [0u16; ATKBD_KEYMAP_SIZE];
-    for i in 0..128usize {
-        let sc = usize::from(ATKBD_UNXLATE_TABLE[i]);
+    let mut i = 0usize;
+    while i < 128 {
+        let sc = ATKBD_UNXLATE_TABLE[i] as usize;
         map[i] = ATKBD_SET2_KEYCODE[sc];
         map[i | 0x80] = ATKBD_SET2_KEYCODE[sc | 0x80];
+        i += 1;
     }
     map
 }
+
+/// Static translated Set-2 keycode table (zero stack & zero heap during `atkbd_init`).
+static TRANSLATED_KEYMAP: [u16; ATKBD_KEYMAP_SIZE] = build_translated_keymap();
 
 /// Decoded translated Set-1 scancode event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +143,7 @@ mod ko {
     use hk_mod::work::Work;
     use hk_mod::{printkln, try_arc, try_box};
 
-    use super::{ATKBD_KEYMAP_SIZE, ScancodeDecoder, build_translated_keymap};
+    use super::{ATKBD_KEYMAP_SIZE, ScancodeDecoder, TRANSLATED_KEYMAP};
 
     const I8042_DATA: u16 = 0x60;
     const I8042_STATUS: u16 = 0x64;
@@ -151,7 +156,9 @@ mod ko {
     const I8042_CMD_CTL_RCTR: u8 = 0x20;
     const I8042_CMD_CTL_WCTR: u8 = 0x60;
     const I8042_CTR_KBDINT: u8 = 0x01;
+    const I8042_CTR_AUXINT: u8 = 0x02;
     const I8042_CTR_KBDDIS: u8 = 0x10;
+    const I8042_CTR_AUXDIS: u8 = 0x20;
     const I8042_CTR_XLATE: u8 = 0x40;
 
     const ATKBD_CMD_SETLEDS: u8 = 0xED;
@@ -220,7 +227,10 @@ mod ko {
         }
         outb(I8042_CMD, I8042_CMD_CTL_RCTR);
         let ctr = if wait_read() { inb(I8042_DATA) } else { 0 };
-        let new_ctr = (ctr | I8042_CTR_KBDINT | I8042_CTR_XLATE) & !I8042_CTR_KBDDIS;
+        // Enable keyboard IRQ + Set-1 translation, enable KBD port, and disable
+        // AUX port + AUX IRQ so stray PS/2 mouse bytes cannot wedge the output buffer.
+        let new_ctr = (ctr | I8042_CTR_KBDINT | I8042_CTR_XLATE | I8042_CTR_AUXDIS)
+            & !(I8042_CTR_KBDDIS | I8042_CTR_AUXINT);
         if wait_write() {
             outb(I8042_CMD, I8042_CMD_CTL_WCTR);
             if wait_write() {
@@ -309,7 +319,7 @@ mod ko {
             return Err(ENODEV);
         }
 
-        let keymap = try_box(build_translated_keymap())?;
+        let keymap = &TRANSLATED_KEYMAP;
         let id = HkInputId {
             bustype: BUS_I8042,
             vendor: 0x0001,
@@ -391,12 +401,18 @@ mod ko {
             let mut count = 0usize;
             {
                 let mut hw = irq_shared.hw.lock();
-                while count < raw_bytes.len() {
+                let mut spins = 0usize;
+                while count < raw_bytes.len() && spins < 32 {
+                    spins += 1;
                     let status = inb(I8042_STATUS);
-                    if status & I8042_STR_OBF == 0 || status & I8042_STR_AUXDATA != 0 {
+                    if status & I8042_STR_OBF == 0 {
                         break;
                     }
                     let data = inb(I8042_DATA);
+                    if status & I8042_STR_AUXDATA != 0 {
+                        // Drain and discard any stray AUX byte so OBF cannot stay wedged.
+                        continue;
+                    }
                     raw_bytes[count] = data;
                     decoded[count] = hw.decoder.feed(data);
                     count += 1;
@@ -431,6 +447,13 @@ mod ko {
             }
         };
 
+        // Drain any byte that arrived between `i8042_init_port1` and `request_irq`
+        // so edge-triggered IRQ 1 cannot be missed.
+        {
+            let _hw = shared.hw.lock();
+            i8042_flush();
+        }
+
         printkln!("atkbd: AT Translated Set 2 keyboard registered (i8042 IRQ 1)");
         let led_work_flush = Arc::clone(&led_work);
         let shared_cleanup = Arc::clone(&shared);
@@ -452,7 +475,11 @@ mod ko {
     extern "C" fn atkbd_init() -> i32 {
         match init_inner() {
             Ok(st) => {
+                let led_work = Arc::clone(&st.led_work);
                 STATE.store(Box::into_raw(st), Ordering::Release);
+                // Re-queue initial LED sync now that `STATE` is published (in case
+                // VT LED sync fired while `STATE` was still null during register).
+                let _ = led_work.queue_system();
                 0
             }
             Err(e) => e,

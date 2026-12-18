@@ -12,11 +12,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use crate::input::codes::{
-    BTN_MISC, BUS_I8042, EV_KEY, EV_LED, EV_MSC, EV_REP, EV_SND, EV_SYN, InputKeymapEntry, KEY_MAX,
-    LED_CAPSL, LED_NUML, LED_SCROLLL, REP_DELAY, REP_PERIOD, SND_BELL, SND_TONE, SYN_REPORT,
+    BTN_MISC, BUS_I8042, EV_KEY, EV_LED, EV_MSC, EV_REP, EV_SND, EV_SYN, InputKeymapEntry,
+    KEY_LEFTALT, KEY_MAX, KEY_RIGHTALT, LED_CAPSL, LED_NUML, LED_SCROLLL, REP_DELAY, REP_PERIOD,
+    SND_BELL, SND_TONE, SYN_REPORT,
 };
-#[cfg(target_arch = "x86_64")]
-use crate::input::codes::{KEY_LEFTALT, KEY_PAUSE, KEY_RIGHTALT, KEY_SYSRQ};
 use crate::input::{
     Bitmap, InputDev, InputHandle, InputHandler, KEY_WORDS, input_close_device, input_inject_event,
     input_open_device, input_register_handle, input_register_handler, input_unregister_handle,
@@ -28,7 +27,7 @@ use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 use crate::task::{CAP_KILL, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, CAP_SYS_TTY_CONFIG, capable};
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user, strncpy_from_user};
 use crate::util::error::KernelError;
-use crate::util::kalloc::{arc_nofail, try_arc, try_box};
+use crate::util::kalloc::{arc_nofail, try_arc, try_box_array};
 
 use super::consolemap::{conv_8bit_to_uni, conv_uni_to_8bit};
 use super::keymap::{
@@ -72,10 +71,6 @@ const KBD_DEFMODE: u8 = (1 << VC_REPEAT) | (1 << VC_META);
 
 /// Extra input codes used by keyboard handler (include/uapi/linux/input-event-codes.h).
 const MSC_RAW: u16 = 0x03;
-#[cfg(target_arch = "x86_64")]
-const KEY_HANGEUL: u16 = 122;
-#[cfg(target_arch = "x86_64")]
-const KEY_HANJA: u16 = 123;
 const KEY_BRL_DOT1: u16 = 0x1f1;
 const KEY_BRL_DOT8: u16 = 0x1f8;
 const KEY_BRL_DOT10: u16 = 0x1fa;
@@ -576,77 +571,13 @@ fn applkey(out: &mut OutBuf, key: u8, app_mode: bool) {
     out.push(key);
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rustfmt::skip]
-static X86_KEYCODES: [u16; 256] = [
-      0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
-     16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-     32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-     48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
-     64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
-     80, 81, 82, 83, 84,118, 86, 87, 88,115,120,119,121,112,123, 92,
-    284,285,309,  0,312, 91,327,328,329,331,333,335,336,337,338,339,
-    367,288,302,304,350, 89,334,326,267,126,268,269,125,347,348,349,
-    360,261,262,263,268,376,100,101,321,316,373,286,289,102,351,355,
-    103,104,105,275,287,279,258,106,274,107,294,364,358,363,362,361,
-    291,108,381,281,290,272,292,305,280, 99,112,257,306,359,113,114,
-    264,117,271,374,379,265,266, 93, 94, 95, 85,259,375,260, 90,116,
-    377,109,111,277,278,282,283,295,296,297,299,300,301,293,303,307,
-    308,310,313,314,315,317,318,319,320,357,322,323,324,325,276,330,
-    332,340,365,342,343,344,345,346,356,270,341,368,369,370,371,372,
-      0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
-];
-
-#[cfg(target_arch = "x86_64")]
 fn emulate_raw(st: &KbdState, out: &mut OutBuf, keycode: u16, up_flag: u8) {
-    match keycode {
-        KEY_PAUSE => {
-            out.push(0xe1);
-            out.push(0x1d | up_flag);
-            out.push(0x45 | up_flag);
-        }
-        KEY_HANGEUL => {
-            if up_flag == 0 {
-                out.push(0xf2);
-            }
-        }
-        KEY_HANJA => {
-            if up_flag == 0 {
-                out.push(0xf1);
-            }
-        }
-        KEY_SYSRQ => {
-            if st.key_down.test(usize::from(KEY_LEFTALT))
-                || st.key_down.test(usize::from(KEY_RIGHTALT))
-            {
-                out.push(0x54 | up_flag);
-            } else {
-                out.push(0xe0);
-                out.push(0x2a | up_flag);
-                out.push(0xe0);
-                out.push(0x37 | up_flag);
-            }
-        }
-        _ => {
-            if keycode > 255 {
-                return;
-            }
-            let code = X86_KEYCODES[usize::from(keycode)];
-            if code == 0 {
-                return;
-            }
-            if (code & 0x100) != 0 {
-                out.push(0xe0);
-            }
-            out.push(((code & 0x7f) as u8) | up_flag);
-        }
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn emulate_raw(_st: &KbdState, out: &mut OutBuf, keycode: u16, up_flag: u8) {
-    if keycode <= 127 {
-        out.push((keycode as u8) | up_flag);
+    let alt_held =
+        st.key_down.test(usize::from(KEY_LEFTALT)) || st.key_down.test(usize::from(KEY_RIGHTALT));
+    let mut raw = [0u8; 4];
+    let n = crate::arch::emulate_raw_scancode(keycode, up_flag, alt_held, &mut raw);
+    for &b in &raw[..n] {
+        out.push(b);
     }
 }
 
@@ -1492,7 +1423,7 @@ pub fn vt_do_kdsk_ioctl(
     }
 
     // Pre-allocate a candidate keymap outside `KBD.lock()`.
-    let mut spare: Option<Box<[u16; NR_KEYS]>> = Some(try_box([u_xor(K_HOLE); NR_KEYS])?);
+    let mut spare: Option<Box<[u16; NR_KEYS]>> = Some(try_box_array(|| u_xor(K_HOLE))?);
     let can_resource = capable(CAP_SYS_RESOURCE);
     let can_admin = capable(CAP_SYS_ADMIN);
 
@@ -1587,7 +1518,7 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
     let arr_ptr = arg.wrapping_add(4);
     if !is_set {
         if is_uc {
-            let mut tmp = try_box([KbDiacrUc::default(); MAX_DIACR])?;
+            let mut tmp = try_box_array::<_, MAX_DIACR>(KbDiacrUc::default)?;
             let cnt = {
                 let st = KBD.lock();
                 let n = st.keymaps.accent_cnt.min(MAX_DIACR);
@@ -1607,7 +1538,7 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
             }
             return Ok(());
         }
-        let mut tmp = try_box([KbDiacr::default(); MAX_DIACR])?;
+        let mut tmp = try_box_array::<_, MAX_DIACR>(KbDiacr::default)?;
         let cnt = {
             let st = KBD.lock();
             let n = st.keymaps.accent_cnt.min(MAX_DIACR);
@@ -1642,7 +1573,7 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
     let ct_usize = ct as usize;
 
     if is_uc {
-        let mut tmp = try_box([KbDiacrUc::default(); MAX_DIACR])?;
+        let mut tmp = try_box_array::<_, MAX_DIACR>(KbDiacrUc::default)?;
         if ct_usize > 0 {
             let byte_len = ct_usize * core::mem::size_of::<KbDiacrUc>();
             // SAFETY: `KbDiacrUc` is `#[repr(C)]` POD with no padding and `ct_usize < MAX_DIACR`.
@@ -1658,7 +1589,7 @@ pub fn vt_do_diacrit(is_set: bool, is_uc: bool, arg: u64, perm: bool) -> Result<
         return Ok(());
     }
 
-    let mut tmp = try_box([KbDiacr::default(); MAX_DIACR])?;
+    let mut tmp = try_box_array::<_, MAX_DIACR>(KbDiacr::default)?;
     if ct_usize > 0 {
         let byte_len = ct_usize * core::mem::size_of::<KbDiacr>();
         // SAFETY: `KbDiacr` is `#[repr(C)]` POD with no padding and `ct_usize < MAX_DIACR`.

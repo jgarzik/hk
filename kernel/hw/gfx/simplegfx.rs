@@ -32,7 +32,7 @@ use crate::gfx::mode::{
 };
 use crate::gfx::{FramebufferInfo, PixelFormat};
 use crate::gfx::{GfxDriver, GfxError};
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::try_arc_with;
 
 /// SimpleDRM device state
 struct SimpleGfxState {
@@ -44,14 +44,14 @@ struct SimpleGfxState {
     encoder: GfxEncoder,
     /// Single CRTC
     crtc: GfxCrtc,
-    /// Framebuffers (fb_id -> GfxFramebuffer)
-    framebuffers: Vec<GfxFramebuffer>,
+    /// Framebuffers (`(owner_file_id, GfxFramebuffer)`; `0` = firmware boot FB)
+    framebuffers: Vec<(u64, GfxFramebuffer)>,
     /// Next framebuffer ID
     next_fb_id: u32,
     /// The firmware framebuffer info
     fb_info: FramebufferInfo,
-    /// Dumb buffers (handle -> DumbBuffer)
-    dumb_buffers: Vec<(u32, DumbBuffer)>,
+    /// Dumb buffers (`(owner_file_id, handle, DumbBuffer)`; `0` = firmware boot buffer)
+    dumb_buffers: Vec<(u64, u32, DumbBuffer)>,
 }
 
 /// SimpleDRM driver for firmware framebuffers
@@ -127,19 +127,19 @@ impl SimpleGfxDevice {
         resources.min_height = 1;
         resources.max_height = fb_info.height;
 
-        let state = SimpleGfxState {
-            resources,
-            connector,
-            encoder,
-            crtc,
-            framebuffers: vec![boot_fb],
-            next_fb_id: Self::BOOT_FB_ID + 1,
-            fb_info,
-            dumb_buffers: vec![(Self::BOOT_HANDLE, boot_dumb)],
-        };
-
-        try_arc(Self {
-            state: Mutex::new(state),
+        let framebuffers = vec![(0, boot_fb)];
+        let dumb_buffers = vec![(0, Self::BOOT_HANDLE, boot_dumb)];
+        try_arc_with(|| Self {
+            state: Mutex::new(SimpleGfxState {
+                resources,
+                connector,
+                encoder,
+                crtc,
+                framebuffers,
+                next_fb_id: Self::BOOT_FB_ID + 1,
+                fb_info,
+                dumb_buffers,
+            }),
         })
         .map_err(|_| GfxError::NoMemory)
     }
@@ -171,8 +171,16 @@ impl GfxDriver for SimpleGfxDevice {
         }
     }
 
-    fn get_resources(&self) -> GfxModeResources {
-        self.state.lock().resources.clone()
+    fn get_resources(&self, file_id: u64) -> GfxModeResources {
+        let state = self.state.lock();
+        let mut res = state.resources.clone();
+        res.fb_ids.clear();
+        for &(owner, ref fb) in &state.framebuffers {
+            if owner == 0 || owner == file_id {
+                res.fb_ids.push(fb.id);
+            }
+        }
+        res
     }
 
     fn get_connector(&self, id: u32) -> Result<GfxConnector, GfxError> {
@@ -198,6 +206,7 @@ impl GfxDriver for SimpleGfxDevice {
 
     fn set_crtc(
         &self,
+        file_id: u64,
         crtc_id: u32,
         fb_id: u32,
         x: u32,
@@ -211,8 +220,13 @@ impl GfxDriver for SimpleGfxDevice {
             return Err(GfxError::NoSuchObject);
         }
 
-        // Verify framebuffer exists
-        if fb_id != 0 && !state.framebuffers.iter().any(|fb| fb.id == fb_id) {
+        // Verify framebuffer exists and is accessible to this file (or boot FB)
+        if fb_id != 0
+            && !state
+                .framebuffers
+                .iter()
+                .any(|(owner, fb)| (*owner == 0 || *owner == file_id) && fb.id == fb_id)
+        {
             return Err(GfxError::NoSuchObject);
         }
 
@@ -230,6 +244,7 @@ impl GfxDriver for SimpleGfxDevice {
 
     fn add_fb(
         &self,
+        file_id: u64,
         width: u32,
         height: u32,
         pitch: u32,
@@ -239,12 +254,12 @@ impl GfxDriver for SimpleGfxDevice {
     ) -> Result<u32, GfxError> {
         let mut state = self.state.lock();
 
-        // Verify handle exists and get phys_addr
+        // Verify handle exists and is accessible to this file (or boot buffer)
         let phys_addr = state
             .dumb_buffers
             .iter()
-            .find(|(h, _)| *h == handle)
-            .map(|(_, d)| d.phys_addr)
+            .find(|(owner, h, _)| (*owner == 0 || *owner == file_id) && *h == handle)
+            .map(|(_, _, d)| d.phys_addr)
             .ok_or(GfxError::NoSuchObject)?;
 
         let fb_id = state.next_fb_id;
@@ -253,13 +268,13 @@ impl GfxDriver for SimpleGfxDevice {
         let mut fb = GfxFramebuffer::new(fb_id, width, height, pitch, bpp, depth, handle);
         fb.phys_addr = phys_addr;
 
-        state.framebuffers.push(fb);
+        state.framebuffers.push((file_id, fb));
         state.resources.fb_ids.push(fb_id);
 
         Ok(fb_id)
     }
 
-    fn rm_fb(&self, fb_id: u32) -> Result<(), GfxError> {
+    fn rm_fb(&self, file_id: u64, fb_id: u32) -> Result<(), GfxError> {
         let mut state = self.state.lock();
 
         // Can't remove boot framebuffer
@@ -270,16 +285,29 @@ impl GfxDriver for SimpleGfxDevice {
         let pos = state
             .framebuffers
             .iter()
-            .position(|fb| fb.id == fb_id)
+            .position(|(owner, fb)| *owner == file_id && fb.id == fb_id)
             .ok_or(GfxError::NoSuchObject)?;
 
         state.framebuffers.remove(pos);
         state.resources.fb_ids.retain(|&id| id != fb_id);
+        if state.crtc.fb_id == fb_id {
+            state.crtc.fb_id = 0;
+            state.crtc.x = 0;
+            state.crtc.y = 0;
+            state.crtc.mode = None;
+            state.crtc.mode_valid = false;
+        }
 
         Ok(())
     }
 
-    fn create_dumb(&self, width: u32, height: u32, bpp: u32) -> Result<DumbBuffer, GfxError> {
+    fn create_dumb(
+        &self,
+        _file_id: u64,
+        width: u32,
+        height: u32,
+        bpp: u32,
+    ) -> Result<DumbBuffer, GfxError> {
         let state = self.state.lock();
 
         // SimpleDRM only supports one buffer - the firmware framebuffer
@@ -289,7 +317,7 @@ impl GfxDriver for SimpleGfxDevice {
             && bpp == state.fb_info.format.bytes_per_pixel() * 8
         {
             // Return the boot buffer
-            if let Some((_, dumb)) = state.dumb_buffers.first() {
+            if let Some((_, _, dumb)) = state.dumb_buffers.first() {
                 return Ok(*dumb);
             }
         }
@@ -299,14 +327,14 @@ impl GfxDriver for SimpleGfxDevice {
         Err(GfxError::NoMemory)
     }
 
-    fn map_dumb(&self, handle: u32) -> Result<u64, GfxError> {
+    fn map_dumb(&self, file_id: u64, handle: u32) -> Result<u64, GfxError> {
         let state = self.state.lock();
 
         let dumb = state
             .dumb_buffers
             .iter()
-            .find(|(h, _)| *h == handle)
-            .map(|(_, d)| d)
+            .find(|(owner, h, _)| (*owner == 0 || *owner == file_id) && *h == handle)
+            .map(|(_, _, d)| d)
             .ok_or(GfxError::NoSuchObject)?;
 
         // Return the physical address as the mmap offset
@@ -314,7 +342,7 @@ impl GfxDriver for SimpleGfxDevice {
         Ok(dumb.phys_addr)
     }
 
-    fn destroy_dumb(&self, handle: u32) -> Result<(), GfxError> {
+    fn destroy_dumb(&self, file_id: u64, handle: u32) -> Result<(), GfxError> {
         let mut state = self.state.lock();
 
         // Can't destroy boot buffer
@@ -325,7 +353,7 @@ impl GfxDriver for SimpleGfxDevice {
         let pos = state
             .dumb_buffers
             .iter()
-            .position(|(h, _)| *h == handle)
+            .position(|(owner, h, _)| *owner == file_id && *h == handle)
             .ok_or(GfxError::NoSuchObject)?;
 
         state.dumb_buffers.remove(pos);
@@ -336,13 +364,39 @@ impl GfxDriver for SimpleGfxDevice {
         let state = self.state.lock();
 
         // Find the dumb buffer with matching physical address
-        for (_, dumb) in &state.dumb_buffers {
+        for (_, _, dumb) in &state.dumb_buffers {
             if dumb.phys_addr == offset {
                 return Some((dumb.phys_addr, dumb.size));
             }
         }
 
         None
+    }
+
+    fn has_fb(&self, file_id: u64, fb_id: u32) -> bool {
+        let state = self.state.lock();
+        state
+            .framebuffers
+            .iter()
+            .any(|(owner, fb)| (*owner == 0 || *owner == file_id) && fb.id == fb_id)
+    }
+
+    fn file_close(&self, file_id: u64) {
+        let mut state = self.state.lock();
+        let active_owned = state
+            .framebuffers
+            .iter()
+            .any(|(owner, fb)| *owner == file_id && fb.id == state.crtc.fb_id);
+        state.framebuffers.retain(|(owner, _)| *owner != file_id);
+        state.dumb_buffers.retain(|(owner, _, _)| *owner != file_id);
+        state.resources.fb_ids = state.framebuffers.iter().map(|(_, fb)| fb.id).collect();
+        if active_owned {
+            state.crtc.fb_id = 0;
+            state.crtc.x = 0;
+            state.crtc.y = 0;
+            state.crtc.mode = None;
+            state.crtc.mode_valid = false;
+        }
     }
 }
 

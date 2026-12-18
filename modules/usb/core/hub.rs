@@ -38,6 +38,7 @@ pub fn parse_hub_descriptor(buf: &[u8]) -> Option<HubDesc> {
 #[cfg(not(test))]
 pub mod imp {
     use alloc::boxed::Box;
+    use alloc::collections::VecDeque;
     use alloc::format;
     use alloc::string::String;
     use alloc::sync::{Arc, Weak};
@@ -571,6 +572,76 @@ pub mod imp {
         }
     }
 
+    /// External hub queued for iterative top-of-stack scanning on `usb_hub_wq`.
+    pub struct PendingHubScan {
+        hub: Arc<UsbHub>,
+        int_ep: Option<(u8, u16)>,
+    }
+
+    struct HubScanScope;
+
+    impl HubScanScope {
+        fn enter() -> Self {
+            if let Some(g) = globals() {
+                *g.pending_hub_scans.lock() = Some(VecDeque::new());
+            }
+            Self
+        }
+    }
+
+    impl Drop for HubScanScope {
+        fn drop(&mut self) {
+            if let Some(g) = globals() {
+                let leftovers = g.pending_hub_scans.lock().take();
+                drop(leftovers);
+            }
+        }
+    }
+
+    fn pop_pending_hub_scan() -> Option<PendingHubScan> {
+        let g = globals()?;
+        let mut guard = g.pending_hub_scans.lock();
+        guard.as_mut()?.pop_front()
+    }
+
+    /// Drain all external hubs discovered during `scan_initial()` or
+    /// `handle_event()` iteratively at top-of-stack on `usb_hub_wq`, keeping
+    /// stack depth O(1) regardless of USB hub nesting depth.
+    #[inline(never)]
+    fn drain_pending_hub_scans() {
+        while let Some(PendingHubScan { hub, int_ep }) = pop_pending_hub_scan() {
+            if !hub.disconnecting.load(Ordering::Acquire) {
+                hub.scan_initial();
+                if let Some((ep_addr, maxp)) = int_ep
+                    && !hub.disconnecting.load(Ordering::Acquire)
+                {
+                    arm_hub_int_urb(&hub, ep_addr, maxp);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_hub_scan_work(hub: &Arc<UsbHub>, int_ep: Option<(u8, u16)>) {
+        let _scope = HubScanScope::enter();
+        if !hub.disconnecting.load(Ordering::Acquire) {
+            hub.scan_initial();
+            if let Some((ep_addr, maxp)) = int_ep
+                && !hub.disconnecting.load(Ordering::Acquire)
+            {
+                arm_hub_int_urb(hub, ep_addr, maxp);
+            }
+        }
+        drain_pending_hub_scans();
+    }
+
+    #[inline(never)]
+    fn run_hub_event_work(hub: Arc<UsbHub>) {
+        let _scope = HubScanScope::enter();
+        hub.handle_event();
+        drain_pending_hub_scans();
+    }
+
     struct HubSetup {
         hub: Arc<UsbHub>,
         int_ep: Option<(u8, u16)>,
@@ -666,7 +737,7 @@ pub mod imp {
         let weak: Weak<UsbHub> = Arc::downgrade(&hub);
         let work = try_arc(Work::try_new(move || {
             if let Some(h) = weak.upgrade() {
-                h.handle_event();
+                run_hub_event_work(h);
             }
         })?)?;
         *hub.work.lock() = Some(work.clone());
@@ -796,30 +867,59 @@ pub mod imp {
                 return Err(e);
             }
         };
-        if hub.is_root
+        // If we are discovering an external hub from inside an active
+        // `usb_hub_wq` scan/event loop, queue it for iterative top-of-stack
+        // scanning instead of recursing on the 16 KiB `usb_hub_wq` stack.
+        let deferred = if !hub.is_root
             && let Some(g) = globals()
-            && let Ok(done) = try_arc(Completion::try_new()?)
         {
-            // Offload root-hub initial port enumeration onto `usb_hub_wq` (fresh
-            // 16 KiB kernel stack) and wait synchronously so caller stack depth
-            // (`finit_module` / sysfs `bind`) stays shallow while preserving exact
-            // synchronous uevent ordering (`add@/usbN -> add@/block/sdX -> bind@`).
-            let h = hub.clone();
-            let d = done.clone();
-            if let Ok(scan_work) = Work::try_new(move || {
-                h.scan_initial();
-                d.complete_all();
-            }) {
-                g.hub_wq.queue(&scan_work);
-                done.wait();
+            let mut q = g.pending_hub_scans.lock();
+            if let Some(ref mut queue) = *q {
+                if queue.try_reserve(1).is_ok() {
+                    queue.push_back(PendingHubScan {
+                        hub: hub.clone(),
+                        int_ep,
+                    });
+                    true
+                } else {
+                    false
+                }
             } else {
-                hub.scan_initial();
+                false
             }
         } else {
-            hub.scan_initial();
-        }
-        if let Some((ep_addr, maxp)) = int_ep {
-            arm_hub_int_urb(&hub, ep_addr, maxp);
+            false
+        };
+
+        if !deferred {
+            if let Some(g) = globals()
+                && let Ok(done) = try_arc(Completion::try_new()?)
+            {
+                // Offload initial port enumeration onto `usb_hub_wq` (fresh
+                // 16 KiB kernel stack) and wait synchronously so caller stack
+                // depth (`finit_module` / sysfs `bind`) stays shallow while
+                // preserving exact synchronous uevent ordering
+                // (`add@/usbN -> add@/block/sdX -> bind@`).
+                let h = hub.clone();
+                let d = done.clone();
+                if let Ok(scan_work) = Work::try_new(move || {
+                    run_hub_scan_work(&h, int_ep);
+                    d.complete_all();
+                }) {
+                    g.hub_wq.queue(&scan_work);
+                    done.wait();
+                } else {
+                    hub.scan_initial();
+                    if let Some((ep_addr, maxp)) = int_ep {
+                        arm_hub_int_urb(&hub, ep_addr, maxp);
+                    }
+                }
+            } else {
+                hub.scan_initial();
+                if let Some((ep_addr, maxp)) = int_ep {
+                    arm_hub_int_urb(&hub, ep_addr, maxp);
+                }
+            }
         }
         Ok(bound)
     }

@@ -330,7 +330,7 @@ pub mod imp {
             self.handle_stopped_cmd_ring(&mut st);
         }
 
-        fn abort_cmd_ring(&self, st: IrqSpinlockGuard<'_, XhciState>) {
+        fn abort_cmd_ring(&self, st: IrqSpinlockGuard<'_, alloc::boxed::Box<XhciState>>) {
             self.cmd_ring_stop.reinit();
             let crcr = st.cmd_ring.next_dma() | CMD_RING_ABORT;
             self.regs.op.write64(op::CRCR, crcr);

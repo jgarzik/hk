@@ -79,9 +79,18 @@ struct IdtPointer {
     base: u64,
 }
 
-/// The Interrupt Descriptor Table: built once (`init_idt`), then only
-/// read by every CPU's `lidt`
-static IDT: spin::Once<[IdtEntry; IDT_ENTRIES]> = spin::Once::new();
+/// The Interrupt Descriptor Table: populated in place once (`init_idt`),
+/// avoiding an 8.2 KiB stack copy of `[IdtEntry; 256]`, then read-only for
+/// every CPU's `lidt`.
+struct IdtTable(core::cell::UnsafeCell<[IdtEntry; IDT_ENTRIES]>);
+// SAFETY: written once inside `IDT_READY.call_once(...)` before any CPU
+// observes `IDT_READY`; immutable thereafter.
+unsafe impl Sync for IdtTable {}
+
+static IDT_TABLE: IdtTable = IdtTable(core::cell::UnsafeCell::new(
+    [IdtEntry::missing(); IDT_ENTRIES],
+));
+static IDT_READY: spin::Once<()> = spin::Once::new();
 
 /// Exception names for debugging
 const EXCEPTION_NAMES: [&str; 32] = [
@@ -121,13 +130,16 @@ const EXCEPTION_NAMES: [&str; 32] = [
 
 /// Initialize the IDT
 pub fn init_idt() {
-    IDT.call_once(build_idt);
+    IDT_READY.call_once(|| {
+        // SAFETY: serialized by `IDT_READY.call_once`; no CPU reads `IDT_TABLE`
+        // until `IDT_READY` completes.
+        populate_idt(unsafe { &mut *IDT_TABLE.0.get() });
+    });
     load_idt();
 }
 
-/// The table: every vector's gate
-fn build_idt() -> [IdtEntry; IDT_ENTRIES] {
-    let mut idt = [IdtEntry::missing(); IDT_ENTRIES];
+/// Populate every vector's gate directly in `idt`.
+fn populate_idt(idt: &mut [IdtEntry; IDT_ENTRIES]) {
     {
         // Set up exception handlers (vectors 0-31)
         idt[0].set_handler(
@@ -265,14 +277,14 @@ fn build_idt() -> [IdtEntry; IDT_ENTRIES] {
             }
         }
     }
-    idt
 }
 
 /// Load the IDT (shared by every CPU) on this CPU
 pub fn load_idt() {
+    assert!(IDT_READY.is_completed(), "load_idt before init_idt");
     let idt_ptr = IdtPointer {
         limit: (size_of::<[IdtEntry; IDT_ENTRIES]>() - 1) as u16,
-        base: IDT.get().expect("load_idt before init_idt").as_ptr() as u64,
+        base: IDT_TABLE.0.get() as u64,
     };
     // SAFETY: a static table of valid gates (`build_idt`), never freed
     // or changed

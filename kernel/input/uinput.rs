@@ -104,24 +104,25 @@ fn cstr_from_buf(buf: &[u8]) -> String {
 }
 
 struct FeedbackRing {
-    buf: [InputEvent; FEEDBACK_RING_CAP],
+    buf: alloc::boxed::Box<[InputEvent; FEEDBACK_RING_CAP]>,
     head: usize,
     tail: usize,
 }
 
 impl FeedbackRing {
-    const fn new() -> Self {
-        Self {
-            buf: [InputEvent {
-                tv_sec: 0,
-                tv_usec: 0,
-                type_: 0,
-                code: 0,
-                value: 0,
-            }; FEEDBACK_RING_CAP],
+    fn try_new() -> Result<Self, KernelError> {
+        let buf = crate::util::kalloc::try_box_array(|| InputEvent {
+            tv_sec: 0,
+            tv_usec: 0,
+            type_: 0,
+            code: 0,
+            value: 0,
+        })?;
+        Ok(Self {
+            buf,
             head: 0,
             tail: 0,
-        }
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -184,21 +185,31 @@ struct UinputState {
     phys: String,
     id: InputId,
     caps: InputCaps,
-    absinfo: [InputAbsInfo; ABS_CNT],
+    absinfo: alloc::boxed::Box<[InputAbsInfo; ABS_CNT]>,
     dev: Option<Arc<InputDev>>,
 }
 
 impl UinputState {
-    fn new() -> Self {
-        Self {
+    fn try_new() -> Result<Self, KernelError> {
+        Ok(Self {
             phase: UinputPhase::New,
             name: String::new(),
             phys: String::new(),
             id: InputId::default(),
             caps: InputCaps::default(),
-            absinfo: [InputAbsInfo::default(); ABS_CNT],
+            absinfo: super::alloc_absinfo_box()?,
             dev: None,
-        }
+        })
+    }
+
+    fn reset_in_place(&mut self) {
+        self.phase = UinputPhase::New;
+        self.name.clear();
+        self.phys.clear();
+        self.id = InputId::default();
+        self.caps = InputCaps::default();
+        self.absinfo.fill(InputAbsInfo::default());
+        self.dev = None;
     }
 }
 
@@ -214,7 +225,7 @@ impl UinputFile {
         if let Some(dev) = st.dev.take() {
             input_unregister_device(&dev);
         }
-        *st = UinputState::new();
+        st.reset_in_place();
         {
             let mut ring = feedback.ring.lock();
             ring.head = 0;
@@ -236,13 +247,15 @@ impl CharDevice for UinputCharDevice {
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
+        let ring = FeedbackRing::try_new()?;
         let feedback = try_arc(UinputFeedback {
-            ring: IrqSpinlock::new(FeedbackRing::new()),
+            ring: IrqSpinlock::new(ring),
             wq: WaitQueue::new(),
             created: AtomicBool::new(false),
         })?;
-        let uf = try_arc(UinputFile {
-            state: Mutex::new(UinputState::new()),
+        let state = UinputState::try_new()?;
+        let uf = crate::util::kalloc::try_arc_with(|| UinputFile {
+            state: Mutex::new(state),
             feedback,
         })?;
         file.private.call_once(|| uf);
@@ -325,6 +338,8 @@ impl CharDevice for UinputCharDevice {
         }
 
         // Legacy setup via `write(struct uinput_user_dev)`.
+        // Parse directly from the heap buffer instead of copying the 1116 B
+        // `UinputUserDev` onto the kernel stack.
         let legacy_sz = size_of::<UinputUserDev>();
         if from.len() != legacy_sz {
             return Err(KernelError::InvalidArgument);
@@ -334,22 +349,32 @@ impl CharDevice for UinputCharDevice {
         if n != legacy_sz {
             return Err(KernelError::BadAddress);
         }
-        let udev = UinputUserDev::read_from(&buf).ok_or(KernelError::InvalidArgument)?;
-        let name = cstr_from_buf(&udev.name);
+        let name = cstr_from_buf(&buf[..UINPUT_MAX_NAME_SIZE]);
         if name.is_empty() {
             return Err(KernelError::InvalidArgument);
         }
+        let id_off = core::mem::offset_of!(UinputUserDev, id);
+        let id = InputId::read_from(&buf[id_off..id_off + size_of::<InputId>()])
+            .ok_or(KernelError::InvalidArgument)?;
+        let read_i32 = |off: usize, idx: usize| -> i32 {
+            let p = off + idx * 4;
+            i32::from_ne_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]])
+        };
+        let absmax_off = core::mem::offset_of!(UinputUserDev, absmax);
+        let absmin_off = core::mem::offset_of!(UinputUserDev, absmin);
+        let absfuzz_off = core::mem::offset_of!(UinputUserDev, absfuzz);
+        let absflat_off = core::mem::offset_of!(UinputUserDev, absflat);
         let mut st = uf.state.lock();
         if st.phase == UinputPhase::Created {
             return Err(KernelError::InvalidArgument);
         }
         st.name = name;
-        st.id = udev.id;
+        st.id = id;
         for i in 0..ABS_CNT {
-            st.absinfo[i].maximum = udev.absmax[i];
-            st.absinfo[i].minimum = udev.absmin[i];
-            st.absinfo[i].fuzz = udev.absfuzz[i];
-            st.absinfo[i].flat = udev.absflat[i];
+            st.absinfo[i].maximum = read_i32(absmax_off, i);
+            st.absinfo[i].minimum = read_i32(absmin_off, i);
+            st.absinfo[i].fuzz = read_i32(absfuzz_off, i);
+            st.absinfo[i].flat = read_i32(absflat_off, i);
         }
         st.phase = UinputPhase::SetupDone;
         Ok(legacy_sz)
@@ -388,7 +413,9 @@ impl CharDevice for UinputCharDevice {
                     return Err(KernelError::InvalidArgument);
                 }
                 let abs = if st.caps.evbit.test(usize::from(EV_ABS)) {
-                    Some(crate::util::kalloc::try_box(st.absinfo)?)
+                    let mut copy = super::alloc_absinfo_box()?;
+                    copy.copy_from_slice(&st.absinfo[..]);
+                    Some(copy)
                 } else {
                     None
                 };

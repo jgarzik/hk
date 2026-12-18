@@ -12,6 +12,7 @@ TOP=$(cd "$(dirname "$0")/.." && pwd)
 cd "$TOP"
 
 ARCH=${1:-x86_64}
+PROFILE=${2:-release}
 RELEASE=6.12.0-hk
 
 case "$ARCH" in
@@ -33,8 +34,23 @@ case "$ARCH" in
         ;;
 esac
 
-SYMVERS="$TOP/target/$RUST_TARGET/Module.symvers"
-KERNEL="$TOP/target/$RUST_TARGET/release/kernel"
+case "$PROFILE" in
+    release)
+        SYMVERS="$TOP/target/$RUST_TARGET/Module.symvers"
+        KERNEL="$TOP/target/$RUST_TARGET/release/kernel"
+        OUT_BASE="$TOP/target/modules/$ARCH"
+        ;;
+    debug)
+        SYMVERS="$TOP/target/$RUST_TARGET/Module-debug.symvers"
+        KERNEL="$TOP/target/$RUST_TARGET/debug/kernel"
+        OUT_BASE="$TOP/target/modules/$ARCH-debug"
+        ;;
+    *)
+        echo "build-modules: unsupported profile '$PROFILE' (use release or debug)" >&2
+        exit 1
+        ;;
+esac
+
 if [ ! -f "$KERNEL" ]; then
     echo "build-modules: missing kernel $KERNEL (build kernel first)" >&2
     exit 1
@@ -46,7 +62,6 @@ fi
 HOST_TRIPLE=$(rustc -vV | awk '/^host:/{print $2}')
 RUST_LLD="$(rustc --print sysroot)/lib/rustlib/$HOST_TRIPLE/bin/rust-lld"
 
-OUT_BASE="$TOP/target/modules/$ARCH"
 MOD_WORK="$OUT_BASE/work"
 ROOTFS="$OUT_BASE/rootfs"
 MOD_DIR="$ROOTFS/lib/modules/$RELEASE/kernel"
@@ -78,12 +93,16 @@ MODULES=(
     "hk-mod-scsi-mod:hk_mod_scsi_mod:scsi_mod:drivers/scsi"
     "hk-mod-sd-mod:hk_mod_sd_mod:sd_mod:drivers/scsi"
     "hk-mod-sg:hk_mod_sg:sg:drivers/scsi"
+    "hk-mod-libata:hk_mod_libata:libata:drivers/ata"
+    "hk-mod-libahci:hk_mod_libahci:libahci:drivers/ata"
+    "hk-mod-ahci:hk_mod_ahci:ahci:drivers/ata"
     "hk-mod-usbcore:hk_mod_usbcore:usbcore:drivers/usb/core"
     "hk-mod-xhci-hcd:hk_mod_xhci_hcd:xhci_hcd:drivers/usb/host"
     "hk-mod-usb-storage:hk_mod_usb_storage:usb_storage:drivers/usb/storage"
     "hk-mod-ftdi-sio:hk_mod_ftdi_sio:ftdi_sio:drivers/usb/serial"
     "hk-mod-usbhid:hk_mod_usbhid:usbhid:drivers/hid"
     "hk-mod-virtio-input:hk_mod_virtio_input:virtio_input:drivers/virtio"
+    "hk-mod-virtio-gpu:hk_mod_virtio_gpu:virtio_gpu:drivers/gpu/drm/virtio"
 )
 
 if [ "$ARCH" = "x86_64" ]; then

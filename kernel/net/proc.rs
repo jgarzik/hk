@@ -221,7 +221,7 @@ use crate::net::mib::*;
 
 /// Ip row of /proc/net/snmp after Forwarding and DefaultTTL (Linux
 /// snmp4_ipstats_list)
-const SNMP4_IPSTATS_LIST: [(&str, usize); 18] = [
+const SNMP4_IPSTATS_LIST: &[(&str, usize)] = &[
     ("InReceives", IPSTATS_MIB_INPKTS),
     ("InHdrErrors", IPSTATS_MIB_INHDRERRORS),
     ("InAddrErrors", IPSTATS_MIB_INADDRERRORS),
@@ -243,7 +243,7 @@ const SNMP4_IPSTATS_LIST: [(&str, usize); 18] = [
 ];
 
 /// IpExt row of /proc/net/netstat (Linux snmp4_ipextstats_list)
-const SNMP4_IPEXTSTATS_LIST: [(&str, usize); 18] = [
+const SNMP4_IPEXTSTATS_LIST: &[(&str, usize)] = &[
     ("InNoRoutes", IPSTATS_MIB_INNOROUTES),
     ("InTruncatedPkts", IPSTATS_MIB_INTRUNCATEDPKTS),
     ("InMcastPkts", IPSTATS_MIB_INMCASTPKTS),
@@ -267,7 +267,7 @@ const SNMP4_IPEXTSTATS_LIST: [(&str, usize); 18] = [
 
 /// ICMP types with an In/Out column pair in the Icmp row (Linux
 /// icmpmibmap)
-const ICMPMIBMAP: [(&str, u8); 11] = [
+const ICMPMIBMAP: &[(&str, u8)] = &[
     ("DestUnreachs", 3),
     ("TimeExcds", 11),
     ("ParmProbs", 12),
@@ -282,7 +282,7 @@ const ICMPMIBMAP: [(&str, u8); 11] = [
 ];
 
 /// Linux snmp4_tcp_list
-const SNMP4_TCP_LIST: [(&str, usize); 15] = [
+const SNMP4_TCP_LIST: &[(&str, usize)] = &[
     ("RtoAlgorithm", TCP_MIB_RTOALGORITHM),
     ("RtoMin", TCP_MIB_RTOMIN),
     ("RtoMax", TCP_MIB_RTOMAX),
@@ -301,7 +301,7 @@ const SNMP4_TCP_LIST: [(&str, usize); 15] = [
 ];
 
 /// Linux snmp4_udp_list
-const SNMP4_UDP_LIST: [(&str, usize); 9] = [
+const SNMP4_UDP_LIST: &[(&str, usize)] = &[
     ("InDatagrams", UDP_MIB_INDATAGRAMS),
     ("NoPorts", UDP_MIB_NOPORTS),
     ("InErrors", UDP_MIB_INERRORS),
@@ -314,7 +314,7 @@ const SNMP4_UDP_LIST: [(&str, usize); 9] = [
 ];
 
 /// TcpExt row of /proc/net/netstat (Linux snmp4_net_list)
-const SNMP4_NET_LIST: [(&str, usize); 135] = [
+const SNMP4_NET_LIST: &[(&str, usize)] = &[
     ("SyncookiesSent", LINUX_MIB_SYNCOOKIESSENT),
     ("SyncookiesRecv", LINUX_MIB_SYNCOOKIESRECV),
     ("SyncookiesFailed", LINUX_MIB_SYNCOOKIESFAILED),
@@ -536,7 +536,7 @@ fn ipstats_show(
         .get(crate::net::inet::devconf::ci::FORWARDING);
     let fwd = if fwd != 0 { 1 } else { 2 };
     let _ = write!(m, "\nIp: {} {}", fwd, crate::net::ipv4::IP_DEFAULT_TTL);
-    for (_, f) in SNMP4_IPSTATS_LIST {
+    for &(_, f) in SNMP4_IPSTATS_LIST {
         let _ = write!(m, " {}", mib.ip.fold(f));
     }
 }
@@ -544,11 +544,11 @@ fn ipstats_show(
 /// Linux icmp_put: the per-type columns come from IcmpMsg
 fn icmp_put(m: &mut crate::fs::proc::seq::SeqBuf, mib: &NetMib) {
     let _ = m.write_str("\nIcmp: InMsgs InErrors InCsumErrors");
-    for (n, _) in ICMPMIBMAP {
+    for &(n, _) in ICMPMIBMAP {
         let _ = write!(m, " In{}", n);
     }
     let _ = m.write_str(" OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost");
-    for (n, _) in ICMPMIBMAP {
+    for &(n, _) in ICMPMIBMAP {
         let _ = write!(m, " Out{}", n);
     }
     let i = |f| mib.icmp.fold(f);
@@ -559,7 +559,7 @@ fn icmp_put(m: &mut crate::fs::proc::seq::SeqBuf, mib: &NetMib) {
         i(ICMP_MIB_INERRORS),
         i(ICMP_MIB_CSUMERRORS)
     );
-    for (_, t) in ICMPMIBMAP {
+    for &(_, t) in ICMPMIBMAP {
         let _ = write!(m, " {}", mib.icmpmsg(usize::from(t)));
     }
     let _ = write!(
@@ -570,7 +570,7 @@ fn icmp_put(m: &mut crate::fs::proc::seq::SeqBuf, mib: &NetMib) {
         i(ICMP_MIB_RATELIMITGLOBAL),
         i(ICMP_MIB_RATELIMITHOST)
     );
-    for (_, t) in ICMPMIBMAP {
+    for &(_, t) in ICMPMIBMAP {
         let _ = write!(m, " {}", mib.icmpmsg(256 + usize::from(t)));
     }
 }
@@ -614,7 +614,7 @@ fn icmpmsg_put_line(m: &mut crate::fs::proc::seq::SeqBuf, ent: &[(usize, u64)]) 
 fn tcp_udp_show(m: &mut crate::fs::proc::seq::SeqBuf, mib: &NetMib) {
     let _ = m.write_char('\n');
     mib_head(m, "Tcp", SNMP4_TCP_LIST.iter().map(|e| e.0));
-    for (_, f) in SNMP4_TCP_LIST {
+    for &(_, f) in SNMP4_TCP_LIST {
         let v = mib.tcp.fold(f);
         if f == TCP_MIB_MAXCONN {
             // The word holds -1 (Linux prints it with %ld)
@@ -625,7 +625,7 @@ fn tcp_udp_show(m: &mut crate::fs::proc::seq::SeqBuf, mib: &NetMib) {
     }
     let _ = m.write_char('\n');
     mib_head(m, "Udp", SNMP4_UDP_LIST.iter().map(|e| e.0));
-    for (_, f) in SNMP4_UDP_LIST {
+    for &(_, f) in SNMP4_UDP_LIST {
         let _ = write!(m, " {}", mib.udp.fold(f));
     }
     let _ = m.write_char('\n');
@@ -638,12 +638,12 @@ pub fn proc_net_netstat(net: &crate::net::NetNamespace) -> Vec<u8> {
     let mib = &net.mib;
     crate::fs::proc::seq::generate(|m| {
         mib_head(m, "TcpExt", SNMP4_NET_LIST.iter().map(|e| e.0));
-        for (_, f) in SNMP4_NET_LIST {
+        for &(_, f) in SNMP4_NET_LIST {
             let _ = write!(m, " {}", mib.net.fold(f));
         }
         let _ = m.write_char('\n');
         mib_head(m, "IpExt", SNMP4_IPEXTSTATS_LIST.iter().map(|e| e.0));
-        for (_, f) in SNMP4_IPEXTSTATS_LIST {
+        for &(_, f) in SNMP4_IPEXTSTATS_LIST {
             let _ = write!(m, " {}", mib.ip.fold(f));
         }
         let _ = m.write_char('\n');

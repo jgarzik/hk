@@ -196,6 +196,23 @@ pub fn try_box_array<T, const N: usize>(f: impl FnMut() -> T) -> Result<Box<[T; 
     }
 }
 
+/// `Box::new(f())` with the block allocated first and `f`'s value made
+/// in it, or ENOMEM before `f` runs: avoids constructing a large `T` on
+/// the caller's stack before moving it to the heap.
+#[inline(always)]
+pub fn try_box_with<T>(f: impl FnOnce() -> T) -> Result<Box<T>, KernelError> {
+    let mut b = try_box_uninit::<T>()?;
+    fill(&mut b, f);
+    // SAFETY: the value was written just above
+    Ok(unsafe { b.assume_init() })
+}
+
+/// [`try_arc_with`] with `gfp` named.
+#[inline(always)]
+pub fn try_arc_gfp_with<T>(gfp: Gfp, f: impl FnOnce() -> T) -> Result<Arc<T>, KernelError> {
+    with_gfp(gfp, || try_arc_with(f))
+}
+
 /// `Arc::new(f())` with the block allocated first and `f`'s value made
 /// in it, or ENOMEM before `f` runs: for a large `T`, which
 /// `try_arc(v)` copies through the caller's frame and its own (Linux

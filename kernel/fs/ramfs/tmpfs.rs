@@ -598,10 +598,11 @@ pub fn shmem_file_setup(
     let dentry = crate::fs::Dentry::tmpfile_named(&mnt.root, name, inode.clone())?;
     let w = mnt.want_write()?;
     let iw = inode.get_write_access()?;
-    let mut f = crate::fs::File::new(dentry, Some(mnt), flags, &super::TMPFS_FILE_OPS);
-    f.write_access = Some(w);
-    f.i_write = Some(iw);
-    f.alloc()
+    crate::fs::File::try_alloc_with(dentry, Some(mnt), flags, &super::TMPFS_FILE_OPS, |f| {
+        f.write_access = Some(w);
+        f.i_write = Some(iw);
+        Ok(())
+    })
 }
 
 /// The file of a SysV shm segment or of shared anonymous memory (Linux

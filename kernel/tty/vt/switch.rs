@@ -437,6 +437,9 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
             true
         }
     };
+    if !new_was_graphics {
+        crate::gfx::fbcon::request_scanout_restore();
+    }
 
     // Notify incoming VC's `VT_PROCESS` owner (or reset if it died).
     let (new_is_proc, acqsig, new_pid) = {
@@ -463,6 +466,7 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
                         st.mark_dirty_all();
                     }
                     do_unblank_screen_locked(g);
+                    crate::gfx::fbcon::request_scanout_restore();
                 } else {
                     do_blank_screen_locked(g, true);
                 }
@@ -528,6 +532,7 @@ pub fn vt_kdsetmode_locked(vc_idx: usize, arg: u64, g: &VtGlobal) -> Result<(), 
     if vc_idx == FG_CONSOLE.load(Ordering::Acquire) {
         if mode == KD_TEXT {
             do_unblank_screen_locked(g);
+            crate::gfx::fbcon::request_scanout_restore();
         } else {
             do_blank_screen_locked(g, true);
         }
@@ -597,6 +602,12 @@ pub fn vt_resize_all(cols: usize, rows: usize) -> Result<(), KernelError> {
             };
             let target_cols = if cols == 0 { cur_cols } else { cols };
             let target_rows = if rows == 0 { cur_rows } else { rows };
+            // SAFETY: `CONSOLE_SEM` is held.
+            let (max_cols, max_rows) = unsafe { vc.ctl() }.sw.default_size();
+            if target_cols > max_cols || target_rows > max_rows {
+                err = Some(KernelError::InvalidArgument);
+                break;
+            }
             let (ns, nu) = match VcState::alloc_buffers(target_cols, target_rows) {
                 Ok(b) => b,
                 Err(e) => {

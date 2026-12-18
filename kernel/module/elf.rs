@@ -337,6 +337,7 @@ impl VersionTable {
 ///
 /// `resolve_sym` resolves external symbols against kernel `__ksymtab` and
 /// already-loaded modules.
+#[inline(never)]
 pub fn load_elf(
     data: &[u8],
     flags: u32,

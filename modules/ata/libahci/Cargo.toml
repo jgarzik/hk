@@ -1,0 +1,17 @@
+[package]
+name = "hk-mod-libahci"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Loadable generic AHCI 1.x SATA HBA library module (libahci.ko)"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+hk-ata-abi = { path = "../ata_abi" }
+
+[lints]
+workspace = true

@@ -578,8 +578,6 @@ hub6, where Linux moves the port (uart_change_port).
   PL011 has no startup or
   shutdown (Linux pl011_startup/pl011_shutdown): its interrupts stay
   on while the port is down.
-- **Virtual terminal gaps (Phase 7.V P9):** `virtio-gpu` 2D is not
-  implemented.
 
 ## Futex gaps
 

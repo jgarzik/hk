@@ -19,7 +19,7 @@ use crate::hw::pci::driver::pci_dev;
 use crate::hw::pci::msix::{MsixHandler, MsixVectors};
 use crate::input::codes::{ABS_CNT, EV_SYN, InputAbsInfo, InputId, SYN_REPORT};
 use crate::input::{
-    InputDev, InputDevConfig, InputDevOps, input_event, input_register_device,
+    InputDev, InputDevConfig, InputDevOps, alloc_absinfo_box, input_event, input_register_device,
     input_unregister_device,
 };
 use crate::irq::IrqRegistration;
@@ -489,6 +489,38 @@ pub unsafe extern "C" fn hk_bio_rq_seg(
     true
 }
 export_symbol!(hk_bio_rq_seg);
+
+/// Copy up to `cap` segments of `bio`'s merged request into `out` in a single
+/// O(N) pass, returning the number of segments written.
+///
+/// # Safety
+/// `bio` must be a live `*const HkBio` and `out` must be writable for `cap`
+/// `HkBioSeg` entries (when `cap > 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_bio_rq_fill_segs(
+    bio: *const HkBio,
+    out: *mut HkBioSeg,
+    cap: usize,
+) -> usize {
+    if bio.is_null() || out.is_null() || cap == 0 {
+        return 0;
+    }
+    // SAFETY: caller guarantees `bio` is live and `out` is writable for `cap` entries.
+    let b = unsafe { &*bio.cast::<Bio>() };
+    // SAFETY: caller contract.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    let mut n = 0usize;
+    for s in b.rq_segs().take(cap) {
+        dst[n] = HkBioSeg {
+            frame: s.frame,
+            offset: s.offset,
+            len: s.len,
+        };
+        n += 1;
+    }
+    n
+}
+export_symbol!(hk_bio_rq_fill_segs);
 
 /// Append a completed `bio` (with status already set via `hk_bio_set_status`)
 /// onto `list` inside `HkMqOps::complete`.
@@ -1615,31 +1647,32 @@ export_symbol!(hk_napi_destroy);
 /// Read one byte from x86 I/O port `port` (returns `0xff` on non-x86).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_ioport_inb(port: u16) -> u8 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::arch::x86_64::io::inb(port)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = port;
-        0xff
-    }
+    crate::arch::ioport_inb(port)
 }
 export_symbol!(hk_ioport_inb);
 
 /// Write one byte to x86 I/O port `port` (no-op on non-x86).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_ioport_outb(port: u16, val: u8) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::arch::x86_64::io::outb(port, val);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (port, val);
-    }
+    crate::arch::ioport_outb(port, val);
 }
 export_symbol!(hk_ioport_outb);
+
+/// Fill `buf[..len]` with cryptographically random bytes from the kernel CSPRNG
+/// (Linux `get_random_bytes`).
+///
+/// # Safety
+/// `buf` must be writable for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_get_random_bytes(buf: *mut u8, len: usize) {
+    if buf.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: caller guarantees `buf[..len]` is valid writable memory.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    let _ = crate::random::get_random_bytes(slice, 0);
+}
+export_symbol!(hk_get_random_bytes);
 
 // ============================================================================
 // 6. Input device C-ABI (`usbhid.ko`, `virtio_input.ko`, `atkbd.ko`, `pcspkr.ko`)
@@ -1893,7 +1926,7 @@ pub unsafe extern "C" fn hk_input_builder_set_abs(
     // SAFETY: caller contract.
     let i = unsafe { *info };
     if cfg.absinfo.is_none() {
-        let Ok(b) = try_box([InputAbsInfo::default(); ABS_CNT]) else {
+        let Ok(b) = alloc_absinfo_box() else {
             return;
         };
         cfg.absinfo = Some(b);
@@ -1986,6 +2019,24 @@ pub unsafe extern "C" fn hk_input_builder_free(builder: *mut HkInputBuilder) {
 }
 export_symbol!(hk_input_builder_free);
 
+/// Helper kept out-of-line so `ModInputBuilder` / `InputDevConfig` (~296 B) are
+/// popped off the kernel stack before `input_register_device()` runs sysfs/uevent.
+#[inline(never)]
+fn build_input_handle(
+    mut b: Box<ModInputBuilder>,
+) -> Result<(Arc<InputDev>, Box<ModInputHandle>), KernelError> {
+    let mod_ops = b.mod_ops.take();
+    let cfg = core::mem::take(&mut b.cfg);
+    drop(b);
+    let dev = InputDev::try_new(cfg)?;
+    let handle = try_box(ModInputHandle {
+        dev: Arc::clone(&dev),
+        mod_ops,
+        unregistered: core::sync::atomic::AtomicBool::new(false),
+    })?;
+    Ok((dev, handle))
+}
+
 /// Construct and register an [`InputDev`] from `builder`.
 ///
 /// Unconditionally consumes `builder` (even on error). Returns an owned
@@ -2004,20 +2055,9 @@ pub unsafe extern "C" fn hk_input_register(
         return core::ptr::null_mut();
     }
     // SAFETY: caller transfers ownership of `builder`.
-    let b = unsafe { *Box::from_raw(builder.cast::<ModInputBuilder>()) };
-    let dev = match InputDev::try_new(b.cfg) {
-        Ok(d) => d,
-        Err(e) => {
-            set_err(err_out, e);
-            return core::ptr::null_mut();
-        }
-    };
-    let handle = match try_box(ModInputHandle {
-        dev: Arc::clone(&dev),
-        mod_ops: b.mod_ops,
-        unregistered: core::sync::atomic::AtomicBool::new(false),
-    }) {
-        Ok(h) => h,
+    let boxed = unsafe { Box::from_raw(builder.cast::<ModInputBuilder>()) };
+    let (dev, handle) = match build_input_handle(boxed) {
+        Ok(pair) => pair,
         Err(e) => {
             set_err(err_out, e);
             return core::ptr::null_mut();
@@ -2126,3 +2166,85 @@ pub unsafe extern "C" fn hk_input_lookup_keycode(dev: *const HkInputDev, index: 
     st.keycode_map.get(index).copied().unwrap_or(0)
 }
 export_symbol!(hk_input_lookup_keycode);
+
+// ============================================================================
+// 2D DRM / fbcon scanout exports (`gfx/mod_drm.rs`)
+// ============================================================================
+
+/// Register a loadable 2D DRM/KMS device (and optionally take over `fbcon`).
+///
+/// Unconditionally takes ownership of `ops.ctx` (calling `ops.drop_ctx` on
+/// error as well as on `hk_drm_unregister` / `hk_drm_put`).
+///
+/// # Safety
+/// `cfg` and `ops` must be valid readable pointers; `out_minor` and `err_out`
+/// may be null or writable. Must be called in sleepable thread context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_drm_register(
+    cfg: *const super::drv_abi::HkDrmConfig,
+    ops: *const super::drv_abi::HkDrmOps,
+    out_minor: *mut u32,
+    err_out: *mut i32,
+) -> *mut super::drv_abi::HkDrmDev {
+    if cfg.is_null() || ops.is_null() {
+        if !ops.is_null() {
+            // SAFETY: `ops` is readable; transfer ownership cleanup on invalid `cfg`.
+            let o = unsafe { *ops };
+            if let Some(f) = o.drop_ctx {
+                // SAFETY: caller transferred `o.ctx` ownership.
+                unsafe { f(o.ctx) };
+            }
+        }
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller guarantees `cfg` and `ops` are valid.
+    let c = unsafe { *cfg };
+    // SAFETY: caller guarantees `ops` is valid.
+    let o = unsafe { *ops };
+    match crate::gfx::mod_drm::ModDrmHandle::register(&c, o) {
+        Ok((handle, minor)) => {
+            if !out_minor.is_null() {
+                // SAFETY: `out_minor` is writable.
+                unsafe { *out_minor = minor };
+            }
+            Box::into_raw(handle).cast::<super::drv_abi::HkDrmDev>()
+        }
+        Err(e) => {
+            set_err(err_out, e);
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_drm_register);
+
+/// Synchronously detach `fbcon`, `/dev/dri/cardN`, and all `.ko` callbacks.
+/// Idempotent; does NOT free the handle (call `hk_drm_put` afterward).
+///
+/// # Safety
+/// `dev` must be null or a valid pointer returned by `hk_drm_register`;
+/// must be called in sleepable thread context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_drm_unregister(dev: *const super::drv_abi::HkDrmDev) {
+    if dev.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let h = unsafe { &*dev.cast::<crate::gfx::mod_drm::ModDrmHandle>() };
+    h.unregister();
+}
+export_symbol!(hk_drm_unregister);
+
+/// Release the driver's `HkDrmDev` handle returned by `hk_drm_register`.
+/// Automatically unregisters first if `hk_drm_unregister` was not yet called.
+///
+/// # Safety
+/// `dev` must be null or an owned pointer returned by `hk_drm_register`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_drm_put(dev: *mut super::drv_abi::HkDrmDev) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { Box::from_raw(dev.cast::<crate::gfx::mod_drm::ModDrmHandle>()) });
+    }
+}
+export_symbol!(hk_drm_put);

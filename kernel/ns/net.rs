@@ -199,7 +199,7 @@ impl NetNamespace {
         let lo = try_arc(loopback_device(try_arc(LoopbackOps)?))?;
         let nodes = super::tree::Nodes::new()?;
         let common = super::NsCommon::new(super::inum::Inum::alloc()?);
-        let ns = Self::fresh(common, user_ns.clone())?;
+        let ns = Self::fresh_arc(common, user_ns.clone())?;
         // Linux tcp_sk_init: init_net's default congestion control
         let ca = crate::net::INIT_NET_NS
             .sysctl
@@ -222,33 +222,48 @@ impl NetNamespace {
                 d.store(s.load(Ordering::Relaxed), Ordering::Relaxed);
             }
         }
-        let ns = try_arc(ns)?;
         Ok(Self::attach(ns, lo, nodes))
     }
 
     /// The initial namespace (boot: failure cannot be reported)
     fn new_init() -> NetRef {
-        let ns = Self::fresh(
+        let ns = Self::fresh_arc(
             super::NsCommon::init(super::inum::Inum::fixed(super::inum::NET_INIT)),
             super::INIT_USER_NS.clone(),
-        );
-        let ns = arc_nofail(ns.expect("init_net: no memory at boot"));
+        )
+        .expect("init_net: no memory at boot");
         let lo = arc_nofail(loopback_device(arc_nofail(LoopbackOps)));
         Self::attach(ns, lo, super::tree::Nodes::nofail())
     }
 
-    /// A namespace's state, before it is listed and has its loopback
-    fn fresh(ns: super::NsCommon, user_ns: Arc<super::UserNamespace>) -> Result<Self, KernelError> {
-        Ok(Self {
+    /// Allocate and initialize a namespace directly inside an `Arc` via
+    /// `try_arc_with` so the ~1.5 KiB `NetNamespace` never sits on the stack.
+    #[inline(never)]
+    fn fresh_arc(
+        ns: super::NsCommon,
+        user_ns: Arc<super::UserNamespace>,
+    ) -> Result<Arc<Self>, KernelError> {
+        let fib = Fib::new()?;
+        let sysctls = try_arc(Default::default())?;
+        let mib = crate::net::mib::NetMib::new()?;
+        let tcp_net = try_arc(Default::default())?;
+        let hash_mix = crate::random::get_random_u32();
+        let ip_id_key = [
+            (u64::from(crate::random::get_random_u32()) << 32)
+                | u64::from(crate::random::get_random_u32()),
+            (u64::from(crate::random::get_random_u32()) << 32)
+                | u64::from(crate::random::get_random_u32()),
+        ];
+        crate::util::kalloc::try_arc_with(|| Self {
             // Linux net->net_cookie: the namespace's id
             id: ns.ns_id,
             // Linux preinit_net
-            hash_mix: crate::random::get_random_u32(),
+            hash_mix,
             ns,
             user_ns,
             devices: RcuList::new(),
             next_ifindex: AtomicU32::new(1),
-            fib: Fib::new()?,
+            fib,
             nexthops: crate::net::inet::nexthop::NhTable::new(),
             fnhe_genid: AtomicU32::new(0),
             nl: Default::default(),
@@ -257,21 +272,16 @@ impl NetNamespace {
             sysctl: Default::default(),
             devconf_all: crate::net::inet::devconf::DevConf::all(),
             devconf_dflt: crate::net::inet::devconf::DevConf::dflt(),
-            sysctls: try_arc(Default::default())?,
+            sysctls,
             frags: Default::default(),
             peers: Default::default(),
             icmp: Default::default(),
             ping: Default::default(),
             unix: Default::default(),
             packet: Default::default(),
-            ip_id_key: [
-                (u64::from(crate::random::get_random_u32()) << 32)
-                    | u64::from(crate::random::get_random_u32()),
-                (u64::from(crate::random::get_random_u32()) << 32)
-                    | u64::from(crate::random::get_random_u32()),
-            ],
-            mib: crate::net::mib::NetMib::new()?,
-            tcp_net: try_arc(Default::default())?,
+            ip_id_key,
+            mib,
+            tcp_net,
             loopback: RwLock::new(None),
             active: AtomicUsize::new(0),
             cleanup_next: AtomicPtr::new(null_mut()),

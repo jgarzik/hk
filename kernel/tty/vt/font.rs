@@ -108,20 +108,26 @@ pub fn con_set_cmap(arg: u64, perm: bool) -> Result<(), KernelError> {
     let mut cmap = [0u8; 48];
     copy_from_user(&mut cmap, arg, 48)?;
 
+    let mut vcs: Vec<(usize, alloc::sync::Arc<super::vc::Vc>)> = Vec::new();
+    vcs.try_reserve_exact(MAX_NR_CONSOLES)
+        .map_err(|_| KernelError::OutOfMemory)?;
     let mut g = CONSOLE_SEM.lock();
     g.default_cmap = cmap;
     let fg = FG_CONSOLE.load(Ordering::Acquire);
-    let vcs: [Option<alloc::sync::Arc<super::vc::Vc>>; MAX_NR_CONSOLES] = {
+    {
         let tbl = VC_TABLE.lock();
-        core::array::from_fn(|i| tbl[i].clone())
-    };
-    for (i, vc_opt) in vcs.iter().enumerate() {
-        let Some(vc) = vc_opt else { continue };
+        for (i, slot) in tbl.iter().enumerate() {
+            if let Some(vc) = slot {
+                vcs.push((i, alloc::sync::Arc::clone(vc)));
+            }
+        }
+    }
+    for (i, vc) in &vcs {
         // SAFETY: `CONSOLE_SEM` is held.
         let sw = unsafe { vc.ctl() }.sw;
         let mut st = vc.draw.lock();
         st.palette = cmap;
-        if i == fg && !st.kd_graphics {
+        if *i == fg && !st.kd_graphics {
             sw.con_set_palette(&st);
             st.mark_dirty_all();
             st.flush_to(sw);
@@ -136,14 +142,15 @@ pub fn con_set_cmap(arg: u64, perm: bool) -> Result<(), KernelError> {
 
 pub fn con_get_scrnmap(arg: u64) -> Result<(), KernelError> {
     let fg = FG_CONSOLE.load(Ordering::Acquire);
-    let umap = get_user_uniscrnmap();
+    let mut umap = crate::util::kalloc::try_box_array(|| 0u16)?;
+    *umap = get_user_uniscrnmap();
     let mut out = [0u8; 256];
     {
         let _g = CONSOLE_SEM.lock();
         let vc = VC_TABLE.lock()[fg].clone();
         if let Some(vc) = vc {
             let st = vc.draw.lock();
-            let custom = st.unimap.as_deref();
+            let custom = st.unimap.as_deref().map(Vec::as_slice);
             for (i, &u) in umap.iter().enumerate() {
                 let g = uni_to_glyph_with(u32::from(u), custom, false);
                 out[i] = if g <= 0xff { g as u8 } else { 0 };
@@ -174,15 +181,14 @@ pub fn con_set_scrnmap(arg: u64, perm: bool) -> Result<(), KernelError> {
 }
 
 pub fn con_get_uniscrnmap(arg: u64) -> Result<(), KernelError> {
-    let umap = {
+    let mut umap = crate::util::kalloc::try_box_array(|| 0u16)?;
+    {
         let _g = CONSOLE_SEM.lock();
-        get_user_uniscrnmap()
-    };
-    let mut bytes = [0u8; 512];
-    for (i, &u) in umap.iter().enumerate() {
-        bytes[i * 2..i * 2 + 2].copy_from_slice(&u.to_ne_bytes());
+        *umap = get_user_uniscrnmap();
     }
-    copy_to_user(arg, &bytes)?;
+    // SAFETY: `[u16; 256]` is 512 initialized native-endian bytes with no padding.
+    let bytes = unsafe { core::slice::from_raw_parts(umap.as_ptr().cast::<u8>(), 512) };
+    copy_to_user(arg, bytes)?;
     Ok(())
 }
 
@@ -190,20 +196,20 @@ pub fn con_set_uniscrnmap(arg: u64, perm: bool) -> Result<(), KernelError> {
     if !perm {
         return Err(KernelError::NotPermitted);
     }
-    let mut bytes = [0u8; 512];
-    copy_from_user(&mut bytes, arg, 512)?;
-    let mut umap = [0u16; 256];
-    for i in 0..256 {
-        umap[i] = u16::from_ne_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
-    }
+    let mut umap = crate::util::kalloc::try_box_array(|| 0u16)?;
+    // SAFETY: `[u16; 256]` is 512 writable bytes with no padding.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(umap.as_mut_ptr().cast::<u8>(), 512) };
+    copy_from_user(bytes, arg, 512)?;
     let _g = CONSOLE_SEM.lock();
-    set_user_uniscrnmap(umap);
+    set_user_uniscrnmap(*umap);
     Ok(())
 }
 
 // =============================================================================
 // Unicode-to-font maps (`GIO_UNIMAP` / `PIO_UNIMAP` / `PIO_UNIMAPCLR`)
 // =============================================================================
+
+type SharedUnimap = alloc::sync::Arc<Vec<(u16, u16)>>;
 
 pub fn con_clear_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelError> {
     if !perm {
@@ -212,15 +218,35 @@ pub fn con_clear_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), Kerne
     // Linux `do_unimap_ioctl(PIO_UNIMAPCLR)` validates the `struct unimapinit` (6 bytes) pointer.
     let mut ui = [0u8; 6];
     copy_from_user(&mut ui, arg, 6)?;
-    let _g = CONSOLE_SEM.lock();
-    let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
-        return Err(KernelError::NoDeviceOrAddress);
+    let empty = crate::util::kalloc::try_arc(Vec::new())?;
+    // Pre-reserve outside spinlocks so `old_maps.push` never allocates atomically.
+    let mut old_maps: Vec<SharedUnimap> = Vec::new();
+    old_maps
+        .try_reserve_exact(super::MAX_NR_CONSOLES)
+        .map_err(|_| KernelError::OutOfMemory)?;
+    let old_global = {
+        let mut g = CONSOLE_SEM.lock();
+        if VC_TABLE.lock()[vc_idx].is_none() {
+            return Err(KernelError::NoDeviceOrAddress);
+        }
+        let prev_g = g.unimap.replace(alloc::sync::Arc::clone(&empty));
+        for i in 0..super::MAX_NR_CONSOLES {
+            let Some(vc) = VC_TABLE.lock()[i].clone() else {
+                continue;
+            };
+            if let Some(prev) = vc
+                .draw
+                .lock()
+                .unimap
+                .replace(alloc::sync::Arc::clone(&empty))
+            {
+                old_maps.push(prev);
+            }
+        }
+        prev_g
     };
-    // SAFETY: `CONSOLE_SEM` is held.
-    let ctl = unsafe { vc.ctl_mut() };
-    ctl.unimap = Some(Vec::new());
-    let old = vc.draw.lock().unimap.replace(Vec::new());
-    drop(old);
+    drop(old_global);
+    drop(old_maps);
     Ok(())
 }
 
@@ -249,56 +275,77 @@ pub fn con_set_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
         }
     }
 
-    let _g = CONSOLE_SEM.lock();
-    let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
-        return Err(KernelError::NoDeviceOrAddress);
-    };
-    // SAFETY: `CONSOLE_SEM` is held.
-    let ctl = unsafe { vc.ctl_mut() };
-    let pairs = match ctl.unimap.take() {
-        Some(v) => v,
-        None => default_unimap_pairs()?,
-    };
-    // O(N log N) merge: tag existing entries with seq 0 and incoming valid entries
-    // with 1..=ct, sort by (unicode, seq), then keep the last entry per unicode.
-    let mut merged: Vec<(u16, usize, u16)> = Vec::new();
-    let total_cap = pairs.len().saturating_add(user_pairs.len());
-    if merged.try_reserve_exact(total_cap).is_err() {
-        ctl.unimap = Some(pairs);
-        return Err(KernelError::OutOfMemory);
-    }
-    for &(u, f) in &pairs {
-        merged.push((u, 0, f));
-    }
-    for (i, p) in user_pairs.into_iter().enumerate() {
-        if p.fontpos < MAX_FONT_GLYPHS as u16 {
-            merged.push((p.unicode, i + 1, p.fontpos));
+    // Pre-reserve outside spinlocks so `old_maps.push` never allocates atomically.
+    let mut old_maps: Vec<SharedUnimap> = Vec::new();
+    old_maps
+        .try_reserve_exact(super::MAX_NR_CONSOLES)
+        .map_err(|_| KernelError::OutOfMemory)?;
+    let old_global = {
+        let mut g = CONSOLE_SEM.lock();
+        if VC_TABLE.lock()[vc_idx].is_none() {
+            return Err(KernelError::NoDeviceOrAddress);
         }
-    }
-    merged.sort_unstable_by_key(|&(u, seq, _)| (u, seq));
-    let mut new_pairs: Vec<(u16, u16)> = Vec::new();
-    if new_pairs.try_reserve_exact(merged.len()).is_err() {
-        ctl.unimap = Some(pairs);
-        return Err(KernelError::OutOfMemory);
-    }
-    for (u, _, f) in merged {
-        if let Some(last) = new_pairs.last_mut()
-            && last.0 == u
-        {
-            last.1 = f;
-        } else {
-            new_pairs.push((u, f));
+        let base_pairs: Vec<(u16, u16)> = match g.unimap.as_deref() {
+            Some(v) => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(v.len())
+                    .map_err(|_| KernelError::OutOfMemory)?;
+                copy.extend_from_slice(v);
+                copy
+            }
+            None => default_unimap_pairs()?,
+        };
+        // O(N log N) merge: pack (unicode:16, seq:32, fontpos:16) into u64 so
+        // sorting uses minimal stack and half the memory; keep last entry per unicode.
+        let mut merged: Vec<u64> = Vec::new();
+        let total_cap = base_pairs.len().saturating_add(user_pairs.len());
+        merged
+            .try_reserve_exact(total_cap)
+            .map_err(|_| KernelError::OutOfMemory)?;
+        for &(u, f) in &base_pairs {
+            merged.push((u64::from(u) << 48) | u64::from(f));
         }
-    }
-    let mut mirror = Vec::new();
-    if mirror.try_reserve_exact(new_pairs.len()).is_err() {
-        ctl.unimap = Some(pairs);
-        return Err(KernelError::OutOfMemory);
-    }
-    mirror.extend_from_slice(&new_pairs);
-    ctl.unimap = Some(new_pairs);
-    let old = vc.draw.lock().unimap.replace(mirror);
-    drop(old);
+        for (i, p) in user_pairs.into_iter().enumerate() {
+            if p.fontpos < MAX_FONT_GLYPHS as u16 {
+                let seq = (i as u64 + 1) & 0xffff_ffff;
+                merged.push((u64::from(p.unicode) << 48) | (seq << 16) | u64::from(p.fontpos));
+            }
+        }
+        merged.sort_unstable();
+        let mut new_pairs: Vec<(u16, u16)> = Vec::new();
+        new_pairs
+            .try_reserve_exact(merged.len())
+            .map_err(|_| KernelError::OutOfMemory)?;
+        for packed in merged {
+            let u = (packed >> 48) as u16;
+            let f = (packed & 0xffff) as u16;
+            if let Some(last) = new_pairs.last_mut()
+                && last.0 == u
+            {
+                last.1 = f;
+            } else {
+                new_pairs.push((u, f));
+            }
+        }
+        let shared = crate::util::kalloc::try_arc(new_pairs)?;
+        let prev_g = g.unimap.replace(alloc::sync::Arc::clone(&shared));
+        for i in 0..super::MAX_NR_CONSOLES {
+            let Some(vc) = VC_TABLE.lock()[i].clone() else {
+                continue;
+            };
+            if let Some(prev) = vc
+                .draw
+                .lock()
+                .unimap
+                .replace(alloc::sync::Arc::clone(&shared))
+            {
+                old_maps.push(prev);
+            }
+        }
+        prev_g
+    };
+    drop(old_global);
+    drop(old_maps);
     Ok(())
 }
 
@@ -310,13 +357,11 @@ pub fn con_get_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
     let ct = usize::from(desc.entry_ct);
 
     let pairs: Vec<(u16, u16)> = {
-        let _g = CONSOLE_SEM.lock();
-        let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
+        let g = CONSOLE_SEM.lock();
+        if VC_TABLE.lock()[vc_idx].is_none() {
             return Err(KernelError::NoDeviceOrAddress);
-        };
-        // SAFETY: `CONSOLE_SEM` is held.
-        let ctl = unsafe { vc.ctl() };
-        match ctl.unimap.as_ref() {
+        }
+        match g.unimap.as_deref() {
             Some(v) => {
                 let mut copy = Vec::new();
                 copy.try_reserve_exact(v.len())

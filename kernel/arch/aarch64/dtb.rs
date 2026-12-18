@@ -127,7 +127,7 @@ fn extract_cpus(dt: &DeviceTree<'_>) -> Vec<CpuInfo> {
     }
 
     // Sort by CPU ID for consistency
-    cpus.sort_by_key(|c| c.hw_cpu_id);
+    cpus.sort_unstable_by_key(|c| c.hw_cpu_id);
 
     cpus
 }

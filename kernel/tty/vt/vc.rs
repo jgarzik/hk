@@ -78,9 +78,11 @@ pub const DEFAULT_PALETTE: [u8; 48] = [
     0xff, 0xff, 0xff, // 15: white
 ];
 
-/// Maximum columns/rows allowed for resize (Linux `vc_resize` bounds).
+/// Maximum columns/rows and total cells allowed for VT resize (bounds screen +
+/// unicode buffer to 1.5 MiB so fills/scrolls under `Vc.draw` cannot stall CPUs).
 pub const MAX_COLS: usize = 32767;
 pub const MAX_ROWS: usize = 32767;
+pub const MAX_VT_CELLS: usize = 256 * 1024;
 
 /// Control-plane VC state accessed exclusively under `CONSOLE_SEM`.
 pub struct VcCtl {
@@ -92,8 +94,6 @@ pub struct VcCtl {
     pub vt_newvt: Option<usize>,
     /// Active renderer backend for this VC.
     pub sw: &'static dyn Consw,
-    /// Per-VC custom sorted `(unicode, fontpos)` map (`None` = default CP437).
-    pub unimap: Option<Vec<(u16, u16)>>,
 }
 
 /// Draw-locked state for one virtual console (Linux `struct vc_data` screen fields).
@@ -174,8 +174,8 @@ pub struct VcState {
     pub palette: [u8; 48],
     /// High-font bitmask for 512-glyph fonts (`0` for 256-glyph, `0x0800` on vgacon, `0x0100` on fbcon).
     pub hi_font_mask: u16,
-    /// Mirror of `VcCtl.unimap` for zero-alloc lookup under `Vc.draw` (`None` = default CP437).
-    pub unimap: Option<Vec<(u16, u16)>>,
+    /// Shared active renderer Unicode-to-font map for zero-alloc lookup under `Vc.draw` (`None` = default CP437).
+    pub unimap: Option<Arc<Vec<(u16, u16)>>>,
     /// Dirty row bitset (rows 0..128; rows >= 128 mark full redraw).
     dirty_lo: u64,
     dirty_hi: u64,
@@ -286,6 +286,42 @@ impl VcState {
         self.dirty_all = false;
     }
 
+    /// Flush any pending dirty rows in `top..bottom` to `sw` (without touching
+    /// the cursor) before hardware `con_scroll` copies renderer memory, so
+    /// newly written lines on the bottom/top row are never lost during scroll.
+    fn flush_dirty_for_scroll(&mut self, sw: &dyn Consw, top: usize, bottom: usize) {
+        if self.kd_graphics {
+            return;
+        }
+        if self.dirty_all {
+            for row in 0..self.rows {
+                let start = row * self.cols;
+                sw.con_putcs(self, &self.screen[start..start + self.cols], row, 0);
+            }
+            self.clear_dirty();
+            return;
+        }
+        let end = bottom.min(self.rows);
+        for row in top..end {
+            let dirty = if row < 64 {
+                (self.dirty_lo & (1u64 << row)) != 0
+            } else if row < 128 {
+                (self.dirty_hi & (1u64 << (row - 64))) != 0
+            } else {
+                true
+            };
+            if dirty {
+                let start = row * self.cols;
+                sw.con_putcs(self, &self.screen[start..start + self.cols], row, 0);
+                if row < 64 {
+                    self.dirty_lo &= !(1u64 << row);
+                } else if row < 128 {
+                    self.dirty_hi &= !(1u64 << (row - 64));
+                }
+            }
+        }
+    }
+
     /// Flush dirty rows to `sw` and update cursor position.
     pub fn flush_to(&mut self, sw: &dyn Consw) {
         if self.kd_graphics {
@@ -389,10 +425,11 @@ impl VcState {
 
     /// Invert foreground/background on every cell (Linux `invert_screen`, DECSCNM).
     pub fn invert_screen(&mut self) {
+        let hi = self.hi_font_mask;
         for cell in &mut self.screen {
-            let a = (*cell >> 8) as u8;
+            let (glyph, a) = Self::decode_cell_with(hi, *cell);
             let inv = (a & 0x88) | (a.rotate_left(4) & 0x77);
-            *cell = (u16::from(inv) << 8) | (*cell & 0xff);
+            *cell = Self::encode_cell_with(hi, glyph, inv);
         }
         self.update_attr(None);
         self.mark_dirty_all();
@@ -594,6 +631,11 @@ impl VcState {
         if bottom > self.rows || top >= bottom || nr == 0 {
             return;
         }
+        if let Some(s) = sw
+            && s.supports_hw_scroll()
+        {
+            self.flush_dirty_for_scroll(s, top, bottom);
+        }
         let region = bottom - top;
         let nr = nr.min(region);
         let cols = self.cols;
@@ -622,6 +664,11 @@ impl VcState {
     pub fn scrdown(&mut self, top: usize, bottom: usize, nr: usize, sw: Option<&dyn Consw>) {
         if bottom > self.rows || top >= bottom || nr == 0 {
             return;
+        }
+        if let Some(s) = sw
+            && s.supports_hw_scroll()
+        {
+            self.flush_dirty_for_scroll(s, top, bottom);
         }
         let region = bottom - top;
         let nr = nr.min(region);
@@ -690,7 +737,8 @@ impl VcState {
     /// Map Unicode codepoint `ch` to a font glyph index using this VC's unimap.
     #[inline]
     pub fn conv_uni_to_glyph(&self, ch: u32) -> u16 {
-        uni_to_glyph_with(ch, self.unimap.as_deref(), self.hi_font_mask != 0)
+        let custom = self.unimap.as_deref().map(Vec::as_slice);
+        uni_to_glyph_with(ch, custom, self.hi_font_mask != 0)
     }
 
     /// Encode glyph `0..512` and VGA attribute byte into a 16-bit screen cell.
@@ -801,7 +849,10 @@ impl VcState {
         }
         let new_cells = new_cols
             .checked_mul(new_rows)
-            .ok_or(KernelError::OutOfMemory)?;
+            .ok_or(KernelError::InvalidArgument)?;
+        if new_cells > MAX_VT_CELLS {
+            return Err(KernelError::InvalidArgument);
+        }
         let new_screen = try_vec(new_cells, 0x0720u16)?;
         let new_uni = try_vec(new_cells, u32::from(b' '))?;
         Ok((new_screen, new_uni))
@@ -901,7 +952,7 @@ impl Vc {
             state.rows = rows;
             state.resize(init_cols, init_rows)?;
         }
-        crate::util::kalloc::try_arc(Self {
+        crate::util::kalloc::try_arc_with(|| Self {
             num,
             draw: IrqSpinlock::new(state),
             kd_mode: AtomicU8::new(KD_TEXT),
@@ -911,7 +962,6 @@ impl Vc {
                 vt_pid: None,
                 vt_newvt: None,
                 sw,
-                unimap: None,
             }),
         })
     }
@@ -982,5 +1032,135 @@ mod tests {
         assert_eq!(s.screen[0] & 0xff, u16::from(b'c'));
         assert_eq!(s.screen[6] & 0xff, u16::from(b'd'));
         assert_eq!(s.y, 1);
+    }
+
+    #[test]
+    fn scrup_and_scrdown_flush_dirty_rows_before_hw_scroll() {
+        struct MockVga {
+            cols: usize,
+            rows: usize,
+            cells: IrqSpinlock<Vec<u16>>,
+        }
+        impl Consw for MockVga {
+            fn name(&self) -> &'static str {
+                "mockvga"
+            }
+            fn con_startup(&self) -> bool {
+                true
+            }
+            fn con_init(&self, _vc: &mut VcState, _init: bool) {}
+            fn con_deinit(&self, _vc: &mut VcState) {}
+            fn con_clear(&self, vc: &VcState, sy: usize, sx: usize, h: usize, w: usize) {
+                let mut g = self.cells.lock();
+                for r in sy..(sy + h).min(self.rows) {
+                    for c in sx..(sx + w).min(self.cols) {
+                        g[r * self.cols + c] = vc.erase_char;
+                    }
+                }
+            }
+            fn con_putcs(&self, _vc: &VcState, cells: &[u16], ypos: usize, xpos: usize) {
+                let mut g = self.cells.lock();
+                for (i, &c) in cells.iter().enumerate() {
+                    if xpos + i < self.cols && ypos < self.rows {
+                        g[ypos * self.cols + xpos + i] = c;
+                    }
+                }
+            }
+            fn con_cursor(&self, _vc: &VcState, _enable: bool) {}
+            fn supports_hw_scroll(&self) -> bool {
+                true
+            }
+            fn con_scroll(
+                &self,
+                vc: &VcState,
+                top: usize,
+                bottom: usize,
+                dir: ScrollDir,
+                lines: usize,
+            ) -> bool {
+                let mut g = self.cells.lock();
+                let region = bottom - top;
+                let nr = lines.min(region);
+                let mv = (region - nr) * self.cols;
+                match dir {
+                    ScrollDir::Up => {
+                        g.copy_within(
+                            (top + nr) * self.cols..(top + nr) * self.cols + mv,
+                            top * self.cols,
+                        );
+                        g[(bottom - nr) * self.cols..bottom * self.cols].fill(vc.erase_char);
+                    }
+                    ScrollDir::Down => {
+                        g.copy_within(
+                            top * self.cols..top * self.cols + mv,
+                            (top + nr) * self.cols,
+                        );
+                        g[top * self.cols..(top + nr) * self.cols].fill(vc.erase_char);
+                    }
+                }
+                true
+            }
+            fn con_switch(&self, _vc: &VcState) -> bool {
+                true
+            }
+            fn con_blank(&self, _vc: &VcState, _mode: super::super::consw::BlankMode) -> bool {
+                false
+            }
+        }
+
+        let vga = MockVga {
+            cols: 10,
+            rows: 4,
+            cells: IrqSpinlock::new(alloc::vec![0x0720; 40]),
+        };
+        let mut s = VcState::try_new(10, 4).unwrap();
+        s.flush_to(&vga);
+
+        // Write "hello\r\n" on the bottom row in one chunk (mirrors echo hello on row 24).
+        s.gotoxy(0, 3);
+        for &b in b"hello\r\n" {
+            s.write_basic_byte(b, Some(&vga), false);
+        }
+        s.flush_to(&vga);
+        assert_eq!(*vga.cells.lock(), s.screen);
+        assert_eq!(vga.cells.lock()[2 * 10] & 0xff, u16::from(b'h'));
+
+        // Write "top" on row 0 and immediately scroll down via RI.
+        s.gotoxy(0, 0);
+        for &b in b"top" {
+            s.write_basic_byte(b, Some(&vga), false);
+        }
+        s.ri(Some(&vga));
+        s.flush_to(&vga);
+        assert_eq!(*vga.cells.lock(), s.screen);
+        assert_eq!(vga.cells.lock()[1 * 10] & 0xff, u16::from(b't'));
+    }
+
+    #[test]
+    fn alloc_buffers_caps_total_cells() {
+        assert_eq!(
+            VcState::alloc_buffers(16000, 32000),
+            Err(KernelError::InvalidArgument)
+        );
+        assert!(VcState::alloc_buffers(160, 50).is_ok());
+    }
+
+    #[test]
+    fn hi_font_invert_and_decaln_preserve_512_glyphs() {
+        for hi in [0x0100u16, 0x0800u16] {
+            let mut s = VcState::try_new(4, 2).unwrap();
+            s.set_hi_font_mask(hi);
+            s.screen[0] = s.encode_cell(300, 0x07);
+            s.invert_screen();
+            let (glyph, attr) = VcState::decode_cell_with(hi, s.screen[0]);
+            assert_eq!(glyph, 300);
+            assert_eq!(attr & 0x77, 0x70);
+
+            // DECALN (`ESC # 8`) must encode 'E' with the active hi_font_mask.
+            let mut resp = super::super::parse::RespBuf::new();
+            super::super::parse::write_parsed(&mut s, b"\x1b#8", None, &mut resp);
+            let (g_e, _) = VcState::decode_cell_with(hi, s.screen[0]);
+            assert_eq!(g_e, u16::from(b'E'));
+        }
     }
 }

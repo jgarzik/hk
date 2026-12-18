@@ -33,26 +33,31 @@ pub struct Mib<const N: usize> {
 
 impl<const N: usize> Mib<N> {
     /// All zero, a part per possible CPU (Linux alloc_percpu); ENOMEM.
-    /// Out of line: each part is made on its frame before it is pushed,
-    /// and a namespace makes six MIBs
+    /// Zeroes the heap backing directly so `Part<N>` (~1.15 KiB for N=136)
+    /// is never constructed on the kernel stack.
     #[inline(never)]
     fn new() -> Result<Self, KernelError> {
         let n = crate::cpu::nr_possible() as usize;
-        let mut v = crate::util::kmem::KVec::try_with_capacity(n)?;
-        for _ in 0..n {
-            v.try_push(Part([const { AtomicU64::new(0) }; N]))?;
+        let mut v = crate::util::kmem::KVec::<Part<N>>::try_with_capacity(n)?.into_vec();
+        // SAFETY: `Part<N>` wraps `[AtomicU64; N]`, for which all-zero bytes
+        // are a valid `AtomicU64::new(0)` representation, and `v` has capacity >= n.
+        unsafe {
+            core::ptr::write_bytes(v.as_mut_ptr(), 0, n);
+            v.set_len(n);
         }
-        Ok(Self {
-            parts: v.into_vec(),
-        })
+        Ok(Self { parts: v })
     }
 
     /// [`new`](Self::new) for a structure made where allocation cannot
     /// fail (a network device: Linux alloc_netdev's pcpu stats)
     pub fn new_nofail() -> Self {
         let n = crate::cpu::nr_possible() as usize;
-        let mut v = alloc::vec::Vec::with_capacity(n);
-        v.resize_with(n, || Part([const { AtomicU64::new(0) }; N]));
+        let mut v = alloc::vec::Vec::<Part<N>>::with_capacity(n);
+        // SAFETY: same all-zero `AtomicU64` invariant as `new()`.
+        unsafe {
+            core::ptr::write_bytes(v.as_mut_ptr(), 0, n);
+            v.set_len(n);
+        }
         Self { parts: v }
     }
 

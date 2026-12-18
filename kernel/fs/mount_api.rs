@@ -550,7 +550,7 @@ fn copy_ext_struct<T: crate::util::pod::FromBytes + crate::util::pod::IntoBytes>
 fn install_opath_fd(path: Path, cloexec: bool) -> KernelResult<i64> {
     let fl = fflags::O_PATH | if cloexec { fflags::O_CLOEXEC } else { 0 };
     let (mnt, dentry) = path.into_parts();
-    let file = File::new(dentry, Some(mnt), fl, &EMPTY_FOPS).alloc()?;
+    let file = File::try_alloc(dentry, Some(mnt), fl, &EMPTY_FOPS)?;
     let fd = fd_install(file, if cloexec { fflags::O_CLOEXEC } else { 0 })?;
     Ok(i64::from(fd))
 }
@@ -1046,7 +1046,7 @@ pub fn sys_statmount(
     let data = statmount_lookup(req.mnt_id)?;
     let req_mask = req.param;
 
-    let mut out = UserStatMount::default();
+    let mut out = crate::util::kalloc::try_box_with(UserStatMount::default)?;
     let mut got_mask = 0u64;
     let mut strings: Vec<u8> = Vec::new();
     let str_budget = bufsize.saturating_sub(ksize);
@@ -1110,7 +1110,7 @@ pub fn sys_statmount(
     out.size = (ksize + strings.len()) as u32;
 
     if bufsize >= ksize {
-        put_user(buf_ptr.addr(), out).map_err(|_| KernelError::BadAddress)?;
+        copy_to_user(buf_ptr.addr(), out.as_bytes()).map_err(|_| KernelError::BadAddress)?;
         if !strings.is_empty() {
             let dst = buf_ptr
                 .addr()

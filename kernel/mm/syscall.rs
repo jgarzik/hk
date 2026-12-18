@@ -200,7 +200,7 @@ pub fn do_mmap(
     if let Some(f) = &file
         && let Err(e) = mmap_file_ok(f, prot, is_shared)
             .and_then(|()| f.f_op.mmap(f, is_shared))
-            .and_then(|()| f.f_op.mmap_offset(f, pgoff * PAGE_SIZE))
+            .and_then(|()| f.f_op.mmap_range(f, pgoff * PAGE_SIZE, length))
     {
         return Err(e);
     }

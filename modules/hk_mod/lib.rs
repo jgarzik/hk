@@ -17,6 +17,7 @@ pub mod blk;
 pub mod chardev;
 pub mod dev;
 pub mod dma;
+pub mod drm;
 pub mod drv_abi;
 pub mod err;
 pub mod fs;
@@ -114,6 +115,14 @@ pub fn nr_cpu_ids() -> u32 {
 pub fn group_cpus_first_cpu(group: u32, nr_cpus: u32, nr_groups: u32) -> u32 {
     // SAFETY: pure kernel helper.
     unsafe { drv_abi::hk_group_cpus_first_cpu(group, nr_cpus, nr_groups) }
+}
+
+/// Fill `buf` with random bytes from the kernel CSPRNG (Linux `get_random_bytes`).
+pub fn get_random_bytes(buf: &mut [u8]) {
+    if !buf.is_empty() {
+        // SAFETY: `buf` is valid writable memory for `buf.len()` bytes.
+        unsafe { drv_abi::hk_get_random_bytes(buf.as_mut_ptr(), buf.len()) };
+    }
 }
 
 /// Maximum module name length (must match `hk_kernel::module::MODULE_NAME_LEN`).

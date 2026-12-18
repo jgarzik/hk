@@ -129,7 +129,7 @@ impl ClientMasks {
 }
 
 struct ClientRing {
-    buf: [InputEvent; CLIENT_RING_CAP],
+    buf: alloc::boxed::Box<[InputEvent; CLIENT_RING_CAP]>,
     head: usize,
     tail: usize,
     /// Events up to `packet_head` belong to completed `SYN_REPORT` frames.
@@ -138,14 +138,15 @@ struct ClientRing {
 }
 
 impl ClientRing {
-    fn new() -> Self {
-        Self {
-            buf: [InputEvent::default(); CLIENT_RING_CAP],
+    fn try_new() -> Result<Self, KernelError> {
+        let buf = crate::util::kalloc::try_box_array(InputEvent::default)?;
+        Ok(Self {
+            buf,
             head: 0,
             tail: 0,
             packet_head: 0,
             masks: ClientMasks::allow_all(),
-        }
+        })
     }
 
     #[inline]
@@ -163,6 +164,11 @@ impl ClientRing {
     /// Returns `true` if a packet completed and waiters should be woken.
     fn push(&mut self, ev: InputEvent) -> bool {
         if !self.masks.allows(ev.type_, ev.code) {
+            return false;
+        }
+        // Drop empty SYN_REPORT packets when every preceding event was masked out
+        // (Linux `evdev_pass_values`), avoiding spurious reader wakeups.
+        if ev.type_ == EV_SYN && ev.code == SYN_REPORT && self.packet_head == self.head {
             return false;
         }
         let mask = CLIENT_RING_CAP - 1;
@@ -338,10 +344,17 @@ impl CharDevice for EvdevSlotCharDevice {
         };
         input_open_device(&handle)?;
 
-        let client = match try_arc(EvdevClient {
+        let ring = match ClientRing::try_new() {
+            Ok(r) => r,
+            Err(e) => {
+                input_close_device(&handle);
+                return Err(e);
+            }
+        };
+        let client = match crate::util::kalloc::try_arc_with(|| EvdevClient {
             id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             evdev: Arc::clone(&evdev),
-            ring: IrqSpinlock::new(ClientRing::new()),
+            ring: IrqSpinlock::new(ring),
             wq: WaitQueue::new(),
             clk_type: AtomicU8::new(CLOCK_REALTIME as u8),
             revoked: AtomicBool::new(false),

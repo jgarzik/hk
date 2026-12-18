@@ -791,3 +791,28 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
 pub fn irq_canonicalize(irq: i32) -> i32 {
     irq
 }
+
+/// AArch64 has no legacy x86 port I/O space; reads return floating-bus `0xff`.
+#[inline]
+pub fn ioport_inb(_port: u16) -> u8 {
+    0xff
+}
+
+/// AArch64 has no legacy x86 port I/O space; writes are a no-op.
+#[inline]
+pub fn ioport_outb(_port: u16, _val: u8) {}
+
+/// Generic `K_RAW` scancode emulation on non-x86 architectures.
+pub fn emulate_raw_scancode(
+    keycode: u16,
+    up_flag: u8,
+    _alt_held: bool,
+    out: &mut [u8; 4],
+) -> usize {
+    if keycode <= 127 {
+        out[0] = (keycode as u8) | up_flag;
+        1
+    } else {
+        0
+    }
+}

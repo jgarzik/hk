@@ -33,9 +33,7 @@ use super::{
     CLOSE, ESTABLISHED, LISTEN, SUN_PATH, UnixSock, add_creds, family, find_other, peek_fds, queue,
     rcv_shut, ucb, ucb_mut, unix_len, unix_skb, validate,
 };
-use crate::mm::page_alloc::Gfp;
 use crate::net::skb::SkBuff;
-use crate::util::kalloc::try_arc_gfp;
 
 /// Linux unix_may_send: `other` (whose peer is `other_peer`) takes
 /// messages from `s` unless connected to someone else
@@ -151,15 +149,18 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
     let mut timeo = s.sk.snd_timeo(nonblock);
     s.wmem_wait(&mut timeo)?;
     let mut skb = unix_skb(&s.arc(), m.data.take(len)?)?;
-    ucb_mut(&mut skb).creds = scm.creds;
-    if let Some(f) = scm.fds.take() {
-        if too_many_fds() {
-            return Err(KernelError::TooManyRefs);
+    {
+        let raw = Arc::get_mut(&mut skb).expect("unix_dgram: unshared skb");
+        ucb_mut(raw).creds = scm.creds;
+        if let Some(f) = scm.fds.take() {
+            if too_many_fds() {
+                return Err(KernelError::TooManyRefs);
+            }
+            // Linux unix_attach_fds: unix_prepare_fpl
+            let mut f = f;
+            f.prepare()?;
+            *ucb_mut(raw).fp.get_mut() = Some(f);
         }
-        // Linux unix_attach_fds: unix_prepare_fpl
-        let mut f = f;
-        f.prepare()?;
-        *ucb_mut(&mut skb).fp.get_mut() = Some(f);
     }
     let mut other = match &m.addr {
         Some(a) => find_other(&s.sk.net, a, s.sk.stype)?,
@@ -167,12 +168,14 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
     };
     // Linux unix_dgram_sendmsg: run receiver's socket filter; drop silently
     // returning `len` to the sender.
-    if !other.sk.filter_trim_cap(&mut skb, 1, 0) {
-        return Ok(len);
+    {
+        let raw = Arc::get_mut(&mut skb).expect("unix_dgram: unshared skb");
+        if !other.sk.filter_trim_cap(raw, 1, 0) {
+            return Ok(len);
+        }
+        add_creds(raw, s, &other);
     }
-    add_creds(&mut skb, s, &other);
-    // Its Arc before any lock (Linux: the skb is allocated first)
-    let mut skb = Some(try_arc_gfp(skb, Gfp::KERNEL)?);
+    let mut skb = Some(skb);
     loop {
         match try_send(s, &other, &mut skb)? {
             Tx::Sent => return Ok(len),
@@ -180,12 +183,11 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
                 other = peer_died(s, &other, m.addr.as_deref())?;
                 // Re-run the replacement receiver's socket filter & cred check
                 // (Linux unix_dgram_sendmsg restart_locked -> sk_filter).
-                if let Some(mut raw) = skb.take().and_then(Arc::into_inner) {
-                    if !other.sk.filter_trim_cap(&mut raw, 1, 0) {
+                if let Some(raw) = skb.as_mut().and_then(Arc::get_mut) {
+                    if !other.sk.filter_trim_cap(raw, 1, 0) {
                         return Ok(len);
                     }
-                    add_creds(&mut raw, s, &other);
-                    skb = Some(try_arc_gfp(raw, Gfp::KERNEL)?);
+                    add_creds(raw, s, &other);
                 }
             }
             Tx::Full if timeo > 0 => {

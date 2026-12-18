@@ -519,6 +519,31 @@ mod imp {
         });
     }
 
+    #[cold]
+    #[inline(never)]
+    fn might_sleep_report(c: &Cpu, at: Loc, depth: usize, pc: u32, irq: u32, irqs_off: bool) {
+        let first = GRAPH.lock().first(key(at) ^ 0x2);
+        if !first {
+            return;
+        }
+        let held: [Option<HeldLock>; DEPTH] = core::array::from_fn(|i| c.held[i].get());
+        report(c, || {
+            crate::printkln!(
+                "LOCKDEP:FAIL sleeping function called from atomic context at {} \
+                 (spin locks held: {}, preempt count {}, irq {}, irqs off {}, tid {})",
+                at,
+                depth,
+                pc,
+                irq,
+                irqs_off,
+                crate::task::percpu::current_tid()
+            );
+            for h in held[..depth].iter().flatten() {
+                crate::printkln!("LOCKDEP:   held {} taken at {}", h.class, h.at);
+            }
+        });
+    }
+
     /// Linux might_sleep: no spinlock may be held (tracked spin locks, or
     /// any `IrqSpinlock` / preemption disable via the preempt count)
     #[track_caller]
@@ -542,27 +567,7 @@ mod imp {
         if c.busy.get() || (depth == 0 && pc == 0 && irq == 0 && !irqs_off) {
             return;
         }
-        let at = Location::caller();
-        let first = GRAPH.lock().first(key(at) ^ 0x2);
-        if !first {
-            return;
-        }
-        let held: [Option<HeldLock>; DEPTH] = core::array::from_fn(|i| c.held[i].get());
-        report(c, || {
-            crate::printkln!(
-                "LOCKDEP:FAIL sleeping function called from atomic context at {} \
-                 (spin locks held: {}, preempt count {}, irq {}, irqs off {}, tid {})",
-                at,
-                depth,
-                pc,
-                irq,
-                irqs_off,
-                crate::task::percpu::current_tid()
-            );
-            for h in held[..depth].iter().flatten() {
-                crate::printkln!("LOCKDEP:   held {} taken at {}", h.class, h.at);
-            }
-        });
+        might_sleep_report(c, Location::caller(), depth, pc, irq, irqs_off);
     }
 
     /// The heap is about to allocate `size` bytes with no GFP named:
@@ -614,6 +619,22 @@ mod imp {
         if !atomic_first(k | 1) {
             return;
         }
+        might_alloc_report(c, size, align, irqsafe, spin, rcu, irqoff, pc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn might_alloc_report(
+        c: &Cpu,
+        size: usize,
+        align: usize,
+        irqsafe: Option<Loc>,
+        spin: Option<HeldLock>,
+        rcu: Option<Loc>,
+        irqoff: Option<Loc>,
+        pc: u32,
+    ) {
         c.busy.set(true);
         NATOMIC.fetch_add(1, Ordering::Relaxed);
         crate::printkln!(

@@ -189,6 +189,12 @@ pub trait TtyDriver: Send + Sync {
         Ok(())
     }
 
+    /// Driver-specific last-close teardown (Linux tty_operations.cleanup),
+    /// called under `files` when the last open file on `tty` is released.
+    fn uninstall(&self, tty: &Tty) {
+        let _ = tty;
+    }
+
     /// Driver-specific ioctl fall-through after core TTY ioctls (Linux
     /// tty_operations.ioctl); default returns ENOTTY.
     fn ioctl(&self, tty: &Tty, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
@@ -1283,6 +1289,7 @@ impl Tty {
                 self.hangup_due.store(false, Ordering::Release);
                 *self.throttle.lock() = false;
                 self.closing.store(false, Ordering::Release);
+                self.driver.uninstall(self);
             }
         }
         if notify_post_close {

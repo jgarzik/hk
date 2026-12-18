@@ -3,8 +3,24 @@
 version = 4
 
 [[package]]
+name = "hk-ata-abi"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-scsi-abi",
+]
+
+[[package]]
 name = "hk-mod"
 version = "0.3.0"
+
+[[package]]
+name = "hk-mod-ahci"
+version = "0.3.0"
+dependencies = [
+ "hk-ata-abi",
+ "hk-mod",
+]
 
 [[package]]
 name = "hk-mod-atkbd"
@@ -47,6 +63,23 @@ name = "hk-mod-jbd2"
 version = "0.3.0"
 dependencies = [
  "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-libahci"
+version = "0.3.0"
+dependencies = [
+ "hk-ata-abi",
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-libata"
+version = "0.3.0"
+dependencies = [
+ "hk-ata-abi",
+ "hk-mod",
+ "hk-scsi-abi",
 ]
 
 [[package]]
@@ -122,6 +155,14 @@ dependencies = [
 
 [[package]]
 name = "hk-mod-virtio-blk"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+ "hk-virtio-abi",
+]
+
+[[package]]
+name = "hk-mod-virtio-gpu"
 version = "0.3.0"
 dependencies = [
  "hk-mod",

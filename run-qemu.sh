@@ -213,12 +213,22 @@ setup_x86_config() {
         )
     fi
 
+    # ICH9 AHCI SATA controller + snapshot disk (exercises ahci/libahci/libata)
+    QEMU_ARGS+=(-device ich9-ahci,id=ahci)
+    if [ -f "$VFAT_IMG" ]; then
+        QEMU_ARGS+=(
+            -drive id=ahcidisk,if=none,format=raw,file="$VFAT_IMG",snapshot=on
+            -device ide-hd,drive=ahcidisk,bus=ahci.0
+        )
+    fi
+
     QEMU_ARGS+=("${QEMU_DISK[@]}")
 
-    # Hardware input devices (P7): USB HID boot keyboard + VirtIO keyboard
+    # Hardware input devices (P7) and VirtIO GPU 2D (P9)
     QEMU_ARGS+=(
         -device usb-kbd,bus=xhci.0
         -device virtio-keyboard-pci,disable-legacy=on
+        -device virtio-gpu-pci,disable-legacy=on
     )
 
     # Network: virtio-net (or NIC=e1000) on the shared slirp network
@@ -322,12 +332,22 @@ setup_arm_config() {
         )
     fi
 
+    # ICH9 AHCI SATA controller + snapshot disk (same as x86)
+    QEMU_ARGS+=(-device ich9-ahci,id=ahci)
+    if [ -f "$VFAT_IMG" ]; then
+        QEMU_ARGS+=(
+            -drive id=ahcidisk,if=none,format=raw,file="$VFAT_IMG",snapshot=on
+            -device ide-hd,drive=ahcidisk,bus=ahci.0
+        )
+    fi
+
     QEMU_ARGS+=("${QEMU_DISK[@]}")
 
-    # Hardware input devices (P7): USB HID boot keyboard + VirtIO keyboard
+    # Hardware input devices (P7) and VirtIO GPU 2D (P9)
     QEMU_ARGS+=(
         -device usb-kbd,bus=xhci.0
         -device virtio-keyboard-pci,disable-legacy=on
+        -device virtio-gpu-pci,disable-legacy=on
     )
 
     # Network: virtio-net (or NIC=e1000) on the shared slirp network

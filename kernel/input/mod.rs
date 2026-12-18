@@ -287,13 +287,26 @@ pub struct InputDev {
 pub const DEFAULT_REP_DELAY_MS: u32 = 250;
 pub const DEFAULT_REP_PERIOD_MS: u32 = 33;
 
+/// Heap-allocate a zeroed `[InputAbsInfo; ABS_CNT]` (1,536 B) without placing
+/// the array on the kernel stack.
+#[inline(never)]
+pub fn alloc_absinfo_box() -> Result<Box<[InputAbsInfo; ABS_CNT]>, KernelError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(ABS_CNT)
+        .map_err(|_| KernelError::OutOfMemory)?;
+    v.resize(ABS_CNT, InputAbsInfo::default());
+    v.into_boxed_slice()
+        .try_into()
+        .map_err(|_| KernelError::OutOfMemory)
+}
+
 impl InputDev {
     /// Allocate a new [`InputDev`] from `cfg` (not yet registered).
     pub fn try_new(mut cfg: InputDevConfig) -> Result<Arc<Self>, KernelError> {
         let absinfo = if let Some(arr) = cfg.absinfo {
             Some(arr)
         } else if cfg.caps.evbit.test(EV_ABS as usize) {
-            Some(try_box([InputAbsInfo::default(); ABS_CNT])?)
+            Some(alloc_absinfo_box()?)
         } else {
             None
         };
@@ -465,129 +478,132 @@ fn pass_event_locked(st: &InputDevState, type_: u16, code: u16, value: i32) {
     }
 }
 
-/// Report a hardware or virtual input event (IRQ-safe, Linux `input_event`).
-pub fn input_event(dev: &Arc<InputDev>, type_: u16, code: u16, value: i32) {
+/// Shared event dispatch under `InputDev.event_lock` (Linux `input_handle_event`).
+/// Returns `(arm_delay_ms, stop_timer)` for autorepeat timer updates after unlock.
+fn handle_event_locked(
+    dev: &Arc<InputDev>,
+    st: &mut InputDevState,
+    type_: u16,
+    code: u16,
+    value: i32,
+) -> (Option<u32>, bool) {
     let mut arm_delay_ms: Option<u32> = None;
     let mut stop_timer = false;
-
-    {
-        let mut st = dev.event_lock.lock();
-        if st.going_away || !st.caps.evbit.test(usize::from(type_)) {
-            return;
+    let code_u = usize::from(code);
+    match type_ {
+        EV_SYN => {
+            if code == SYN_REPORT {
+                if st.sync {
+                    return (None, false);
+                }
+                st.sync = true;
+            }
+            pass_event_locked(st, type_, code, value);
         }
-        let code_u = usize::from(code);
-        match type_ {
-            EV_SYN => {
-                if code == SYN_REPORT {
-                    if st.sync {
-                        return;
-                    }
-                    st.sync = true;
-                }
-                pass_event_locked(&st, type_, code, value);
-                return;
+        EV_KEY => {
+            if code_u >= KEY_CNT || !st.caps.keybit.test(code_u) {
+                return (None, false);
             }
-            EV_KEY => {
-                if code_u >= KEY_CNT || !st.caps.keybit.test(code_u) {
-                    return;
+            if value == 2 {
+                // Explicit repeat from hardware/uinput
+                if !st.key.test(code_u) {
+                    return (None, false);
                 }
-                if value == 2 {
-                    // Explicit repeat from hardware/uinput
-                    if !st.key.test(code_u) {
-                        return;
-                    }
-                } else {
-                    let pressed = value != 0;
-                    if st.key.test(code_u) == pressed {
-                        return;
-                    }
-                    st.key.change(code_u, pressed);
-                    if st.caps.evbit.test(usize::from(EV_REP))
-                        && st.rep[REP_DELAY] > 0
-                        && st.rep[REP_PERIOD] > 0
-                    {
-                        if pressed {
-                            st.repeat_key = code;
-                            arm_delay_ms = Some(st.rep[REP_DELAY]);
-                        } else if st.repeat_key == code {
-                            st.repeat_key = 0;
-                            stop_timer = true;
-                        }
+            } else {
+                let pressed = value != 0;
+                if st.key.test(code_u) == pressed {
+                    return (None, false);
+                }
+                st.key.change(code_u, pressed);
+                if st.caps.evbit.test(usize::from(EV_REP))
+                    && st.rep[REP_DELAY] > 0
+                    && st.rep[REP_PERIOD] > 0
+                {
+                    if pressed {
+                        st.repeat_key = code;
+                        arm_delay_ms = Some(st.rep[REP_DELAY]);
+                    } else if st.repeat_key == code {
+                        st.repeat_key = 0;
+                        stop_timer = true;
                     }
                 }
-                st.sync = false;
-                pass_event_locked(&st, type_, code, value);
             }
-            EV_REL => {
-                if code_u >= REL_CNT || !st.caps.relbit.test(code_u) || value == 0 {
-                    return;
-                }
-                st.sync = false;
-                pass_event_locked(&st, type_, code, value);
-            }
-            EV_ABS => {
-                if code_u >= ABS_CNT || !st.caps.absbit.test(code_u) {
-                    return;
-                }
-                if let Some(ref mut abs) = st.absinfo {
-                    if abs[code_u].value == value {
-                        return;
-                    }
-                    abs[code_u].value = value;
-                }
-                st.sync = false;
-                pass_event_locked(&st, type_, code, value);
-            }
-            EV_MSC => {
-                if code_u >= MSC_CNT || !st.caps.mscbit.test(code_u) {
-                    return;
-                }
-                st.sync = false;
-                pass_event_locked(&st, type_, code, value);
-            }
-            EV_SW => {
-                if code_u >= SW_CNT || !st.caps.swbit.test(code_u) {
-                    return;
-                }
-                let on = value != 0;
-                if st.sw.test(code_u) == on {
-                    return;
-                }
-                st.sw.change(code_u, on);
-                st.sync = false;
-                pass_event_locked(&st, type_, code, value);
-            }
-            EV_LED => {
-                if code_u >= LED_CNT || !st.caps.ledbit.test(code_u) {
-                    return;
-                }
-                let on = value != 0;
-                if st.led.test(code_u) == on {
-                    return;
-                }
-                st.led.change(code_u, on);
-                let _ = dev.ops.event(dev, type_, code, i32::from(on));
-                st.sync = false;
-                pass_event_locked(&st, type_, code, i32::from(on));
-            }
-            EV_SND => {
-                if code_u >= SND_CNT || !st.caps.sndbit.test(code_u) {
-                    return;
-                }
-                st.snd.change(code_u, value != 0);
-                let _ = dev.ops.event(dev, type_, code, value);
-                st.sync = false;
-                pass_event_locked(&st, type_, code, value);
-            }
-            EV_REP if code_u <= 1 && value >= 0 => {
-                st.rep[code_u] = value as u32;
-                let _ = dev.ops.event(dev, type_, code, value);
-                pass_event_locked(&st, type_, code, value);
-            }
-            _ => {}
+            st.sync = false;
+            pass_event_locked(st, type_, code, value);
         }
+        EV_REL => {
+            if code_u >= REL_CNT || !st.caps.relbit.test(code_u) || value == 0 {
+                return (None, false);
+            }
+            st.sync = false;
+            pass_event_locked(st, type_, code, value);
+        }
+        EV_ABS => {
+            if code_u >= ABS_CNT || !st.caps.absbit.test(code_u) {
+                return (None, false);
+            }
+            if let Some(ref mut abs) = st.absinfo {
+                if abs[code_u].value == value {
+                    return (None, false);
+                }
+                abs[code_u].value = value;
+            }
+            st.sync = false;
+            pass_event_locked(st, type_, code, value);
+        }
+        EV_MSC => {
+            if code_u >= MSC_CNT || !st.caps.mscbit.test(code_u) {
+                return (None, false);
+            }
+            st.sync = false;
+            pass_event_locked(st, type_, code, value);
+        }
+        EV_SW => {
+            if code_u >= SW_CNT || !st.caps.swbit.test(code_u) {
+                return (None, false);
+            }
+            let on = value != 0;
+            if st.sw.test(code_u) == on {
+                return (None, false);
+            }
+            st.sw.change(code_u, on);
+            st.sync = false;
+            pass_event_locked(st, type_, code, value);
+        }
+        EV_LED => {
+            if code_u >= LED_CNT || !st.caps.ledbit.test(code_u) {
+                return (None, false);
+            }
+            let on = value != 0;
+            if st.led.test(code_u) == on {
+                return (None, false);
+            }
+            st.led.change(code_u, on);
+            let _ = dev.ops.event(dev, type_, code, i32::from(on));
+            st.sync = false;
+            pass_event_locked(st, type_, code, i32::from(on));
+        }
+        EV_SND => {
+            if code_u >= SND_CNT || !st.caps.sndbit.test(code_u) {
+                return (None, false);
+            }
+            st.snd.change(code_u, value != 0);
+            let _ = dev.ops.event(dev, type_, code, value);
+            st.sync = false;
+            pass_event_locked(st, type_, code, value);
+        }
+        EV_REP if code_u <= 1 && value >= 0 && st.rep[code_u] != value as u32 => {
+            st.rep[code_u] = value as u32;
+            let _ = dev.ops.event(dev, type_, code, value);
+            st.sync = false;
+            pass_event_locked(st, type_, code, value);
+        }
+        _ => {}
     }
+    (arm_delay_ms, stop_timer)
+}
 
+fn apply_repeat_timer(dev: &Arc<InputDev>, arm_delay_ms: Option<u32>, stop_timer: bool) {
     if stop_timer {
         dev.repeat_timer.stop();
     } else if let Some(delay) = arm_delay_ms {
@@ -596,57 +612,39 @@ pub fn input_event(dev: &Arc<InputDev>, type_: u16, code: u16, value: i32) {
     }
 }
 
+/// Report a hardware or virtual input event (IRQ-safe, Linux `input_event`).
+pub fn input_event(dev: &Arc<InputDev>, type_: u16, code: u16, value: i32) {
+    let (arm_delay_ms, stop_timer) = {
+        let mut st = dev.event_lock.lock();
+        if st.going_away || !st.caps.evbit.test(usize::from(type_)) {
+            return;
+        }
+        handle_event_locked(dev, &mut st, type_, code, value)
+    };
+    apply_repeat_timer(dev, arm_delay_ms, stop_timer);
+}
+
 /// Inject an event from a handler (e.g., `evdev` `write` or VT keyboard LED
 /// updates) to the device driver and sibling handles (Linux `input_inject_event`).
 pub fn input_inject_event(handle: &InputHandle, type_: u16, code: u16, value: i32) {
     let dev = &handle.dev;
-    let mut st = dev.event_lock.lock();
-    if st.going_away {
-        return;
-    }
-    // If device is grabbed by someone else, ignore foreign injections.
-    if let Some(ref g) = st.grab
-        && g.id != handle.id
-    {
-        return;
-    }
-    if !st.caps.evbit.test(usize::from(type_)) {
-        return;
-    }
-    let code_u = usize::from(code);
-    match type_ {
-        EV_LED => {
-            if code_u >= LED_CNT || !st.caps.ledbit.test(code_u) {
-                return;
-            }
-            let on = value != 0;
-            if st.led.test(code_u) == on {
-                return;
-            }
-            st.led.change(code_u, on);
-            let _ = dev.ops.event(dev, type_, code, i32::from(on));
-            pass_event_locked(&st, type_, code, i32::from(on));
+    let (arm_delay_ms, stop_timer) = {
+        let mut st = dev.event_lock.lock();
+        if st.going_away {
+            return;
         }
-        EV_SND => {
-            if code_u >= SND_CNT || !st.caps.sndbit.test(code_u) {
-                return;
-            }
-            st.snd.change(code_u, value != 0);
-            let _ = dev.ops.event(dev, type_, code, value);
-            pass_event_locked(&st, type_, code, value);
+        // If device is grabbed by someone else, ignore foreign injections.
+        if let Some(ref g) = st.grab
+            && g.id != handle.id
+        {
+            return;
         }
-        EV_REP => {
-            if code_u <= 1 && value >= 0 && st.rep[code_u] != value as u32 {
-                st.rep[code_u] = value as u32;
-                let _ = dev.ops.event(dev, type_, code, value);
-                pass_event_locked(&st, type_, code, value);
-            }
+        if !st.caps.evbit.test(usize::from(type_)) {
+            return;
         }
-        EV_SYN => {
-            pass_event_locked(&st, type_, code, value);
-        }
-        _ => {}
-    }
+        handle_event_locked(dev, &mut st, type_, code, value)
+    };
+    apply_repeat_timer(dev, arm_delay_ms, stop_timer);
 }
 
 // =============================================================================
@@ -769,6 +767,178 @@ pub fn input_release_device(handle: &Arc<InputHandle>) {
 // Global registry & `/sys/class/input`
 // =============================================================================
 
+/// Write a `u16` as 4 uppercase hex digits without `core::fmt::Arguments` stack overhead.
+fn push_hex4_upper(s: &mut String, v: u16) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for shift in (0..4).rev() {
+        s.push(HEX[((v >> (shift * 4)) & 0xf) as usize] as char);
+    }
+}
+
+/// Write a `u16` as 4 lowercase hex digits without `core::fmt::Arguments` stack overhead.
+fn push_hex4_lower(s: &mut String, v: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for shift in (0..4).rev() {
+        s.push(HEX[((v >> (shift * 4)) & 0xf) as usize] as char);
+    }
+}
+
+/// Write a `u64` in lowercase hex (no leading zeros, `"0"` for zero).
+fn push_hex_u64(s: &mut String, mut v: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if v == 0 {
+        s.push('0');
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let mut n = 0usize;
+    while v != 0 {
+        buf[n] = HEX[(v & 0xf) as usize];
+        v >>= 4;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        s.push(buf[n] as char);
+    }
+}
+
+/// Write a `usize` in uppercase hex (no leading zeros, `"0"` for zero).
+fn push_hex_usize_upper(s: &mut String, mut v: usize) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    if v == 0 {
+        s.push('0');
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let mut n = 0usize;
+    while v != 0 {
+        buf[n] = HEX[v & 0xf];
+        v >>= 4;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        s.push(buf[n] as char);
+    }
+}
+
+/// Format a capability bitmap exactly like Linux `input_print_bitmap`:
+/// space-separated lowercase hex `u64` words from highest non-zero word down
+/// to word 0 (or `"0"` when empty).
+#[inline(never)]
+fn format_bitmap<const W: usize>(bm: &Bitmap<W>) -> String {
+    let mut s = String::new();
+    let mut started = false;
+    for i in (0..W).rev() {
+        let w = bm.words[i];
+        if !started {
+            if w == 0 {
+                continue;
+            }
+            push_hex_u64(&mut s, w);
+            started = true;
+        } else {
+            s.push(' ');
+            push_hex_u64(&mut s, w);
+        }
+    }
+    if !started {
+        s.push('0');
+    }
+    s
+}
+
+/// Format Linux `input:b...v...p...e...-e...,k...,r...,a...,m...,l...,s...,f...,w...,` modalias.
+#[inline(never)]
+fn format_modalias(id: &InputId, caps: &InputCaps) -> String {
+    fn push_bits<const W: usize>(
+        s: &mut String,
+        tag: char,
+        bm: &Bitmap<W>,
+        min: usize,
+        max: usize,
+    ) {
+        s.push(tag);
+        for b in min..max {
+            if bm.test(b) {
+                push_hex_usize_upper(s, b);
+                s.push(',');
+            }
+        }
+    }
+    let mut s = String::new();
+    s.push_str("input:b");
+    push_hex4_upper(&mut s, id.bustype);
+    s.push('v');
+    push_hex4_upper(&mut s, id.vendor);
+    s.push('p');
+    push_hex4_upper(&mut s, id.product);
+    s.push('e');
+    push_hex4_upper(&mut s, id.version);
+    s.push('-');
+    push_bits(&mut s, 'e', &caps.evbit, 0, EV_CNT);
+    push_bits(&mut s, 'k', &caps.keybit, 0x71, KEY_CNT);
+    push_bits(&mut s, 'r', &caps.relbit, 0, REL_CNT);
+    push_bits(&mut s, 'a', &caps.absbit, 0, ABS_CNT);
+    push_bits(&mut s, 'm', &caps.mscbit, 0, MSC_CNT);
+    push_bits(&mut s, 'l', &caps.ledbit, 0, LED_CNT);
+    push_bits(&mut s, 's', &caps.sndbit, 0, SND_CNT);
+    s.push('f');
+    push_bits(&mut s, 'w', &caps.swbit, 0, SW_CNT);
+    s
+}
+
+/// Snapshot `dev`'s `InputCaps` onto the heap so callers on deep hotplug stacks
+/// (`usb_hub_wq` -> `usbhid` -> `input_register_device` -> `uevent`) do not
+/// keep a 168-byte `InputCaps` live on the kernel stack.
+#[inline(never)]
+fn snapshot_caps(dev: &InputDev) -> Result<Box<InputCaps>, KernelError> {
+    let mut boxed = try_box(InputCaps::default())?;
+    {
+        let st = dev.event_lock.lock();
+        boxed.evbit = st.caps.evbit;
+        boxed.keybit = st.caps.keybit;
+        boxed.relbit = st.caps.relbit;
+        boxed.absbit = st.caps.absbit;
+        boxed.mscbit = st.caps.mscbit;
+        boxed.ledbit = st.caps.ledbit;
+        boxed.sndbit = st.caps.sndbit;
+        boxed.swbit = st.caps.swbit;
+        boxed.propbit = st.caps.propbit;
+    }
+    Ok(boxed)
+}
+
+#[inline(never)]
+fn push_env_line(env: &mut Vec<Vec<u8>>, s: String) {
+    if env.try_reserve(1).is_ok() {
+        env.push(s.into_bytes());
+    }
+}
+
+#[inline(never)]
+fn push_env_quoted(env: &mut Vec<Vec<u8>>, prefix: &str, val: &str) {
+    let mut s = String::new();
+    s.push_str(prefix);
+    s.push('"');
+    s.push_str(val);
+    s.push('"');
+    push_env_line(env, s);
+}
+
+#[inline(never)]
+fn push_env_bitmap<const W: usize>(env: &mut Vec<Vec<u8>>, prefix: &str, bm: &Bitmap<W>) {
+    let mut s = String::new();
+    s.push_str(prefix);
+    s.push_str(&format_bitmap(bm));
+    push_env_line(env, s);
+}
+
+/// Weak back-reference stored in `/sys/class/input/inputN`'s `Device.data` for
+/// `INPUT_CLASS`'s uevent callback without creating an `Arc` cycle.
+struct InputSysfsRef(alloc::sync::Weak<InputDev>);
+
 fn input_devnode(d: &Device) -> Option<DevNode> {
     let _ = d.devt?;
     Some(DevNode {
@@ -777,8 +947,66 @@ fn input_devnode(d: &Device) -> Option<DevNode> {
     })
 }
 
+/// Class uevent callback for `/sys/class/input/inputN` (Linux `input_dev_uevent`),
+/// supplying `PRODUCT`, `NAME`, `PHYS`, `UNIQ`, `PROP`, `EV`, `KEY`, `REL`,
+/// `ABS`, `MSC`, `LED`, `SND`, `SW`, and `MODALIAS` for `udev`/`input_id`/`libinput`.
+#[inline(never)]
+fn input_class_uevent(d: &Device, env: &mut Vec<Vec<u8>>) {
+    let Some(idev) = d.data::<InputSysfsRef>().and_then(|r| r.0.upgrade()) else {
+        return;
+    };
+    let Ok(caps) = snapshot_caps(&idev) else {
+        return;
+    };
+    let mut prod = String::from("PRODUCT=");
+    push_hex_u64(&mut prod, u64::from(idev.id.bustype));
+    prod.push('/');
+    push_hex_u64(&mut prod, u64::from(idev.id.vendor));
+    prod.push('/');
+    push_hex_u64(&mut prod, u64::from(idev.id.product));
+    prod.push('/');
+    push_hex_u64(&mut prod, u64::from(idev.id.version));
+    push_env_line(env, prod);
+    if !idev.name.is_empty() {
+        push_env_quoted(env, "NAME=", &idev.name);
+    }
+    if !idev.phys.is_empty() {
+        push_env_quoted(env, "PHYS=", &idev.phys);
+    }
+    if !idev.uniq.is_empty() {
+        push_env_quoted(env, "UNIQ=", &idev.uniq);
+    }
+    push_env_bitmap(env, "PROP=", &caps.propbit);
+    push_env_bitmap(env, "EV=", &caps.evbit);
+    if caps.evbit.test(usize::from(EV_KEY)) {
+        push_env_bitmap(env, "KEY=", &caps.keybit);
+    }
+    if caps.evbit.test(usize::from(EV_REL)) {
+        push_env_bitmap(env, "REL=", &caps.relbit);
+    }
+    if caps.evbit.test(usize::from(EV_ABS)) {
+        push_env_bitmap(env, "ABS=", &caps.absbit);
+    }
+    if caps.evbit.test(usize::from(EV_MSC)) {
+        push_env_bitmap(env, "MSC=", &caps.mscbit);
+    }
+    if caps.evbit.test(usize::from(EV_LED)) {
+        push_env_bitmap(env, "LED=", &caps.ledbit);
+    }
+    if caps.evbit.test(usize::from(EV_SND)) {
+        push_env_bitmap(env, "SND=", &caps.sndbit);
+    }
+    if caps.evbit.test(usize::from(EV_SW)) {
+        push_env_bitmap(env, "SW=", &caps.swbit);
+    }
+    let mut modalias = String::from("MODALIAS=");
+    modalias.push_str(&format_modalias(&idev.id, &caps));
+    push_env_line(env, modalias);
+}
+
 /// `/sys/class/input` class (Linux `input_class`).
-pub static INPUT_CLASS: Class = Class::new("input", Some(input_devnode));
+pub static INPUT_CLASS: Class =
+    Class::with_devnode_and_uevent("input", input_devnode, input_class_uevent);
 
 struct InputRegistry {
     devices: Vec<Arc<InputDev>>,
@@ -799,6 +1027,55 @@ impl InputRegistry {
 /// Global input core registry mutex (Linux `input_mutex`).
 static INPUT_MUTEX: Mutex<InputRegistry> = Mutex::new(InputRegistry::new());
 
+#[inline(never)]
+fn add_sysfs_line(dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], val: String) {
+    let _ = dir.create_file(
+        file,
+        0o444,
+        crate::fs::kernfs::show(move |out| {
+            out.bytes(val.as_bytes());
+            out.bytes(b"\n");
+        }),
+    );
+}
+
+#[inline(never)]
+fn add_sysfs_hex4(dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], v: u16) {
+    let mut s = String::new();
+    push_hex4_lower(&mut s, v);
+    add_sysfs_line(dir, file, s);
+}
+
+#[inline(never)]
+fn populate_input_sysfs_attrs(dev: &InputDev, d: &Arc<Device>) -> Result<(), KernelError> {
+    let caps = snapshot_caps(dev)?;
+    let id = dev.id;
+    let root = d.kobj();
+    add_sysfs_line(root, b"name", dev.name.clone());
+    add_sysfs_line(root, b"phys", dev.phys.clone());
+    add_sysfs_line(root, b"uniq", dev.uniq.clone());
+    add_sysfs_line(root, b"properties", format_bitmap(&caps.propbit));
+    add_sysfs_line(root, b"modalias", format_modalias(&id, &caps));
+    if let Ok(id_dir) = root.create_dir(b"id", 0o755) {
+        add_sysfs_hex4(&id_dir, b"bustype", id.bustype);
+        add_sysfs_hex4(&id_dir, b"vendor", id.vendor);
+        add_sysfs_hex4(&id_dir, b"product", id.product);
+        add_sysfs_hex4(&id_dir, b"version", id.version);
+    }
+    if let Ok(cap_dir) = root.create_dir(b"capabilities", 0o755) {
+        add_sysfs_line(&cap_dir, b"ev", format_bitmap(&caps.evbit));
+        add_sysfs_line(&cap_dir, b"key", format_bitmap(&caps.keybit));
+        add_sysfs_line(&cap_dir, b"rel", format_bitmap(&caps.relbit));
+        add_sysfs_line(&cap_dir, b"abs", format_bitmap(&caps.absbit));
+        add_sysfs_line(&cap_dir, b"msc", format_bitmap(&caps.mscbit));
+        add_sysfs_line(&cap_dir, b"led", format_bitmap(&caps.ledbit));
+        add_sysfs_line(&cap_dir, b"snd", format_bitmap(&caps.sndbit));
+        add_sysfs_line(&cap_dir, b"ff", String::from("0"));
+        add_sysfs_line(&cap_dir, b"sw", format_bitmap(&caps.swbit));
+    }
+    Ok(())
+}
+
 /// Register an [`InputDev`] with the input core, create `/sys/class/input/inputN`,
 /// and bind all matching [`InputHandler`]s (Linux `input_register_device`).
 pub fn input_register_device(dev: Arc<InputDev>) -> Result<(), KernelError> {
@@ -809,41 +1086,15 @@ pub fn input_register_device(dev: Arc<InputDev>) -> Result<(), KernelError> {
 
     let sysname = format!("input{}", idx);
     let dev_for_attrs = Arc::clone(&dev);
-    let attrs: crate::base::core::AttrsDynFn = try_box(move |d: &Arc<Device>| {
-        let name_s = dev_for_attrs.name.clone();
-        let phys_s = dev_for_attrs.phys.clone();
-        let uniq_s = dev_for_attrs.uniq.clone();
-        let _ = d.create_file(
-            b"name",
-            0o444,
-            crate::fs::kernfs::show(move |out| {
-                out.bytes(name_s.as_bytes());
-                out.bytes(b"\n");
-            }),
-        );
-        let _ = d.create_file(
-            b"phys",
-            0o444,
-            crate::fs::kernfs::show(move |out| {
-                out.bytes(phys_s.as_bytes());
-                out.bytes(b"\n");
-            }),
-        );
-        let _ = d.create_file(
-            b"uniq",
-            0o444,
-            crate::fs::kernfs::show(move |out| {
-                out.bytes(uniq_s.as_bytes());
-                out.bytes(b"\n");
-            }),
-        );
-        Ok(())
-    })?;
+    let attrs: crate::base::core::AttrsDynFn =
+        try_box(move |d: &Arc<Device>| populate_input_sysfs_attrs(&dev_for_attrs, d))?;
+    let sysfs_ref: crate::base::core::DevData = try_arc(InputSysfsRef(Arc::downgrade(&dev)))?;
     reg.devices
         .try_reserve(1)
         .map_err(|_| KernelError::OutOfMemory)?;
     let sdev = device_create(DeviceInfo {
         class: Some(&INPUT_CLASS),
+        data: Some(sysfs_ref),
         attrs_dyn: Some(attrs),
         ..DeviceInfo::named(&sysname)
     })?;
@@ -858,13 +1109,30 @@ pub fn input_register_device(dev: Arc<InputDev>) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Unregister an [`InputDev`], stop autorepeat, disconnect all bound handlers,
-/// and remove `/sys/class/input/inputN` (Linux `input_unregister_device`).
+/// Unregister an [`InputDev`], release any held keys, stop autorepeat,
+/// disconnect all bound handlers, and remove `/sys/class/input/inputN`
+/// (Linux `input_unregister_device` + `input_dev_release_keys`).
 pub fn input_unregister_device(dev: &Arc<InputDev>) {
     let mut reg = INPUT_MUTEX.lock();
     {
         let _m = dev.mutex.lock();
-        dev.event_lock.lock().going_away = true;
+        let mut st = dev.event_lock.lock();
+        // Release every currently held key before marking `going_away` so VT
+        // `KBD.key_down`/`shift_state` and evdev readers never keep stuck keys.
+        let mut released_any = false;
+        st.repeat_key = 0;
+        for code in 0..KEY_CNT {
+            if st.key.test(code) {
+                st.key.clear(code);
+                pass_event_locked(&st, EV_KEY, code as u16, 0);
+                released_any = true;
+            }
+        }
+        if released_any {
+            st.sync = true;
+            pass_event_locked(&st, EV_SYN, SYN_REPORT, 0);
+        }
+        st.going_away = true;
     }
     dev.repeat_timer.stop_sync();
 
@@ -913,4 +1181,86 @@ pub fn init() {
     INPUT_CLASS.register();
     evdev::init();
     uinput::init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::IrqSpinlock;
+
+    #[test]
+    fn bitmap_and_modalias_match_linux_format() {
+        let mut bm = Bitmap::<3>::new();
+        assert_eq!(format_bitmap(&bm), "0");
+        bm.set(0);
+        bm.set(1);
+        bm.set(4);
+        assert_eq!(format_bitmap(&bm), "13");
+        bm.set(64);
+        assert_eq!(format_bitmap(&bm), "1 13");
+
+        let mut caps = InputCaps::default();
+        caps.evbit.set(usize::from(EV_SYN));
+        caps.evbit.set(usize::from(EV_KEY));
+        caps.keybit.set(0x71);
+        let id = InputId {
+            bustype: 0x0011,
+            vendor: 0x0001,
+            product: 0x0002,
+            version: 0xab41,
+        };
+        assert_eq!(
+            format_modalias(&id, &caps),
+            "input:b0011v0001p0002eAB41-e0,1,k71,ramlsfw"
+        );
+    }
+
+    #[test]
+    fn inject_key_and_unregister_release_held_keys() {
+        struct RecHandler;
+        static LOG: IrqSpinlock<Vec<(u16, u16, i32)>> = IrqSpinlock::new(Vec::new());
+        impl InputHandler for RecHandler {
+            fn name(&self) -> &'static str {
+                "rec"
+            }
+            fn match_dev(&self, _: &InputDev) -> bool {
+                false
+            }
+            fn connect(&self, _: &Arc<InputDev>) -> Result<Arc<InputHandle>, KernelError> {
+                Err(KernelError::OperationNotSupported)
+            }
+            fn disconnect(&self, _: &Arc<InputHandle>) {}
+            fn event(&self, _: &InputHandle, t: u16, c: u16, v: i32) {
+                LOG.lock().push((t, c, v));
+            }
+        }
+        static REC: RecHandler = RecHandler;
+
+        LOG.lock().clear();
+        let mut cfg = InputDevConfig::default();
+        cfg.caps.evbit.set(usize::from(EV_KEY));
+        cfg.caps.keybit.set(42); // KEY_LEFTSHIFT
+        let dev = InputDev::try_new(cfg).unwrap();
+        let h = InputHandle::new(Arc::clone(&dev), &REC, Arc::new(())).unwrap();
+        input_register_handle(&h).unwrap();
+        input_open_device(&h).unwrap();
+
+        // Inject EV_KEY press through input_inject_event (mirrors evdev write).
+        input_inject_event(&h, EV_KEY, 42, 1);
+        input_inject_event(&h, EV_SYN, SYN_REPORT, 0);
+        assert!(dev.event_lock.lock().key.test(42));
+        assert_eq!(
+            *LOG.lock(),
+            alloc::vec![(EV_KEY, 42, 1), (EV_SYN, SYN_REPORT, 0)]
+        );
+
+        // Unregistering while key 42 is held must synthesize key-up + SYN_REPORT.
+        LOG.lock().clear();
+        input_unregister_device(&dev);
+        assert!(!dev.event_lock.lock().key.test(42));
+        assert_eq!(
+            *LOG.lock(),
+            alloc::vec![(EV_KEY, 42, 0), (EV_SYN, SYN_REPORT, 0)]
+        );
+    }
 }

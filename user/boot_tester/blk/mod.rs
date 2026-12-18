@@ -1,5 +1,6 @@
 //! Block devices and direct I/O tests
 
+pub mod ahci;
 pub mod bdev_excl;
 pub mod bufhead;
 pub mod dio;

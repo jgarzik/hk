@@ -22,7 +22,7 @@ use hk_mod::dma::{
     DmaAddr, DmaCoherent, DmaDirection, FRAME_SIZE, dma_map_single, dma_unmap_single, phys_to_virt,
 };
 use hk_mod::drv_abi::{
-    HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_STARTED, HkBio, HkBioList, HkDevice, HkHdGeometry,
+    HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice, HkHdGeometry,
     HkMqDiskCallbacks, HkMqOps, HkQueueLimits,
 };
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOENT, ENOMEM, ENXIO, EOPNOTSUPP, ModResult};
@@ -126,6 +126,7 @@ mod driver {
         slots: Vec<Slot>,
         free: Vec<u16>,
         big: BigTables,
+        segs: Vec<HkBioSeg>,
         max_segs: usize,
     }
 
@@ -220,6 +221,14 @@ mod driver {
                     return Err(e);
                 }
             };
+            let segs = match try_vec(max_segs, HkBioSeg::default()) {
+                Ok(s) => s,
+                Err(e) => {
+                    // SAFETY: `pool` was never given to the device.
+                    unsafe { pool.free() };
+                    return Err(e);
+                }
+            };
             Ok(Self {
                 vdev: vdev.clone(),
                 dma_mask,
@@ -229,6 +238,7 @@ mod driver {
                 slots,
                 free,
                 big,
+                segs,
                 max_segs,
             })
         }
@@ -269,7 +279,7 @@ mod driver {
             }
         }
 
-        fn fill(&self, t: u16, bio: &BioRef, n: usize, table: &mut [Desc]) -> bool {
+        fn fill(&mut self, t: u16, bio: &BioRef, n: usize, table: &mut [Desc]) -> bool {
             let op = bio.op();
             let d = dma_dir(op);
             let write = op == BioOp::Read;
@@ -282,11 +292,12 @@ mod driver {
                 },
                 false,
             );
+            let got = bio.rq_fill_segs(&mut self.segs[..n]);
+            if got != n {
+                return false;
+            }
             for k in 0..n {
-                let Some(seg) = bio.rq_seg(k) else {
-                    self.unmap(&table[1..=k], op);
-                    return false;
-                };
+                let seg = self.segs[k];
                 // SAFETY: `seg.frame` + `seg.offset` lies within the kernel bio frame.
                 let p = unsafe { phys_to_virt(seg.frame).add(seg.offset) };
                 // SAFETY: bio frames stay allocated until `complete` unmaps them.

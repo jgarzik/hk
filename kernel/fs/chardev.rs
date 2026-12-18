@@ -180,6 +180,39 @@ pub trait CharDevice: Send + Sync {
         false
     }
 
+    /// Check whether `mmap` (`shared` vs `MAP_PRIVATE`) is allowed on this device.
+    fn mmap_check(&self, _file: &File, _shared: bool) -> Result<(), KernelError> {
+        if self.mmap_ok() {
+            Ok(())
+        } else {
+            Err(KernelError::NoDevice)
+        }
+    }
+
+    /// The device maps driver-owned RAM frames via `map_page` (`VM_MIXEDMAP`).
+    fn maps_driver_pages(&self, _file: &File) -> bool {
+        false
+    }
+
+    /// Validate byte `(offset, len)` for an `mmap` request on this device.
+    fn mmap_range(&self, _file: &File, _offset: u64, _len: u64) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    /// Return the physical RAM frame (with a refcount taken for the PTE) for
+    /// page `idx` of a mapping at byte `off`, or `None` past the end.
+    ///
+    /// # Safety
+    /// Same contract as [`crate::fs::FileOps::map_page`].
+    unsafe fn map_page(
+        &self,
+        _file: &File,
+        _off: u64,
+        _idx: u64,
+    ) -> Option<Result<u64, KernelError>> {
+        None
+    }
+
     /// A shared mapping of it is shared anonymous memory (Linux
     /// mmap_zero -> shmem_zero_setup)
     fn shared_anon(&self) -> bool {
