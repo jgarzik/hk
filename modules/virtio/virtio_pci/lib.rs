@@ -323,6 +323,31 @@ impl VpDevice {
         }
     }
 
+    fn cfg_write(&self, off: u32, src: &[u8]) {
+        let Some(dev) = self.device.as_ref() else {
+            return;
+        };
+        let off = off as usize;
+        match src.len() {
+            1 => {
+                let _ = dev.try_write8(off, src[0]);
+            }
+            2 => {
+                let v = u16::from_ne_bytes([src[0], src[1]]);
+                let _ = dev.try_write16(off, v);
+            }
+            4 => {
+                let v = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
+                let _ = dev.try_write32(off, v);
+            }
+            _ => {
+                for (i, &b) in src.iter().enumerate() {
+                    let _ = dev.try_write8(off + i, b);
+                }
+            }
+        }
+    }
+
     fn alloc_vectors(&self, cpus: &[u32]) -> ModResult<bool> {
         if !matches!(*self.irq.lock(), IrqSlot::Free) {
             return Err(EBUSY);
@@ -589,6 +614,15 @@ unsafe extern "C" fn vp_cfg_read(ctx: *mut c_void, off: u32, buf: *mut u8, len: 
     vp.cfg_read(off, slice);
 }
 /// # Safety
+/// `ctx` points to live `Arc<VpDevice>`; `buf[..len]` readable.
+unsafe extern "C" fn vp_cfg_write(ctx: *mut c_void, off: u32, buf: *const u8, len: usize) {
+    // SAFETY: caller contract.
+    let vp = unsafe { &*ctx.cast::<VpDevice>() };
+    // SAFETY: caller contract.
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    vp.cfg_write(off, slice);
+}
+/// # Safety
 /// `ctx` points to live `Arc<VpDevice>`; `cpus[..nr_cpus]` readable; `msix_out` writable.
 unsafe extern "C" fn vp_alloc_vectors(
     ctx: *mut c_void,
@@ -807,6 +841,7 @@ unsafe extern "C" fn virtio_pci_probe(
         num_queues: vp_num_queues,
         config_generation: vp_config_generation,
         cfg_read: vp_cfg_read,
+        cfg_write: vp_cfg_write,
         alloc_vectors: vp_alloc_vectors,
         msix_enabled: vp_msix_enabled,
         setup_vq: vp_setup_vq,

@@ -7,12 +7,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
     O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK,
-    Timespec, sys_close, sys_ioctl, sys_nanosleep, sys_open, sys_poll, sys_read, sys_reboot_ret,
-    sys_rt_sigaction, sys_rt_sigprocmask, sys_write,
+    Timespec, sys_close, sys_delete_module, sys_ioctl, sys_nanosleep, sys_open, sys_poll, sys_read,
+    sys_reboot_ret, sys_rt_sigaction, sys_rt_sigprocmask, sys_write,
 };
 
 use crate::harness::{R, check, report_r};
-use crate::helpers::{print, println};
+use crate::helpers::{host_mode, print, println, run_modprobe};
 use crate::signal::signals::restorer_addr;
 
 const EV_SYN: u16 = 0x00;
@@ -564,6 +564,117 @@ pub fn run_tests() {
         }
         Err(e) => report_r(b"KBD", Err(e)),
     }
+    match test_hw_input_drivers() {
+        Ok(None) => report_r(b"INPUT_HW", Ok(())),
+        Ok(Some(reason)) => {
+            print(b"INPUT_HW:SKIP ");
+            println(reason);
+        }
+        Err(e) => report_r(b"INPUT_HW", Err(e)),
+    }
+}
+
+fn find_evdev_by_prefix(prefix: &[u8]) -> Option<i64> {
+    let mut path = *b"/dev/input/event00\0";
+    for i in 0..32usize {
+        if i < 10 {
+            path[16] = b'0' + i as u8;
+            path[17] = 0;
+        } else {
+            path[16] = b'0' + (i / 10) as u8;
+            path[17] = b'0' + (i % 10) as u8;
+            path[18] = 0;
+        }
+        let fd = sys_open(path.as_ptr(), O_RDWR | O_NONBLOCK, 0);
+        if fd < 0 {
+            continue;
+        }
+        let mut nbuf = [0u8; 64];
+        let r = sys_ioctl(
+            fd as i32,
+            ior(b'E', 0x06, nbuf.len()),
+            nbuf.as_mut_ptr() as u64,
+        );
+        if r > 0 {
+            let slen = nbuf.iter().position(|&b| b == 0).unwrap_or(nbuf.len());
+            if slen >= prefix.len() && &nbuf[..prefix.len()] == prefix {
+                return Some(fd);
+            }
+        }
+        let _ = sys_close(fd as u64);
+    }
+    None
+}
+
+fn check_kbd_evdev_caps(fd: i64, tag: &'static [u8]) -> R {
+    let mut evbits = [0u8; 8];
+    let r = sys_ioctl(
+        fd as i32,
+        ior(b'E', 0x20, evbits.len()),
+        evbits.as_mut_ptr() as u64,
+    );
+    check(tag, r >= 0 && (evbits[0] & (1 << EV_KEY)) != 0, r)?;
+    let mut keybits = [0u8; 96];
+    let r = sys_ioctl(
+        fd as i32,
+        ior(b'E', 0x20 + EV_KEY as u8, keybits.len()),
+        keybits.as_mut_ptr() as u64,
+    );
+    let has_a = (keybits[(KEY_A as usize) / 8] & (1 << ((KEY_A as usize) % 8))) != 0;
+    let has_enter = (keybits[(KEY_ENTER as usize) / 8] & (1 << ((KEY_ENTER as usize) % 8))) != 0;
+    check(tag, r >= 0 && has_a && has_enter, r)
+}
+
+fn test_hw_input_drivers() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
+    if host_mode() {
+        return Ok(Some(b"hk loadable input modules"));
+    }
+
+    // 1. Verify USB HID boot keyboard (`usbhid.ko`) probed via coldplug
+    let usb_fd =
+        find_evdev_by_prefix(b"USB HID Keyboard").ok_or((b"usbhid_evdev_missing".as_slice(), 0))?;
+    let r = check_kbd_evdev_caps(usb_fd, b"usbhid_caps");
+    let _ = sys_close(usb_fd as u64);
+    r?;
+
+    // 2. Verify VirtIO keyboard (`virtio_input.ko`) probed via coldplug
+    let vi_fd = find_evdev_by_prefix(b"QEMU Virtio Keyboard")
+        .ok_or((b"virtio_input_evdev_missing".as_slice(), 0))?;
+    check_kbd_evdev_caps(vi_fd, b"virtio_input_caps")?;
+
+    // 3. Unload `virtio_input` WHILE `vi_fd` is still open, then close `vi_fd`
+    //    after rmmod (exercises ModInputDevOps synchronous detach).
+    let rm = sys_delete_module(b"virtio_input\0".as_ptr(), 0);
+    let _ = sys_close(vi_fd as u64);
+    check(b"rmmod_virtio_input", rm == 0, rm)?;
+    check(
+        b"virtio_input_gone",
+        find_evdev_by_prefix(b"QEMU Virtio Keyboard").is_none(),
+        0,
+    )?;
+    check(b"modprobe_virtio_input", run_modprobe(b"virtio_input\0"), 0)?;
+    let vi_fd2 = find_evdev_by_prefix(b"QEMU Virtio Keyboard")
+        .ok_or((b"virtio_input_reprobe_missing".as_slice(), 0))?;
+    let r = check_kbd_evdev_caps(vi_fd2, b"virtio_input_reprobe_caps");
+    let _ = sys_close(vi_fd2 as u64);
+    r?;
+
+    // 4. Clean rmmod + modprobe cycle for `usbhid`
+    let rm = sys_delete_module(b"usbhid\0".as_ptr(), 0);
+    check(b"rmmod_usbhid", rm == 0, rm)?;
+    check(
+        b"usbhid_gone",
+        find_evdev_by_prefix(b"USB HID Keyboard").is_none(),
+        0,
+    )?;
+    check(b"modprobe_usbhid", run_modprobe(b"usbhid\0"), 0)?;
+    let usb_fd2 = find_evdev_by_prefix(b"USB HID Keyboard")
+        .ok_or((b"usbhid_reprobe_missing".as_slice(), 0))?;
+    let r = check_kbd_evdev_caps(usb_fd2, b"usbhid_reprobe_caps");
+    let _ = sys_close(usb_fd2 as u64);
+    r?;
+
+    Ok(None)
 }
 
 // =============================================================================

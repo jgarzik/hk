@@ -348,6 +348,30 @@ impl IoMem {
     }
 
     #[inline]
+    pub fn try_write8(&self, off: usize, v: u8) -> bool {
+        if off < self.len {
+            self.write8(off, v);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn try_write16(&self, off: usize, v: u16) -> bool {
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        if addr.is_multiple_of(2)
+            && off.is_multiple_of(2)
+            && off.checked_add(2).is_some_and(|e| e <= self.len)
+        {
+            self.write16(off, v);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     pub fn try_write32(&self, off: usize, v: u32) -> bool {
         let addr = self.base.as_ptr().addr().wrapping_add(off);
         if addr.is_multiple_of(4)

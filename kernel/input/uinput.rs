@@ -387,11 +387,11 @@ impl CharDevice for UinputCharDevice {
                 if st.phase != UinputPhase::SetupDone || st.name.is_empty() {
                     return Err(KernelError::InvalidArgument);
                 }
-                let abs = st
-                    .caps
-                    .evbit
-                    .test(usize::from(EV_ABS))
-                    .then_some(st.absinfo);
+                let abs = if st.caps.evbit.test(usize::from(EV_ABS)) {
+                    Some(crate::util::kalloc::try_box(st.absinfo)?)
+                } else {
+                    None
+                };
                 let dev = InputDev::try_new(InputDevConfig {
                     name: st.name.clone(),
                     phys: st.phys.clone(),

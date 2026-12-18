@@ -1893,17 +1893,22 @@ pub unsafe extern "C" fn hk_input_builder_set_abs(
     let cfg = &mut unsafe { &mut *builder.cast::<ModInputBuilder>() }.cfg;
     // SAFETY: caller contract.
     let i = unsafe { *info };
-    let arr = cfg
-        .absinfo
-        .get_or_insert([InputAbsInfo::default(); ABS_CNT]);
-    arr[usize::from(axis)] = InputAbsInfo {
-        value: i.value,
-        minimum: i.minimum,
-        maximum: i.maximum,
-        fuzz: i.fuzz,
-        flat: i.flat,
-        resolution: i.resolution,
-    };
+    if cfg.absinfo.is_none() {
+        let Ok(b) = try_box([InputAbsInfo::default(); ABS_CNT]) else {
+            return;
+        };
+        cfg.absinfo = Some(b);
+    }
+    if let Some(ref mut arr) = cfg.absinfo {
+        arr[usize::from(axis)] = InputAbsInfo {
+            value: i.value,
+            minimum: i.minimum,
+            maximum: i.maximum,
+            fuzz: i.fuzz,
+            flat: i.flat,
+            resolution: i.resolution,
+        };
+    }
 }
 export_symbol!(hk_input_builder_set_abs);
 

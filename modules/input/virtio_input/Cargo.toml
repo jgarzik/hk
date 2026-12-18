@@ -1,0 +1,16 @@
+[package]
+name = "hk-mod-virtio-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+hk-virtio-abi = { path = "../../virtio/virtio_abi" }
+
+[lints]
+workspace = true

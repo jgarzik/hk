@@ -5728,6 +5728,9 @@ ISRs only ack the device, set atomics and use IRQ-safe deferral
 | `UinputFile.state` (`input/uinput.rs`) | sleeping `sync::Mutex` | Thread only (`uinput` ioctl/write/release) | Above `INPUT_MUTEX` (acquired on `UI_DEV_CREATE` / `UI_DEV_DESTROY` / `release`) |
 | `UinputFeedback.ring` (`input/uinput.rs`) | `IrqSpinlock<FeedbackRing>` | Any context (`InputDevOps::event` under `event_lock`, `uinput` `read`/`poll`) | Leaf under `InputDev.event_lock` |
 | `ModInputDevOps.ops` (`module/drv_extra_exports.rs`) | `IrqSpinlock<Option<HkInputDevOps>>` | Any context (`InputDevOps::event` under `event_lock`, `open`/`close` under `InputDev.mutex`, `detach` under `InputDev.mutex` -> `InputDev.event_lock`) | Leaf under `InputDev.mutex` and `InputDev.event_lock`; `drop_ctx` called after releasing lock during synchronous `hk_input_unregister` detach |
+| `UsbHidKbd.old_report` (`modules/input/usbhid/lib.rs`) | `IrqSpinlock<[u8; 8]>` | `usb_bh` URB completion (`intr_complete`) | Leaf; released before calling `InputDev::event` / `sync`; `LedOps::event` is lock-free (`AtomicU8` + `Work::queue_system`) |
+| `ViShared.evt` (`modules/input/virtio_input/lib.rs`) | `SpinLock<Option<EventQueue>>` | VirtIO IRQ handler (`vq_interrupt`) and `remove` | Leaf; drains completed events to a stack buffer and drops lock before calling `InputDev::event` |
+| `ViShared.sts` (`modules/input/virtio_input/lib.rs`) | `SpinLock<Option<StatusQueue>>` | `InputDevOps::event` (under `InputDev.event_lock`), VirtIO `statusq` IRQ, and `remove` | Leaf under `InputDev.event_lock`; pre-allocated DMA slots with zero allocation |
 
 #### Device IRQ Registration (irq.rs)
 

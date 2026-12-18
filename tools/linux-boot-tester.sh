@@ -276,6 +276,8 @@ fi
 # external usb-hub + downstream usb-storage on xhci2.0 (matching run-qemu.sh)
 USB=(
     -device qemu-xhci,id=xhci
+    -device usb-kbd,bus=xhci.0
+    -device virtio-keyboard-pci,disable-legacy=on
     -device qemu-xhci,id=xhci2
     -device usb-hub,id=hub0,bus=xhci2.0,port=1
 )
