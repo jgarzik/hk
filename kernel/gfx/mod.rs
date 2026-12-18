@@ -48,13 +48,13 @@ use crate::fs::File;
 use crate::fs::chardev::{CharDevice, DevId};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::sync::RwSem;
-use crate::sync::spin::Mutex;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// DRM major device number (Linux convention)
 pub const GFX_MAJOR: u16 = 226;
@@ -184,8 +184,8 @@ pub trait GfxDriver: Send + Sync {
         false
     }
 
-    /// Validate a byte offset passed to `mmap` on `/dev/dri/cardN`.
-    fn validate_mmap_offset(&self, _offset: u64) -> Result<(), KernelError> {
+    /// Validate byte `(offset, len)` passed to `mmap` on `/dev/dri/cardN`.
+    fn validate_mmap_range(&self, _offset: u64, _len: u64) -> Result<(), KernelError> {
         Ok(())
     }
 
@@ -194,7 +194,7 @@ pub trait GfxDriver: Send + Sync {
         None
     }
 
-    /// Invoked on file close (`drm_lastclose` / fbcon restore hook).
+    /// Invoked on last open file close (`drm_lastclose` / fbcon restore hook).
     fn lastclose(&self) {}
 }
 
@@ -208,6 +208,8 @@ pub struct GfxCharDevice {
     minor: u32,
     /// Device name (e.g., "card0")
     name: String,
+    /// Active open file count so `lastclose()` fires only when the last fd closes.
+    open_count: AtomicUsize,
     /// Sysfs `/sys/class/drm/cardN` and devtmpfs `/dev/dri/cardN` device.
     sysfs_dev: crate::sync::Mutex<Option<Arc<Device>>>,
 }
@@ -219,6 +221,7 @@ impl GfxCharDevice {
             driver,
             minor,
             name: format!("card{}", minor),
+            open_count: AtomicUsize::new(0),
             sysfs_dev: crate::sync::Mutex::new(None),
         }
     }
@@ -239,8 +242,15 @@ impl CharDevice for GfxCharDevice {
         &self.name
     }
 
+    fn open(&self, _file: &File) -> Result<(), KernelError> {
+        self.open_count.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
     fn release(&self, _file: &File) {
-        self.driver.lastclose();
+        if self.open_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.driver.lastclose();
+        }
     }
 
     /// drm_fops has drm_poll
@@ -252,12 +262,19 @@ impl CharDevice for GfxCharDevice {
         true
     }
 
+    fn mmap_check(&self, _file: &File, shared: bool) -> Result<(), KernelError> {
+        if self.maps_driver_pages() && !shared {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(())
+    }
+
     fn maps_driver_pages(&self) -> bool {
         self.driver.maps_driver_pages()
     }
 
-    fn mmap_offset(&self, _file: &File, offset: u64) -> Result<(), KernelError> {
-        self.driver.validate_mmap_offset(offset)
+    fn mmap_range(&self, _file: &File, offset: u64, len: u64) -> Result<(), KernelError> {
+        self.driver.validate_mmap_range(offset, len)
     }
 
     unsafe fn map_page(
@@ -304,40 +321,40 @@ pub static DRM_CLASS: Class = Class::new("drm", Some(drm_devnode));
 /// Global DRM device registry (thread-only sleeping lock)
 static GFX_DEVICES: RwSem<Vec<Arc<GfxCharDevice>>> = RwSem::new(Vec::new());
 
-/// Next available minor number
-static NEXT_MINOR: Mutex<u32> = Mutex::new(0);
-
 /// Register a DRM driver
 ///
-/// Creates character device `/dev/dri/cardN` (`226:N`) and returns the minor number.
+/// Allocates the lowest unused DRM minor, creates character device
+/// `/dev/dri/cardN` (`226:N`), and returns the minor number.
 pub fn register_gfx_device(driver: Arc<dyn GfxDriver>) -> Result<u32, GfxError> {
-    let minor = {
-        let mut next = NEXT_MINOR.lock();
-        let m = *next;
-        *next += 1;
-        m
-    };
+    let mut devs = GFX_DEVICES.write();
+    let minor = (0u32..u32::from(u16::MAX))
+        .find(|&m| !devs.iter().any(|d| d.minor == m))
+        .ok_or(GfxError::NoMemory)?;
 
     let chardev = try_arc(GfxCharDevice::new(driver, minor)).map_err(|_| GfxError::NoMemory)?;
     let dev_id = DevId::new(GFX_MAJOR, minor as u16);
 
+    devs.try_reserve(1).map_err(|_| GfxError::NoMemory)?;
     // Register with character device subsystem
     crate::fs::chardev::register_chardev(dev_id, chardev.clone())
         .map_err(|_| GfxError::NoMemory)?;
 
     // Create `/sys/class/drm/cardN` and devtmpfs `/dev/dri/cardN` node.
     let card_name = format!("card{}", minor);
-    if let Ok(sys_dev) = device_create(DeviceInfo {
+    let Ok(sys_dev) = device_create(DeviceInfo {
         class: Some(&DRM_CLASS),
         devt: Some(dev_id),
         ..DeviceInfo::named(&card_name)
-    }) {
-        *chardev.sysfs_dev.lock() = Some(sys_dev);
-    }
+    }) else {
+        crate::fs::chardev::unregister_chardev(dev_id);
+        return Err(GfxError::NoMemory);
+    };
+    *chardev.sysfs_dev.lock() = Some(sys_dev);
 
     // Add to our registry
     let drv_name = chardev.driver.name();
-    GFX_DEVICES.write().push(chardev.clone());
+    devs.push(chardev.clone());
+    drop(devs);
 
     crate::printkln!("gfx: registered {} (card{})", drv_name, minor);
 

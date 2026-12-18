@@ -115,6 +115,9 @@ fn fbcon_flush_worker() {
 }
 
 fn schedule_fbcon_flush() {
+    if crate::printk::oops_in_progress() {
+        return;
+    }
     if let Some(work) = FBCON_FLUSH_WORK.get() {
         SYSTEM_WQ.queue_work(Arc::clone(work));
     }

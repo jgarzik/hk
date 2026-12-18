@@ -176,18 +176,18 @@ pub const fn map_gpu_format(abi_fmt: u32) -> (u32, u32) {
     }
 }
 
-/// Pick the first enabled scanout `(width, height)` from a display info response,
-/// falling back to `(1024, 768)` if none is enabled.
-pub fn pick_primary_mode(info: &VirtioGpuRespDisplayInfo) -> (u32, u32) {
-    for pm in &info.pmodes {
+/// Pick the first enabled scanout `(scanout_id, width, height)` from a display
+/// info response, falling back to `(0, 1024, 768)` if none is enabled.
+pub fn pick_primary_mode(info: &VirtioGpuRespDisplayInfo) -> (u32, u32, u32) {
+    for (idx, pm) in info.pmodes.iter().enumerate() {
         let enabled = u32::from_le(pm.enabled);
         let w = u32::from_le(pm.r.width);
         let h = u32::from_le(pm.r.height);
         if enabled != 0 && w >= 64 && h >= 64 && w <= 8192 && h <= 8192 {
-            return (w, h);
+            return (idx as u32, w, h);
         }
     }
-    (1024, 768)
+    (0, 1024, 768)
 }
 
 #[cfg(not(test))]
@@ -200,10 +200,11 @@ mod driver {
     use core::ptr::{copy_nonoverlapping, read_volatile, write_bytes};
     use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
+    use core::sync::atomic::AtomicU32;
     use hk_mod::dma::{DmaBox, dma_rmb, dma_wmb};
     use hk_mod::drm::{DrmDev, DrmOps, format as drm_fmt};
     use hk_mod::drv_abi::{HkDevice, HkDrmSgEntry};
-    use hk_mod::err::{EIO, ENODEV, ENOMEM, ETIMEDOUT, ModResult};
+    use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ETIMEDOUT, ModResult};
     use hk_mod::sync::{Completion, IrqSpinlock, SleepMutex};
     use hk_mod::{printkln, try_arc, try_box};
     use hk_virtio_abi::{
@@ -243,6 +244,7 @@ mod driver {
         vqs: IrqSpinlock<GpuQueues>,
         done: Completion,
         unloading: AtomicBool,
+        primary_scanout: AtomicU32,
     }
 
     impl GpuCore {
@@ -285,6 +287,10 @@ mod driver {
             }
 
             if !self.done.wait_timeout_ms(CMD_TIMEOUT_MS) {
+                // Stop hardware DMA before returning so any temporary backing/cmd
+                // DMA buffer is never freed while still referenced by `controlq`.
+                self.unloading.store(true, Ordering::Release);
+                let _ = self.vdev.reset();
                 return Err(ETIMEDOUT);
             }
             if self.unloading.load(Ordering::Acquire) {
@@ -324,7 +330,7 @@ mod driver {
             }
         }
 
-        fn query_display_info(&self) -> ModResult<(u32, u32)> {
+        fn query_display_info(&self) -> ModResult<(u32, u32, u32)> {
             let st = self.ctrl.lock();
             let req = VirtioGpuCtrlHdr::new(cmd::GET_DISPLAY_INFO);
             let cmd_len = size_of::<VirtioGpuCtrlHdr>();
@@ -359,15 +365,20 @@ mod driver {
             resource_id: u32,
             sg: &[HkDrmSgEntry],
         ) -> ModResult<()> {
+            if sg.is_empty() {
+                return Err(EINVAL);
+            }
+            let nr_entries = u32::try_from(sg.len()).map_err(|_| EINVAL)?;
             let hdr_sz = size_of::<VirtioGpuResourceAttachBacking>();
             let ent_sz = size_of::<VirtioGpuMemEntry>();
             let total = hdr_sz
                 .checked_add(sg.len().checked_mul(ent_sz).ok_or(ENOMEM)?)
                 .ok_or(ENOMEM)?;
+            let total_u32 = u32::try_from(total).map_err(|_| ENOMEM)?;
             let hdr = VirtioGpuResourceAttachBacking {
                 hdr: VirtioGpuCtrlHdr::new(cmd::RESOURCE_ATTACH_BACKING),
                 resource_id: resource_id.to_le(),
-                nr_entries: (sg.len() as u32).to_le(),
+                nr_entries: nr_entries.to_le(),
             };
 
             let mut temp_dma: Option<DmaBox> = None;
@@ -395,7 +406,7 @@ mod driver {
 
             let rtype = self.exec_raw(
                 cmd_dma,
-                total as u32,
+                total_u32,
                 st.resp_buf.dma_addr().as_u64(),
                 size_of::<VirtioGpuCtrlHdr>() as u32,
                 st.resp_buf.cpu_addr(),
@@ -454,6 +465,9 @@ mod driver {
         ) -> i32 {
             let (gpu_format, bpp) = map_gpu_format(format);
             let mut st = self.core.ctrl.lock();
+            if st.resources.try_reserve(1).is_err() {
+                return ENOMEM;
+            }
             let create = VirtioGpuResourceCreate2d {
                 hdr: VirtioGpuCtrlHdr::new(cmd::RESOURCE_CREATE_2D),
                 resource_id: resource_id.to_le(),
@@ -474,9 +488,7 @@ mod driver {
                 return e;
             }
             let pitch = width.saturating_mul(bpp);
-            if st.resources.try_reserve(1).is_ok() {
-                st.resources.push((resource_id, pitch, bpp));
-            }
+            st.resources.push((resource_id, pitch, bpp));
             0
         }
 
@@ -506,11 +518,16 @@ mod driver {
             w: u32,
             h: u32,
         ) -> i32 {
+            let sid = if scanout_id == 0 {
+                self.core.primary_scanout.load(Ordering::Acquire)
+            } else {
+                scanout_id
+            };
             let mut st = self.core.ctrl.lock();
             let req = VirtioGpuSetScanout {
                 hdr: VirtioGpuCtrlHdr::new(cmd::SET_SCANOUT),
                 r: VirtioGpuRect::new(x, y, w, h),
-                scanout_id: scanout_id.to_le(),
+                scanout_id: sid.to_le(),
                 resource_id: resource_id.to_le(),
             };
             match self.core.exec_nodata(&mut st, &req) {
@@ -562,101 +579,52 @@ mod driver {
             let mut q = core.vqs.lock();
             (q.ctrl_vq.take(), q.cursor_vq.take())
         };
-        let mut vqs = Vec::new();
-        if let Some(v) = cq {
-            vqs.push(v);
-        }
-        if let Some(v) = kq {
-            vqs.push(v);
-        }
-        let _ = core.vdev.del_vqs(vqs);
+        let _ = core.vdev.del_vqs(cq.into_iter().chain(kq));
     }
 
     fn probe_inner(vdev_raw: *const HkVirtioDev) -> ModResult<Box<GpuBound>> {
         // SAFETY: `vdev_raw` is live during `probe`.
         let vdev = unsafe { VirtioDevRef::from_borrowed_raw(vdev_raw) }.ok_or(ENODEV)?;
-        let _ = vdev.alloc_vectors(&[0, 0]);
-        let ctrl_vq = Some(vdev.setup_vq(CONTROLQ)?);
-        let cursor_vq = match vdev.setup_vq(CURSORQ) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                if let Some(c) = ctrl_vq {
-                    let _ = vdev.del_vqs([c]);
-                }
-                return Err(e);
-            }
-        };
-
-        let free_raw_vqs = |mut c: Option<Virtqueue>, mut k: Option<Virtqueue>| {
-            let mut vqs = Vec::new();
-            if let Some(v) = c.take() {
-                vqs.push(v);
-            }
-            if let Some(v) = k.take() {
-                vqs.push(v);
-            }
-            let _ = vdev.del_vqs(vqs);
-        };
-
+        // Allocate all fallible driver state BEFORE creating virtqueues so any
+        // error after `setup_vq` cleanly frees rings via zero-alloc `del_vqs`.
         let dma_mask = vdev.dma_mask();
-        let Some(cmd_buf) = DmaBox::alloc(dma_mask, CMD_DMA_BYTES, false) else {
-            free_raw_vqs(ctrl_vq, cursor_vq);
-            return Err(ENOMEM);
-        };
-        let Some(resp_buf) = DmaBox::alloc(dma_mask, RESP_DMA_BYTES, false) else {
-            free_raw_vqs(ctrl_vq, cursor_vq);
-            return Err(ENOMEM);
-        };
-
-        let ctrl_lock = match SleepMutex::try_new(
+        let cmd_buf = DmaBox::alloc(dma_mask, CMD_DMA_BYTES, false).ok_or(ENOMEM)?;
+        let resp_buf = DmaBox::alloc(dma_mask, RESP_DMA_BYTES, false).ok_or(ENOMEM)?;
+        let ctrl_lock = SleepMutex::try_new(
             CtrlState {
                 cmd_buf,
                 resp_buf,
                 resources: Vec::new(),
             },
             1,
-        ) {
-            Ok(l) => l,
-            Err(e) => {
-                free_raw_vqs(ctrl_vq, cursor_vq);
-                return Err(e);
-            }
-        };
-        let vqs_lock = match IrqSpinlock::try_new(GpuQueues { ctrl_vq, cursor_vq }, 2) {
-            Ok(l) => l,
-            Err(e) => {
-                // `ctrl_vq`/`cursor_vq` were moved into `try_new` only on Ok; on Err
-                // `IrqSpinlock::try_new` drops `val`, so we cannot reach them, which only
-                // occurs under extreme OOM before `vdev.ready()`.
-                let _ = vdev.reset();
-                return Err(e);
-            }
-        };
-        let done = match Completion::try_new() {
-            Ok(d) => d,
-            Err(e) => {
-                let (c, k) = {
-                    let mut q = vqs_lock.lock();
-                    (q.ctrl_vq.take(), q.cursor_vq.take())
-                };
-                free_raw_vqs(c, k);
-                return Err(e);
-            }
-        };
-
-        let core = match try_arc(GpuCore {
+        )?;
+        let vqs_lock = IrqSpinlock::try_new(
+            GpuQueues {
+                ctrl_vq: None,
+                cursor_vq: None,
+            },
+            2,
+        )?;
+        let done = Completion::try_new()?;
+        let core = try_arc(GpuCore {
             vdev: vdev.clone(),
             ctrl: ctrl_lock,
             vqs: vqs_lock,
             done,
             unloading: AtomicBool::new(false),
-        }) {
-            Ok(c) => c,
+            primary_scanout: AtomicU32::new(0),
+        })?;
+
+        let _ = vdev.alloc_vectors(&[0, 0]);
+        let ctrl_vq = vdev.setup_vq(CONTROLQ)?;
+        core.vqs.lock().ctrl_vq = Some(ctrl_vq);
+        match vdev.setup_vq(CURSORQ) {
+            Ok(v) => core.vqs.lock().cursor_vq = Some(v),
             Err(e) => {
-                let _ = vdev.reset();
+                del_vqs(&core);
                 return Err(e);
             }
-        };
+        }
 
         if let Err(e) = vdev.request_irq(GpuIrq {
             core: Arc::clone(&core),
@@ -667,7 +635,19 @@ mod driver {
         }
         vdev.ready();
 
-        let (width, height) = core.query_display_info().unwrap_or((1024, 768));
+        let (scanout_id, width, height) = match core.query_display_info() {
+            Ok(dims) => dims,
+            Err(e) if e == ETIMEDOUT || e == ENODEV => {
+                core.unloading.store(true, Ordering::Release);
+                core.done.complete_all();
+                let _ = vdev.reset();
+                vdev.free_irq();
+                del_vqs(&core);
+                return Err(e);
+            }
+            Err(_) => (0, 1024, 768),
+        };
+        core.primary_scanout.store(scanout_id, Ordering::Release);
 
         let drm = match DrmDev::register(
             "virtio_gpu",
@@ -844,10 +824,10 @@ mod tests {
             hdr: VirtioGpuCtrlHdr::new(cmd::RESP_OK_DISPLAY_INFO),
             pmodes: [VirtioGpuDisplayOne::default(); MAX_SCANOUTS],
         };
-        assert_eq!(pick_primary_mode(&info), (1024, 768));
-        info.pmodes[0].enabled = 1u32.to_le();
-        info.pmodes[0].r = VirtioGpuRect::new(0, 0, 1280, 800);
-        assert_eq!(pick_primary_mode(&info), (1280, 800));
+        assert_eq!(pick_primary_mode(&info), (0, 1024, 768));
+        info.pmodes[1].enabled = 1u32.to_le();
+        info.pmodes[1].r = VirtioGpuRect::new(0, 0, 1280, 800);
+        assert_eq!(pick_primary_mode(&info), (1, 1280, 800));
         assert_eq!(map_gpu_format(0), (gpu_fmt::B8G8R8X8_UNORM, 4));
         assert_eq!(map_gpu_format(1), (gpu_fmt::R8G8B8X8_UNORM, 4));
     }

@@ -36,6 +36,8 @@ const CONNECTOR_ID: u32 = 1;
 const ENCODER_ID: u32 = 2;
 const CRTC_ID: u32 = 3;
 const MAX_DUMB_DIM: u32 = 8192;
+const MAX_DUMB_BUFFERS: usize = 256;
+const MAX_FRAMEBUFFERS: usize = 256;
 const PAGE_SIZE: u64 = 4096;
 
 /// Convert C-ABI pixel format tag (`0..=3`) to [`PixelFormat`].
@@ -64,6 +66,10 @@ fn region_to_sg(region: &SharedRegion) -> Result<Vec<HkDrmSgEntry>, KernelError>
 struct DumbEntry {
     handle: u32,
     resource_id: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bpp: u32,
     size: u64,
     mmap_offset: u64,
     region: Arc<SharedRegion>,
@@ -82,6 +88,7 @@ struct ModDrmState {
     width: u32,
     height: u32,
     format_tag: u32,
+    format: PixelFormat,
     resources: GfxModeResources,
     connector: GfxConnector,
     encoder: GfxEncoder,
@@ -265,8 +272,10 @@ impl GfxDriver for ModDrmDev {
         let st = self.state.lock();
         let mut res = st.resources.clone();
         res.fb_ids.clear();
-        for f in &st.framebuffers {
-            res.fb_ids.push(f.fb.id);
+        if res.fb_ids.try_reserve(st.framebuffers.len()).is_ok() {
+            for f in &st.framebuffers {
+                res.fb_ids.push(f.fb.id);
+            }
         }
         res
     }
@@ -340,8 +349,8 @@ impl GfxDriver for ModDrmDev {
         let scan_w = fb_w.saturating_sub(x).min(st.width);
         let scan_h = fb_h.saturating_sub(y).min(st.height);
         st.call_set_scanout(res_id, x, y, scan_w, scan_h)?;
-        st.call_flush_2d(res_id, 0, 0, fb_w, fb_h)?;
-
+        // Hardware scanout is now bound to `res_id`; update kernel state before flush
+        // so a flush error never leaves kernel state desynchronized from hardware.
         st.active_scanout_res = res_id;
         st.crtc.fb_id = fb_id;
         st.crtc.x = x;
@@ -350,6 +359,7 @@ impl GfxDriver for ModDrmDev {
             st.crtc.mode = Some(m.clone());
             st.crtc.mode_valid = true;
         }
+        st.call_flush_2d(res_id, 0, 0, fb_w, fb_h)?;
         Ok(())
     }
 
@@ -369,25 +379,29 @@ impl GfxDriver for ModDrmDev {
         if st.ops.is_none() {
             return Err(GfxError::NotFound);
         }
+        if st.framebuffers.len() >= MAX_FRAMEBUFFERS {
+            return Err(GfxError::NoMemory);
+        }
         let idx = st
             .dumb_buffers
             .iter()
             .position(|d| d.handle == handle && !d.handle_closed)
             .ok_or(GfxError::NoSuchObject)?;
-        let min_pitch = width
-            .checked_mul(bpp.div_ceil(8))
-            .ok_or(GfxError::InvalidArg)?;
-        if pitch < min_pitch {
+        let dumb = &st.dumb_buffers[idx];
+        if width > dumb.width || height > dumb.height || pitch != dumb.pitch || bpp != dumb.bpp {
             return Err(GfxError::InvalidArg);
         }
         let needed = u64::from(pitch)
             .checked_mul(u64::from(height))
             .ok_or(GfxError::InvalidArg)?;
-        if needed > st.dumb_buffers[idx].size {
+        if needed > dumb.size {
             return Err(GfxError::InvalidArg);
         }
 
-        let res_id = st.dumb_buffers[idx].resource_id;
+        let res_id = dumb.resource_id;
+        st.framebuffers
+            .try_reserve(1)
+            .map_err(|_| GfxError::NoMemory)?;
         st.dumb_buffers[idx].fb_refs = st.dumb_buffers[idx].fb_refs.saturating_add(1);
         let fb_id = st.next_fb_id;
         st.next_fb_id = st.next_fb_id.wrapping_add(1).max(1);
@@ -407,10 +421,12 @@ impl GfxDriver for ModDrmDev {
             .position(|f| f.fb.id == fb_id)
             .ok_or(GfxError::NoSuchObject)?;
         let removed = st.framebuffers.remove(pos);
-        if st.active_scanout_res == removed.resource_id && !st.restore_fbcon_scanout() {
+        if st.crtc.fb_id == fb_id && !st.restore_fbcon_scanout() {
             let _ = st.call_set_scanout(0, 0, 0, 0, 0);
             st.active_scanout_res = 0;
             st.crtc.fb_id = 0;
+            st.crtc.mode = None;
+            st.crtc.mode_valid = false;
         }
         if let Some(d) = st
             .dumb_buffers
@@ -427,7 +443,17 @@ impl GfxDriver for ModDrmDev {
         if width == 0 || height == 0 || width > MAX_DUMB_DIM || height > MAX_DUMB_DIM {
             return Err(GfxError::InvalidArg);
         }
-        if bpp != 32 && bpp != 24 && bpp != 16 {
+        let expected_bpp = {
+            let st = self.state.lock();
+            if st.ops.is_none() {
+                return Err(GfxError::NotFound);
+            }
+            if st.dumb_buffers.len() >= MAX_DUMB_BUFFERS {
+                return Err(GfxError::NoMemory);
+            }
+            st.format.bytes_per_pixel() * 8
+        };
+        if bpp != expected_bpp {
             return Err(GfxError::InvalidArg);
         }
         let bytes_pp = bpp / 8;
@@ -454,6 +480,20 @@ impl GfxDriver for ModDrmDev {
         if st.ops.is_none() {
             return Err(GfxError::NotFound);
         }
+        if st.dumb_buffers.len() >= MAX_DUMB_BUFFERS {
+            return Err(GfxError::NoMemory);
+        }
+        st.dumb_buffers
+            .try_reserve(1)
+            .map_err(|_| GfxError::NoMemory)?;
+
+        let mmap_offset = st.next_mmap_offset;
+        let next_off = st
+            .next_mmap_offset
+            .checked_add(size)
+            .and_then(|v| v.checked_add(PAGE_SIZE))
+            .ok_or(GfxError::NoMemory)?;
+
         let res_id = st.next_res_id;
         st.next_res_id = st.next_res_id.wrapping_add(1).max(1);
         let fmt = st.format_tag;
@@ -461,19 +501,15 @@ impl GfxDriver for ModDrmDev {
 
         let handle = st.next_handle;
         st.next_handle = st.next_handle.wrapping_add(1).max(1);
-        let mmap_offset = st.next_mmap_offset;
-        st.next_mmap_offset = st
-            .next_mmap_offset
-            .checked_add(size)
-            .and_then(|v| v.checked_add(PAGE_SIZE))
-            .ok_or_else(|| {
-                st.call_destroy_resource(res_id);
-                GfxError::NoMemory
-            })?;
+        st.next_mmap_offset = next_off;
 
         st.dumb_buffers.push(DumbEntry {
             handle,
             resource_id: res_id,
+            width,
+            height,
+            pitch,
+            bpp,
             size,
             mmap_offset,
             region,
@@ -544,12 +580,15 @@ impl GfxDriver for ModDrmDev {
         true
     }
 
-    fn validate_mmap_offset(&self, offset: u64) -> Result<(), KernelError> {
+    fn validate_mmap_range(&self, offset: u64, len: u64) -> Result<(), KernelError> {
+        if len == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
         let st = self.state.lock();
         if st
             .dumb_buffers
             .iter()
-            .any(|d| !d.handle_closed && d.mmap_offset == offset)
+            .any(|d| !d.handle_closed && d.mmap_offset == offset && len <= d.size)
         {
             Ok(())
         } else {
@@ -661,6 +700,7 @@ impl ModDrmHandle {
                 width: cfg.width,
                 height: cfg.height,
                 format_tag: cfg.format,
+                format,
                 resources,
                 connector,
                 encoder,

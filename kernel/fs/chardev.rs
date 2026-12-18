@@ -180,13 +180,22 @@ pub trait CharDevice: Send + Sync {
         false
     }
 
+    /// Check whether `mmap` (`shared` vs `MAP_PRIVATE`) is allowed on this device.
+    fn mmap_check(&self, _file: &File, _shared: bool) -> Result<(), KernelError> {
+        if self.mmap_ok() {
+            Ok(())
+        } else {
+            Err(KernelError::NoDevice)
+        }
+    }
+
     /// The device maps driver-owned RAM frames via `map_page` (`VM_MIXEDMAP`).
     fn maps_driver_pages(&self) -> bool {
         false
     }
 
-    /// Validate byte `offset` for an `mmap` request on this device.
-    fn mmap_offset(&self, _file: &File, _offset: u64) -> Result<(), KernelError> {
+    /// Validate byte `(offset, len)` for an `mmap` request on this device.
+    fn mmap_range(&self, _file: &File, _offset: u64, _len: u64) -> Result<(), KernelError> {
         Ok(())
     }
 

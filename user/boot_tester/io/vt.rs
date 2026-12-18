@@ -6,10 +6,10 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
-    MAP_SHARED, O_NONBLOCK, O_RDONLY, O_RDWR, POLLIN, POLLPRI, PROT_READ, PROT_WRITE, PollFd,
-    SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, Stat, Timespec, sys_close, sys_delete_module, sys_exit,
-    sys_fork, sys_ioctl, sys_lseek, sys_mmap, sys_munmap, sys_nanosleep, sys_open, sys_poll,
-    sys_read, sys_rt_sigaction, sys_rt_sigprocmask, sys_stat, sys_wait4, sys_write,
+    MAP_PRIVATE, MAP_SHARED, O_NONBLOCK, O_RDONLY, O_RDWR, POLLIN, POLLPRI, PROT_READ, PROT_WRITE,
+    PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, Stat, Timespec, sys_close, sys_delete_module,
+    sys_exit, sys_fork, sys_ioctl, sys_lseek, sys_mmap, sys_munmap, sys_nanosleep, sys_open,
+    sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask, sys_stat, sys_wait4, sys_write,
 };
 
 use crate::harness::{R, check, report_r};
@@ -1711,6 +1711,26 @@ fn test_virtio_gpu() -> R {
                 (&raw mut map) as u64,
             );
             check(b"vgpu_map_dumb", r == 0 && map.offset != 0, r)?;
+
+            // MAP_PRIVATE and oversize mmap past dumb.size must both be rejected (-EINVAL).
+            let priv_r = sys_mmap(
+                0,
+                dumb.size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE,
+                drm_fd as i32,
+                map.offset,
+            );
+            check(b"vgpu_mmap_private_einval", priv_r == EINVAL, priv_r)?;
+            let over_r = sys_mmap(
+                0,
+                dumb.size + 4096,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                drm_fd as i32,
+                map.offset,
+            );
+            check(b"vgpu_mmap_oversize_einval", over_r == EINVAL, over_r)?;
 
             let addr = sys_mmap(
                 0,

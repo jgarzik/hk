@@ -367,6 +367,12 @@ pub trait FileOps: Send + Sync {
         Ok(())
     }
 
+    /// Validate `(off, len)` for a mapping starting at byte `off` of length `len`
+    /// bytes. Default delegates to [`mmap_offset`](Self::mmap_offset).
+    fn mmap_range(&self, file: &File, off: u64, _len: u64) -> Result<(), KernelError> {
+        self.mmap_offset(file, off)
+    }
+
     /// The new mapping of `len` bytes, its offset accepted, is about to
     /// be linked, the mmap_lock held for writing (Linux f_op->mmap with
     /// the VMA built, as packet_mmap checking the size and counting the
@@ -1653,15 +1659,12 @@ impl FileOps for CharDevFileOps {
         Ok(())
     }
 
-    fn mmap(&self, file: &File, _shared: bool) -> Result<(), KernelError> {
-        match Self::dev(file) {
-            Ok(d) if d.mmap_ok() => Ok(()),
-            _ => Err(KernelError::NoDevice),
-        }
+    fn mmap(&self, file: &File, shared: bool) -> Result<(), KernelError> {
+        Self::dev(file)?.mmap_check(file, shared)
     }
 
-    fn mmap_offset(&self, file: &File, offset: u64) -> Result<(), KernelError> {
-        Self::dev(file)?.mmap_offset(file, offset)
+    fn mmap_range(&self, file: &File, offset: u64, len: u64) -> Result<(), KernelError> {
+        Self::dev(file)?.mmap_range(file, offset, len)
     }
 
     fn maps_driver_pages(&self, file: &File) -> bool {
