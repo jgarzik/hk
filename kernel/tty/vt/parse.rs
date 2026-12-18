@@ -452,8 +452,8 @@ fn do_escape_state(vc: &mut VcState, b: u8, sw: Option<&dyn Consw>, resp: &mut R
         EsState::Hash => {
             vc.state = EsState::Normal;
             if b == b'8' {
-                // DECALN: fill screen with 'E'
-                let cell = (u16::from(vc.attr) << 8) | u16::from(b'E');
+                // DECALN: fill screen with 'E' using active 256/512-glyph encoding
+                let cell = vc.encode_cell(u16::from(b'E'), vc.attr);
                 vc.screen.fill(cell);
                 vc.uni.fill(u32::from(b'E'));
                 vc.mark_dirty_all();

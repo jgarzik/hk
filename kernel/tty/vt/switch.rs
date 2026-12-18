@@ -602,6 +602,12 @@ pub fn vt_resize_all(cols: usize, rows: usize) -> Result<(), KernelError> {
             };
             let target_cols = if cols == 0 { cur_cols } else { cols };
             let target_rows = if rows == 0 { cur_rows } else { rows };
+            // SAFETY: `CONSOLE_SEM` is held.
+            let (max_cols, max_rows) = unsafe { vc.ctl() }.sw.default_size();
+            if target_cols > max_cols || target_rows > max_rows {
+                err = Some(KernelError::InvalidArgument);
+                break;
+            }
             let (ns, nu) = match VcState::alloc_buffers(target_cols, target_rows) {
                 Ok(b) => b,
                 Err(e) => {
