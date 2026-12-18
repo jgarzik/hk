@@ -1399,6 +1399,10 @@ pub mod ko {
             Some((i, o)) => (true, i, o),
             None => (false, 0, 0),
         };
+        let (has_intr_in, intr_in_ep, intr_in_mps) = match h.intf.intr_in_ep() {
+            Some((ep, mps)) => (true, ep, mps),
+            None => (false, 0, 0),
+        };
         let info = HkUsbIntfInfo {
             slot_id: h.node.dev.slot_id,
             busnum: h.node.busnum,
@@ -1415,7 +1419,10 @@ pub mod ko {
             bulk_out_ep: bout,
             has_bulk_eps: has_bulk,
             speed: h.node.dev.speed as u8,
-            _pad: [0; 6],
+            intr_in_mps,
+            intr_in_ep,
+            has_intr_in_ep: has_intr_in,
+            _pad: [0; 2],
         };
         // SAFETY: caller contract.
         unsafe { *out = info };

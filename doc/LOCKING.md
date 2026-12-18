@@ -5727,6 +5727,7 @@ ISRs only ack the device, set atomics and use IRQ-safe deferral
 | `Evdev.clients` -> `EvdevClient.ring` (`input/evdev.rs`) | `IrqSpinlock` | Under `InputDev.event_lock` or `evdev` syscalls | Leaf under `event_lock` (and `Evdev.mutex`); `WaitQueue::wake_all` called directly under `clients` after releasing `ring` (zero `Arc` drop under `event_lock`) |
 | `UinputFile.state` (`input/uinput.rs`) | sleeping `sync::Mutex` | Thread only (`uinput` ioctl/write/release) | Above `INPUT_MUTEX` (acquired on `UI_DEV_CREATE` / `UI_DEV_DESTROY` / `release`) |
 | `UinputFeedback.ring` (`input/uinput.rs`) | `IrqSpinlock<FeedbackRing>` | Any context (`InputDevOps::event` under `event_lock`, `uinput` `read`/`poll`) | Leaf under `InputDev.event_lock` |
+| `ModInputDevOps.ops` (`module/drv_extra_exports.rs`) | `IrqSpinlock<Option<HkInputDevOps>>` | Any context (`InputDevOps::event` under `event_lock`, `open`/`close` under `InputDev.mutex`, `detach` under `InputDev.mutex` -> `InputDev.event_lock`) | Leaf under `InputDev.mutex` and `InputDev.event_lock`; `drop_ctx` called after releasing lock during synchronous `hk_input_unregister` detach |
 
 #### Device IRQ Registration (irq.rs)
 

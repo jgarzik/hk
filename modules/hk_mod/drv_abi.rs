@@ -192,6 +192,16 @@ pub struct HkTraceEvent {
     _opaque: [u8; 0],
 }
 
+#[repr(C)]
+pub struct HkInputBuilder {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct HkInputDev {
+    _opaque: [u8; 0],
+}
+
 // ============================================================================
 // Constants
 // ============================================================================
@@ -225,6 +235,16 @@ pub const HK_CON_PRINTBUFFER: u16 = 1 << 2;
 pub const HK_CON_CONSDEV: u16 = 1 << 3;
 
 pub const HK_PCI_ANY_ID: u32 = !0;
+
+pub const HK_INPUT_BIT_EV: u32 = 0;
+pub const HK_INPUT_BIT_KEY: u32 = 1;
+pub const HK_INPUT_BIT_REL: u32 = 2;
+pub const HK_INPUT_BIT_ABS: u32 = 3;
+pub const HK_INPUT_BIT_MSC: u32 = 4;
+pub const HK_INPUT_BIT_LED: u32 = 5;
+pub const HK_INPUT_BIT_SND: u32 = 6;
+pub const HK_INPUT_BIT_SW: u32 = 7;
+pub const HK_INPUT_BIT_PROP: u32 = 8;
 
 // ============================================================================
 // Ops tables (exact mirror of `module/drv_abi.rs`)
@@ -566,6 +586,37 @@ pub struct HkTtyOps {
         Option<unsafe extern "C" fn(ctx: *mut c_void, admin: bool, up_out: *mut bool) -> i32>,
     pub console_write: Option<unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize)>,
     pub console_kick: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkInputId {
+    pub bustype: u16,
+    pub vendor: u16,
+    pub product: u16,
+    pub version: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkInputAbsInfo {
+    pub value: i32,
+    pub minimum: i32,
+    pub maximum: i32,
+    pub fuzz: i32,
+    pub flat: i32,
+    pub resolution: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkInputDevOps {
+    pub ctx: *mut c_void,
+    pub event:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, type_: u16, code: u16, value: i32) -> i32>,
+    pub open: Option<unsafe extern "C" fn(ctx: *mut c_void) -> i32>,
+    pub close: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
 
@@ -1050,6 +1101,42 @@ unsafe extern "C" {
     pub fn hk_napi_complete_done(napi: *const HkNapi, work_done: usize) -> bool;
     pub fn hk_napi_polls(napi: *const HkNapi) -> u64;
     pub fn hk_napi_destroy(napi: *mut HkNapi);
+
+    // x86 I/O ports
+    pub fn hk_ioport_inb(port: u16) -> u8;
+    pub fn hk_ioport_outb(port: u16, val: u8);
+
+    // Input devices
+    pub fn hk_input_builder_new(
+        name: *const u8,
+        name_len: usize,
+        phys: *const u8,
+        phys_len: usize,
+        uniq: *const u8,
+        uniq_len: usize,
+        id: *const HkInputId,
+        err_out: *mut i32,
+    ) -> *mut HkInputBuilder;
+    pub fn hk_input_builder_set_bit(builder: *mut HkInputBuilder, kind: u32, bit: u16);
+    pub fn hk_input_builder_set_abs(
+        builder: *mut HkInputBuilder,
+        axis: u16,
+        info: *const HkInputAbsInfo,
+    );
+    pub fn hk_input_builder_set_keymap(
+        builder: *mut HkInputBuilder,
+        map: *const u16,
+        len: usize,
+    ) -> i32;
+    pub fn hk_input_builder_set_ops(builder: *mut HkInputBuilder, ops: *const HkInputDevOps)
+    -> i32;
+    pub fn hk_input_builder_free(builder: *mut HkInputBuilder);
+    pub fn hk_input_register(builder: *mut HkInputBuilder, err_out: *mut i32) -> *mut HkInputDev;
+    pub fn hk_input_unregister(dev: *const HkInputDev);
+    pub fn hk_input_put(dev: *mut HkInputDev);
+    pub fn hk_input_event(dev: *const HkInputDev, type_: u16, code: u16, value: i32);
+    pub fn hk_input_sync(dev: *const HkInputDev);
+    pub fn hk_input_lookup_keycode(dev: *const HkInputDev, index: usize) -> u16;
 }
 
 #[cfg(test)]
@@ -1089,5 +1176,8 @@ mod tests {
         assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
         assert_eq!(size_of::<HkDiskOps>(), 32);
         assert_eq!(size_of::<HkTtyOps>(), 104);
+        assert_eq!(size_of::<HkInputId>(), 8);
+        assert_eq!(size_of::<HkInputAbsInfo>(), 24);
+        assert_eq!(size_of::<HkInputDevOps>(), 40);
     }
 }

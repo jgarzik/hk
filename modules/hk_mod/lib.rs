@@ -21,6 +21,8 @@ pub mod drv_abi;
 pub mod err;
 pub mod fs;
 pub mod gendisk;
+pub mod input;
+pub mod ioport;
 pub mod irq;
 pub mod net;
 pub mod pci;

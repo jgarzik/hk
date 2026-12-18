@@ -46,6 +46,7 @@ pub mod descriptor_type {
 /// USB class codes.
 pub mod class {
     pub const PER_INTERFACE: u8 = 0x00;
+    pub const HID: u8 = 0x03;
     pub const MASS_STORAGE: u8 = 0x08;
     pub const HUB: u8 = 0x09;
     pub const VENDOR_SPEC: u8 = 0xFF;
@@ -277,6 +278,14 @@ impl UsbInterface {
                 .map(|e| e.address)
         };
         Some((bulk(true)?, bulk(false)?))
+    }
+
+    /// First interrupt-IN endpoint `(address, max_packet_size)`.
+    pub fn intr_in_ep(&self) -> Option<(u8, u16)> {
+        self.endpoints
+            .iter()
+            .find(|e| e.ep_type == EndpointType::Interrupt && e.is_in())
+            .map(|e| (e.address, e.maxp()))
     }
 }
 
@@ -739,7 +748,10 @@ pub struct HkUsbIntfInfo {
     pub bulk_out_ep: u8,
     pub has_bulk_eps: bool,
     pub speed: u8,
-    pub _pad: [u8; 6],
+    pub intr_in_mps: u16,
+    pub intr_in_ep: u8,
+    pub has_intr_in_ep: bool,
+    pub _pad: [u8; 2],
 }
 
 // ============================================================================
