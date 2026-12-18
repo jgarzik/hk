@@ -1206,8 +1206,16 @@ pub struct Stats {
 }
 
 impl TcpCb {
+    /// Allocate a closed control block directly on the heap via `try_box_with`
+    /// so the ~1.2 KiB `TcpCb` never sits on the NAPI/syscall stack.
+    #[inline(never)]
+    pub fn try_new_box(cfg: Cfg, live: Arc<Live>) -> Result<Box<Self>, KernelError> {
+        crate::util::kalloc::try_box_with(|| Self::new(cfg, live))
+    }
+
     /// A closed control block, its lockless fields in `live` (reset,
     /// but for the socket's own: see `Live`)
+    #[inline(always)]
     pub fn new(cfg: Cfg, live: Arc<Live>) -> Self {
         live.reset();
         Self {

@@ -228,7 +228,9 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
     }
     let proto = u16::from_be(protocol as u16);
     let net = crate::net::current_net_ns();
-    let s = try_arc(PacketSock {
+    let retire = try_arc(v3::Retire::new())?;
+    let mapped = try_arc(ring::Mapped::default())?;
+    let s = crate::util::kalloc::try_arc_with(|| PacketSock {
         sk: Sock::new(net.clone(), AF_PACKET, stype, protocol),
         bind: AtomicU64::new(pack(proto, 0)),
         sk_lock: crate::sync::Mutex::new(()),
@@ -247,8 +249,8 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
         me: spin::Once::new(),
         fanout: crate::sync::spin::Mutex::new(None),
         rollover: crate::sync::spin::Mutex::new(None),
-        retire: try_arc(v3::Retire::new())?,
-        mapped: try_arc(ring::Mapped::default())?,
+        retire,
+        mapped,
         tp_version: AtomicU32::new(ring::TPACKET_V1),
         tp_hdrlen: AtomicU32::new(0),
         tp_reserve: AtomicU32::new(0),

@@ -604,12 +604,13 @@ pub fn ping_rcv(net: &NetNamespace, skb: &SkBuff) {
     let info = RxInfo::of(net, skb);
     // A clone that cannot be allocated drops the reply (Linux ping_rcv:
     // skb_clone(GFP_ATOMIC) failure)
-    if let Some(mut c) = skb.clone_gfp(Gfp::ATOMIC) {
-        if !s.sk.filter_trim_cap(&mut c, 1, 0x0800) {
+    if let Some(mut c) = skb.clone_arc_gfp(Gfp::ATOMIC) {
+        let raw = Arc::get_mut(&mut c).expect("ping_rcv: unshared skb");
+        if !s.sk.filter_trim_cap(raw, 1, 0x0800) {
             return;
         }
-        dgram::prepare(&mut c, info, 0);
-        let _ = s.rxq.enqueue(&s.sk, c);
+        dgram::prepare(raw, info, 0);
+        let _ = s.rxq.enqueue_arc(&s.sk, c);
     }
 }
 

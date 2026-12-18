@@ -74,6 +74,26 @@ impl RxQueue {
         }
     }
 
+    /// Same as [`enqueue`](Self::enqueue) for an unshared `Arc<SkBuff>` built
+    /// in place via [`SkBuff::clone_arc_gfp`], avoiding a stack `SkBuff` copy.
+    pub fn enqueue_arc(&self, sk: &Sock, mut skb: Arc<SkBuff>) -> Result<(), QueueErr> {
+        if self.rmem.load(Ordering::Acquire) > sk.rcvbuf() as usize {
+            sk.drops.fetch_add(1, Ordering::Relaxed);
+            return Err(QueueErr::RcvBuf);
+        }
+        let s = Arc::get_mut(&mut skb).expect("enqueue_arc: unshared skb");
+        s.dropcount = sk.drops.load(Ordering::Relaxed);
+        s.dev = None;
+        if s.tstamp == 0 {
+            s.tstamp = now();
+        }
+        let size = s.truesize();
+        self.rmem.fetch_add(size, Ordering::AcqRel);
+        self.q.lock().push_back(skb);
+        sk.data_ready();
+        Ok(())
+    }
+
     /// Queue unless the receive buffer is full (Linux
     /// __udp_enqueue_schedule_skb / sock_queue_rcv_skb: admit while
     /// rmem <= rcvbuf); drops are counted. The `Arc` around the skb is

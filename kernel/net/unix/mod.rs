@@ -198,8 +198,9 @@ pub struct UnixCb {
 }
 
 /// A message from `from` of `data`, charged to it (call `wmem_wait`
-/// first); its `Arc` is made by the caller before any lock
-fn unix_skb(from: &Arc<UnixSock>, data: Vec<u8>) -> Result<SkBuff, KernelError> {
+/// first), allocated directly inside its `Arc` so the ~400 B `SkBuff`
+/// never sits on the syscall stack.
+fn unix_skb(from: &Arc<UnixSock>, data: Vec<u8>) -> Result<Arc<SkBuff>, KernelError> {
     let truesize = data.len() + SKB_OVERHEAD;
     from.wmem.fetch_add(truesize, Ordering::AcqRel);
     let wmem = Wmem {
@@ -214,8 +215,11 @@ fn unix_skb(from: &Arc<UnixSock>, data: Vec<u8>) -> Result<SkBuff, KernelError> 
         peeked: AtomicBool::new(false),
         embryo: None,
     })?;
-    let mut skb = SkBuff::from_vec(data);
-    skb.cb = SkbCb::Unix(cb);
+    let mut skb =
+        crate::util::kalloc::try_arc_gfp_with(crate::mm::page_alloc::Gfp::KERNEL, || {
+            SkBuff::from_vec(data)
+        })?;
+    Arc::get_mut(&mut skb).expect("unix_skb: unshared").cb = SkbCb::Unix(cb);
     Ok(skb)
 }
 

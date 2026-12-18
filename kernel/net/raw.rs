@@ -23,7 +23,7 @@
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::mib::INUSE_RAW;
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::try_arc_with;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -91,7 +91,7 @@ pub fn create(protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
     let sk = Sock::new(net.clone(), AF_INET, SOCK_RAW, protocol);
     // INET_PROTOSW_REUSE
     sk.set_flag(sf::REUSEADDR, true);
-    let s = try_arc(RawSock {
+    let s = try_arc_with(|| RawSock {
         sk,
         inet: Inet::default(),
         num: protocol as u16,

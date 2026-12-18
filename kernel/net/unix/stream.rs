@@ -34,9 +34,7 @@ use super::{
     CLOSE, ESTABLISHED, LISTEN, PeerCred, UnixSock, add_creds, find_other, peek_fds, queue,
     queue_oob, ucb, ucb_mut, unix_len, unix_skb, validate,
 };
-use crate::mm::page_alloc::Gfp;
 use crate::net::skb::SkBuff;
-use crate::util::kalloc::try_arc_gfp;
 
 /// Largest message one stream write queues (Linux: half of sndbuf less
 /// 64, at most SKB_MAX_HEAD(0) + 32 KiB of pages)
@@ -129,8 +127,8 @@ fn try_connect(
     // The embryo's skb, made before any lock (Linux
     // unix_stream_connect allocates it first)
     let mut skb = unix_skb(newsk, alloc::vec::Vec::new())?;
-    ucb_mut(&mut skb).embryo = Some(newsk.clone());
-    let skb = try_arc_gfp(skb, Gfp::KERNEL)?;
+    ucb_mut(Arc::get_mut(&mut skb).expect("unix_stream: unshared skb")).embryo =
+        Some(newsk.clone());
     let ost = other.st.lock();
     if other.is_dead() {
         return Err(KernelError::NoDevice);
@@ -283,18 +281,20 @@ fn send_skb(
     s.wmem_wait(timeo)?;
     let data = m.data.take_at(off, size)?;
     let mut skb = unix_skb(&s.arc(), data)?;
-    ucb_mut(&mut skb).creds = scm.creds.take();
-    if let Some(f) = scm.fds.take() {
-        if too_many_fds() {
-            return Err(KernelError::TooManyRefs);
+    {
+        let raw = Arc::get_mut(&mut skb).expect("unix_stream: unshared skb");
+        ucb_mut(raw).creds = scm.creds.take();
+        if let Some(f) = scm.fds.take() {
+            if too_many_fds() {
+                return Err(KernelError::TooManyRefs);
+            }
+            // Linux unix_attach_fds: unix_prepare_fpl
+            let mut f = f;
+            f.prepare()?;
+            *ucb_mut(raw).fp.get_mut() = Some(f);
         }
-        // Linux unix_attach_fds: unix_prepare_fpl
-        let mut f = f;
-        f.prepare()?;
-        *ucb_mut(&mut skb).fp.get_mut() = Some(f);
+        add_creds(raw, s, other);
     }
-    add_creds(&mut skb, s, other);
-    let skb = try_arc_gfp(skb, Gfp::KERNEL)?;
     let old = {
         let _ost = other.st.lock();
         if other.is_dead() || super::rcv_shut(other) {

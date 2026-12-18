@@ -25,6 +25,7 @@
 //! (bpf/interp.rs), so a verifier bug cannot reach kernel memory.
 //! No locks: all state is the caller's.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -309,8 +310,10 @@ struct Checker<'a> {
     kind: &'a Kind,
     /// Jump targets: where states are kept for pruning
     target: Vec<bool>,
-    /// Checked states at each jump target
-    seen: BTreeMap<usize, Vec<State>>,
+    /// Checked states at each jump target (boxed so `prune` never copies 752 B
+    /// `State` onto the 16 KiB kernel stack)
+    #[expect(clippy::vec_box)]
+    seen: BTreeMap<usize, Vec<Box<State>>>,
     stored: usize,
     depth: usize,
 }
@@ -517,7 +520,8 @@ impl Checker<'_> {
         }
         if self.stored < MAX_STORED && seen.len() < MAX_PER_TARGET {
             seen.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
-            seen.push(*st);
+            let copy = crate::util::kalloc::try_box_with(|| *st)?;
+            seen.push(copy);
             self.stored += 1;
         }
         Ok(false)
@@ -525,9 +529,10 @@ impl Checker<'_> {
 
     /// Pass 2: follow every path from the entry
     fn run(&mut self) -> Result<(), KernelError> {
-        let mut work: Vec<(usize, State)> = Vec::new();
+        let mut work: Vec<(usize, Box<State>)> = Vec::new();
         work.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
-        work.push((0, State::entry()));
+        let entry = crate::util::kalloc::try_box_with(State::entry)?;
+        work.push((0, entry));
         let mut steps = 0usize;
         while let Some((mut pc, mut st)) = work.pop() {
             loop {
@@ -581,7 +586,8 @@ impl Checker<'_> {
                                         return Err(KernelError::ArgListTooLong);
                                     }
                                     work.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
-                                    work.push((t as usize, st));
+                                    let fork = crate::util::kalloc::try_box_with(|| *st)?;
+                                    work.push((t as usize, fork));
                                 }
                             }
                         }

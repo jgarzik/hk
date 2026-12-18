@@ -353,6 +353,7 @@ fn reply(sk: &NlSock, data: Vec<u8>) {
 }
 
 /// One request: permission, then dump or do
+#[inline(never)]
 fn rcv_msg(
     sk: &Arc<NlSock>,
     h: &Hdr,

@@ -509,6 +509,44 @@ impl SkBuff {
         Some(self.data - self.nh?)
     }
 
+    /// Same as [`clone_gfp`](Self::clone_gfp), built directly inside an `Arc`
+    /// so softirq RX paths (`ping_rcv`, `raw`) avoid ~400 B stack copies.
+    pub fn clone_arc_gfp(&self, gfp: Gfp) -> Option<Arc<Self>> {
+        let buf = with_gfp(gfp, || crate::util::kmem::try_to_vec(&self.buf)).ok()?;
+        let dev = self.dev.clone();
+        let cb = self.cb.dup();
+        crate::util::kalloc::try_arc_gfp_with(gfp, || Self {
+            list: Link::new(),
+            qowner: Owner::new(),
+            rb: RbNode::new(),
+            buf,
+            data: self.data,
+            tail: self.tail,
+            truesize: self.truesize,
+            protocol: self.protocol,
+            ip_protocol: self.ip_protocol,
+            dev,
+            saddr: self.saddr,
+            daddr: self.daddr,
+            pkt_type: self.pkt_type,
+            ip_bcast: self.ip_bcast,
+            ip_ttl: self.ip_ttl,
+            ip_tos: self.ip_tos,
+            owner: self.owner,
+            csum_partial: self.csum_partial,
+            dst_pending_confirm: self.dst_pending_confirm,
+            ip_opt: self.ip_opt,
+            destructor: None,
+            mac: self.mac,
+            nh: self.nh,
+            tstamp: self.tstamp,
+            dropcount: self.dropcount,
+            peeked: core::sync::atomic::AtomicBool::new(false),
+            cb,
+        })
+        .ok()
+    }
+
     /// A copy under `gfp` with its own buffer and no queue link (Linux
     /// skb_clone: hk skbs do not share data, so a clone copies it; the
     /// receive paths clone GFP_ATOMIC). None on failure.

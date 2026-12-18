@@ -234,12 +234,12 @@ mod driver {
             &self,
             dev: &NetDevRef,
             budget: usize,
-            out: &mut [Option<Skb>; NAPI_POLL_WEIGHT],
+            out: &mut [Option<Skb>],
             out_n: &mut usize,
         ) -> usize {
             let mut rx = self.rx.lock();
             let Some(rx) = rx.as_mut() else { return 0 };
-            let limit = budget.min(NAPI_POLL_WEIGHT);
+            let limit = budget.min(out.len());
             let mut n = 0usize;
             while n < limit {
                 let Some((i, len)) = rx.vq.get() else { break };
@@ -278,16 +278,24 @@ mod driver {
                 tx.reclaim();
             }
 
-            let mut frames: [Option<Skb>; NAPI_POLL_WEIGHT] = [const { None }; NAPI_POLL_WEIGHT];
-            let mut out_n = 0usize;
-            let work = match dev.as_ref() {
-                Some(d) => self.receive(d, budget, &mut frames, &mut out_n),
-                None => 0,
-            };
+            // Batch 16 SKBs (256 B) instead of 64 (1024 B) to keep the NAPI
+            // RX stack shallow above `receive_skb -> ip_rcv -> tcp_v4_rcv`.
+            const RX_BATCH: usize = 16;
+            let mut frames: [Option<Skb>; RX_BATCH] = [const { None }; RX_BATCH];
+            let mut work = 0usize;
             if let Some(d) = dev.as_ref() {
-                for slot in &mut frames[..out_n] {
-                    if let Some(skb) = slot.take() {
-                        d.receive_skb(skb);
+                while work < budget {
+                    let want = (budget - work).min(RX_BATCH);
+                    let mut out_n = 0usize;
+                    let got = self.receive(d, want, &mut frames, &mut out_n);
+                    for slot in &mut frames[..out_n] {
+                        if let Some(skb) = slot.take() {
+                            d.receive_skb(skb);
+                        }
+                    }
+                    work += got;
+                    if got < want {
+                        break;
                     }
                 }
             }
