@@ -788,7 +788,7 @@ impl ModDrmHandle {
         resources.max_width = MAX_DUMB_DIM;
         resources.max_height = MAX_DUMB_DIM;
 
-        let dev = match try_arc(ModDrmDev {
+        let dev = match crate::util::kalloc::try_arc_with(|| ModDrmDev {
             name,
             desc,
             state: Mutex::new(ModDrmState {

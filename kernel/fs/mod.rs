@@ -118,7 +118,7 @@ pub fn open_exec(path: Path) -> KernelResult<FileRef> {
         .superblock()
         .map(|sb| sb.fs_type.file_ops)
         .unwrap_or(&ramfs::RAMFS_FILE_OPS);
-    File::new(dentry, Some(path.mnt.clone()), flags::O_RDONLY, f_op).alloc()
+    File::try_alloc(dentry, Some(path.mnt.clone()), flags::O_RDONLY, f_op)
 }
 
 // ============================================================================

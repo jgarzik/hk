@@ -656,7 +656,7 @@ pub mod imp {
         #[expect(dead_code, reason = "owns MMIO mapping and DMA frames, freed on drop")]
         mem: XhciMem,
         /// Lock class 0: taken in IRQ handler, URB submission, and command queueing.
-        pub lock: IrqSpinlock<XhciState>,
+        pub lock: IrqSpinlock<Box<XhciState>>,
         /// Serializes slot/context commands (`mutex` -> `lock`).
         mutex: SleepMutex<()>,
         cmd_timer: AtomicPtr<DelayedWork>,
@@ -761,23 +761,21 @@ pub mod imp {
             let cmd_ring = CommandRing::new(mem.frame()?);
             let event_ring = EventRing::new(mem.frame()?, mem.frame()?);
 
-            let lock = IrqSpinlock::try_new(
-                XhciState {
-                    xhc_state: 0,
-                    cmd_ring,
-                    cmd_ring_state: CmdRingState::Running,
-                    cmd_list,
-                    event_ring,
-                    devs,
-                    rh_notify: [None, None],
-                },
-                0,
-            )
+            let state = try_box(XhciState {
+                xhc_state: 0,
+                cmd_ring,
+                cmd_ring_state: CmdRingState::Running,
+                cmd_list,
+                event_ring,
+                devs,
+                rh_notify: [None, None],
+            })
             .map_err(|_| UsbError::NoResources)?;
+            let lock = IrqSpinlock::try_new(state, 0).map_err(|_| UsbError::NoResources)?;
             let mutex = SleepMutex::try_new((), 0).map_err(|_| UsbError::NoResources)?;
             let cmd_ring_stop = Completion::try_new().map_err(|_| UsbError::NoResources)?;
 
-            let x = Self {
+            let x = try_arc(Self {
                 pci_dev_ref,
                 dma_mask,
                 regs,
@@ -793,9 +791,10 @@ pub mod imp {
                 mutex,
                 cmd_timer: AtomicPtr::new(core::ptr::null_mut()),
                 cmd_ring_stop,
-            };
+            })
+            .map_err(|_| UsbError::NoResources)?;
             x.configure();
-            try_arc(x).map_err(|_| UsbError::NoResources)
+            Ok(x)
         }
 
         pub fn read_op(&self, offset: usize) -> u32 {

@@ -32,7 +32,7 @@ use crate::gfx::mode::{
 };
 use crate::gfx::{FramebufferInfo, PixelFormat};
 use crate::gfx::{GfxDriver, GfxError};
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::try_arc_with;
 
 /// SimpleDRM device state
 struct SimpleGfxState {
@@ -127,19 +127,19 @@ impl SimpleGfxDevice {
         resources.min_height = 1;
         resources.max_height = fb_info.height;
 
-        let state = SimpleGfxState {
-            resources,
-            connector,
-            encoder,
-            crtc,
-            framebuffers: vec![(0, boot_fb)],
-            next_fb_id: Self::BOOT_FB_ID + 1,
-            fb_info,
-            dumb_buffers: vec![(0, Self::BOOT_HANDLE, boot_dumb)],
-        };
-
-        try_arc(Self {
-            state: Mutex::new(state),
+        let framebuffers = vec![(0, boot_fb)];
+        let dumb_buffers = vec![(0, Self::BOOT_HANDLE, boot_dumb)];
+        try_arc_with(|| Self {
+            state: Mutex::new(SimpleGfxState {
+                resources,
+                connector,
+                encoder,
+                crtc,
+                framebuffers,
+                next_fb_id: Self::BOOT_FB_ID + 1,
+                fb_info,
+                dumb_buffers,
+            }),
         })
         .map_err(|_| GfxError::NoMemory)
     }

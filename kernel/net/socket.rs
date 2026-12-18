@@ -270,7 +270,7 @@ fn sock_file(sock: Arc<dyn ProtoOps>, nonblock: bool) -> Result<FileRef, KernelE
     if nonblock {
         flags |= fflags::O_NONBLOCK;
     }
-    let f = File::new(dentry, Some(mnt), flags, &SOCK_FOPS).alloc()?;
+    let f = File::try_alloc(dentry, Some(mnt), flags, &SOCK_FOPS)?;
     f.f_owner.call_once(|| fown);
     Ok(f)
 }

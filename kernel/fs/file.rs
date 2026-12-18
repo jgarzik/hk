@@ -1096,6 +1096,78 @@ impl File {
         }
     }
 
+    /// Allocate a `FILP_CACHE` slot, initialize `File` in place (avoiding a
+    /// ~450 B stack copy), run `init` on the unshared `File`, and publish its
+    /// first reference count. On error from `init`, drops the `File` in place
+    /// and returns the slab slot to `FILP_CACHE`.
+    #[inline(never)]
+    pub fn try_alloc_with(
+        dentry: DentryRef,
+        mnt: Option<MountRef>,
+        flags: u32,
+        f_op: &'static dyn FileOps,
+        init: impl FnOnce(&mut File) -> Result<(), KernelError>,
+    ) -> Result<FileRef, KernelError> {
+        let obj = crate::mm::slab::FILP_CACHE.alloc().cast::<FileObj>();
+        if obj.is_null() {
+            return Err(KernelError::OutOfMemory);
+        }
+        // SAFETY: freshly allocated `FILP_CACHE` object; no reference names it.
+        let slot = unsafe { (&raw mut (*obj).f).cast::<File>() };
+        let f_cred = crate::task::current_cred();
+        // SAFETY: `slot` is aligned and writable for `File`.
+        unsafe {
+            slot.write(File {
+                dentry,
+                mnt,
+                pos: AtomicU64::new(0),
+                f_pos_lock: sync::Mutex::new(()),
+                f_ep: Mutex::new(crate::util::list::ArcList::new()),
+                f_lock: Mutex::new(flags),
+                f_iocb: AtomicU32::new(RwFlags::from_file(flags).bits()),
+                can_odirect: false,
+                f_op,
+                path_only: flags & flags::O_PATH != 0,
+                f_owner: spin::Once::new(),
+                write_access: None,
+                i_write: None,
+                f_cred,
+                private: spin::Once::new(),
+                f_wb_err: AtomicU32::new(0),
+                f_sb_err: AtomicU32::new(0),
+                f_task_work: CallbackHead::new(____fput),
+                mod_ref: None,
+            });
+        }
+        // SAFETY: `slot` is now initialized and exclusively owned.
+        let f_mut = unsafe { &mut *slot };
+        f_mut.sample_wb_err();
+        if let Err(e) = init(f_mut) {
+            // SAFETY: drop initialized `File` before returning the slab slot.
+            unsafe {
+                core::ptr::drop_in_place(slot);
+                crate::mm::slab::FILP_CACHE.free(obj.cast());
+            }
+            return Err(e);
+        }
+        // SAFETY: `f_count` is constructed by `FileObj::ctor`; publish with Release.
+        unsafe { (*obj).f_count.store(1, Ordering::Release) };
+        // SAFETY: `obj` is non-null.
+        Ok(FileRef(unsafe {
+            core::ptr::NonNull::new_unchecked(obj.cast())
+        }))
+    }
+
+    /// Shorthand for [`try_alloc_with`](Self::try_alloc_with) with no extra init.
+    pub fn try_alloc(
+        dentry: DentryRef,
+        mnt: Option<MountRef>,
+        flags: u32,
+        f_op: &'static dyn FileOps,
+    ) -> Result<FileRef, KernelError> {
+        Self::try_alloc_with(dentry, mnt, flags, f_op, |_| Ok(()))
+    }
+
     /// Put the new file in the file cache with its first reference
     /// (Linux alloc_empty_file: kmem_cache_zalloc(filp_cache), init_file
     /// setting f_ref to one last): the one way to a [`FileRef`]; ENOMEM

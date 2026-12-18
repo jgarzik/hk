@@ -195,12 +195,12 @@ impl StackWriter<'_> {
     }
 }
 
-/// Stores consecutive words to the new stack through a small buffer
+/// Stores consecutive words to the new stack through a small 128 B buffer
 struct WordWriter<'a, 'b> {
     w: &'a StackWriter<'b>,
     /// Where the buffered words go
     at: u64,
-    buf: [u8; 512],
+    buf: [u8; 128],
     n: usize,
 }
 
@@ -209,7 +209,7 @@ impl<'a, 'b> WordWriter<'a, 'b> {
         Self {
             w,
             at,
-            buf: [0; 512],
+            buf: [0; 128],
             n: 0,
         }
     }
@@ -235,7 +235,13 @@ impl<'a, 'b> WordWriter<'a, 'b> {
 /// Entries of the auxiliary vector, AT_NULL included
 const AUXV_LEN: usize = 20;
 
-fn auxv(info: &ExecInfo<'_>, random: u64, execfn: u64, platform: u64) -> [(u64, u64); AUXV_LEN] {
+fn write_auxv(
+    out: &mut WordWriter<'_, '_>,
+    info: &ExecInfo<'_>,
+    random: u64,
+    execfn: u64,
+    platform: u64,
+) -> KernelResult<()> {
     const AT_NULL: u64 = 0;
     const AT_PHDR: u64 = 3;
     const AT_PHENT: u64 = 4;
@@ -257,28 +263,30 @@ fn auxv(info: &ExecInfo<'_>, random: u64, execfn: u64, platform: u64) -> [(u64, 
     const AT_EXECFN: u64 = 31;
     const AT_MINSIGSTKSZ: u64 = 51;
     let c = info.cred;
-    [
-        (AT_HWCAP, crate::arch::elf_hwcap()),
-        (AT_PAGESZ, PAGE_SIZE),
-        (AT_CLKTCK, 100),
-        (AT_PHDR, info.phdr),
-        (AT_PHENT, info.phent),
-        (AT_PHNUM, info.phnum),
-        (AT_BASE, info.base),
-        (AT_FLAGS, 0),
-        (AT_ENTRY, info.entry),
-        (AT_UID, u64::from(c.uid)),
-        (AT_EUID, u64::from(c.euid)),
-        (AT_GID, u64::from(c.gid)),
-        (AT_EGID, u64::from(c.egid)),
-        (AT_SECURE, u64::from(info.secure)),
-        (AT_RANDOM, random),
-        (AT_HWCAP2, crate::arch::elf_hwcap2()),
-        (AT_EXECFN, execfn),
-        (AT_MINSIGSTKSZ, crate::arch::min_sigstksz()),
-        (AT_PLATFORM, platform),
-        (AT_NULL, 0),
-    ]
+    let mut emit = |k: u64, v: u64| -> KernelResult<()> {
+        out.put(k)?;
+        out.put(v)
+    };
+    emit(AT_HWCAP, crate::arch::elf_hwcap())?;
+    emit(AT_PAGESZ, PAGE_SIZE)?;
+    emit(AT_CLKTCK, 100)?;
+    emit(AT_PHDR, info.phdr)?;
+    emit(AT_PHENT, info.phent)?;
+    emit(AT_PHNUM, info.phnum)?;
+    emit(AT_BASE, info.base)?;
+    emit(AT_FLAGS, 0)?;
+    emit(AT_ENTRY, info.entry)?;
+    emit(AT_UID, u64::from(c.uid))?;
+    emit(AT_EUID, u64::from(c.euid))?;
+    emit(AT_GID, u64::from(c.gid))?;
+    emit(AT_EGID, u64::from(c.egid))?;
+    emit(AT_SECURE, u64::from(info.secure))?;
+    emit(AT_RANDOM, random)?;
+    emit(AT_HWCAP2, crate::arch::elf_hwcap2())?;
+    emit(AT_EXECFN, execfn)?;
+    emit(AT_MINSIGSTKSZ, crate::arch::min_sigstksz())?;
+    emit(AT_PLATFORM, platform)?;
+    emit(AT_NULL, 0)
 }
 
 /// Map the user stack below STACK_TOP and build the initial process
@@ -387,10 +395,7 @@ fn setup_user_stack<FA: FrameAlloc<PhysAddr = u64>>(
         }
         out.put(0)?;
     }
-    for (k, val) in auxv(info, random, execfn, platform) {
-        out.put(k)?;
-        out.put(val)?;
-    }
+    write_auxv(&mut out, info, random, execfn, platform)?;
     out.flush()?;
 
     // The kernel wrote through the linear map (arm64: clean the data
@@ -634,7 +639,15 @@ fn image_spans(elf: &ElfExecutable, base: u64) -> Vec<Span> {
         next.push(Span { start, end, seg: k });
         spans = next;
     }
-    spans.sort_unstable_by_key(|sp| sp.start);
+    // Few ELF PT_LOAD segments (typically 2-4); insertion sort avoids
+    // `small_sort_general::<Span>` (~1.2 KiB stack scratch).
+    for i in 1..spans.len() {
+        let mut j = i;
+        while j > 0 && spans[j - 1].start > spans[j].start {
+            spans.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     spans
 }
 
@@ -1261,23 +1274,17 @@ pub fn do_execve<FA: FrameAlloc<PhysAddr = u64>>(
     syscall_nr: u64,
     frame_alloc: &mut FA,
 ) -> KernelResult<Infallible> {
-    exec_file(
-        path,
-        kernel_open_exec,
-        false,
-        argv,
-        envp,
-        syscall_nr,
-        frame_alloc,
-    )
+    let mut open = kernel_open_exec;
+    exec_file(path, &mut open, false, argv, envp, syscall_nr, frame_alloc)
 }
 
 /// do_execve with the file opened by `open` from the name (Linux
 /// bprm->filename: the path, or /dev/fd/N[/path] for execveat), once
 /// the credential guard is held
-fn exec_file<FA, F>(
+#[inline(never)]
+fn exec_file<FA>(
     path: Vec<u8>,
-    open: F,
+    open: &mut dyn FnMut(&[u8]) -> KernelResult<FileRef>,
     path_inaccessible: bool,
     argv: ArgStrings,
     envp: ArgStrings,
@@ -1286,7 +1293,6 @@ fn exec_file<FA, F>(
 ) -> KernelResult<Infallible>
 where
     FA: FrameAlloc<PhysAddr = u64>,
-    F: FnOnce(&[u8]) -> KernelResult<FileRef>,
 {
     // Linux prepare_bprm_creds: the thread group's cred_guard_mutex from
     // the first credential check until the new image is in place, so
@@ -1612,10 +1618,18 @@ pub fn sys_execveat(
             .get_fd_flags(dirfd)
             & crate::io::pipe::FD_CLOEXEC
             != 0;
-    let open = |_: &[u8]| exec_lookup(dirfd, &path, flags).and_then(crate::fs::open_exec);
+    let mut open = |_: &[u8]| exec_lookup(dirfd, &path, flags).and_then(crate::fs::open_exec);
     let mut frame_alloc = crate::mm::frame_alloc::FrameAllocRef(&crate::FRAME_ALLOCATOR);
     let nr = percpu::current_pt_regs().syscall_nr();
-    match exec_file(name, open, inaccessible, argv, envp, nr, &mut frame_alloc)? {}
+    match exec_file(
+        name,
+        &mut open,
+        inaccessible,
+        argv,
+        envp,
+        nr,
+        &mut frame_alloc,
+    )? {}
 }
 
 /// bprm->filename for execveat: the path itself when absolute or from

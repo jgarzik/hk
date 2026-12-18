@@ -2451,7 +2451,31 @@ fn readdir_emit_pids(root: &Inode, ctx: &mut DirContext<'_>) -> Result<(), Kerne
         let nr = t.thread_pid()?.nr_in(&ns)?;
         Some((nr, crate::task::tasklist::task_ref(t.task)))
     });
-    pids.sort_unstable_by_key(|&(nr, _)| nr);
+    // O(N log N) in-place heapsort avoids Rust's `small_sort_general` (832 B
+    // stack scratch buffer) on `/proc` readdir.
+    let n = pids.len();
+    let sift_down =
+        |arr: &mut [(u32, crate::task::tasklist::TaskRef)], mut root: usize, end: usize| {
+            while root * 2 + 1 < end {
+                let mut child = root * 2 + 1;
+                if child + 1 < end && arr[child].0 < arr[child + 1].0 {
+                    child += 1;
+                }
+                if arr[root].0 < arr[child].0 {
+                    arr.swap(root, child);
+                    root = child;
+                } else {
+                    break;
+                }
+            }
+        };
+    for start in (0..n / 2).rev() {
+        sift_down(&mut pids, start, n);
+    }
+    for end in (1..n).rev() {
+        pids.swap(0, end);
+        sift_down(&mut pids, 0, end);
+    }
 
     // hidepid=invisible: other users' processes are left out
     for (nr, t) in pids

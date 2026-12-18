@@ -258,13 +258,12 @@ fn open_related_ns(ns: NsRef) -> Result<i64, KernelError> {
 fn ns_file(ns: NsRef) -> Result<crate::fs::FileRef, KernelError> {
     let path = ns_get_path(ns)?;
     let flags = crate::fs::flags::O_RDONLY;
-    File::new(
+    File::try_alloc(
         path.dentry.clone(),
         Some(path.mnt.clone()),
         flags,
         &NS_FILE_OPS,
     )
-    .alloc()
 }
 
 pub static NS_FILE_OPS: NsFileOps = NsFileOps;

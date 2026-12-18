@@ -781,6 +781,7 @@ fn ptrace_setoptions(target_pid: Pid, options: u32) -> KernelResult<i64> {
 /// Get the event message for the last ptrace event.
 /// PTRACE_GETSIGINFO: the stopped tracee's stop siginfo to `data`
 /// (Linux ptrace_getsiginfo): EINVAL if the stop has none
+#[inline(never)]
 fn ptrace_getsiginfo(target_pid: Pid, data: u64) -> KernelResult<i64> {
     let task = tracee(target_pid)?;
     let _frozen = ptrace_check_attach(&task)?;
@@ -798,6 +799,7 @@ fn ptrace_getsiginfo(target_pid: Pid, data: u64) -> KernelResult<i64> {
 /// PTRACE_SETSIGINFO: replace the stopped tracee's stop siginfo with
 /// the one at `data` (Linux ptrace_setsiginfo): what it delivers if the
 /// tracer resumes it with that signal; EINVAL if the stop has none
+#[inline(never)]
 fn ptrace_setsiginfo(target_pid: Pid, data: u64) -> KernelResult<i64> {
     let task = tracee(target_pid)?;
     let _frozen = ptrace_check_attach(&task)?;
@@ -817,6 +819,7 @@ fn ptrace_setsiginfo(target_pid: Pid, data: u64) -> KernelResult<i64> {
 /// PTRACE_PEEKSIGINFO: copy up to `nr` siginfo of the stopped tracee's
 /// queued signals, from the `off`th, its own or (PTRACE_PEEKSIGINFO_SHARED)
 /// its group's, to `data` (Linux ptrace_peek_siginfo): how many
+#[inline(never)]
 fn ptrace_peeksiginfo(target_pid: Pid, addr: u64, data: u64) -> KernelResult<i64> {
     const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
     let task = tracee(target_pid)?;
@@ -886,6 +889,7 @@ fn ptrace_geteventmsg(target_pid: Pid, data: u64) -> KernelResult<i64> {
 // =============================================================================
 
 /// Get all general-purpose registers from tracee.
+#[inline(never)]
 fn ptrace_getregs(target_pid: Pid, data: u64) -> KernelResult<i64> {
     let task = tracee(target_pid)?;
 
@@ -899,6 +903,7 @@ fn ptrace_getregs(target_pid: Pid, data: u64) -> KernelResult<i64> {
 }
 
 /// Set all general-purpose registers for tracee.
+#[inline(never)]
 fn ptrace_setregs(target_pid: Pid, data: u64) -> KernelResult<i64> {
     let task = tracee(target_pid)?;
 

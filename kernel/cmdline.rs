@@ -186,16 +186,24 @@ static KEEP_BOOTCON: AtomicBool = AtomicBool::new(false);
 /// Longest command line kept (Linux COMMAND_LINE_SIZE on x86)
 const COMMAND_LINE_SIZE: usize = 2048;
 
-/// The command line, saved once at parse time (before the heap exists)
-/// for what reads it later: init's arguments, /proc/cmdline (Linux
-/// saved_command_line: set once, read with no lock)
-static SAVED: spin::Once<([u8; COMMAND_LINE_SIZE], usize)> = spin::Once::new();
+/// Static command-line backing buffer initialized once at early boot without
+/// placing a 2048 B array on the boot stack.
+struct SavedCmdlineBuf(core::cell::UnsafeCell<[u8; COMMAND_LINE_SIZE]>);
+// SAFETY: written once inside `SAVED_LEN.call_once(...)` before readers see a
+// published length; immutable thereafter.
+unsafe impl Sync for SavedCmdlineBuf {}
+
+static SAVED_BUF: SavedCmdlineBuf =
+    SavedCmdlineBuf(core::cell::UnsafeCell::new([0; COMMAND_LINE_SIZE]));
+static SAVED_LEN: spin::Once<usize> = spin::Once::new();
 
 /// The saved command line (empty before it is parsed)
 pub fn saved() -> &'static str {
-    SAVED.get().map_or("", |(b, n)| {
+    SAVED_LEN.get().map_or("", |&n| {
+        // SAFETY: `SAVED_LEN` is published only after `SAVED_BUF[..n]` is written.
+        let b = unsafe { core::slice::from_raw_parts(SAVED_BUF.0.get().cast::<u8>(), n) };
         // Cut at a character boundary: a long line is truncated in bytes
-        match core::str::from_utf8(&b[..*n]) {
+        match core::str::from_utf8(b) {
             Ok(s) => s,
             Err(e) => core::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or(""),
         }
@@ -264,11 +272,14 @@ pub fn init_args(cmdline: &str) -> InitArgs {
 
 /// Parse kernel command line and apply options
 pub fn parse_cmdline(cmdline: &str) {
-    SAVED.call_once(|| {
-        let mut b = [0; COMMAND_LINE_SIZE];
+    SAVED_LEN.call_once(|| {
         let n = cmdline.len().min(COMMAND_LINE_SIZE);
-        b[..n].copy_from_slice(&cmdline.as_bytes()[..n]);
-        (b, n)
+        // SAFETY: serialized by `SAVED_LEN.call_once`; no reader observes `SAVED_BUF`
+        // until `call_once` publishes `n`, and `n <= COMMAND_LINE_SIZE`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(cmdline.as_ptr(), SAVED_BUF.0.get().cast::<u8>(), n);
+        }
+        n
     });
     for option in cmdline.split_whitespace() {
         if let Some(console_arg) = option.strip_prefix("console=") {

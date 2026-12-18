@@ -1195,7 +1195,7 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             let p = open_autofs_mount(devid, &path_bytes)?;
             let (mnt, dentry) = p.into_parts();
             let fl = fflags::O_RDONLY | fflags::O_DIRECTORY | fflags::O_CLOEXEC;
-            let file = File::new(dentry, Some(mnt), fl, &AUTOFS_FILE_OPS).alloc()?;
+            let file = File::try_alloc(dentry, Some(mnt), fl, &AUTOFS_FILE_OPS)?;
             let fd = fd_install(file, fflags::O_CLOEXEC)?;
             hdr.ioctlfd = fd;
             opened_fd = Some(fd);

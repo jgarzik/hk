@@ -290,9 +290,16 @@ fn open_acct_file(path: &[u8]) -> KernelResult<FileRef> {
         .superblock()
         .map(|sb| sb.fs_type.file_ops)
         .unwrap_or(&crate::fs::ramfs::RAMFS_FILE_OPS);
-    let mut file = File::new(dentry, Some(mnt), flags::O_WRONLY | flags::O_APPEND, f_op);
-    file.write_access = w;
-    file.alloc()
+    File::try_alloc_with(
+        dentry,
+        Some(mnt),
+        flags::O_WRONLY | flags::O_APPEND,
+        f_op,
+        |file| {
+            file.write_access = w;
+            Ok(())
+        },
+    )
 }
 
 // =============================================================================
