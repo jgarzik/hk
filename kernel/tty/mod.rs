@@ -36,11 +36,12 @@ pub mod pty;
 pub mod serial_core;
 pub mod termios;
 pub mod tty_dev;
+pub mod vt;
 
 use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use crate::base::{Class, DevNode, Device, DeviceInfo, device_create};
 
@@ -486,6 +487,8 @@ pub struct Tty {
     /// tty_files, port->count): held across an open, a release (the
     /// port's last close drains output) and a hangup
     files: crate::sync::Mutex<TtyFiles>,
+    /// Lock-free count of open files on this tty (mirrors `files.list.len()`).
+    open_count: AtomicU32,
     /// Exclusive mode: a reopen without CAP_SYS_ADMIN is EBUSY (Linux
     /// TTY_EXCLUSIVE, TIOCEXCL); set and cleared by ioctl with no lock,
     /// tested by an open and cleared by the last release under `files`
@@ -617,6 +620,7 @@ impl Tty {
             (&raw mut (*p).wakeup_due).write(AtomicBool::new(false));
             (&raw mut (*p).hangup_due).write(AtomicBool::new(false));
             (&raw mut (*p).files).write(crate::sync::Mutex::new(TtyFiles::new()));
+            (&raw mut (*p).open_count).write(AtomicU32::new(0));
             (&raw mut (*p).exclusive).write(AtomicBool::new(false));
             (&raw mut (*p).hupping).write(AtomicBool::new(false));
             (&raw mut (*p).io_error).write(AtomicBool::new(false));
@@ -651,6 +655,7 @@ impl Tty {
                     wakeup_due: _,
                     hangup_due: _,
                     files: _,
+                    open_count: _,
                     exclusive: _,
                     hupping: _,
                     io_error: _,
@@ -700,6 +705,7 @@ impl Tty {
             wakeup_due: AtomicBool::new(false),
             hangup_due: AtomicBool::new(false),
             files: crate::sync::Mutex::new(TtyFiles::new()),
+            open_count: AtomicU32::new(0),
             exclusive: AtomicBool::new(false),
             hupping: AtomicBool::new(false),
             io_error: AtomicBool::new(false),
@@ -708,6 +714,12 @@ impl Tty {
             pty,
             owner: None,
         }
+    }
+
+    /// True if at least one file descriptor is currently open on this tty (lock-free).
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        self.open_count.load(Ordering::Acquire) > 0
     }
 
     /// Owning loadable module, if this tty was created by a `.ko` driver.
@@ -1193,6 +1205,8 @@ impl Tty {
         let any: Arc<dyn core::any::Any + Send + Sync> = r.clone();
         file.private.call_once(|| any);
         f.list.push(r);
+        self.open_count
+            .store(f.list.len() as u32, Ordering::Release);
         f.port_count += 1;
         self.port_open()?;
         f.hupped = false;
@@ -1240,6 +1254,8 @@ impl Tty {
         {
             let mut f = self.files.lock();
             f.list.retain(|x| !Arc::ptr_eq(x, r));
+            self.open_count
+                .store(f.list.len() as u32, Ordering::Release);
             if !r.hung.load(Ordering::Acquire) && f.port_count > 0 {
                 f.port_count -= 1;
                 if f.port_count == 0 {
@@ -1696,6 +1712,7 @@ pub fn init_tty_chardevs() {
     // work on SYSTEM_WQ
     flip::init();
     crate::console::init_null_console();
+    vt::con_init();
     for &tty in crate::arch::serial_ttys() {
         tty.init_driver_termios();
         let _ = register_chardev(tty.dev, arc_nofail(TtyChar(tty)));
@@ -1728,6 +1745,7 @@ pub fn init_tty_chardevs() {
             CONS_ACTIVE.call_once(|| a);
         }
     }
+    vt::vty_init();
 }
 
 /// /sys/class/tty/console/active (spin::Once, set at boot)

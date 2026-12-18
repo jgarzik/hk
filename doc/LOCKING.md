@@ -5643,6 +5643,16 @@ tty_lock → tasklist_lock → ctrl.lock): `CTTY_LOCK` → TASKLIST (read) →
 and stores it with TASKLIST read-held across both, so the group cannot
 change in between; the pid lookup (under RCU) comes before TASKLIST.
 
+#### 3.9.1 Virtual Terminal Locks (`tty/vt/`)
+
+| Lock | Type | Context | Order |
+|------|------|---------|-------|
+| `CONSOLE_SEM` (`tty/vt/mod.rs`) | IRQ-safe sleeping `ConsoleSem` (`IrqSpinlock<bool>` + `WaitQueue`, Linux `console_sem`) | Thread `lock()`; any context (including IRQ / `printk` under `OUTPUT_LOCK`) `try_lock()` only | Below `Tty.files` / `Tty.buf_lock`; above `Vc.draw`, `VC_TABLE`, `VT_PRINTK_PENDING`, `Tty.ctrl`, `TASKLIST`/signals, allocator, `devtmpfs`. Never taken blocking with a spinlock held; `Drop` drains `VT_PRINTK_PENDING` before releasing |
+| `Vc.draw` (`tty/vt/vc.rs`) | `IrqSpinlock<VcState>` | Under `CONSOLE_SEM`; panic path `try_lock()` only | Under `CONSOLE_SEM`; above `Consw` renderer writes (no locks inside `Consw`); bounded `con_write` chunks (<=512 bytes) |
+| `VC_TABLE` (`tty/vt/mod.rs`) | `IrqSpinlock<[Option<Arc<Vc>>; 63]>` | Written under `CONSOLE_SEM`; read via `lock()`/`try_lock()` + `Arc::clone` | Leaf |
+| `VT_PRINTK_PENDING` (`tty/vt/console.rs`) | `IrqSpinlock<PendingRing>` | Any context (`printk` when `CONSOLE_SEM` busy); drained by `CONSOLE_SEM` holder | Leaf |
+| `VT_TTYS` (`tty/vt/mod.rs`) | `spin::Mutex<[Option<Arc<Tty>>; 63]>` | Thread only (lazy allocation on first open / `con_init`) | Leaf (`Tty::alloc_dyn` runs unlocked before insertion); lock-free `VT_TTY_PTRS` read in IRQ |
+
 #### Graphics Console Lock
 
 | Lock | Type | Purpose |

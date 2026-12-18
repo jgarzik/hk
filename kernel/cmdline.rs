@@ -147,7 +147,34 @@ impl ConsoleCmdline {
                 };
             }
         }
+        // Linux `try_enable_default_console`: when only firmware defaults
+        // (e.g. arm64 DT `stdout-path`) are present with no user `console=`,
+        // `tty0` is still enabled as a secondary console behind the preferred serial port.
+        if !has_user && name == "tty0" {
+            return ConsoleMatch::Matched { preferred: false };
+        }
         ConsoleMatch::NotMatched
+    }
+
+    /// Return the VT index (`0..=63`) if `console=ttyN` was configured.
+    pub fn vt_console_index(&self) -> Option<usize> {
+        let has_user = self.has_user_specified();
+        let mut matched = None;
+        for spec in &self.specs[..self.count] {
+            if has_user && !spec.user_specified {
+                continue;
+            }
+            let name = spec.device_name();
+            if let Some(rest) = name.strip_prefix("tty")
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = rest.parse::<usize>()
+                && n <= 63
+            {
+                matched = Some(n);
+            }
+        }
+        matched
     }
 }
 
@@ -290,6 +317,11 @@ pub fn has_user_console() -> bool {
 /// Match `name` against the preferred console table
 pub fn match_console(name: &str) -> ConsoleMatch {
     CMDLINE_CONSOLE.lock().match_console(name)
+}
+
+/// Return the VT index (`0..=63`) if `console=ttyN` was requested on cmdline.
+pub fn vt_console_index() -> Option<usize> {
+    CMDLINE_CONSOLE.lock().vt_console_index()
 }
 
 /// True if `earlycon` or `earlyprintk` was requested on the command line
