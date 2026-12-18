@@ -508,42 +508,11 @@ impl InitramfsOps for X86_64Arch {
 
 impl VfsInitOps for X86_64Arch {
     fn init_vfs_extras() {
-        // Initialize VFAT ramdisk from multiboot2 module
-        // Look up the needed dentries via VFS
-        let Ok(root_dentry) = crate::fs::lookup_path(b"/") else {
-            return;
-        };
-        let Ok(dev_dentry) = crate::fs::lookup_path(b"/dev") else {
-            return;
-        };
-        init_vfat_ramdisk(&root_dentry, &dev_dentry);
+        // Create /vfat_test mount point for USB disk VFAT testing (matches aarch64)
+        if let Ok(root_dentry) = crate::fs::lookup_path(b"/") {
+            let _ = crate::fs::ramfs::ramfs_create_dir(&root_dentry, b"vfat_test");
+        }
     }
-}
-
-/// Initialize VFAT ramdisk from multiboot2 module
-///
-/// This function:
-/// 1. Loads the "vfat" multiboot2 module
-/// 2. Creates a ramdisk (rd1) from the image data
-/// 3. Creates /dev/rd1 device node
-/// 4. Creates /vfat_test mount point
-///
-/// Note: The actual mount is performed by userspace init (boot_tester2)
-/// via the mount syscall, simulating how real init/systemd works.
-fn init_vfat_ramdisk(root_dentry: &crate::fs::DentryRef, _dev_dentry: &crate::fs::DentryRef) {
-    use crate::block::create_ramdisk_from_data;
-    use crate::fs::ramfs_create_dir;
-
-    // Look for vfat module loaded by bootloader
-    let Some(vfat_data) = multiboot2::find_module("vfat") else {
-        return;
-    };
-
-    // Ramdisk rd1 from the vfat image data (node in devtmpfs)
-    let _ = create_ramdisk_from_data(1, vfat_data);
-
-    // Create /vfat_test mount point (userspace init will mount here)
-    let _ = ramfs_create_dir(root_dentry, b"vfat_test");
 }
 
 /// x86_64 Kernel entry point called by bootloader

@@ -153,23 +153,6 @@ pub fn initrd_range() -> Option<(u64, u64)> {
 /// The command-line name of the initramfs module
 const INITRD: &str = "initramfs";
 
-/// Find a module loaded by the bootloader (GRUB `module2`) whose
-/// command line contains `name`, other than the initramfs (freed after
-/// boot, see `initrd_range`); its data through the direct map
-pub fn find_module(name: &str) -> Option<&'static [u8]> {
-    if name.contains(INITRD) {
-        return None;
-    }
-    let (start, end) = module_range(name)?;
-    if module_range(INITRD).is_some_and(|(s, e)| start < e && s < end) {
-        return None;
-    }
-    let p = phys_to_virt(start).cast_const();
-    // SAFETY: a module the info structure lists and not the initramfs,
-    // reserved for good (`set_boot`), `end - start` bytes
-    Some(unsafe { core::slice::from_raw_parts(p, (end - start) as usize) })
-}
-
 /// The framebuffer the bootloader set up, if it is direct RGB.
 /// Tag layout: header(8) addr(8) pitch(4) width(4) height(4) bpp(1)
 /// type(1) reserved(2), then the color info (positions and sizes).

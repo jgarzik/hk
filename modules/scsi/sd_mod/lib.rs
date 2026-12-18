@@ -448,7 +448,7 @@ mod ko {
             physical_block_size: ss,
             dma_alignment: ss.saturating_sub(1),
             rotational: true,
-            _pad: [0; 3],
+            ..HkQueueLimits::default()
         };
         let dname = disk_name("sd", i);
         let disk_cls = create_sd_class_dev(&parent_ref, &dev_name)?;

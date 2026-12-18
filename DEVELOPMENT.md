@@ -303,6 +303,9 @@ hk/
 ├── modules/             # Unconditional loadable .ko workspace
 │   ├── Cargo.toml       # .cargo/config.toml -> ../target/modules-build
 │   ├── hk_mod/          # no_std driver/fs SDK against kernel C-ABI
+│   ├── block/           # brd, virtio_blk
+│   ├── net/             # e1000, virtio_net
+│   ├── virtio/          # virtio_abi, virtio, virtio_pci
 │   ├── scsi/            # scsi_mod, sd_mod, sg
 │   ├── usb/             # usbcore, xhci_hcd, usb_storage, ftdi_sio
 │   ├── fs/              # vfat, jbd2, ext4

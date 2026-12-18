@@ -107,11 +107,10 @@ disk-image: $(DISK_IMAGE)
 $(DISK_IMAGE): tools/mkdisk.sh
 	@tools/mkdisk.sh $@
 
-iso: build modules user vfat-image
+iso: build modules user
 	@mkdir -p target/iso/boot/grub
 	@objcopy --strip-debug $(KERNEL) target/iso/boot/kernel
 	@cat target/user/initramfs-x86_64.cpio target/modules/x86_64/modules.cpio > target/iso/boot/initramfs.cpio
-	@cp $(VFAT_IMAGE) target/iso/boot/vfat.img
 ifdef MACHINE
 	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
 		echo "Error: Machine '$(MACHINE)' not found (missing boot/machines/$(MACHINE)/grub.cfg)"; \
@@ -126,11 +125,10 @@ else
 	@grub-mkrescue -o target/hk-x86_64.iso target/iso 2>/dev/null
 endif
 
-iso-debug: debug user vfat-image
+iso-debug: debug user
 	@mkdir -p target/iso/boot/grub
 	@cp $(KERNEL_DEBUG) target/iso/boot/kernel
 	@cp target/user/initramfs-x86_64.cpio target/iso/boot/initramfs.cpio
-	@cp $(VFAT_IMAGE) target/iso/boot/vfat.img
 ifdef MACHINE
 	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
 		echo "Error: Machine '$(MACHINE)' not found (missing boot/machines/$(MACHINE)/grub.cfg)"; \
@@ -154,14 +152,14 @@ list-machines:
 		fi; \
 	done
 
-run: iso disk-image
+run: iso vfat-image disk-image
 	@if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then \
 		echo "QEMU not found. Install with: sudo apt install qemu-system-x86"; \
 		exit 1; \
 	fi
 	./run-qemu.sh
 
-run-debug: iso-debug disk-image
+run-debug: iso-debug vfat-image disk-image
 	@if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then \
 		echo "QEMU not found. Install with: sudo apt install qemu-system-x86"; \
 		exit 1; \
@@ -228,7 +226,7 @@ BOOT_FAIL_RE = FAIL|KERNEL PANIC|Busy inodes after unmount
 # boots in parallel; rebuilding would race)
 nobuild = $(if $(NOBUILD),,$(1))
 
-check: $(call nobuild,iso disk-image)
+check: $(call nobuild,iso vfat-image disk-image)
 	@rm -f $(SERIAL_LOG)
 	@echo "Running boot test ($(BOOT_TEST_TIMEOUT) second timeout)..."
 	@./run-qemu.sh -t -T $(BOOT_TEST_TIMEOUT)

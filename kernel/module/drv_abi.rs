@@ -137,6 +137,18 @@ pub struct HkIrqHandle {
     _opaque: [u8; 0],
 }
 
+/// Opaque PCI MSI-X vector set (`Arc<MsixVectors>`).
+#[repr(C)]
+pub struct HkMsixVectors {
+    _opaque: [u8; 0],
+}
+
+/// Opaque PCI MSI-X per-vector handler registration (`Box<MsixHandler<_>>`).
+#[repr(C)]
+pub struct HkMsixHandler {
+    _opaque: [u8; 0],
+}
+
 /// Opaque `IovDest` cursor (`&mut IovDest`).
 #[repr(C)]
 pub struct HkIovDest {
@@ -155,9 +167,45 @@ pub struct HkBio {
     _opaque: [u8; 0],
 }
 
+/// Opaque bio list (`&mut BioList`) passed to `HkMqOps::complete`.
+#[repr(C)]
+pub struct HkBioList {
+    _opaque: [u8; 0],
+}
+
+/// Opaque blk-mq queue set (`Arc<BlkMq>`).
+#[repr(C)]
+pub struct HkBlkMq {
+    _opaque: [u8; 0],
+}
+
 /// Opaque registered gendisk handle.
 #[repr(C)]
 pub struct HkDiskHandle {
+    _opaque: [u8; 0],
+}
+
+/// Opaque network device (`Arc<NetDevice>`).
+#[repr(C)]
+pub struct HkNetDev {
+    _opaque: [u8; 0],
+}
+
+/// Opaque weak reference to a network device (`Box<Weak<NetDevice>>`).
+#[repr(C)]
+pub struct HkNetDevWeak {
+    _opaque: [u8; 0],
+}
+
+/// Opaque NAPI polling context (`Arc<Napi>`).
+#[repr(C)]
+pub struct HkNapi {
+    _opaque: [u8; 0],
+}
+
+/// Opaque network packet buffer (`Box<SkBuff>`).
+#[repr(C)]
+pub struct HkSkb {
     _opaque: [u8; 0],
 }
 
@@ -207,6 +255,20 @@ pub const HK_IRQ_HANDLED: i32 = 1;
 pub const HK_BIO_READ: u32 = 0;
 pub const HK_BIO_WRITE: u32 = 1;
 pub const HK_BIO_FLUSH: u32 = 2;
+
+/// blk-mq `queue_rq` return codes (match `block::blk_mq::Queued`).
+pub const HK_MQ_STARTED: i32 = 0;
+pub const HK_MQ_BUSY: i32 = 1;
+pub const HK_MQ_FAILED: i32 = 2;
+
+/// Default NAPI poll weight (match `net::dev::NAPI_POLL_WEIGHT`).
+pub const HK_NAPI_POLL_WEIGHT: usize = 64;
+
+/// Standard RX skb headroom (match `net::skb::NET_SKB_PAD`).
+pub const HK_NET_SKB_PAD: usize = 64;
+
+/// Ethtool driver string length (match `net::ethtool::ETH_GSTRING_LEN`).
+pub const HK_ETH_GSTRING_LEN: usize = 32;
 
 /// Console flags (match `console::ConsoleFlags`).
 pub const HK_CON_ENABLED: u16 = 1 << 0;
@@ -412,15 +474,123 @@ pub struct HkCharDevOps {
     pub _pad: [u8; 6],
 }
 
-/// Queue limits passed to `hk_disk_add`.
+/// Queue limits passed to `hk_disk_add` and `hk_disk_add_mq`.
+/// Zero fields inherit `QueueLimits::default()`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct HkQueueLimits {
     pub logical_block_size: u32,
     pub physical_block_size: u32,
+    pub max_sectors: u32,
+    pub max_hw_sectors: u32,
+    pub max_segments: u32,
+    pub max_segment_size: u32,
     pub dma_alignment: u32,
+    pub io_min: u32,
+    pub io_opt: u32,
+    pub alignment_offset: u32,
     pub rotational: bool,
-    pub _pad: [u8; 3],
+    pub nowait: bool,
+    pub _pad: [u8; 2],
+}
+
+/// Disk geometry for `HDIO_GETGEO` (matches `block::blkdev::HdGeometry`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkHdGeometry {
+    pub heads: u8,
+    pub sectors: u8,
+    pub cylinders: u16,
+    pub _pad: u32,
+    pub start: u64,
+}
+
+/// Operations table for one blk-mq hardware or poll queue (`MqOps`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkMqOps {
+    pub ctx: *mut c_void,
+    pub queue_rq: unsafe extern "C" fn(ctx: *mut c_void, bio: *mut HkBio, err_out: *mut i32) -> i32,
+    pub commit: unsafe extern "C" fn(ctx: *mut c_void),
+    pub complete: unsafe extern "C" fn(ctx: *mut c_void, done: *mut HkBioList),
+    pub depth: usize,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+/// Optional per-disk callbacks for `hk_disk_add_mq` (`getgeo`, `ioctl`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkMqDiskCallbacks {
+    pub ctx: *mut c_void,
+    pub getgeo: Option<unsafe extern "C" fn(ctx: *mut c_void, geo_out: *mut HkHdGeometry) -> i32>,
+    pub ioctl: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
+    >,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+}
+
+/// Ethtool ring parameters (`net::ethtool::EthtoolRing`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkEthtoolRing {
+    pub rx_max_pending: u32,
+    pub tx_max_pending: u32,
+    pub rx_pending: u32,
+    pub tx_pending: u32,
+}
+
+/// Ethtool channel parameters (`net::ethtool::EthtoolChannels`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkEthtoolChannels {
+    pub max_rx: u32,
+    pub max_tx: u32,
+    pub max_other: u32,
+    pub max_combined: u32,
+    pub rx_count: u32,
+    pub tx_count: u32,
+    pub other_count: u32,
+    pub combined_count: u32,
+}
+
+/// Ethtool metadata returned by a loadable NIC driver (`net::ethtool::EthtoolInfo`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HkEthtoolInfo {
+    pub driver: [u8; HK_ETH_GSTRING_LEN],
+    pub driver_len: u8,
+    pub has_driver: bool,
+    pub has_link_settings: bool,
+    pub duplex: u8,
+    pub port: u8,
+    pub autoneg: u8,
+    pub has_ring: bool,
+    pub has_channels: bool,
+    pub speed: u32,
+    pub supported: u32,
+    pub advertising: u32,
+    pub ring: HkEthtoolRing,
+    pub channels: HkEthtoolChannels,
+}
+
+/// Operations table for a loadable network device (`NetDeviceOps`).
+///
+/// `xmit` takes ownership of `skb` and must eventually release it via
+/// `hk_skb_free` (immediately for bounce-buffer NICs or upon TX DMA
+/// completion for zero-copy NICs).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkNetDevOps {
+    pub ctx: *mut c_void,
+    pub xmit: unsafe extern "C" fn(ctx: *mut c_void, skb: *mut HkSkb) -> i32,
+    pub open: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
+    pub stop: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
+    pub set_promisc: Option<unsafe extern "C" fn(ctx: *mut c_void, enable: bool)>,
+    pub ethtool_info: Option<unsafe extern "C" fn(ctx: *mut c_void, out: *mut HkEthtoolInfo)>,
+    pub post_alloc: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
+    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub mtu: u32,
+    pub max_mtu: u32,
 }
 
 /// Operations table for a dynamically registered bio-based `Disk`.
@@ -480,7 +650,21 @@ mod tests {
         assert_eq!(size_of::<HkCharDevOps>(), 80);
         assert_eq!(offset_of!(HkCharDevOps, can_poll), 72);
         assert_eq!(offset_of!(HkCharDevOps, positional), 73);
-        assert_eq!(size_of::<HkQueueLimits>(), 16);
+        assert_eq!(size_of::<HkQueueLimits>(), 44);
+        assert_eq!(offset_of!(HkQueueLimits, rotational), 40);
+        assert_eq!(offset_of!(HkQueueLimits, nowait), 41);
+        assert_eq!(size_of::<HkHdGeometry>(), 16);
+        assert_eq!(offset_of!(HkHdGeometry, start), 8);
+        assert_eq!(size_of::<HkMqOps>(), 48);
+        assert_eq!(size_of::<HkMqDiskCallbacks>(), 32);
+        assert_eq!(size_of::<HkEthtoolRing>(), 16);
+        assert_eq!(size_of::<HkEthtoolChannels>(), 32);
+        assert_eq!(size_of::<HkEthtoolInfo>(), 100);
+        assert_eq!(offset_of!(HkEthtoolInfo, speed), 40);
+        assert_eq!(offset_of!(HkEthtoolInfo, ring), 52);
+        assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);
+        assert_eq!(size_of::<HkNetDevOps>(), 72);
+        assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
         assert_eq!(size_of::<HkDiskOps>(), 32);
         assert_eq!(size_of::<HkTtyOps>(), 104);
     }

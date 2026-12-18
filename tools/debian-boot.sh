@@ -205,6 +205,15 @@ for tok in $(cat /proc/cmdline); do
     esac
 done
 
+# Standard modalias coldplug for modular PCI and virtio drivers (virtio_pci,
+# virtio_blk, virtio_net, e1000) before resolving root=.
+for bus in pci virtio; do
+    for ma in /sys/bus/"$bus"/devices/*/modalias; do
+        [ -r "$ma" ] || continue
+        modprobe -q -- "$(cat "$ma")" 2>/dev/null || true
+    done
+done
+
 resolve_root() {
     case "$1" in
         /dev/*) [ -b "$1" ] && echo "$1" ;;
@@ -344,7 +353,19 @@ else
 #!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+
+# Coldplug modular PCI and virtio drivers (virtio_pci, virtio_net, e1000)
+# before sysvinit networking configures eth0.
+if command -v modprobe >/dev/null 2>&1; then
+    for bus in pci virtio; do
+        for ma in /sys/bus/"$bus"/devices/*/modalias; do
+            [ -r "$ma" ] || continue
+            modprobe -q -- "$(cat "$ma")" 2>/dev/null || true
+        done
+    done
+fi
 
 CMDLINE=$(cat /proc/cmdline 2>/dev/null || true)
 
@@ -418,6 +439,22 @@ RCLOCAL
         # Supply a lower bound for APT's signature checks on both kernels.
         date +%s > "$OVERLAY_DIR/etc/hk-epoch"
         QEMU_NET_EXTRA="${QEMU_NET_EXTRA:+$QEMU_NET_EXTRA,}guestfwd=tcp:10.0.2.100:3142-cmd:python3 -I $TOP/tools/netpeer/apt.py"
+    fi
+
+    if [ "$KERNEL_KIND" = hk ]; then
+        MOD_CPIO="$TOP/target/modules/$ARCH/modules.cpio"
+        if [ "$ARCH" = x86_64 ]; then
+            HK_K="$TOP/target/x86_64-unknown-none/release/kernel"
+        else
+            HK_K="$TOP/target/aarch64-unknown-none-softfloat/release/kernel"
+        fi
+        if [ ! -f "$MOD_CPIO" ] || [ "$HK_K" -nt "$MOD_CPIO" ]; then
+            "$TOP/tools/build-modules.sh" "$ARCH" >/dev/null
+        fi
+        # Debian trixie is usr-merged (/lib -> usr/lib); stage modules under
+        # usr/lib/modules so unpacking never collides with the /lib symlink.
+        mkdir -p "$OVERLAY_DIR/usr"
+        (cd "$OVERLAY_DIR/usr" && cpio -id --no-absolute-filenames --quiet < "$MOD_CPIO")
     fi
 
     OVERLAY_CPIO="$WORK/overlay.cpio"

@@ -253,10 +253,6 @@ pub fn parse_cmdline(cmdline: &str) {
             EARLYCON_REQUESTED.store(true, Ordering::Release);
         } else if option == "keep_bootcon" {
             KEEP_BOOTCON.store(true, Ordering::Release);
-        } else if let Some(n) = option.strip_prefix("virtio_blk.poll_queues=")
-            && let Ok(n) = n.parse()
-        {
-            crate::hw::virtio::blk::set_poll_queues(n);
         } else if let Some(s) = option.strip_prefix("watchdog_thresh=")
             && let Ok(s) = s.parse()
         {

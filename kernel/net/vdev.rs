@@ -101,7 +101,7 @@ impl NetDeviceOps for DummyOps {
 
     fn ethtool_info(&self) -> EthtoolInfo {
         EthtoolInfo {
-            driver: Some("dummy"),
+            driver: Some(crate::net::ethtool::DriverName::new("dummy")),
             ..EthtoolInfo::default()
         }
     }
@@ -210,7 +210,7 @@ impl NetDeviceOps for VethOps {
 
     fn ethtool_info(&self) -> EthtoolInfo {
         EthtoolInfo {
-            driver: Some("veth"),
+            driver: Some(crate::net::ethtool::DriverName::new("veth")),
             speed: 10000,
             duplex: DUPLEX_FULL,
             ..EthtoolInfo::default()

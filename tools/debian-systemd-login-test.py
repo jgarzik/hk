@@ -49,6 +49,13 @@ for tok in $(cat /proc/cmdline); do
     esac
 done
 
+for bus in pci virtio; do
+    for ma in /sys/bus/"$bus"/devices/*/modalias; do
+        [ -r "$ma" ] || continue
+        modprobe -q -- "$(cat "$ma")" 2>/dev/null || true
+    done
+done
+
 resolve_root() {
     case "$1" in
         /dev/*) [ -b "$1" ] && echo "$1" ;;
@@ -149,7 +156,14 @@ def build_initramfs(arch: str, work: Path) -> Path:
             check=True,
         )
         mod_cpio = TOP / f"target/modules/{arch}/modules.cpio"
-        if not mod_cpio.is_file():
+        hk_kernel = (
+            TOP / "target/x86_64-unknown-none/release/kernel"
+            if arch == "x86_64"
+            else TOP / "target/aarch64-unknown-none-softfloat/release/kernel"
+        )
+        if not mod_cpio.is_file() or (
+            hk_kernel.is_file() and hk_kernel.stat().st_mtime > mod_cpio.stat().st_mtime
+        ):
             subprocess.run(
                 [str(TOP / "tools/build-modules.sh"), arch],
                 check=True,

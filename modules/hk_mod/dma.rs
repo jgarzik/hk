@@ -4,8 +4,9 @@ use core::ptr::{NonNull, read_volatile, write_volatile};
 
 use crate::drv_abi::{
     HK_DMA_BIDIRECTIONAL, HK_DMA_FROM_DEVICE, HK_DMA_TO_DEVICE, hk_dma_alloc_coherent,
-    hk_dma_alloc_frame, hk_dma_free_coherent, hk_dma_free_frame, hk_dma_sync_for_cpu,
-    hk_dma_sync_for_device, hk_ioremap, hk_iounmap, hk_phys_to_virt, hk_virt_to_phys,
+    hk_dma_alloc_frame, hk_dma_free_coherent, hk_dma_free_frame, hk_dma_map_single, hk_dma_rmb,
+    hk_dma_sync_for_cpu, hk_dma_sync_for_device, hk_dma_unmap_single, hk_dma_wmb, hk_ioremap,
+    hk_iounmap, hk_phys_to_virt, hk_virt_to_phys, hk_wmb,
 };
 
 /// Standard page size (4 KiB).
@@ -42,6 +43,49 @@ impl DmaDirection {
             Self::Bidirectional => HK_DMA_BIDIRECTIONAL,
         }
     }
+}
+
+/// Map a buffer for streaming DMA respecting `dma_mask`.
+///
+/// # Safety
+/// `[cpu_addr, cpu_addr + size)` must stay allocated and not be accessed
+/// against `dir` until [`dma_unmap_single`].
+pub unsafe fn dma_map_single(
+    dma_mask: u64,
+    cpu_addr: *const u8,
+    size: usize,
+    dir: DmaDirection,
+) -> Option<DmaAddr> {
+    // SAFETY: caller contract.
+    let addr = unsafe { hk_dma_map_single(dma_mask, cpu_addr, size, dir.to_raw()) };
+    (addr != 0).then_some(DmaAddr(addr))
+}
+
+/// Unmap a streaming DMA mapping created by [`dma_map_single`].
+pub fn dma_unmap_single(dma_addr: DmaAddr, size: usize, dir: DmaDirection) {
+    // SAFETY: kernel unmap takes raw address/size/dir.
+    unsafe { hk_dma_unmap_single(dma_addr.0, size, dir.to_raw()) };
+}
+
+/// DMA read memory barrier.
+#[inline]
+pub fn dma_rmb() {
+    // SAFETY: memory barrier instruction.
+    unsafe { hk_dma_rmb() };
+}
+
+/// DMA write memory barrier.
+#[inline]
+pub fn dma_wmb() {
+    // SAFETY: memory barrier instruction.
+    unsafe { hk_dma_wmb() };
+}
+
+/// Write memory barrier.
+#[inline]
+pub fn wmb() {
+    // SAFETY: memory barrier instruction.
+    unsafe { hk_wmb() };
 }
 
 /// Coherent DMA allocation (not freed on drop — use `DmaBox` for RAII ownership).
@@ -278,6 +322,20 @@ impl IoMem {
     pub fn write64(&self, off: usize, v: u64) {
         // SAFETY: aligned register inside checked window.
         unsafe { write_volatile(self.reg::<u64>(off), v) };
+    }
+
+    #[inline]
+    pub fn try_read8(&self, off: usize) -> Option<u8> {
+        (off < self.len).then(|| self.read8(off))
+    }
+
+    #[inline]
+    pub fn try_read16(&self, off: usize) -> Option<u16> {
+        let addr = self.base.as_ptr().addr().wrapping_add(off);
+        (addr.is_multiple_of(2)
+            && off.is_multiple_of(2)
+            && off.checked_add(2).is_some_and(|e| e <= self.len))
+        .then(|| self.read16(off))
     }
 
     #[inline]

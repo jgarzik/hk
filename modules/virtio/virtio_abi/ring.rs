@@ -41,7 +41,16 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
-use crate::arch::barrier::{dma_rmb, dma_wmb};
+#[cfg(not(test))]
+use hk_mod::dma::{dma_rmb, dma_wmb};
+#[cfg(test)]
+fn dma_rmb() {
+    fence(Ordering::Acquire);
+}
+#[cfg(test)]
+fn dma_wmb() {
+    fence(Ordering::Release);
+}
 
 /// Descriptor continues via `next`
 const VRING_DESC_F_NEXT: u16 = 1;

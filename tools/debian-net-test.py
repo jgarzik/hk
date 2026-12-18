@@ -178,17 +178,35 @@ exit 0
 """
 
 
-def build_overlay(work: Path) -> Path:
+def build_overlay(work: Path, mod_cpio: Path) -> Path:
     ov = work / "overlay"
     (ov / "etc").mkdir(parents=True, exist_ok=True)
     (ov / "usr/local/bin").mkdir(parents=True, exist_ok=True)
+    # Debian trixie is usr-merged (/lib -> usr/lib); stage modules under
+    # usr/lib/modules so unpacking never collides with the /lib symlink.
+    with open(mod_cpio, "rb") as mod_fh:
+        subprocess.run(
+            ["cpio", "-id", "--no-absolute-filenames", "--quiet"],
+            cwd=ov / "usr",
+            stdin=mod_fh,
+            check=True,
+        )
 
     init_sh = ov / "init"
     init_sh.write_text(
         "#!/bin/sh\n"
         "export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
         "mount -t proc proc /proc 2>/dev/null || true\n"
+        "mount -t sysfs sysfs /sys 2>/dev/null || true\n"
         "mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n"
+        "if command -v modprobe >/dev/null 2>&1; then\n"
+        "    for bus in pci virtio; do\n"
+        '        for ma in /sys/bus/"$bus"/devices/*/modalias; do\n'
+        '            [ -r "$ma" ] || continue\n'
+        '            modprobe -q -- "$(cat "$ma")" 2>/dev/null || true\n'
+        "        done\n"
+        "    done\n"
+        "fi\n"
         "exec /sbin/init\n",
         encoding="utf-8",
     )
@@ -356,11 +374,25 @@ def run_net_test(
         stdout=subprocess.DEVNULL,
     )
     base_cpio = TOP / f"target/debian/debian-{arch}.cpio"
+    mod_cpio = TOP / f"target/modules/{arch}/modules.cpio"
+    hk_kernel = (
+        TOP / "target/x86_64-unknown-none/release/kernel"
+        if arch == "x86_64"
+        else TOP / "target/aarch64-unknown-none-softfloat/release/kernel"
+    )
+    if not mod_cpio.is_file() or (
+        hk_kernel.is_file() and hk_kernel.stat().st_mtime > mod_cpio.stat().st_mtime
+    ):
+        subprocess.run(
+            [str(TOP / "tools/build-modules.sh"), arch],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
 
     work = Path(tempfile.mkdtemp(prefix=f"hk-l4-{arch}-"))
     proc: subprocess.Popen[bytes] | None = None
     try:
-        ov_cpio = build_overlay(work)
+        ov_cpio = build_overlay(work, mod_cpio)
         combined = work / "initramfs.cpio"
         with open(combined, "wb") as out:
             for part in (base_cpio, ov_cpio):

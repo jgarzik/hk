@@ -71,6 +71,33 @@ pub struct EthtoolChannels {
     pub combined_count: u32,
 }
 
+/// Fixed-capacity UTF-8 driver name for [`EthtoolInfo`] (stack-allocated,
+/// safe across loadable `.ko` module unloads).
+#[derive(Clone, Copy, Debug)]
+pub struct DriverName {
+    buf: [u8; ETH_GSTRING_LEN],
+    len: u8,
+}
+
+impl DriverName {
+    pub fn new(name: &str) -> Self {
+        let mut buf = [0u8; ETH_GSTRING_LEN];
+        let mut len = name.len().min(ETH_GSTRING_LEN);
+        while len > 0 && !name.is_char_boundary(len) {
+            len -= 1;
+        }
+        buf[..len].copy_from_slice(&name.as_bytes()[..len]);
+        Self {
+            buf,
+            len: len as u8,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
 /// Static + link metadata returned by `NetDeviceOps::ethtool_info`.
 ///
 /// Loopback and virtual devices without `ethtool_ops` return `None` for
@@ -81,7 +108,7 @@ pub struct EthtoolChannels {
 pub struct EthtoolInfo {
     /// Driver name (None -> `ETHTOOL_GDRVINFO` returns `EOPNOTSUPP` unless
     /// parent device exists, matching Linux `ethtool_get_drvinfo`)
-    pub driver: Option<&'static str>,
+    pub driver: Option<DriverName>,
     /// Whether `ETHTOOL_GSET` / `ETHTOOL_GLINKSETTINGS` are supported
     pub has_link_settings: bool,
     /// Link speed in Mbps (`SPEED_UNKNOWN` when unknown)

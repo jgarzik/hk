@@ -1,0 +1,16 @@
+[package]
+name = "hk-mod-virtio-pci"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+path = "lib.rs"
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+hk-virtio-abi = { path = "../virtio_abi" }
+
+[lints]
+workspace = true

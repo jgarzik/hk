@@ -945,8 +945,8 @@ QEMU's xHCI hides all of them.
 
 ## No DMA for 32-bit devices with RAM above 4GB
 
-**Location**: `hw/dma.rs`, `mm/frame_alloc.rs`,
-`hw/net/e1000.rs`, `modules/usb/host/xhci_hcd/xhci.rs`
+**Location**: `kernel/hw/dma.rs`, `kernel/mm/frame_alloc.rs`,
+`modules/net/e1000/lib.rs`, `modules/usb/host/xhci_hcd/xhci.rs`
 
 `DirectDmaOps` only checks the mask: a buffer or coherent frame above
 the device's mask fails (`None`) instead of being bounced (Linux
@@ -1026,8 +1026,8 @@ its no-writeback skip, before it relies on sync.
 
 ## Block layer gaps
 
-**Location**: `block/`, `hw/virtio/blk.rs`,
-`fs/pageio/blkdev_ops.rs`, `fs/vfat/`
+**Location**: `kernel/block/`, `modules/block/virtio_blk/lib.rs`,
+`kernel/fs/pageio/blkdev_ops.rs`, `modules/fs/vfat/`
 
 - Partition tables are parsed in 512-byte sectors: on a disk with
   larger logical blocks, GPT LBAs and MBR sector counts are misread
@@ -1046,7 +1046,7 @@ its no-writeback skip, before it relies on sync.
   capacity changes (config interrupts) are ignored, no DISCARD,
   WRITE_ZEROES, GET_ID (serial) or secure erase. The disk's queues are
   fixed at probe.
-- `VirtioDevice::reset` (`hw/virtio/pci.rs`) spins a bounded number
+- `VpDevice::reset` (`modules/virtio/virtio_pci/lib.rs`) spins a bounded number
   of status reads and fails, where Linux vp_reset sleeps (msleep(1))
   until the status reads 0 (vp_modern_set_status, then the wait): a
   reset that does not complete makes `del_vqs` leak the rings, and

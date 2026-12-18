@@ -3,8 +3,9 @@
 //! `vermagic`, inter-module dependencies, and `CAP_SYS_MODULE`).
 
 use hk_syscall::{
-    O_RDONLY, sys_close, sys_delete_module, sys_execve, sys_exit, sys_finit_module, sys_fork,
-    sys_init_module, sys_mkdir, sys_mount, sys_open, sys_rmdir, sys_setuid, sys_umount2, sys_wait4,
+    O_RDONLY, O_RDWR, sys_close, sys_delete_module, sys_execve, sys_exit, sys_finit_module,
+    sys_fork, sys_init_module, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_pwrite64,
+    sys_rmdir, sys_setuid, sys_umount2, sys_wait4,
 };
 
 use crate::harness::{R, check, report_r};
@@ -19,15 +20,20 @@ const EEXIST: i64 = 17;
 
 const DEP_PATH: &[u8] = b"/lib/modules/6.12.0-hk/kernel/test/hk_modtest_dep.ko\0";
 const MOD_PATH: &[u8] = b"/lib/modules/6.12.0-hk/kernel/test/hk_modtest.ko\0";
+const BRD_PATH: &[u8] = b"/lib/modules/6.12.0-hk/kernel/drivers/block/brd.ko\0";
 
-fn finit_path(path: &[u8], flags: u32) -> i64 {
+fn finit_path_params(path: &[u8], params: &[u8], flags: u32) -> i64 {
     let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
-    let r = sys_finit_module(fd as i32, b"\0".as_ptr(), flags);
+    let r = sys_finit_module(fd as i32, params.as_ptr(), flags);
     sys_close(fd as u64);
     r
+}
+
+fn finit_path(path: &[u8], flags: u32) -> i64 {
+    finit_path_params(path, b"\0", flags)
 }
 
 fn test_syscall_errors() -> R {
@@ -264,11 +270,65 @@ fn test_hk_ko_lifecycle() -> R {
     Ok(())
 }
 
+fn test_hk_driver_modules() -> R {
+    // 1. Verify modular virtio + NIC stack loaded via coldplug in /proc/modules.
+    let mut buf = [0u8; 4096];
+    let n = read_file(b"/proc/modules\0", &mut buf);
+    check(b"proc_modules_read", n > 0, n)?;
+    let pmods = &buf[..n as usize];
+    check(
+        b"virtio_loaded",
+        find_subslice(pmods, b"virtio ").is_some()
+            && find_subslice(pmods, b"virtio_pci ").is_some()
+            && find_subslice(pmods, b"virtio_blk ").is_some(),
+        0,
+    )?;
+    check(
+        b"nic_mod_loaded",
+        find_subslice(pmods, b"virtio_net ").is_some() || find_subslice(pmods, b"e1000 ").is_some(),
+        0,
+    )?;
+
+    // 2. Load brd.ko with module parameters, verify /dev/ram0 RW + readback,
+    //    busy refcount (-EAGAIN while open), and clean unload.
+    let r = finit_path_params(BRD_PATH, b"rd_nr=1 rd_size=1024\0", 0);
+    check(b"brd_load", r == 0, r)?;
+    let fd = sys_open(b"/dev/ram0\0".as_ptr(), O_RDWR, 0);
+    check(b"brd_open_ram0", fd >= 0, fd)?;
+
+    let mut wbuf = [0u8; 4096];
+    for (i, b) in wbuf.iter_mut().enumerate() {
+        *b = ((i * 37) ^ 0x5a) as u8;
+    }
+    let wn = sys_pwrite64(fd as i32, wbuf.as_ptr(), wbuf.len() as u64, 4096);
+    check(b"brd_pwrite", wn == 4096, wn)?;
+
+    let mut rbuf = [0u8; 4096];
+    let rn = sys_pread64(fd as i32, rbuf.as_mut_ptr(), rbuf.len() as u64, 4096);
+    check(b"brd_pread", rn == 4096 && rbuf == wbuf, rn)?;
+
+    // Unload must be refused with -EAGAIN while /dev/ram0 is open.
+    let r = sys_delete_module(b"brd\0".as_ptr(), 0);
+    check(b"brd_busy_while_open", r == -EAGAIN, r)?;
+
+    let r = sys_close(fd as u64);
+    check(b"brd_close", r == 0, r)?;
+
+    let r = sys_delete_module(b"brd\0".as_ptr(), 0);
+    check(b"brd_unload", r == 0, r)?;
+
+    let fd2 = sys_open(b"/dev/ram0\0".as_ptr(), O_RDONLY, 0);
+    check(b"brd_gone_after_unload", fd2 == -ENOENT, fd2)?;
+    Ok(())
+}
+
 pub fn run_tests() {
     report_r(b"MODULE_SYSCALL_ERRORS", test_syscall_errors());
     if host_mode() {
         skip(b"MODULE_KO_LIFECYCLE", b"hk-only .ko");
+        skip(b"MODULE_DRIVERS_BRD", b"hk-only .ko");
     } else {
         report_r(b"MODULE_KO_LIFECYCLE", test_hk_ko_lifecycle());
+        report_r(b"MODULE_DRIVERS_BRD", test_hk_driver_modules());
     }
 }
