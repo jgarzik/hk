@@ -316,7 +316,9 @@ fn test_kill_mmap_storm() {
     let t0 = mono_ms();
     let mut st = 0i32;
     let mut r = 0;
-    while mono_ms() - t0 < 5000 {
+    // Under TCG, 4 threads churning 4 MiB mmap/munmap + fault storms can take
+    // slightly over 5 s for zap_other_threads + exit_mmap teardown.
+    while mono_ms() - t0 < 15_000 {
         r = sys_wait4(pid, &mut st, WNOHANG, 0);
         if r != 0 {
             break;

@@ -22,7 +22,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio binutils
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio binutils debian-archive-keyring
 
       # Installs toolchain, components and targets from rust-toolchain.toml
       - name: Install Rust toolchain
