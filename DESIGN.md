@@ -36,7 +36,7 @@ resident kernel from loadable hardware drivers:
 |                                                                      |
 |  Core:     mm, task/sched, sync/rcu, signal, ipc, ns, cgroup, bpf    |
 |  VFS:      vfs core + ramfs, tmpfs, devtmpfs, devpts, procfs, sysfs  |
-|  Classes:  base (device model), block (blk-mq), net, tty, io, gfx    |
+|  Classes:  base (device model), block (blk-mq), net, tty, input, io, gfx |
 |  Arch:     x86-64 / aarch64 boot, paging, traps, IRQ, timers, early  |
 |  Loader:   module loader + versioned kernel/driver C-ABI             |
 +----------------------------------------------------------------------+
@@ -89,8 +89,9 @@ resident kernel image:
   `tracefs`.
 - **Generic subsystem cores**: device model (`kernel/base/`), `kernel/block/`
   (`blk-mq`, gendisk, and partitions), `kernel/net/` (protocol stack and
-  NAPI), `kernel/tty/`, `kernel/io/` (`epoll`, pipes, `io_uring`), and
-  `kernel/gfx/` core.
+  NAPI), `kernel/tty/` (serial core and VTs), `kernel/input/` (`evdev`,
+  `uinput`), `kernel/io/` (`epoll`, pipes, `io_uring`), and `kernel/gfx/`
+  core.
 - **Module loader and driver ABI**: `kernel/module/` handles validation,
   relocation, lifecycle management (`init_module`, `finit_module`,
   `delete_module`), and the versioned `#[repr(C)]` kernel/driver C-ABI.
