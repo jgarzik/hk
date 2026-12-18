@@ -25,7 +25,7 @@ pub fn bcd(x: u8) -> u16 {
 #[cfg(not(test))]
 pub mod ko {
     use alloc::boxed::Box;
-    use alloc::collections::BTreeMap;
+    use alloc::collections::{BTreeMap, VecDeque};
     use alloc::format;
     use alloc::string::String;
     use alloc::sync::{Arc, Weak};
@@ -61,7 +61,7 @@ pub mod ko {
         UsbDeviceMatchInfo, id_matches, modalias, product_env_strings, usb_match_id,
     };
     use crate::hcd::UsbHcd;
-    use crate::hub::imp::{HUB_IDS, hub_driver_ops};
+    use crate::hub::imp::{HUB_IDS, PendingHubScan, hub_driver_ops};
     use crate::message::{clear_halt, usb_bulk_msg_len, usb_control_msg};
     use crate::urb::{
         Urb, UrbComplete, usb_hcd_giveback_urb, usb_kill_urb, usb_poison_urb, usb_submit_urb,
@@ -149,6 +149,7 @@ pub mod ko {
         dynids: SleepMutex<Vec<DynIdEntry>>,
         pub usbfs_claims: SleepMutex<BTreeMap<usize, (Weak<UsbDevState>, u8)>>,
         pub kill_urb_wq: WaitQueue,
+        pub pending_hub_scans: SleepMutex<Option<VecDeque<PendingHubScan>>>,
         pub owner: ModuleOwner,
     }
 
@@ -1796,6 +1797,7 @@ pub mod ko {
             let dynids = SleepMutex::try_new(Vec::new(), 2)?;
             let usbfs_claims = SleepMutex::try_new(BTreeMap::new(), 2)?;
             let kill_urb_wq = WaitQueue::try_new()?;
+            let pending_hub_scans = SleepMutex::try_new(None, 2)?;
 
             let bus_ops = HkBusOps {
                 ctx: core::ptr::null_mut(),
@@ -1833,6 +1835,7 @@ pub mod ko {
                 dynids,
                 usbfs_claims,
                 kill_urb_wq,
+                pending_hub_scans,
                 owner,
             })
         };

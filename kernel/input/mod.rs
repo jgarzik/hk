@@ -287,13 +287,26 @@ pub struct InputDev {
 pub const DEFAULT_REP_DELAY_MS: u32 = 250;
 pub const DEFAULT_REP_PERIOD_MS: u32 = 33;
 
+/// Heap-allocate a zeroed `[InputAbsInfo; ABS_CNT]` (1,536 B) without placing
+/// the array on the kernel stack.
+#[inline(never)]
+pub fn alloc_absinfo_box() -> Result<Box<[InputAbsInfo; ABS_CNT]>, KernelError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(ABS_CNT)
+        .map_err(|_| KernelError::OutOfMemory)?;
+    v.resize(ABS_CNT, InputAbsInfo::default());
+    v.into_boxed_slice()
+        .try_into()
+        .map_err(|_| KernelError::OutOfMemory)
+}
+
 impl InputDev {
     /// Allocate a new [`InputDev`] from `cfg` (not yet registered).
     pub fn try_new(mut cfg: InputDevConfig) -> Result<Arc<Self>, KernelError> {
         let absinfo = if let Some(arr) = cfg.absinfo {
             Some(arr)
         } else if cfg.caps.evbit.test(EV_ABS as usize) {
-            Some(try_box([InputAbsInfo::default(); ABS_CNT])?)
+            Some(alloc_absinfo_box()?)
         } else {
             None
         };
@@ -754,11 +767,67 @@ pub fn input_release_device(handle: &Arc<InputHandle>) {
 // Global registry & `/sys/class/input`
 // =============================================================================
 
+/// Write a `u16` as 4 uppercase hex digits without `core::fmt::Arguments` stack overhead.
+fn push_hex4_upper(s: &mut String, v: u16) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for shift in (0..4).rev() {
+        s.push(HEX[((v >> (shift * 4)) & 0xf) as usize] as char);
+    }
+}
+
+/// Write a `u16` as 4 lowercase hex digits without `core::fmt::Arguments` stack overhead.
+fn push_hex4_lower(s: &mut String, v: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for shift in (0..4).rev() {
+        s.push(HEX[((v >> (shift * 4)) & 0xf) as usize] as char);
+    }
+}
+
+/// Write a `u64` in lowercase hex (no leading zeros, `"0"` for zero).
+fn push_hex_u64(s: &mut String, mut v: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if v == 0 {
+        s.push('0');
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let mut n = 0usize;
+    while v != 0 {
+        buf[n] = HEX[(v & 0xf) as usize];
+        v >>= 4;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        s.push(buf[n] as char);
+    }
+}
+
+/// Write a `usize` in uppercase hex (no leading zeros, `"0"` for zero).
+fn push_hex_usize_upper(s: &mut String, mut v: usize) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    if v == 0 {
+        s.push('0');
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let mut n = 0usize;
+    while v != 0 {
+        buf[n] = HEX[v & 0xf];
+        v >>= 4;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        s.push(buf[n] as char);
+    }
+}
+
 /// Format a capability bitmap exactly like Linux `input_print_bitmap`:
 /// space-separated lowercase hex `u64` words from highest non-zero word down
 /// to word 0 (or `"0"` when empty).
+#[inline(never)]
 fn format_bitmap<const W: usize>(bm: &Bitmap<W>) -> String {
-    use core::fmt::Write;
     let mut s = String::new();
     let mut started = false;
     for i in (0..W).rev() {
@@ -767,10 +836,11 @@ fn format_bitmap<const W: usize>(bm: &Bitmap<W>) -> String {
             if w == 0 {
                 continue;
             }
-            let _ = write!(s, "{w:x}");
+            push_hex_u64(&mut s, w);
             started = true;
         } else {
-            let _ = write!(s, " {w:x}");
+            s.push(' ');
+            push_hex_u64(&mut s, w);
         }
     }
     if !started {
@@ -780,8 +850,8 @@ fn format_bitmap<const W: usize>(bm: &Bitmap<W>) -> String {
 }
 
 /// Format Linux `input:b...v...p...e...-e...,k...,r...,a...,m...,l...,s...,f...,w...,` modalias.
+#[inline(never)]
 fn format_modalias(id: &InputId, caps: &InputCaps) -> String {
-    use core::fmt::Write;
     fn push_bits<const W: usize>(
         s: &mut String,
         tag: char,
@@ -792,14 +862,21 @@ fn format_modalias(id: &InputId, caps: &InputCaps) -> String {
         s.push(tag);
         for b in min..max {
             if bm.test(b) {
-                let _ = write!(s, "{b:X},");
+                push_hex_usize_upper(s, b);
+                s.push(',');
             }
         }
     }
-    let mut s = format!(
-        "input:b{:04X}v{:04X}p{:04X}e{:04X}-",
-        id.bustype, id.vendor, id.product, id.version
-    );
+    let mut s = String::new();
+    s.push_str("input:b");
+    push_hex4_upper(&mut s, id.bustype);
+    s.push('v');
+    push_hex4_upper(&mut s, id.vendor);
+    s.push('p');
+    push_hex4_upper(&mut s, id.product);
+    s.push('e');
+    push_hex4_upper(&mut s, id.version);
+    s.push('-');
     push_bits(&mut s, 'e', &caps.evbit, 0, EV_CNT);
     push_bits(&mut s, 'k', &caps.keybit, 0x71, KEY_CNT);
     push_bits(&mut s, 'r', &caps.relbit, 0, REL_CNT);
@@ -810,6 +887,52 @@ fn format_modalias(id: &InputId, caps: &InputCaps) -> String {
     s.push('f');
     push_bits(&mut s, 'w', &caps.swbit, 0, SW_CNT);
     s
+}
+
+/// Snapshot `dev`'s `InputCaps` onto the heap so callers on deep hotplug stacks
+/// (`usb_hub_wq` -> `usbhid` -> `input_register_device` -> `uevent`) do not
+/// keep a 168-byte `InputCaps` live on the kernel stack.
+#[inline(never)]
+fn snapshot_caps(dev: &InputDev) -> Result<Box<InputCaps>, KernelError> {
+    let mut boxed = try_box(InputCaps::default())?;
+    {
+        let st = dev.event_lock.lock();
+        boxed.evbit = st.caps.evbit;
+        boxed.keybit = st.caps.keybit;
+        boxed.relbit = st.caps.relbit;
+        boxed.absbit = st.caps.absbit;
+        boxed.mscbit = st.caps.mscbit;
+        boxed.ledbit = st.caps.ledbit;
+        boxed.sndbit = st.caps.sndbit;
+        boxed.swbit = st.caps.swbit;
+        boxed.propbit = st.caps.propbit;
+    }
+    Ok(boxed)
+}
+
+#[inline(never)]
+fn push_env_line(env: &mut Vec<Vec<u8>>, s: String) {
+    if env.try_reserve(1).is_ok() {
+        env.push(s.into_bytes());
+    }
+}
+
+#[inline(never)]
+fn push_env_quoted(env: &mut Vec<Vec<u8>>, prefix: &str, val: &str) {
+    let mut s = String::new();
+    s.push_str(prefix);
+    s.push('"');
+    s.push_str(val);
+    s.push('"');
+    push_env_line(env, s);
+}
+
+#[inline(never)]
+fn push_env_bitmap<const W: usize>(env: &mut Vec<Vec<u8>>, prefix: &str, bm: &Bitmap<W>) {
+    let mut s = String::new();
+    s.push_str(prefix);
+    s.push_str(&format_bitmap(bm));
+    push_env_line(env, s);
 }
 
 /// Weak back-reference stored in `/sys/class/input/inputN`'s `Device.data` for
@@ -827,53 +950,58 @@ fn input_devnode(d: &Device) -> Option<DevNode> {
 /// Class uevent callback for `/sys/class/input/inputN` (Linux `input_dev_uevent`),
 /// supplying `PRODUCT`, `NAME`, `PHYS`, `UNIQ`, `PROP`, `EV`, `KEY`, `REL`,
 /// `ABS`, `MSC`, `LED`, `SND`, `SW`, and `MODALIAS` for `udev`/`input_id`/`libinput`.
+#[inline(never)]
 fn input_class_uevent(d: &Device, env: &mut Vec<Vec<u8>>) {
     let Some(idev) = d.data::<InputSysfsRef>().and_then(|r| r.0.upgrade()) else {
         return;
     };
-    let caps = idev.event_lock.lock().caps.clone();
-    let mut push = |s: String| {
-        if env.try_reserve(1).is_ok() {
-            env.push(s.into_bytes());
-        }
+    let Ok(caps) = snapshot_caps(&idev) else {
+        return;
     };
-    push(format!(
-        "PRODUCT={:x}/{:x}/{:x}/{:x}",
-        idev.id.bustype, idev.id.vendor, idev.id.product, idev.id.version
-    ));
+    let mut prod = String::from("PRODUCT=");
+    push_hex_u64(&mut prod, u64::from(idev.id.bustype));
+    prod.push('/');
+    push_hex_u64(&mut prod, u64::from(idev.id.vendor));
+    prod.push('/');
+    push_hex_u64(&mut prod, u64::from(idev.id.product));
+    prod.push('/');
+    push_hex_u64(&mut prod, u64::from(idev.id.version));
+    push_env_line(env, prod);
     if !idev.name.is_empty() {
-        push(format!("NAME=\"{}\"", idev.name));
+        push_env_quoted(env, "NAME=", &idev.name);
     }
     if !idev.phys.is_empty() {
-        push(format!("PHYS=\"{}\"", idev.phys));
+        push_env_quoted(env, "PHYS=", &idev.phys);
     }
     if !idev.uniq.is_empty() {
-        push(format!("UNIQ=\"{}\"", idev.uniq));
+        push_env_quoted(env, "UNIQ=", &idev.uniq);
     }
-    push(format!("PROP={}", format_bitmap(&caps.propbit)));
-    push(format!("EV={}", format_bitmap(&caps.evbit)));
+    push_env_bitmap(env, "PROP=", &caps.propbit);
+    push_env_bitmap(env, "EV=", &caps.evbit);
     if caps.evbit.test(usize::from(EV_KEY)) {
-        push(format!("KEY={}", format_bitmap(&caps.keybit)));
+        push_env_bitmap(env, "KEY=", &caps.keybit);
     }
     if caps.evbit.test(usize::from(EV_REL)) {
-        push(format!("REL={}", format_bitmap(&caps.relbit)));
+        push_env_bitmap(env, "REL=", &caps.relbit);
     }
     if caps.evbit.test(usize::from(EV_ABS)) {
-        push(format!("ABS={}", format_bitmap(&caps.absbit)));
+        push_env_bitmap(env, "ABS=", &caps.absbit);
     }
     if caps.evbit.test(usize::from(EV_MSC)) {
-        push(format!("MSC={}", format_bitmap(&caps.mscbit)));
+        push_env_bitmap(env, "MSC=", &caps.mscbit);
     }
     if caps.evbit.test(usize::from(EV_LED)) {
-        push(format!("LED={}", format_bitmap(&caps.ledbit)));
+        push_env_bitmap(env, "LED=", &caps.ledbit);
     }
     if caps.evbit.test(usize::from(EV_SND)) {
-        push(format!("SND={}", format_bitmap(&caps.sndbit)));
+        push_env_bitmap(env, "SND=", &caps.sndbit);
     }
     if caps.evbit.test(usize::from(EV_SW)) {
-        push(format!("SW={}", format_bitmap(&caps.swbit)));
+        push_env_bitmap(env, "SW=", &caps.swbit);
     }
-    push(format!("MODALIAS={}", format_modalias(&idev.id, &caps)));
+    let mut modalias = String::from("MODALIAS=");
+    modalias.push_str(&format_modalias(&idev.id, &caps));
+    push_env_line(env, modalias);
 }
 
 /// `/sys/class/input` class (Linux `input_class`).
@@ -899,6 +1027,55 @@ impl InputRegistry {
 /// Global input core registry mutex (Linux `input_mutex`).
 static INPUT_MUTEX: Mutex<InputRegistry> = Mutex::new(InputRegistry::new());
 
+#[inline(never)]
+fn add_sysfs_line(dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], val: String) {
+    let _ = dir.create_file(
+        file,
+        0o444,
+        crate::fs::kernfs::show(move |out| {
+            out.bytes(val.as_bytes());
+            out.bytes(b"\n");
+        }),
+    );
+}
+
+#[inline(never)]
+fn add_sysfs_hex4(dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], v: u16) {
+    let mut s = String::new();
+    push_hex4_lower(&mut s, v);
+    add_sysfs_line(dir, file, s);
+}
+
+#[inline(never)]
+fn populate_input_sysfs_attrs(dev: &InputDev, d: &Arc<Device>) -> Result<(), KernelError> {
+    let caps = snapshot_caps(dev)?;
+    let id = dev.id;
+    let root = d.kobj();
+    add_sysfs_line(root, b"name", dev.name.clone());
+    add_sysfs_line(root, b"phys", dev.phys.clone());
+    add_sysfs_line(root, b"uniq", dev.uniq.clone());
+    add_sysfs_line(root, b"properties", format_bitmap(&caps.propbit));
+    add_sysfs_line(root, b"modalias", format_modalias(&id, &caps));
+    if let Ok(id_dir) = root.create_dir(b"id", 0o755) {
+        add_sysfs_hex4(&id_dir, b"bustype", id.bustype);
+        add_sysfs_hex4(&id_dir, b"vendor", id.vendor);
+        add_sysfs_hex4(&id_dir, b"product", id.product);
+        add_sysfs_hex4(&id_dir, b"version", id.version);
+    }
+    if let Ok(cap_dir) = root.create_dir(b"capabilities", 0o755) {
+        add_sysfs_line(&cap_dir, b"ev", format_bitmap(&caps.evbit));
+        add_sysfs_line(&cap_dir, b"key", format_bitmap(&caps.keybit));
+        add_sysfs_line(&cap_dir, b"rel", format_bitmap(&caps.relbit));
+        add_sysfs_line(&cap_dir, b"abs", format_bitmap(&caps.absbit));
+        add_sysfs_line(&cap_dir, b"msc", format_bitmap(&caps.mscbit));
+        add_sysfs_line(&cap_dir, b"led", format_bitmap(&caps.ledbit));
+        add_sysfs_line(&cap_dir, b"snd", format_bitmap(&caps.sndbit));
+        add_sysfs_line(&cap_dir, b"ff", String::from("0"));
+        add_sysfs_line(&cap_dir, b"sw", format_bitmap(&caps.swbit));
+    }
+    Ok(())
+}
+
 /// Register an [`InputDev`] with the input core, create `/sys/class/input/inputN`,
 /// and bind all matching [`InputHandler`]s (Linux `input_register_device`).
 pub fn input_register_device(dev: Arc<InputDev>) -> Result<(), KernelError> {
@@ -909,47 +1086,8 @@ pub fn input_register_device(dev: Arc<InputDev>) -> Result<(), KernelError> {
 
     let sysname = format!("input{}", idx);
     let dev_for_attrs = Arc::clone(&dev);
-    let attrs: crate::base::core::AttrsDynFn = try_box(move |d: &Arc<Device>| {
-        let name_s = dev_for_attrs.name.clone();
-        let phys_s = dev_for_attrs.phys.clone();
-        let uniq_s = dev_for_attrs.uniq.clone();
-        let id = dev_for_attrs.id;
-        let caps = dev_for_attrs.event_lock.lock().caps.clone();
-        let add_line = |dir: &Arc<crate::fs::kernfs::KNode>, file: &[u8], val: String| {
-            let _ = dir.create_file(
-                file,
-                0o444,
-                crate::fs::kernfs::show(move |out| {
-                    out.bytes(val.as_bytes());
-                    out.bytes(b"\n");
-                }),
-            );
-        };
-        let root = d.kobj();
-        add_line(root, b"name", name_s);
-        add_line(root, b"phys", phys_s);
-        add_line(root, b"uniq", uniq_s);
-        add_line(root, b"properties", format_bitmap(&caps.propbit));
-        add_line(root, b"modalias", format_modalias(&id, &caps));
-        if let Ok(id_dir) = root.create_dir(b"id", 0o755) {
-            add_line(&id_dir, b"bustype", format!("{:04x}", id.bustype));
-            add_line(&id_dir, b"vendor", format!("{:04x}", id.vendor));
-            add_line(&id_dir, b"product", format!("{:04x}", id.product));
-            add_line(&id_dir, b"version", format!("{:04x}", id.version));
-        }
-        if let Ok(cap_dir) = root.create_dir(b"capabilities", 0o755) {
-            add_line(&cap_dir, b"ev", format_bitmap(&caps.evbit));
-            add_line(&cap_dir, b"key", format_bitmap(&caps.keybit));
-            add_line(&cap_dir, b"rel", format_bitmap(&caps.relbit));
-            add_line(&cap_dir, b"abs", format_bitmap(&caps.absbit));
-            add_line(&cap_dir, b"msc", format_bitmap(&caps.mscbit));
-            add_line(&cap_dir, b"led", format_bitmap(&caps.ledbit));
-            add_line(&cap_dir, b"snd", format_bitmap(&caps.sndbit));
-            add_line(&cap_dir, b"ff", String::from("0"));
-            add_line(&cap_dir, b"sw", format_bitmap(&caps.swbit));
-        }
-        Ok(())
-    })?;
+    let attrs: crate::base::core::AttrsDynFn =
+        try_box(move |d: &Arc<Device>| populate_input_sysfs_attrs(&dev_for_attrs, d))?;
     let sysfs_ref: crate::base::core::DevData = try_arc(InputSysfsRef(Arc::downgrade(&dev)))?;
     reg.devices
         .try_reserve(1)

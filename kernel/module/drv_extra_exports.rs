@@ -19,7 +19,7 @@ use crate::hw::pci::driver::pci_dev;
 use crate::hw::pci::msix::{MsixHandler, MsixVectors};
 use crate::input::codes::{ABS_CNT, EV_SYN, InputAbsInfo, InputId, SYN_REPORT};
 use crate::input::{
-    InputDev, InputDevConfig, InputDevOps, input_event, input_register_device,
+    InputDev, InputDevConfig, InputDevOps, alloc_absinfo_box, input_event, input_register_device,
     input_unregister_device,
 };
 use crate::irq::IrqRegistration;
@@ -1926,7 +1926,7 @@ pub unsafe extern "C" fn hk_input_builder_set_abs(
     // SAFETY: caller contract.
     let i = unsafe { *info };
     if cfg.absinfo.is_none() {
-        let Ok(b) = try_box([InputAbsInfo::default(); ABS_CNT]) else {
+        let Ok(b) = alloc_absinfo_box() else {
             return;
         };
         cfg.absinfo = Some(b);
@@ -2019,6 +2019,24 @@ pub unsafe extern "C" fn hk_input_builder_free(builder: *mut HkInputBuilder) {
 }
 export_symbol!(hk_input_builder_free);
 
+/// Helper kept out-of-line so `ModInputBuilder` / `InputDevConfig` (~296 B) are
+/// popped off the kernel stack before `input_register_device()` runs sysfs/uevent.
+#[inline(never)]
+fn build_input_handle(
+    mut b: Box<ModInputBuilder>,
+) -> Result<(Arc<InputDev>, Box<ModInputHandle>), KernelError> {
+    let mod_ops = b.mod_ops.take();
+    let cfg = core::mem::take(&mut b.cfg);
+    drop(b);
+    let dev = InputDev::try_new(cfg)?;
+    let handle = try_box(ModInputHandle {
+        dev: Arc::clone(&dev),
+        mod_ops,
+        unregistered: core::sync::atomic::AtomicBool::new(false),
+    })?;
+    Ok((dev, handle))
+}
+
 /// Construct and register an [`InputDev`] from `builder`.
 ///
 /// Unconditionally consumes `builder` (even on error). Returns an owned
@@ -2037,20 +2055,9 @@ pub unsafe extern "C" fn hk_input_register(
         return core::ptr::null_mut();
     }
     // SAFETY: caller transfers ownership of `builder`.
-    let b = unsafe { *Box::from_raw(builder.cast::<ModInputBuilder>()) };
-    let dev = match InputDev::try_new(b.cfg) {
-        Ok(d) => d,
-        Err(e) => {
-            set_err(err_out, e);
-            return core::ptr::null_mut();
-        }
-    };
-    let handle = match try_box(ModInputHandle {
-        dev: Arc::clone(&dev),
-        mod_ops: b.mod_ops,
-        unregistered: core::sync::atomic::AtomicBool::new(false),
-    }) {
-        Ok(h) => h,
+    let boxed = unsafe { Box::from_raw(builder.cast::<ModInputBuilder>()) };
+    let (dev, handle) = match build_input_handle(boxed) {
+        Ok(pair) => pair,
         Err(e) => {
             set_err(err_out, e);
             return core::ptr::null_mut();
