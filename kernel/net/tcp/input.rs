@@ -92,6 +92,11 @@ impl TcpCb {
         if !s.has(flags::SYN) {
             return;
         }
+        // PAWS against a reused TIME_WAIT entry's TS.Recent: an old
+        // SYN is no simultaneous open
+        if !ack_ok && s.ts.is_some_and(|(v, _)| self.ts_ok && !self.paws_ok(v, 0)) {
+            return;
+        }
         self.syn_rcvd(s, now);
         if !ack_ok {
             // Simultaneous open: SYN-ACK from our ISS, wait for its ACK

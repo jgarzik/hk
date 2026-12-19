@@ -1391,17 +1391,21 @@ impl TcpCb {
     /// Common setup of both opens
     fn open(&mut self, o: &Open, now: u64) {
         self.tick(now);
-        self.iss = o.iss;
-        self.snd_una = o.iss;
-        self.snd_nxt = o.iss.wrapping_add(1);
-        self.snd_max = self.snd_nxt;
-        self.write_seq = self.snd_nxt;
+        self.set_iss(o.iss);
         self.syn_unacked = true;
         self.ts_off = if self.cfg.ts == 1 { o.ts_off } else { 0 };
         self.assign_cc(self.opts.ca);
         self.set_adv_mss(o.mss);
         self.rcv_tstamp = now;
         self.lsndtime = now;
+    }
+
+    fn set_iss(&mut self, iss: u32) {
+        self.iss = iss;
+        self.snd_una = iss;
+        self.snd_nxt = iss.wrapping_add(1);
+        self.snd_max = self.snd_nxt;
+        self.write_seq = self.snd_nxt;
     }
 
     /// Active open (Linux tcp_connect): send SYN with our MSS, window
@@ -1422,6 +1426,14 @@ impl TcpCb {
         self.ts_ok = self.cfg.ts != 0;
         self.sack_ok = if self.cfg.sack { SACK_SEEN } else { 0 };
         self.set_state(TcpState::SynSent);
+    }
+
+    /// The tuple was a TIME_WAIT entry's (Linux tcp_twsk_unique): go on
+    /// from its sequence numbers, with its TS.Recent
+    pub fn tw_reuse(&mut self, r: &super::timewait::Reuse) {
+        self.set_iss(r.seq);
+        self.ts_recent = r.ts_recent;
+        self.ts_stamp = r.ts_stamp;
     }
 
     /// Linux tcp_connect's transmit: the SYN, or with a Fast Open

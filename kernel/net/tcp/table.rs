@@ -36,11 +36,12 @@
 //! SLAB_TYPESAFE_BY_RCU). Writers take the chain's bucket lock (spin,
 //! thread context; Linux inet_ehash_lockp, ilb2->lock). Order: bhash
 //! chain -> bind bucket owners -> ehash bucket; `Inet.addr`
-//! of candidates is read under the bhash locks and under RCU. Socket
-//! locks (`TcpSock.lock`, owner or slock) are never taken under a table
-//! lock (callers may hold their own).
+//! of candidates is read under the bhash locks and under RCU, and a
+//! TIME_WAIT entry's `inner` under a bhash chain (`check_established`).
+//! Socket locks (`TcpSock.lock`, owner or slock) are never taken under a
+//! table lock (callers may hold their own).
 
-use crate::net::mib::{INUSE_TCP, INUSE_TW};
+use crate::net::mib::{INUSE_TCP, INUSE_TW, LINUX_MIB_TIMEWAITRECYCLED};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
@@ -49,7 +50,7 @@ use crate::sync::spin::Mutex;
 
 use super::TcpSock;
 use super::output::Tuple;
-use super::timewait::TimeWait;
+use super::timewait::{Reuse, TimeWait};
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::inet::port::{self, BindInfo, Flow, Parity};
@@ -73,6 +74,10 @@ pub enum Ent {
     Sk(Arc<TcpSock>),
     Tw(Arc<TimeWait>),
 }
+
+/// A TIME_WAIT entry whose tuple a connection took, and what it takes
+/// over with it
+type Reused = Option<(Arc<TimeWait>, Reuse)>;
 
 /// An ehash entry (Linux the hash part of struct sock_common: skc_net,
 /// the four-tuple, skc_nulls_node), with a reference to what it hashes.
@@ -505,22 +510,54 @@ impl TcpTables {
 
     // --- connections ---------------------------------------------------------
 
-    /// Hash `eh` (`s`'s entry) under `t` if no connection or TIME_WAIT
-    /// entry of this namespace has the tuple (Linux
-    /// __inet_check_established's uniqueness test and insert, under the
-    /// ehash bucket lock)
-    fn hash_unique(&self, t: &Tuple, eh: &Arc<Eh>, s: &TcpSock, count: bool) -> bool {
-        let mut g = self.ehead(t).lock();
-        if g.find(|x| self.is(x, t)).is_some() {
-            return false;
-        }
-        eh.key.set(t);
-        g.add_head_rcu(eh.clone());
-        // Linux inet_ehash_nolisten (a child counts once established)
-        if count {
+    /// Hash `eh` (`s`'s entry) under `t` for connect() if no connection
+    /// of this namespace has the tuple, nor a TIME_WAIT entry that may
+    /// not be reused (Linux __inet_check_established, under the ehash
+    /// bucket lock). A reused entry is replaced under that lock and
+    /// returned with what the connection takes over; the caller `kill`s
+    /// it with no table lock held. Linux asks tcp_twsk_unique under the
+    /// bucket lock, reading the entry's fields without a lock of its
+    /// own; here they are read under `TimeWait.inner` before, the
+    /// bucket then looked at again. None: the tuple is taken
+    fn check_established(
+        &self,
+        t: &Tuple,
+        eh: &Arc<Eh>,
+        s: &TcpSock,
+        bound: bool,
+    ) -> Option<Reused> {
+        let mut reuse: Reused = None;
+        loop {
+            let mut g = self.ehead(t).lock();
+            let old = g.find(|x| self.is(x, t));
+            let tw = match old.as_ref().map(|e| &e.ent) {
+                Some(Ent::Sk(_)) => return None,
+                Some(Ent::Tw(w)) => Some(w),
+                None => None,
+            };
+            if let Some(w) = tw
+                && !reuse.as_ref().is_some_and(|(r, _)| Arc::ptr_eq(r, w))
+            {
+                let w = w.clone();
+                drop(g);
+                let r = w.unique(bound, super::timer::now_ms())?;
+                reuse = Some((w, r));
+                continue;
+            }
+            eh.key.set(t);
+            g.add_head_rcu(eh.clone());
             tcp_inuse(s, true);
+            let Some(old) = old else {
+                // The entry ended meanwhile: nothing is taken over
+                return Some(None);
+            };
+            if let Some(u) = g.del_rcu(&old) {
+                u.defer();
+                s.sk.net.mib.inuse_add(INUSE_TW, false);
+                s.sk.net.mib.net.inc(LINUX_MIB_TIMEWAITRECYCLED);
+            }
+            return Some(reuse);
         }
-        true
     }
 
     /// Hash `s` under `t` for connect(): with `t.lport` 0 pick an
@@ -528,21 +565,29 @@ impl TcpTables {
     /// connect() uses it and the four-tuple is free; Linux
     /// __inet_hash_connect, the bhash bucket lock held across the
     /// ehash insert). EADDRNOTAVAIL if the tuple of a bound port is
-    /// taken or no port is left.
+    /// taken or no port is left. With the tuple comes what a reused
+    /// TIME_WAIT entry left.
     pub fn connect(
         &self,
         s: &Arc<TcpSock>,
         eh: &Arc<Eh>,
         mut t: Tuple,
         range: (u16, u16),
-    ) -> Result<Tuple, KernelError> {
+    ) -> Result<(Tuple, Option<Reuse>), KernelError> {
+        // Linux inet_twsk_deschedule_put, with the table locks dropped
+        let end = |r: Reused| {
+            r.map(|(tw, u)| {
+                tw.kill();
+                u
+            })
+        };
         if t.lport != 0 {
-            return if self.hash_unique(&t, eh, s, true) {
-                Ok(t)
-            } else {
-                Err(KernelError::AddressNotAvailable)
-            };
+            let r = self
+                .check_established(&t, eh, s, true)
+                .ok_or(KernelError::AddressNotAvailable)?;
+            return Ok((t, end(r)));
         }
+        let mut reuse = None;
         let flow = Flow {
             proto: IPPROTO_TCP,
             saddr: t.laddr,
@@ -555,25 +600,37 @@ impl TcpTables {
             let usable = self
                 .with_bucket(&mut c, p, false, |b| b.owners.lock().connect_only())
                 .unwrap_or(true);
-            if !usable || !self.hash_unique(&tp, eh, s, true) {
+            if !usable {
                 return false;
             }
-            if !self.own(&mut c, s, p, false) {
-                drop(c);
+            let Some(r) = self.check_established(&tp, eh, s, false) else {
+                return false;
+            };
+            let owned = self.own(&mut c, s, p, false);
+            drop(c);
+            let r = end(r);
+            if !owned {
                 self.unhash(eh, s);
                 return false;
             }
+            reuse = r;
             true
         };
         t.lport = port::ephemeral(range, flow, Parity::Connect, claim)
             .ok_or(KernelError::AddressNotAvailable)?;
-        Ok(t)
+        Ok((t, reuse))
     }
 
-    /// Insert a connection (a listener's child) through its entry `eh`;
-    /// false if `t` is taken
-    pub fn hash(&self, t: Tuple, eh: &Arc<Eh>, s: &TcpSock) -> bool {
-        self.hash_unique(&t, eh, s, false)
+    /// Insert a listener's child through its entry `eh`; false if `t` is
+    /// taken (Linux inet_ehash_insert; it counts once established)
+    pub fn hash(&self, t: Tuple, eh: &Arc<Eh>) -> bool {
+        let mut g = self.ehead(&t).lock();
+        if g.find(|x| self.is(x, &t)).is_some() {
+            return false;
+        }
+        eh.key.set(&t);
+        g.add_head_rcu(eh.clone());
+        true
     }
 
     /// Remove `s`'s entry `eh` (Linux inet_unhash): the chain's

@@ -33,6 +33,7 @@ pub fn run_tests() {
     test_rst_unread_last_ack();
     test_linger0();
     test_time_wait_bind();
+    test_time_wait_reuse();
     test_ephemeral_owners();
     test_eth0_refused();
     test_connect_timeout();
@@ -566,5 +567,69 @@ fn test_recv_after_fin() {
     );
     close(c);
     close(l);
+    t.done();
+}
+
+const TW_REUSE: &[u8] = b"/proc/sys/net/ipv4/tcp_tw_reuse\0";
+
+/// Connect `c` to `p`, accepted on `l`, then close it first: its tuple
+/// is left in TIME_WAIT
+fn to_time_wait(t: &mut T, c: i32, l: i32, p: u16) {
+    t.eq(b"connect", connect(c, LO, p), 0);
+    let s = accept(l);
+    close(c);
+    poll1(s, POLLIN, 2000);
+    close(s);
+    msleep(50);
+}
+
+/// A connect() may take over its own tuple in TIME_WAIT (Linux
+/// tcp_twsk_unique): at once from a port it is bound to, and as an
+/// ephemeral port again after a second over loopback (tcp_tw_reuse 2),
+/// never with tcp_tw_reuse 0
+fn test_time_wait_reuse() {
+    let mut t = T::new(b"TCP_TIME_WAIT_REUSE");
+    let (l, p) = listener(4);
+    // A connect that failed must not leave accept() waiting
+    set_timeo(l, 5_000);
+    let base = free_pair();
+    let bound = |port: u16| {
+        let c = tcp();
+        setint(c, SOL_SOCKET, SO_REUSEADDR, 1);
+        (c, bind(c, LO, port))
+    };
+    let (c, r) = bound(base + 1);
+    t.eq(b"bind", r, 0);
+    to_time_wait(&mut t, c, l, p);
+    let (c, r) = bound(base + 1);
+    t.eq(b"bind again", r, 0);
+    to_time_wait(&mut t, c, l, p);
+
+    // One ephemeral port: the other of the pair is taken
+    let mut old = [0u8; 32];
+    let n = read_file(PORTS, &mut old);
+    let base = free_pair();
+    let (b, r) = bound(base);
+    t.eq(b"bind the first", r, 0);
+    let range = port_range(base);
+    t.ok(b"set range", write_file(PORTS, &range.0[..range.1]) > 0, 0);
+    to_time_wait(&mut t, tcp(), l, p);
+    msleep(2100);
+    t.eq(b"reuse off", write_file(TW_REUSE, b"0\n"), 2);
+    let c = tcp();
+    t.eq(b"not reused", connect(c, LO, p), EADDRNOTAVAIL);
+    t.eq(b"reuse over lo", write_file(TW_REUSE, b"2\n"), 2);
+    t.eq(b"reused", connect(c, LO, p), 0);
+    t.eq(b"its port", port(c) as i64, base as i64 + 1);
+    let s = accept(l);
+    let mut d = [0u8; 4];
+    send(c, b"ab", 0);
+    t.eq(b"data", recv(s, &mut d, 0), 2);
+    if n > 0 {
+        write_file(PORTS, &old[..n as usize]);
+    }
+    for f in [b, c, s, l] {
+        close(f);
+    }
     t.done();
 }

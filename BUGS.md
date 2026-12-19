@@ -310,7 +310,6 @@ Sockets and poll:
   ignores them.
 
 TCP (`net/tcp/`):
-- connect() never reuses a TIME_WAIT tuple (Linux tcp_twsk_unique).
 - Tuning older than current Linux: receive buffer growth, the collapse
   credit, HyStart's ACK delay allowance; a lingering close counts as an
   orphan; a retransmit that finds no memory backs off.

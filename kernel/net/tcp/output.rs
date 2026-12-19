@@ -135,13 +135,8 @@ impl TcpCb {
     pub(super) fn syn_seg(&mut self, out: &mut Out) -> bool {
         let synack = self.state != TcpState::SynSent;
         self.syn_mstamp = self.tcp_mstamp;
-        let ts = if !self.ts_ok {
-            None
-        } else if synack {
-            Some((self.tsval(), self.ts_recent))
-        } else {
-            Some((self.tsval(), 0))
-        };
+        // TS.Recent of a SYN: 0 but for a reused TIME_WAIT entry's
+        let ts = self.ts_ok.then(|| (self.tsval(), self.ts_recent));
         let h = Seg {
             seq: self.iss,
             ack: if synack { self.rcv_nxt } else { 0 },
@@ -189,7 +184,7 @@ impl TcpCb {
             wnd: self.syn_window(),
             mss: Some(self.adv_mss.min(u32::from(u16::MAX)) as u16),
             ws: self.wscale_ok.then_some(self.rcv_wscale),
-            ts: self.ts_ok.then(|| (self.tsval(), 0)),
+            ts: self.ts_ok.then(|| (self.tsval(), self.ts_recent)),
             sack_perm: self.sack_ok != 0,
             foc: self.syn_option(false),
             ..Default::default()

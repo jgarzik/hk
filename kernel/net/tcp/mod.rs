@@ -1372,7 +1372,7 @@ impl TcpSock {
         // A backup key's cookie: the SYN-ACK carries the primary's
         g.cb.synack_foc = foc;
         g.cb.fastopen_open(s, skb, o, now, &mut out);
-        if !net.tcp.hash(t, &eh, &c) {
+        if !net.tcp.hash(t, &eh) {
             return fail();
         }
         g.tuple = Some(t);
@@ -1561,7 +1561,7 @@ impl TcpSock {
         self.init_child_cb(&mut g.cb, opts, caps);
         g.cb.ext_hdr_len = ack_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
         g.cb.cookie_open(&syn, o, now);
-        if !self.sk.net.tcp.hash(t, &eh, &c) {
+        if !self.sk.net.tcp.hash(t, &eh) {
             return;
         }
         g.tuple = Some(t);
@@ -1623,7 +1623,7 @@ impl TcpSock {
         g.cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
         g.cb.synack_foc = foc;
         g.cb.passive(s, o, now, &mut out);
-        if !self.sk.net.tcp.hash(t, &eh, &c) {
+        if !self.sk.net.tcp.hash(t, &eh) {
             self.listen_drop();
             return;
         }
@@ -1778,7 +1778,7 @@ impl TcpSock {
             // tables or mutating `self.inet.addr` so OOM leaves socket state untouched.
             let eh = table::Eh::new(&self.sk.net, Ent::Sk(me.clone()), Gfp::KERNEL)?;
             let cb_slot = crate::util::kalloc::try_box_uninit::<TcpCb>()?;
-            let t = self.sk.net.tcp.connect(&me, &eh, want, range)?;
+            let (t, reuse) = self.sk.net.tcp.connect(&me, &eh, want, range)?;
             g.tuple = Some(t);
             g.eh = Some(eh);
             if a.sport == 0 {
@@ -1814,6 +1814,9 @@ impl TcpSock {
                 mss: rt.mtu.saturating_sub(cb::HDRS),
             };
             g.cb.connect_init(o, now_ms());
+            if let Some(r) = reuse {
+                g.cb.tw_reuse(&r);
+            }
             Ok(())
         }
     }

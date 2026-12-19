@@ -1064,6 +1064,48 @@ fn tw_seg(seq: u32, fl: u8, ts: Option<(u32, u32)>) -> super::cb::Seg {
     .hdr()
 }
 
+/// Linux tcp_twsk_unique: a connect from a port of its own takes the
+/// tuple at once, one picking a port only an entry older than the delay
+/// and in true TIME_WAIT; the connection goes on past the old one's
+/// sequence numbers and echoes its TS.Recent
+#[test]
+fn time_wait_reuse() {
+    let (p, tw, _) = tw_pair();
+    let now = p.now;
+    let r = tw.reuse(None, now).expect("bound port");
+    assert_eq!(r.seq, p.a.snd_max.wrapping_add(65537));
+    assert_eq!(r.ts_recent, tw.ts_recent);
+    assert_eq!(tw.reuse(Some(1000), now + 1000), None);
+    assert_eq!(tw.reuse(Some(1000), now + 1001), Some(r));
+    let mut c = TcpCb::new(cfg(), Default::default());
+    c.connect_init(open(7, 1460), now + 1001);
+    c.tw_reuse(&r);
+    let mut out = Out::default();
+    c.connect_send(None, now + 1001, &mut out);
+    let w = wire(&out);
+    assert_eq!(w[0].seq, r.seq);
+    assert_eq!(w[0].ts.map(|t| t.1), Some(r.ts_recent));
+    // Without a timestamp there is nothing to tell old segments by
+    let off = Cfg { ts: 0, ..cfg() };
+    let mut p = Pair::with_cfgs(1460, 64 * 1024, off, off);
+    let (tw, _) = tw_close(&mut p);
+    assert_eq!(tw.reuse(None, p.now + 5000), None);
+}
+
+/// An orphan's FIN_WAIT_2 is only reused by a bound port
+#[test]
+fn fin_wait2_entry_reuse() {
+    let mut p = Pair::new(1460);
+    let mut out = Out::default();
+    p.a.close(false, p.now, &mut out);
+    p.take(true, out);
+    p.run();
+    assert_eq!(p.a.state, TcpState::FinWait2);
+    let tw = TwCb::from_cb(&p.a);
+    assert!(tw.reuse(None, p.now).is_some());
+    assert_eq!(tw.reuse(Some(1000), p.now + 5000), None);
+}
+
 /// A retransmitted FIN is ACKed at once and restarts 2MSL (Linux
 /// tcp_timewait_state_process: out of window, reschedule and ACK)
 #[test]

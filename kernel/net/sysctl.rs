@@ -13,7 +13,9 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use alloc::sync::{Arc, Weak};
 
@@ -40,6 +42,11 @@ pub struct NetSysctl {
     pub icmp_ratemask: AtomicI32,
     pub icmp_msgs_per_sec: AtomicI32,
     pub icmp_msgs_burst: AtomicI32,
+    /// connect() may pick a TIME_WAIT entry's tuple again: 0 never, 1
+    /// always, 2 over loopback
+    pub tcp_tw_reuse: AtomicU8,
+    /// How old (ms) the entry must be for that
+    pub tcp_tw_reuse_delay: AtomicU32,
     pub tcp_syn_retries: AtomicU8,
     /// SYN timeouts without backoff, on top of tcp_syn_retries
     pub tcp_syn_linear_timeouts: AtomicU8,
@@ -128,6 +135,8 @@ impl Default for NetSysctl {
             icmp_ratemask: AtomicI32::new(0x1818),
             icmp_msgs_per_sec: AtomicI32::new(1000),
             icmp_msgs_burst: AtomicI32::new(50),
+            tcp_tw_reuse: AtomicU8::new(2),
+            tcp_tw_reuse_delay: AtomicU32::new(1000),
             tcp_syn_retries: AtomicU8::new(6),
             tcp_syn_linear_timeouts: AtomicU8::new(4),
             tcp_synack_retries: AtomicU8::new(5),
@@ -879,6 +888,37 @@ pub static CTLS: &[NetCtl] = &[
         store: |n, v| {
             range(v[0], 0, 31)?;
             n.sysctl.tcp_app_win.store(v[0] as u8, Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_tw_reuse",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_tw_reuse),
+        store: |n, v| {
+            range(v[0], 0, 2)?;
+            n.sysctl.tcp_tw_reuse.store(v[0] as u8, Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_tw_reuse_delay",
+        mode: 0o644,
+        global: false,
+        show: |n| {
+            vec![i64::from(
+                n.sysctl.tcp_tw_reuse_delay.load(Ordering::Relaxed),
+            )]
+        },
+        store: |n, v| {
+            // Linux tcp_tw_reuse_delay_max: TCP_PAWS_MSL
+            range(v[0], 1, 60_000)?;
+            n.sysctl
+                .tcp_tw_reuse_delay
+                .store(v[0] as u32, Ordering::Relaxed);
             Ok(())
         },
         text: None,
