@@ -37,6 +37,14 @@ infallible, so each one is investigated, not written off.
   never OutTimestampReps. hk's icmp_reply matches it (the
   `IpParams::icmp_type` override); `net/icmp_ts` tests the Linux count.
 
+- **busybox 1.36 udhcpc refuses some good DHCP offers**
+  (`user/boot_tester/exec/busybox.rs`): a UDP checksum that computes to
+  0 is sent as 0xffff (RFC 768), and udhcpc's packet socket path takes
+  that for a bad one. Its transaction ID is random and kept over the
+  retries, so one run in about 65536 gets no lease from slirp.
+  BUSYBOX_UDHCPC runs it again when that is all it was offered; drop
+  that when the image's busybox has a fix.
+
 ## unsafe not yet wrapped or documented (doc/UNSAFE.md)
 
 Files marked `#![expect(clippy::undocumented_unsafe_blocks)]
@@ -204,20 +212,6 @@ A device MTU change leaves path MTU exceptions (`route::NhExceptions`)
 as they are (Linux NETDEV_CHANGEMTU fib_sync_mtu lowers them with it and
 raises those equal to the old MTU).
 
-## DHCP got no lease once in the arm64 boot test
-
-**Location**: unknown (`BUSYBOX_UDHCPC`; `BUSYBOX_RESOLV_CONF` fails with it)
-
-udhcpc sent 3 DISCOVERs, 3 s apart, and saw no OFFER; DNS, HTTP and ping
-through eth0 passed right after. Seen in one `make gate` (arm64 under
-TCG, host CPUs overcommitted). Not a stuck virtio-net receive queue or
-NAPI (it would not recover), and reading the packet socket, device and
-IPv4 code against Linux found no cause. Two ideas left: `softnet/0` did
-not run for 9 s, or something fixed for the life of one udhcpc (it
-keeps its transaction ID over the retries). Next time: a QEMU
-`filter-dump` capture (netdev `n0`) tells whether the DISCOVERs left and
-the OFFERs came.
-
 ## netns_cleanup selftest fails on many CPUs
 
 **Location**: `selftest.rs` (`netns_cleanup`)
@@ -314,6 +308,61 @@ Sockets and poll:
   at each wait. recvmsg writes msg_namelen 0 when msg_name is NULL.
 - Unproven: UDP takes SO_MARK and SO_PRIORITY control messages and
   ignores them.
+
+Netlink (`net/netlink/`):
+- **A netlink socket can stay congested for ever and hear nothing**
+  (`mod.rs NlSock::recv`): `congested` set by an overrun after the
+  reader emptied the queue is never cleared, so every later message is
+  refused without an error. Linux netlink_recvmsg runs netlink_rcv_wake
+  on every exit. Setting NETLINK_NO_ENOBUFS must clear it too.
+- **Link messages can arrive out of order, so a listener keeps a stale
+  carrier state** (networkd then starts no DHCP): RTM_GETLINK and the
+  carrier's `notify_link` fill and queue without RTNL (Linux
+  linkwatch_event and, since 6bdcf4b4e99d, rtnl_getlink hold it).
+- Dump parts are 8 KiB whatever the reader's buffer: one of 4 KiB gets
+  MSG_TRUNC and loses entries (Linux netlink_dump starts below a page
+  and grows to the largest recvmsg seen). `DiagDump` leaves no room for
+  NLMSG_DONE, so its last part can pass 8 KiB.
+- Dumps resume by position: one deleted entry makes another vanish or
+  repeat, and NLM_F_DUMP_INTR is never set (Linux resumes by ifindex,
+  address index, trie key, bucket).
+- NETLINK_ADD_MEMBERSHIP binds the socket, so a later bind is EINVAL.
+- A connected netlink socket takes unicasts from any port (Linux:
+  ECONNREFUSED).
+- sock_diag: inet dumps ignore sport and dport, want both NLM_F_DUMP
+  bits, and netlink sockets always show 0 drops.
+- Strict dumps: the route filter ignores protocol, type and RTA_OIF, a
+  missing table is empty and not ENOENT, and IFLA_TARGET_NETNSID is
+  ignored for links.
+- RTM_NEWLINK that fails to configure leaves the new dummy or veth
+  registered; a new link is announced before and after its flags.
+- Low: a dump part is lost silently when its `Arc` cannot be allocated;
+  a generic netlink group no family owns can be joined; SCM_RIGHTS,
+  empty sends and MSG_OOB are accepted; NETLINK_LISTEN_ALL_NSID needs no
+  CAP_NET_BROADCAST; dump parts pass the socket filter by; a multicast
+  that also names a port reaches a subscribed target twice. Unproven:
+  control messages with NLM_F_ACK get no ACK.
+
+ethtool, proc and sysctl:
+- veth does not answer link settings (Linux: 10000, full, TP); dummy
+  answers GLINK, GMSGLVL and GSTATS (Linux: EOPNOTSUPP); the link of a
+  device that is down shows its carrier; a dump request naming a device
+  is EINVAL; STRSET without a device is an empty reply; FEATURES_GET's HW
+  bitset has no mask.
+- `net.unix.max_dgram_qlen` takes negative values, which lift the limit;
+  `/proc/net/route` prints the metric signed; tcp_rmem goes down to 1.
+- icmp_msgs_per_sec and _burst, tcp_rmem[2] and tcp_wmem[2] have other
+  defaults than current Linux; compare with the reference kernels.
+
+AF_UNIX (`net/unix/`):
+- **The collector can purge a live socket's queue on weakly ordered
+  CPUs** (`gc.rs peek_fpl` returns early when no collection is seen to
+  run; Linux dropped that test in 0edbc945eb9e).
+- Explicit SCM_CREDENTIALS go with the first skb of a long stream write
+  only (Linux unix_scm_to_skb: every skb).
+- bind ignores the socket inode's mode (fchmod before bind);
+  SO_SNDTIMEO is one budget for a whole stream write (Linux: for each
+  buffer).
 
 ## Memory management gaps
 
