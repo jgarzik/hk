@@ -855,7 +855,7 @@ impl Fib {
     /// Linux __inet_dev_addr_type on the local table: the type of
     /// `addr` as if only `dev` existed (any device for None)
     pub fn dev_addr_type(&self, dev: Option<&NetDevice>, addr: Ipv4Addr) -> RouteType {
-        if (addr.0 >> 24) == 0 || addr.is_broadcast() {
+        if addr.is_unspecified() || addr.is_broadcast() {
             return RouteType::Broadcast;
         }
         if addr.is_multicast() {
@@ -1299,11 +1299,6 @@ fn fib_magic(
     };
 }
 
-/// Linux ipv4_is_zeronet
-fn zeronet(a: Ipv4Addr) -> bool {
-    (a.0 >> 24) == 0
-}
-
 /// The first address of `dev` in subnet `prefix/prefixlen`, while `g`
 /// is held (Linux inet_ifa_byprefix: primaries come first)
 fn ifa_byprefix<'a>(
@@ -1342,7 +1337,7 @@ pub fn fib_add_ifaddr(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, ifa
     if !ifa.broadcast.is_unspecified() && !ifa.broadcast.is_broadcast() {
         magic(RouteType::Broadcast, ifa.broadcast, 32, 0);
     }
-    if !zeronet(prefix) && !ifa.is_secondary() && (prefix != addr || ifa.prefixlen < 32) {
+    if !prefix.is_unspecified() && !ifa.is_secondary() && (prefix != addr || ifa.prefixlen < 32) {
         if ifa.flags() & IFA_F_NOPREFIXROUTE == 0 {
             let t = if dev.is_loopback() {
                 RouteType::Local
@@ -1372,7 +1367,7 @@ pub fn fib_modify_prefix_metric(
     if !dev.is_up()
         || ifa.is_secondary()
         || ifa.flags() & IFA_F_NOPREFIXROUTE != 0
-        || zeronet(prefix)
+        || prefix.is_unspecified()
         || (prefix == ifa.local && ifa.prefixlen == 32)
     {
         return;
@@ -1492,7 +1487,7 @@ fn del_ifaddr_scan(dev: &NetDevice, ifa: &InIfaddr, iprim: Option<&InIfaddr>) ->
             let m1 = ifa1.mask();
             let brd1 = Ipv4Addr(ifa1.address.0 | !m1.0);
             let any1 = Ipv4Addr(ifa1.address.0 & m1.0);
-            if !zeronet(any1) {
+            if !any1.is_unspecified() {
                 if ifa.broadcast == brd1 || ifa.broadcast == any1 {
                     ok |= BRD_OK;
                 }
@@ -1531,7 +1526,7 @@ pub fn fib_del_ifaddr(
     let any = Ipv4Addr(ifa.address.0 & mask.0);
     let del = |rtype, dst, len| fib_magic(rtnl, net, false, rtype, dst, len, dev, scan.prim, 0);
     let mut subnet = false;
-    if !ifa.is_secondary() && !zeronet(any) && (any != ifa.local || ifa.prefixlen < 32) {
+    if !ifa.is_secondary() && !any.is_unspecified() && (any != ifa.local || ifa.prefixlen < 32) {
         if ifa.flags() & IFA_F_NOPREFIXROUTE == 0 {
             let t = if dev.is_loopback() {
                 RouteType::Local

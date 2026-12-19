@@ -376,7 +376,7 @@ fn icmp_reply(
     let (Some(src), Some(dst)) = (skb.saddr, skb.daddr) else {
         return;
     };
-    let bad = |a: Ipv4Addr| a.is_broadcast() || a.is_multicast() || (a.0 >> 24) == 0;
+    let bad = |a: Ipv4Addr| a.is_broadcast() || a.is_multicast() || a.is_unspecified();
     if bad(src) {
         return;
     }

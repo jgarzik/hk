@@ -12,6 +12,7 @@ use crate::net::snmp::{Mib, SNMP};
 pub fn run_tests() {
     in_netns(b"IP_BCAST_SELF", bcast_self);
     in_netns(b"IP_ZERO_BCAST", zero_bcast);
+    in_netns(b"IP_NET0", net0);
     in_netns(b"ICMP_REPLY_DF", reply_df);
     in_netns(b"ICMP_EE_INFO", ee_info);
     in_netns(b"ICMP_ERR_PROTO_RAW", err_proto_raw);
@@ -92,6 +93,37 @@ fn zero_bcast(name: &'static [u8]) -> bool {
     w.put([0xff; 6], PEER_MAC, ETH_P_IP, &p[..k]);
     t.eq(b"received", recv(rx, &mut b, 1000).0, 4);
     close(rx);
+    !t.failed()
+}
+
+/// Of 0.0.0.0/8 only 0.0.0.0 is special: the others are addresses like
+/// any (Linux ipv4_is_zeronet)
+fn net0(name: &'static [u8]) -> bool {
+    const HERE: [u8; 4] = [0, 66, 0, 1];
+    const THERE: [u8; 4] = [0, 66, 0, 2];
+    let mut t = T::new(name);
+    let Some(mut w) = Wire::new(&mut t) else {
+        return false;
+    };
+    let a = addr(&mut w.nl, true, w.host, HERE, 24, NLM_F_CREATE);
+    t.eq(b"address", i64::from(a), 0);
+    let fd = sk::udp();
+    t.eq(b"bind", bind(fd, HERE, 6602), 0);
+    let q = arp(1, 1, PEER_MAC, THERE, [0; 6], HERE);
+    w.put([0xff; 6], PEER_MAC, ETH_P_ARP, &q);
+    let (mut u, mut p, mut b) = ([0u8; 32], [0u8; 64], [0u8; 64]);
+    let n = w.next(ETH_P_ARP, 1000, &mut b, &|d| d[7] == 2);
+    t.eq(b"ARP reply", n as i64, 28);
+    let k = udp_dgram(68, 6602, b"net0", &mut u);
+    let k = Ip::new(IPPROTO_UDP, THERE, HERE).build(&u[..k], &mut p);
+    w.put_ip(&p[..k]);
+    let (n, from) = recv(fd, &mut b, 1000);
+    t.eq(b"received", n, 4);
+    t.ok(b"from", from == THERE, i64::from(from[0]));
+    t.eq(b"send", sk::send_to(fd, b"back", THERE, 68, 0), 4);
+    let n = w.next(ETH_P_IP, 1000, &mut b, &|d| d[16..20] == THERE);
+    t.eq(b"on the wire", n as i64, 32);
+    close(fd);
     !t.failed()
 }
 

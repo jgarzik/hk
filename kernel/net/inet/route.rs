@@ -84,7 +84,8 @@ pub fn confirm_neigh(rt: &Rtable, daddr: Ipv4Addr) {
 /// result's FIB_RES_DEV); None for a martian destination or a route of
 /// another type
 pub fn input_fwd(net: &NetNamespace, daddr: Ipv4Addr) -> Option<Arc<NetDevice>> {
-    if zeronet(daddr) || daddr.is_broadcast() || daddr.is_multicast() || daddr.is_loopback() {
+    if daddr.is_unspecified() || daddr.is_broadcast() || daddr.is_multicast() || daddr.is_loopback()
+    {
         return None;
     }
     let key = FlowKey {
@@ -103,10 +104,6 @@ pub fn input_fwd(net: &NetNamespace, daddr: Ipv4Addr) -> Option<Arc<NetDevice>> 
 /// lo's index (Linux LOOPBACK_IFINDEX): the input interface of an
 /// output lookup
 pub const LOOPBACK_IFINDEX: u32 = 1;
-
-fn zeronet(a: Ipv4Addr) -> bool {
-    (a.0 >> 24) == 0
-}
 
 /// What an output lookup knows of its sender besides the addresses
 /// (Linux flowi4_init_output's mark, uid, proto and ports): a socket's
@@ -304,7 +301,7 @@ pub fn input_key(
             nh_exceptions: None,
         });
     }
-    if zeronet(saddr) || zeronet(daddr) {
+    if saddr.is_unspecified() || daddr.is_unspecified() {
         return Err(KernelError::InvalidArgument);
     }
     let route_localnet = in_dev.in_dev().cnf.get(ci::ROUTE_LOCALNET) != 0;
@@ -434,7 +431,7 @@ fn make(
         RouteType::Broadcast
     } else if daddr.is_multicast() {
         RouteType::Multicast
-    } else if zeronet(daddr) {
+    } else if daddr.is_unspecified() {
         return Err(KernelError::InvalidArgument);
     } else {
         RouteType::Unicast
@@ -815,11 +812,11 @@ pub fn classify(
             IpInput::Drop("martian source")
         };
     }
-    if zeronet(saddr) {
-        return IpInput::Drop("martian source (0.0.0.0/8)");
+    if saddr.is_unspecified() {
+        return IpInput::Drop("no source");
     }
-    if zeronet(daddr) {
-        return IpInput::Drop("martian destination (0.0.0.0/8)");
+    if daddr.is_unspecified() {
+        return IpInput::Drop("no destination");
     }
     // Source validation (Linux fib_validate_source with rp_filter off,
     // its default, and no custom local routes or rules): one of our own
@@ -846,7 +843,7 @@ mod tests {
     fn types(a: Ipv4Addr) -> RouteType {
         if a == ip(10, 0, 2, 15) || a.is_loopback() {
             RouteType::Local
-        } else if a == ip(10, 0, 2, 255) || (a.0 >> 24) == 0 || a.is_broadcast() {
+        } else if a == ip(10, 0, 2, 255) || a.is_unspecified() || a.is_broadcast() {
             RouteType::Broadcast
         } else {
             RouteType::Unicast
@@ -904,6 +901,9 @@ mod tests {
         assert!(d(ip(0, 0, 0, 0), ip(10, 0, 2, 15)));
         assert!(d(ip(10, 0, 2, 3), ip(0, 0, 0, 0)));
         assert!(d(ip(10, 0, 2, 3), ip(224, 0, 0, 1)));
+        // The rest of 0.0.0.0/8 is unicast (Linux ipv4_is_zeronet)
+        assert_eq!(eth(ip(0, 1, 2, 3), ip(10, 0, 2, 15)), IpInput::Local);
+        assert_eq!(eth(ip(10, 0, 2, 3), ip(0, 1, 2, 3)), IpInput::HostUnreach);
         // Spoofed own address
         assert!(d(ip(10, 0, 2, 15), ip(10, 0, 2, 15)));
         assert!(d(ip(10, 0, 2, 15), ip(255, 255, 255, 255)));

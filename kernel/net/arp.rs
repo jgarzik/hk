@@ -149,7 +149,7 @@ pub fn classify(
             ArpAction::Drop("zero sender")
         };
     }
-    if sip.is_multicast() || sip.is_broadcast() || sip.is_loopback() || (sip.0 >> 24) == 0 {
+    if sip.is_multicast() || sip.is_broadcast() || sip.is_loopback() {
         return ArpAction::Drop("martian sender");
     }
     match addr_type(sip) {
@@ -646,7 +646,6 @@ mod tests {
             ip(255, 255, 255, 255),
             ip(224, 0, 0, 1),
             ip(127, 0, 0, 1),
-            ip(0, 1, 2, 3),
             ip(10, 0, 2, 255),
         ] {
             assert!(
