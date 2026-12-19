@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, offset_of};
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaBox, DmaRing, IoRemap, wmb};
@@ -74,6 +74,9 @@ mod status {
 
 mod rctl {
     pub const EN: u32 = 1 << 1;
+    /// Unicast and multicast promiscuous
+    pub const UPE: u32 = 1 << 3;
+    pub const MPE: u32 = 1 << 4;
     pub const BAM: u32 = 1 << 15;
     pub const BSIZE_2048: u32 = 0;
     pub const SECRC: u32 = 1 << 26;
@@ -203,6 +206,8 @@ struct E1000 {
     napi: AtomicPtr<NapiHandle>,
     netdev: SpinLock<Option<NetDevWeak>>,
     pending_icr: AtomicU32,
+    /// Promiscuous mode wanted; written under RTNL
+    promisc: AtomicBool,
     irqs: AtomicU64,
     irqs_not_ours: AtomicU64,
 }
@@ -278,10 +283,27 @@ impl E1000 {
         self.write_reg(reg::RDH, 0);
         self.write_reg(reg::RDT, (RX_RING_SIZE - 1) as u32);
         self.write_reg(reg::RDTR, 0);
-        self.write_reg(
-            reg::RCTL,
-            rctl::EN | rctl::BAM | rctl::BSIZE_2048 | rctl::SECRC,
-        );
+        self.write_reg(reg::RCTL, self.rctl());
+    }
+
+    /// Receive control with the receiver on, as the mode asks (Linux
+    /// e1000_setup_rctl, e1000_set_rx_mode)
+    fn rctl(&self) -> u32 {
+        let mode = if self.promisc.load(Ordering::Relaxed) {
+            rctl::UPE | rctl::MPE
+        } else {
+            0
+        };
+        rctl::EN | rctl::BAM | rctl::BSIZE_2048 | rctl::SECRC | mode
+    }
+
+    /// Enter or leave promiscuous mode (RTNL held): now if the receiver
+    /// is on, else when it is turned on
+    fn set_promisc(&self, on: bool) {
+        self.promisc.store(on, Ordering::Relaxed);
+        if self.read_reg(reg::RCTL) & rctl::EN != 0 {
+            self.write_reg(reg::RCTL, self.rctl());
+        }
     }
 
     fn init_tx(&self) {
@@ -571,6 +593,13 @@ unsafe extern "C" fn e1000_stop(ctx: *mut c_void, _dev: *const HkNetDev) -> i32 
 }
 
 /// # Safety
+/// Kernel calls with `ctx` from `Arc::into_raw(E1000)`.
+unsafe extern "C" fn e1000_set_promisc(ctx: *mut c_void, enable: bool) {
+    // SAFETY: `ctx` points to live `E1000`.
+    unsafe { &*ctx.cast::<E1000>() }.set_promisc(enable);
+}
+
+/// # Safety
 /// Kernel calls with `ctx` from `Arc::into_raw(E1000)` and writable `out`.
 unsafe extern "C" fn e1000_ethtool(ctx: *mut c_void, out: *mut HkEthtoolInfo) {
     // SAFETY: `ctx` points to live `E1000`.
@@ -730,6 +759,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         napi: AtomicPtr::new(core::ptr::null_mut()),
         netdev: SpinLock::try_new(None, 7)?,
         pending_icr: AtomicU32::new(0),
+        promisc: AtomicBool::new(false),
         irqs: AtomicU64::new(0),
         irqs_not_ours: AtomicU64::new(0),
     };
@@ -796,7 +826,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         xmit: e1000_xmit,
         open: Some(e1000_open),
         stop: Some(e1000_stop),
-        set_promisc: None,
+        set_promisc: Some(e1000_set_promisc),
         ethtool_info: Some(e1000_ethtool),
         post_alloc: Some(e1000_post_alloc),
         drop_ctx: Some(e1000_drop_ops_ctx),

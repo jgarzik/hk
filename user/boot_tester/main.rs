@@ -430,6 +430,7 @@ pub fn run_all_tests() {
     net::rtnl_link::run_tests();
     net::rtnl_link_set::run_tests();
     net::vdev::run_tests();
+    net::link::run_tests();
     net::ifaddr_life::run_tests();
     net::route_iif::run_tests();
     net::multipath::run_tests();

@@ -82,7 +82,8 @@ const ATTRS: [NAttr; 17] = [
     (b"type", |n| Ok(format!("{}\n", n.link().dev_type))),
     (b"ifindex", |n| Ok(format!("{}\n", n.ifindex()))),
     (b"iflink", |n| Ok(format!("{}\n", n.iflink()))),
-    (b"flags", |n| Ok(format!("{:#x}\n", n.get_flags()))),
+    // The device's own flags (Linux dev->flags), unlike netlink's
+    (b"flags", |n| Ok(format!("{:#x}\n", n.admin_flags()))),
     (b"mtu", |n| Ok(format!("{}\n", n.mtu()))),
     (b"tx_queue_len", |n| Ok(format!("{}\n", n.txqlen()))),
     (b"netdev_group", |n| Ok(format!("{}\n", n.group()))),

@@ -226,20 +226,19 @@ Compared side by side with Linux; none is reproduced yet. Each needs its
 test first. Worst first within a group.
 
 Devices and interrupts:
-- `ip link set DEV promisc on` stores the flag and never tells the
-  driver (`rtnl.rs dev_change_flags`; Linux __dev_set_promiscuity);
-  IFLA_PROMISCUITY shows the flag, not the count.
 - veth does not drop frames longer than the peer's MTU, nor clear
   skb->mark between namespaces (`vdev.rs`; Linux __dev_forward_skb).
 - e1000_stop leaves the receiver and transmitter on: frames that came
   while down are delivered after the next up (Linux e1000_down).
-- NETDEV_UP/DOWN effects are announced before the link's own
-  RTM_NEWLINK, and a carrier change of a down device is announced (Linux
-  __dev_notify_flags, linkwatch_do_dev).
+- A carrier change of a down device is announced (Linux
+  linkwatch_do_dev).
 - ITS command errors are ignored: `alloc_msi` returns a vector that may
   never fire (`arch/aarch64/gic_its.rs`).
 - Unproven: operstate is computed and stored without a lock against
   carrier changes.
+- virtio_net negotiates no control queue (VIRTIO_NET_F_CTRL_RX): the
+  device passes every frame on the wire, whoever it is for, and the stack
+  drops them (Linux virtnet_set_rx_mode).
 - virtio_net uses INTx only (Linux vp_find_vqs tries MSI-X first), and
   MSIs of removed devices print "Unhandled LPI" in every arm64 boot.
 

@@ -30,7 +30,7 @@ use crate::sync::{Mutex, MutexGuard};
 use crate::net::NetNamespace;
 use crate::net::device::{NetDevice, TodoList, flags};
 use crate::net::inet::ifaddr;
-use crate::net::netlink::{NlInfo, rtnetlink};
+use crate::net::netlink::rtnetlink;
 use crate::util::error::KernelError;
 use crate::util::list::ArcList;
 
@@ -70,40 +70,79 @@ impl Drop for RtnlGuard {
     }
 }
 
-/// Change a device's flags (Linux dev_change_flags): IFF_UP opens or
-/// closes it, the changeable flags are stored, everything else is
-/// ignored. Announces RTM_NEWLINK when something changed.
+/// Change a device's flags (Linux netif_change_flags) and announce it:
+/// first RTM_NEWLINK, then what follows from the change
 pub fn dev_change_flags(
     rtnl: &RtnlGuard,
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
     new: u32,
-    nl: NlInfo,
 ) -> Result<(), KernelError> {
-    let old = dev.admin_flags();
-    dev.set_flags(new);
-    let want_up = new & flags::IFF_UP != 0;
-    if want_up && !dev.is_up() {
-        dev.open()?;
-        ifaddr::inetdev_up(rtnl, net, dev);
-        crate::net::packet::netdev_up(net, dev);
-    } else if !want_up && dev.is_up() {
-        close(rtnl, net, dev);
+    let (old, old_g) = (dev.admin_flags(), dev.gflags());
+    change_flags(rtnl, dev, new)?;
+    let changes = (old ^ dev.admin_flags()) | (old_g ^ dev.gflags());
+    if changes != 0 {
+        rtnetlink::notify_link(net, dev, changes);
     }
-    if dev.admin_flags() != old {
-        rtnetlink::notify_link(net, dev, nl);
-    }
+    flags_changed(rtnl, net, dev, old);
     Ok(())
 }
 
-/// Linux __dev_close + NETDEV_DOWN: the driver stops, the device's
-/// routes and ARP entries go, packet sockets on it get ENETDOWN
-fn close(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
-    let peer = dev.peer_dev();
-    dev.close();
+/// Store the flags userspace may change, open or close the device for
+/// IFF_UP, count the administrator's IFF_PROMISC and IFF_ALLMULTI (Linux
+/// __dev_change_flags); everything else is ignored. Nothing is announced.
+pub(crate) fn change_flags(rtnl: &RtnlGuard, dev: &NetDevice, new: u32) -> Result<(), KernelError> {
+    dev.set_flags(new);
+    let r = match (dev.is_up(), new & flags::IFF_UP != 0) {
+        (false, true) => dev.open(),
+        (true, false) => {
+            dev.close();
+            Ok(())
+        }
+        _ => Ok(()),
+    };
+    dev.set_gflags(rtnl, new);
+    r
+}
+
+/// The effects of a change from flags `old`, after its RTM_NEWLINK (Linux
+/// __dev_notify_flags: NETDEV_UP, NETDEV_DOWN or NETDEV_CHANGE)
+pub(crate) fn flags_changed(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, old: u32) {
+    let changes = old ^ dev.admin_flags();
+    if changes & flags::IFF_UP != 0 {
+        if dev.is_up() {
+            netdev_up(rtnl, net, dev);
+        } else {
+            netdev_down(rtnl, net, dev);
+        }
+    }
+    if dev.is_up() && changes & flags::IFF_NOARP != 0 {
+        // Linux arp_netdev_event's NETDEV_CHANGE: neigh_changeaddr
+        crate::net::arp::arp_tbl().changeaddr(dev);
+    }
+}
+
+/// Add or remove a promiscuity user and announce it (Linux
+/// netif_set_promiscuity)
+pub fn dev_set_promiscuity(rtnl: &RtnlGuard, dev: &NetDevice, inc: i32) {
+    dev.set_promiscuity(rtnl, inc);
+    if let Some(net) = dev.net() {
+        rtnetlink::notify_link(&net, dev, flags::IFF_PROMISC);
+    }
+}
+
+/// NETDEV_UP: the addresses' routes, then the packet sockets
+fn netdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    ifaddr::inetdev_up(rtnl, net, dev);
+    crate::net::packet::netdev_up(net, dev);
+}
+
+/// NETDEV_DOWN: the device's routes and ARP entries go, packet sockets on
+/// it get ENETDOWN
+fn netdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let _ = dev.take_carrier_down_pending();
     ifaddr::inetdev_down(rtnl, net, dev);
-    if let Some(peer) = peer
+    if let Some(peer) = dev.peer_dev()
         && !peer.carrier_ok()
         && let Some(pnet) = peer.net()
     {
@@ -116,8 +155,9 @@ fn close(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 /// Close an open device and announce it (Linux dev_close)
 pub fn dev_close(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     if dev.is_up() {
-        close(rtnl, net, dev);
-        rtnetlink::notify_link(net, dev, NlInfo::default());
+        dev.close();
+        rtnetlink::notify_link(net, dev, flags::IFF_UP | flags::IFF_RUNNING);
+        netdev_down(rtnl, net, dev);
     }
 }
 
@@ -317,7 +357,6 @@ pub fn dev_set_mtu(
     net: &NetNamespace,
     dev: &NetDevice,
     mtu: i32,
-    nl: NlInfo,
 ) -> Result<(), KernelError> {
     let mtu = u32::try_from(mtu).map_err(|_| KernelError::InvalidArgument)?;
     let (min, max) = dev.mtu_range();
@@ -326,7 +365,7 @@ pub fn dev_set_mtu(
     }
     if mtu != dev.mtu() {
         dev.store_mtu(mtu);
-        rtnetlink::notify_link(net, dev, nl);
+        rtnetlink::notify_link(net, dev, 0);
     }
     Ok(())
 }
@@ -342,7 +381,6 @@ pub fn dev_change_name(
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
     new_name: &str,
-    nl: NlInfo,
 ) -> Result<(), KernelError> {
     use crate::net::vdev::dev_valid_name;
 
@@ -379,7 +417,7 @@ pub fn dev_change_name(
     ifaddr::inetdev_changename(rtnl, net, dev);
     net.fib.rules.detach(dev);
     net.fib.rules.attach(dev);
-    rtnetlink::notify_link(net, dev, nl);
+    rtnetlink::notify_link(net, dev, 0);
     Ok(())
 }
 
@@ -450,7 +488,7 @@ pub fn dev_change_net_namespace(
     target.fib.rules.attach(dev);
     // Retag sysfs entries and emit "add" uevent in the target namespace.
     let _ = crate::net::sysfs::netdev_rename_kobject(dev, &new_name, target.id);
-    rtnetlink::notify_link(target, dev, NlInfo::default());
+    rtnetlink::notify_link(target, dev, !0);
     Ok(())
 }
 
@@ -513,5 +551,51 @@ mod tests {
         let mut list = ArcList::<TodoList>::new();
         list.push_back(dev("c"));
         assert!(take_free(&mut list).is_some());
+    }
+
+    /// Counts what the driver is told
+    #[derive(Default)]
+    struct PromiscOps(core::sync::atomic::AtomicU32);
+
+    impl NetDeviceOps for PromiscOps {
+        fn xmit(
+            &self,
+            _skb: alloc::boxed::Box<crate::net::skb::SkBuff>,
+        ) -> Result<(), KernelError> {
+            Ok(())
+        }
+
+        fn mac_address(&self) -> [u8; 6] {
+            [0; 6]
+        }
+
+        fn set_promisc(&self, enable: bool) {
+            let add = if enable { 1 } else { 0x100 };
+            self.0.fetch_add(add, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The driver hears of the administrator's IFF_PROMISC as of a packet
+    /// socket's, once for the first user and once for the last
+    #[test]
+    fn promisc_flag_reaches_the_driver() {
+        let ops = arc_nofail(PromiscOps::default());
+        let told = || ops.0.load(core::sync::atomic::Ordering::Relaxed);
+        let d = arc_nofail(NetDevice::new(
+            String::from("p"),
+            [0; 6],
+            LinkInfo::ETHER,
+            Arc::clone(&ops) as Arc<dyn NetDeviceOps>,
+        ));
+        let r = lock();
+        change_flags(&r, &d, flags::IFF_PROMISC).unwrap();
+        assert_eq!((told(), d.promiscuity()), (1, 1));
+        d.set_promiscuity(&r, 1);
+        change_flags(&r, &d, 0).unwrap();
+        assert_eq!((told(), d.promiscuity()), (1, 1));
+        assert_eq!(d.get_flags() & flags::IFF_PROMISC, 0);
+        d.set_promiscuity(&r, -1);
+        assert_eq!((told(), d.promiscuity()), (0x101, 0));
+        assert_eq!(d.admin_flags() & flags::IFF_PROMISC, 0);
     }
 }

@@ -170,7 +170,7 @@ pub fn register_netdev(rtnl: rtnl::RtnlGuard, dev: Arc<NetDevice>) {
     let net = init_net_ns();
     net.passive().register_device(dev.clone());
     // Linux register_netdevice's rtmsg_ifinfo(RTM_NEWLINK)
-    netlink::rtnetlink::notify_link(&net, &dev, Default::default());
+    netlink::rtnetlink::notify_link(&net, &dev, !0);
     drop(rtnl);
 }
 

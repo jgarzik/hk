@@ -108,19 +108,19 @@ fn build_linkinfo(out: &mut [u8; 256], kind: &[u8], data: Option<&[u8]>) -> usiz
 }
 
 /// Query a link by name: returns `Some((ifindex, flags, iflink, mtu, kind_len, kind_buf))`.
-struct LinkQuery {
-    ifindex: u32,
-    flags: u32,
-    iflink: u32,
-    mtu: u32,
-    operstate: u8,
-    link_mode: u8,
-    mac: [u8; 6],
-    kind: [u8; 16],
-    kind_len: usize,
+pub struct LinkQuery {
+    pub ifindex: u32,
+    pub flags: u32,
+    pub iflink: u32,
+    pub mtu: u32,
+    pub operstate: u8,
+    pub link_mode: u8,
+    pub mac: [u8; 6],
+    pub kind: [u8; 16],
+    pub kind_len: usize,
 }
 
-fn get_link_by_name(nl: &mut Nl, name_nul: &[u8]) -> Result<LinkQuery, i32> {
+pub fn get_link_by_name(nl: &mut Nl, name_nul: &[u8]) -> Result<LinkQuery, i32> {
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
     r.attr(IFLA_IFNAME, name_nul);
     let seq = nl.send(&mut r);
@@ -335,7 +335,7 @@ fn test_dummy(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
-fn create_veth_req(
+pub fn create_veth_req(
     nl: &mut Nl,
     name_nul: &[u8],
     peer_name_nul: &[u8],
@@ -694,7 +694,7 @@ fn test_veth_sysfs() {
     t.done();
 }
 
-fn create_dummy_req(nl: &mut Nl, name_nul: &[u8]) -> i64 {
+pub fn create_dummy_req(nl: &mut Nl, name_nul: &[u8]) -> i64 {
     let mut li = [0u8; 256];
     let li_len = build_linkinfo(&mut li, b"dummy\0", None);
     let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));

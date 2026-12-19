@@ -39,9 +39,12 @@ pub mod flags {
     /// Driver signals dormant (reported, never stored)
     pub const IFF_DORMANT: u32 = 1 << 17;
 
-    /// Flags userspace may change (Linux dev_change_flags); IFF_UP is
-    /// handled separately (open/close)
-    pub const CHANGEABLE: u32 = IFF_NOARP | IFF_MULTICAST | IFF_PROMISC | IFF_ALLMULTI;
+    /// Flags userspace sets as they are (Linux __dev_change_flags);
+    /// IFF_UP opens or closes the device, `GFLAGS` count as one user
+    pub const CHANGEABLE: u32 = IFF_NOARP | IFF_MULTICAST;
+    /// Flags the administrator shares with the kernel's own users (Linux
+    /// dev->gflags)
+    pub const GFLAGS: u32 = IFF_PROMISC | IFF_ALLMULTI;
 }
 
 /// RFC 2863 operational states (Linux IF_OPER_*)
@@ -383,10 +386,15 @@ pub struct NetDevice {
     /// RTNL, read without it
     gso: [AtomicU32; gso::N],
 
-    /// Promiscuity and allmulti users (AF_PACKET memberships; Linux
-    /// dev->promiscuity / allmulti); changed under RTNL
+    /// Promiscuity and allmulti users: AF_PACKET memberships and the
+    /// administrator's flag (Linux dev->promiscuity / allmulti); changed
+    /// under RTNL. IFF_PROMISC and IFF_ALLMULTI in `flags` say whether
+    /// there are any
     promiscuity: AtomicU32,
     allmulti: AtomicU32,
+    /// The administrator's IFF_PROMISC and IFF_ALLMULTI, the ones
+    /// reported to userspace (Linux dev->gflags); changed under RTNL
+    gflags: AtomicU32,
 
     /// The hardware device it belongs to, set by the driver before
     /// registration (Linux SET_NETDEV_DEV)
@@ -445,6 +453,7 @@ impl NetDevice {
             ],
             promiscuity: AtomicU32::new(0),
             allmulti: AtomicU32::new(0),
+            gflags: AtomicU32::new(0),
             parent: spin::Once::new(),
             kdev: spin::Once::new(),
             dev_list: crate::util::list::Link::new(),
@@ -622,7 +631,7 @@ impl NetDevice {
         if self.ifindex() != 0
             && let Some(net) = self.net()
         {
-            crate::net::netlink::rtnetlink::notify_link(&net, self, Default::default());
+            crate::net::netlink::rtnetlink::notify_link(&net, self, 0);
         }
     }
 
@@ -744,9 +753,15 @@ impl NetDevice {
         self.mtu.store(mtu, Ordering::Release);
     }
 
-    /// Administrative flags as stored (no derived bits)
+    /// The device's flags as stored (Linux dev->flags: no derived bits;
+    /// IFF_PROMISC and IFF_ALLMULTI whoever asked for them)
     pub fn admin_flags(&self) -> u32 {
         self.flags.load(Ordering::Acquire)
+    }
+
+    /// The administrator's IFF_PROMISC and IFF_ALLMULTI
+    pub fn gflags(&self) -> u32 {
+        self.gflags.load(Ordering::Acquire)
     }
 
     /// Store changeable flags (RTNL held)
@@ -757,12 +772,13 @@ impl NetDevice {
             .store((cur & keep) | (new & flags::CHANGEABLE), Ordering::Release);
     }
 
-    /// Flags as reported to userspace (Linux dev_get_flags): admin flags
+    /// Flags as reported to userspace (Linux dev_get_flags): the
+    /// device's, with the administrator's IFF_PROMISC and IFF_ALLMULTI,
     /// plus IFF_RUNNING (operationally up) and IFF_LOWER_UP (carrier)
     /// while the device is up
     pub fn get_flags(&self) -> u32 {
-        let mut f =
-            self.admin_flags() & !(flags::IFF_RUNNING | flags::IFF_LOWER_UP | flags::IFF_DORMANT);
+        let own = !(flags::GFLAGS | flags::IFF_RUNNING | flags::IFF_LOWER_UP | flags::IFF_DORMANT);
+        let mut f = (self.admin_flags() & own) | self.gflags();
         if f & flags::IFF_UP != 0 {
             let op = self.operstate();
             if op == operstate::IF_OPER_UP || op == operstate::IF_OPER_UNKNOWN {
@@ -845,28 +861,58 @@ impl NetDevice {
         drop(ops);
     }
 
-    /// Add or remove a promiscuity user (Linux dev_set_promiscuity, RTNL
-    /// held): the driver is told on the first and last one. Like Linux,
-    /// the IFF_PROMISC reported to userspace is only the admin flag.
-    pub fn set_promiscuity(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
-        let old = self.promiscuity.load(Ordering::Acquire);
-        let new = old.saturating_add_signed(inc);
-        self.promiscuity.store(new, Ordering::Release);
-        if (old == 0) != (new == 0)
-            && let Some(ops) = self.ops()
-        {
-            ops.set_promisc(new != 0);
+    /// Add or remove a promiscuity user (Linux __dev_set_promiscuity
+    /// without its announcement, see `rtnl::dev_set_promiscuity`; RTNL
+    /// held): the driver is told on the first and last one
+    pub(crate) fn set_promiscuity(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
+        if self.count_users(&self.promiscuity, flags::IFF_PROMISC, inc) {
+            let on = self.admin_flags() & flags::IFF_PROMISC != 0;
+            crate::printkln!(
+                "{}: {} promiscuous mode",
+                self.name(),
+                if on { "entered" } else { "left" }
+            );
+            if let Some(ops) = self.ops() {
+                ops.set_promisc(on);
+            }
         }
     }
 
-    /// Add or remove an allmulti user (Linux dev_set_allmulti, RTNL held)
-    pub fn set_allmulti(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
-        let old = self.allmulti.load(Ordering::Acquire);
-        self.allmulti
-            .store(old.saturating_add_signed(inc), Ordering::Release);
+    /// Add or remove an allmulti user (Linux netif_set_allmulti, RTNL
+    /// held); no driver filters multicast
+    pub(crate) fn set_allmulti(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
+        self.count_users(&self.allmulti, flags::IFF_ALLMULTI, inc);
     }
 
-    /// Promiscuity users (AF_PACKET memberships)
+    /// Add `inc` to the user count `n` of `flag`, which is set while
+    /// there are any; true if it changed
+    fn count_users(&self, n: &AtomicU32, flag: u32, inc: i32) -> bool {
+        let new = n.load(Ordering::Acquire).saturating_add_signed(inc);
+        n.store(new, Ordering::Release);
+        let old = if new == 0 {
+            self.flags.fetch_and(!flag, Ordering::AcqRel)
+        } else {
+            self.flags.fetch_or(flag, Ordering::AcqRel)
+        };
+        (old & flag == 0) != (new == 0)
+    }
+
+    /// Take the administrator's IFF_PROMISC and IFF_ALLMULTI from `new`,
+    /// each one user more or less when it changes (Linux
+    /// __dev_change_flags)
+    pub(crate) fn set_gflags(&self, rtnl: &crate::net::rtnl::RtnlGuard, new: u32) {
+        let new = new & flags::GFLAGS;
+        let changed = self.gflags.swap(new, Ordering::AcqRel) ^ new;
+        let inc = |f| if new & f != 0 { 1 } else { -1 };
+        if changed & flags::IFF_PROMISC != 0 {
+            self.set_promiscuity(rtnl, inc(flags::IFF_PROMISC));
+        }
+        if changed & flags::IFF_ALLMULTI != 0 {
+            self.set_allmulti(rtnl, inc(flags::IFF_ALLMULTI));
+        }
+    }
+
+    /// Promiscuity users (IFLA_PROMISCUITY)
     pub fn promiscuity(&self) -> u32 {
         self.promiscuity.load(Ordering::Acquire)
     }

@@ -20,7 +20,7 @@ use super::attr::{
 };
 use super::*;
 use crate::net::NetNamespace;
-use crate::net::device::{NetDevice, flags as dflags};
+use crate::net::device::NetDevice;
 use crate::net::inet::fib::{
     self, FibConfig, FibEntry, FibNhCfg, FlowKey, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
     RT_TABLE_MAIN, RTNH_F_DEAD, RTNH_F_LINKDOWN, RTNH_F_ONLINK, RouteType,
@@ -417,7 +417,7 @@ fn rcv_msg(
         }
         RTM_NEWLINK => newlink(sk, h, p, nl, ext),
         RTM_DELLINK => dellink(sk, p, ext),
-        RTM_SETLINK => setlink(sk, p, nl, ext),
+        RTM_SETLINK => setlink(sk, p, ext),
         RTM_GETLINK => getlink(sk, h, p, ext),
         RTM_NEWNEXTHOP => newnexthop(sk, h, p, nl, ext),
         RTM_DELNEXTHOP => delnexthop(sk, p, nl, ext),
@@ -786,7 +786,7 @@ fn link_get_net(a: &Attrs<'_>) -> Result<Option<NetRef>, KernelError> {
 }
 
 /// RTM_SETLINK (Linux rtnl_setlink)
-fn setlink(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, KernelError> {
+fn setlink(sk: &NlSock, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
     let ifm = ifinfo(p)?;
     let a = Attrs::parse(&p[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
     ifla_validate(&a)?;
@@ -803,7 +803,6 @@ fn setlink(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, Kern
         tgt.as_ref().map(NetRef::passive),
         &ifm,
         &a,
-        nl,
         ext,
     )?;
     Ok(Done::Ok)
@@ -885,7 +884,6 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
             tgt.as_ref().map(NetRef::passive),
             &ifm,
             &a,
-            nl,
             ext,
         )?;
         return Ok(Done::Ok);
@@ -903,7 +901,6 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
                 tgt.as_ref().map(NetRef::passive),
                 &ifm,
                 &a,
-                nl,
                 ext,
             )?;
         }
@@ -1085,7 +1082,8 @@ fn apply_create_attrs(
     Ok(())
 }
 
-/// Apply creation-time flags (such as `IFF_UP`) after registration.
+/// Apply a new link's flags (such as IFF_UP), then announce it once,
+/// with them (Linux rtnl_configure_link)
 fn configure_created_link(
     r: &RtnlGuard,
     net: &NetNamespace,
@@ -1093,15 +1091,17 @@ fn configure_created_link(
     ifm: &IfInfo,
     nl: NlInfo,
 ) -> Result<(), KernelError> {
-    let data = fill_link(dev, RTM_NEWLINK, 0, nl.seq, nl.portid, !0);
-    rtnl_notify(net, data, RTNLGRP_LINK, nl);
+    let old = dev.admin_flags();
     if ifm.flags != 0 || ifm.change != 0 {
         let mut f = ifm.flags;
         if ifm.change != 0 {
             f = (f & ifm.change) | (dev.get_flags() & !ifm.change);
         }
-        rtnl::dev_change_flags(r, net, dev, f, NlInfo::default())?;
+        rtnl::change_flags(r, dev, f)?;
     }
+    let data = fill_link(dev, RTM_NEWLINK, 0, nl.seq, nl.portid, !0);
+    rtnl_notify(net, data, RTNLGRP_LINK, nl);
+    rtnl::flags_changed(r, net, dev, old);
     Ok(())
 }
 
@@ -1331,7 +1331,6 @@ fn do_setlink(
     tgt: Option<&Arc<NetNamespace>>,
     ifm: &IfInfo,
     a: &Attrs<'_>,
-    nl: NlInfo,
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
     use KernelError::{InvalidArgument, OperationNotSupported};
@@ -1351,7 +1350,7 @@ fn do_setlink(
     if let Some(mtu) = a.u32(IFLA_MTU)? {
         // Linux do_setlink hands the u32 to an int parameter: above
         // INT_MAX it is negative and dev_set_mtu refuses it
-        rtnl::dev_set_mtu(r, active_net, dev, mtu.cast_signed(), nl)?;
+        rtnl::dev_set_mtu(r, active_net, dev, mtu.cast_signed())?;
     }
     // Changes Linux announces once at the end (DO_SETLINK_NOTIFY ->
     // netdev_state_change)
@@ -1365,7 +1364,7 @@ fn do_setlink(
         && !n.is_empty()
         && !dev.name_eq(n)
     {
-        rtnl::dev_change_name(r, active_net, dev, n, nl)?;
+        rtnl::dev_change_name(r, active_net, dev, n)?;
     }
     if let Some(al) = a.get(IFLA_IFALIAS) {
         dev_set_alias(r, dev, al)?;
@@ -1376,14 +1375,14 @@ fn do_setlink(
         let mut bc = [0u8; ETH_ALEN];
         bc.copy_from_slice(b.get(..ETH_ALEN).ok_or(InvalidArgument)?);
         dev.store_broadcast(&bc);
-        notify_link(active_net, dev, nl);
+        notify_link(active_net, dev, 0);
     }
     if ifm.flags != 0 || ifm.change != 0 {
         let mut f = ifm.flags;
         if ifm.change != 0 {
             f = (f & ifm.change) | (dev.get_flags() & !ifm.change);
         }
-        rtnl::dev_change_flags(r, active_net, dev, f, nl)?;
+        rtnl::dev_change_flags(r, active_net, dev, f)?;
     }
     // Linux do_set_master: no device has a master; one named must
     // exist and take slaves (ndo_add_slave)
@@ -1403,7 +1402,7 @@ fn do_setlink(
         // Linux dev_change_tx_queue_len: NETDEV_CHANGE_TX_QUEUE_LEN
         if q != dev.txqlen() {
             dev.store_txqlen(q);
-            notify_link(active_net, dev, nl);
+            notify_link(active_net, dev, 0);
         }
     }
     {
@@ -1463,7 +1462,7 @@ fn do_setlink(
         setlink_xdp(b)?;
     }
     if notify {
-        notify_link(active_net, dev, nl);
+        notify_link(active_net, dev, 0);
     }
     Ok(())
 }
@@ -1543,7 +1542,6 @@ pub fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, chang
     h[8..12].copy_from_slice(&dev.get_flags().to_ne_bytes());
     h[12..16].copy_from_slice(&change.to_ne_bytes());
     let (min_mtu, max_mtu) = dev.mtu_range();
-    let promisc = u32::from(dev.admin_flags() & dflags::IFF_PROMISC != 0);
     m.put(&h)
         .str(IFLA_IFNAME, &dev.name())
         .u32(IFLA_TXQLEN, dev.txqlen())
@@ -1553,7 +1551,7 @@ pub fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, chang
         .u32(IFLA_MIN_MTU, min_mtu)
         .u32(IFLA_MAX_MTU, max_mtu)
         .u32(IFLA_GROUP, dev.group())
-        .u32(IFLA_PROMISCUITY, promisc)
+        .u32(IFLA_PROMISCUITY, dev.promiscuity())
         .u32(IFLA_NUM_TX_QUEUES, 1)
         .u32(IFLA_GSO_MAX_SEGS, dev.gso(gso::GSO_MAX_SEGS_I))
         .u32(IFLA_GSO_MAX_SIZE, dev.gso(gso::GSO_MAX_SIZE_I))
@@ -1614,10 +1612,10 @@ fn stats32(dev: &NetDevice) -> Vec<u8> {
         .collect()
 }
 
-/// Announce a link change to RTNLGRP_LINK (Linux __dev_notify_flags'
-/// rtmsg_ifinfo: never echoed)
-pub fn notify_link(net: &NetNamespace, dev: &NetDevice, nl: NlInfo) {
-    let data = fill_link(dev, RTM_NEWLINK, 0, nl.seq, nl.portid, 0);
+/// Announce a link change to RTNLGRP_LINK, `change` the flags that
+/// changed (Linux rtmsg_ifinfo with no request: never echoed)
+pub fn notify_link(net: &NetNamespace, dev: &NetDevice, change: u32) {
+    let data = fill_link(dev, RTM_NEWLINK, 0, 0, 0, change);
     rtnl_notify(net, data, RTNLGRP_LINK, NlInfo::default());
 }
 

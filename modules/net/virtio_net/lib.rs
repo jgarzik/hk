@@ -655,6 +655,7 @@ mod driver {
             xmit: vn_xmit,
             open: Some(vn_open),
             stop: Some(vn_stop),
+            // Without VIRTIO_NET_F_CTRL_RX the device passes every frame
             set_promisc: None,
             ethtool_info: Some(vn_ethtool),
             post_alloc: Some(vn_post_alloc),

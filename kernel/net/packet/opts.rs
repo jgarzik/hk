@@ -307,7 +307,7 @@ pub fn mclist_delete(r: &rtnl::RtnlGuard, s: &PacketSock, dev: &crate::net::NetD
 /// promiscuity and allmulti counts change)
 fn dev_mc(r: &rtnl::RtnlGuard, dev: &crate::net::NetDevice, ty: u16, inc: i32) {
     match ty {
-        PACKET_MR_PROMISC => dev.set_promiscuity(r, inc),
+        PACKET_MR_PROMISC => rtnl::dev_set_promiscuity(r, dev, inc),
         PACKET_MR_ALLMULTI => dev.set_allmulti(r, inc),
         _ => {}
     }

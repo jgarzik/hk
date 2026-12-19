@@ -1362,17 +1362,21 @@ impl NeighTable {
     /// pneigh_ifdown_and_unlock, pneigh_queue_purge). Sleeps (the proxy
     /// entries' lock), after the table lock is dropped.
     pub fn flush_dev(&self, dev: &NetDevice) {
-        {
-            let mut o = self.lock.lock();
-            let g = rcu::read_lock();
-            let nht = self.nht.read(&g);
-            while let Some(n) = dev.neighbours.access(&o).front() {
-                self.flush_one(&mut o, nht, &n);
-            }
-        }
+        self.changeaddr(dev);
         self.phash.ifdown(dev, false);
         if let Some(net) = dev.net() {
             self.proxy_purge(&net);
+        }
+    }
+
+    /// Forget `dev`'s entries alone: its way of resolving addresses
+    /// changed (Linux neigh_changeaddr)
+    pub fn changeaddr(&self, dev: &NetDevice) {
+        let mut o = self.lock.lock();
+        let g = rcu::read_lock();
+        let nht = self.nht.read(&g);
+        while let Some(n) = dev.neighbours.access(&o).front() {
+            self.flush_one(&mut o, nht, &n);
         }
     }
 

@@ -157,13 +157,7 @@ fn selftest_thread(_arg: usize) {
             let extra = Ipv4Addr::new(192, 0, 2, 1);
             if let Some(lo) = net.loopback() {
                 let r = rtnl::lock();
-                let up = rtnl::dev_change_flags(
-                    &r,
-                    &net,
-                    &lo,
-                    lo.admin_flags() | IFF_UP,
-                    NlInfo::default(),
-                );
+                let up = rtnl::dev_change_flags(&r, &net, &lo, lo.admin_flags() | IFF_UP);
                 check("netns_lo_up", up.is_ok(), 0);
                 let ifa = InIfaddr::new(extra, 24, &lo.name());
                 check(

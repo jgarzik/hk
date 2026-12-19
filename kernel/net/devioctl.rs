@@ -271,11 +271,11 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
         SIOCGIFHWADDR => ifr.set_hwaddr(dev.link().dev_type, dev.mac()),
         SIOCSIFFLAGS => {
             let r = r.as_ref().ok_or(KernelError::InvalidArgument)?;
-            rtnl::dev_change_flags(r, net, &dev, u32::from(ifr.short()), NlInfo::default())?;
+            rtnl::dev_change_flags(r, net, &dev, u32::from(ifr.short()))?;
         }
         SIOCSIFMTU => {
             let r = r.as_ref().ok_or(KernelError::InvalidArgument)?;
-            rtnl::dev_set_mtu(r, net, &dev, ifr.i32(), NlInfo::default())?;
+            rtnl::dev_set_mtu(r, net, &dev, ifr.i32())?;
         }
         SIOCSIFNAME => {
             let r = r.as_ref().ok_or(KernelError::InvalidArgument)?;
@@ -285,7 +285,7 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
                 .unwrap_or(IFNAMSIZ - 1);
             let new_name =
                 core::str::from_utf8(&ifr.data[..n]).map_err(|_| KernelError::InvalidArgument)?;
-            rtnl::dev_change_name(r, net, &dev, new_name, NlInfo::default())?;
+            rtnl::dev_change_name(r, net, &dev, new_name)?;
         }
         SIOCSIFTXQLEN => {
             let q = ifr.i32();
@@ -295,7 +295,7 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
             let new_q = q as u32;
             if dev.txqlen() != new_q {
                 dev.store_txqlen(new_q);
-                crate::net::netlink::rtnetlink::notify_link(net, &dev, NlInfo::default());
+                crate::net::netlink::rtnetlink::notify_link(net, &dev, 0);
             }
         }
         _ => return Err(KernelError::NotTty),
