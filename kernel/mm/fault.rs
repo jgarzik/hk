@@ -197,6 +197,8 @@ fn replace_pte(mm: &Mm, t: &PteTable<'_>, addr: u64, old: u64, new: u64) -> bool
 fn add_anon(phys: u64, area: &Area, addr: u64) {
     if let Some(av) = &area.anon_vma {
         super::rmap::page_add_anon_rmap(phys, av, area.index(addr));
+    } else {
+        super::rmap::page_add_file_rmap(phys);
     }
     super::swap::lru::lru_add(phys);
 }
@@ -569,12 +571,14 @@ fn do_fault(
     let l = ptep.lock();
     if !l.set(addr, old, paging::mk_pte(page, prot)) {
         drop(l);
-        // A racing fault mapped the page first
-        super::memory::put_page(page);
+        // A racing fault mapped the page first: this one never was
+        FRAME_ALLOCATOR.decref(page);
         return Ok(());
     }
     if area.anon_private() {
         add_anon(page, area, addr);
+    } else {
+        super::rmap::page_add_file_rmap(page);
     }
     // A private mapping's own page: fresh, not the page cache's
     if !area.shared && !wp {
@@ -671,6 +675,8 @@ fn map_swap_page(
     };
     if let Some(av) = rmap_av {
         super::rmap::page_add_anon_rmap(page, av, area.index(addr));
+    } else {
+        super::rmap::page_add_file_rmap(page);
     }
     flush_tlb_page(mm, addr);
     mm.add_rss(1);
@@ -803,6 +809,8 @@ fn wp_locked(
     }
     if area.anon_private() {
         add_anon(new, area, addr);
+    } else {
+        super::rmap::page_add_file_rmap(new);
     }
     if !area.shared {
         set_exclusive(new);

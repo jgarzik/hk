@@ -235,9 +235,9 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   page offset (`pgoff`, Linux vm_pgoff: `start / 4KB` at creation, kept
   by mremap, lowered when a stack grows). An anonymous page records its
   AnonVma and linear index (`pgoff + (addr - start) / 4KB`), so the
-  reverse map finds its address in each VMA of the chain directly; its
-  map count counts the PTEs mapping it. Pages exec copies the image
-  into are not on the reverse map.
+  reverse map finds its address in each VMA of the chain directly.
+  Pages exec copies the image into are not on the reverse map. Every
+  user page's map count, a file's too, counts the PTEs mapping it.
 - **Shared anonymous memory.** A MAP_SHARED|MAP_ANONYMOUS mapping (or a
   shared one of /dev/zero) maps a file of its size on the kernel's
   tmpfs (Linux shmem_zero_setup: "/dev/zero (deleted)" in maps): every
@@ -345,7 +345,8 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   the VMAs must be sorted and disjoint, and every entry mapping a page
   (protnone included) must lie in a VMA allowing at least what the
   entry allows, and none may be executable by the kernel (arm64 PXN);
-  a violation prints `MMCHECK:FAIL`.
+  a violation prints `MMCHECK:FAIL`. A page freed while its map count is
+  not 0, or unmapped with the count at 0, panics (Linux bad_page).
 - **Swap (Linux mm/vmscan.c, swapfile.c, swap_state.c).** Private
   anonymous pages sit on the LRU (`mm/swap/lru.rs`). Reclaim
   (`mm/swap/vmscan.rs`; MADV_PAGEOUT, and the allocator's slow path) gives a

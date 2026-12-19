@@ -5,6 +5,9 @@
 //!   count half, and the one the child writes is each one's own again.
 //!   A written page of a shared mapping is dirty too. VmFlags tell the
 //!   protection.
+//! - PROC_SMAPS_FILE: a file's page one process maps is private whatever
+//!   else holds it (a disk filesystem's buffer heads, a pipe it was
+//!   spliced into), and shared while a forked child maps it too
 //! - PROC_SMAPS_ROLLUP: one entry whose Rss is at least the pages just
 //!   written
 
@@ -125,6 +128,99 @@ fn test_smaps(buf: &mut [u8]) {
     t.done();
 }
 
+/// Write a page to the new file `name`, map it and touch it: private
+/// with a full Pss, also while a pipe holds the page, and shared with a
+/// forked child
+fn file_page(t: &mut T, name: &[u8], buf: &mut [u8]) {
+    let fd = sys_open(name.as_ptr(), O_CREAT | O_TRUNC | O_RDWR, 0o600);
+    if !t.ok(b"open", fd >= 0, fd) {
+        return;
+    }
+    let data = [7u8; PAGE as usize];
+    t.eq(
+        b"write",
+        sys_write(fd as u64, data.as_ptr(), PAGE),
+        PAGE as i64,
+    );
+    let p = sys_mmap(0, PAGE, PROT_READ, MAP_SHARED, fd as i32, 0) as u64;
+    // SAFETY: the mapping just made
+    let first = unsafe { (p as *const u8).read_volatile() };
+    t.eq(b"data", i64::from(first), 7);
+    let private = |t: &mut T, buf: &mut [u8]| {
+        let e = entry(p, buf);
+        t.eq(b"Rss", kb(e, b"Rss"), 4);
+        t.eq(b"Pss", kb(e, b"Pss"), 4);
+        let (c, d) = (kb(e, b"Private_Clean"), kb(e, b"Private_Dirty"));
+        t.eq(b"Private", c + d, 4);
+    };
+    private(t, buf);
+
+    let mut pipe = [0i32; 2];
+    sys_pipe2(pipe.as_mut_ptr(), 0);
+    let mut off = 0i64;
+    let null = core::ptr::null_mut();
+    let n = sys_splice(fd as i32, &mut off, pipe[1], null, PAGE as usize, 0);
+    t.eq(b"splice", n, PAGE as i64);
+    private(t, buf);
+    sys_close(pipe[0] as u64);
+    sys_close(pipe[1] as u64);
+
+    let (mut go, mut done) = ([0i32; 2], [0i32; 2]);
+    sys_pipe2(go.as_mut_ptr(), 0);
+    sys_pipe2(done.as_mut_ptr(), 0);
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_close(go[1] as u64);
+        // SAFETY: the mapping fork gave the child
+        unsafe { (p as *const u8).read_volatile() };
+        sys_write(done[1] as u64, b"x".as_ptr(), 1);
+        let mut b = 0u8;
+        sys_read(go[0] as u64, &mut b, 1);
+        sys_exit(0);
+    }
+    let mut b = 0u8;
+    t.eq(b"child read", sys_read(done[0] as u64, &mut b, 1), 1);
+    let e = entry(p, buf);
+    let (c, d) = (kb(e, b"Shared_Clean"), kb(e, b"Shared_Dirty"));
+    t.eq(b"Shared with child", c + d, 4);
+    t.eq(b"Pss with child", kb(e, b"Pss"), 2);
+    for fd in [go[0], go[1], done[0], done[1]] {
+        sys_close(fd as u64);
+    }
+    sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+    // The child's mapping is gone
+    private(t, buf);
+    sys_munmap(p, PAGE);
+    sys_close(fd as u64);
+    sys_unlink(name.as_ptr());
+}
+
+fn test_file(buf: &mut [u8]) {
+    const MNT: &[u8] = b"/tmp/smaps\0";
+    let mut t = T::new(b"PROC_SMAPS_FILE");
+    file_page(&mut t, b"/tmp/smaps_file\0", buf);
+    // vda1's vfat, which keeps buffer heads on its pages
+    let mut d = [0u8; 48];
+    match find_blkdev(b"vd", 32768) {
+        Some(p1) => {
+            sys_mkdir(MNT.as_ptr(), 0o755);
+            let dev = p1.path(&mut d);
+            // A charset every Linux config has (its default may be absent)
+            let opts = b"iocharset=cp437\0".as_ptr() as u64;
+            let r = sys_mount(dev.as_ptr(), MNT.as_ptr(), b"vfat\0".as_ptr(), 0, opts);
+            if t.eq(b"mount", r, 0) {
+                file_page(&mut t, b"/tmp/smaps/SMAPS\0", buf);
+                t.eq(b"umount", sys_umount2(MNT.as_ptr(), 0), 0);
+            }
+            sys_rmdir(MNT.as_ptr());
+        }
+        None => {
+            t.ok(b"no vda1", false, 0);
+        }
+    }
+    t.done();
+}
+
 fn test_rollup(buf: &mut [u8]) {
     let p = map(MAP_PRIVATE);
     (0..4).for_each(|i| poke(p + i * PAGE));
@@ -152,6 +248,7 @@ pub fn run_tests() {
     // SAFETY: the mapping just made, this test's alone until the munmap
     let buf = unsafe { core::slice::from_raw_parts_mut(b as *mut u8, LEN) };
     test_smaps(buf);
+    test_file(buf);
     test_rollup(buf);
     sys_munmap(b as u64, LEN as u64);
 }

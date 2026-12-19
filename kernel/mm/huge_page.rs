@@ -258,11 +258,16 @@ fn split_rmap(base: u64) {
     let Some(head) = phys_to_page(base) else {
         return;
     };
+    let maps = head.mapcount();
+    for i in 1..PAGES_PER_HUGE_PAGE as u64 {
+        if let Some(pg) = phys_to_page(base + i * PAGE_SIZE) {
+            pg.mapcount.store(maps, Ordering::Relaxed);
+        }
+    }
     let Some(av) = head.get_anon_vma() else {
         return;
     };
     let index = head.index.load(Ordering::Relaxed);
-    let maps = head.mapcount();
     for i in 0..PAGES_PER_HUGE_PAGE as u64 {
         let phys = base + i * PAGE_SIZE;
         if let Some(pg) = phys_to_page(phys)
@@ -270,7 +275,6 @@ fn split_rmap(base: u64) {
         {
             pg.set_anon_mapping(&av);
             pg.index.store(index + i, Ordering::Relaxed);
-            pg.mapcount.store(maps, Ordering::Relaxed);
         }
         crate::mm::swap::lru::lru_add(phys);
     }

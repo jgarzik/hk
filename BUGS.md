@@ -960,9 +960,6 @@ takes only the latter.
 
 **Location**: `kernel/fs/proc/task_mmu.rs`
 
-- File pages have no map count (Linux folio_add_file_rmap): how many
-  PTEs map one is taken from its reference count, so a page under I/O or
-  otherwise held counts as shared meanwhile.
 - A tmpfs page swapped out and no longer in the page table is not in
   `Swap` (Linux smaps_pte_hole_lookup, shmem_swap_usage).
 - `LazyFree` is 0: MADV_FREE frees at once.

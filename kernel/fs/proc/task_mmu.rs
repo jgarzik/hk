@@ -34,7 +34,6 @@ pub(super) fn gen_maps(m: &Mm) -> Result<Vec<u8>, KernelError> {
 /// (Linux show_smap)
 pub(super) fn gen_smaps(m: &Mm) -> Result<Vec<u8>, KernelError> {
     let map = m.mmap_read_killable()?;
-    smaps_start();
     let mut out = KVec::new();
     for v in map.iter() {
         let s = gather(m, &map, v);
@@ -57,7 +56,6 @@ pub(super) fn gen_smaps(m: &Mm) -> Result<Vec<u8>, KernelError> {
 /// show_smaps_rollup)
 pub(super) fn gen_smaps_rollup(m: &Mm) -> Result<Vec<u8>, KernelError> {
     let map = m.mmap_read_killable()?;
-    smaps_start();
     let (mut s, mut start, mut end) = (Stats::default(), None, 0);
     for v in map.iter() {
         start.get_or_insert(v.start);
@@ -196,12 +194,6 @@ struct Stats {
     locked: bool,
 }
 
-/// Before the pages are counted: none is in a CPU's batch on its way to
-/// the LRU lists, where it would have one more reference
-fn smaps_start() {
-    crate::mm::swap::lru::lru_add_drain_all();
-}
-
 /// The counts of `v`'s pages (Linux smap_gather_stats)
 fn gather(m: &Mm, map: &MmStruct, v: &Vma) -> Stats {
     let mut s = Stats {
@@ -210,19 +202,6 @@ fn gather(m: &Mm, map: &MmStruct, v: &Vma) -> Stats {
     };
     let _ = walk_pte_range(PgTables::new(m, map), v.start, v.end, &mut s);
     s
-}
-
-/// How many PTEs map `page`, whose reference count is `refs`. Only
-/// anonymous pages have a map count; a file page has a reference for
-/// each PTE and one for the page cache (`smaps_start` takes back those of
-/// the LRU batches), so that one in use elsewhere at this moment counts
-/// as shared by one more.
-fn mappers(page: &Page, refs: u32) -> u32 {
-    if page.is_anon() {
-        page.mapcount()
-    } else {
-        refs.saturating_sub(1)
-    }
 }
 
 /// The page the entry `e` maps has to be written before its frame can be
@@ -357,9 +336,8 @@ impl PteWalk for Stats {
         if paging::pte_present(pte) {
             let phys = paging::pte_addr(pte);
             if let Some(page) = phys_to_page(phys) {
-                let n = mappers(page, crate::FRAME_ALLOCATOR.refcount(phys));
                 let (young, dirty) = (paging::pte_young(pte), is_dirty(page, pte));
-                self.account(page, n, PAGE_SIZE, young, dirty);
+                self.account(page, page.mapcount(), PAGE_SIZE, young, dirty);
             }
         } else if SwapEntry::is_swap_pte(pte) {
             let n = swap_count(SwapEntry::from_pte(pte)).max(1);

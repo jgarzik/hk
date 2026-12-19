@@ -2065,7 +2065,9 @@ pub struct Zone {
   afterwards: `pfn_valid` / `phys_to_page` read the section bitmap
   lock-free (Acquire, after the Release that published a section).
 - Fields are atomics. Flags, map count and mapping are updated
-  lock-free by their users (fault, fork, unmap); the list links belong
+  lock-free by their users (fault, fork, unmap); the map count of every
+  mapped page, a file's too, goes up under the PTE lock that installs
+  the entry, and down after the entry is cleared. The list links belong
   to whoever owns the page's list (frame allocator, later slab/LRU) and
   are touched only under that owner's lock.
 - An anonymous page's mapping holds an AnonVma reference until the

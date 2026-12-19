@@ -339,6 +339,26 @@ impl StackSize {
     }
 }
 
+/// Map the new image's page `frame` at `va`: the address space frees it
+/// from then on. It is freed here if a page table cannot be allocated
+fn map_frame<FA: FrameAlloc<PhysAddr = u64>>(
+    page_table: &mut ArchPageTable,
+    frame_alloc: &mut FA,
+    va: u64,
+    frame: u64,
+    flags: PageFlags,
+) -> KernelResult<()> {
+    if page_table
+        .map_with_alloc(va, frame, flags, frame_alloc)
+        .is_err()
+    {
+        crate::FRAME_ALLOCATOR.free(frame);
+        return Err(KernelError::OutOfMemory);
+    }
+    crate::mm::rmap::page_add_file_rmap(frame);
+    Ok(())
+}
+
 fn setup_user_stack<FA: FrameAlloc<PhysAddr = u64>>(
     page_table: &mut ArchPageTable,
     frame_alloc: &mut FA,
@@ -358,13 +378,7 @@ fn setup_user_stack<FA: FrameAlloc<PhysAddr = u64>>(
             ::core::ptr::write_bytes(crate::arch::phys_to_virt(frame), 0, PAGE_SIZE as usize);
         }
         let flags = PageFlags::READ | PageFlags::WRITE | PageFlags::USER;
-        if page_table
-            .map_with_alloc(va, frame, flags, frame_alloc)
-            .is_err()
-        {
-            crate::FRAME_ALLOCATOR.free(frame);
-            return Err(KernelError::OutOfMemory);
-        }
+        map_frame(page_table, frame_alloc, va, frame, flags)?;
     }
 
     let mut w = StackWriter {
@@ -473,13 +487,7 @@ fn map_sigpage<FA: FrameAlloc<PhysAddr = u64>>(
     }
     crate::arch::paging::sync_page(frame, true);
     let flags = PageFlags::READ | PageFlags::EXECUTE | PageFlags::USER;
-    if page_table
-        .map_with_alloc(va, frame, flags, frame_alloc)
-        .is_err()
-    {
-        crate::FRAME_ALLOCATOR.free(frame);
-        return Err(KernelError::OutOfMemory);
-    }
+    map_frame(page_table, frame_alloc, va, frame, flags)?;
     let mut vma = anon_vma(va, va + PAGE_SIZE, PROT_READ | PROT_EXEC);
     vma.flags |= VM_SIGPAGE;
     Ok(Some(vma))
@@ -773,14 +781,7 @@ fn load_elf_segments<FA: FrameAlloc<PhysAddr = u64>>(
                 // The kernel wrote it: code reaches the instruction
                 // caches (arm64; Linux __sync_icache_dcache)
                 crate::arch::paging::sync_page(frame, seg.flags.execute);
-                // Once mapped, the address space frees it
-                if page_table
-                    .map_with_alloc(va, frame, flags, frame_alloc)
-                    .is_err()
-                {
-                    crate::FRAME_ALLOCATOR.free(frame);
-                    return Err(KernelError::OutOfMemory);
-                }
+                map_frame(page_table, frame_alloc, va, frame, flags)?;
             }
             va += PAGE_SIZE;
         }

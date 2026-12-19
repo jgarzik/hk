@@ -388,6 +388,8 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
     {
         super::rmap::page_add_anon_rmap(new, av, vma.index_of(addr));
         super::swap::lru::lru_add(new);
+    } else {
+        super::rmap::page_add_file_rmap(new);
     }
     if let Some(pg) = phys_to_page(new) {
         pg.set_anon_exclusive();
@@ -439,11 +441,10 @@ fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelRes
     // The entry holds a reference, kept while its PTE lock is held
     let held = FRAME_ALLOCATOR.incref(paging::pte_addr(pte));
     debug_assert!(held, "copy_pte: mapped frame without a reference");
-    // One more mapping of an anonymous page (Linux page_dup_rmap);
-    // both mm's anon_vma chains hold the VMA (dup_mm)
-    if let Some(pg) = phys_to_page(paging::pte_addr(pte))
-        && pg.is_anon()
-    {
+    // One more mapping (Linux folio_try_dup_anon_rmap_pte,
+    // folio_dup_file_rmap_pte); both mm's anon_vma chains hold the VMA
+    // (dup_mm)
+    if let Some(pg) = phys_to_page(paging::pte_addr(pte)) {
         pg.inc_mapcount();
     }
     dp.store(child, Ordering::Release);
