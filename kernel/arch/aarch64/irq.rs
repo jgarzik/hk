@@ -62,9 +62,10 @@ impl IrqChipOps for Aarch64Arch {
     }
 
     fn irq_chip(irq: u32) -> crate::irq::ChipInfo {
-        // SPIs are level triggered (gic::enable_spi), LPIs edge
+        // LPIs are edge triggered, SPIs as the device tree says
         let (name, hwirq, flow) = match irq.checked_sub(gic_its::FIRST_LPI_IRQ) {
             Some(i) => ("ITS-MSI", gic_its::LPI_BASE_INTID + i, " Edge"),
+            None if gic::is_edge(irq) => ("GICv3", irq, " Edge"),
             None => ("GICv3", irq, " Level"),
         };
         crate::irq::ChipInfo { name, hwirq, flow }

@@ -30,10 +30,10 @@ use crate::mm::page_alloc::Gfp;
 use crate::sync::IrqSpinlock;
 use crate::util::cpumask::NR_CPUS;
 
-/// First kernel IRQ number assigned to ITS LPIs (follows SPIs 32..288).
+/// First kernel IRQ number assigned to ITS LPIs (above every SPI).
 pub const FIRST_LPI_IRQ: u32 = 1024;
 
-/// Number of LPI lines managed by the ITS (`virq 288..544` -> `INTID 8192..8448`).
+/// Number of LPI lines managed by the ITS (from `FIRST_LPI_IRQ`, INTIDs from 8192).
 pub const NR_LPI_IRQS: usize = 256;
 
 /// First hardware LPI INTID (ARM GICv3 architecture constant).

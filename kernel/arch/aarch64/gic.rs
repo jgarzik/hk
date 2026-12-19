@@ -99,6 +99,12 @@ impl SpiTypes {
     }
 }
 
+/// The device tree made SPI `intid` edge triggered
+pub fn is_edge(intid: u32) -> bool {
+    let i = intid.wrapping_sub(SPI_BASE) as usize;
+    IRQ_CONTROLLER_LOCK.lock().0.get(i) == Some(&IRQ_TYPE_EDGE_RISING)
+}
+
 /// The line of a device's interrupt, its trigger type recorded for when
 /// the line is unmasked (Linux irq_create_fwspec_mapping); None if it
 /// cannot be used as described
