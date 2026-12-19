@@ -344,7 +344,7 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     if matches!(rt, Route::Drop) {
         return;
     }
-    if ihl > IP_HLEN_MIN && !ip_rcv_options(&net, &key, &mut skb, ihl, &mut rt) {
+    if ihl > IP_HLEN_MIN && !ip_rcv_options(&net, &key, &mut skb, &mut rt) {
         return;
     }
     skb.ip_bcast = matches!(rt, Route::Broadcast);
@@ -487,23 +487,18 @@ fn ip_rcv_core(net: &NetNamespace, skb: &mut SkBuff) -> Option<usize> {
 /// (InHdrErrors). Whether to go on.
 #[cold]
 #[inline(never)]
-fn ip_rcv_options(
-    net: &NetNamespace,
-    key: &InKey<'_>,
-    skb: &mut SkBuff,
-    ihl: usize,
-    rt: &mut Route,
-) -> bool {
+fn ip_rcv_options(net: &NetNamespace, key: &InKey<'_>, skb: &mut SkBuff, rt: &mut Route) -> bool {
     let local = matches!(rt, Route::Local);
     let spec = || rt_input::spec_dst(net, key, local);
     let at = |a| net.fib.addr_type(a);
     let rcv = options::Rcv { spec_dst: &spec };
-    // A clone may share the header (Linux ip_rcv_options: skb_cow)
-    let Some(h) = skb.head_mut() else {
-        net.mib.ip.inc(IPSTATS_MIB_INDISCARDS);
+    // Linux skb_cow: no memory for a header of our own
+    let discard = || net.mib.ip.inc(IPSTATS_MIB_INDISCARDS);
+    let Some(h) = cow_hdr(skb) else {
+        discard();
         return false;
     };
-    match options::compile(&mut h[..ihl], &rcv, &at) {
+    match options::compile(h, &rcv, &at) {
         Ok(m) => skb.ip_opt = m,
         Err(pp) => {
             net.mib.ip.inc(IPSTATS_MIB_INHDRERRORS);
@@ -511,18 +506,26 @@ fn ip_rcv_options(
             return false;
         }
     }
-    let go = skb.ip_opt.srr == 0 || ip_rcv_srr(net, key, skb, ihl, rt);
+    let go = skb.ip_opt.srr == 0 || ip_rcv_srr(net, key, skb, rt);
     if skb.ip_opt.is_changed {
-        let Some(h) = skb.head_mut() else {
-            net.mib.ip.inc(IPSTATS_MIB_INDISCARDS);
+        let Some(h) = cow_hdr(skb) else {
+            discard();
             return false;
         };
-        let h = &mut h[..ihl];
         h[10..12].fill(0);
         let c = ip_checksum(h);
         h[10..12].copy_from_slice(&c.to_be_bytes());
     }
     go
+}
+
+/// The IP header of `skb` (its data from there), options included, to
+/// write to: a received packet's is changed through this alone (Linux
+/// skb_cow, then ip_hdr). None without memory for a copy, or if it is
+/// not all there; the caller drops the packet.
+pub fn cow_hdr(skb: &mut SkBuff) -> Option<&mut [u8]> {
+    let ihl = usize::from(skb.head().first()? & 0x0f) * 4;
+    skb.head_mut()?.get_mut(..ihl)
 }
 
 /// Tell the sender of `skb` that byte `at` of its header is wrong
@@ -538,13 +541,7 @@ fn param_prob(net: &NetNamespace, skb: &mut SkBuff, at: u8) {
 /// both say so (Linux IN_DEV_SOURCE_ROUTE), then followed to its next
 /// hop, whose route replaces `rt` (Linux ip_options_rcv_srr). Whether
 /// to go on.
-fn ip_rcv_srr(
-    net: &NetNamespace,
-    key: &InKey<'_>,
-    skb: &mut SkBuff,
-    ihl: usize,
-    rt: &mut Route,
-) -> bool {
+fn ip_rcv_srr(net: &NetNamespace, key: &InKey<'_>, skb: &mut SkBuff, rt: &mut Route) -> bool {
     use crate::net::inet::devconf::{self, ci};
     let cnf = &key.dev.in_dev().cnf;
     if !devconf::andconf(net, cnf, ci::ACCEPT_SOURCE_ROUTE) {
@@ -578,11 +575,11 @@ fn ip_rcv_srr(
         *rt = r.into();
         Some(local)
     };
-    let Some(h) = skb.head_mut() else {
+    let Some(h) = cow_hdr(skb) else {
         net.mib.ip.inc(IPSTATS_MIB_INDISCARDS);
         return false;
     };
-    let r = options::rcv_srr(&mut h[..ihl], &mut m, &mut to);
+    let r = options::rcv_srr(h, &mut m, &mut to);
     skb.ip_opt = m;
     match r {
         options::Srr::Done | options::Srr::Next => true,

@@ -97,7 +97,7 @@ pub fn ip_forward(net: &NetNamespace, mut skb: Box<SkBuff>, rt: &Rtable, redirec
         return answer(net, &mut skb, ty, code, mtu.to_be_bytes());
     }
     // Linux skb_cow: dropped without memory, and not counted
-    let Some(h) = skb.head_mut() else {
+    let Some(h) = ipv4::cow_hdr(&mut skb) else {
         return;
     };
     decrease_ttl(h);
@@ -154,11 +154,9 @@ fn forward_options(net: &NetNamespace, skb: &mut SkBuff, rt: &Rtable) -> bool {
             })
             .unwrap_or_default()
     };
-    let ihl = usize::from(h[0] & 0x0f) * 4;
-    let Some(h) = skb.head_mut() else {
+    let Some(h) = ipv4::cow_hdr(skb) else {
         return false;
     };
-    let h = &mut h[..ihl];
     options::forward(h, &mut m, &ours);
     if m.is_changed {
         m.is_changed = false;
