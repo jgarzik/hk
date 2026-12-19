@@ -16,7 +16,7 @@
 #                tests catch kernel accesses to user memory that bypass the
 #                uaccess helpers.
 #   NIC          Network card: virtio (default, modern virtio-net-pci) or
-#                e1000, e.g. make check NIC=e1000
+#                e1000 or e1000e, e.g. make check NIC=e1000e
 #   NO_KVM=1     Force TCG even if /dev/kvm works (KVM: x86 on x86, arm
 #                on an arm64 host)
 #   QEMU_LOG_DIR Serial log directory (default: target/qemu in this tree)

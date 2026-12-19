@@ -44,6 +44,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-e1000e"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-ext4"
 version = "0.3.0"
 dependencies = [

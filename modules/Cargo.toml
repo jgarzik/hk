@@ -11,6 +11,7 @@ members = [
     "block/virtio_blk",
     "nvme",
     "net/e1000",
+    "net/e1000e",
     "net/r8169",
     "net/virtio_net",
     "virtio/virtio_abi",

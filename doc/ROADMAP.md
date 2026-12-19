@@ -48,7 +48,9 @@ Intel Lynx Point `8086:8c02` PCS quirk implemented, real-hardware
 verification pending on Dell OptiPlex 3020); UEFI boot; RTL8168g
 (`r8169.ko` implemented with GPHY OCP/ERI, `rtl_nic/*.fw` microcode
 loading, and mock-hardware unit tests; real-hardware verification pending
-on Dell OptiPlex 3020).
+on Dell OptiPlex 3020); Intel PCIe GbE (`e1000e.ko` for 82574L / 82571–82573
+/ I217–I219 with 3-vector MSI-X, MSI, and INTx fallback, QEMU `-device
+e1000e` verified on x86-64 and aarch64).
 
 ## 10. M3 — rest of the bus/DT cleanup
 

@@ -304,7 +304,8 @@ hk/
 │   ├── Cargo.toml       # .cargo/config.toml -> ../target/modules-build
 │   ├── hk_mod/          # no_std driver/fs SDK against kernel C-ABI
 │   ├── block/           # brd, virtio_blk
-│   ├── net/             # e1000, virtio_net
+│   ├── net/             # e1000, e1000e, r8169, virtio_net
+│   ├── nvme/            # PCIe NVMe host driver
 │   ├── virtio/          # virtio_abi, virtio, virtio_pci
 │   ├── scsi/            # scsi_mod, sd_mod, sg
 │   ├── usb/             # usbcore, xhci_hcd, usb_storage, ftdi_sio
