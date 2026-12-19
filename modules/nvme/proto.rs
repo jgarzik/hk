@@ -670,7 +670,7 @@ impl IdentifyNamespaceInfo {
 
     /// Parse an active namespace from a 4 KiB Identify Namespace buffer.
     ///
-    /// Returns `None` if the buffer is too short, `NSZE == 0` (inactive), the
+    /// Returns `None` if the buffer is too short, the namespace has no capacity, the
     /// active LBA format index is out of range, or the LBA data size is invalid.
     pub fn parse(buf: &[u8]) -> Option<Self> {
         if buf.len() < Self::DATA_SIZE {
@@ -681,6 +681,10 @@ impl IdentifyNamespaceInfo {
             return None;
         }
         let ncap = read_le_u64(buf, 8);
+        // An unallocated or detached namespace can still report a size.
+        if ncap == 0 || ncap > nsze {
+            return None;
+        }
         let nuse = read_le_u64(buf, 16);
         let nlbaf = buf[25];
         let flbas = buf[26];
@@ -698,8 +702,7 @@ impl IdentifyNamespaceInfo {
             rp: buf[off + 3],
         };
         let logical_block_size = lbaf.block_size()?;
-        let shift_512 = u32::from(lbaf.ds - 9);
-        let sectors_512 = nsze.checked_shl(shift_512)?;
+        let sectors_512 = nsze.checked_mul(u64::from(logical_block_size / 512))?;
 
         Some(Self {
             nsze,

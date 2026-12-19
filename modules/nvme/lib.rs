@@ -363,6 +363,19 @@ mod tests {
         assert_eq!(ns_ext.lbaf_idx, 19);
         assert_eq!(ns_ext.logical_block_size, 4096);
 
+        // Zero capacity, impossible capacity and overflowing sector counts.
+        ns_buf[8..16].fill(0);
+        assert!(IdentifyNamespaceInfo::parse(&ns_buf).is_none());
+        ns_buf[8..16].copy_from_slice(&2049u64.to_le_bytes());
+        assert!(IdentifyNamespaceInfo::parse(&ns_buf).is_none());
+        ns_buf[0..8].copy_from_slice(&(1u64 << 61).to_le_bytes());
+        assert!(IdentifyNamespaceInfo::parse(&ns_buf).is_none());
+        ns_buf[0..8].copy_from_slice(&(u64::MAX >> 3).to_le_bytes());
+        assert_eq!(
+            IdentifyNamespaceInfo::parse(&ns_buf).unwrap().sectors_512,
+            u64::MAX - 7
+        );
+
         // NSZE == 0 -> inactive -> None
         ns_buf[0..8].fill(0);
         assert_eq!(IdentifyNamespaceInfo::parse(&ns_buf), None);
