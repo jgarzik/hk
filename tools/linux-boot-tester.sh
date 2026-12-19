@@ -94,6 +94,8 @@ if [ -z "${LINUX_KERNEL:-}" ]; then
     flock 8
     if [ ! -f "$LINUX_KERNEL" ]; then
         echo "Fetching Linux $KVER ($DEB_ARCH)..."
+        # One of an interrupted run, under the other name
+        rm -f "$KDIR"/linux-image*.deb
         if $USE_APT; then
             fetch_deb "linux-image-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb"
         else
@@ -134,7 +136,10 @@ fi
 # kernel's config from its linux-buildinfo package (small; fetched once)
 if [ -n "${KDIR:-}" ]; then
     CONFIG=$KDIR/usr/lib/linux/$KVER/config
+    exec 8>"$KDIR/.fetch.lock"
+    flock 8
     if [ ! -f "$CONFIG" ]; then
+        rm -f "$KDIR"/linux-buildinfo*.deb
         if $USE_APT; then
             fetch_deb "linux-buildinfo-$KVER" "$DEB_ARCH" "$KDIR/linux-buildinfo.deb"
         else
@@ -142,6 +147,7 @@ if [ -n "${KDIR:-}" ]; then
         fi
         dpkg-deb -x "$KDIR"/linux-buildinfo*.deb "$KDIR"
     fi
+    exec 8>&-
     for opt in VIRTIO_BLK EFI_PARTITION DEVTMPFS VFAT_FS NLS_CODEPAGE_437; do
         if ! grep -qx "CONFIG_$opt=y" "$CONFIG"; then
             echo "Linux $KVER ($DEB_ARCH): CONFIG_$opt is not =y ($CONFIG);"
