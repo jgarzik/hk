@@ -1871,10 +1871,15 @@ fn delayed_ack_timing() {
     // Two full segments are acknowledged at once
     // by the reader making room (Linux tcp_cleanup_rbuf), or on arrival
     // if the right edge advances by what arrived
+    let mss = p.a.live.mss.get() as usize;
+    // The first one measures the MSS and truesize; a window that still
+    // grows would ask for quick ACKs
+    p.send_a(&pattern(mss));
+    p.run();
     p.read_b(1 << 20);
+    p.b.rcv_ssthresh = p.b.window_clamp;
     p.b.live.quick.set(0);
     p.log.clear();
-    let mss = p.a.live.mss.get() as usize;
     p.send_a(&pattern(2 * mss));
     p.step();
     assert!(p.wire.len() == 1, "first segment: ACK delayed");
@@ -1908,7 +1913,10 @@ fn quickack_option() {
     p.send_a(&pattern(100));
     p.run();
     assert!(p.b.dack.pending, "pingpong delays the ACK");
+    // (Linux: the ACK waits for the reader, and did not need quickack)
     let mut out = Out::default();
+    p.b.recv(&mut [0; 100], 0, true, &mut out);
+    assert_eq!(wire(&out).len(), 0);
     p.b.set_quickack(1, &mut out);
     assert!(p.b.quickack());
     assert_eq!(wire(&out).len(), 1);

@@ -312,6 +312,13 @@ impl TcpCb {
         self.rcvq_space.time = self.tcp_mstamp;
     }
 
+    /// `scaling_ratio` changed: the buffer holds another window (Linux
+    /// tcp_measure_rcv_mss)
+    pub(super) fn scaling_ratio_changed(&mut self) {
+        self.window_clamp = self.win_from_space(i64::from(self.rcvbuf)).max(0) as u32;
+        self.rcvq_space.space = self.rcvq_space.space.min(self.window_clamp);
+    }
+
     /// tcp_rcv_space_adjust's growth for `copied` bytes in an RTT
     pub(super) fn rcvbuf_grow(&mut self, copied: u32) {
         let space = u64::from(self.rcvq_space.space.max(1));

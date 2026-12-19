@@ -812,3 +812,93 @@ fn owned_orphan_fin_wait2_keeps_socket() {
     assert!(!p.a_out.timewait);
     assert!(p.log.iter().any(|l| l.1 && l.2.has(flags::RST)));
 }
+
+/// A segment's measurements for the receiver
+fn seg(len: u32, flags: u8) -> crate::net::tcp::ack::SegLen {
+    crate::net::tcp::ack::SegLen {
+        len,
+        hlen: 32,
+        truesize: 2 * len,
+        flags,
+    }
+}
+
+/// A reader that takes all of a full-sized segment with PSH owes its
+/// sender the ACK at once: a window of one segment must not cost a
+/// delayed ACK each (Linux tcp_measure_rcv_mss, tcp_cleanup_rbuf)
+#[test]
+fn full_pushed_segment_acks_after_read() {
+    for (fl, acks) in [(flags::ACK | flags::PSH, 1), (flags::ACK, 0)] {
+        let mut p = Pair::new(1000);
+        p.b.live.quick.set(0);
+        p.b.live.ato.set(40);
+        p.b.dack.rcv_mss = 1000;
+        p.b.rcv_nxt = p.b.rcv_nxt.wrapping_add(1000);
+        p.b.data_recv(seg(1000, fl), p.now);
+        let mut out = Out::default();
+        p.b.cleanup_rbuf(&mut out);
+        assert_eq!(wire(&out).len(), acks, "flags {fl:#x}");
+    }
+}
+
+/// Two short segments are worth an ACK even in interactive mode
+/// (ICSK_ACK_PUSHED2), one is not
+#[test]
+fn second_short_segment_acks_interactive() {
+    let mut p = Pair::new(1000);
+    p.b.live.quick.set(0);
+    p.b.live.ato.set(40);
+    p.b.live.pingpong.set(true);
+    let mut out = Out::default();
+    p.b.data_recv(seg(10, flags::ACK | flags::PSH), p.now);
+    p.b.cleanup_rbuf(&mut out);
+    assert_eq!(wire(&out).len(), 0);
+    p.b.data_recv(seg(10, flags::ACK | flags::PSH), p.now);
+    p.b.cleanup_rbuf(&mut out);
+    assert_eq!(wire(&out).len(), 1);
+    assert!(!p.b.dack.pushed && !p.b.dack.pushed2);
+}
+
+/// The MSS estimate comes down when two segments in a row of one size
+/// could be full-sized, not for a short one with PSH; a new estimate
+/// measures truesize, and the window the buffer holds with it
+#[test]
+fn rcv_mss_follows_segments() {
+    let mut p = Pair::new(1460);
+    p.b.dack.rcv_mss = 1400;
+    p.b.data_recv(seg(1000, flags::ACK), p.now);
+    assert_eq!(p.b.dack.rcv_mss, 1400);
+    p.b.data_recv(seg(1000, flags::ACK), p.now);
+    assert_eq!(p.b.dack.rcv_mss, 1000);
+    p.b.data_recv(seg(100, flags::ACK | flags::PSH), p.now);
+    p.b.data_recv(seg(100, flags::ACK | flags::PSH), p.now);
+    assert_eq!(p.b.dack.rcv_mss, 1000);
+
+    p.b.scaling_ratio = 64;
+    p.b.window_clamp = p.b.rcvbuf / 4;
+    p.b.data_recv(seg(1200, flags::ACK), p.now);
+    assert_eq!(p.b.scaling_ratio, 128);
+    assert_eq!(p.b.window_clamp, p.b.rcvbuf / 2);
+}
+
+/// Reading what a reset connection still holds sends nothing, however
+/// its ACK was owed, and arms no timer (Linux __tcp_send_ack)
+#[test]
+fn no_ack_after_reset() {
+    let mut p = Pair::new(1000);
+    p.b.live.quick.set(0);
+    p.b.live.ato.set(40);
+    p.b.live.pingpong.set(true);
+    p.send_a(&[1; 100]);
+    p.run();
+    assert!(p.b.dack.pending && p.b.dack.pushed);
+    let mut out = Out::default();
+    p.b.set_closed(&mut out);
+    assert!(!p.b.dack.pending, "the timers' stop forgets the ACK");
+    p.b.dack.pending = true;
+    p.b.live.pingpong.set(false);
+    let mut out = Out::default();
+    assert_eq!(p.b.recv(&mut [0; 200], 0, true, &mut out), 100);
+    assert_eq!(wire(&out).len(), 0);
+    assert_eq!(p.b.dack.at, None);
+}

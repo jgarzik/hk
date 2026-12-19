@@ -15,6 +15,7 @@
 //! map; never beyond the advertised window), FIN; then data or an ACK
 //! goes out, or the delayed ACK timer is armed (`ack.rs`).
 
+use super::ack::SegLen;
 use super::cb::{
     Ins, MemKind, OOW_RATELIMIT, Out, PAWS_WRAP, RCV_SHUTDOWN, Seg, SegIn, TS_LEN, TcpCb, TcpState,
     Tmr, after, before, between, flags, skb_mstamp_us, wake,
@@ -348,7 +349,7 @@ impl TcpCb {
     }
 
     /// Header length the fast path predicts (Linux tcp_header_len)
-    fn tcp_header_len(&self) -> u32 {
+    pub(super) fn tcp_header_len(&self) -> u32 {
         HLEN as u32 + self.opt_len()
     }
 
@@ -432,8 +433,9 @@ impl TcpCb {
         skb.dev = None;
         skb.tcp_mut().end_seq = s.seq.wrapping_add(len as u32);
         self.stats.bytes_received += len as u64;
+        let seg = SegLen::of(&skb);
         self.rcv_queue(skb);
-        self.data_recv(len as u32, truesize as u32, now);
+        self.data_recv(seg, now);
         if s.ack != self.snd_una {
             self.rcv_ack(s, now, flag::DATA, out);
         } else {
@@ -1401,8 +1403,10 @@ impl TcpCb {
             }
             let m = core::mem::take(&mut self.ooo.merged);
             self.net_add(LINUX_MIB_TCPOFOMERGE, m);
-            if ins == Ins::Queued {
-                // Linux tcp_data_queue_ofo: an skb kept grows the window
+            if ins == Ins::Queued && self.is_sack() {
+                // Linux tcp_data_queue_ofo: an skb kept grows the window,
+                // but not without SACK, where only an ACK that repeats
+                // the window counts as a duplicate
                 self.grow_window(len as u32, truesize, true);
             }
             // Linux tcp_data_queue_ofo: "Disable header prediction"
@@ -1412,6 +1416,7 @@ impl TcpCb {
             return;
         }
         let had_ooo = !self.ooo.is_empty();
+        let seg = SegLen::of(&skb);
         self.rcv_queue(skb);
         // Linux tcp_ofo_queue: bytes below RCV.NXT as it starts are
         // D-SACKed
@@ -1428,7 +1433,7 @@ impl TcpCb {
         if self.selective_acks.n != 0 {
             self.sack_remove();
         }
-        self.data_recv(len as u32, truesize, now);
+        self.data_recv(seg, now);
         if had_ooo {
             self.ack_now = true;
         }

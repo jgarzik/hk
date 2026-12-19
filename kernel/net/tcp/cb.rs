@@ -1965,20 +1965,22 @@ impl TcpCb {
 
     /// After reading (Linux tcp_cleanup_rbuf): send an owed ACK when
     /// more than a segment is unacknowledged or the reader emptied the
-    /// queue after a small segment; advertise a window that doubled (or
-    /// opened from zero) right away
-    fn cleanup_rbuf(&mut self, out: &mut Out) {
+    /// queue after a pushed segment (in interactive mode, after two);
+    /// advertise a window that doubled (or opened from zero) right away
+    pub(super) fn cleanup_rbuf(&mut self, out: &mut Out) {
+        let pushed = self.dack.pushed2 || (self.dack.pushed && !self.live.pingpong.get());
+        if self.dack.pending
+            && (self.rcv_nxt.wrapping_sub(self.rcv_wup) > self.dack.rcv_mss
+                || (pushed && self.rmem_alloc() == 0))
+        {
+            self.send_ack(out);
+            return;
+        }
+        // No window to offer once the peer is done sending
         if !matches!(
             self.state,
             TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
         ) {
-            return;
-        }
-        if self.dack.pending
-            && (self.rcv_nxt.wrapping_sub(self.rcv_wup) > self.dack.rcv_mss
-                || (self.dack.pushed && !self.live.pingpong.get() && self.rcv_bytes == 0))
-        {
-            self.send_ack(out);
             return;
         }
         let cur = self.rcv_wnd();
@@ -2503,6 +2505,10 @@ impl TcpCb {
     pub(super) fn stop_timers(&mut self) {
         self.live.tmr.set(None);
         self.live.wait_at.set(None);
+        // Linux inet_csk_clear_xmit_timers: no ACK is owed any more
+        self.dack.pending = false;
+        self.dack.pushed = false;
+        self.dack.pushed2 = false;
         self.dack.at = None;
         self.live.keep_at.set(None);
     }
