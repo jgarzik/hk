@@ -199,7 +199,7 @@ impl HwState {
 
     /// RTL8168g hardware quirk: gate PHY MCU interrupts around PHY power-down.
     fn rtl8168g_phy_suspend_quirk(&self, io: &impl RegIo, bmcr_val: u16) {
-        if matches!(self.mac_version, MacVersion::Ver40 | MacVersion::Ver41) {
+        if self.mac_version == MacVersion::Ver40 {
             if bmcr_val & mii::BMCR_RESET != 0 || bmcr_val & mii::BMCR_PDOWN == 0 {
                 self.eri_modify(io, 0x1A8, 0xFC00_0000, 0);
             } else {
@@ -335,6 +335,52 @@ impl HwState {
         res
     }
 
+    fn phy_param(&mut self, io: &impl RegIo, index: u16, clear: u16, set: u16) {
+        self.phy_write(io, mii::PAGE_SELECT, 0x0a43);
+        self.phy_write(io, 0x13, index);
+        if let Some(old) = self.phy_read(io, 0x14) {
+            self.phy_write(io, 0x14, (old & !clear) | set);
+        }
+        self.phy_write(io, mii::PAGE_SELECT, 0);
+    }
+
+    // RTL8168g-1 calibration depends on two analog strap bits. A failed
+    // read cannot select a calibration value for the corresponding field.
+    fn tune_8168g_1(&mut self, io: &impl RegIo) {
+        if let Some(v) = self.phy_ocp_read(io, 0xa460) {
+            let bias = if v & 0x100 == 0 { 0x8000 } else { 0 };
+            self.phy_modify_paged(io, 0xbcc, 0x12, 0x8000, bias);
+        }
+        if let Some(v) = self.phy_ocp_read(io, 0xa466) {
+            self.phy_modify_paged(io, 0xc41, 0x15, 2, (v >> 7) & 2);
+        }
+
+        // Auto speed down and 10 Mb/s low-power tuning.
+        self.phy_modify_paged(io, 0xa44, 0x11, 0, 0x0c);
+        self.phy_modify_paged(io, 0xbcc, 0x14, 0x100, 0);
+        self.phy_modify_paged(io, 0xa44, 0x11, 0, 0xc0);
+        self.phy_param(io, 0x8084, 0x6000, 0);
+        self.phy_modify_paged(io, 0xa43, 0x10, 0, 0x1003);
+
+        // EEE fallback and microcontroller low-pass filter.
+        self.phy_modify_paged(io, 0xa4b, 0x11, 0, 4);
+        self.phy_param(io, 0x8012, 0, 0x8000);
+        self.phy_modify_paged(io, 0xc42, 0x11, 0x2000, 0x4000);
+
+        // The switching regulator latches each edge, including repeated values.
+        self.phy_write(io, mii::PAGE_SELECT, 0xbcd);
+        self.phy_write(io, 0x14, 0x5065);
+        self.phy_write(io, 0x14, 0xd065);
+        self.phy_write(io, mii::PAGE_SELECT, 0xbc8);
+        self.phy_write(io, 0x11, 0x5655);
+        self.phy_write(io, mii::PAGE_SELECT, 0xbcd);
+        for value in [0x1065, 0x9065, 0x1065] {
+            self.phy_write(io, 0x14, value);
+        }
+        self.phy_write(io, mii::PAGE_SELECT, 0);
+        self.phy_modify_paged(io, 0xa43, 0x10, 4, 0);
+    }
+
     /// Initialize PHY microcode, RTL8168g tuning, and Gigabit auto-negotiation.
     pub fn init_phy(
         &mut self,
@@ -357,10 +403,14 @@ impl HwState {
             self.apply_firmware(io, fw)?;
         }
 
-        if matches!(self.mac_version, MacVersion::Ver40 | MacVersion::Ver41) {
-            // Disable ALDPS and enable auto speed down (Linux r8169_phy_config.c).
-            self.phy_modify_paged(io, 0x0A44, 0x11, 0, (1 << 3) | (1 << 2));
-            self.phy_modify_paged(io, 0x0A43, 0x10, 1 << 2, 0);
+        if self.mac_version == MacVersion::Ver40 {
+            self.tune_8168g_1(io);
+        }
+        if matches!(
+            self.mac_version,
+            MacVersion::Ver40 | MacVersion::Ver42 | MacVersion::Ver43 | MacVersion::Ver44
+        ) {
+            self.phy_modify_paged(io, 0xa43, 0x11, 0, 1 << 4);
         }
 
         // Advertise 10/100 (and 1000-Full on GMII parts) and kick auto-negotiation.
@@ -510,7 +560,7 @@ impl HwState {
         let cfg3 = io.read8(reg::CONFIG3);
         io.write8(reg::CONFIG3, cfg3 & !config::CFG3_RDY_TO_L23);
 
-        if matches!(self.mac_version, MacVersion::Ver40 | MacVersion::Ver41) {
+        if self.mac_version == MacVersion::Ver40 {
             const E_INFO_8168G_1: &[(u16, u16, u16)] = &[
                 (0x00, 0x0008, 0x0000),
                 (0x0C, 0x3FF0, 0x0820),
@@ -518,6 +568,21 @@ impl HwState {
                 (0x19, 0x8000, 0x0000),
             ];
             self.ephy_init(io, E_INFO_8168G_1);
+        } else if matches!(self.mac_version, MacVersion::Ver42 | MacVersion::Ver43) {
+            self.ephy_init(
+                io,
+                &[
+                    (0x00, 0x0008, 0),
+                    (0x0c, 0x3ff0, 0x0820),
+                    (0x19, 0xffff, 0x7c00),
+                    (0x1e, 0xffff, 0x20eb),
+                    (0x0d, 0xffff, 0x1666),
+                    (0x00, 0xffff, 0x10a3),
+                    (0x06, 0xffff, 0xf050),
+                    (0x04, 0, 0x0010),
+                    (0x1d, 0x4000, 0),
+                ],
+            );
         }
     }
 

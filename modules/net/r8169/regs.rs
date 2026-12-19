@@ -327,7 +327,6 @@ pub enum MacVersion {
     Ver38,
     Ver39,
     Ver40,
-    Ver41,
     Ver42,
     Ver43,
     Ver44,
@@ -356,7 +355,6 @@ impl MacVersion {
                 | Self::Ver37
                 | Self::Ver38
                 | Self::Ver40
-                | Self::Ver41
                 | Self::Ver42
                 | Self::Ver43
                 | Self::Ver44
@@ -467,7 +465,7 @@ const CHIP_TABLE: &[ChipEntry] = &[
             fw_name: Some("rtl_nic/rtl8168h-2.fw"),
         },
     },
-    // RTL8168g family (Dell OptiPlex 3020 = 0x4c0 / 0x4c1)
+    // RTL8168g family (Dell OptiPlex 3020 = 0x4c0)
     ChipEntry {
         mask: 0x7CF,
         val: 0x5C8,
@@ -483,15 +481,6 @@ const CHIP_TABLE: &[ChipEntry] = &[
         info: ChipInfo {
             mac_version: MacVersion::Ver42,
             name: "RTL8168gu/8111gu",
-            fw_name: Some("rtl_nic/rtl8168g-3.fw"),
-        },
-    },
-    ChipEntry {
-        mask: 0x7CF,
-        val: 0x4C1,
-        info: ChipInfo {
-            mac_version: MacVersion::Ver41,
-            name: "RTL8168g/8111g",
             fw_name: Some("rtl_nic/rtl8168g-3.fw"),
         },
     },
@@ -954,11 +943,8 @@ mod tests {
         assert!(c40.mac_version.supports_msi());
         assert!(c40.mac_version.supports_csum_v2());
 
-        // RTL8168g rev 2: XID 0x4c1
-        let c41 = identify_chip(0x4C1, true).unwrap();
-        assert_eq!(c41.mac_version, MacVersion::Ver41);
-        assert_eq!(c41.fw_name, Some("rtl_nic/rtl8168g-3.fw"));
-        assert!(c41.mac_version.is_8168g_up());
+        // Never program an unidentified revision with guessed PHY firmware.
+        assert!(identify_chip(0x4C1, true).is_none());
 
         // RTL8168gu vs RTL8106eus (non-gmii 0x8136)
         let c42 = identify_chip(0x509, true).unwrap();

@@ -31,6 +31,7 @@ struct MockState {
     reset_polls_left: usize,
     gphy_busy_polls: usize,
     gphy_timeout: bool,
+    phy_writes: Vec<(u32, u16)>,
     phyar_busy_polls: usize,
     bmcr_reset_polls_left: usize,
     delays_us: Vec<u64>,
@@ -50,6 +51,7 @@ impl MockState {
             reset_polls_left: 2,
             gphy_busy_polls: 1,
             gphy_timeout: false,
+            phy_writes: Vec::new(),
             phyar_busy_polls: 1,
             bmcr_reset_polls_left: 0,
             delays_us: Vec::new(),
@@ -255,6 +257,7 @@ impl RegIo for MockNic {
                 let ocp_reg = (val >> ocp::REG_SHIFT) & 0xFFFE;
                 if val & ocp::FLAG != 0 {
                     let data = (val & ocp::DATA_MASK) as u16;
+                    st.phy_writes.push((ocp_reg, data));
                     st.gphy_ocp.insert(ocp_reg, data);
                     if ocp_reg == OCP_STD_PHY_BASE && data & mii::BMCR_RESET != 0 {
                         st.bmcr_reset_polls_left = 2;
@@ -544,11 +547,8 @@ fn firmware_executes_against_mock_rtl8168g_hardware() {
 
     // `ocp_base` restored to standard page 0 despite firmware leaving 0x0BCD.
     assert_eq!(hw.ocp_base, OCP_STD_PHY_BASE);
-    // Paged PHY register 0xA432 modified properly.
-    assert_eq!(
-        nic.st.borrow().gphy_ocp.get(&0xA432),
-        Some(&((0x00F0 | 0x0005) & 0xFFEF))
-    );
+    // EEE enables bit 4 again after the firmware cleared it.
+    assert_eq!(nic.st.borrow().gphy_ocp.get(&0xA432), Some(&0x00f5));
     // MAC MCU write landed at 0xE800 + 0x04 = 0xE804.
     assert_eq!(nic.st.borrow().mac_ocp.get(&0xE804), Some(&0x4242));
     // BMCR_RESET cleared and auto-neg enabled + restarted.
@@ -697,4 +697,54 @@ fn tx_ring_roundtrip_with_wrap_and_reclaim() {
     }
 
     assert_eq!(sent, 20);
+}
+
+#[test]
+fn rtl8168g_calibration_tracks_straps_and_regulator_order() {
+    for strap in [0, 0x100] {
+        let nic = MockNic::new_rtl8168g();
+        let mut hw = HwState::new(MacVersion::Ver40, true, 0);
+        nic.st.borrow_mut().gphy_ocp.extend([
+            (0xa460, strap),
+            (0xa466, strap),
+            (0xbcc4, 0x8001),
+            (0xc41a, 3),
+            (0xc422, 0x2001),
+        ]);
+        hw.init_phy(&nic, None).unwrap();
+        let st = nic.st.borrow();
+        assert_eq!(st.gphy_ocp[&0xbcc4], if strap == 0 { 0x8001 } else { 1 });
+        assert_eq!(st.gphy_ocp[&0xc41a], if strap == 0 { 1 } else { 3 });
+        assert_eq!(st.gphy_ocp[&0xc422], 0x4001);
+        assert_eq!(st.gphy_ocp[&0xa442] & 0xcc, 0xcc);
+        assert_eq!(st.gphy_ocp[&0xa432] & 0x10, 0x10);
+        assert!(st.phy_writes.windows(6).any(|w| w
+            == [
+                (0xbcd8, 0x5065),
+                (0xbcd8, 0xd065),
+                (0xbc82, 0x5655),
+                (0xbcd8, 0x1065),
+                (0xbcd8, 0x9065),
+                (0xbcd8, 0x1065)
+            ]));
+        assert_eq!(hw.ocp_base, OCP_STD_PHY_BASE);
+    }
+}
+
+#[test]
+fn rtl8168gu_and_fast_ethernet_use_second_ephy_sequence() {
+    for rev in [MacVersion::Ver42, MacVersion::Ver43] {
+        let nic = MockNic::new_rtl8168g();
+        let mut hw = HwState::new(rev, rev == MacVersion::Ver42, 0);
+        nic.st.borrow_mut().ephy.extend([(4, 1), (0x1d, 0xffff)]);
+        hw.init_phy(&nic, None).unwrap();
+        hw.hw_start(&nic, 0x1000, 0x2000);
+        let st = nic.st.borrow();
+        assert_eq!(st.gphy_ocp[&0xa432] & 0x10, 0x10);
+        assert!(!st.gphy_ocp.contains_key(&0xbcd8));
+        assert_eq!(st.ephy[&0], 0x10a3);
+        assert_eq!(st.ephy[&4], 0x11);
+        assert_eq!(st.ephy[&0x1d], 0xbfff);
+        assert_eq!(st.ephy[&0x1e], 0x20eb);
+    }
 }

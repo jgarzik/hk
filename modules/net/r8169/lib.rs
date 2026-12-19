@@ -296,6 +296,10 @@ mod driver {
         }
 
         fn open(&self, nd: NetDevBorrow) -> ModResult<()> {
+            let io = self.io();
+            if !self.hw.lock().hw_reset(&io) {
+                return Err(EIO);
+            }
             let rx_dma = {
                 let mut rx = self.rx.lock();
                 let rx = rx.as_mut().ok_or(ENODEV)?;
@@ -308,10 +312,8 @@ mod driver {
                 tx.reset_descriptors();
                 tx.dma_addr_raw()
             };
-            let io = self.io();
             {
                 let mut hw = self.hw.lock();
-                let _ = hw.hw_reset(&io);
                 hw.write_mac(&io, self.mac);
                 if let Err(e) = hw.init_phy(&io, self.fw.as_ref()) {
                     printkln!("r8169: PHY firmware apply failed ({:?}), continuing", e);
@@ -512,7 +514,8 @@ mod driver {
                 hw.hw_quiesce(&io);
             }
             // Drop IRQ handler BEFORE releasing IRQ vectors and DMA rings.
-            if let Some(slot) = self.irq.lock().take() {
+            let slot = self.irq.lock().take();
+            if let Some(slot) = slot {
                 drop(slot.handler);
                 drop(slot._vectors);
             }
@@ -523,8 +526,8 @@ mod driver {
             }
             let weak = d.netdev.lock().take();
             drop(weak);
-            d.free_rings();
             d.pci().disable_device();
+            d.free_rings();
         }
     }
 
@@ -631,7 +634,8 @@ mod driver {
         hw_state.irq_mask_and_ack(&io);
         hw_state.hw_init(&io);
         if !hw_state.hw_reset(&io) {
-            printkln!("r8169: warning: MAC reset timed out");
+            printkln!("r8169: MAC reset timed out");
+            return Err(EIO);
         }
 
         let mac = match hw_state.read_mac(&io) {
