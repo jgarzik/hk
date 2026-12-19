@@ -63,9 +63,18 @@ pub struct NetNamespace {
     /// The user namespace that owns it (Linux net->user_ns)
     pub user_ns: Arc<super::UserNamespace>,
 
-    /// Network devices in this namespace (registration = ifindex order;
-    /// Linux dev_base_head): read under RCU, changed under RTNL
+    /// Network devices in this namespace, by ascending ifindex (Linux
+    /// dev_base_head and dev_by_index, whose order dumps use): read under
+    /// RCU, changed under RTNL
     devices: RcuList<DevList>,
+
+    /// Counts the changes of `devices`, never 0 (Linux
+    /// net->dev_base_seq): written under RTNL, read by dumps
+    dev_base_seq: AtomicU32,
+
+    /// Counts the changes of the devices' IPv4 addresses (Linux
+    /// net->ipv4.dev_addr_genid): a lock-free counter
+    pub dev_addr_genid: AtomicU32,
 
     /// Next interface index (Linux dev_new_index; lo gets 1)
     next_ifindex: AtomicU32,
@@ -263,6 +272,8 @@ impl NetNamespace {
             ns,
             user_ns,
             devices: RcuList::new(),
+            dev_base_seq: AtomicU32::new(1),
+            dev_addr_genid: AtomicU32::new(0),
             next_ifindex: AtomicU32::new(1),
             fib,
             nexthops: crate::net::inet::nexthop::NhTable::new(),
@@ -364,7 +375,7 @@ impl NetNamespace {
             .unwrap()
     }
 
-    /// This namespace's devices in registration order, while `g` is
+    /// This namespace's devices by ascending ifindex, while `g` is
     /// held (Linux for_each_netdev_rcu)
     pub fn devices_rcu<'a>(
         &'a self,
@@ -373,7 +384,7 @@ impl NetNamespace {
         self.devices.iter(g)
     }
 
-    /// References to this namespace's devices (registration order), for
+    /// References to this namespace's devices (by ascending ifindex), for
     /// work done per device outside RCU
     pub fn devices(&self) -> Vec<Arc<NetDevice>> {
         self.devices.snapshot()
@@ -423,7 +434,7 @@ impl NetNamespace {
         dev.set_registered(&dev);
         // Linux inetdev_init from the NETDEV_REGISTER notifier
         dev.in_dev().init(self, &dev.name());
-        self.devices.push_back(dev.clone());
+        self.list_device(dev.clone());
         // NETDEV_REGISTER: rules naming it take its index (Linux
         // fib_rules_event's attach_rules)
         self.fib.rules.attach(&dev);
@@ -453,10 +464,22 @@ impl NetNamespace {
         }
     }
 
-    /// Link an already-created device into this namespace's device list
-    /// (used by `dev_change_net_namespace` under RTNL).
+    /// Link a device, its ifindex set, into this namespace's device list
+    /// (Linux list_netdevice; RTNL held, or the namespace not yet listed)
     pub fn list_device(&self, dev: Arc<NetDevice>) {
-        self.devices.push_back(dev);
+        let idx = dev.ifindex();
+        self.devices.insert_before(dev, |d| d.ifindex() > idx);
+        self.dev_base_seq_inc();
+    }
+
+    /// Linux dev_base_seq_inc: 0 would mean "not counted"
+    fn dev_base_seq_inc(&self) {
+        let v = self.dev_base_seq.load(Ordering::Relaxed).wrapping_add(1);
+        self.dev_base_seq.store(v.max(1), Ordering::Release);
+    }
+
+    pub fn dev_base_seq(&self) -> u32 {
+        self.dev_base_seq.load(Ordering::Acquire)
     }
 
     /// Take a device off this namespace's list (Linux
@@ -464,7 +487,9 @@ impl NetNamespace {
     /// `net::unregister_netdevice`): no lookup finds it again, and no
     /// reader still walks over it on return; its ifindex is never reused
     pub fn unlist_device(&self, dev: &NetDevice) {
-        drop(self.devices.remove_first(|d| core::ptr::eq(d, dev)));
+        let gone = self.devices.remove_first(|d| core::ptr::eq(d, dev));
+        self.dev_base_seq_inc();
+        drop(gone);
     }
 }
 

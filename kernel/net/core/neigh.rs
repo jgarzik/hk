@@ -1512,6 +1512,17 @@ impl NeighTable {
         self.nht.read(g).heads.iter().flat_map(move |b| b.iter(g))
     }
 
+    /// Every entry with its bucket, bucket by bucket, while `g` is held
+    /// (a dump's resumable walk, Linux neigh_dump_table)
+    pub fn iter_buckets<'a>(
+        &'a self,
+        g: &'a RcuReadGuard,
+    ) -> impl Iterator<Item = (u32, &'a Neighbour)> + 'a {
+        (0u32..)
+            .zip(self.nht.read(g).heads.iter())
+            .flat_map(move |(b, h)| h.iter(g).map(move |n| (b, n)))
+    }
+
     /// The entry for `key` on `dev`, as dumps report it
     pub fn info(&self, dev: &NetDevice, key: &Key) -> Option<NeighInfo> {
         let g = rcu::read_lock();

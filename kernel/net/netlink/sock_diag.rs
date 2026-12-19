@@ -8,11 +8,9 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::mem::size_of;
 
 use super::attr::{Hdr, NLMSG_HDRLEN, NlBuf, align, nlmsg_new};
-use super::rtnetlink::DUMP_SIZE;
 use super::{
     Creds, DumpCb, NLM_F_ACK, NLM_F_DUMP, NLM_F_MULTI, NLM_F_REQUEST, NLMSG_MIN_TYPE, NlSock, ack,
     kernel_skb,
@@ -571,10 +569,9 @@ fn fill_netlink(
 }
 
 impl DumpCb for DiagDump {
-    fn fill(&mut self, sk: &NlSock, buf: &mut Vec<u8>) -> Result<bool, KernelError> {
+    fn fill(&mut self, sk: &NlSock, nb: &mut NlBuf<'_>) -> Result<bool, KernelError> {
         let net = sk.net();
         let (mt, f, seq, pid) = (self.msg_type, self.flags, self.seq, self.pid);
-        let mut nb = NlBuf::new(buf, DUMP_SIZE);
         let mut idx = 0usize;
         let mut full = false;
 
@@ -598,7 +595,7 @@ impl DumpCb for DiagDump {
                         idx += 1;
                         return true;
                     }
-                    match fill_inet(&mut nb, &e, ext, mt, f, seq, pid) {
+                    match fill_inet(nb, &e, ext, mt, f, seq, pid) {
                         Ok(()) => {
                             idx += 1;
                             self.skip = idx;
@@ -627,7 +624,7 @@ impl DumpCb for DiagDump {
                         idx += 1;
                         return true;
                     }
-                    match fill_unix(&mut nb, &e, show, mt, f, seq, pid) {
+                    match fill_unix(nb, &e, show, mt, f, seq, pid) {
                         Ok(()) => {
                             idx += 1;
                             self.skip = idx;
@@ -646,7 +643,7 @@ impl DumpCb for DiagDump {
                         idx += 1;
                         return true;
                     }
-                    match fill_packet(&mut nb, &e, show, mt, f, seq, pid) {
+                    match fill_packet(nb, &e, show, mt, f, seq, pid) {
                         Ok(()) => {
                             idx += 1;
                             self.skip = idx;
@@ -668,7 +665,7 @@ impl DumpCb for DiagDump {
                         idx += 1;
                         return true;
                     }
-                    match fill_netlink(&mut nb, &e, show, mt, f, seq, pid) {
+                    match fill_netlink(nb, &e, show, mt, f, seq, pid) {
                         Ok(()) => {
                             idx += 1;
                             self.skip = idx;

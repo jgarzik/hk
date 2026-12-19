@@ -254,13 +254,6 @@ TCP (`net/tcp/`):
   pingpong mode, so it may be delayed and ride on the reply).
 
 Netlink (`net/netlink/`):
-- Dump parts are 8 KiB whatever the reader's buffer: one of 4 KiB gets
-  MSG_TRUNC and loses entries (Linux netlink_dump starts below a page
-  and grows to the largest recvmsg seen). `DiagDump` leaves no room for
-  NLMSG_DONE, so its last part can pass 8 KiB.
-- Dumps resume by position: one deleted entry makes another vanish or
-  repeat, and NLM_F_DUMP_INTR is never set (Linux resumes by ifindex,
-  address index, trie key, bucket).
 - sock_diag: inet dumps ignore sport and dport, and want both NLM_F_DUMP
   bits.
 - Strict dumps: the route filter ignores protocol, type and RTA_OIF, a
@@ -269,8 +262,6 @@ Netlink (`net/netlink/`):
 - A new link is announced before and after its flags. A veth whose peer
   is asked to be up is created (Linux: ENOTCONN, the peer being opened
   before the pair is tied, `create_veth`).
-- Low: a dump part is lost silently when its `Arc` cannot be allocated;
-  dump parts pass the socket filter by.
 
 AF_UNIX (`net/unix/`):
 - **The collector can purge a live socket's queue on weakly ordered

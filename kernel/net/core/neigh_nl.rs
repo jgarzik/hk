@@ -509,29 +509,29 @@ pub fn dump_req(p: &[u8], strict: bool, ext: &ExtAck) -> Result<NeighFilter, Ker
     Ok(f)
 }
 
-/// `net`'s neighbours a dump with `f` lists, under `g` (Linux
+/// `net`'s neighbours a dump with `f` lists, and their buckets, under `g` (Linux
 /// neigh_dump_table)
 pub fn dump_neighs<'a>(
     g: &'a crate::sync::rcu::RcuReadGuard,
     net: &'a NetNamespace,
     f: NeighFilter,
-) -> impl Iterator<Item = &'a Neighbour> + 'a {
+) -> impl Iterator<Item = (u32, &'a Neighbour)> + 'a {
     arp_tbl()
-        .iter_rcu(g)
-        .filter(move |n| n.dev.net_is(net) && !f.filtered(Some(&n.dev)))
+        .iter_buckets(g)
+        .filter(move |(_, n)| n.dev.net_is(net) && !f.filtered(Some(&n.dev)))
 }
 
-/// `net`'s proxy entries a dump with `f` lists, under `g` (Linux
+/// `net`'s proxy entries a dump with `f` lists, and their chains, under `g` (Linux
 /// pneigh_dump_table)
 pub fn dump_pneighs<'a>(
     g: &'a crate::sync::rcu::RcuReadGuard,
     net: &'a NetNamespace,
     f: NeighFilter,
-) -> impl Iterator<Item = &'a PneighEntry> + 'a {
+) -> impl Iterator<Item = (u32, &'a PneighEntry)> + 'a {
     arp_tbl()
         .phash
         .iter(g, net)
-        .filter(move |n| !f.filtered(n.dev.as_deref()))
+        .filter(move |(_, n)| !f.filtered(n.dev.as_deref()))
 }
 
 #[cfg(test)]

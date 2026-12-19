@@ -461,7 +461,7 @@ pub fn proc_net_arp(net: &crate::net::NetNamespace) -> Vec<u8> {
         for n in arp_tbl().iter_rcu(&g).filter(|n| n.dev.net_is(net)) {
             arp_format_neigh_entry(m, n);
         }
-        let pn = arp_tbl().phash.iter(&g, net);
+        let pn = arp_tbl().phash.iter(&g, net).map(|(_, n)| n);
         for n in pn {
             arp_format_pneigh_entry(m, n);
         }

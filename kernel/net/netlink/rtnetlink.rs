@@ -8,8 +8,8 @@
 //! dumps are EAFNOSUPPORT) and EAFNOSUPPORT for changes. NEW/DEL/SET
 //! need CAP_NET_ADMIN.
 //!
-//! Dumps are resumable cursors (`RtDump`): parts of at most `DUMP_SIZE`
-//! bytes are produced as the reader drains its queue, NLMSG_DONE last.
+//! Dumps are resumable cursors (`RtDump`): parts are produced as the
+//! reader drains its queue, each from the key where the last one ended.
 
 use crate::util::kalloc::try_box;
 use alloc::sync::Arc;
@@ -196,9 +196,6 @@ const NHA_FDB: u16 = 11;
 const NHA_OP_FLAGS: u16 = 14;
 const NHA_MAX: u16 = 14;
 const NHA_OP_FLAG_RESP_GRP_RESVD_0: u32 = 1 << 1;
-
-/// Largest dump datagram
-pub const DUMP_SIZE: usize = 8192;
 
 /// Result of handling one request
 enum Done {
@@ -468,15 +465,28 @@ fn bad(e: KernelError, m: &'static str) -> DumpKind {
     DumpKind::Bad(e, Some(m))
 }
 
-/// A resumable rtnetlink dump: `pos` counts the objects already sent;
-/// each part re-snapshots the table and continues from there (Linux
-/// cb->args), so changes between parts are tolerated like on Linux
+/// Where a dump goes on (Linux cb->ctx): the key of the object its next
+/// part begins with, in ascending order of the walk, and the index among
+/// those of one key. Links: the ifindex; addresses: the device's, and
+/// the index on its list; routes: table, prefix, index; neighbours: the
+/// bucket, and the index in it; rules: the index; nexthops: the id.
+type DumpPos = ([u32; 3], usize);
+
+/// A resumable rtnetlink dump
 struct RtDump {
     kind: DumpKind,
     flags: u16,
     seq: u32,
     pid: u32,
-    pos: usize,
+    pos: DumpPos,
+    /// `DumpCb::base_seq`
+    base_seq: u32,
+}
+
+/// The walk order of route `e` of table `table` (`FibTable.entries`):
+/// tables by descending id, prefixes longest first, then by address
+fn route_pos(table: u32, e: &FibEntry) -> [u32; 3] {
+    [!table, 32 - u32::from(e.dst_len.min(32)), e.dst.to_u32()]
 }
 
 impl RtDump {
@@ -499,48 +509,39 @@ impl RtDump {
             flags,
             seq: h.seq,
             pid: sk.portid(),
-            pos: 0,
+            pos: DumpPos::default(),
+            base_seq: 0,
         }
     }
 
-    /// Fill messages for the objects of `items` past `pos` into the
-    /// part while they fit (Linux: a dump's fill meets EMSGSIZE, the
-    /// part ends there and the next resumes at that object); one too
-    /// large for an empty part ends the dump with EMSGSIZE. `items` may
+    /// Put the objects of `items`, each with its key, from `pos` on into
+    /// the part while they fit (Linux: a dump's fill meets EMSGSIZE, the
+    /// part ends there and the next resumes at that object). `items` may
     /// be an RCU walk: nothing here allocates.
-    fn take_nl<T>(
+    fn take<T>(
         &mut self,
         nb: &mut NlBuf<'_>,
-        items: impl IntoIterator<Item = T>,
+        items: impl IntoIterator<Item = ([u32; 3], T)>,
         f: impl Fn(&mut NlBuf<'_>, T) -> Result<(), KernelError>,
     ) -> Result<bool, KernelError> {
-        for it in items.into_iter().skip(self.pos) {
-            if let Err(e) = f(nb, it) {
-                return if nb.is_empty() { Err(e) } else { Ok(false) };
+        let mut at = DumpPos::default();
+        for (key, it) in items {
+            at = if key == at.0 { at } else { (key, 0) };
+            if at >= self.pos {
+                let r = f(nb, it);
+                if !fit(nb, r)? {
+                    self.pos = at;
+                    return Ok(false);
+                }
             }
-            self.pos += 1;
+            at.1 += 1;
         }
-        // Leave room for NLMSG_DONE in the same part, like Linux
-        Ok(nb.len() + NLMSG_HDRLEN + 4 <= DUMP_SIZE || nb.is_empty())
-    }
-
-    /// Append messages for `items[pos..]` while they fit in a part
-    fn take<T>(&mut self, buf: &mut Vec<u8>, items: &[T], f: impl Fn(&T) -> Vec<u8>) -> bool {
-        for it in items.iter().skip(self.pos) {
-            let m = f(it);
-            if !buf.is_empty() && buf.len() + m.len() > DUMP_SIZE {
-                return false;
-            }
-            buf.extend_from_slice(&m);
-            self.pos += 1;
-        }
-        // Leave room for NLMSG_DONE in the same part, like Linux
-        buf.len() + NLMSG_HDRLEN + 4 <= DUMP_SIZE || buf.is_empty()
+        Ok(true)
     }
 }
 
 impl DumpCb for RtDump {
-    fn fill(&mut self, sk: &NlSock, buf: &mut Vec<u8>) -> Result<bool, KernelError> {
+    fn fill(&mut self, sk: &NlSock, nb: &mut NlBuf<'_>) -> Result<bool, KernelError> {
         let net = sk.net();
         let (f, seq, pid) = (self.flags, self.seq, self.pid);
         match self.kind {
@@ -549,19 +550,26 @@ impl DumpCb for RtDump {
             DumpKind::Link => {
                 // Linux rtnl_dump_ifinfo: each part filled under RTNL
                 let _r = rtnl::lock();
+                self.base_seq = net.dev_base_seq();
                 let devs = net.devices();
-                Ok(self.take(buf, &devs, |d| fill_link(d, RTM_NEWLINK, f, seq, pid, 0)))
+                let devs = devs.iter().map(|d| ([d.ifindex(), 0, 0], d));
+                self.take(nb, devs, |nb, d| {
+                    nb.put_raw(&fill_link(d, RTM_NEWLINK, f, seq, pid, 0))
+                })
             }
             DumpKind::Addr(only) => {
                 // Linux inet_dump_ifaddr: devices and addresses walked
                 // under RCU, filled into the part as they are reached
                 let g = crate::sync::rcu::read_lock();
+                if only == 0 {
+                    self.base_seq = ifaddr::inet_base_seq(net);
+                }
                 let addrs = net
                     .devices_rcu(&g)
                     .filter(|d| only == 0 || d.ifindex() == only)
-                    .flat_map(|d| d.in_dev().addrs(&g).map(move |a| (d, a)));
-                let mut nb = NlBuf::new(buf, DUMP_SIZE);
-                self.take_nl(&mut nb, addrs, |nb, (d, a)| {
+                    .flat_map(|d| d.in_dev().addrs(&g).map(move |a| (d, a)))
+                    .map(|(d, a)| ([d.ifindex(), 0, 0], (d, a)));
+                self.take(nb, addrs, |nb, (d, a)| {
                     fill_addr(nb, d, a, RTM_NEWADDR, f, seq, pid)
                 })
             }
@@ -571,19 +579,18 @@ impl DumpCb for RtDump {
                 let g = crate::sync::rcu::read_lock();
                 let rts = net
                     .fib
-                    .entries(&g)
-                    .filter(|e| table == 0 || e.table == table);
-                let mut nb = NlBuf::new(buf, DUMP_SIZE);
-                self.take_nl(&mut nb, rts, |nb, e| {
+                    .tables(&g)
+                    .filter(|t| table == 0 || t.id == table)
+                    .flat_map(|t| t.entries(&g).map(move |e| (route_pos(t.id, e), e)));
+                self.take(nb, rts, |nb, e| {
                     fill_route(nb, e, RTM_NEWROUTE, f, seq, pid)
                 })
             }
             DumpKind::Neigh(nf) if nf.proxy => {
                 // Linux pneigh_dump_table: the chains walked under RCU
                 let g = crate::sync::rcu::read_lock();
-                let ns = neigh_nl::dump_pneighs(&g, net, nf);
-                let mut nb = NlBuf::new(buf, DUMP_SIZE);
-                self.take_nl(&mut nb, ns, |nb, n| {
+                let ns = neigh_nl::dump_pneighs(&g, net, nf).map(|(b, n)| ([b, 0, 0], n));
+                self.take(nb, ns, |nb, n| {
                     neigh_nl::fill_pneigh(nb, n, RTM_NEWNEIGH, f, seq, pid)
                 })
             }
@@ -592,9 +599,8 @@ impl DumpCb for RtDump {
                 // each entry of the namespace filled as it is reached
                 let g = crate::sync::rcu::read_lock();
                 let now = crate::net::neigh::now_ms();
-                let ns = neigh_nl::dump_neighs(&g, net, nf);
-                let mut nb = NlBuf::new(buf, DUMP_SIZE);
-                self.take_nl(&mut nb, ns, |nb, n| {
+                let ns = neigh_nl::dump_neighs(&g, net, nf).map(|(b, n)| ([b, 0, 0], n));
+                self.take(nb, ns, |nb, n| {
                     neigh_nl::fill_neigh(nb, &n.info(now), RTM_NEWNEIGH, f, seq, pid)
                 })
             }
@@ -602,20 +608,25 @@ impl DumpCb for RtDump {
                 // Linux dump_rules: the list walked under RCU
                 let g = crate::sync::rcu::read_lock();
                 let rules = &net.fib.rules;
-                let mut nb = NlBuf::new(buf, DUMP_SIZE);
-                self.take_nl(&mut nb, rules.iter(&g), |nb, r| {
+                let rs = rules.iter(&g).map(|r| ([0; 3], r));
+                self.take(nb, rs, |nb, r| {
                     crate::net::fib_rules::fill_rule(nb, rules, &g, r, RTM_NEWRULE, f, seq, pid)
                 })
             }
             DumpKind::Nexthop(nf) => {
                 let g = crate::sync::rcu::read_lock();
+                self.base_seq = net.nexthops.base_seq();
                 let nhs = net.nexthops.iter(&g).filter(|n| nf.matches(n));
-                let mut nb = NlBuf::new(buf, DUMP_SIZE);
-                self.take_nl(&mut nb, nhs, |nb, n| {
+                let nhs = nhs.map(|n| ([n.id, 0, 0], n));
+                self.take(nb, nhs, |nb, n| {
                     fill_nexthop(nb, n, RTM_NEWNEXTHOP, f, seq, pid)
                 })
             }
         }
+    }
+
+    fn base_seq(&self) -> u32 {
+        self.base_seq
     }
 
     fn ext_msg(&self) -> Option<&'static str> {
@@ -2494,7 +2505,7 @@ fn nhmsg(p: &[u8]) -> Result<NhMsg, KernelError> {
 
 /// Parse `NHA_GROUP` array of `struct nexthop_grp`.
 fn parse_nh_group(data: &[u8]) -> Result<Vec<(u32, u32)>, KernelError> {
-    // Bounded so NHA_GROUP and compat RTA_MULTIPATH always fit within DUMP_SIZE
+    // Bounded so NHA_GROUP and compat RTA_MULTIPATH always fit a part
     // and u16 nla_len without aborting RTM_GETNEXTHOP / RTM_GETROUTE dumps.
     const MAX_NH_GROUP_MEMBERS: usize = 256;
     if data.is_empty() || !data.len().is_multiple_of(NH_GRP_LEN) {

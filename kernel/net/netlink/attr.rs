@@ -253,6 +253,28 @@ impl<'a> NlBuf<'a> {
         Ok(())
     }
 
+    /// A NUL-terminated string attribute (Linux nla_put_string)
+    pub fn put_str(&mut self, ty: u16, s: &str) -> Result<(), KernelError> {
+        let len =
+            u16::try_from(NLA_HDRLEN + s.len() + 1).map_err(|_| KernelError::MessageTooLong)?;
+        self.room(attr_size(s.len() + 1))?;
+        self.buf.extend_from_slice(&len.to_ne_bytes());
+        self.buf.extend_from_slice(&ty.to_ne_bytes());
+        self.buf.extend_from_slice(s.as_bytes());
+        // The NUL, and the padding
+        let pad = align(s.len() + 1) - s.len();
+        self.buf.extend_from_slice(&[0; 4][..pad]);
+        Ok(())
+    }
+
+    /// Set `flags` in the first message's header, if there is one
+    pub fn flag_first(&mut self, flags: u16) {
+        if let Some(f) = self.buf.get_mut(6..8) {
+            let v = u16::from_ne_bytes([f[0], f[1]]) | flags;
+            f.copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+
     /// A u16 attribute (Linux nla_put_u16)
     pub fn put_u16(&mut self, ty: u16, v: u16) -> Result<(), KernelError> {
         self.put(ty, &v.to_ne_bytes())
@@ -264,7 +286,8 @@ impl<'a> NlBuf<'a> {
     }
 
     /// Append raw already-aligned bytes (e.g. `struct rtnexthop` inside
-    /// `RTA_MULTIPATH` or `struct nexthop_grp` entries inside `NHA_GROUP`)
+    /// `RTA_MULTIPATH`, `struct nexthop_grp` entries inside `NHA_GROUP`, a
+    /// whole message built elsewhere)
     pub fn put_raw(&mut self, data: &[u8]) -> Result<(), KernelError> {
         self.room(data.len())?;
         self.buf.extend_from_slice(data);

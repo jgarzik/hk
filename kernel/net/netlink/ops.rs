@@ -221,6 +221,7 @@ impl ProtoOps for NlSock {
         if flags & MSG_OOB != 0 {
             return Err(KernelError::OperationNotSupported);
         }
+        self.note_recvmsg_len(m.data.len());
         let skb = self.recv(flags & MSG_PEEK != 0, flags & MSG_DONTWAIT != 0)?;
         let cb = super::nl_cb(&skb);
         let data = skb.data();

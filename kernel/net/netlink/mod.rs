@@ -18,10 +18,14 @@
 //! not fit are dropped and reported once as ENOBUFS (Linux
 //! netlink_overrun; not with NETLINK_NO_ENOBUFS); user-to-user unicast
 //! waits for room or fails with EAGAIN. Dumps are resumable (Linux
-//! netlink_dump): a `DumpCb` cursor produces <= 8 KB NLM_F_MULTI parts,
-//! the first at request time, later ones as recvmsg drains the queue to
-//! half of rcvbuf; NLMSG_DONE ends it. A second dump while one runs is
-//! EBUSY.
+//! netlink_dump): a `DumpCb` fills NLM_F_MULTI parts, the first at
+//! request time, later ones as recvmsg drains the queue to half of
+//! rcvbuf; NLMSG_DONE ends it. A part takes less than a page, or as much
+//! as the largest buffer the socket was read with (up to 32 KiB). A
+//! cursor is the key of the next object, so that entries removed or
+//! added meanwhile neither hide nor repeat others; where the table
+//! counts its changes, a part after one carries NLM_F_DUMP_INTR. A
+//! second dump while one runs is EBUSY.
 //!
 //! ## Locking
 //!
@@ -63,6 +67,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use self::attr::NlBuf;
 use crate::mm::page_alloc::Gfp;
 use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
 use crate::sync::UniqueOwner;
@@ -109,6 +114,8 @@ pub const NLM_F_REQUEST: u16 = 0x01;
 pub const NLM_F_MULTI: u16 = 0x02;
 pub const NLM_F_ACK: u16 = 0x04;
 pub const NLM_F_ECHO: u16 = 0x08;
+/// The table changed since the dump's last part
+pub const NLM_F_DUMP_INTR: u16 = 0x10;
 pub const NLM_F_DUMP_FILTERED: u16 = 0x20;
 pub const NLM_F_ROOT: u16 = 0x100;
 pub const NLM_F_MATCH: u16 = 0x200;
@@ -344,6 +351,9 @@ pub struct NlSock {
     congested: AtomicBool,
     /// Messages dropped on overrun
     drops: AtomicU32,
+    /// Largest buffer it was read with, up to `PART_MAX`: the size of
+    /// the next dump parts (Linux nlk->max_recvmsg_len)
+    max_recvmsg_len: AtomicUsize,
     /// Running dump (Linux netlink_callback, under nlk->cb_mutex)
     dump: crate::sync::Mutex<Option<Dump>>,
     /// A dump is set (Linux cb_running): written under `dump`, read
@@ -372,11 +382,27 @@ pub struct NlSock {
     me: Weak<NlSock>,
 }
 
-/// A dump producer (Linux netlink_callback.dump): appends the next
-/// messages to `buf` (at least one if any are left, at most about
-/// `rtnetlink::DUMP_SIZE` bytes); `Ok(true)` when finished
+/// Smallest dump part (Linux NLMSG_GOODSIZE: a page less an skb's
+/// shared info), which a reader's buffer of a page holds
+const PART_MIN: usize = 4096 - SKB_OVERHEAD;
+/// Largest dump part (Linux SKB_WITH_OVERHEAD(32768))
+const PART_MAX: usize = 32768 - SKB_OVERHEAD;
+/// Linux sizeof(struct skb_shared_info), aligned
+const SKB_OVERHEAD: usize = 320;
+
+/// A dump producer (Linux netlink_callback.dump)
 pub trait DumpCb: Send {
-    fn fill(&mut self, sk: &NlSock, buf: &mut Vec<u8>) -> Result<bool, KernelError>;
+    /// Put the next messages in the empty part `nb`, as many as fit;
+    /// `Ok(true)` when there are no more. An object too large for an
+    /// empty part is EMSGSIZE, which ends the dump. Nothing that failed
+    /// to fit is lost: the next call begins with it.
+    fn fill(&mut self, sk: &NlSock, nb: &mut NlBuf<'_>) -> Result<bool, KernelError>;
+
+    /// The table's change count as the last `fill` saw it (Linux
+    /// cb->seq); 0: not counted
+    fn base_seq(&self) -> u32 {
+        0
+    }
 
     /// The message of the error a dump ended with (Linux cb->extack's
     /// _msg, sent in NLMSG_DONE with NETLINK_EXT_ACK)
@@ -385,9 +411,86 @@ pub trait DumpCb: Send {
     }
 }
 
+/// The result of putting one object in a dump part: whether it went in.
+/// One too large for an empty part is the dump's error.
+pub fn fit(nb: &NlBuf<'_>, r: Result<(), KernelError>) -> Result<bool, KernelError> {
+    match r {
+        Ok(()) => Ok(true),
+        Err(KernelError::MessageTooLong) if !nb.is_empty() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// A running dump (Linux nlk->cb)
 struct Dump {
     cb: Box<dyn DumpCb>,
     seq: u32,
+    /// `DumpCb::base_seq` of the part before (Linux cb->prev_seq)
+    prev_seq: u32,
+    /// What NLMSG_DONE will say: there is nothing left to dump (Linux
+    /// nlk->dump_done_errno)
+    done: Option<i32>,
+}
+
+impl Dump {
+    /// Fill the next part; true if NLMSG_DONE is in it, which waits for
+    /// a part of its own if this one has no room left (Linux
+    /// netlink_dump)
+    fn part(&mut self, sk: &NlSock, nb: &mut NlBuf<'_>) -> bool {
+        if self.done.is_none() {
+            self.done = match self.cb.fill(sk, nb) {
+                Ok(true) => Some(0),
+                Ok(false) if !nb.is_empty() => None,
+                Ok(false) => Some(-KernelError::MessageTooLong.errno()),
+                Err(e) => Some(-e.errno()),
+            };
+        }
+        let intr = self.changed();
+        if intr {
+            nb.flag_first(NLM_F_DUMP_INTR);
+        }
+        let Some(err) = self.done else {
+            return false;
+        };
+        let f = if intr && nb.is_empty() {
+            NLM_F_DUMP_INTR
+        } else {
+            0
+        };
+        self.put_done(sk, nb, err, f).is_ok()
+    }
+
+    /// The table changed since the part before (Linux
+    /// nl_dump_check_consistent)
+    fn changed(&mut self) -> bool {
+        let s = self.cb.base_seq();
+        let prev = core::mem::replace(&mut self.prev_seq, s);
+        prev != 0 && s != prev
+    }
+
+    /// NLMSG_DONE with `err` (Linux netlink_dump_done): with
+    /// NETLINK_EXT_ACK and an error message, NLM_F_ACK_TLVS and
+    /// NLMSGERR_ATTR_MSG after the error
+    fn put_done(
+        &self,
+        sk: &NlSock,
+        nb: &mut NlBuf<'_>,
+        err: i32,
+        flags: u16,
+    ) -> Result<(), KernelError> {
+        let msg = self.cb.ext_msg().filter(|_| sk.has_flag(sflags::EXT_ACK));
+        let tlvs = if msg.is_some() { NLM_F_ACK_TLVS } else { 0 };
+        let flags = NLM_F_MULTI | flags | tlvs;
+        let m = nb.msg_put(NLMSG_DONE, flags, self.seq, sk.portid(), &err.to_ne_bytes())?;
+        match msg.map_or(Ok(()), |s| nb.put_str(NLMSGERR_ATTR_MSG, s)) {
+            Ok(()) => nb.msg_end(m),
+            Err(e) => {
+                nb.msg_cancel(m);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Next negative autobind port id (Linux netlink_autobind rover)
@@ -409,6 +512,7 @@ impl NlSock {
             flags: AtomicU32::new(0),
             congested: AtomicBool::new(false),
             drops: AtomicU32::new(0),
+            max_recvmsg_len: AtomicUsize::new(0),
             dump: crate::sync::Mutex::new(None),
             running: AtomicBool::new(false),
             dead: AtomicBool::new(false),
@@ -676,7 +780,7 @@ impl NlSock {
     /// attached cBPF socket filter first (dropping silently without ENOBUFS),
     /// then drops with an ENOBUFS overrun when the receive buffer is full
     /// (Linux netlink_unicast/broadcast from the kernel, MSG_DONTWAIT). Dump
-    /// parts enqueue directly without calling `queue`.
+    /// parts run the filter themselves (`dump_step`).
     pub fn queue(&self, mut skb: SkBuff) -> bool {
         if !self.run_filter(&mut skb) {
             return true;
@@ -826,7 +930,7 @@ impl NlSock {
             }
             // Never wait on an empty queue while a dump is pending: its
             // next part always fits an empty buffer
-            if self.dump_step() {
+            if self.dump_step()? {
                 continue;
             }
             timeo = self.sk.wait(timeo, || self.readable())?;
@@ -843,26 +947,63 @@ impl NlSock {
     }
 
     /// Start a dump (Linux netlink_dump_start): EBUSY while one runs;
-    /// the first part is queued now, the rest as the reader drains
+    /// the first part is queued now, the rest as the reader drains.
+    /// Without memory for it the dump does not start.
     pub fn dump_start(&self, cb: Box<dyn DumpCb>, seq: u32) -> Result<(), KernelError> {
         {
             let mut d = self.dump.lock();
             if d.is_some() {
                 return Err(KernelError::Busy);
             }
-            *d = Some(Dump { cb, seq });
+            *d = Some(Dump {
+                cb,
+                seq,
+                prev_seq: 0,
+                done: None,
+            });
             self.running.store(true, Ordering::Release);
         }
-        self.dump_step();
-        Ok(())
+        self.dump_step().map(drop).inspect_err(|_| self.dump_end())
     }
 
-    /// Continue a running dump once at most half the buffer is used
+    /// Forget the running dump
+    fn dump_end(&self) {
+        let dump = {
+            let mut d = self.dump.lock();
+            self.running.store(false, Ordering::Release);
+            d.take()
+        };
+        drop(dump);
+    }
+
+    /// Continue a running dump once at most half the buffer is used; no
+    /// memory for a part is the next read's ENOBUFS, and the dump goes
+    /// on after it
     fn dump_more(&self) {
         let half = self.sk.rcvbuf() as usize / 2;
-        if self.rmem.load(Ordering::Acquire) <= half {
-            self.dump_step();
+        if self.rmem.load(Ordering::Acquire) <= half
+            && let Err(e) = self.dump_step()
+        {
+            self.sk.set_err(e);
         }
+    }
+
+    /// Record that the socket is read with a buffer of `len` bytes
+    fn note_recvmsg_len(&self, len: usize) {
+        self.max_recvmsg_len
+            .fetch_max(len.min(PART_MAX), Ordering::Relaxed);
+    }
+
+    /// The buffer of a dump part and its size: the reader's, if memory
+    /// for it is at hand, or `PART_MIN`
+    fn part_buf(&self) -> Result<(Vec<u8>, usize), KernelError> {
+        let want = self.max_recvmsg_len.load(Ordering::Relaxed);
+        if want > PART_MIN
+            && let Ok(v) = crate::util::kalloc::with_gfp(Gfp::NOWAIT, || attr::nlmsg_new(want))
+        {
+            return Ok((v, want));
+        }
+        Ok((attr::nlmsg_new(PART_MIN)?, PART_MIN))
     }
 
     /// Queue the next part of the running dump if it fits; ends with
@@ -872,60 +1013,43 @@ impl NlSock {
     /// object (even one larger than rcvbuf, admitted into an empty
     /// buffer like Linux's first skb) or ends the dump, and the cursor
     /// only moves forward, so objects removed mid-dump cannot stall it.
-    /// Returns whether a part was queued.
-    fn dump_step(&self) -> bool {
-        if self.dump.lock().is_none() {
-            return false;
+    /// Returns whether a part was made; ENOBUFS, the dump unchanged, if
+    /// there is no memory for one.
+    fn dump_step(&self) -> Result<bool, KernelError> {
+        if !self.running.load(Ordering::Acquire) {
+            return Ok(false);
         }
-        // One part, NLMSG_DONE included (fill leaves room for it), one
-        // slab object
-        let mut buf = Vec::with_capacity(rtnetlink::DUMP_SIZE);
+        // All memory before the cursor moves: nothing filled is lost
+        let no_room = |_| KernelError::NoBufferSpace;
+        let (mut buf, size) = self.part_buf().map_err(no_room)?;
+        let mut arc = try_arc_gfp(kernel_skb(Vec::new(), 0), Gfp::KERNEL).map_err(no_room)?;
         let mut d = self.dump.lock();
         let Some(st) = d.as_mut() else {
-            return false;
+            return Ok(false);
         };
         let r = self.rmem.load(Ordering::Acquire);
         if r != 0 && r >= self.sk.rcvbuf() as usize {
-            return false;
+            return Ok(false);
         }
-        let done = match st.cb.fill(self, &mut buf) {
-            Ok(false) => None,
-            Ok(true) => Some(0),
-            Err(e) => Some(-e.errno()),
-        };
-        if let Some(err) = done {
-            buf.extend_from_slice(&self.dump_done(st, err));
+        if st.part(self, &mut NlBuf::new(&mut buf, size)) {
             *d = None;
             self.running.store(false, Ordering::Release);
         }
         // Admission was checked above (a racing notification may push
         // rmem past rcvbuf, which Linux also allows for one skb). Queued
-        // under the dump lock (sleeping: the skb's Arc is allocated
-        // there, before the queue lock) so parts stay in order; readers
-        // are woken after it is dropped.
-        let skb = kernel_skb(buf, 0);
-        let ts = skb.truesize();
-        if let Ok(skb) = try_arc_gfp(skb, Gfp::KERNEL) {
-            self.rmem.fetch_add(ts, Ordering::AcqRel);
-            self.enqueue(skb);
+        // under the dump lock so that parts stay in order; readers are
+        // woken after it is dropped.
+        let mut skb = kernel_skb(buf, 0);
+        if self.run_filter(&mut skb)
+            && let Some(p) = Arc::get_mut(&mut arc)
+        {
+            self.rmem.fetch_add(skb.truesize(), Ordering::AcqRel);
+            *p = skb;
+            self.enqueue(arc);
         }
         drop(d);
         self.sk.data_ready();
-        true
-    }
-
-    /// The NLMSG_DONE ending dump `st` with `err` (Linux
-    /// netlink_dump_done): with NETLINK_EXT_ACK and an error message,
-    /// NLM_F_ACK_TLVS and NLMSGERR_ATTR_MSG after the error
-    fn dump_done(&self, st: &Dump, err: i32) -> Vec<u8> {
-        let msg = st.cb.ext_msg().filter(|_| self.has_flag(sflags::EXT_ACK));
-        let flags = NLM_F_MULTI | if msg.is_some() { NLM_F_ACK_TLVS } else { 0 };
-        let mut m = attr::Msg::new(NLMSG_DONE, flags, st.seq, self.portid());
-        m.put(&err.to_ne_bytes());
-        if let Some(s) = msg {
-            m.str(NLMSGERR_ATTR_MSG, s);
-        }
-        m.finish()
+        Ok(true)
     }
 
     /// Send `data` to `dst` from this socket with the sender's `creds`
@@ -980,12 +1104,7 @@ impl NlSock {
     /// running dump, mark the socket dead, purge the receive queue and
     /// wake senders waiting for room in it (they fail ECONNREFUSED)
     pub fn release(&self) {
-        let dump = {
-            let mut d = self.dump.lock();
-            self.running.store(false, Ordering::Release);
-            d.take()
-        };
-        drop(dump);
+        self.dump_end();
         // Dead first: a subscription racing the release cannot put it
         // back on a multicast list
         self.dead.store(true, Ordering::Release);

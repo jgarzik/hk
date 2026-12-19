@@ -15,12 +15,12 @@ use crate::net::ethtool::{
     ETH_SS_PRIV_FLAGS, ETH_SS_STATS, ETH_SS_TEST, FEATURE_NAMES, LINK_MODE_NAMES, MSG_CLASS_NAMES,
     STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stats_count,
 };
-use crate::net::netlink::attr::{Attrs, Hdr, Msg, NLA_F_NESTED, NLA_HDRLEN, NLMSG_HDRLEN, align};
+use crate::net::netlink::attr::{Attrs, Hdr, Msg, NLA_F_NESTED, NLA_HDRLEN, NlBuf, align};
+use crate::net::netlink::fit;
 use crate::net::netlink::genetlink::{
     GENL_ADMIN_PERM, GENL_CMD_CAP_DO, GENL_CMD_CAP_DUMP, GENL_ID_ETHTOOL, GenlFamily, GenlHdr,
     GenlMcastGroup, GenlOp,
 };
-use crate::net::netlink::rtnetlink::DUMP_SIZE;
 use crate::net::netlink::{DumpCb, NLM_F_DUMP, NLM_F_MULTI, NlSock, kernel_skb};
 use crate::net::rtnl::{self, RtnlGuard};
 use crate::util::error::KernelError;
@@ -589,28 +589,32 @@ fn fill_for_dev(
 
 struct EthDump {
     req: EthReq,
-    pos: usize,
+    /// Ifindex it goes on from (Linux ctx->pos_ifindex)
+    ifindex: u32,
     seq: u32,
     pid: u32,
 }
 
 impl DumpCb for EthDump {
-    fn fill(&mut self, sk: &NlSock, buf: &mut Vec<u8>) -> Result<bool, KernelError> {
-        let limit = DUMP_SIZE.saturating_sub(NLMSG_HDRLEN + 4);
-        let devs = sk.net().devices();
-        for dev in devs.iter().skip(self.pos) {
-            let r = rtnl::lock();
-            match fill_for_dev(&r, self.req, dev, NLM_F_MULTI, self.seq, self.pid) {
+    fn fill(&mut self, sk: &NlSock, nb: &mut NlBuf<'_>) -> Result<bool, KernelError> {
+        for dev in sk.net().devices() {
+            if dev.ifindex() < self.ifindex {
+                continue;
+            }
+            let g = rtnl::lock();
+            let msg = fill_for_dev(&g, self.req, &dev, NLM_F_MULTI, self.seq, self.pid);
+            drop(g);
+            match msg {
                 Ok(msg) => {
-                    if !buf.is_empty() && buf.len() + msg.len() > limit {
+                    let r = nb.put_raw(&msg);
+                    if !fit(nb, r)? {
+                        self.ifindex = dev.ifindex();
                         return Ok(false);
                     }
-                    buf.extend_from_slice(&msg);
                 }
                 Err(KernelError::OperationNotSupported) => {}
                 Err(e) => return Err(e),
             }
-            self.pos += 1;
         }
         Ok(true)
     }
@@ -654,7 +658,7 @@ fn dispatch(
                 }
                 let cb: Box<dyn DumpCb> = try_box(EthDump {
                     req,
-                    pos: 0,
+                    ifindex: 0,
                     seq: h.seq,
                     pid: sk.portid(),
                 })?;

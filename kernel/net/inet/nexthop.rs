@@ -9,7 +9,10 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
@@ -289,7 +292,11 @@ impl Nexthop {
 
 /// Per-namespace nexthop table (sorted by ascending `id`).
 pub struct NhTable {
+    /// By ascending id
     entries: RcuList<NhLink>,
+    /// Counts its changes, never 0 (Linux net->nexthop.seq): written
+    /// under RTNL, read by dumps
+    seq: AtomicU32,
 }
 
 impl Default for NhTable {
@@ -302,7 +309,18 @@ impl NhTable {
     pub fn new() -> Self {
         Self {
             entries: RcuList::new(),
+            seq: AtomicU32::new(1),
         }
+    }
+
+    /// Linux nh_base_seq_inc
+    fn base_seq_inc(&self) {
+        let v = self.seq.load(Relaxed).wrapping_add(1);
+        self.seq.store(v.max(1), Release);
+    }
+
+    pub fn base_seq(&self) -> u32 {
+        self.seq.load(Acquire)
     }
 
     /// Iterate all live nexthops under an RCU read guard.
@@ -526,6 +544,7 @@ pub fn nexthop_add(
     net.nexthops
         .entries
         .insert_before(Arc::clone(&nh), |x| x.id > id);
+    net.nexthops.base_seq_inc();
     rtnetlink::notify_nexthop(net, &nh, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
     Ok(nh)
 }
@@ -620,6 +639,7 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
 
     // 4. Unlink `nh` from the table, notify `RTM_DELNEXTHOP`, defer RCU free.
     if let Some(unlinked) = net.nexthops.entries.remove_first(|x| x.id == id) {
+        net.nexthops.base_seq_inc();
         rtnetlink::notify_nexthop(net, unlinked.item(), rtnetlink::RTM_DELNEXTHOP, nl);
         unlinked.defer();
     }

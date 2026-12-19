@@ -8,7 +8,8 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::attr::{Attrs, Hdr, Msg, NLA_F_NESTED, NLMSG_HDRLEN, align};
+use super::attr::{Attrs, Hdr, Msg, NLA_F_NESTED, NLMSG_HDRLEN, NlBuf, align};
+use super::fit;
 use super::{
     Creds, DumpCb, NLM_F_ACK, NLM_F_DUMP, NLM_F_MULTI, NLM_F_REQUEST, NLMSG_MIN_TYPE, NlSock, ack,
     kernel_skb,
@@ -185,14 +186,12 @@ struct CtrlDump {
 }
 
 impl DumpCb for CtrlDump {
-    fn fill(&mut self, _sk: &NlSock, buf: &mut Vec<u8>) -> Result<bool, KernelError> {
-        let limit = super::rtnetlink::DUMP_SIZE.saturating_sub(NLMSG_HDRLEN + 4);
-        while self.idx < FAMILIES.len() {
-            let msg = build_family_msg(FAMILIES[self.idx], NLM_F_MULTI, self.seq, self.pid);
-            if !buf.is_empty() && buf.len() + msg.len() > limit {
+    fn fill(&mut self, _sk: &NlSock, nb: &mut NlBuf<'_>) -> Result<bool, KernelError> {
+        while let Some(fam) = FAMILIES.get(self.idx) {
+            let r = nb.put_raw(&build_family_msg(fam, NLM_F_MULTI, self.seq, self.pid));
+            if !fit(nb, r)? {
                 return Ok(false);
             }
-            buf.extend_from_slice(&msg);
             self.idx += 1;
         }
         Ok(true)

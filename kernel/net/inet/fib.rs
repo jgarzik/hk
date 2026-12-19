@@ -473,9 +473,10 @@ pub struct FlowKey {
 /// One routing table (Linux struct fib_table)
 pub struct FibTable {
     pub id: u32,
-    /// Routes, longest prefix first; within a prefix the highest TOS
-    /// first, then by priority, then in insertion order (Linux a trie
-    /// leaf's fa_list); read under RCU, changed under RTNL
+    /// Routes, longest prefix first, those of one length by address (a
+    /// dump resumes by that key); within a prefix the highest TOS first,
+    /// then by priority, then in insertion order (Linux a trie leaf's
+    /// fa_list); read under RCU, changed under RTNL
     entries: RcuList<FibLink>,
     /// Default routes (Linux tb_num_default), changed under RTNL
     num_default: AtomicU32,
@@ -662,8 +663,9 @@ impl FibTable {
                 self.entries.insert_before(new, |x| {
                     x.dst_len < len
                         || (x.dst_len == len
-                            && x.dst == dst
-                            && (x.tos < tos || (x.tos == tos && x.priority > prio)))
+                            && (x.dst > dst
+                                || (x.dst == dst
+                                    && (x.tos < tos || (x.tos == tos && x.priority > prio)))))
                 });
             }
         }

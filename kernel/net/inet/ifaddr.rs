@@ -564,10 +564,23 @@ pub fn inet_insert_ifa(
     if dev.is_up() {
         fib::fib_sync_up(rtnl, net, dev);
     }
+    addr_genid_bump(net);
     if let Some(delay) = ifa.next_event_ms(now_ms()) {
         schedule_lifetime_check(delay);
     }
     Ok(())
+}
+
+/// The addresses of `net` changed (Linux fib_inetaddr_event)
+fn addr_genid_bump(net: &NetNamespace) {
+    net.dev_addr_genid.fetch_add(1, Ordering::Release);
+}
+
+/// The change count of `net`'s addresses and devices, never 0 (Linux
+/// inet_base_seq)
+pub fn inet_base_seq(net: &NetNamespace) -> u32 {
+    let genid = net.dev_addr_genid.load(Ordering::Acquire);
+    genid.wrapping_add(net.dev_base_seq()).max(1)
 }
 
 /// An address unlinked from its device's list and the hash (Linux
@@ -616,6 +629,7 @@ fn inet_unlink_ifa(
     };
     rtnetlink::notify_addr(net, dev, gone.ifa(), rtnetlink::RTM_DELADDR, nl);
     fib::fib_inetaddr_down(rtnl, net, dev, gone.ifa());
+    addr_genid_bump(net);
     gone.free();
     true
 }
@@ -688,6 +702,7 @@ fn inet_del_ifa_inner(
             if dev.is_up() {
                 fib::fib_sync_up(rtnl, net, dev);
             }
+            addr_genid_bump(net);
         }
         return;
     }
@@ -760,6 +775,7 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
         fib::fib_add_ifaddr(rtnl, net, dev, &ifa);
     }
     fib::fib_sync_up(rtnl, net, dev);
+    addr_genid_bump(net);
 }
 
 /// Device went down (Linux fib_netdev_event NETDEV_DOWN): routes through

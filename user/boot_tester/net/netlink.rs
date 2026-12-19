@@ -1206,12 +1206,13 @@ fn test_dump_resume() {
         }
     }
     tiny_rcvbuf(small.fd);
+    // Before any large read of this socket, which makes the parts large
+    let (seen, done, err, parts) = route_dump(&mut small, false);
     // Link messages (~1 KB+) exceed half of the minimal buffer each
     let links = small.dump(&mut Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0)), &mut |_| {});
     if links < 2 {
         return fail_why(N, b"small rcvbuf: link dump", links as i64);
     }
-    let (seen, done, err, parts) = route_dump(&mut small, false);
     let (seen2, done2, busy, _) = route_dump(&mut nl, true);
     let (proc_len, proc_seen) = proc_routes();
     for i in 0..N_ROUTES {

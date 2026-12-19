@@ -227,17 +227,17 @@ impl PneighTable {
         })
     }
 
-    /// `net`'s entries, chain by chain, while `g` is held (a dump's
-    /// resumable walk, Linux pneigh_dump_table)
+    /// `net`'s entries with their chains' numbers, chain by chain, while
+    /// `g` is held (a dump's resumable walk, Linux pneigh_dump_table)
     pub fn iter<'a>(
         &'a self,
         g: &'a RcuReadGuard,
         net: &'a NetNamespace,
-    ) -> impl Iterator<Item = &'a PneighEntry> + 'a {
-        self.heads
-            .iter()
-            .flat_map(move |h| h.iter(g))
-            .filter(move |n| n.net_id == net.id)
+    ) -> impl Iterator<Item = (u32, &'a PneighEntry)> + 'a {
+        (0u32..)
+            .zip(&self.heads)
+            .flat_map(move |(b, h)| h.iter(g).map(move |n| (b, n)))
+            .filter(move |(_, n)| n.net_id == net.id)
     }
 
     /// Remove the entries of a namespace going away, the device-less
