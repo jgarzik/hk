@@ -30,7 +30,8 @@ pub fn run_tests() {
 
 /// The pair, set up
 struct Wire {
-    /// Link index of the wire's end
+    /// Link indices: the host's end, the wire's
+    host: u32,
     wire: u32,
     /// Packet socket on the wire's end
     fd: i32,
@@ -57,7 +58,12 @@ impl Wire {
         t.eq(b"neighbour", r, 0);
         let mac = mac_of(&mut nl, host)?;
         let fd = bound(SOCK_RAW, ETH_P_ALL, wire as i32);
-        (!t.failed()).then_some(Self { wire, fd, mac })
+        (!t.failed()).then_some(Self {
+            host,
+            wire,
+            fd,
+            mac,
+        })
     }
 
     /// Put a frame from `src` to `dst` on the wire

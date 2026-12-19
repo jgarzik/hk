@@ -695,6 +695,11 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
         return;
     }
 
+    if skb.pkt_type == PktType::Loopback {
+        // It starts at its network header, and no tap takes it (Linux
+        // packet_rcv drops PACKET_LOOPBACK)
+        return crate::net::ipv4::ip_rcv(skb);
+    }
     let Some(ethertype) = ethernet::eth_type_trans(&mut skb, &dev) else {
         dev.stats.inc_rx_errors();
         return;

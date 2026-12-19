@@ -123,6 +123,9 @@ pub enum PktType {
     OtherHost,
     /// Sent by us (taps only)
     Outgoing,
+    /// Our own broadcast, looped back above the link layer: IP only,
+    /// no taps
+    Loopback,
 }
 
 impl PktType {
@@ -134,6 +137,7 @@ impl PktType {
             PktType::Multicast => 2,
             PktType::OtherHost => 3,
             PktType::Outgoing => 4,
+            PktType::Loopback => 5,
         }
     }
 }

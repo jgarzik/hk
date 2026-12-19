@@ -277,7 +277,7 @@ pub fn input_key(
     if saddr.is_multicast() || saddr.is_broadcast() {
         return Err(KernelError::InvalidArgument);
     }
-    if daddr.is_broadcast() {
+    if daddr.is_broadcast() || (saddr.is_unspecified() && daddr.is_unspecified()) {
         let dev = lo()?;
         let mtu = dev.mtu();
         return Ok(Rtable {
@@ -749,9 +749,12 @@ pub fn classify(
         // lo only carries our own traffic, already routed on output: a
         // broadcast keeps that route's type (Linux keeps the output
         // dst, RTCF_BROADCAST, on a looped skb)
-        return if daddr.is_unspecified() {
+        return if daddr.is_unspecified() && !saddr.is_unspecified() {
             IpInput::Drop("zero destination")
-        } else if daddr.is_broadcast() || addr_type(daddr) == RouteType::Broadcast {
+        } else if daddr.is_unspecified()
+            || daddr.is_broadcast()
+            || addr_type(daddr) == RouteType::Broadcast
+        {
             IpInput::Broadcast
         } else {
             IpInput::Local
@@ -761,9 +764,10 @@ pub fn classify(
     if saddr.is_loopback() || daddr.is_loopback() {
         return IpInput::Drop("loopback address on non-loopback device");
     }
-    // Limited broadcast may come from 0.0.0.0 (DHCP); another source is
-    // validated (Linux brd_input's fib_validate_source)
-    if daddr.is_broadcast() {
+    // Limited broadcast may come from 0.0.0.0 (DHCP), and 0.0.0.0 to
+    // 0.0.0.0 is one; another source is validated (Linux brd_input's
+    // fib_validate_source)
+    if daddr.is_broadcast() || (saddr.is_unspecified() && daddr.is_unspecified()) {
         return if saddr.is_unspecified() || !ours(saddr) {
             IpInput::Broadcast
         } else {
@@ -840,6 +844,8 @@ mod tests {
             IpInput::Broadcast
         );
         assert_eq!(eth(ip(10, 0, 2, 2), ip(10, 0, 2, 255)), IpInput::Broadcast);
+        // The oldest form of one (Linux: saddr == 0 && daddr == 0)
+        assert_eq!(eth(ip(0, 0, 0, 0), ip(0, 0, 0, 0)), IpInput::Broadcast);
         // Zero source only for limited broadcast
         assert!(matches!(
             eth(ip(0, 0, 0, 0), ip(10, 0, 2, 255)),

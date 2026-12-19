@@ -236,9 +236,6 @@ IPv4, ARP and routing:
   device reference, so `netdev_run_todo` waits forever. Linux drops the
   whole route on NETDEV_UNREGISTER. Also after the device moved to
   another namespace.
-- **A host does not receive its own broadcasts** (`ipv4.rs ip_output`):
-  no looped copy (Linux ip_mc_output); `classify` would drop it as a
-  martian, so it must keep the output route.
 - Routes are not ordered by TOS: a TOS-0 route hides one with a TOS for
   the same prefix (Linux fib_find_alias).
 - A gateway is not looked up in the route's own table first (Linux
@@ -251,8 +248,7 @@ IPv4, ARP and routing:
   locks the metric and drops DF).
 - base_reachable_time 0 makes the neighbour GC work requeue itself
   without a delay (Linux: at least a second).
-- 0.0.0.0 to 0.0.0.0 is a martian (Linux: brd_input); a STALE neighbour
-  collected in the middle of a send drops the packet.
+- A STALE neighbour collected in the middle of a send drops the packet.
 - A dead default gateway is not left for another of the same metric
   (fib_select_default).
 - `ignore_routes_with_linkdown` is stored and never read: a lookup takes

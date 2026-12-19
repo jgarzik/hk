@@ -1,12 +1,90 @@
 //! What the host takes from the wire and how it answers
 
 use super::*;
+use crate::net::packet::recv_ll;
 use crate::net::rtnl_ack::in_netns;
-use crate::net::sk::{self, SOL_IP, bind, close, setint};
+use crate::net::sk::{self, ANY, SOL_IP, SOL_SOCKET, bind, close, setint};
 
 pub fn run_tests() {
+    in_netns(b"IP_BCAST_SELF", bcast_self);
+    in_netns(b"IP_ZERO_BCAST", zero_bcast);
     in_netns(b"ICMP_REPLY_DF", reply_df);
     in_netns(b"ICMP_EE_INFO", ee_info);
+}
+
+/// A UDP socket on `port` of any address
+fn udp_on(port: u16) -> i32 {
+    let fd = sk::udp();
+    bind(fd, ANY, port);
+    fd
+}
+
+/// One datagram within `ms`: (length, source)
+fn recv(fd: i32, buf: &mut [u8], ms: i32) -> (i64, [u8; 4]) {
+    sk::poll1(fd, 1, ms);
+    let (n, from, _) = sk::recv_from(fd, buf, sk::MSG_DONTWAIT);
+    (n, from)
+}
+
+/// The sender's own host hears its broadcasts too (Linux ip_mc_output),
+/// and no packet socket sees that copy
+fn bcast_self(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(w) = Wire::new(&mut t) else {
+        return false;
+    };
+    let rx = udp_on(6600);
+    let tx = sk::udp();
+    t.eq(
+        b"SO_BROADCAST",
+        setint(tx, SOL_SOCKET, sk::SO_BROADCAST, 1),
+        0,
+    );
+    t.eq(
+        b"device",
+        setint(tx, SOL_SOCKET, 62, w.host as i32), // SO_BINDTOIFINDEX
+        0,
+    );
+    let tap = bound(SOCK_RAW, ETH_P_IP, w.host as i32);
+    let mut b = [0u8; 2000];
+    for (to, len) in [
+        ([10, 66, 0, 255], 5),
+        ([255; 4], 6),
+        ([10, 66, 0, 255], 1800),
+    ] {
+        let d = [7u8; 1800];
+        t.eq(b"send", sk::send_to(tx, &d[..len], to, 6600, 0), len as i64);
+        let (n, from) = recv(rx, &mut b, 1000);
+        t.eq(b"own copy", n, len as i64);
+        t.ok(b"source", from == ME, i64::from(from[3]));
+        t.eq(b"one copy", recv(rx, &mut b, 50).0, sk::EAGAIN);
+        let mut p = [0u8; 64];
+        let k = w.next(ETH_P_IP, 1000, &mut p, &|_| true);
+        t.ok(b"on the wire", k > 0, k as i64);
+    }
+    let (n, _) = recv_ll(tap, &mut b, 50, 0);
+    t.eq(b"no tap", n, sk::EAGAIN);
+    for fd in [rx, tx, tap] {
+        close(fd);
+    }
+    !t.failed()
+}
+
+/// 0.0.0.0 to 0.0.0.0 counts as a limited broadcast (Linux
+/// ip_route_input_slow's brd_input)
+fn zero_bcast(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(w) = Wire::new(&mut t) else {
+        return false;
+    };
+    let rx = udp_on(6601);
+    let (mut u, mut p, mut b) = ([0u8; 32], [0u8; 64], [0u8; 32]);
+    let k = udp_dgram(68, 6601, b"zero", &mut u);
+    let k = Ip::new(IPPROTO_UDP, ANY, ANY).build(&u[..k], &mut p);
+    w.put([0xff; 6], PEER_MAC, ETH_P_IP, &p[..k]);
+    t.eq(b"received", recv(rx, &mut b, 1000).0, 4);
+    close(rx);
+    !t.failed()
 }
 
 /// Echo and timestamp replies do no path MTU discovery: no DF, whatever

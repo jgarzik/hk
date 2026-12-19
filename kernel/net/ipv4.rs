@@ -329,7 +329,14 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     };
     // Input route (Linux ip_route_input_slow): local delivery only, no
     // forwarding; martians and frames for other hosts are dropped
-    skb.ip_bcast = match route::input(&net, saddr, daddr, &dev) {
+    // A looped broadcast keeps its output route (Linux skb_valid_dst)
+    let looped = skb.pkt_type == ethernet::PktType::Loopback;
+    let rt = if looped {
+        IpInput::Broadcast
+    } else {
+        route::input(&net, saddr, daddr, &dev)
+    };
+    skb.ip_bcast = match rt {
         IpInput::Local => false,
         IpInput::Broadcast => true,
         IpInput::HostUnreach => {
@@ -340,7 +347,7 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
         IpInput::Drop(_) => return,
     };
     if skb.ip_bcast {
-        // Linux ip_rcv_finish_core: RTN_BROADCAST input
+        // Linux ip_rcv_finish_core: RTN_BROADCAST route
         net.mib.ip.upd_po(
             IPSTATS_MIB_INBCASTPKTS,
             IPSTATS_MIB_INBCASTOCTETS,
@@ -706,6 +713,9 @@ pub fn ip_output(
     skb.dev = Some(Arc::clone(&rt.dev));
     skb.saddr = Some(saddr);
     skb.daddr = Some(rt.daddr);
+    if rt.rtype == crate::net::inet::fib::RouteType::Broadcast && !rt.dev.is_loopback() {
+        bcast_loopback(&skb);
+    }
     if skb.len() <= mtu {
         return ip_finish_output2(net, rt, skb);
     }
@@ -718,6 +728,23 @@ pub fn ip_output(
     }
     ip.inc(IPSTATS_MIB_FRAGOKS);
     Ok(())
+}
+
+/// Give the host's own sockets a copy of a broadcast it sends, whole and
+/// without a link header (Linux ip_mc_output, ip_mc_finish_output,
+/// dev_loopback_xmit). It keeps its output route: routed as received,
+/// its source would be a martian.
+fn bcast_loopback(skb: &SkBuff) {
+    let gfp = crate::mm::page_alloc::Gfp::ATOMIC;
+    let copy = skb
+        .clone_gfp(gfp)
+        .and_then(|c| crate::util::kalloc::try_box_gfp(c, gfp).ok());
+    if let Some(mut c) = copy {
+        c.pkt_type = ethernet::PktType::Loopback;
+        c.ip_bcast = true;
+        c.owner = 0;
+        crate::net::dev::netif_rx(c);
+    }
 }
 
 /// One packet or fragment to its next hop (Linux ip_finish_output2:
