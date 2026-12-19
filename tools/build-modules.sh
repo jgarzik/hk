@@ -161,6 +161,10 @@ done
 DEPMOD=$(command -v depmod || echo /usr/sbin/depmod)
 "$DEPMOD" -b "$ROOTFS" -a "$RELEASE"
 
+if [[ -n "${FIRMWARE_DIR:-}" ]]; then
+    tools/stage-firmware.sh "$FIRMWARE_DIR" "$ROOTFS" "$RELEASE"
+fi
+
 # Package /lib/modules/<release>/... into a concatenatable newc cpio archive atomically.
 (cd "$ROOTFS" && find lib | sort | cpio -o -H newc --owner=0:0 --quiet > "$OUT_BASE/modules.cpio.tmp")
 mv "$OUT_BASE/modules.cpio.tmp" "$OUT_BASE/modules.cpio"

@@ -81,6 +81,16 @@ make run-arm        # aarch64 in QEMU
 
 ### Kernel and modules
 
+For Realtek NICs, use `make iso FIRMWARE_DIR=/lib/firmware` or
+`make modules-arm FIRMWARE_DIR=/lib/firmware` to include available r8169
+firmware in the module archive. The build searches for raw files first,
+then Zstandard and XZ files. It unpacks compressed images on the build host.
+The kernel reads raw firmware, including files under `updates/<release>`,
+`updates` and `<release>` in that order before the base directory.
+By default the build includes no host firmware. Check vendor redistribution
+terms before sharing an image that includes firmware.
+
+
 ```bash
 # x86-64
 make build          # Core kernel release build + Module.symvers

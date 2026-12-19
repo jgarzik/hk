@@ -1,7 +1,7 @@
 //! Kernel firmware loader (`firmware_class`, Linux `drivers/base/firmware_loader/`).
 //!
 //! Loads immutable binary firmware blobs from standard Linux firmware paths
-//! (`/lib/firmware/updates/<name>`, then `/lib/firmware/<name>`) in the
+//! (including release-specific updates and base directories) in the
 //! initial mount namespace (`init_mnt_ns`) via VFS.
 //!
 //! Locking: none of its own; sleeps on VFS lookup and file reads (thread
@@ -89,18 +89,50 @@ fn validate_name(name: &str) -> KernelResult<()> {
     Ok(())
 }
 
-/// Build `<dir>/<name>` as a byte vector without panicking on OOM.
-fn build_rel_path(dir: &str, name: &str) -> KernelResult<Vec<u8>> {
-    let total = dir
-        .len()
-        .checked_add(1)
-        .and_then(|n| n.checked_add(name.len()))
-        .ok_or(KernelError::InvalidArgument)?;
-    let mut out = KVec::try_with_capacity(total)?;
+fn build_rel_path(dir: &str, versioned: bool, name: &str) -> KernelResult<Vec<u8>> {
+    let release = crate::ns::uts::UTS_RELEASE;
+    let mut out = KVec::try_with_capacity(dir.len() + release.len() + name.len() + 2)?;
     out.try_extend_from_slice(dir.as_bytes())?;
     out.try_push(b'/')?;
+    if versioned {
+        out.try_extend_from_slice(release.as_bytes())?;
+        out.try_push(b'/')?;
+    }
     out.try_extend_from_slice(name.as_bytes())?;
     Ok(out.into_vec())
+}
+
+fn read_image(
+    size: usize,
+    mut read: impl FnMut(&mut [u8], u64) -> KernelResult<usize>,
+) -> KernelResult<Firmware> {
+    if size == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if size > MAX_FIRMWARE_SIZE {
+        return Err(KernelError::FileTooLarge);
+    }
+    let mut buf = KVec::try_filled(size, 0u8)?;
+    let mut off = 0;
+    while off < size {
+        let n = read(&mut buf[off..], off as u64)?;
+        if n == 0 || n > size - off {
+            return Err(KernelError::Io);
+        }
+        off += n;
+    }
+    Firmware::from_bytes(buf.into_vec())
+}
+
+fn load_candidate(root: &crate::fs::Path, rel: &[u8]) -> KernelResult<Firmware> {
+    let path = filename_lookup_from(Some(root.clone()), rel, LookupFlags::open())?;
+    let inode = path.get_inode().ok_or(KernelError::NotFound)?;
+    if !inode.mode().is_file() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let file = file_open_root(&path, O_RDONLY)?;
+    let size = usize::try_from(inode.get_size()).map_err(|_| KernelError::InvalidArgument)?;
+    read_image(size, |buf, offset| file.pread(buf, offset))
 }
 
 /// Load firmware `name` from the initial mount namespace's VFS.
@@ -112,50 +144,33 @@ fn load_firmware(name: &str, warn: bool) -> KernelResult<Firmware> {
         .root_path()
         .ok_or(KernelError::NotFound)?;
 
+    let mut error = KernelError::NotFound;
     for dir in SEARCH_PATHS {
-        let rel = build_rel_path(dir, name)?;
-        let path = match filename_lookup_from(Some(root.clone()), &rel, LookupFlags::open()) {
-            Ok(p) => p,
-            Err(KernelError::NotFound | KernelError::NotDirectory) => continue,
-            Err(e) => return Err(e),
-        };
-        let inode = path.get_inode().ok_or(KernelError::NotFound)?;
-        if !inode.mode().is_file() {
-            return Err(KernelError::InvalidArgument);
-        }
-        let file = file_open_root(&path, O_RDONLY)?;
-        let size = usize::try_from(inode.get_size()).map_err(|_| KernelError::InvalidArgument)?;
-        if size > MAX_FIRMWARE_SIZE {
-            return Err(KernelError::FileTooLarge);
-        }
-        let mut buf = KVec::try_filled(size, 0u8)?;
-        let mut off = 0usize;
-        while off < size {
-            let n = file.pread(&mut buf[off..], off as u64)?;
-            if n == 0 {
-                break;
+        for versioned in [true, false] {
+            let rel = build_rel_path(dir, versioned, name)?;
+            match load_candidate(&root, &rel) {
+                Ok(fw) => return Ok(fw),
+                Err(KernelError::NotFound | KernelError::NotDirectory) => (),
+                Err(KernelError::OutOfMemory) => return Err(KernelError::OutOfMemory),
+                Err(e) => error = e,
             }
-            off += n;
         }
-        let mut vec = buf.into_vec();
-        vec.truncate(off);
-        return Firmware::from_bytes(vec);
     }
 
     if warn {
         crate::printkln!(
             "firmware: Direct firmware load for {} failed with error {}",
             name,
-            KernelError::NotFound.to_errno_neg()
+            error.to_errno_neg()
         );
     }
-    Err(KernelError::NotFound)
+    Err(error)
 }
 
 /// Request firmware image `name` (Linux `request_firmware`).
 ///
-/// Searches `/lib/firmware/updates/<name>` and `/lib/firmware/<name>`.
-/// Logs a diagnostic message on `-ENOENT`. Thread context only.
+/// Search updates before the base tree, preferring release-specific files in each.
+/// Logs a diagnostic message on lookup or read failure. Thread context only.
 pub fn request_firmware(name: &str) -> KernelResult<Firmware> {
     load_firmware(name, true)
 }
@@ -209,9 +224,38 @@ mod tests {
     }
 
     #[test]
+    fn rejects_empty_oversize_and_truncated_images() {
+        for (size, err) in [
+            (0, KernelError::InvalidArgument),
+            (MAX_FIRMWARE_SIZE + 1, KernelError::FileTooLarge),
+        ] {
+            assert_eq!(read_image(size, |_, _| unreachable!()).unwrap_err(), err);
+        }
+        assert_eq!(
+            read_image(2, |_, off| Ok(usize::from(off == 0))).unwrap_err(),
+            KernelError::Io
+        );
+        let fw = read_image(3, |dst, off| {
+            dst[0] = off as u8;
+            Ok(1)
+        })
+        .unwrap();
+        assert_eq!(fw.data(), &[0, 1, 2]);
+    }
+
+    #[test]
     fn builds_search_paths() {
-        let p0 = build_rel_path(SEARCH_PATHS[0], "rtl_nic/rtl8168g-2.fw").unwrap();
-        let p1 = build_rel_path(SEARCH_PATHS[1], "rtl_nic/rtl8168g-2.fw").unwrap();
+        let versioned = build_rel_path(SEARCH_PATHS[0], true, "test.bin").unwrap();
+        assert_eq!(
+            versioned,
+            alloc::format!(
+                "lib/firmware/updates/{}/test.bin",
+                crate::ns::uts::UTS_RELEASE
+            )
+            .as_bytes()
+        );
+        let p0 = build_rel_path(SEARCH_PATHS[0], false, "rtl_nic/rtl8168g-2.fw").unwrap();
+        let p1 = build_rel_path(SEARCH_PATHS[1], false, "rtl_nic/rtl8168g-2.fw").unwrap();
         assert_eq!(p0, b"lib/firmware/updates/rtl_nic/rtl8168g-2.fw");
         assert_eq!(p1, b"lib/firmware/rtl_nic/rtl8168g-2.fw");
     }
