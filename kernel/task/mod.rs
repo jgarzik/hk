@@ -33,6 +33,7 @@ pub mod pidns;
 pub mod proc;
 pub mod process_vm;
 pub mod ptrace;
+mod ptrace_regs;
 pub mod rt;
 pub mod sched;
 pub mod schedsys;

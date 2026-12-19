@@ -569,6 +569,14 @@ pub extern "C" fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32) {
 }
 export_symbol!(hk_dma_unmap_single);
 
+/// Largest streaming mapping a device that addresses `dma_mask` is sure to
+/// get (Linux dma_max_mapping_size).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_dma_max_mapping_size(dma_mask: u64) -> usize {
+    dma::dma_max_mapping_size_raw(dma_mask)
+}
+export_symbol!(hk_dma_max_mapping_size);
+
 // ============================================================================
 // 3. Block major unregister & blk-mq C-ABI
 // ============================================================================
@@ -726,6 +734,10 @@ impl MqOps for ModMqOps {
                 // SAFETY: driver returned BUSY and did not retain `raw`.
                 Queued::Busy(unsafe { Box::from_raw(raw.cast::<Bio>()) })
             }
+            HK_MQ_RESOURCE => {
+                // SAFETY: driver returned RESOURCE and did not retain `raw`.
+                Queued::Resource(unsafe { Box::from_raw(raw.cast::<Bio>()) })
+            }
             _ => {
                 // SAFETY: driver returned FAILED and did not retain `raw`.
                 Queued::Failed(
@@ -882,14 +894,7 @@ pub unsafe extern "C" fn hk_blkmq_create(
         }
     }
 
-    let mq = match BlkMq::with_polls(hw_vec.into_vec(), poll_vec.into_vec()) {
-        Ok(m) => m,
-        Err(e) => {
-            set_err(err_out, e);
-            return core::ptr::null_mut();
-        }
-    };
-    match try_arc(mq) {
+    match BlkMq::with_polls(hw_vec.into_vec(), poll_vec.into_vec()) {
         Ok(a) => Arc::into_raw(a).cast_mut().cast::<HkBlkMq>(),
         Err(e) => {
             set_err(err_out, e);

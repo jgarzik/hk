@@ -60,8 +60,6 @@ pub struct CpuInfo {
     pub apic_id: u32,
     /// Whether this CPU is enabled
     pub enabled: bool,
-    /// Whether this is the bootstrap processor
-    pub is_bsp: bool,
 }
 
 /// Information about an I/O APIC found in MADT (type 1)
@@ -95,8 +93,6 @@ pub struct AcpiInfo {
     pub lapic_base: u64,
     /// List of CPUs found
     pub cpus: Vec<CpuInfo>,
-    /// Bootstrap processor's APIC ID (32-bit for X2APIC support)
-    pub bsp_apic_id: u32,
     /// Power management information (for shutdown/reboot)
     pub power_info: Option<PowerInfo>,
     /// I/O APIC controllers discovered from MADT
@@ -105,30 +101,18 @@ pub struct AcpiInfo {
     pub isos: Vec<IsoInfo>,
 }
 
-/// RSDP structure (ACPI 1.0)
-#[repr(C, packed)]
-struct Rsdp {
-    signature: [u8; 8],
-    checksum: u8,
-    oem_id: [u8; 6],
-    revision: u8,
-    rsdt_address: u32,
-}
+/// RSDP sizes: ACPI 1.0 (the part its first checksum covers) and 2.0+
+/// (ACPI 6.5 5.2.5.3)
+const RSDP_V1_LEN: usize = 20;
+const RSDP_V2_LEN: usize = 36;
 
-/// RSDP structure (ACPI 2.0+)
-#[repr(C, packed)]
-struct Rsdp2 {
-    // ACPI 1.0 fields
-    signature: [u8; 8],
-    checksum: u8,
-    oem_id: [u8; 6],
-    revision: u8,
-    rsdt_address: u32,
-    // ACPI 2.0+ fields
-    length: u32,
-    xsdt_address: u64,
-    extended_checksum: u8,
-    reserved: [u8; 3],
+/// The root table the RSDP points to
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootTable {
+    /// Its physical address
+    phys: u64,
+    /// An XSDT (64-bit entries), not an RSDT
+    is_xsdt: bool,
 }
 
 /// ACPI SDT header (common to all tables)
@@ -197,24 +181,13 @@ fn map_acpi_table(phys_addr: u64) -> Result<*mut u8, KernelError> {
 
 /// Parse ACPI tables and extract SMP and power information
 pub fn parse_acpi() -> Result<AcpiInfo, KernelError> {
-    // Find RSDP (in low memory, read through the direct map)
-    let Some(rsdp) = find_rsdp() else {
+    let Some(RootTable {
+        phys: sdt_phys,
+        is_xsdt,
+    }) = find_root_table()
+    else {
         crate::printkln!("ACPI Error: RSDP not found");
         return Err(KernelError::NoDevice);
-    };
-
-    // Get RSDT or XSDT address (physical address, may be above 512MB!)
-    let (sdt_phys, is_xsdt) = unsafe {
-        if (*rsdp).revision >= 2 {
-            let rsdp2 = rsdp.cast::<Rsdp2>();
-            if (*rsdp2).xsdt_address != 0 {
-                ((*rsdp2).xsdt_address, true)
-            } else {
-                (u64::from((*rsdp).rsdt_address), false)
-            }
-        } else {
-            (u64::from((*rsdp).rsdt_address), false)
-        }
     };
 
     // Map and find MADT in RSDT/XSDT
@@ -247,58 +220,81 @@ pub fn parse_acpi() -> Result<AcpiInfo, KernelError> {
     Ok(info)
 }
 
-/// Find the RSDP by searching known memory locations; None without one
-/// (the caller reports it)
-fn find_rsdp() -> Option<*const Rsdp> {
-    // Search EBDA (Extended BIOS Data Area)
-    // The EBDA segment is stored at physical address 0x40E
-    let ebda_segment =
-        unsafe { core::ptr::read_volatile(super::paging::phys_to_virt(0x40E) as *const u16) };
-    let ebda_addr = (ebda_segment as usize) << 4;
-
-    if ebda_addr != 0
-        && ebda_addr < 0xA0000
-        && let Some(rsdp) = search_rsdp(ebda_addr, 1024)
-    {
-        return Some(rsdp);
-    }
-
-    // Search BIOS ROM area: 0xE0000 - 0xFFFFF
-    search_rsdp(0xE0000, 0x20000)
+/// The root table, from the RSDP: the bootloader's copy (the only one
+/// under UEFI, where the BIOS areas hold none), else the one in the
+/// BIOS areas (Linux acpi_os_get_root_pointer); None without a valid
+/// RSDP (the caller reports it)
+fn find_root_table() -> Option<RootTable> {
+    super::multiboot2::rsdp_copies()
+        .find_map(parse_rsdp)
+        .or_else(scan_bios_areas)
 }
 
-/// Search for RSDP signature in a memory region
-fn search_rsdp(start: usize, length: usize) -> Option<*const Rsdp> {
-    // RSDP is always aligned to 16 bytes
-    let start_aligned = start & !0xF;
-    let end = start + length;
-
-    // Low memory is read through the direct map
-    let virt = |phys: usize| super::paging::phys_to_virt(phys as u64) as usize;
-    let mut addr = start_aligned;
-    while addr < end {
-        // Read signature bytes using volatile reads
-        let sig_ptr = virt(addr) as *const [u8; 8];
-        let signature = unsafe { core::ptr::read_volatile(sig_ptr) };
-
-        if signature == *RSDP_SIGNATURE {
-            let ptr = virt(addr) as *const Rsdp;
-            // Verify basic checksum (first 20 bytes)
-            if checksum_valid(ptr.cast::<u8>(), core::mem::size_of::<Rsdp>()) {
-                // For ACPI 2.0+, also verify extended checksum (full 36 bytes)
-                let revision = unsafe { core::ptr::read_volatile(virt(addr + 15) as *const u8) };
-                if revision >= 2 && !checksum_valid(ptr.cast::<u8>(), core::mem::size_of::<Rsdp2>())
-                {
-                    // Extended checksum failed, keep searching
-                    addr += 16;
-                    continue;
-                }
-                return Some(ptr);
+/// The root table of the RSDP at the start of `b`, if its signature and
+/// checksums are valid (Linux acpi_tb_validate_rsdp, and the RSDT/XSDT
+/// choice of acpi_tb_parse_root_table)
+fn parse_rsdp(b: &[u8]) -> Option<RootTable> {
+    let v1 = b.get(..RSDP_V1_LEN)?;
+    if !v1.starts_with(RSDP_SIGNATURE) || byte_sum(v1) != 0 {
+        return None;
+    }
+    let rsdt = RootTable {
+        phys: u64::from(le32(v1, 16)?),
+        is_xsdt: false,
+    };
+    let revision = v1[15];
+    let root = if revision >= 2 {
+        let v2 = b.get(..RSDP_V2_LEN)?;
+        if byte_sum(v2) != 0 {
+            return None;
+        }
+        let xsdt = u64::from(le32(v2, 24)?) | u64::from(le32(v2, 28)?) << 32;
+        if xsdt == 0 {
+            rsdt
+        } else {
+            RootTable {
+                phys: xsdt,
+                is_xsdt: true,
             }
         }
-        addr += 16;
-    }
-    None
+    } else {
+        rsdt
+    };
+    (root.phys != 0).then_some(root)
+}
+
+/// Sum of the bytes, modulo 256 (0: a valid ACPI checksum)
+fn byte_sum(b: &[u8]) -> u8 {
+    b.iter().fold(0, |sum, &x| sum.wrapping_add(x))
+}
+
+/// Look for the RSDP where a legacy BIOS puts it: the first KB of the
+/// EBDA, then 0xE0000-0xFFFFF (ACPI 6.5 5.2.5.1)
+fn scan_bios_areas() -> Option<RootTable> {
+    // The EBDA's segment is the word at 0x40E
+    let seg = low_mem(0x40E, 2);
+    let ebda = usize::from(u16::from_le_bytes([seg[0], seg[1]])) << 4;
+    let in_ebda = (0x400..0xA0000 - 1024)
+        .contains(&ebda)
+        .then(|| scan_rsdp(low_mem(ebda, 1024)))
+        .flatten();
+    in_ebda.or_else(|| scan_rsdp(low_mem(0xE0000, 0x20000)))
+}
+
+/// `len` bytes of the first MB at physical `start`
+fn low_mem(start: usize, len: usize) -> &'static [u8] {
+    assert!(start + len <= 1 << 20);
+    let p = super::paging::phys_to_virt(start as u64).cast_const();
+    // SAFETY: inside the first MB, which the direct map covers and the
+    // kernel reserves for good (`memblock_init`)
+    unsafe { core::slice::from_raw_parts(p, len) }
+}
+
+/// The first valid RSDP on a 16-byte boundary of `area`
+fn scan_rsdp(area: &[u8]) -> Option<RootTable> {
+    (0..area.len())
+        .step_by(16)
+        .find_map(|at| parse_rsdp(&area[at..]))
 }
 
 /// Verify checksum of ACPI structure
@@ -459,7 +455,6 @@ fn parse_madt(t: &[u8]) -> Result<AcpiInfo, KernelError> {
     let mut info = AcpiInfo {
         lapic_base: u64::from(le32(t, 36).ok_or_else(short)?),
         cpus: Vec::new(),
-        bsp_apic_id: 0,   // Will be set after LAPIC is mapped
         power_info: None, // Will be set after FADT parsing
         ioapics: Vec::new(),
         isos: Vec::new(),
@@ -478,7 +473,6 @@ fn parse_madt(t: &[u8]) -> Result<AcpiInfo, KernelError> {
                     info.cpus.push(CpuInfo {
                         apic_id: u32::from(e[3]),
                         enabled: true,
-                        is_bsp: false, // Will be set after LAPIC is mapped
                     });
                 }
             }
@@ -496,7 +490,6 @@ fn parse_madt(t: &[u8]) -> Result<AcpiInfo, KernelError> {
                     info.cpus.push(CpuInfo {
                         apic_id: x2apic_id,
                         enabled: true,
-                        is_bsp: false,
                     });
                 }
             }
@@ -804,22 +797,12 @@ pub fn init_numa_topology() -> Result<bool, KernelError> {
     use crate::mm::numa::{LOCAL_DISTANCE, MAX_NUMA_NODES, NUMA_TOPOLOGY, REMOTE_DISTANCE};
 
     // No RSDP is no SRAT: one node (parse_acpi reports it)
-    let Some(rsdp) = find_rsdp() else {
+    let Some(RootTable {
+        phys: sdt_phys,
+        is_xsdt,
+    }) = find_root_table()
+    else {
         return Ok(false);
-    };
-
-    // Get RSDT or XSDT address
-    let (sdt_phys, is_xsdt) = unsafe {
-        if (*rsdp).revision >= 2 {
-            let rsdp2 = rsdp.cast::<Rsdp2>();
-            if (*rsdp2).xsdt_address != 0 {
-                ((*rsdp2).xsdt_address, true)
-            } else {
-                (u64::from((*rsdp).rsdt_address), false)
-            }
-        } else {
-            (u64::from((*rsdp).rsdt_address), false)
-        }
     };
 
     // Try to find SRAT table
@@ -1171,6 +1154,62 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    /// A valid RSDP: revision 0 without an XSDT, else revision 2
+    fn rsdp(rsdt: u32, xsdt: Option<u64>) -> alloc::vec::Vec<u8> {
+        let mut b = RSDP_SIGNATURE.to_vec();
+        b.extend([0; 7]);
+        b.push(if xsdt.is_some() { 2 } else { 0 });
+        b.extend(rsdt.to_le_bytes());
+        b[8] = byte_sum(&b).wrapping_neg();
+        if let Some(x) = xsdt {
+            b.extend((RSDP_V2_LEN as u32).to_le_bytes());
+            b.extend(x.to_le_bytes());
+            b.extend([0; 4]);
+            b[32] = byte_sum(&b).wrapping_neg();
+        }
+        b
+    }
+
+    #[test]
+    fn rsdp_picks_the_root_table() {
+        let root = |phys, is_xsdt| Some(RootTable { phys, is_xsdt });
+        assert_eq!(parse_rsdp(&rsdp(0x1000, None)), root(0x1000, false));
+        assert_eq!(
+            parse_rsdp(&rsdp(0x1000, Some(0x1_0000_2000))),
+            root(0x1_0000_2000, true)
+        );
+        // Revision 2 without an XSDT address: the RSDT
+        assert_eq!(parse_rsdp(&rsdp(0x1000, Some(0))), root(0x1000, false));
+        assert_eq!(parse_rsdp(&rsdp(0, None)), None);
+    }
+
+    #[test]
+    fn rsdp_rejects_damage() {
+        let v2 = rsdp(0x1000, Some(0x2000));
+        for at in 0..v2.len() {
+            let mut b = v2.clone();
+            b[at] ^= 1;
+            assert_eq!(parse_rsdp(&b), None, "byte {at}");
+        }
+        for len in 0..v2.len() {
+            assert_eq!(parse_rsdp(&v2[..len]), None, "length {len}");
+        }
+    }
+
+    #[test]
+    fn rsdp_scan_is_aligned_and_bounded() {
+        let mut area = alloc::vec![0u8; 256];
+        let r = rsdp(0x1000, None);
+        area[8..8 + r.len()].copy_from_slice(&r);
+        assert_eq!(scan_rsdp(&area), None, "unaligned");
+        area[96..96 + r.len()].copy_from_slice(&r);
+        assert!(scan_rsdp(&area).is_some());
+        // Cut off by the end of the area
+        let mut area = alloc::vec![0u8; 256];
+        area[240..].copy_from_slice(&r[..16]);
+        assert_eq!(scan_rsdp(&area), None);
     }
 
     #[test]

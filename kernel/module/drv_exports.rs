@@ -889,6 +889,15 @@ pub extern "C" fn hk_mdelay(ms: u64) {
 }
 export_symbol!(hk_mdelay);
 
+/// Sleep for at least `ms` milliseconds, not interruptible (Linux
+/// msleep): thread context.
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_msleep(ms: u64) {
+    // Nobody completes it; a tick more, as the current one is partly over
+    Completion::new().wait_timeout(ms_to_ticks(ms) + 1);
+}
+export_symbol!(hk_msleep);
+
 /// Busy-wait for `us` microseconds.
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_udelay(us: u64) {
@@ -2859,7 +2868,7 @@ pub unsafe extern "C" fn hk_request_irq(
             return core::ptr::null_mut();
         }
     };
-    match irq::request_irq(irq_num, h) {
+    match irq::request_irq(irq_num, "module", h) {
         Ok(reg) => match try_box(reg) {
             Ok(b) => Box::into_raw(b).cast::<HkIrqHandle>(),
             Err(e) => {
@@ -3519,16 +3528,32 @@ impl Drop for ModBlockDriver {
     }
 }
 
-struct ModDiskIoctlState {
+struct ModDiskState {
     drv: Arc<ModBlockDriver>,
 }
 
+fn mod_disk_state(disk: &Disk) -> Option<&ModDiskState> {
+    disk.private.get()?.downcast_ref::<ModDiskState>()
+}
+
+fn mod_disk_check_media(disk: &Disk) -> Result<Option<u64>, KernelError> {
+    let Some(st) = mod_disk_state(disk) else {
+        return Ok(None);
+    };
+    let Some(check) = st.drv.ops.check_media else {
+        return Ok(None);
+    };
+    let mut sectors = 0u64;
+    // SAFETY: `sectors` is valid; `st.drv` keeps `ops.ctx` alive.
+    match unsafe { check(st.drv.ops.ctx, &raw mut sectors) } {
+        0 => Ok(None),
+        rc if rc > 0 => Ok(Some(sectors)),
+        rc => Err(errno_to_err(rc)),
+    }
+}
+
 fn mod_disk_ioctl(disk: &Disk, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-    let st = disk
-        .private
-        .get()
-        .and_then(|p| p.downcast_ref::<ModDiskIoctlState>())
-        .ok_or(KernelError::NotTty)?;
+    let st = mod_disk_state(disk).ok_or(KernelError::NotTty)?;
     let Some(ioctl_fn) = st.drv.ops.ioctl else {
         return Err(KernelError::NotTty);
     };
@@ -3656,11 +3681,16 @@ pub unsafe extern "C" fn hk_disk_add(
     if let Some(m) = unsafe { owner_upgrade(owner) } {
         disk.owner.call_once(|| m);
     }
-    if drv.ops.ioctl.is_some() {
-        match try_box(ModDiskIoctlState { drv: drv.clone() }) {
+    if drv.ops.ioctl.is_some() || drv.ops.check_media.is_some() {
+        match try_box(ModDiskState { drv: drv.clone() }) {
             Ok(priv_state) => {
                 disk.private.call_once(|| priv_state);
-                disk.ioctl.call_once(|| mod_disk_ioctl);
+                if drv.ops.ioctl.is_some() {
+                    disk.ioctl.call_once(|| mod_disk_ioctl);
+                }
+                if drv.ops.check_media.is_some() {
+                    disk.check_media.call_once(|| mod_disk_check_media);
+                }
             }
             Err(e) => {
                 set_err(err_out, e);

@@ -1,0 +1,587 @@
+//! The memory node: its zones and the allocation policy over them
+//! (Linux struct pglist_data and the zonelist half of mm/page_alloc.c)
+//!
+//! One node holds all RAM in two zones, split at 4GB (Linux ZONE_DMA32
+//! and ZONE_NORMAL; there is no ZONE_DMA, no supported device needs RAM
+//! below 16MB). Either may be empty: a small machine has no RAM above
+//! 4GB, and then every page is in ZONE_DMA32.
+//!
+//! An allocation names the highest zone it may use (`Gfp::zone_type`,
+//! Linux gfp_zone) and takes from that one first, then from the ones
+//! below (the zonelist). RAM below 4GB is all a 32-bit device can reach,
+//! so one that could use ZONE_NORMAL leaves `lowmem_reserve` more pages
+//! free there: on a large machine the page cache never takes the last
+//! of it.
+//!
+//! Watermarks are per zone, each zone's share of `min_free_kbytes` by
+//! its size. The node is balanced for a class of allocations when one
+//! zone they may use is above its high watermark plus that reserve
+//! (Linux pgdat_balanced): kswapd sleeps then.
+//!
+//! Locking: `min_kb`'s lock serializes the writers of the zones'
+//! watermarks and reserves (Linux setup_per_zone_wmarks' static lock);
+//! order `min_kb` -> `Zone.lock`. `drain_lock` is only ever tried.
+
+use super::page_alloc::{Gfp, MAX_ORDER, Pcp, Wmark, Zone, min_free_kbytes};
+use crate::sync::IrqSpinlock;
+
+/// First pfn a 32-bit device cannot address (Linux MAX_DMA32_PFN)
+pub const MAX_DMA32_PFN: u64 = 1 << (32 - 12);
+
+/// Number of zones (Linux MAX_NR_ZONES)
+pub const NR_ZONES: usize = 2;
+
+/// Free pages the next zone up needs for each page reserved in
+/// ZONE_DMA32 (Linux sysctl_lowmem_reserve_ratio's default)
+const DMA32_RESERVE_RATIO: usize = 256;
+
+/// The zones, lowest first (Linux enum zone_type)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ZoneType {
+    /// RAM below 4GB
+    Dma32 = 0,
+    /// The rest
+    Normal = 1,
+}
+
+impl ZoneType {
+    /// The zone `pfn` is in
+    #[inline]
+    pub const fn of(pfn: u64) -> Self {
+        if pfn < MAX_DMA32_PFN {
+            ZoneType::Dma32
+        } else {
+            ZoneType::Normal
+        }
+    }
+}
+
+impl Gfp {
+    /// The highest zone the allocation may use (Linux gfp_zone)
+    pub const fn zone_type(self) -> ZoneType {
+        if self.has(Gfp::DMA32) {
+            ZoneType::Dma32
+        } else {
+            ZoneType::Normal
+        }
+    }
+}
+
+/// The memory node (Linux pg_data_t)
+pub struct Pgdat {
+    /// Its zones, by `ZoneType`
+    zones: [Zone; NR_ZONES],
+    /// vm.min_free_kbytes; under its lock the zones' watermarks and
+    /// reserves are written
+    min_kb: IrqSpinlock<usize>,
+    /// Serializes draining every CPU's lists (Linux pcpu_drain_mutex,
+    /// taken with mutex_trylock: a drain that finds one running returns)
+    drain_lock: crate::sync::Mutex<()>,
+}
+
+impl Pgdat {
+    /// A node whose zones keep their per-CPU lists in `dma32` and
+    /// `normal`
+    pub const fn new(
+        dma32: &'static crate::cpu::PerCpu<Pcp>,
+        normal: &'static crate::cpu::PerCpu<Pcp>,
+    ) -> Self {
+        Self {
+            zones: [Zone::new(dma32), Zone::new(normal)],
+            min_kb: IrqSpinlock::new(0),
+            drain_lock: crate::sync::Mutex::new(()),
+        }
+    }
+
+    /// Span pfns [start, end) as `Zone::init`, each zone its part
+    pub fn init(&self, map: usize, start: u64, end: u64, sections: bool) {
+        let split = MAX_DMA32_PFN.clamp(start, end);
+        self.zones[0].init(map, start, split, sections);
+        self.zones[1].init(map, split, end, sections);
+    }
+
+    /// The zone `pfn` is in, if it is in one (`Zone::valid` still has
+    /// to tell whether it has a struct page)
+    #[inline]
+    pub fn zone(&self, pfn: u64) -> &Zone {
+        &self.zones[ZoneType::of(pfn) as usize]
+    }
+
+    /// The zones that have pages, up to `highest`, lowest first
+    fn zones_to(&self, highest: ZoneType) -> impl DoubleEndedIterator<Item = &Zone> {
+        self.zones[..=highest as usize]
+            .iter()
+            .filter(|z| z.managed() > 0)
+    }
+
+    fn sum(&self, f: impl Fn(&Zone) -> usize) -> usize {
+        self.zones.iter().map(f).sum()
+    }
+
+    // ------------------------------------------------------------------
+    // Allocation
+    // ------------------------------------------------------------------
+
+    /// Allocate 2^order pages; refcount 1 on the first (every page with
+    /// `__GFP_COMP`: tails point at the head). The first attempt stops
+    /// at the low watermarks; past them kswapd is woken and `gfp` says
+    /// how far down the next goes. On failure an allocation from thread
+    /// context (`Gfp::RECLAIM`) drains the per-CPU lists, reclaims and
+    /// tries again (Linux __alloc_pages_slowpath); atomic and
+    /// opportunistic ones (a huge page the fault can do without) fail
+    /// at once.
+    #[track_caller]
+    pub fn alloc_pages(&self, order: u32, gfp: Gfp) -> Option<u64> {
+        if gfp.has(Gfp::RECLAIM) {
+            crate::sync::might_alloc_pages(order);
+        }
+        if order > MAX_ORDER {
+            return None;
+        }
+        // Linux prepare_alloc_pages
+        if crate::mm::fault_inject::should_fail_alloc_page(gfp, order) {
+            return None;
+        }
+        self.get_page_from_freelist(order, gfp, false)
+            .or_else(|| self.slowpath(order, gfp))
+    }
+
+    /// The allocation failed its first attempt (Linux
+    /// __alloc_pages_slowpath)
+    fn slowpath(&self, order: u32, gfp: Gfp) -> Option<u64> {
+        // Outside allocator locks; IRQ-safe, so atomic, softirq and IRQ
+        // allocations wake it too, as in Linux
+        #[cfg(not(test))]
+        crate::mm::swap::vmscan::wakeup_kswapd(gfp.zone_type());
+        if let Some(p) = self.get_page_from_freelist(order, gfp, true) {
+            return Some(p);
+        }
+        if !gfp.has(Gfp::RECLAIM) || in_interrupt() {
+            return None;
+        }
+        if !may_direct_reclaim() {
+            // A drain already running elsewhere is making progress:
+            // retry once either way
+            self.drain_all();
+            return self.get_page_from_freelist(order, gfp, true);
+        }
+        // Linux order: reclaim, drain, retry (should_reclaim_retry): allow up
+        // to 2 zero-progress rounds while aging clears initial PTE accessed
+        // bits before giving up, at most MAX_RECLAIM_RETRIES total rounds.
+        let mut no_progress = 0usize;
+        for _ in 0..MAX_RECLAIM_RETRIES {
+            let freed = direct_reclaim(gfp.zone_type());
+            self.drain_all();
+            if let Some(p) = self.get_page_from_freelist(order, gfp, true) {
+                return Some(p);
+            }
+            if freed < 1 << order {
+                no_progress += 1;
+                if no_progress >= 2 {
+                    break;
+                }
+            } else {
+                no_progress = 0;
+            }
+        }
+        None
+    }
+
+    /// One attempt from each zone `gfp` may use, highest first (Linux
+    /// get_page_from_freelist): above the low watermark, or (`slow`)
+    /// above the mark `gfp` stops at, and none for a task that frees
+    /// memory (`memalloc_bypass`, Linux ALLOC_NO_WATERMARKS)
+    fn get_page_from_freelist(&self, order: u32, gfp: Gfp, slow: bool) -> Option<u64> {
+        let highest = gfp.zone_type();
+        let no_marks = slow && gfp.has(Gfp::RECLAIM) && memalloc_bypass();
+        self.zones_to(highest).rev().find_map(|z| {
+            let mark = if slow {
+                z.alloc_mark(gfp)
+            } else {
+                z.wmark(Wmark::Low)
+            };
+            if no_marks || z.watermark_ok(order, mark + z.lowmem_reserve(highest)) {
+                z.rmqueue(order, gfp)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Give every CPU's lists back to the buddy lists (Linux
+    /// drain_all_pages(NULL), `Zone::drain_lists`)
+    ///
+    /// One drain at a time (Linux pcpu_drain_mutex, taken with trylock):
+    /// a caller that finds one running returns at once, never waits
+    /// (it may hold spinlocks, or have interrupted the drainer); false
+    /// then.
+    pub fn drain_all(&self) -> bool {
+        let Some(_g) = self.drain_lock.try_lock() else {
+            return false;
+        };
+        self.zones.iter().for_each(Zone::drain_lists);
+        true
+    }
+
+    // ------------------------------------------------------------------
+    // Watermarks
+    // ------------------------------------------------------------------
+
+    /// Hand the free pfns [start, end) to their zones (`Zone::free_range`):
+    /// the pages handed over
+    pub fn free_range(&self, start: u64, end: u64) -> usize {
+        let n = self.sum(|z| z.free_range(start, end));
+        // Linux adjust_managed_page_count
+        self.setup_lowmem_reserve(&self.min_kb.lock());
+        n
+    }
+
+    /// Every boot memory range is in its zone: size the per-CPU lists
+    /// and set the watermarks
+    pub fn init_done(&self) {
+        self.zones.iter().for_each(Zone::setup_pcp);
+        self.set_min_free_kb(None);
+    }
+
+    /// Set vm.min_free_kbytes (None: the formula's value) and the zones'
+    /// watermarks from it, each zone's share by its size (Linux
+    /// __setup_per_zone_wmarks)
+    pub fn set_min_free_kb(&self, kb: Option<usize>) {
+        let mut cur = self.min_kb.lock();
+        let managed = self.managed();
+        *cur = kb.unwrap_or_else(|| min_free_kbytes(managed));
+        let min = cur.div_ceil(4);
+        for z in &self.zones {
+            z.set_wmarks(min * z.managed() / managed.max(1));
+        }
+    }
+
+    /// What ZONE_DMA32 keeps from allocations that could use
+    /// ZONE_NORMAL: a part of the latter's size, nothing if there is no
+    /// such zone (Linux setup_per_zone_lowmem_reserve), under `min_kb`'s
+    /// lock
+    fn setup_lowmem_reserve(&self, _kb: &usize) {
+        let pages = self.zones[ZoneType::Normal as usize].managed() / DMA32_RESERVE_RATIO;
+        self.zones[ZoneType::Dma32 as usize].set_lowmem_reserve(ZoneType::Normal, pages);
+    }
+
+    /// vm.min_free_kbytes
+    pub fn min_free_kb(&self) -> usize {
+        *self.min_kb.lock()
+    }
+
+    /// A zone that allocations up to `highest` may use has more than
+    /// watermark `w` free, beyond what it keeps from them (Linux
+    /// pgdat_balanced, at `Wmark::High`); true if no such zone has pages:
+    /// nothing reclaim does would help
+    pub fn watermark_ok(&self, w: Wmark, highest: ZoneType) -> bool {
+        let mut none = true;
+        self.zones_to(highest).any(|z| {
+            none = false;
+            z.nr_free() > z.wmark(w) + z.lowmem_reserve(highest)
+        }) || none
+    }
+
+    /// Free pages above the high watermarks (Linux nr_free_zone_pages)
+    pub fn buffer_pages(&self) -> usize {
+        self.sum(|z| z.free_pages_all().saturating_sub(z.wmark(Wmark::High)))
+    }
+
+    /// Free pages user data never gets: each zone's high watermark and
+    /// reserve (Linux totalreserve_pages)
+    pub fn total_reserve(&self) -> usize {
+        self.sum(|z| (z.lowmem_reserve(ZoneType::Normal) + z.wmark(Wmark::High)).min(z.managed()))
+    }
+
+    /// Pages handed to the zones
+    pub fn managed(&self) -> usize {
+        self.sum(Zone::managed)
+    }
+
+    /// Free pages, per-CPU lists included
+    pub fn free_pages_all(&self) -> usize {
+        self.sum(Zone::free_pages_all)
+    }
+
+    /// Those that allocations up to `highest` may use
+    pub fn free_pages_to(&self, highest: ZoneType) -> usize {
+        self.zones_to(highest).map(Zone::free_pages_all).sum()
+    }
+
+    /// Drop the watermarks (tests that exhaust a node)
+    #[cfg(test)]
+    pub fn clear_wmarks(&self) {
+        self.zones.iter().for_each(Zone::clear_wmarks);
+    }
+}
+
+/// Rounds of direct reclaim before an allocation fails (Linux
+/// MAX_RECLAIM_RETRIES)
+const MAX_RECLAIM_RETRIES: usize = 16;
+
+/// One pass of direct reclaim for an allocation that may use zones up to
+/// `highest` (none in host tests): pages freed
+fn direct_reclaim(highest: ZoneType) -> usize {
+    #[cfg(not(test))]
+    {
+        // Allocations made while reclaiming do not reclaim again
+        // (Linux __perform_reclaim: memalloc_noreclaim_save)
+        crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
+            use crate::mm::swap::vmscan::{SWAP_CLUSTER_MAX, try_to_free_pages};
+            try_to_free_pages(SWAP_CLUSTER_MAX, highest)
+        })
+    }
+    #[cfg(test)]
+    {
+        let _ = highest;
+        0
+    }
+}
+
+/// This allocation may run direct reclaim: it may sleep and is not
+/// made by reclaim itself (PF_MEMALLOC). Under PF_MEMALLOC_NOIO reclaim
+/// runs without I/O (`vmscan`). Linux: gfpflags_allow_blocking plus the
+/// PF_MEMALLOC check of the slowpath.
+fn may_direct_reclaim() -> bool {
+    #[cfg(not(test))]
+    {
+        crate::task::percpu::can_sleep()
+            && !crate::sync::in_atomic()
+            && !crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
+    }
+    #[cfg(test)]
+    false
+}
+
+/// In an interrupt handler: allocations there never drain or reclaim,
+/// whatever their flags (an IRQ-context caller must pass `Gfp::ATOMIC`;
+/// one that passes `Gfp::RECLAIM` is a bug, caught in debug builds)
+fn in_interrupt() -> bool {
+    #[cfg(not(test))]
+    {
+        use crate::arch::{CurrentArch, PerCpuOps};
+        let irq = CurrentArch::interrupt_depth() > 0;
+        debug_assert!(!irq, "Gfp::RECLAIM allocation in interrupt context");
+        irq
+    }
+    #[cfg(test)]
+    false
+}
+
+/// True if the current task has `PF_MEMALLOC` (reclaim, `kswapd0`) or a fatal
+/// signal pending (dying OOM victim), granting `ALLOC_NO_WATERMARKS` reserve
+/// access without any cross-task `Task.flags` write.
+fn memalloc_bypass() -> bool {
+    #[cfg(not(test))]
+    {
+        if in_interrupt() || !crate::task::percpu::can_sleep() {
+            return false;
+        }
+        crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
+            || crate::signal::fatal_signal_pending()
+    }
+    #[cfg(test)]
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mm::page_alloc::tests::{TestNode, node};
+    use ZoneType::{Dma32, Normal};
+
+    const DMA32: Gfp = Gfp::KERNEL.with(Gfp::DMA32);
+
+    /// `low` free pages below 4GB, `high` above
+    fn split_node(low: u64, high: u64) -> TestNode {
+        let t = node(MAX_DMA32_PFN - low, (low + high) as usize);
+        assert_eq!(
+            t.n.free_range(MAX_DMA32_PFN - low, MAX_DMA32_PFN + high),
+            (low + high) as usize
+        );
+        t
+    }
+
+    /// Every page `gfp` gets, order 0: pfns below 4GB, and above
+    fn take_all(n: &Pgdat, gfp: Gfp) -> (usize, usize) {
+        let got: Vec<u64> = core::iter::from_fn(|| n.alloc_pages(0, gfp)).collect();
+        let low = got.iter().filter(|&&p| p < MAX_DMA32_PFN).count();
+        (low, got.len() - low)
+    }
+
+    /// An allocation that can use any RAM takes it above 4GB while there
+    /// is some, then below (Linux's zonelist order)
+    #[test]
+    fn normal_first_then_dma32() {
+        let t = split_node(64, 128);
+        for _ in 0..128 {
+            assert!(t.n.alloc_pages(0, Gfp::KERNEL).unwrap() >= MAX_DMA32_PFN);
+        }
+        for _ in 0..64 {
+            assert!(t.n.alloc_pages(0, Gfp::KERNEL).unwrap() < MAX_DMA32_PFN);
+        }
+        assert_eq!(t.n.alloc_pages(0, Gfp::KERNEL), None);
+    }
+
+    /// `Gfp::DMA32` only ever gets pages below 4GB, whatever is free above
+    #[test]
+    fn dma32_stays_below_4gb() {
+        let t = split_node(64, 1024);
+        assert_eq!(take_all(&t.n, DMA32), (64, 0));
+        assert_eq!(t.n.alloc_pages(3, DMA32), None);
+        assert_eq!(t.n.free_pages_all(), 1024);
+        assert!(t.n.alloc_pages(0, Gfp::KERNEL).is_some());
+    }
+
+    /// What a 32-bit allocation can use does not grow when memory above
+    /// 4GB is freed (kswapd0 took that for progress)
+    #[test]
+    fn free_pages_above_do_not_help_dma32() {
+        let t = split_node(64, 128);
+        let high = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
+        let low = t.n.alloc_pages(0, DMA32).unwrap();
+        let free = || (t.n.free_pages_to(Dma32), t.n.free_pages_to(Normal));
+        assert_eq!(free(), (63, 190));
+        t.n.zone(high).free_pages(high, 0);
+        assert_eq!(free(), (63, 191));
+        t.n.zone(low).free_pages(low, 0);
+        assert_eq!(free(), (64, 192));
+    }
+
+    /// A large block the zone above has in pieces only comes from below
+    #[test]
+    fn falls_back_for_a_large_block() {
+        let t = split_node(1024, 1024);
+        let held: Vec<u64> = (0..4)
+            .map(|_| t.n.alloc_pages(8, Gfp::KERNEL).unwrap())
+            .collect();
+        held.iter().for_each(|&p| {
+            assert!(p >= MAX_DMA32_PFN);
+            // Give all but one page back
+            t.n.zone(p).split_block(p, 8);
+            (1..256).for_each(|i| t.n.zone(p).free_pages(p + i, 0));
+        });
+        assert!(t.n.alloc_pages(9, Gfp::KERNEL).unwrap() < MAX_DMA32_PFN);
+    }
+
+    /// Allocations that could use ZONE_NORMAL leave `lowmem_reserve`
+    /// pages below 4GB, which `Gfp::DMA32` may take
+    #[test]
+    fn lowmem_reserve_kept_for_dma32() {
+        let t = split_node(1024, 64 * 256);
+        assert_eq!(t.n.zone(0).lowmem_reserve(Normal), 64);
+        assert_eq!(t.n.zone(0).lowmem_reserve(Dma32), 0);
+        assert_eq!(t.n.total_reserve(), 64);
+        assert_eq!(t.n.zone(MAX_DMA32_PFN).lowmem_reserve(Normal), 0);
+        assert_eq!(take_all(&t.n, Gfp::KERNEL), (1024 - 64, 64 * 256));
+        assert_eq!(take_all(&t.n, DMA32), (64, 0));
+    }
+
+    /// The reserve follows the size of the zone above (reserved boot
+    /// memory given up later), and is nothing without one
+    #[test]
+    fn lowmem_reserve_follows_managed() {
+        let t = node(MAX_DMA32_PFN - 512, 512 + 1024);
+        t.n.free_range(MAX_DMA32_PFN - 512, MAX_DMA32_PFN);
+        assert_eq!(t.n.zone(0).lowmem_reserve(Normal), 0);
+        t.n.free_range(MAX_DMA32_PFN, MAX_DMA32_PFN + 512);
+        assert_eq!(t.n.zone(0).lowmem_reserve(Normal), 2);
+        t.n.free_range(MAX_DMA32_PFN + 512, MAX_DMA32_PFN + 1024);
+        assert_eq!(t.n.zone(0).lowmem_reserve(Normal), 4);
+    }
+
+    /// A zone with no page: everything works with the other, and an
+    /// allocation that could only use the empty one fails
+    #[test]
+    fn a_zone_may_be_empty() {
+        // 512MB: no RAM above 4GB
+        let t = node(0x1000, 4096);
+        t.n.free_range(0x1000, 0x2000);
+        t.n.init_done();
+        assert!(t.n.alloc_pages(0, Gfp::KERNEL).is_some());
+        assert!(t.n.alloc_pages(0, DMA32).is_some());
+        assert_eq!(t.n.zone(MAX_DMA32_PFN).wmark(Wmark::High), 0);
+        assert!(t.n.watermark_ok(Wmark::High, Normal));
+        assert_eq!(t.n.total_reserve(), t.n.zone(0).wmark(Wmark::High));
+        // RAM only above 4GB
+        let t = node(MAX_DMA32_PFN, 4096);
+        t.n.free_range(MAX_DMA32_PFN, MAX_DMA32_PFN + 4096);
+        t.n.init_done();
+        assert!(t.n.alloc_pages(0, Gfp::KERNEL).is_some());
+        assert_eq!(t.n.alloc_pages(0, DMA32), None);
+        // Nothing for kswapd to do about it
+        assert!(t.n.watermark_ok(Wmark::High, Dma32));
+        assert_eq!(
+            t.n.buffer_pages(),
+            t.n.free_pages_all() - t.n.zone(MAX_DMA32_PFN).wmark(Wmark::High)
+        );
+    }
+
+    /// min_free_kbytes is split by zone size, and reads back as set
+    #[test]
+    fn watermarks_split_by_size() {
+        let t = split_node(4096, 3 * 4096);
+        t.n.set_min_free_kb(Some(400 * 4));
+        let (d, n) = (t.n.zone(0), t.n.zone(MAX_DMA32_PFN));
+        assert_eq!((d.wmark(Wmark::Min), n.wmark(Wmark::Min)), (100, 300));
+        assert_eq!((d.wmark(Wmark::Low), n.wmark(Wmark::Low)), (125, 375));
+        assert_eq!((d.wmark(Wmark::High), n.wmark(Wmark::High)), (150, 450));
+        assert_eq!(t.n.min_free_kb(), 1600);
+        t.n.set_min_free_kb(None);
+        assert_eq!(t.n.min_free_kb(), min_free_kbytes(4 * 4096));
+    }
+
+    /// Balance is per class: RAM below 4GB that is free but reserved
+    /// does not balance the node for ZONE_NORMAL users, and free RAM
+    /// above does not for a 32-bit device's (Linux pgdat_balanced)
+    #[test]
+    fn balance_is_per_class() {
+        let t = split_node(2048, 1024 * 256);
+        t.n.set_min_free_kb(Some(0));
+        let (d, n) = (t.n.zone(0), t.n.zone(MAX_DMA32_PFN));
+        let reserve = d.lowmem_reserve(Normal);
+        assert_eq!(reserve, 1024);
+        // ZONE_DMA32 short, ZONE_NORMAL not
+        while d.nr_free() > d.wmark(Wmark::High) {
+            t.n.alloc_pages(0, DMA32.with(Gfp::HIGH)).unwrap();
+        }
+        assert!(!t.n.watermark_ok(Wmark::High, Dma32));
+        assert!(t.n.watermark_ok(Wmark::High, Normal));
+        // ZONE_NORMAL short, ZONE_DMA32 down to its reserve
+        let t = split_node(2048, 1024 * 256);
+        t.n.set_min_free_kb(Some(0));
+        let (d, n2) = (t.n.zone(0), t.n.zone(MAX_DMA32_PFN));
+        assert_eq!(n.managed(), n2.managed());
+        while t.n.alloc_pages(0, Gfp::KERNEL).is_some() {}
+        assert!(d.nr_free() >= reserve);
+        assert!(!t.n.watermark_ok(Wmark::High, Normal));
+        assert!(t.n.watermark_ok(Wmark::High, Dma32));
+    }
+
+    /// Frees of both sides of 4GB never merge into one block, and pages
+    /// go back to their own zone
+    #[test]
+    fn zones_never_mix() {
+        let t = split_node(1024, 1024);
+        let a = t.n.alloc_pages(10, DMA32).unwrap();
+        let b = t.n.alloc_pages(10, Gfp::KERNEL).unwrap();
+        t.n.zone(a).free_pages(a, 10);
+        t.n.zone(b).free_pages(b, 10);
+        for pfn in [0, MAX_DMA32_PFN] {
+            assert_eq!(t.n.zone(pfn).nr_free(), 1024);
+            assert_eq!(t.n.zone(pfn).nr_blocks()[10], 1);
+            assert_eq!(t.n.zone(pfn).nr_bad(), 0);
+        }
+    }
+
+    /// A drain that finds one running returns at once (never waits)
+    #[test]
+    fn nested_drain_returns_at_once() {
+        let t = split_node(64, 64);
+        let g = t.n.drain_lock.try_lock().unwrap();
+        assert!(!t.n.drain_all());
+        drop(g);
+        assert!(t.n.drain_all());
+        assert!(t.n.drain_lock.try_lock().is_some());
+    }
+}

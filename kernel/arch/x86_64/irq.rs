@@ -30,7 +30,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use super::ioapic::{self, NR_GSI};
 use super::{X86_64Arch, pic};
 use crate::arch::IrqChipOps;
-use crate::irq::MsiMsg;
+use crate::irq::{ChipInfo, MsiMsg};
 use crate::sync::spin::Mutex;
 use crate::util::cpumask::NR_CPUS;
 
@@ -229,6 +229,22 @@ impl IrqChipOps for X86_64Arch {
             addr: MSI_ADDR_BASE | (u64::from(apic) << 12),
             data: u32::from(FIRST_DEV_VECTOR) + v0 as u32,
         })
+    }
+
+    fn irq_chip(irq: u32) -> ChipInfo {
+        let (name, hwirq, level) = if irq >= NR_GSI {
+            ("PCI-MSI", irq - NR_GSI, false)
+        } else if ioapic::is_active() {
+            let (pin, level) = ioapic::pin_of(irq);
+            ("IO-APIC", pin, level)
+        } else {
+            ("XT-PIC", irq, false)
+        };
+        ChipInfo {
+            name,
+            hwirq,
+            flow: if level { "-fasteoi" } else { "-edge" },
+        }
     }
 
     /// Linux x86_vector_free_irqs: an interrupt still on its way finds

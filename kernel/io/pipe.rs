@@ -1208,12 +1208,16 @@ impl FileOps for FifoFileOps {
 
     /// Linux fifo_open: a reader waits for a writer and a writer for a
     /// reader, unless O_NONBLOCK (a nonblocking writer without readers
-    /// is ENXIO); O_RDWR never waits. The pipe exists while any file
-    /// has the FIFO open; its data goes with the last close.
+    /// is ENXIO); O_RDWR never waits. Nor does an end of a pipe(2) pipe
+    /// opened again (/proc/<pid>/fd): no partner can be on its way. The
+    /// pipe exists while any file has the FIFO open; its data goes with
+    /// the last close.
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let nonblock = file.get_flags() & flags::O_NONBLOCK != 0;
         let mode = file.get_flags() & flags::O_ACCMODE;
+        // Linux: inode->i_fop == &pipeanon_fops
+        let is_pipe = crate::fs::pseudo::PIPEFS.owns(&inode);
         // A FIFO with no pipe gets one allocated with the slot unlocked,
         // installed if still none (Linux fifo_open: alloc_pipe_info with
         // i_lock dropped, then recheck); a pipe another open installed
@@ -1250,7 +1254,7 @@ impl FileOps for FifoFileOps {
         // wait ends at once
         let (wait, w_version) = {
             let g = pipe.lock();
-            if mode == flags::O_WRONLY && nonblock && !pipe.has_readers() {
+            if !is_pipe && mode == flags::O_WRONLY && nonblock && !pipe.has_readers() {
                 drop(g);
                 fifo_put_file(&inode);
                 return Err(KernelError::NoDeviceOrAddress);
@@ -1264,6 +1268,7 @@ impl FileOps for FifoFileOps {
                 g.count(&pipe.w_counter, 1);
             }
             let wait = match mode {
+                _ if is_pipe => None,
                 flags::O_RDONLY if !nonblock && !pipe.has_writers() => {
                     Some((true, pipe.w_counter.load(Ordering::Relaxed)))
                 }
@@ -1275,7 +1280,8 @@ impl FileOps for FifoFileOps {
             // Linux f_version: a nonblocking reader that found no writer
             // gets POLLHUP only after one comes and goes; any other open
             // compares against 0, so POLLHUP shows once writers are gone
-            let w_version = if mode == flags::O_RDONLY && nonblock && !pipe.has_writers() {
+            let no_writer_yet = mode == flags::O_RDONLY && nonblock && !pipe.has_writers();
+            let w_version = if no_writer_yet && !is_pipe {
                 pipe.w_counter.load(Ordering::Relaxed)
             } else {
                 0

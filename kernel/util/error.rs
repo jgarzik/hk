@@ -190,6 +190,8 @@ pub enum KernelError {
     RemoteIo = 121,
     /// Disk quota exceeded (EDQUOT)
     QuotaExceeded = 122,
+    /// No medium found (ENOMEDIUM)
+    NoMedium = 123,
     /// Operation canceled (ECANCELED)
     Canceled = 125,
     /// Required key not available (ENOKEY)
@@ -301,6 +303,7 @@ impl KernelError {
             116 => Self::StaleHandle,
             121 => Self::RemoteIo,
             122 => Self::QuotaExceeded,
+            123 => Self::NoMedium,
             125 => Self::Canceled,
             126 => Self::NoKey,
             127 => Self::KeyExpired,

@@ -148,7 +148,9 @@ extern "C" fn sleeper(_: u64) -> ! {
     }
 }
 
-/// A group of 8 threads exiting together leaves one 64-byte record
+/// A group of 8 threads exiting together leaves one 64-byte record, as
+/// does any other process that ends meanwhile (a kernel thread too):
+/// here one more child
 fn test_acct_group_once() {
     let path = b"/tmp/acct_group\0";
     let fd = sys_open(path.as_ptr(), O_CREAT | O_WRONLY | O_TRUNC, 0o600);
@@ -174,26 +176,33 @@ fn test_acct_group_once() {
         sys_nanosleep(&ts, ptr::null_mut());
         sys_exit_group(0);
     }
+    let other = sys_fork();
+    if other == 0 {
+        sys_exit_group(0);
+    }
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(other, &mut st, 0, 0);
     sys_acct(ptr::null());
     // acct_v3 records: ac_pid at byte 16 of each 64
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 4096];
     let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
     let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64).max(0) as usize;
     sys_close(fd as u64);
     sys_unlink(path.as_ptr());
     let pid_of = |r: &[u8]| u32::from_ne_bytes([r[16], r[17], r[18], r[19]]) as i64;
     let recs = buf[..n - n % 64].chunks(64);
-    let child = recs.clone().filter(|r| pid_of(r) == pid).count();
-    let me = recs.filter(|r| pid_of(r) == sys_getpid()).count();
-    if n == 128 && child == 1 && me == 1 {
+    let count = |p| recs.clone().filter(|r| pid_of(r) == p).count();
+    let (child, second, me) = (count(pid), count(other), count(sys_getpid()));
+    if n % 64 == 0 && child == 1 && second == 1 && me == 1 {
         pass(b"ACCT_GROUP_ONCE");
     } else {
         print(b"ACCT_GROUP_ONCE:FAIL bytes ");
         print_num(n as i64);
         print(b" child records ");
         print_num(child as i64);
+        print(b" other child ");
+        print_num(second as i64);
         print(b" own ");
         print_num(me as i64);
         println(b"");

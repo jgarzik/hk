@@ -75,11 +75,13 @@ fn stat_exists(p: &[u8]) -> bool {
     sys_stat(p.as_ptr(), &mut st) == 0
 }
 
-/// Find the SCSI host directory name (e.g. `b"host2"`) whose `proc_name` is `"ahci\n"`.
-fn find_ahci_host(out: &mut [u8; 32]) -> Option<usize> {
-    let mut found_len = 0usize;
+/// Find the first AHCI SCSI host with a disk (a chipset's own AHCI may
+/// have none): its `/sys/class/scsi_host/` name and the disk's `sdX`,
+/// and their lengths
+fn find_ahci_disk(host: &mut [u8; 32], sd: &mut [u8; 32]) -> Option<(usize, usize)> {
+    let mut found = None;
     each_entry(b"/sys/class/scsi_host\0", &mut |name, ty| {
-        if found_len != 0 || ty != DT_LNK || name.len() >= out.len() {
+        if found.is_some() || ty != DT_LNK || name.len() >= host.len() {
             return;
         }
         let mut pb = [0u8; 256];
@@ -88,12 +90,15 @@ fn find_ahci_host(out: &mut [u8; 32]) -> Option<usize> {
             path(&mut pb, &[b"/sys/class/scsi_host/", name, b"/proc_name"]),
             &mut val,
         );
-        if n > 0 && &val[..n as usize] == b"ahci\n" {
-            out[..name.len()].copy_from_slice(name);
-            found_len = name.len();
+        if n > 0
+            && &val[..n as usize] == b"ahci\n"
+            && let Some(sd_len) = find_ahci_sd(name, sd)
+        {
+            host[..name.len()].copy_from_slice(name);
+            found = Some((name.len(), sd_len));
         }
     });
-    (found_len > 0).then_some(found_len)
+    found
 }
 
 /// Find the `sdX` block device name under `/sys/block/` belonging to `host_name` (e.g. `"host2"`).
@@ -556,17 +561,12 @@ pub fn run_tests() {
 
     // 2. Discover AHCI SCSI host, `/dev/sdX`, and `/dev/sgN`
     let mut host_buf = [0u8; 32];
-    let Some(hlen) = find_ahci_host(&mut host_buf) else {
+    let mut sd_buf = [0u8; 32];
+    let Some((hlen, sd_len)) = find_ahci_disk(&mut host_buf, &mut sd_buf) else {
         let _ = unload_ahci_stack();
-        return fail_why(N, b"no ahci scsi_host", 0);
+        return fail_why(N, b"no ahci scsi_host with a disk", 0);
     };
     let host_name = &host_buf[..hlen];
-
-    let mut sd_buf = [0u8; 32];
-    let Some(sd_len) = find_ahci_sd(host_name, &mut sd_buf) else {
-        let _ = unload_ahci_stack();
-        return fail_why(N, b"no sdX under ahci host", 0);
-    };
     let sd_name = &sd_buf[..sd_len];
 
     let mut dev_pb = [0u8; 256];
@@ -644,14 +644,10 @@ pub fn run_tests() {
         return fail_why(N, b"modprobe ahci modalias reload", -1);
     }
     let mut host2_buf = [0u8; 32];
-    let Some(h2len) = find_ahci_host(&mut host2_buf) else {
-        let _ = unload_ahci_stack();
-        return fail_why(N, b"no ahci host after reload", 0);
-    };
     let mut sd2_buf = [0u8; 32];
-    let Some(sd2_len) = find_ahci_sd(&host2_buf[..h2len], &mut sd2_buf) else {
+    let Some((_, sd2_len)) = find_ahci_disk(&mut host2_buf, &mut sd2_buf) else {
         let _ = unload_ahci_stack();
-        return fail_why(N, b"no sdX after reload", 0);
+        return fail_why(N, b"no ahci disk after reload", 0);
     };
     let mut dev2_pb = [0u8; 256];
     let dev2_path = path(&mut dev2_pb, &[b"/dev/", &sd2_buf[..sd2_len]]);

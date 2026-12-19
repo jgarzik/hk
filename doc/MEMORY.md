@@ -127,8 +127,23 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   backed, `pfn_valid` checks a section bitmap). Pages memblock kept start `PG_RESERVED` and are
   never freed. Flags, map count, mapping (an anonymous page's AnonVma,
   which it holds a reference on) and list links live there.
-- **Page allocator** (`mm/page_alloc.rs`, Linux buddy allocator): one
-  zone over all RAM; free blocks of 2^0..2^10 pages on per-order lists
+- **Zones** (`mm/pgdat.rs`, Linux pg_data_t): one node, RAM below 4GB
+  in ZONE_DMA32 and the rest in ZONE_NORMAL (no ZONE_DMA); either may
+  be empty. An allocation takes from ZONE_NORMAL first, then from
+  ZONE_DMA32; one with `Gfp::DMA32` from ZONE_DMA32 only. What could
+  use ZONE_NORMAL leaves `lowmem_reserve` pages (ZONE_NORMAL's size /
+  256) in ZONE_DMA32 beyond its watermark. Reclaim and kswapd work for
+  the zones an allocation may use: a `Gfp::DMA32` one reclaims pages
+  below 4GB only.
+- **Bounce buffers** (`hw/swiotlb.rs`, Linux swiotlb): with RAM above
+  4GB (or `swiotlb=force`) 64 MB below 4GB are kept from the frame
+  allocator at boot (less if that much is not free) and do not count in
+  MemTotal. A streaming DMA mapping of memory above the device's mask is
+  made there, copied on map and unmap; at most 252 KB each
+  (`dma_max_mapping_size`). `swiotlb=<2KB slabs>[,<areas>][,force|noforce]`
+  as Linux.
+- **Page allocator** (`mm/page_alloc.rs`, Linux buddy allocator), per
+  zone: free blocks of 2^0..2^10 pages on per-order lists
   in struct page, merged with their buddy on free; order-0 pages pass
   through per-CPU lists (batch = managed/1024 capped, /4, rounded to
   2^n-1; high = 4 batches). Reference counts are struct page atomics;
@@ -162,8 +177,8 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   shared copy-on-write). Unresolved: SIGSEGV or SIGBUS for a user
   access, EFAULT for a kernel uaccess.
 - Out of memory: pages for user data (pipe buffers included) and user
-  page tables stop at the zone's low watermark (vm.min_free_kbytes,
-  Linux's formula, `mm/page_alloc.rs`); kernel allocations, the heap
+  page tables stop at the zones' low watermarks (vm.min_free_kbytes,
+  Linux's formula, split by zone size, `mm/pgdat.rs`); kernel allocations, the heap
   included, go on to min; `__GFP_HIGH` ones to half of it, atomic ones
   (the heap in interrupt context) a quarter lower. A fault that finds
   free memory at low reclaims (direct reclaim: swaps the oldest
@@ -220,9 +235,9 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   page offset (`pgoff`, Linux vm_pgoff: `start / 4KB` at creation, kept
   by mremap, lowered when a stack grows). An anonymous page records its
   AnonVma and linear index (`pgoff + (addr - start) / 4KB`), so the
-  reverse map finds its address in each VMA of the chain directly; its
-  map count counts the PTEs mapping it. Pages exec copies the image
-  into are not on the reverse map.
+  reverse map finds its address in each VMA of the chain directly.
+  Pages exec copies the image into are not on the reverse map. Every
+  user page's map count, a file's too, counts the PTEs mapping it.
 - **Shared anonymous memory.** A MAP_SHARED|MAP_ANONYMOUS mapping (or a
   shared one of /dev/zero) maps a file of its size on the kernel's
   tmpfs (Linux shmem_zero_setup: "/dev/zero (deleted)" in maps): every
@@ -330,7 +345,8 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   the VMAs must be sorted and disjoint, and every entry mapping a page
   (protnone included) must lie in a VMA allowing at least what the
   entry allows, and none may be executable by the kernel (arm64 PXN);
-  a violation prints `MMCHECK:FAIL`.
+  a violation prints `MMCHECK:FAIL`. A page freed while its map count is
+  not 0, or unmapped with the count at 0, panics (Linux bad_page).
 - **Swap (Linux mm/vmscan.c, swapfile.c, swap_state.c).** Private
   anonymous pages sit on the LRU (`mm/swap/lru.rs`). Reclaim
   (`mm/swap/vmscan.rs`; MADV_PAGEOUT, and the allocator's slow path) gives a
@@ -343,5 +359,7 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   that leaves no one else needing the slot), swapoff reads every page
   back.
 - `/proc/meminfo` reports MemTotal and MemFree from the frame allocator
-  (exact free count; MemAvailable equals MemFree), the swap totals and
+  (exact free count), MemAvailable (free less the zones' high
+  watermarks and reserves, Linux totalreserve_pages, plus the clean page
+  cache), the swap totals and
   swap cache, and the slab caches' pages (Slab).

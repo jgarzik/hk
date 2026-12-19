@@ -1,0 +1,78 @@
+#!/bin/sh
+# Init of the diagnostic image: loads the drivers, makes every disk
+# read-only, shows the hardware inventory and gives a shell. Writes to
+# no disk, mounts none.
+#
+# hk.diag=test on the kernel command line: the report also goes to
+# ttyS0, then the machine powers off (make check-dell).
+
+export PATH=/sbin:/bin HOME=/ TERM=linux
+busybox mkdir -p /proc /sys /dev /tmp /run
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sysfs /sys
+busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+busybox mkdir -p /dev/pts
+busybox mount -t devpts devpts /dev/pts
+busybox --install -s /bin
+
+# Drivers for everything the buses found; a new bus may bring more
+echo "Loading drivers..."
+for pass in 1 2 3; do
+    before=$(wc -l </proc/modules)
+    find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u |
+        while read -r alias; do modprobe -q "$alias" 2>/dev/null; done
+    [ "$(wc -l </proc/modules)" = "$before" ] && break
+    sleep 1
+done
+modprobe -q sd_mod
+modprobe -q atkbd
+# Links, USB devices and disks need a moment after their drivers
+sleep 5
+# usb-storage looks for its disks later by itself, and one may take
+# minutes to spin up: scan now, which returns when they are all there
+for h in /sys/class/scsi_host/host*; do
+    case $(readlink -f "$h") in
+    */usb*)
+        echo "Waiting for the USB disks of ${h##*/}..."
+        echo "- - -" >"$h/scan"
+        ;;
+    esac
+done
+
+# A second line of defence: nothing here writes to a disk anyway
+for b in /sys/block/*; do
+    blockdev --setro "/dev/${b##*/}" 2>/dev/null
+done
+
+for n in /sys/class/net/*; do
+    [ -e "$n/device" ] || continue
+    dev=${n##*/}
+    ip link set "$dev" up
+    udhcpc -i "$dev" -s /etc/udhcpc.sh -n -q -t 5 -T 2 2>&1 | tail -n 2
+done
+
+hwinfo >/tmp/hwinfo.txt 2>&1
+case " $(cat /proc/cmdline) " in
+*" hk.diag=test "*)
+    { cat /tmp/hwinfo.txt; echo "DIAG: done"; } >/dev/ttyS0
+    sleep 1
+    poweroff -f
+    ;;
+esac
+
+cat /tmp/hwinfo.txt
+cat <<'MSG'
+
+------------------------------------------------------------------------
+hk hardware diagnostics. Disks are read-only; nothing has been written.
+  less /tmp/hwinfo.txt   the report above      hwinfo   make a new one
+  dmesg | less           the kernel log        ip addr  network state
+  reboot -f, poweroff -f
+To test writes on a SCRATCH disk only:  blockdev --setrw /dev/sdX
+------------------------------------------------------------------------
+MSG
+while :; do
+    setsid cttyhack sh
+    echo "The shell ended; starting another."
+    sleep 1
+done

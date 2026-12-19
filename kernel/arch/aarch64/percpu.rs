@@ -29,7 +29,7 @@ pub struct PerCpu {
     /// Logical CPU ID (0 = BSP, 1+ = APs)
     pub cpu_id: AtomicU32,
 
-    /// Hardware MPIDR value (affinity identifier)
+    /// Hardware id: the MPIDR affinity fields (Linux cpu_logical_map)
     pub mpidr: AtomicU64,
 
     /// Is this the bootstrap processor?
@@ -117,7 +117,7 @@ impl PerCpu {
         self.cpu_id.load(Ordering::Relaxed)
     }
 
-    /// Hardware MPIDR
+    /// Hardware id (Linux cpu_logical_map)
     pub fn mpidr(&self) -> u64 {
         self.mpidr.load(Ordering::Relaxed)
     }
@@ -238,7 +238,7 @@ pub fn init_bsp(mpidr: u64, kernel_stack_top: u64) {
     // Mark BSP as online
     percpu.set_online();
     CPU_COUNT.store(1, Ordering::SeqCst);
-    crate::mm::numa::cpu_up(0, mpidr & super::cpu::MPIDR_HWID_BITMASK);
+    crate::mm::numa::cpu_up(0, mpidr);
 }
 
 /// Initialize per-CPU data for an AP
@@ -258,7 +258,7 @@ pub fn init_ap(mpidr: u64, kernel_stack_top: u64) -> u32 {
 
     // Mark as online
     percpu.set_online();
-    crate::mm::numa::cpu_up(cpu_id, mpidr & super::cpu::MPIDR_HWID_BITMASK);
+    crate::mm::numa::cpu_up(cpu_id, mpidr);
 
     cpu_id
 }

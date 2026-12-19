@@ -596,7 +596,7 @@ fn blkdev_ioctl(f: &BdevFile, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         ioc::BLKBSZGET => ioctl_read(arg, || Ok(b.block_size() as i32)),
         ioc::BLKGETSIZE => ioctl_read(arg, || Ok(b.nr_sects())),
         ioc::BLKGETSIZE64 => ioctl_read(arg, || Ok(b.nr_sects() << SECTOR_SHIFT)),
-        ioc::BLKGETDISKSEQ => ioctl_read(arg, || Ok(b.disk.seq)),
+        ioc::BLKGETDISKSEQ => ioctl_read(arg, || Ok(b.disk.seq())),
         ioc::BLKGETZONESZ => ioctl_read(arg, || Ok(0u32)),
         ioc::BLKGETNRZONES => ioctl_read(arg, || Ok(0u32)),
         ioc::BLKBSZSET => bszset(f, arg),

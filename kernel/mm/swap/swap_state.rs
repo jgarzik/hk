@@ -167,8 +167,9 @@ pub fn try_reclaim_swap(e: SwapEntry) {
 /// swapin), locked and with a reference: the swap-cache page if there
 /// is one, else a new page read from the slot into the cache. Sleeps
 /// (page lock, I/O): mmap_lock held for reading, no spinlock. `Retry`
-/// if the slot was freed meanwhile (the PTE changed).
-pub fn read_swap_page(e: SwapEntry) -> Result<u64, VmFault> {
+/// if the slot was freed meanwhile (the PTE changed). `major` is set if
+/// the page was not in the cache (Linux VM_FAULT_MAJOR).
+pub fn read_swap_page(e: SwapEntry, major: &mut bool) -> Result<u64, VmFault> {
     loop {
         if let Some(phys) = lookup(e) {
             lock_page(phys);
@@ -179,6 +180,7 @@ pub fn read_swap_page(e: SwapEntry) -> Result<u64, VmFault> {
             FRAME_ALLOCATOR.decref(phys);
             continue;
         }
+        *major = true;
         match swapcache_prepare(e) {
             Ok(()) => return read_new(e),
             // Another task is reading it in: sleep until its page

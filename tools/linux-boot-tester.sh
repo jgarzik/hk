@@ -288,7 +288,7 @@ if [ -f target/vfat.img ]; then
         -drive id=usbdisk,if=none,format=raw,file=target/vfat.img,snapshot=on
         -device usb-storage,drive=usbdisk,bus=xhci.0
         -drive id=usbdisk2,if=none,format=raw,file=target/vfat.img,snapshot=on
-        -device usb-storage,drive=usbdisk2,bus=xhci2.0,port=1.1
+        -device usb-storage,drive=usbdisk2,bus=xhci2.0,port=1.1,removable=on
     )
 fi
 

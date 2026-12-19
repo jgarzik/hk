@@ -10,6 +10,7 @@ use crate::harness::verdict;
 use crate::helpers::{
     find_blkdev, freeswap_within, host_mode, println, proc_kb, swap_off, swap_on,
 };
+use crate::proc::vmstat::majflt;
 use crate::process::preempt::ncpus_allowed;
 use hk_syscall::{
     MADV_COLD, MADV_PAGEOUT, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
@@ -421,14 +422,17 @@ fn moved(p: u64) -> u64 {
 fn direct_reclaim() {
     let free = proc_kb(b"/proc/meminfo\0", b"MemFree:");
     let cached = proc_kb(b"/proc/meminfo\0", b"Cached:").max(0);
-    // Size past MemFree + reclaimable caches (capped to fit in the 64 MiB swap)
-    // so both file/shmem reclaim and anon direct swap-out are exercised.
-    let extra_kb = if host_mode() {
-        4 * 1024
+    // Size past MemFree + reclaimable caches so both file/shmem reclaim and
+    // anon direct swap-out are exercised, but within the 64 MiB swap of what
+    // user memory can have: on a large machine the reserves alone (free pages
+    // MemAvailable leaves out) are most of that.
+    let avail = proc_kb(b"/proc/meminfo\0", b"MemAvailable:");
+    let kb = if host_mode() {
+        free + 4 * 1024
     } else {
-        (cached + 8 * 1024).min(32 * 1024)
+        (free + (cached + 8 * 1024).min(32 * 1024)).min(avail + 48 * 1024)
     };
-    let len = (((free + extra_kb) as u64) * 1024) & !(MIB - 1);
+    let len = ((kb as u64) * 1024) & !(MIB - 1);
     let swap_before = swapfree();
     let p = map(len);
     if free <= 0 || p == 0 {
@@ -520,7 +524,11 @@ fn swapoff_swapped(path: &[u8]) {
     }
     sys_madvise(p, len, MADV_PAGEOUT);
     let out = vmswap();
+    let major = majflt();
     let off = swap_off(path);
+    // Its reads are no faults (Linux unuse_pte)
+    let major = majflt() - major;
+    verdict(b"SWAPOFF_MAJFLT", major == 0, major);
     if q != 0 {
         protnone_after_swapoff(q);
     }

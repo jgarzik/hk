@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-gfx
+.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -67,7 +67,9 @@ help:
 	@echo "  make gate     - Full per-commit gate including Debian on both architectures"
 	@echo "  make check-stress - Repeat hk boot tests and Debian L5 on both architectures"
 	@echo "                  (STRESS_N=10 per arch, STRESS_JOBS=3 at a time)"
-	@echo "  make check-bigmem - x86 boot test with 6GB RAM (RAM above 4GB)"
+	@echo "  make check-uefi - x86 boot test under UEFI (OVMF, q35, Dell-sized)"
+	@echo "  make check-dell - Dell diagnostic image: inventory, early panic screen"
+	@echo "  make check-bigmem - x86 boot tests with RAM above 4GB, with virtio-net and e1000"
 	@echo ""
 	@echo "  make clippy   - Run clippy linter (x86-64)"
 	@echo "  make clippy-arm - Run clippy linter (aarch64)"
@@ -111,40 +113,41 @@ disk-image: $(DISK_IMAGE)
 $(DISK_IMAGE): tools/mkdisk.sh
 	@tools/mkdisk.sh $@
 
-iso: build modules user
+# Stage the image tree: $(1) the kernel, $(2) the modules' directory,
+# $(3) objcopy's flags
+define stage_iso
 	@mkdir -p target/iso/boot/grub
-	@objcopy --strip-debug $(KERNEL) target/iso/boot/kernel
-	@cat target/user/initramfs-x86_64.cpio target/modules/x86_64/modules.cpio > target/iso/boot/initramfs.cpio
-ifdef MACHINE
-	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
+	@objcopy $(3) $(1) target/iso/boot/kernel
+	@cat target/user/initramfs-x86_64.cpio target/modules/$(2)/modules.cpio > target/iso/boot/initramfs.cpio
+	@if [ -z "$(MACHINE)" ]; then \
+		cp boot/grub.cfg target/iso/boot/grub/grub.cfg; \
+	elif [ -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
+		cp "boot/machines/$(MACHINE)/grub.cfg" target/iso/boot/grub/grub.cfg; \
+	else \
 		echo "Error: Machine '$(MACHINE)' not found (missing boot/machines/$(MACHINE)/grub.cfg)"; \
 		exit 1; \
 	fi
-	@cp boot/machines/$(MACHINE)/grub.cfg target/iso/boot/grub/grub.cfg
-	@grub-mkrescue -o target/$(MACHINE).iso target/iso 2>/dev/null
-	@echo "Created target/$(MACHINE).iso"
-else
-	@cp boot/grub.cfg target/iso/boot/grub/grub.cfg
-	@sed -i 's|multiboot2 /boot/kernel .*|& $(HK_CMDLINE)|' target/iso/boot/grub/grub.cfg
-	@grub-mkrescue -o target/hk-x86_64.iso target/iso 2>/dev/null
-endif
+	@sed -i 's|multiboot2 /boot/kernel .*|& $(if $(MACHINE),$(MACHINE_CMDLINE),$(HK_CMDLINE))|' target/iso/boot/grub/grub.cfg
+	@if [ -n "$(MACHINE)" ] && [ -d "boot/machines/$(MACHINE)/rootfs" ]; then \
+		(cd "boot/machines/$(MACHINE)/rootfs" && find . | sort | cpio -o -H newc --owner=0:0 --quiet) >> target/iso/boot/initramfs.cpio; \
+	fi
+endef
 
+# The image to write, for a machine's: target/$(MACHINE).iso, or
+# target/$(MACHINE)-debug.iso from iso-debug
+ISO_OUT ?=
+
+iso: ISO := $(or $(ISO_OUT),target/$(or $(MACHINE),hk-x86_64).iso)
+iso: build modules user
+	$(call stage_iso,$(KERNEL),x86_64,--strip-debug)
+	@grub-mkrescue -o $(ISO) target/iso 2>/dev/null
+	@echo "Created $(ISO)"
+
+iso-debug: ISO := $(or $(ISO_OUT),target/$(if $(MACHINE),$(MACHINE)-debug,hk-x86_64).iso)
 iso-debug: debug modules-debug user
-	@mkdir -p target/iso/boot/grub
-	@cp $(KERNEL_DEBUG) target/iso/boot/kernel
-	@cat target/user/initramfs-x86_64.cpio target/modules/x86_64-debug/modules.cpio > target/iso/boot/initramfs.cpio
-ifdef MACHINE
-	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
-		echo "Error: Machine '$(MACHINE)' not found (missing boot/machines/$(MACHINE)/grub.cfg)"; \
-		exit 1; \
-	fi
-	@cp boot/machines/$(MACHINE)/grub.cfg target/iso/boot/grub/grub.cfg
-	@grub-mkrescue -o target/$(MACHINE)-debug.iso target/iso 2>/dev/null
-	@echo "Created target/$(MACHINE)-debug.iso"
-else
-	@cp boot/grub.cfg target/iso/boot/grub/grub.cfg
-	@grub-mkrescue -o target/hk-x86_64.iso target/iso 2>/dev/null
-endif
+	$(call stage_iso,$(KERNEL_DEBUG),x86_64-debug,)
+	@grub-mkrescue -o $(ISO) target/iso 2>/dev/null
+	@echo "Created $(ISO)"
 
 # List available machine configurations
 list-machines:
@@ -202,6 +205,9 @@ export QEMU_MEM
 # hk boot test NIC (see run-qemu.sh): virtio (default), e1000 or e1000e
 export NIC
 
+# UEFI=1: boot x86 through UEFI firmware (see run-qemu.sh, check-uefi)
+export UEFI
+
 # NO_KVM=1: force TCG on x86 (CI's conditions); LINUX_NOCACHE=1: boot
 # check-linux* even if the PASS is cached (tools/linux-boot-tester.sh)
 export NO_KVM LINUX_NOCACHE
@@ -212,8 +218,8 @@ export NO_KVM LINUX_NOCACHE
 # a poll queue (Linux's poll_queues module parameter; default 0), so the
 # io_uring IOPOLL tests poll on both kernels
 HK_CMDLINE ?=
-HK_CMDLINE += virtio_blk.poll_queues=1
-HK_CMDLINE += $(if $(BENCH),hk.bench)
+override HK_CMDLINE += virtio_blk.poll_queues=1
+override HK_CMDLINE += $(if $(BENCH),hk.bench)
 export HK_CMDLINE
 
 # Serial logs, per tree (so worktrees and parallel boots don't collide)
@@ -248,6 +254,13 @@ check: $(call nobuild,iso vfat-image disk-image)
 	else \
 		echo "Boot test PASSED"; \
 	fi
+
+# The x86 boot test under UEFI on a machine shaped like the Dell OptiPlex
+# 3020: q35, 2 CPUs, RAM up to the 32-bit PCI hole (package ovmf, and
+# grub-efi-amd64-bin for the ISO's EFI image). Own log directory, so it
+# runs beside `check`
+check-uefi:
+	@$(MAKE) check UEFI=1 QEMU_SMP=2 QEMU_MEM=3400M QEMU_LOG_DIR=$(QEMU_LOG_DIR)/uefi
 
 clean:
 	rm -rf target
@@ -384,14 +397,33 @@ check-gfx:
 	@$(MAKE) build-arm modules-arm user-arm
 	python3 -B tools/check-gfx.py
 
-# x86 boot test with RAM above 4GB (DMA addressing); by hand, not in
-# the gate
+# x86 boot tests with RAM above 4GB (DMA addressing); by hand, not in
+# the gate. The second has a 32-bit NIC and little RAM it can reach
 check-bigmem:
 	@$(MAKE) check QEMU_MEM=6G
+	@$(MAKE) check QEMU_MEM=6G NIC=e1000 QEMU_EXTRA="-machine max-ram-below-4g=512M"
 
 test-debian:
 	python3 -B tools/debian-test.py
 	python3 -B tools/debian-apt-test.py
+
+# The Dell's diagnostic image (boot/machines/dell) on a machine shaped
+# like it, under UEFI: the inventory must be complete and the disk
+# unwritten. An image of its own (it powers off instead of giving a
+# shell): target/dell.iso is never a test image. By hand, not in the gate
+check-dell:
+	@$(MAKE) iso MACHINE=dell MACHINE_CMDLINE="hk.diag=test usb_storage.delay_use=30" ISO_OUT=target/dell-test.iso
+	python3 -B tools/check-dell.py target/dell-test.iso
+
+# Unmodified Debian programs (OpenSSH, nginx, SQLite, Redis, Git) on
+# reference Linux and hk; APPS="git redis" runs only those. By hand
+check-apps:
+	@$(MAKE) build modules
+	tools/debian-apps.sh x86_64 $(APPS)
+
+check-apps-arm:
+	@$(MAKE) build-arm modules-arm
+	tools/debian-apps.sh aarch64 $(APPS)
 
 # The full per-commit gate (tools/gate.sh)
 gate:

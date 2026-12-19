@@ -12,14 +12,15 @@
 //! <parent interrupt specifier (#interrupt-cells of the parent)>
 //! ```
 //!
-//! For a GICv3 parent the specifier is `<type number flags>` (type 0 = SPI,
-//! INTID = 32 + number). The table is parsed once at boot; lookups fall back
+//! For a GICv3 parent the specifier is `<type number flags>`
+//! (`gic::translate`). The table is parsed once at boot; lookups fall back
 //! to QEMU virt's fixed swizzle (SPIs 3..6) if there is no usable map.
 
 use alloc::vec::Vec;
 
 use crate::sync::spin::Mutex;
 
+use super::gic::{self, IrqSpec};
 use crate::dt::DeviceTree;
 use crate::hw::pci::intx::{IntxMapEntry as MapEntry, match_interrupt_map, qemu_virt_swizzle};
 
@@ -75,7 +76,7 @@ pub fn init_from_dt(dt: &DeviceTree<'_>) {
     let gic_phandle = prop_u32(&gic, "phandle");
     let parent_addr_cells = prop_u32(&gic, "#address-cells").unwrap_or(0) as usize;
     let parent_irq_cells = prop_u32(&gic, "#interrupt-cells").unwrap_or(3) as usize;
-    if parent_irq_cells < 2 {
+    if parent_irq_cells < 3 {
         return;
     }
 
@@ -88,21 +89,19 @@ pub fn init_from_dt(dt: &DeviceTree<'_>) {
         let pin = be32(data, cell + 3).unwrap_or(0);
         let phandle = be32(data, cell + 4).unwrap_or(0);
         let spec = cell + 5 + parent_addr_cells;
-        let kind = be32(data, spec).unwrap_or(u32::MAX);
-        let number = be32(data, spec + 1).unwrap_or(0);
+        let spec: Vec<u32> = (spec..spec + 3).filter_map(|c| be32(data, c)).collect();
         cell += entry_cells;
         if Some(phandle) != gic_phandle {
             continue; // routed to some other controller: not supported
         }
-        let intid = match kind {
-            0 => 32 + number, // SPI
-            1 => 16 + number, // PPI
-            _ => continue,
+        let Some(IrqSpec { intid, trigger }) = gic::translate(&spec) else {
+            continue;
         };
         entries.push(MapEntry {
             phys_hi: phys_hi & mask_hi,
             pin: pin & mask_pin,
             intid,
+            trigger,
         });
     }
     crate::printkln!("PCI: {} INTx routes from DT interrupt-map", entries.len());
@@ -118,19 +117,21 @@ pub fn intx_to_intid(bus: u8, device: u8, function: u8, pin: u8) -> Option<u32> 
     if !(1..=4).contains(&pin) {
         return None;
     }
-    if let Some(map) = INTX_MAP.lock().as_ref()
-        && let Some(intid) = match_interrupt_map(
-            &map.entries,
-            map.mask_hi,
-            map.mask_pin,
-            bus,
-            device,
-            function,
-            pin,
+    let hit = INTX_MAP.lock().as_ref().and_then(|m| {
+        match_interrupt_map(
+            &m.entries, m.mask_hi, m.mask_pin, bus, device, function, pin,
         )
-    {
-        return Some(intid);
-    }
+    });
     // No (matching) interrupt-map: QEMU virt's fixed routing
-    Some(qemu_virt_swizzle(device, pin))
+    let irq = hit.map_or(
+        IrqSpec {
+            intid: qemu_virt_swizzle(device, pin),
+            trigger: gic::IRQ_TYPE_LEVEL_HIGH,
+        },
+        |e| IrqSpec {
+            intid: e.intid,
+            trigger: e.trigger,
+        },
+    );
+    gic::map_irq(irq)
 }

@@ -6,7 +6,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{cpu, exceptions, gic, percpu, power, timer};
-use crate::arch::{AcpiInfo, FrameAlloc};
+use crate::arch::HwCpuId;
 use crate::mm::swapper::pa_symbol;
 use crate::printkln;
 
@@ -25,7 +25,7 @@ pub struct ApBootData {
     pub ttbr1: u64,
     /// Virtual address of Rust entry point
     pub entry_point: u64,
-    /// MPIDR of this CPU
+    /// Hardware id of this CPU (MPIDR affinity)
     pub mpidr: u64,
     /// Logical CPU ID
     pub cpu_id: u32,
@@ -61,10 +61,9 @@ unsafe extern "C" {
     fn ap_entry_point();
 }
 
-/// Initialize SMP - bring up all APs
-pub fn init<FA: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, _frame_alloc: &mut FA) -> usize {
-    let bsp_mpidr = cpu::read_mpidr();
-    let bsp_cpu_id = (bsp_mpidr & 0xFF) as u32;
+/// Initialize SMP - bring up the APs among `cpus`
+pub fn init(cpus: &[HwCpuId]) -> usize {
+    let boot_hwid = cpu::hw_id();
 
     // Get BSP kernel stack (from current SP, rounded to stack top)
     let bsp_stack: u64;
@@ -75,7 +74,7 @@ pub fn init<FA: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, _frame_alloc: &mut 
     let bsp_stack_top = (bsp_stack + AP_STACK_SIZE as u64 - 1) & !(AP_STACK_SIZE as u64 - 1);
 
     // Initialize BSP per-CPU data
-    percpu::init_bsp(bsp_mpidr, bsp_stack_top);
+    percpu::init_bsp(boot_hwid, bsp_stack_top);
     match crate::mm::vmstack::alloc() {
         Some(s) => set_overflow_stack(0, s),
         None => printkln!("SMP: Failed to allocate the overflow stack for CPU 0"),
@@ -94,12 +93,13 @@ pub fn init<FA: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, _frame_alloc: &mut 
 
     // Start each AP
     let mut cpu_id = 1u32;
-    for cpu_info in &acpi.cpus {
-        if cpu_info.hw_cpu_id == bsp_cpu_id {
+    for &target_mpidr in cpus {
+        if target_mpidr == boot_hwid {
             continue; // Skip BSP
         }
 
-        if !cpu_info.enabled {
+        if let Err(why) = gic::cpu_usable(target_mpidr) {
+            printkln!("SMP: CPU {target_mpidr:#x} not started: {why}");
             continue;
         }
 
@@ -112,20 +112,13 @@ pub fn init<FA: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, _frame_alloc: &mut 
         // KERNEL_ENTRY), overflow and IRQ stacks: all or none
         let alloc = crate::mm::vmstack::alloc;
         let (Some(stack), Some(ovf), Some(irq)) = (alloc(), alloc(), alloc()) else {
-            printkln!(
-                "SMP: Failed to allocate stacks for CPU {}",
-                cpu_info.hw_cpu_id
-            );
+            printkln!("SMP: Failed to allocate stacks for CPU {target_mpidr:#x}");
             continue;
         };
         set_overflow_stack(cpu_id, ovf);
         crate::irq_stack::set(cpu_id, irq);
         // The CPU's for good
         let stack_top = stack.leak() + AP_STACK_SIZE as u64;
-
-        // Build MPIDR for target CPU
-        // QEMU virt uses Aff0 for CPU ID within cluster
-        let target_mpidr = u64::from(cpu_info.hw_cpu_id);
 
         // Set up boot data for this AP
         // SAFETY: this AP's slot, written by the BSP alone while the AP
@@ -160,16 +153,12 @@ pub fn init<FA: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, _frame_alloc: &mut 
             if wait_for_ap(5000) {
                 cpu_id += 1;
             } else {
-                printkln!("SMP: Timeout waiting for CPU {}", cpu_info.hw_cpu_id);
+                printkln!("SMP: Timeout waiting for CPU {target_mpidr:#x}");
             }
         } else if result == power::psci::ALREADY_ON {
-            printkln!("SMP: CPU {} already on", cpu_info.hw_cpu_id);
+            printkln!("SMP: CPU {target_mpidr:#x} already on");
         } else {
-            printkln!(
-                "SMP: PSCI CPU_ON failed for CPU {}: {}",
-                cpu_info.hw_cpu_id,
-                result
-            );
+            printkln!("SMP: PSCI CPU_ON failed for CPU {target_mpidr:#x}: {result}");
         }
     }
 
@@ -264,7 +253,7 @@ extern "C" fn ap_rust_entry(boot_data_phys: u64) -> ! {
     }
 
     // Initialize GIC for this CPU (redistributor + CPU interface)
-    gic::init();
+    gic::init_cpu();
 
     // Signal ready to BSP
     AP_READY.store(1, Ordering::SeqCst);

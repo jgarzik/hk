@@ -19,6 +19,8 @@
 #                e1000 or e1000e, e.g. make check NIC=e1000e
 #   NO_KVM=1     Force TCG even if /dev/kvm works (KVM: x86 on x86, arm
 #                on an arm64 host)
+#   UEFI=1       x86: boot a q35 machine with OVMF instead of SeaBIOS on
+#                i440FX (package ovmf; OVMF_DIR: its directory)
 #   QEMU_LOG_DIR Serial log directory (default: target/qemu in this tree)
 #
 # Serial output (in $QEMU_LOG_DIR):
@@ -162,6 +164,10 @@ setup_x86_config() {
         )
     fi
 
+    if [ "${UEFI:-}" = 1 ]; then
+        setup_uefi
+    fi
+
     # Serial configuration
     if [ "$USB_CONSOLE" = true ]; then
         # USB serial console mode: USB serial is primary, standard serial disabled
@@ -209,7 +215,7 @@ setup_x86_config() {
     if [ -f "$VFAT_IMG" ]; then
         QEMU_ARGS+=(
             -drive id=usbdisk2,if=none,format=raw,file="$VFAT_IMG",snapshot=on
-            -device usb-storage,drive=usbdisk2,bus=xhci2.0,port=1.1
+            -device usb-storage,drive=usbdisk2,bus=xhci2.0,port=1.1,removable=on
         )
     fi
 
@@ -244,6 +250,24 @@ setup_x86_config() {
     qemu_net_args "${NIC:-virtio}"
     QEMU_ARGS+=("${QEMU_NET[@]}")
     qemu_extra_args
+}
+
+# UEFI firmware on q35 (PCIe, ICH9), as a modern PC: ACPI tables only
+# through the bootloader, APIC-mode interrupt routing, a GOP framebuffer.
+# The variable store is a fresh copy each boot
+setup_uefi() {
+    local dir=${OVMF_DIR:-/usr/share/OVMF}
+    local vars="$QEMU_LOG_DIR/ovmf_vars.fd"
+    if [ ! -f "$dir/OVMF_CODE_4M.fd" ]; then
+        echo "Error: no UEFI firmware in $dir (package ovmf)"
+        exit 1
+    fi
+    cp "$dir/OVMF_VARS_4M.fd" "$vars"
+    QEMU_ARGS+=(
+        -machine q35
+        -drive "if=pflash,unit=0,format=raw,readonly=on,file=$dir/OVMF_CODE_4M.fd"
+        -drive "if=pflash,unit=1,format=raw,file=$vars"
+    )
 }
 
 # Extra arguments for one-off configurations (e.g. NUMA nodes), split
@@ -336,7 +360,7 @@ setup_arm_config() {
             -drive id=usbdisk,if=none,format=raw,file="$VFAT_IMG",snapshot=on
             -device usb-storage,drive=usbdisk,bus=xhci.0
             -drive id=usbdisk2,if=none,format=raw,file="$VFAT_IMG",snapshot=on
-            -device usb-storage,drive=usbdisk2,bus=xhci2.0,port=1.1
+            -device usb-storage,drive=usbdisk2,bus=xhci2.0,port=1.1,removable=on
         )
     fi
 

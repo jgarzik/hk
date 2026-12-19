@@ -79,8 +79,8 @@ use crate::arch::ArchBusOps;
 use crate::arch::ArchPageTable;
 use crate::arch::CurrentArch;
 use crate::arch::{
-    AcpiOps, CpuOps, ExceptionOps, HaltOps, InitramfsOps, LocalTimerOps, MemoryLayoutOps, PowerOps,
-    SmpOps, TimekeeperOps, VfsInitOps,
+    CpuOps, ExceptionOps, HaltOps, InitramfsOps, LocalTimerOps, MemoryLayoutOps, PlatformOps,
+    PowerOps, SmpOps, TimekeeperOps, VfsInitOps,
 };
 
 use crate::hw::dma::{DirectDmaOps, dma_init};
@@ -95,7 +95,7 @@ static ALLOCATOR: mm::heap::KernelAlloc = mm::heap::KernelAlloc::new();
 
 /// Global frame allocator
 static FRAME_ALLOCATOR: mm::frame_alloc::FrameAllocator =
-    mm::frame_alloc::FrameAllocator::new(&mm::frame_alloc::ZONE_PCP);
+    mm::frame_alloc::FrameAllocator::new(&mm::frame_alloc::DMA32_PCP, &mm::frame_alloc::NORMAL_PCP);
 
 /// Global DMA operations (direct mapping backend)
 static DIRECT_DMA_OPS: DirectDmaOps = DirectDmaOps::new(&FRAME_ALLOCATOR);
@@ -146,6 +146,7 @@ pub(crate) fn kmain() -> ! {
     // DTB on arm), then every free range goes to the frame allocator
     CurrentArch::memblock_init();
     discover_boot_framebuffer();
+    hw::swiotlb::reserve();
     let (lo, hi) = mm::memblock::MEMBLOCK.lock().span();
     mm::page::vmemmap_init();
     FRAME_ALLOCATOR.init(lo, hi - lo);
@@ -164,6 +165,9 @@ pub(crate) fn kmain() -> ! {
 
     // Initialize ioremap subsystem (MMIO virtual address management)
     crate::mm::ioremap::init();
+    // SAFETY: once, at boot, after ioremap is up and the boot framebuffer
+    // is reserved
+    unsafe { gfx::earlyfb::init() };
 
     // ========================================================================
     // Phase 1b: NUMA Topology Discovery
@@ -188,25 +192,24 @@ pub(crate) fn kmain() -> ! {
     // ========================================================================
 
     // Initialize SMP (bring up additional CPUs)
-    if let Some(mut acpi_info) = CurrentArch::parse_acpi() {
+    if let Some(platform) = CurrentArch::platform_info() {
         // Every possible CPU's per-CPU area, before anything sizes
         // per-CPU data by the CPU count (Linux setup_per_cpu_areas from
-        // the possible map prefilled from the MADT/DT): each enabled CPU
+        // the possible map prefilled from the MADT/DT): each CPU
         // listed, plus the boot CPU if the list leaves it out (the
         // bring-up loop then numbers every entry as an AP)
         let me = CurrentArch::current_hw_cpu_id();
-        let en = || acpi_info.cpus.iter().filter(|c| c.enabled);
-        let bsp_missing = !en().any(|c| c.hw_cpu_id == me);
-        crate::cpu::setup_areas((en().count() + usize::from(bsp_missing)) as u32);
+        let bsp_missing = !platform.cpus.contains(&me);
+        crate::cpu::setup_areas((platform.cpus.len() + usize::from(bsp_missing)) as u32);
 
         // Initialize power management from ACPI/device tree
-        if let Some(power_info) = &acpi_info.power_info {
+        if let Some(power_info) = &platform.power_info {
             CurrentArch::power_init(power_info);
         }
 
         // Map local interrupt controller MMIO region
         // SAFETY: the interrupt controller's registers from ACPI/DTB
-        match unsafe { crate::mm::ioremap::ioremap(acpi_info.interrupt_controller_base, 4096) } {
+        match unsafe { crate::mm::ioremap::ioremap(platform.interrupt_controller_base, 4096) } {
             Err(e) => {
                 printkln!("SMP: Failed to ioremap interrupt controller: {:?}", e);
             }
@@ -217,11 +220,7 @@ pub(crate) fn kmain() -> ! {
                     CurrentArch::init_local_interrupt_controller(ic_virt as u64);
                 }
 
-                // Read BSP CPU ID and initialize SMP
-                let bsp_id = CurrentArch::current_hw_cpu_id();
-                CurrentArch::set_bsp_cpu_id(&mut acpi_info, bsp_id);
-
-                let online = CurrentArch::smp_init(&acpi_info, &mut frame_alloc);
+                let online = CurrentArch::smp_init(&platform, &mut frame_alloc);
                 smp::init(online as u32);
                 // Every CPU has recorded its node (numa::cpu_up) by now
                 mm::numa::print_topology();
@@ -253,8 +252,11 @@ pub(crate) fn kmain() -> ! {
             }
         }
     } else {
-        printkln!("SMP: Platform discovery failed (ACPI/device tree)");
+        // No interrupt controller, timer or CPU list: nothing below works
+        panic!("no usable ACPI tables or device tree");
     }
+    // An area per possible CPU
+    hw::swiotlb::init();
 
     // ACPI mode (Linux acpi_bus_init -> acpi_enable_subsystem), timed by
     // the timekeeper started above
@@ -358,6 +360,15 @@ pub(crate) fn kmain() -> ! {
         printkln!("ERR: anon_inodefs: {:?}", e);
     }
     chr_dev_init();
+    // Virtual consoles move from vgacon/dummycon to a firmware linear
+    // framebuffer (UEFI GOP, Multiboot2, DTB) as soon as they exist:
+    // tty0 has just replaced the boot consoles, and until this it shows
+    // nothing on a machine without VGA text mode
+    // SAFETY: once, at boot, after ioremap is up and the boot framebuffer
+    // is reserved
+    unsafe {
+        gfx::fbcon::init_fbcon();
+    }
     input::init();
     tty::vt::keyboard::kbd_init();
 
@@ -409,17 +420,7 @@ pub(crate) fn kmain() -> ! {
     init_flush_fput();
 
     // ========================================================================
-    // Phase 6b: Framebuffer Console Takeover (`fbcon`)
-    // ========================================================================
-    // Take over virtual consoles (`tty1..tty63`) from `vgacon`/`dummycon`
-    // when a firmware linear framebuffer (UEFI GOP / Multiboot2 / DTB) exists.
-    // SAFETY: once, at boot, after ioremap is up and boot framebuffer is reserved.
-    unsafe {
-        gfx::fbcon::init_fbcon();
-    }
-
-    // ========================================================================
-    // Phase 6c: DRM Subsystem Initialization
+    // Phase 6b: DRM Subsystem Initialization
     // ========================================================================
     // Initialize DRM subsystem (/sys/class/drm) and publish the
     // `simple-framebuffer` platform device for loadable `simpledrm.ko`.

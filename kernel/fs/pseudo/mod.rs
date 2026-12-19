@@ -202,6 +202,13 @@ impl Pseudo {
         Ok(Arc::clone(&self.mnt()?.sb))
     }
 
+    /// `inode` is one of its inodes
+    pub fn owns(&self, inode: &Inode) -> bool {
+        inode
+            .superblock()
+            .is_some_and(|sb| core::ptr::eq(sb.fs_type, &raw const self.ty))
+    }
+
     /// A dentry `name` for `inode` outside any tree (Linux
     /// d_alloc_pseudo) and its path
     pub fn path(&self, name: &str, inode: InodeRef) -> Result<Path, KernelError> {

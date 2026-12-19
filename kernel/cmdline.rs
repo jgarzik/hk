@@ -11,7 +11,8 @@
 //!   the preferred (`CON_CONSDEV`) console (`console=null` or `console=`
 //!   selects `ttynull`)
 //! - `earlycon[=<spec>]` / `earlyprintk[=<spec>]` - Register an early
-//!   `CON_BOOT` console before real consoles arrive
+//!   `CON_BOOT` console before real consoles arrive: `vga` (VGA text),
+//!   `efifb` or `efi` (the firmware's framebuffer), else the serial port
 //! - `keep_bootcon` - Do not unregister `CON_BOOT` consoles when a real
 //!   console registers
 
@@ -181,6 +182,8 @@ impl ConsoleCmdline {
 static CMDLINE_CONSOLE: Mutex<ConsoleCmdline> = Mutex::new(ConsoleCmdline::new());
 static EARLYCON_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EARLYPRINTK_VGA: AtomicBool = AtomicBool::new(false);
+/// `earlycon=efifb` was passed
+static EARLYCON_EFIFB: AtomicBool = AtomicBool::new(false);
 static KEEP_BOOTCON: AtomicBool = AtomicBool::new(false);
 
 /// Longest command line kept (Linux COMMAND_LINE_SIZE on x86)
@@ -217,6 +220,7 @@ const KERNEL_PARAMS: &[&str] = &[
     "earlycon",
     "earlyprintk",
     "keep_bootcon",
+    "swiotlb",
     "trace_event",
     "watchdog_thresh",
     "root",
@@ -291,6 +295,8 @@ pub fn parse_cmdline(cmdline: &str) {
             let first = val.split(',').next().unwrap_or("");
             if first == "vga" {
                 EARLYPRINTK_VGA.store(true, Ordering::Release);
+            } else if first == "efifb" || first == "efi" {
+                EARLYCON_EFIFB.store(true, Ordering::Release);
             } else {
                 EARLYCON_REQUESTED.store(true, Ordering::Release);
             }
@@ -298,6 +304,8 @@ pub fn parse_cmdline(cmdline: &str) {
             EARLYCON_REQUESTED.store(true, Ordering::Release);
         } else if option == "keep_bootcon" {
             KEEP_BOOTCON.store(true, Ordering::Release);
+        } else if let Some(arg) = option.strip_prefix("swiotlb=") {
+            crate::hw::swiotlb::setup(arg);
         } else if let Some(s) = option.strip_prefix("watchdog_thresh=")
             && let Ok(s) = s.parse()
         {
@@ -352,6 +360,12 @@ pub fn earlycon_requested() -> bool {
 #[allow(dead_code)]
 pub fn earlyprintk_vga() -> bool {
     EARLYPRINTK_VGA.load(Ordering::Acquire)
+}
+
+/// True if `earlycon=efifb` was passed: a boot console on the firmware
+/// framebuffer (`gfx::earlyfb`)
+pub fn earlycon_efifb() -> bool {
+    EARLYCON_EFIFB.load(Ordering::Acquire)
 }
 
 /// True if `keep_bootcon` was passed on the command line

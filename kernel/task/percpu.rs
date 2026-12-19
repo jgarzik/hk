@@ -1747,6 +1747,19 @@ pub fn nr_active() -> u64 {
     u64::from(nr_running_all()) + unint.max(0) as u64
 }
 
+/// /proc/uptime: seconds since boot, and those all CPUs were idle (Linux
+/// uptime_proc_show)
+pub fn proc_uptime() -> alloc::vec::Vec<u8> {
+    use crate::time::{ClockId, TIMEKEEPER};
+    let up = TIMEKEEPER.read(ClockId::Monotonic, TIMEKEEPER.get_read_cycles());
+    let idle: u64 = PERCPU_SCHEDS
+        .for_each_possible()
+        .map(|(_, s)| s.idle_ticks.load(Ordering::Relaxed))
+        .sum();
+    let (up_cs, idle_cs) = (up.nsec / 10_000_000, idle % 100);
+    alloc::format!("{}.{up_cs:02} {}.{idle_cs:02}\n", up.sec, idle / 100).into_bytes()
+}
+
 /// Format `/proc/stat` (Linux fs/proc/stat.c show_stat)
 pub fn proc_stat() -> alloc::vec::Vec<u8> {
     use core::fmt::Write;
@@ -2303,23 +2316,6 @@ pub fn current_sid_vnr() -> u32 {
     me.task
         .session_rcu(&g)
         .map_or(0, |p| p.nr_ns(me.task.pid_ns()))
-}
-
-/// Increment minor page fault counter for current task
-///
-/// Called after successfully handling a demand-paging or COW fault
-/// (no I/O required - page was already in memory or newly allocated).
-pub fn increment_min_flt() {
-    // The task's own counter (Linux current->min_flt++)
-    crate::sync::Sole::sole_add(&current().min_flt, 1);
-}
-
-/// Increment major page fault counter for current task
-///
-/// Called after successfully handling a swap-in fault
-/// (I/O was required - page had to be read from disk).
-pub fn increment_maj_flt() {
-    crate::sync::Sole::sole_add(&current().maj_flt, 1);
 }
 
 /// Get all unique PIDs in the system

@@ -14,6 +14,8 @@ pub const TAG_CMDLINE: u32 = 1;
 pub const TAG_MODULE: u32 = 3;
 pub const TAG_MEMORY_MAP: u32 = 6;
 pub const TAG_FRAMEBUFFER: u32 = 8;
+pub const TAG_ACPI_OLD: u32 = 14;
+pub const TAG_ACPI_NEW: u32 = 15;
 
 /// Memory types
 pub const MEMORY_AVAILABLE: u32 = 1;
@@ -111,6 +113,14 @@ pub fn for_each_region(mut f: impl FnMut(u64, u64, u32)) {
 /// The kernel command line
 pub fn get_cmdline() -> Option<&'static str> {
     cstr(tags_of(TAG_CMDLINE).next()?.get(8..)?)
+}
+
+/// The bootloader's copies of the ACPI RSDP, the 2.0+ one first: under
+/// UEFI the kernel has no other way to find the tables
+pub fn rsdp_copies() -> impl Iterator<Item = &'static [u8]> {
+    tags_of(TAG_ACPI_NEW)
+        .chain(tags_of(TAG_ACPI_OLD))
+        .filter_map(|t| t.get(8..))
 }
 
 /// Module tag fields: (physical start, physical end, cmdline)

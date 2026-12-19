@@ -714,7 +714,8 @@ Address space: mmap_lock (sleeping RwSem; under i_rwsem: a write's user
 Memory allocator locks (Linux: ... → slab → pcp → zone->lock):
     slab per-CPU array (IRQs off) → KmemCache.list_lock (IrqSpinlock)
     → per-CPU page list lock (IrqSpinlock, one at a time) → Zone.lock
-    (IrqSpinlock leaf); a type-stable cache's call_rcu after
+    (IrqSpinlock leaf); Pgdat.min_kb (IrqSpinlock, thread context)
+    → Zone.lock; a type-stable cache's call_rcu after
     list_lock is dropped; 3.2 Heap Allocator, Frame Allocator
 
 Kernel mappings (3.2 Kernel Page Tables): vmalloc FLUSH (sleeping;
@@ -1964,10 +1965,17 @@ wait status word (`code << 8` or the killing signal).
 
 #### Frame Allocator (buddy + per-CPU lists)
 
-**Location:** `mm/page_alloc.rs` (Linux mm/page_alloc.c), API in
-`mm/frame_alloc.rs`
+**Location:** `mm/page_alloc.rs` (a zone's lists), `mm/pgdat.rs` (the
+node: zone choice, retries, watermarks; both Linux mm/page_alloc.c),
+API in `mm/frame_alloc.rs`
 
 ```rust
+pub struct Pgdat {
+    zones: [Zone; NR_ZONES],       // ZONE_DMA32 (below 4GB), ZONE_NORMAL
+    min_kb: IrqSpinlock<usize>,    // setup_per_zone_wmarks' lock
+    drain_lock: Mutex<()>,         // pcpu_drain_mutex
+}
+
 pub struct Zone {
     lock: IrqSpinlock<FreeArea>,   // zone->lock: buddy free lists
     pcp: [Pcp; NR_CPUS],           // per_cpu_pages, one per CPU
@@ -1984,10 +1992,13 @@ pub struct Zone {
   Linux drain_all_pages, which also drains remote lists under their
   pcp->lock from the calling CPU) and tries once more; atomic and
   opportunistic ones (`Gfp::TRANSHUGE_LIGHT`, the fault's huge-page
-  try) fail at once. A drain takes each list's lock in turn, never two
+  try) fail at once. Each zone has its own lists and locks; an
+  allocation that falls back from one zone to the next holds no lock
+  of the first (two `Zone.lock`s, or two zones' list locks, never
+  nest). A drain takes each list's lock in turn, never two
   at once, so CPUs draining each other cannot deadlock, and needs no
   IPI (it may run under any lock). One drain runs at a time
-  (`Zone.drain_lock`, a sleeping mutex only ever taken with try_lock,
+  (`Pgdat.drain_lock`, a sleeping mutex only ever taken with try_lock,
   Linux pcpu_drain_mutex's mutex_trylock in drain_all_pages(NULL)): a
   caller that finds one running never waits (it may hold a spinlock)
   and just retries its allocation. `Pcp.count` (under its list's lock)
@@ -2003,7 +2014,7 @@ pub struct Zone {
   (`Zone.span`: struct page base, pfn range, section checks; Linux
   zone_start_pfn / spanned_pages) in `init`, and the per-CPU lists'
   batch and high (`Zone.pcp_size`, Linux pcp->batch / pcp->high) in
-  `setup_pcp` at the end of the boot handover (`init_done`). Both are
+  `setup_pcp` at the end of the boot handover (`Pgdat::init_done`). Both are
   `spin::Once` (a second set panics); before the sizes exist no CPU
   uses its list (Linux boot_pageset: high 0, batch 1, the same).
   `Zone.managed` (Linux managed_pages) grows at boot and when reserved
@@ -2012,9 +2023,16 @@ pub struct Zone {
 - Both are IRQ-safe: allocating or freeing in interrupt context cannot
   deadlock against an interrupted allocator (policy is still no
   allocation in IRQ context).
-- Watermarks (min/low/high, from min_free_kbytes) are set at boot and
-  by vm.min_free_kbytes writes, all three under `Zone.lock` (Linux
-  __setup_per_zone_wmarks), and checked lock-free against the zone's free count (an atomic
+- Watermarks (min/low/high, each zone's share of min_free_kbytes by
+  its size) are set at boot and by vm.min_free_kbytes writes, one
+  writer at a time under `Pgdat.min_kb`'s lock (`IrqSpinlock`, thread
+  context; Linux setup_per_zone_wmarks' static lock), which holds the
+  sysctl's value, then each zone's three under `Zone.lock` (Linux
+  __setup_per_zone_wmarks). `Zone.lowmem_reserve` is written under the
+  same `min_kb` lock whenever a zone gains pages (Linux
+  adjust_managed_page_count). Both are checked lock-free (each a word
+  of its own: a check racing with the sysctl sees an old or a new
+  value, as in Linux) against the zone's free count (an atomic
   written under `Zone.lock`) plus this CPU's list count (its atomic;
   a refill only moves pages between the two), as Linux
   zone_watermark_ok.
@@ -2033,8 +2051,8 @@ pub struct Zone {
 
 **Location:** `mm/memblock.rs`
 
-- `MEMBLOCK` (`spin::Mutex`, leaf): RAM and reserved ranges, used only
-  on the boot CPU before SMP, in thread context (the arch fills it,
+- `MEMBLOCK` (`spin::Mutex`, leaf): RAM, reserved and no-map ranges, used
+  only on the boot CPU before SMP, in thread context (the arch fills it,
   early allocations take from it, the free ranges go to the frame
   allocator). `FRAME_ALLOCATOR` may be taken under it (handing the
   free ranges over); nothing else is.
@@ -2047,7 +2065,9 @@ pub struct Zone {
   afterwards: `pfn_valid` / `phys_to_page` read the section bitmap
   lock-free (Acquire, after the Release that published a section).
 - Fields are atomics. Flags, map count and mapping are updated
-  lock-free by their users (fault, fork, unmap); the list links belong
+  lock-free by their users (fault, fork, unmap); the map count of every
+  mapped page, a file's too, goes up under the PTE lock that installs
+  the entry, and down after the entry is cleared. The list links belong
   to whoever owns the page's list (frame allocator, later slab/LRU) and
   are touched only under that owner's lock.
 - An anonymous page's mapping holds an AnonVma reference until the
@@ -2471,11 +2491,19 @@ pub struct Zone {
     holds any spinlock across I/O or a sleeping lock.
 - `kswapd0` (`KSWAPD_WAIT`, `WaitQueue` with `IrqSpinlock`, `pf::KSWAPD`):
   woken from `page_alloc` in any context (including atomic/softirq/IRQ,
-  outside allocator and run-queue locks) when free pages dip below
-  `Wmark::Low`; runs `balance_pgdat` with `PF_MEMALLOC | PF_KSWAPD` set
+  outside allocator and run-queue locks) when an allocation finds no
+  zone it may use above `Wmark::Low`. The waker raises
+  `KSWAPD_HIGHEST` (an atomic: the highest zone wanted, Linux
+  `pgdat->kswapd_highest_zoneidx`) and, if it was 0, wakes the queue;
+  kswapd0 takes it with a swap and sleeps only while it reads 0 with
+  itself queued, so no request is lost. It runs `balance_pgdat` with `PF_MEMALLOC | PF_KSWAPD` set
   (the sole reclaim path permitted to invoke filesystem `->writepage`),
-  reclaiming up to `Wmark::High` across `DEF_PRIORITY` (12..=0) with
-  `KSWAPD_FAILURES` backoff (`MAX_RECLAIM_RETRIES`).
+  reclaiming pages of the zones wanted (Linux `sc->reclaim_idx`) until
+  one of them is above `Wmark::High` (Linux `pgdat_balanced`) across `DEF_PRIORITY` (12..=0) with
+  `KSWAPD_FAILURES` backoff (`MAX_RECLAIM_RETRIES`). Isolation for
+  ZONE_DMA32 moves the higher zone's pages it passes to the head of
+  their list under `Lruvec.lock`, a bounded number per hold
+  (`MAX_SKIPPED`, Linux `SWAP_CLUSTER_MAX_SKIPPED`).
 
 #### OOM Killer and Memory Cgroup Charging (`mm/oom_kill.rs`, `cgroup/memory.rs`)
 
@@ -2853,7 +2881,9 @@ buffer lock.)
   limits and /proc/meminfo read the global with one load. A CPU's
   dirtied pages since its last throttle check (`BDP_RATELIMITS`, Linux
   bdp_ratelimits) gate balance_dirty_pages to once per
-  `RATELIMIT_PAGES`.
+  `RATELIMIT_PAGES`. Events for /proc/vmstat (`vmstat::count`, Linux
+  count_vm_events) are such per-CPU words too, never folded: the reader
+  sums them.
 - Reclaim and drop_caches (`shrink_cache`, `drop_pagecache`) walk
   the cached inodes in place, allocating nothing: one inode reference
   at a time is taken under its inode-cache bucket lock (or the block
@@ -5651,6 +5681,7 @@ change in between; the pid lookup (under RCU) comes before TASKLIST.
 | `Vc.draw` (`tty/vt/vc.rs`) | `IrqSpinlock<VcState>` | Under `CONSOLE_SEM`; panic path `try_lock()` only | Under `CONSOLE_SEM`; above `Consw` renderer leaf locks (`FB_CON.state`, `VGA_CON.state`); zero heap allocation under `Vc.draw` (resize pre-allocates buffers outside it); bounded `con_write` chunks (<=512 bytes) |
 | `FB_CON.state` (`gfx/fbcon.rs`), `VGA_CON.state` (`arch/x86_64/vgacon.rs`) | `IrqSpinlock` | `fbcon` uses `lock()` normally (`try_lock()` only when `oops_in_progress()`); `vgacon` uses `try_lock()` | Leaf under `Vc.draw` (also reached via `console_flush_on_panic` with `try_lock`); after dropping `FB_CON.state`, non-`printk` rendering queues `FBCON_FLUSH_WORK` (`Vc.draw` -> `SYSTEM_WQ.inner`), whereas rendering under `OUTPUT_LOCK` (`printk::in_output_lock()`) sets `FBCON_FLUSH_DEFERRED` so `scheduler_tick` -> `fbcon::tick()` kicks `SYSTEM_WQ` outside `OUTPUT_LOCK` (preventing `OUTPUT_LOCK -> rq.lock` inversion); skipped entirely when `oops_in_progress()`; `FBCON_FLUSH_WORK` extracts `(restore_needed, dirty, Arc<dyn FbFlushOps>)` under `FB_CON.state`, drops it, then invokes `FbFlushOps::restore_scanout`/`flush` in thread context; `SharedRegion` backing and `DynamicFont` always dropped outside `FB_CON.state` |
 | `EARLY_VGACON.state` (`arch/x86_64/vgacon.rs`) | `IrqSpinlock` | `CON_BOOT` `earlyprintk=vga` console (`try_lock()` in `write`) | Leaf under `OUTPUT_LOCK` |
+| `EARLY_FB.state` (`gfx/earlyfb.rs`) | `IrqSpinlock` | `CON_BOOT` `earlycon=efifb` console: any context, hardirq included (`try_lock()` in `write`; `lock()` once at boot, before it is registered) | Leaf under `OUTPUT_LOCK`; holds only framebuffer writes |
 | `VC_TABLE` (`tty/vt/mod.rs`) | `IrqSpinlock<[Option<Arc<Vc>>; 63]>` | Written under `CONSOLE_SEM`; read via `lock()`/`try_lock()` + `Arc::clone` | Leaf |
 | `VT_PRINTK_PENDING` (`tty/vt/console.rs`) | `IrqSpinlock<PendingRing>` | Any context (`printk` when `CONSOLE_SEM` busy); drained by `CONSOLE_SEM` holder | Leaf |
 | `VT_EVENT_LOCK` (`tty/vt/switch.rs`) | `IrqSpinlock<VtEventRing>` | Thread / under `CONSOLE_SEM` (`vt_event_post`, `vt_event_wait`, `vt_waitactive`) | Leaf; `VT_EVENT_WQ.wake_all()` called after unlock |
@@ -5741,7 +5772,7 @@ ISRs only ack the device, set atomics and use IRQ-safe deferral
 |------|------|-----------|-------|
 | `IrqDesc.lock` (`irq.rs`; one per line of the static `IRQ_TABLE`, Linux desc->lock) | `IrqSpinlock` | taken in IRQ (`handle_irq`) and process context (`request_irq`, a registration's drop) | leaf, except that the interrupt controller's line mask/unmask (`arch::IrqChipOps`) and the line's handlers run under it. Lines never nest: no code holds two descriptors' locks |
 | `MATRIX` (`arch/x86_64/irq.rs`, Linux vector_lock over the irq_matrix) | spin `Mutex` | thread only (`msi_alloc`, `msi_free`: a driver's probe and remove) | leaf: hands out MSI lines and per-CPU device vectors and writes each CPU's `VECTOR_IRQ` table (atomics, read lock-free with acquire by the interrupt entry on that CPU, Linux per-CPU vector_irq) |
-| `I8259A_LOCK` (`arch/x86_64/pic.rs`), `IOAPIC_LOCK` (`arch/x86_64/ioapic.rs`), `IRQ_CONTROLLER_LOCK` (`arch/aarch64/gic.rs`), `ITS_LOCK` (`arch/aarch64/gic_its.rs`) | `IrqSpinlock<()>` / `IrqSpinlock<IoApicState>` / `IrqSpinlock<ItsState>` | any context | leaf, under `IrqDesc.lock`: the chip state lines share (the PIC mask registers; IOAPIC `IOREGSEL`/`IOWIN` redirection registers and ISO/trigger state; GICD_ICFGR, 16 SPIs per register; GICv3 ITS command queue, device/LPI tables, and LPI property updates) changes under it (Linux i8259A_lock, ioapic_lock, irq-gic-common.c irq_controller_lock, its_lock) |
+| `I8259A_LOCK` (`arch/x86_64/pic.rs`), `IOAPIC_LOCK` (`arch/x86_64/ioapic.rs`), `IRQ_CONTROLLER_LOCK` (`arch/aarch64/gic.rs`), `ITS_LOCK` (`arch/aarch64/gic_its.rs`) | `IrqSpinlock<()>` / `IrqSpinlock<IoApicState>` / `IrqSpinlock<SpiTypes>` / `IrqSpinlock<ItsState>` | any context | leaf, under `IrqDesc.lock` or alone (`gic::map_irq`, as a device is set up): the chip state lines share (the PIC mask registers; IOAPIC `IOREGSEL`/`IOWIN` redirection registers and ISO/trigger state; GICD_ICFGR, 16 SPIs per register, and the SPIs' trigger types; GICv3 ITS command queue, device/LPI tables, and LPI property updates) changes under it (Linux i8259A_lock, ioapic_lock, irq-gic-common.c irq_controller_lock, its_lock) |
 | `PRT_TABLE` (`arch/x86_64/ioapic.rs`) | spin `Mutex<Vec<PrtEntry>>` | thread only (`record_acpi_tables`, `pci_intx_irq`) | leaf: parsed ACPI `_PRT` PCI IRQ routing table; dropped before taking `IOAPIC_LOCK` |
 | `PNP_DEVICES` (`hw/acpi/pnp.rs`) | spin `Mutex<Vec<PnpDevice>>` | thread only (`record_devices`, `devices`, `find_by_hid`) | leaf: boot-enumerated ACPI namespace PNP device list |
 | `MsiVectors.mask_lock` (`hw/pci/msi.rs`) | spin `Mutex<()>` | thread only (`request`, `MsiHandler::drop`) | leaf: serializes read-modify-write updates to the PCI classic MSI per-vector mask register |
@@ -5766,20 +5797,27 @@ handlers masks it, and a line nobody claims more than 99,900 times in a
 lock is dropped; a handler added to such a line unmasks it again (Linux
 __setup_irq clearing IRQS_SPURIOUS_DISABLED).
 
-- aarch64: SPIs are configured on unmask by `gic::enable_spi` (level/edge
-  in ICFGR, priority 0x80, Group 1, IROUTER -> CPU 0, ISENABLER); PCI INTx
-  comes from the host bridge DT `interrupt-map`/`interrupt-map-mask` parsed
-  at boot (`arch/aarch64/pci_irq.rs`, matching in `hw/pci/intx.rs`), else
-  the QEMU virt swizzle INTID 35 + (slot + pin - 1) % 4.
-- x86-64: legacy 8259 PIC with the firmware-assigned config-space Interrupt
-  Line (QEMU `pc`). Real hardware in APIC mode (Dell OptiPlex 3020 target)
-  needs IOAPIC + ACPI `_PRT` routing (not implemented). MSI lines (16 and
-  up) are one LAPIC vector of one CPU each (`msi_alloc`, an `MsiIrq` freed
+- aarch64: SPIs are configured on unmask by `gic::enable_spi` (trigger type
+  in ICFGR, as `gic::map_irq` recorded it from the device tree's
+  interrupt specifier, level without one; priority 0x80, Group 1,
+  IROUTER -> the boot CPU, ISENABLER); PCI INTx comes from the host
+  bridge DT `interrupt-map`/`interrupt-map-mask` parsed at boot
+  (`arch/aarch64/pci_irq.rs`, matching in `hw/pci/intx.rs`), else the
+  QEMU virt swizzle INTID 35 + (slot + pin - 1) % 4.
+- x86-64: I/O APIC lines (`NR_GSI` of them, to the boot CPU), PCI INTx
+  routed by ACPI `_PRT`; the 8259 PIC with the firmware-assigned
+  config-space Interrupt Line only without a MADT I/O APIC. MSI lines
+  (`NR_GSI` and up) are one LAPIC vector of one CPU each (`msi_alloc`, an `MsiIrq` freed
   on drop); the chip's mask/unmask leave them alone, the device's MSI-X
   entry is their mask (`hw/pci/msix.rs`: unmasked after `request`,
   masked before the handler is dropped, under no lock). The entry acks
   the LAPIC, then runs `handle_irq` (edge).
-- aarch64 has no MSI (no GICv3 ITS driver): `msi_alloc` is None.
+- aarch64: each CPU records its own redistributor (per-CPU `spin::Once`,
+  found by its affinity) as it comes up, before it is online; other CPUs
+  read it lock-free. MSI lines are LPIs of the GICv3 ITS
+  (`arch/aarch64/gic_its.rs`), masked in their LPI property byte under
+  `ITS_LOCK`; `msi_alloc` is None without an ITS, and drivers fall back
+  to INTx.
 - Handlers run in IRQ context with their line's lock held: they must only ack
   the device, touch atomics/IrqSpinlocks and wake threads; they must not
   request or free IRQs. Once a registration's drop returns its handler is
@@ -5791,6 +5829,20 @@ The backend (`DMA_OPS`) is set once at boot (`spin::Once`) and read
 without a lock, so the streaming calls (`dma_map_single`/`unmap`, sync)
 are IRQ-safe: blk-mq dispatch and completion run them in hardirq
 context. `dma_alloc_coherent` allocates frames (thread context only).
+
+A mapping the device cannot reach is made in a bounce buffer
+(`hw/swiotlb.rs`, Linux kernel/dma/swiotlb.c). The pool (`POOL`), its
+memory and the `swiotlb=` parameters are `spin::Once`s set at boot. Its
+slots are split into areas, one per possible CPU (a power of two), each
+under its own lock, `Pool.areas[i]` (`IrqSpinlock<Area>`, Linux
+io_tlb_area.lock): a leaf, taken in any context, under a hardware queue
+lock too, for a search or a release; one area at a time, so a CPU that
+finds its own full tries the next with none held. A slot's fields are
+written under the lock of its area; the copies between a slot and the
+buffer run with no lock held, since a mapping's slots belong to its owner
+from map to unmap (the DMA API's rule that the calls on one mapping do
+not race). A full pool fails the mapping, which drivers report as
+`HK_MQ_RESOURCE` (3.10, blk-mq).
 
 #### USB Subsystem
 
@@ -5842,7 +5894,7 @@ the caller's buffer and the URB's are never the device's after it.
 | `Urb.st` (`urb.rs`; Linux urb->status, actual_length, unlinked, hcpriv) | `IrqSpinlock` | any context | leaf: under `Xhci.lock` (the length measured from an event) or alone (submit, giveback, the buffer copies, which only happen while the URB is not queued) |
 | `GivebackBh.list` (`hcd.rs`; Linux giveback_urb_bh.lock) | `IrqSpinlock<ArcList<Urb>>` | any context | leaf, under `Xhci.lock`: given-back URBs; the `usb_bh` work takes the whole list out under it and runs the completion handlers with nothing held. A work queued while running runs again (WORK_RERUN), as Linux's re-queues itself |
 | `FtdiGlobals.port` (`modules/usb/serial/ftdi_sio/lib.rs`; Linux usb_serial_port.lock) | `IrqSpinlock<PortState>` | any context | The USB serial port's device (slot, bulk OUT endpoint; none while no FTDI port is bound), its heap-backed write FIFO (4 KiB, Linux write_fifo), its write URB and busy flag (Linux write_urbs[0], USB_SERIAL_WRITE_BUSY). Leaf: the console write (under `OUTPUT_LOCK`, interrupt handlers included) queues into the FIFO under it, dropping what does not fit (Linux kfifo_in_locked), and asks the tick to kick the console (`console_defer_kick`, 3.6); tty writes (`ftdi_tty_write`, thread context) queue into the FIFO under it and schedule `write_work` after releasing it; the tick's kick checks it and queues `write_work` after releasing it; `write_start` (on `SYSTEM_WQ`, or the URB's completion handler in `usb_bh`) takes a chunk out and marks the URB busy under it (Linux kfifo_out_locked), then wakes TTY writers (when below `WAKEUP_CHARS`) and fills/submits the URB with it released (`Urb.st`, `Xhci.lock`); the completion handler clears busy under it. Probe and remove take it alone (remove after `TtyHandle::hangup` and `ConsoleHandle` drop released `CONSOLE_REGISTRY`), remove taking the URB out, waking writers, and poisoning the URB (`hk_usb_urb_poison`) with it released. Nothing on the transfer path prints: xHCI tracing goes to the dynamic `xhci-hcd` tracepoint system, and a failed transfer is reported once (`err_once`), so the console never queues its own transfers' messages forever |
-| `UsbHub.state` (`modules/usb/core/hub.rs`; Linux `hub->lock` / per-port lock) | sleeping `SleepMutex<HubState>` | thread only (`hub_probe`, `hub_event` on `usb_hub_wq`, `hub_remove`) | serializes port scans, hotplug connects/disconnects, and hub teardown. Root-hub initial `scan_initial()` is offloaded to `usb_hub_wq` with a synchronous `Completion` to keep caller stack depth shallow while preserving synchronous uevent ordering. Always taken parent-before-child; never held across `usb_poison_urb`, `unregister_rh_notify`, or `work.flush()`. Order: parent `Device.lock` -> `UsbHub.state` -> child `Device.lock` -> child `UsbHub.state` / `Xhci.mutex` |
+| `UsbHub.state` (`modules/usb/core/hub.rs`; Linux `hub->lock` / per-port lock) | sleeping `SleepMutex<HubState>` | thread only (`hub_probe`, `hub_event` on `usb_hub_wq`, `hub_remove`) | serializes port scans, hotplug connects/disconnects, and hub teardown. Root-hub initial `scan_initial()` is offloaded to `usb_hub_wq` with a synchronous `Completion` to keep caller stack depth shallow while the USB devices are there when the controller's probe returns. Always taken parent-before-child; never held across `usb_poison_urb`, `unregister_rh_notify`, or `work.flush()`. Order: parent `Device.lock` -> `UsbHub.state` -> child `Device.lock` -> child `UsbHub.state` / `Xhci.mutex` |
 | `UsbDevState.async_state` (`modules/usb/core/devio.rs`; Linux `ps->lock`) | `IrqSpinlock<AsyncState>` | thread (`usbfs` syscalls/poll/close) and `usb_bh` (URB completion callback) | leaf: intrusive `AsyncList`s `pending` and `completed`; zero allocations under lock; `ps.wait.wake_all()` always called after dropping it |
 | `UsbDevState.ifclaimed`, `UsbDevNode.{intfs,open_files}`, `UsbCoreGlobals.{dynids,usbfs_claims}` (`modules/usb/core/{devio,lib}.rs`) | sleeping `SleepMutex` | thread only | `usbfs_claims` maps claimed interface `HkDevice` pointer key -> `(Weak<UsbDevState>, ifno)` without dereferencing driver private data across unbind; `dynids` holds `new_id`/`remove_id` dynamic USB IDs; `open_files` tracks open `/dev/bus/usb/BBB/DDD` fds for disconnect wakeup (snapshot cloned and lock dropped before poisoning URBs); `intfs` holds child interface refs; `ifclaimed` is never held across `driver_probe_device` or `device_release_driver`; `UsbDevNode.chardev` (`SpinLock<Option<CharDevRegistration>>`) is always taken and dropped unlocked |
 
@@ -5860,14 +5912,21 @@ PCI device's lock: the root hub `usb1`, its generic driver's probe
 adding the interfaces under `usb1`'s device lock, then each port's
 device the same way, so device locks nest PCI function -> usb_device ->
 interface (parent before child, as Linux); interface drivers' probes
-(usb-storage's SCSI scan) submit URBs under them.
+(usb-storage's Get Max LUN) submit URBs under them.
+
+usb-storage scans its SCSI host from a delayed work (Linux
+usb_stor_scan_dwork) on a workqueue of the device's own, with no lock
+held: a disk may spin up for minutes. The scan takes `ScsiHostDev.scan`
+and the locks of the SCSI devices it adds, never the USB interface's. So
+the interface's remove, under that lock, can cancel the work or wait for
+it (`cancel_delayed_sync`) before it removes the host.
 
 Unbinding the xHCI runs the same nesting top-down (Linux
 usb_remove_hcd): under the PCI device's lock each USB device is
 deleted, the root hub last; its generic driver's release, under its
 lock, deletes the interfaces, whose drivers' removes run under the
-interface's lock (usb-storage: the disk's `open_mutex` for
-del_gendisk, then `UsbMscDevice.state`; ftdi_sio: `CONSOLE_REGISTRY`,
+interface's lock (usb-storage: `UsbMscDevice.state`, the wait for the
+scan, then the disk's `open_mutex` for del_gendisk; ftdi_sio: `CONSOLE_REGISTRY`,
 then `PORT`, then the write URB's poisoning, then `PORT_DEV`). The controller is then stopped: each
 slot disabled (`Xhci.mutex`, a Disable Slot command, its TDs given
 back with Shutdown), then halted and reset under `Xhci.lock`, which
@@ -5891,7 +5950,7 @@ thread context, the driver completes it from its interrupt handler and
 
 | Lock | Type | IRQ class | Order |
 |------|------|-----------|-------|
-| `Disk.open_mutex` | `sync::Mutex<OpenState>` (sleeping; Linux disk->open_mutex) | thread only | outermost block lock; holds the count of open partitions (Linux open_partitions, plain) and the disk's `part_tbl` (its block devices by partition number, one slot per minor, each a reference; Linux disk->part_tbl), and each `BlockDevice.openers` (an atomic on the device, as Linux bd_openers) changes only under it, as does the soft block size's initial value at the first open (Linux set_init_blocksize; BLKBSZSET changes it under the bdev inode's `i_rwsem`, Rules): block device open/release (files, and the kernel opens of a mount (`SuperBlock.s_bdev_file`) and of active swap: `BdevHandle`), partition scans (and rescans, BLKRRPART), disk removal (`del_gendisk` drops its devices under it); I/O, `INODE_HASH_LOCK` (`bdev_add` hashes a device's inode, `bdev_del` unhashes it), `MAJORS` and the devtmpfs root's `i_rwsem` are taken under it |
+| `Disk.open_mutex` | `sync::Mutex<OpenState>` (sleeping; Linux disk->open_mutex) | thread only | outermost block lock; holds the count of open partitions (Linux open_partitions, plain) and the disk's `part_tbl` (its block devices by partition number, one slot per minor, each a reference; Linux disk->part_tbl), and each `BlockDevice.openers` (an atomic on the device, as Linux bd_openers) changes only under it, as does the soft block size's initial value at the first open (Linux set_init_blocksize; BLKBSZSET changes it under the bdev inode's `i_rwsem`, Rules): block device open/release (files, and the kernel opens of a mount (`SuperBlock.s_bdev_file`) and of active swap: `BdevHandle`), partition scans (and rescans, BLKRRPART), a removable disk's check for another medium at the first open (`genhd::check_media`), disk removal (`del_gendisk` drops its devices under it); I/O, `INODE_HASH_LOCK` (`bdev_add` hashes a device's inode, `bdev_del` unhashes it), `MAJORS` and the devtmpfs root's `i_rwsem` are taken under it |
 | `MAJORS` | sleeping `sync::Mutex` (block majors, register_blkdev; Linux major_names_lock) | thread only | leaf |
 | `BDEV_LOCK` (`block/claim.rs`; Linux bdev_lock) | sleeping `sync::Mutex<BdevLock>` | thread only | leaf: every disk's exclusive claims (`Disk.claims`: each device's holder and count, Linux bd_holder, bd_holders; the claim in progress, Linux whole->bd_claiming). A claim is prepared under it alone, before `open_mutex` (`claim::prepare`: EBUSY if another holder has the device; a claim in progress on the disk is waited for on its `var_waitqueue`, queued under it, slept with it dropped), then finished or ended under `open_mutex` (`claim::finish` at open, `claim::end` at release: open_mutex -> it) or abandoned alone (`claim::abort`). Holders: a mounted superblock (`get_tree_bdev`), a file opened O_EXCL, active swap, BLKBSZSET's and BLKRRPART's claims for the call |
 | blk-mq software queue (`BlkMq.ctxs[cpu]`) | `IrqSpinlock<BioList>`, one per CPU | thread (submit) and hardirq (a FUA write's post-flush, sent from the write's completion after the hardware queue lock is dropped) | leaf: never taken with the hardware queue lock held; in the ISR it nests under the line's `IrqDesc.lock` (IrqDesc.lock -> ctx lock; nothing allocates under it: the flush is preallocated with its post-flush queue, and the completions free bios and the `FlushSeq` to the heap under `IrqDesc.lock` only, outside every queue lock); its pending bit in the hardware queue's `ctx_map` (Linux) is set and cleared under it, and a run visits only set bits (one that misses a bit being set is followed by the submitter's own run) |
@@ -5899,13 +5958,17 @@ thread context, the driver completes it from its interrupt handler and
 | blk-mq requests taken (`BlkMq.rqs[h]`, Linux tags in use) | `AtomicUsize` per hardware queue, lock-free (as Linux's sbitmap) | thread (`get_rq` at submission or plug time) and hardirq (completion, failed dispatch) | counts requests from `get_rq` to their end, wherever they are (software queue, parked for kblockd, dispatch list, driver); a NOWAIT bio takes one only below the driver's depth (compare-and-swap), else ends with EAGAIN; the dispatch itself stays under the hardware queue lock. With `BlkMq.dying` (set once by `start_drain`) the end that brings a count to 0 wakes `drained` (Linux q_usage_counter) |
 | Block plug (`Task.plug` -> a `BlkPlug` in a `blk_plug` frame, `block/plug.rs`; Linux current->plug) | none: task-private | thread, the owning task only (submission, and `schedule()` on the way to sleep: Linux sched_submit_work) | holds bios and merges into the last held request; going out takes the software then hardware queue locks as a submission does, never under a spin lock (`schedule` checks `might_sleep` first); from `schedule()` (the sleep state set) it takes only the software queue locks, then each reached hardware queue's `HctxRun.hold` and a kblockd queue (intrusive: no allocation), waking that kblockd: nothing is dispatched or ended there; flushes and FUA writes bypass it |
 | `HctxRun.hold` (per hardware queue: a hold on its `BlkMq` while its kblockd run is queued; Linux hctx->run_work) | spin `Mutex` | thread only (`schedule()` on the way to sleep, the kblockd worker) | leaf: set and the run queued (after unlocking) on the kblockd of the hardware queue's first CPU, always the same, by `run_async`; the work takes the hold, runs the queue and drops the hold unlocked, so the `BlkMq` outlives every queued run. `KBLOCKD` is per CPU (Linux kblockd: per-CPU, highpri pool), one worker each at nice -20; the only global is the static array of those per-CPU workqueues |
-| blk-mq hardware queue (`BlkMq.hctxs[i]`) | `IrqSpinlock` over the dispatch list, the driver queue (virtio-blk: one virtqueue and its tags; Linux virtio_blk_vq.lock), the in-flight count and the dying flag | thread (dispatch, drain, release) and hardirq (completion, restart) | leaf: `queue_rq`/`complete` only touch the ring, MMIO and the lock-free DMA API (`DMA_OPS` is a `Once`), never allocate or sleep (virtio-blk's descriptor tables are allocated with the queue: a small one per tag and a bounded set of full-size ones; a request that finds no full-size one free stays on the dispatch list until a completion puts one back); taken under its line's `IrqDesc.lock` in the ISR |
+| blk-mq hardware queue (`BlkMq.hctxs[i]`) | `IrqSpinlock` over the dispatch list, the driver queue (virtio-blk: one virtqueue and its tags; Linux virtio_blk_vq.lock), the in-flight count and the dying flag | thread (dispatch, drain, release) and hardirq (completion, restart) | -> swiotlb area lock: `queue_rq`/`complete` only touch the ring, MMIO and the DMA API (`DMA_OPS` is a `Once`; a bounced mapping takes a swiotlb area lock, the one lock under it), never allocate or sleep (virtio-blk's descriptor tables are allocated with the queue: a small one per tag and a bounded set of full-size ones; a request that finds no full-size one free stays on the dispatch list until a completion puts one back); taken under its line's `IrqDesc.lock` in the ISR |
+| `HctxRun.delayed` (per hardware queue: its kblockd run after `RESOURCE_DELAY`; Linux blk_mq_delay_run_hw_queue) | `IrqSpinlock<DelayedWork>` | any (queued after a dispatch that stopped for a resource the queue does not own, in the driver's ISR too, with the hardware queue lock dropped; run by kblockd) | the workqueue's order (`Workqueue.inner` -> the item); under `IrqDesc.lock` in the ISR. It holds a `Weak` of the `BlkMq` only, so a queued one keeps nothing alive |
 | `BlkMq.drained` | `WaitQueue` (Linux mq_freeze_wq) | woken from any context (the request end that empties a dying queue's count, after the queue locks are dropped); waited in thread context (`del_gendisk`, no lock held) | its head lock -> run-queue lock; the condition reads the counts only |
 | `Completion.done` | `IrqSpinlock<u32>` | any context | -> its wait queue head -> run-queue lock (the wakeup is issued under it, Linux complete()) |
 | `VdDiskState.vdev` (`modules/block/virtio_blk/lib.rs`) | sleeping `SleepMutex<Option<VirtioDevRef>>` (Linux vblk->vdev_mutex) | thread only | HDIO_GETGEO (`getgeo`) reads the device config under it, lock-free (the config generation loop), nothing else taken; remove, after `del_gendisk`, clears it and resets the device, frees its IRQ and takes its queues and rings back under it, so no config read follows the reset |
 | `BlockDevice.read_only`, `Disk.part0_ro`, `BlockDevice.ro_warned` | `AtomicBool`, lock-free (Linux BD_READ_ONLY, BD_RO_WARNED in the atomic bd_flags) | any (stored by BLKROSET, read by writes, writeback's bios and mmap) | lone flags: a write checks them as it starts, as Linux bdev_read_only; one in flight when BLKROSET lands completes, as in Linux |
 | `BrdDevice.pages` (`modules/block/brd/lib.rs`) | sleeping `SleepMutex<BTreeMap<u64, u64>>` | thread only (bio-based driver) | leaf; a page's frame is allocated before it, a frame that lost a race freed outside the lock |
 | `ScsiHostDev.scan` (`modules/scsi/scsi_mod/lib.rs`; Linux `shost->scan_mutex`) | sleeping `SleepMutex<HostScanState>` | thread only (host scan, sysfs `scan`/`delete`, host removal) | serializes target/LUN discovery and removal; owns the host's `targets` and `devices` maps. Order: parent `Device.lock` -> `ScsiHostDev.scan` -> {child `Device.lock`, `CHARDEV_REGISTRY` (for `/dev/sgN` attach/detach)} -> `Disk.open_mutex` -> transport lock (`UsbMscDevice.state`, `AtaPort.state`) |
+| `ScsiDisk.changed` (`modules/scsi/sd_mod/lib.rs`, removable disks only; Linux sdev->changed) | sleeping `SleepMutex<bool>` (class 6) | thread only, under `PF_MEMALLOC_NOIO` (writeback takes it) | the medium may be another one: reads and writes fail with EIO until the first open has read it. Held across each read, write and flush and their retries, so no command goes out between the one told of the change and the flag (Linux: one command at a time, and the flag set before the next is dispatched). Order: `Disk.open_mutex` (`check_media`) -> it -> transport lock (`UsbMscDevice.state`, `AtaPort.state`) |
+| `ScsiHostDev.resets`, `ScsiDevice.resets_seen` (`modules/scsi/scsi_mod/lib.rs`; Linux expecting_cc_ua) | `AtomicU32`, lock-free | thread only | a count of bus resets and each device's value at its last report of one: they differ while a report is due. Nothing is published through them; two commands may race for one report, as in Linux |
+| `Disk.capacity`, `Disk.seq` (Linux part0's bd_nr_sectors, diskseq) | `AtomicU64`, lock-free | thread only | written under `open_mutex` at the first open of a removable disk with another medium, before anything uses it; read anywhere as lone values |
 | `ScsiHostDev.{state,shost_gendev,shost_dev}`, `ScsiDevice.{state,gendev,sdev_dev,sg}` (`modules/scsi/scsi_mod/lib.rs`) | `SpinLock` | thread only | leaves: host/device state machines (`host_state_legal` / `device_state_legal`), `DeviceRef` slots (taken and dropped unlocked during removal to break `Device.data` cycles), and the `sg` attachment handle; never held across I/O, allocations, or `Device::del()` |
 | `Driver.probe_gate` (`base/driver.rs`), `MOD_CHARDEVS` (`module/drv_exports.rs`) | `ProbeGate` (rwsem), `RwSem` | thread only | `ProbeGate` read is held across `driver_probe_device` and write is taken exclusively by `Driver::unregister` so `rmmod` drains all in-flight probes/binds before freeing module `.text`; `MOD_CHARDEVS` maps `DevId` -> `Arc<ModCharDev>` (always dropped outside caller spinlocks) |
 
@@ -6065,8 +6128,9 @@ and a deep task path (an exit closing TCP sockets over lo) does not
 carry the receive path's depth on its own stack. A received packet's namespace is its device's
 (`skb.net()`), never `current_net_ns()`; a socket's is `Sock.net`.
 
-Today all device IRQs are routed to CPU 0 (PIC / GIC IROUTER), so
-received traffic for eth0 runs on `softnet/0`; `lo` traffic goes to the
+Line interrupts (I/O APIC, GIC SPIs) are routed to CPU 0; an MSI goes to
+the CPU its driver chose, and received traffic for eth0 runs on that
+CPU's `softnet/N`; `lo` traffic goes to the
 backlog of the sending task's CPU, whichever that is. The locks below do
 not rely on either.
 
@@ -6764,7 +6828,8 @@ is `SCHED:FAIL scheduling while atomic`).
   INTx): the blk-mq hardware queue lock
   (`IrqSpinlock`, leaf) to reap the virtqueue and restart dispatch, then
   `bio_endio` with no lock held; `end_io` completes a `Completion`
-  (`IrqSpinlock` -> wait queue wakeup); the lock-free DMA API unmaps
+  (`IrqSpinlock` -> wait queue wakeup); the DMA API unmaps, taking at
+  most a swiotlb area lock (`IrqSpinlock` leaf)
 - Buffer head completion (`fs/pageio/buffer.rs` bh_end_*): the buffer's bits,
   the ring's `b_uptodate_lock` (IrqSpinlock leaf), the page's flags,
   the buffer's and the page's wait queues, and on a write error, under

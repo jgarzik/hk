@@ -246,6 +246,11 @@ impl TimeKeeper {
         self.read_cycles_fn.get().copied().unwrap_or(null_read_tsc)
     }
 
+    /// The cycle counter's frequency (0 before [`init`](Self::init))
+    pub fn tsc_hz(&self) -> u64 {
+        self.tsc_freq_hz.load(Ordering::Relaxed)
+    }
+
     /// Initialize the timekeeper with RTC time and TSC frequency
     ///
     /// # Arguments

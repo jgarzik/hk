@@ -96,6 +96,13 @@ HK_DEB_DISK_RO_OK
         self.assertEqual(self.compare(PASS, PASS), 0)
         self.assertEqual(self.compare(PASS, PASS.replace("1000", "1001")), 1)
 
+    def test_shutdown_banner_race(self):
+        # halt can power the machine off before startpar relays the last
+        # banner, and init may flush the runlevel message: an earlier
+        # shutdown script's line still shows runlevel 0 ran
+        raced = PASS.replace("Will now halt.", "Deactivating swap...done.")
+        self.assertEqual(self.compare(PASS, raced), 0)
+
     def test_reference(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "linux"

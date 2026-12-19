@@ -751,7 +751,10 @@ pub struct HkUsbIntfInfo {
     pub intr_in_mps: u16,
     pub intr_in_ep: u8,
     pub has_intr_in_ep: bool,
-    pub _pad: [u8; 2],
+    /// The device is unplugged, or its controller going away (Linux
+    /// USB_STATE_NOTATTACHED)
+    pub disconnected: bool,
+    pub _pad: u8,
 }
 
 // ============================================================================

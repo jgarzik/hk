@@ -467,6 +467,25 @@ fn bar_size_from_mask(io: bool, lo: u32, hi: u32) -> u64 {
     mask.isolate_lowest_one()
 }
 
+/// The address in BAR `i` of the registers `bars`: an I/O port, or a
+/// 32-bit or 64-bit memory address. None: no BAR there, or a reserved
+/// type.
+fn decode_bar(bars: &[u32; 6], i: usize) -> Option<u64> {
+    let lo = *bars.get(i)?;
+    if lo == 0 {
+        return None;
+    }
+    if lo & 1 != 0 {
+        return Some(u64::from(lo & !0x3));
+    }
+    let lo_addr = u64::from(lo & !0xF);
+    match (lo >> 1) & 0x3 {
+        0 => Some(lo_addr),
+        2 => Some(u64::from(*bars.get(i + 1)?) << 32 | lo_addr),
+        _ => None,
+    }
+}
+
 /// Represents a discovered PCI device
 #[derive(Debug, Clone)]
 pub struct PciDevice {
@@ -573,38 +592,7 @@ impl PciDevice {
 
     /// Get BAR address (handles 32-bit and 64-bit BARs)
     pub fn bar_address(&self, bar_index: usize) -> Option<u64> {
-        if bar_index >= 6 {
-            return None;
-        }
-
-        let bar = self.header.bar[bar_index];
-        if bar == 0 {
-            return None;
-        }
-
-        // Check if I/O or memory BAR
-        if (bar & 1) != 0 {
-            // I/O BAR - return I/O port address
-            Some(u64::from(bar & !0x3))
-        } else {
-            // Memory BAR
-            let bar_type = (bar >> 1) & 0x3;
-            match bar_type {
-                0 => {
-                    // 32-bit BAR
-                    Some(u64::from(bar & !0xF))
-                }
-                2 => {
-                    // 64-bit BAR - need to read next BAR too
-                    if bar_index >= 5 {
-                        return None;
-                    }
-                    let high = u64::from(self.header.bar[bar_index + 1]);
-                    Some((high << 32) | u64::from(bar & !0xF))
-                }
-                _ => None,
-            }
-        }
+        decode_bar(&self.header.bar, bar_index)
     }
 
     /// Check if BAR is memory-mapped (vs I/O port)
@@ -693,13 +681,11 @@ impl PciDevice {
     pub fn assign_all_bars(&mut self) {
         let mut i = 0;
         while i < 6 {
-            // Check if BAR is unassigned (address portion is 0)
-            let bar = self.header.bar[i];
-            let is_io = (bar & 1) != 0;
-            let addr = if is_io { bar & !0x3 } else { bar & !0xF };
             let is_64bit = self.bar_is_64bit(i);
 
-            if addr == 0 {
+            // The whole address: UEFI firmware may place a 64-bit BAR
+            // at a multiple of 4GB, whose low half is 0
+            if self.bar_address(i).unwrap_or(0) == 0 {
                 // Try to assign
                 if let Some(assigned) = self.assign_bar(i) {
                     printkln!(
@@ -843,6 +829,17 @@ impl PciDevice {
         )
     }
 
+    /// Its interrupts' name in `/proc/interrupts`: the address, as the
+    /// device's directory in sysfs
+    pub fn irq_name(&self) -> String {
+        alloc::format!(
+            "0000:{:02x}:{:02x}.{:x}",
+            self.bus,
+            self.device,
+            self.function
+        )
+    }
+
     /// Request this device's (shareable, level-triggered) INTx line for
     /// `handler` and enable INTx at the device (Linux request_irq on
     /// pdev->irq; INTx is enabled as pci_enable_device does). Dropping
@@ -859,7 +856,7 @@ impl PciDevice {
         handler: Arc<T>,
     ) -> Result<IrqRegistration<T>, KernelError> {
         let irq = self.intx_irq().ok_or(KernelError::NoDevice)?;
-        let reg = crate::irq::request_irq(irq, handler)?;
+        let reg = crate::irq::request_irq(irq, &self.irq_name(), handler)?;
         let cmd = pci_read16(self.bus, self.device, self.function, offset::COMMAND);
         pci_write16(
             self.bus,
@@ -1018,7 +1015,23 @@ mod tests {
 
 #[cfg(test)]
 mod bar_size_tests {
-    use super::bar_size_from_mask;
+    use super::{bar_size_from_mask, decode_bar};
+
+    #[test]
+    fn bar_decoding() {
+        // 64-bit prefetchable at a multiple of 4GB (OVMF's high window):
+        // assigned, though its low half holds no address bits
+        let bars = [0x0000_000C, 0x3800, 0xFEBF_0000, 0xC0C1, 0, 0x4];
+        assert_eq!(decode_bar(&bars, 0), Some(0x3800_0000_0000));
+        assert_eq!(decode_bar(&bars, 2), Some(0xFEBF_0000));
+        assert_eq!(decode_bar(&bars, 3), Some(0xC0C0));
+        assert_eq!(decode_bar(&bars, 4), None);
+        // A 64-bit BAR cannot start in the last register
+        assert_eq!(decode_bar(&bars, 5), None);
+        assert_eq!(decode_bar(&bars, 6), None);
+        // Unassigned 64-bit
+        assert_eq!(decode_bar(&[0xC, 0, 0, 0, 0, 0], 0), Some(0));
+    }
 
     #[test]
     fn bar_size_masks() {

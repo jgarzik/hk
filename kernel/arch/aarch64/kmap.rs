@@ -22,7 +22,9 @@
 use core::arch::asm;
 
 use crate::arch::KmapOps;
-use crate::mm::swapper::{idx, next, pa_symbol, set_direct_end, swapper, swapper_phys};
+use crate::mm::swapper::{
+    descend, ent, idx, next, pa_symbol, set_direct_end, swapper, swapper_phys,
+};
 
 use super::Aarch64Arch;
 use super::paging::{
@@ -78,33 +80,95 @@ pub fn reserved_phys() -> u64 {
     pa_symbol(&raw const RESERVED as u64)
 }
 
-/// Linear-map RAM [base, base + size): 1GB blocks where a whole
-/// gigabyte is RAM, else 2MB blocks (normal memory, never executable);
-/// returns the end of the mapping
+/// End of the RAM the boot tables linear-map (boot.S
+/// create_boot_tables), all an early allocation can be reached in
+const BOOT_MAP_END: u64 = 5 * SZ_1G;
+
+/// The largest of 1GB, 2MB and 4KB that maps `p` without passing `end`
+/// (Linux alloc_init_pud, alloc_init_cont_pmd)
+fn block_size(p: u64, end: u64) -> u64 {
+    [SZ_1G, SZ_2M]
+        .into_iter()
+        .find(|&sz| p.is_multiple_of(sz) && end - p >= sz)
+        .unwrap_or(PAGE_SIZE)
+}
+
+/// A zeroed page-table page: from the pool, then from memblock (the
+/// firmware decides how many ranges, and so tables, there are)
+fn table_page() -> u64 {
+    if let Some(pa) = crate::mm::swapper::try_pool_page() {
+        return pa;
+    }
+    let pa = crate::mm::memblock::alloc(PAGE_SIZE, PAGE_SIZE);
+    // SAFETY: a fresh memblock frame below `BOOT_MAP_END`, which the boot
+    // tables linear-map
+    unsafe { core::ptr::write_bytes(crate::arch::phys_to_virt(pa), 0, PAGE_SIZE as usize) };
+    pa
+}
+
+/// Linear-map RAM [p, end), exactly: what lies beside it may be no-map
+/// (normal memory, never executable; Linux __map_memblock)
 ///
 /// # Safety
-/// As [`next`] for `root`; [base, base + size) is RAM.
-unsafe fn map_linear(root: *mut RawPageTable, base: u64, size: u64) -> u64 {
+/// `root` is a boot page table, during single-CPU early boot; [p, end)
+/// is RAM, page aligned.
+unsafe fn map_linear(root: *mut RawPageTable, mut p: u64, end: u64) {
     let attrs = AF | SH_INNER | ATTR_IDX_NORMAL | AP_EL1_RW | PXN | UXN;
-    let (start, end) = (base & !(SZ_2M - 1), (base + size).next_multiple_of(SZ_2M));
-    let mut p = start;
+    let mut table = table_page;
     while p < end {
         let va = PAGE_OFFSET + p;
-        // SAFETY: `root` and the tables `next` returns are boot tables
-        // (this fn's contract, `next`'s), single CPU
+        let size = block_size(p, end);
+        // SAFETY: `root` and the tables `descend` returns are boot tables
+        // (this fn's contract, `descend`'s), single CPU
         unsafe {
-            let l1 = next(root, idx(va, 39));
-            if p.is_multiple_of(SZ_1G) && p + SZ_1G <= end {
+            let l1 = descend(ent(root, idx(va, 39)), &mut table);
+            if size == SZ_1G {
                 (*l1).entry_mut(idx(va, 30)).set_block(p, attrs);
-                p += SZ_1G;
             } else {
-                let l2 = next(l1, idx(va, 30));
-                (*l2).entry_mut(idx(va, 21)).set_block(p, attrs);
-                p += SZ_2M;
+                let l2 = descend(ent(l1, idx(va, 30)), &mut table);
+                if size == SZ_2M {
+                    (*l2).entry_mut(idx(va, 21)).set_block(p, attrs);
+                } else {
+                    let l3 = descend(ent(l2, idx(va, 21)), &mut table);
+                    (*l3).entry_mut(idx(va, 12)).set_page(p, attrs);
+                }
             }
         }
+        p += size;
     }
-    end
+}
+
+/// Tell memblock the RAM, and what of it is in use (Linux
+/// arm64_memblock_init): before the linear map, which leaves the no-map
+/// ranges out
+fn memblock_init() {
+    use super::dtb;
+    use crate::mm::memblock::{self, MEMBLOCK};
+    if !dtb::for_each_memory(memblock::add) {
+        memblock::add(DEFAULT_RAM.0, DEFAULT_RAM.1);
+    }
+    let (start, end) = crate::mm::swapper::image_range();
+    let initrd = dtb::extract_initramfs();
+    let mut mb = MEMBLOCK.lock();
+    mb.set_limit(BOOT_MAP_END);
+    mb.reserve(start, end - start);
+    if let Some(n) = dtb::total_size() {
+        mb.reserve(dtb::boot_phys(), n as u64);
+    }
+    if let Some(i) = initrd {
+        mb.reserve(i.start, i.end.saturating_sub(i.start));
+    }
+    dtb::for_each_firmware_reserved(|r| {
+        let (base, end) = (r.base, r.base.saturating_add(r.size));
+        if !r.nomap {
+            mb.reserve(base, r.size);
+            return;
+        }
+        match mb.mark_nomap(base, r.size) {
+            Ok(()) => crate::printkln!("MEM: {base:#x}-{end:#x} no-map"),
+            Err(e) => crate::printkln!("MEM: {base:#x}-{end:#x} cannot be no-map: {e:?}"),
+        }
+    });
 }
 
 /// Map the kernel image with 4KB pages: text read-only executable,
@@ -155,16 +219,16 @@ unsafe fn map_io(root: *mut RawPageTable) {
 }
 
 /// Build the final TTBR1 tables and switch to them (TTBR0 gets the
-/// empty table): every RAM range of the DTB goes to memblock and into
-/// the linear map. Runs on the BSP, on the boot tables.
+/// empty table): every RAM range of the DTB goes to memblock and, except
+/// what is no-map, into the linear map. Runs on the BSP, on the boot tables.
 ///
 /// # Safety
 /// Once, on the BSP, before SMP and before any user address space.
 pub unsafe fn init() {
-    use crate::mm::memblock;
-    if !super::dtb::for_each_memory(memblock::add) {
-        memblock::add(DEFAULT_RAM.0, DEFAULT_RAM.1);
-    }
+    use crate::mm::memblock::MEMBLOCK;
+    memblock_init();
+    // The lock is dropped for `map_linear`, which allocates tables
+    let next_ram = |from| MEMBLOCK.lock().next_mapped(from);
     // SAFETY: once on the BSP before SMP (this fn's contract): the
     // swapper is a boot table nothing else reaches yet, and the
     // map_* calls get it. The barrier only orders the table writes
@@ -174,15 +238,17 @@ pub unsafe fn init() {
     // running image and the linear map
     unsafe {
         let root = swapper();
-        let mut end = 0;
-        for r in memblock::MEMBLOCK.lock().memory.ranges() {
-            end = end.max(map_linear(root, r.base, r.size()));
-        }
-        set_direct_end(end);
         map_image(root);
         map_io(root);
         // vmemmap's top-level entry (filled by `map_page`)
         next(root, idx(VMEMMAP_START, 39));
+        // Last: it may use up the pool, and only it can go on without
+        let mut end = 0;
+        while let Some(r) = next_ram(end) {
+            map_linear(root, r.base, r.end);
+            end = r.end;
+        }
+        set_direct_end(end);
         // Table writes must reach memory before the walker uses them
         asm!("dsb ishst", options(nostack));
         // The switch runs from the identity map (TTBR0), so no TTBR1
@@ -211,5 +277,35 @@ pub fn drop_idmap() {
             in(reg) reserved_phys(),
             options(nostack)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A range is covered exactly, by the largest blocks that fit
+    #[test]
+    fn blocks_of_a_range() {
+        let sizes = |mut p: u64, end: u64| {
+            let mut v: Vec<(u64, usize)> = Vec::new();
+            while p < end {
+                let sz = block_size(p, end);
+                match v.last_mut() {
+                    Some((s, n)) if *s == sz => *n += 1,
+                    _ => v.push((sz, 1)),
+                }
+                p += sz;
+            }
+            assert_eq!(p, end);
+            v
+        };
+        assert_eq!(sizes(SZ_1G, 3 * SZ_1G), [(SZ_1G, 2)]);
+        assert_eq!(
+            sizes(SZ_1G - SZ_2M - 0x1000, 2 * SZ_1G + SZ_2M + 0x2000),
+            [(0x1000, 1), (SZ_2M, 1), (SZ_1G, 1), (SZ_2M, 1), (0x1000, 2)]
+        );
+        assert_eq!(sizes(SZ_2M - 0x1000, SZ_2M + 0x1000), [(0x1000, 2)]);
+        assert_eq!(sizes(SZ_2M, 2 * SZ_2M - 0x1000), [(0x1000, 511)]);
     }
 }

@@ -1,187 +1,380 @@
-//! GICv3 Interrupt Controller Driver
+//! GICv3 interrupt controller (Linux drivers/irqchip/irq-gic-v3.c)
 //!
-//! Support for ARM Generic Interrupt Controller v3 on QEMU virt platform.
-//!
-//! QEMU virt addresses:
-//! - Distributor (GICD): 0x0800_0000
-//! - Redistributor (GICR): 0x080A_0000 + (cpu_id * 0x20000)
+//! The distributor and the redistributor regions come from the device
+//! tree (`dtb::gic`). A CPU's redistributor is the frame whose GICR_TYPER
+//! names its affinity, never one found by CPU number: frames may come in
+//! any order, in several regions, with gaps.
 
 use crate::printkln;
+use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr::NonNull;
 
+use crate::arch::HwCpuId;
 use crate::hw::mmio::IoMem;
 use crate::sync::IrqSpinlock;
 
 /// GICD_ICFGR read-modify-writes, 16 SPIs per register (Linux
 /// irq-gic-common.c irq_controller_lock): SPIs are configured under
-/// their own descriptors' locks, so two lines' updates can race. A leaf
-static IRQ_CONTROLLER_LOCK: IrqSpinlock<()> = IrqSpinlock::new(());
+/// their own descriptors' locks, so two lines' updates can race. Holds
+/// the trigger types those registers get. A leaf
+static IRQ_CONTROLLER_LOCK: IrqSpinlock<SpiTypes> = IrqSpinlock::new(SpiTypes::new());
 
-// QEMU virt GICv3 base addresses
-const GICD_BASE: u64 = super::paging::io_va(0x0800_0000);
-const GICR_BASE: u64 = super::paging::io_va(0x080A_0000);
+// Trigger types of an interrupt specifier's flags cell (Linux
+// IRQ_TYPE_*)
+const IRQ_TYPE_NONE: u8 = 0;
+const IRQ_TYPE_EDGE_RISING: u8 = 1;
+pub const IRQ_TYPE_LEVEL_HIGH: u8 = 4;
+const IRQ_TYPE_SENSE_MASK: u32 = 0xf;
 
-// Redistributor stride per CPU (RD_base + SGI_base = 0x20000)
-const GICR_STRIDE: u64 = 0x20000;
+/// The first SPI's INTID, and the end of the SPIs'
+const SPI_BASE: u32 = 32;
+pub const SPI_END: u32 = 1020;
+
+/// A device's interrupt as the device tree names it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IrqSpec {
+    pub intid: u32,
+    /// `IRQ_TYPE_*`
+    pub trigger: u8,
+}
+
+/// Read a GICv3 interrupt specifier `<type number flags ...>` (Linux
+/// gic_irq_domain_translate): type 0 is an SPI, 1 a PPI. Extended SPIs
+/// and PPIs (types 2, 3) are not supported
+pub fn translate(spec: &[u32]) -> Option<IrqSpec> {
+    let &[kind, number, flags, ..] = spec else {
+        return None;
+    };
+    let (base, end) = match kind {
+        0 => (SPI_BASE, SPI_END),
+        1 => (16, SPI_BASE),
+        _ => return None,
+    };
+    let intid = number.checked_add(base).filter(|i| *i < end)?;
+    Some(IrqSpec {
+        intid,
+        trigger: (flags & IRQ_TYPE_SENSE_MASK) as u8,
+    })
+}
+
+/// The trigger type of each SPI, as the device tree gave it (Linux
+/// irqd_get_trigger_type)
+struct SpiTypes([u8; (SPI_END - SPI_BASE) as usize]);
+
+impl SpiTypes {
+    const fn new() -> Self {
+        Self([IRQ_TYPE_NONE; (SPI_END - SPI_BASE) as usize])
+    }
+
+    /// Record SPI `irq.intid`'s type. Refuses one an SPI cannot have
+    /// (Linux gic_set_type), and one that differs from what another user
+    /// of the line said (Linux irq_create_fwspec_mapping)
+    fn set(&mut self, irq: IrqSpec) -> Result<(), &'static str> {
+        let slot = &mut self.0[(irq.intid - SPI_BASE) as usize];
+        match irq.trigger {
+            IRQ_TYPE_NONE => Ok(()),
+            IRQ_TYPE_LEVEL_HIGH | IRQ_TYPE_EDGE_RISING => {
+                if *slot != IRQ_TYPE_NONE && *slot != irq.trigger {
+                    return Err("trigger type mismatch");
+                }
+                *slot = irq.trigger;
+                Ok(())
+            }
+            _ => Err("trigger type not supported by an SPI"),
+        }
+    }
+
+    /// GICD_ICFGR value `old` with `intid`'s field set to its type; one
+    /// without a type stays as it was, which `init_distributor` made
+    /// level (Linux gic_configure_irq)
+    fn icfgr(&self, old: u32, intid: u32) -> u32 {
+        // Bit 1 of the 2-bit field: edge
+        let edge = 2 << ((intid % 16) * 2);
+        match self.0[(intid - SPI_BASE) as usize] {
+            IRQ_TYPE_LEVEL_HIGH => old & !edge,
+            IRQ_TYPE_EDGE_RISING => old | edge,
+            _ => old,
+        }
+    }
+}
+
+/// The device tree made SPI `intid` edge triggered
+pub fn is_edge(intid: u32) -> bool {
+    let i = intid.wrapping_sub(SPI_BASE) as usize;
+    IRQ_CONTROLLER_LOCK.lock().0.get(i) == Some(&IRQ_TYPE_EDGE_RISING)
+}
+
+/// The line of a device's interrupt, its trigger type recorded for when
+/// the line is unmasked (Linux irq_create_fwspec_mapping); None if it
+/// cannot be used as described
+pub fn map_irq(irq: IrqSpec) -> Option<u32> {
+    if irq.intid >= SPI_BASE {
+        let res = IRQ_CONTROLLER_LOCK.lock().set(irq);
+        if let Err(why) = res {
+            printkln!("GIC: SPI {} type {}: {why}", irq.intid, irq.trigger);
+            return None;
+        }
+    }
+    Some(irq.intid)
+}
 
 // Distributor registers (GICD)
-const GICD_CTLR: u64 = GICD_BASE;
-const GICD_TYPER: u64 = GICD_BASE + 0x0004;
-const GICD_IPRIORITYR: u64 = GICD_BASE + 0x0400; // +n for interrupt n
-const GICD_ISENABLER: u64 = GICD_BASE + 0x0100; // +4*(n/32)
-const GICD_ICENABLER: u64 = GICD_BASE + 0x0180; // +4*(n/32)
-const GICD_ICFGR: u64 = GICD_BASE + 0x0C00; // +4*(n/16), 2 bits per INTID
-const GICD_IROUTER: u64 = GICD_BASE + 0x6000; // +8*n (n >= 32)
+const GICD_CTLR: usize = 0;
+const GICD_TYPER: usize = 0x0004;
+const GICD_IGROUPR: usize = 0x0080; // +4*(n/32)
+const GICD_IPRIORITYR: usize = 0x0400; // +n for interrupt n
+const GICD_ISENABLER: usize = 0x0100; // +4*(n/32)
+const GICD_ICENABLER: usize = 0x0180; // +4*(n/32)
+const GICD_ICFGR: usize = 0x0C00; // +4*(n/16), 2 bits per INTID
+const GICD_IROUTER: usize = 0x6000; // +8*n (n >= 32)
 const GICD_CTLR_RWP: u32 = 1 << 31;
+/// SGI targets with an Aff0 above 15 work (GICD_TYPER.RSS)
+const GICD_TYPER_RSS: u32 = 1 << 26;
 
 // GICD_CTLR bits
 const GICD_CTLR_ENABLE_G0: u32 = 1 << 0;
 const GICD_CTLR_ENABLE_G1NS: u32 = 1 << 1;
 const GICD_CTLR_ARE_NS: u32 = 1 << 4;
 
-// Redistributor registers (GICR) - offsets from per-CPU base
-const GICR_CTLR: u64 = 0x0000;
-const GICR_TYPER: u64 = 0x0008;
-const GICR_WAKER: u64 = 0x0014;
-const GICR_PROPBASER: u64 = 0x0070;
-const GICR_PENDBASER: u64 = 0x0078;
+/// The distributor's registers
+const GICD_LEN: usize = 0x1_0000;
+
+// Redistributor registers (GICR) - offsets in a CPU's frames
+const GICR_CTLR: usize = 0x0000;
+const GICR_TYPER: usize = 0x0008;
+const GICR_WAKER: usize = 0x0014;
+const GICR_PROPBASER: usize = 0x0070;
+const GICR_PENDBASER: usize = 0x0078;
+const GICR_PIDR2: usize = 0xFFE8;
+
+// GICR_PIDR2.ArchRev
+const GIC_PIDR2_ARCH_MASK: u32 = 0xf0;
+const GIC_PIDR2_ARCH_GICV3: u32 = 0x30;
+const GIC_PIDR2_ARCH_GICV4: u32 = 0x40;
+
+// GICR_TYPER bits; the CPU's affinity is in [63:32]
+const GICR_TYPER_VLPIS: u64 = 1 << 1;
+const GICR_TYPER_LAST: u64 = 1 << 4;
 
 // GICR_CTLR bits
 const GICR_CTLR_ENABLE_LPIS: u32 = 1 << 0;
 const GICR_CTLR_RWP: u32 = 1 << 3;
 
-/// Physical base of QEMU virt redistributor frames
-const GICR_PHYS_BASE: u64 = 0x080A_0000;
-
 // SGI/PPI registers - offset 0x10000 from redistributor base
-const GICR_SGI_BASE: u64 = 0x10000;
-const GICR_IGROUPR0: u64 = GICR_SGI_BASE + 0x0080;
-const GICR_ISENABLER0: u64 = GICR_SGI_BASE + 0x0100;
-const GICR_IPRIORITYR: u64 = GICR_SGI_BASE + 0x0400;
+const GICR_SGI_BASE: usize = 0x10000;
+const GICR_IGROUPR0: usize = GICR_SGI_BASE + 0x0080;
+const GICR_ISENABLER0: usize = GICR_SGI_BASE + 0x0100;
+const GICR_IPRIORITYR: usize = GICR_SGI_BASE + 0x0400;
+
+/// A CPU's redistributor: the RD_base and SGI_base frames (GICv4 adds
+/// VLPI_base and a reserved one)
+const GICR_LEN: usize = 0x2_0000;
 
 // GICR_WAKER bits
 const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
 const GICR_WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
 
+// ICC_CTLR_EL1.RSS: this CPU can raise SGIs to an Aff0 above 15
+const ICC_CTLR_EL1_RSS: u64 = 1 << 18;
+
 // Physical timer PPI number
 pub const TIMER_PPI: u32 = 30;
 
-/// Get the redistributor base address for the current CPU
-fn gicr_base() -> u64 {
-    let cpu_id = u64::from(super::cpu::cpu_id());
-    GICR_BASE + (cpu_id * GICR_STRIDE)
+/// The controller (Linux gic_data)
+struct Gic {
+    dist: IoMem,
+    rdists: Vec<RdistRegion>,
+    /// `redistributor-stride`, 0: as GICR_TYPER tells
+    stride: usize,
+    /// The boot CPU, which takes every SPI
+    boot: HwCpuId,
 }
 
-/// Distributor window: 64KB of registers
-const GICD_LEN: usize = 0x1_0000;
-/// Redistributor windows: one per CPU, back to back, in QEMU virt's
-/// redistributor region [0x080A0000, 0x09000000) (the UART follows it)
-const GICR_LEN: usize = 0x0900_0000 - 0x080A_0000;
+/// A region of redistributors (Linux struct redist_region)
+struct RdistRegion {
+    phys: u64,
+    io: IoMem,
+}
 
-/// The distributor and redistributor register windows, in the device
-/// block the boot page tables map for good (`kmap::map_io`)
-static GICD: IoMem =
-    // SAFETY: QEMU virt's GICv3 distributor, inside the always-mapped
-    // device window
-    unsafe { IoMem::new(NonNull::new(GICD_BASE as *mut u8).unwrap(), GICD_LEN) };
-static GICR: IoMem =
-    // SAFETY: as above, its redistributor frames
-    unsafe { IoMem::new(NonNull::new(GICR_BASE as *mut u8).unwrap(), GICR_LEN) };
+/// Set by `init` on the boot CPU, before any other use
+static GIC: spin::Once<Gic> = spin::Once::new();
 
-/// The window holding GIC register address `addr`, and the offset in it
-fn window(addr: u64) -> (&'static IoMem, usize) {
-    match addr {
-        a if (GICD_BASE..GICD_BASE + GICD_LEN as u64).contains(&a) => {
-            (&GICD, (a - GICD_BASE) as usize)
+/// One CPU's redistributor (Linux struct rdists' rdist)
+struct Rdist {
+    /// Physical RD_base
+    phys: u64,
+    io: IoMem,
+}
+
+crate::percpu! {
+    /// The CPU's redistributor (Linux gic_data_rdist), set by that CPU as
+    /// it comes up, then read by any
+    static RDIST: spin::Once<Rdist> = spin::Once::new();
+}
+
+fn gic() -> &'static Gic {
+    GIC.get().expect("GIC: not initialized")
+}
+
+fn gicd() -> &'static IoMem {
+    &gic().dist
+}
+
+/// CPU `cpu`'s redistributor, once that CPU is up
+fn gicr(cpu: u32) -> &'static Rdist {
+    RDIST.get(cpu).get().expect("GIC: CPU has no redistributor")
+}
+
+/// Map the device tree's GIC (Linux gic_of_init)
+fn map_gic() -> Gic {
+    let dt = super::dtb::gic();
+    // SAFETY: the GIC's register regions, from the device tree (or QEMU
+    // virt's without one)
+    let map = |phys, len: usize| unsafe { IoMem::ioremap(phys, len) };
+    let rdists = dt.rdists.iter().filter_map(|&(phys, size)| {
+        let io = map(phys, size as usize);
+        if io.is_none() {
+            printkln!("GIC: cannot map redistributors at {phys:#x}");
         }
-        // Below GICR_BASE wraps to a huge offset: the window panics
-        a => (&GICR, a.wrapping_sub(GICR_BASE) as usize),
+        io.map(|io| RdistRegion { phys, io })
+    });
+    Gic {
+        dist: map(dt.dist.0, GICD_LEN).expect("GIC: cannot map the distributor"),
+        rdists: rdists.collect(),
+        stride: dt.stride as usize,
+        boot: super::cpu::hw_id(),
     }
 }
 
-/// Read a 32-bit GIC register (an address in its windows; panics outside)
-#[inline]
-fn read32(addr: u64) -> u32 {
-    let (w, off) = window(addr);
-    w.read32(off)
+/// `hwid` as GICR_TYPER[63:32] holds it: Aff3 down to Aff0, no gap
+fn typer_affinity(hwid: HwCpuId) -> u32 {
+    ((hwid >> 8) & 0xff00_0000) as u32 | (hwid & 0x00ff_ffff) as u32
 }
 
-/// Write a 32-bit GIC register (as `read32`)
-#[inline]
-fn write32(addr: u64, val: u32) {
-    let (w, off) = window(addr);
-    w.write32(off, val)
+/// Offset of the redistributor with affinity `aff` in a region of `len`
+/// bytes, `typer` reading the GICR_TYPER of the one at an offset (Linux
+/// gic_iterate_rdists)
+fn find_rdist(len: usize, stride: usize, aff: u32, typer: impl Fn(usize) -> u64) -> Option<usize> {
+    let mut off = 0;
+    while off + GICR_LEN <= len {
+        let t = typer(off);
+        if t >> 32 == u64::from(aff) {
+            return Some(off);
+        }
+        if t & GICR_TYPER_LAST != 0 {
+            break;
+        }
+        off += match (stride, t & GICR_TYPER_VLPIS) {
+            (0, 0) => GICR_LEN,
+            (0, _) => 2 * GICR_LEN,
+            _ => stride,
+        };
+    }
+    None
 }
 
-/// Write an 8-bit GIC register (as `read32`)
-fn write8(addr: u64, val: u8) {
-    let (w, off) = window(addr);
-    w.write8(off, val)
-}
-
-/// Write a 64-bit GIC register (as `read32`)
-fn write64(addr: u64, val: u64) {
-    let (w, off) = window(addr);
-    w.write64(off, val)
-}
-
-/// Read a 64-bit GIC register (as `read32`)
-fn read64(addr: u64) -> u64 {
-    let (w, off) = window(addr);
-    w.read64(off)
+/// The redistributor of the CPU `hwid` (Linux gic_populate_rdist)
+fn rdist_of(hwid: HwCpuId) -> Option<Rdist> {
+    let aff = typer_affinity(hwid);
+    gic().rdists.iter().find_map(|r| {
+        let arch = r.io.read32(GICR_PIDR2) & GIC_PIDR2_ARCH_MASK;
+        if arch != GIC_PIDR2_ARCH_GICV3 && arch != GIC_PIDR2_ARCH_GICV4 {
+            printkln!("GIC: no redistributor present at {:#x}", r.phys);
+            return None;
+        }
+        let off = find_rdist(r.io.len(), gic().stride, aff, |off| {
+            r.io.read64(off + GICR_TYPER)
+        })?;
+        let base = NonNull::new((r.io.addr() + off) as *mut u8)?;
+        Some(Rdist {
+            phys: r.phys + off as u64,
+            // SAFETY: GICR_LEN bytes at `off` of the region's window
+            // (`find_rdist`), which is never unmapped
+            io: unsafe { IoMem::new(base, GICR_LEN) },
+        })
+    })
 }
 
 /// Number of INTID bits supported by the GIC distributor (`GICD_TYPER.IDbits + 1`).
 pub fn gicd_idbits() -> u32 {
-    ((read32(GICD_TYPER) >> 19) & 0x1f) + 1
+    ((gicd().read32(GICD_TYPER) >> 19) & 0x1f) + 1
 }
 
 /// Physical base address of CPU `cpu`'s redistributor frame (`RD_base`).
-pub const fn gicr_phys_base(cpu: u32) -> u64 {
-    GICR_PHYS_BASE + (cpu as u64) * GICR_STRIDE
+pub fn gicr_phys_base(cpu: u32) -> u64 {
+    gicr(cpu).phys
 }
 
 /// Read `GICR_TYPER` for CPU `cpu`.
 pub fn gicr_typer(cpu: u32) -> u64 {
-    read64(GICR_BASE + u64::from(cpu) * GICR_STRIDE + GICR_TYPER)
+    gicr(cpu).io.read64(GICR_TYPER)
 }
 
 /// Program `GICR_PROPBASER`/`GICR_PENDBASER` and enable LPIs on CPU `cpu`'s
 /// redistributor (called once during ITS bring-up). Returns `false` if
 /// firmware already locked `GICR_CTLR.EnableLPIs` (tables cannot be reprogrammed).
 pub fn gicr_enable_lpis(cpu: u32, propbaser: u64, pendbaser: u64) -> bool {
-    let base = GICR_BASE + u64::from(cpu) * GICR_STRIDE;
-    let ctlr = read32(base + GICR_CTLR);
+    let io = &gicr(cpu).io;
+    let ctlr = io.read32(GICR_CTLR);
     if ctlr & GICR_CTLR_ENABLE_LPIS != 0 {
         return false;
     }
-    write64(base + GICR_PROPBASER, propbaser);
-    write64(base + GICR_PENDBASER, pendbaser);
-    write32(base + GICR_CTLR, ctlr | GICR_CTLR_ENABLE_LPIS);
+    io.write64(GICR_PROPBASER, propbaser);
+    io.write64(GICR_PENDBASER, pendbaser);
+    io.write32(GICR_CTLR, ctlr | GICR_CTLR_ENABLE_LPIS);
     let mut timeout = 1_000_000u32;
-    while read32(base + GICR_CTLR) & GICR_CTLR_RWP != 0 && timeout > 0 {
+    while io.read32(GICR_CTLR) & GICR_CTLR_RWP != 0 && timeout > 0 {
         timeout -= 1;
         core::hint::spin_loop();
     }
     true
 }
 
-/// Initialize the GIC for the current CPU
-///
-/// This must be called on each CPU.
+/// Initialize the GIC on the boot CPU: distributor, then this CPU's part
 pub fn init() {
-    // SAFETY: init() runs once per CPU as it comes up, interrupts masked;
-    // the distributor only on CPU 0, before the APs
+    GIC.call_once(map_gic);
+    // SAFETY: once, on the boot CPU, before the APs
+    unsafe { init_distributor() };
+    init_cpu();
+}
+
+/// Initialize this CPU's redistributor and CPU interface as it comes up
+/// (Linux gic_starting_cpu)
+pub fn init_cpu() {
+    let hwid = super::cpu::hw_id();
+    // The boot CPU cannot run without one; the others were checked
+    // (`cpu_usable`) before they were started
+    let rdist = RDIST
+        .this()
+        .call_once(|| rdist_of(hwid).expect("GIC: CPU has no redistributor"));
+    // SAFETY: once per CPU as it comes up, interrupts masked
     unsafe {
         init_cpu_interface();
-        init_redistributor();
-
-        // On CPU 0, also initialize the distributor
-        if super::cpu::cpu_id() == 0 {
-            init_distributor();
-        }
+        init_redistributor(&rdist.io);
     }
+}
+
+/// Whether the CPU `hwid`, not started yet, can take interrupts: it has a
+/// redistributor (Linux gic_check_rdist), and SGIs reach it (Linux
+/// gic_cpu_sys_reg_init only reports an Aff0 above 15 without Range
+/// Selector support; hk cannot run a CPU it cannot interrupt)
+pub fn cpu_usable(hwid: HwCpuId) -> Result<(), &'static str> {
+    if rdist_of(hwid).is_none() {
+        return Err("no redistributor");
+    }
+    if hwid & 0xf0 != 0 && !has_rss() {
+        return Err("no SGIs to an Aff0 above 15 (no Range Selector)");
+    }
+    Ok(())
+}
+
+/// The distributor and this CPU support the SGI Range Selector
+fn has_rss() -> bool {
+    let ctlr: u64;
+    // SAFETY: reads this CPU's ICC_CTLR_EL1
+    unsafe { asm!("mrs {}, icc_ctlr_el1", out(reg) ctlr, options(nostack)) };
+    ctlr & ICC_CTLR_EL1_RSS != 0 && gicd().read32(GICD_TYPER) & GICD_TYPER_RSS != 0
 }
 
 /// Initialize the GIC CPU interface (ICC_* system registers)
@@ -233,20 +426,18 @@ unsafe fn init_cpu_interface() {
     }
 }
 
-/// Initialize the redistributor for the current CPU
+/// Initialize the redistributor of the current CPU
 ///
 /// # Safety
-/// On the CPU being brought up, its redistributor mapped, once.
-unsafe fn init_redistributor() {
-    let base = gicr_base();
-
+/// On the CPU being brought up, once; `io` is its own redistributor.
+unsafe fn init_redistributor(io: &IoMem) {
     // Wake up the redistributor
-    let waker = read32(base + GICR_WAKER);
-    write32(base + GICR_WAKER, waker & !GICR_WAKER_PROCESSOR_SLEEP);
+    let waker = io.read32(GICR_WAKER);
+    io.write32(GICR_WAKER, waker & !GICR_WAKER_PROCESSOR_SLEEP);
 
     // Wait for it to wake (ChildrenAsleep should clear)
     let mut timeout = 1000000;
-    while (read32(base + GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP) != 0 {
+    while (io.read32(GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP) != 0 {
         timeout -= 1;
         if timeout == 0 {
             printkln!("GIC: Redistributor wake timeout");
@@ -255,31 +446,37 @@ unsafe fn init_redistributor() {
     }
 
     // Set all PPIs to Group 1 (non-secure)
-    write32(base + GICR_IGROUPR0, 0xFFFF_FFFF);
+    io.write32(GICR_IGROUPR0, 0xFFFF_FFFF);
 
     // Set default priority for all SGIs/PPIs (0x80 = middle priority)
     for i in 0..8 {
-        write32(base + GICR_IPRIORITYR + (i * 4), 0x8080_8080);
+        io.write32(GICR_IPRIORITYR + i * 4, 0x8080_8080);
     }
 
     // The IPI SGIs (ipi.rs)
-    write32(
-        base + GICR_ISENABLER0,
+    io.write32(
+        GICR_ISENABLER0,
         (1 << super::ipi::SGI_RESCHEDULE) | (1 << super::ipi::SGI_CALL_FUNCTION),
     );
 }
 
-/// Send SGI `intid` to the CPU with affinity `mpidr` (ICC_SGI1R_EL1,
-/// Linux gic_send_sgi). Any context.
-pub fn send_sgi(mpidr: u64, intid: u32) {
-    let aff = |n: u32| (mpidr >> (n * 8 + if n == 3 { 8 } else { 0 })) & 0xff;
-    let aff0 = aff(0);
-    let val = (aff(3) << 48)
-        | (aff(2) << 32)
+/// ICC_SGI1R_EL1 raising SGI `intid` on the CPU `hwid` alone: Aff3..1,
+/// and Aff0 as a range of 16 (RS) and a bit of the target list (Linux
+/// gic_send_sgi)
+fn sgi1r(hwid: HwCpuId, intid: u32) -> u64 {
+    let aff = |shift: u32| (hwid >> shift) & 0xff;
+    (aff(32) << 48)
+        | (aff(4) & 0xf) << 44
+        | (aff(16) << 32)
         | ((u64::from(intid) & 0xf) << 24)
-        | (aff(1) << 16)
-        | ((aff0 >> 4) << 44)
-        | (1 << (aff0 & 0xf));
+        | (aff(8) << 16)
+        | (1 << (aff(0) & 0xf))
+}
+
+/// Send SGI `intid` to the CPU `hwid` (Linux gic_ipi_send_mask). Any
+/// context.
+pub fn send_sgi(hwid: HwCpuId, intid: u32) {
+    let val = sgi1r(hwid, intid);
     // SAFETY: earlier stores (the queued call) are visible to the
     // target before the SGI (Linux gic_ipi_send_mask: dsb ishst)
     unsafe {
@@ -293,33 +490,38 @@ pub fn send_sgi(mpidr: u64, intid: u32) {
     };
 }
 
-/// Initialize the GIC distributor (CPU 0 only)
+/// Initialize the GIC distributor
 ///
 /// # Safety
-/// Once, on CPU 0, the distributor mapped, before other CPUs use it.
+/// Once, on the boot CPU, before other CPUs or devices use it.
 unsafe fn init_distributor() {
+    let dist = gicd();
     // Disable distributor while configuring
-    write32(GICD_CTLR, 0);
+    dist.write32(GICD_CTLR, 0);
 
     // Read GICD_TYPER to find out how many interrupts are supported
-    let typer = read32(GICD_TYPER);
-    let it_lines = ((typer & 0x1F) + 1) * 32;
+    let it_lines = (((dist.read32(GICD_TYPER) & 0x1F) + 1) * 32) as usize;
     printkln!("GIC: {} interrupt lines", it_lines);
+
+    // All SPIs level-triggered until `set_type` (Linux gic_dist_config)
+    for i in 2..(it_lines / 16) {
+        dist.write32(GICD_ICFGR + i * 4, 0);
+    }
 
     // Set all SPIs to Group 1, priority 0x80
     // SPIs start at interrupt 32
     for i in 1..(it_lines / 32) {
         // Group (offset 0x80): set all to Group 1
-        write32(GICD_BASE + 0x0080 + u64::from(i * 4), 0xFFFF_FFFF);
+        dist.write32(GICD_IGROUPR + i * 4, 0xFFFF_FFFF);
 
         // Priority (offset 0x400): each byte is one interrupt
         for j in 0..8 {
-            write32(GICD_IPRIORITYR + u64::from(i * 32 + j * 4), 0x8080_8080);
+            dist.write32(GICD_IPRIORITYR + i * 32 + j * 4, 0x8080_8080);
         }
     }
 
     // Enable distributor with Group 1 and affinity routing
-    write32(
+    dist.write32(
         GICD_CTLR,
         GICD_CTLR_ENABLE_G0 | GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS,
     );
@@ -328,19 +530,35 @@ unsafe fn init_distributor() {
 }
 
 /// Wait for a distributor register write to take effect (GICD_CTLR.RWP)
-///
-/// # Safety
-/// The distributor is mapped.
-unsafe fn gicd_wait_rwp() {
+fn gicd_wait_rwp() {
     let mut timeout = 1_000_000;
-    while read32(GICD_CTLR) & GICD_CTLR_RWP != 0 && timeout > 0 {
+    while gicd().read32(GICD_CTLR) & GICD_CTLR_RWP != 0 && timeout > 0 {
         timeout -= 1;
+    }
+}
+
+/// Program SPI `intid`'s trigger type (Linux gic_set_type), which must
+/// happen while it is masked: a line already set up is left alone
+fn set_type(intid: u32) {
+    let reg = GICD_ICFGR + (intid as usize / 16) * 4;
+    let types = IRQ_CONTROLLER_LOCK.lock();
+    let old = gicd().read32(reg);
+    let val = types.icfgr(old, intid);
+    if val == old {
+        return;
+    }
+    gicd().write32(reg, val);
+    // The field may be fixed in hardware
+    let stuck = gicd().read32(reg) != val;
+    drop(types);
+    if stuck {
+        printkln!("GIC: SPI {intid}: cannot set the trigger type");
     }
 }
 
 /// Configure and enable an SPI (INTID 32..1019)
 ///
-/// Sets level trigger, priority 0x80 and Group 1 (init already did
+/// Sets its trigger type, priority 0x80 and Group 1 (init already did
 /// those two for all SPIs), routes it to CPU 0 (whose tick and threads
 /// handle device interrupts for now) and unmasks it at the distributor.
 /// Safe to call again for an already enabled SPI. Process context.
@@ -348,27 +566,20 @@ pub fn enable_spi(intid: u32) {
     if !(32..1020).contains(&intid) {
         return;
     }
-    let n = u64::from(intid);
-    {
-        // Level trigger: clear bit 1 of the 2-bit field (1 = edge)
-        let cfg_reg = GICD_ICFGR + (n / 16) * 4;
-        let shift = (n % 16) * 2 + 1;
-        let cfg = IRQ_CONTROLLER_LOCK.lock();
-        write32(cfg_reg, read32(cfg_reg) & !(1 << shift));
-        drop(cfg);
+    let n = intid as usize;
+    let dist = gicd();
+    set_type(intid);
 
-        // Priority (byte-addressed)
-        write8(GICD_IPRIORITYR + n, 0x80);
+    // Priority (byte-addressed)
+    dist.write8(GICD_IPRIORITYR + n, 0x80);
 
-        // Route to CPU 0 by affinity (ARE is enabled; IRM = 0)
-        let mpidr = super::percpu::get_percpu(0).mpidr() & 0xFF_00FF_FFFF;
-        write64(GICD_IROUTER + n * 8, mpidr);
+    // Route to the boot CPU by its whole affinity, whose fields GICD_IROUTER
+    // holds where MPIDR does (ARE is enabled; IRM = 0)
+    dist.write64(GICD_IROUTER + n * 8, gic().boot);
 
-        // Unmask
-        write32(GICD_ISENABLER + (n / 32) * 4, 1 << (n % 32));
-        // SAFETY: the distributor is up (enable_spi runs after init)
-        unsafe { gicd_wait_rwp() };
-    }
+    // Unmask
+    dist.write32(GICD_ISENABLER + (n / 32) * 4, 1 << (n % 32));
+    gicd_wait_rwp();
 }
 
 /// Mask an SPI at the distributor (any context)
@@ -376,17 +587,17 @@ pub fn disable_spi(intid: u32) {
     if !(32..1020).contains(&intid) {
         return;
     }
-    let n = u64::from(intid);
-    write32(GICD_ICENABLER + (n / 32) * 4, 1 << (n % 32));
-    // SAFETY: as in enable_spi
-    unsafe { gicd_wait_rwp() };
+    let n = intid as usize;
+    gicd().write32(GICD_ICENABLER + (n / 32) * 4, 1 << (n % 32));
+    gicd_wait_rwp();
 }
 
 /// Enable a specific PPI/SGI interrupt (0-31)
 pub fn enable_ppi(intid: u32) {
     assert!(intid < 32, "PPI/SGI must be < 32");
-    let base = gicr_base();
-    write32(base + GICR_ISENABLER0, 1 << intid);
+    gicr(crate::cpu::this_id())
+        .io
+        .write32(GICR_ISENABLER0, 1 << intid);
 }
 
 /// Acknowledge an interrupt (read ICC_IAR1_EL1)
@@ -419,5 +630,106 @@ pub fn end_interrupt(intid: u32) {
             in(reg) u64::from(intid),
             options(nostack)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sgi_targets() {
+        // Aff0 5 of cluster 0
+        assert_eq!(sgi1r(5, 1), 1 << 24 | 1 << 5);
+        // Aff1 1, Aff0 1 (CPU 17 of QEMU virt)
+        assert_eq!(sgi1r(0x101, 0), 1 << 16 | 1 << 1);
+        // Every field; Aff0 0x25: range 2, bit 5
+        assert_eq!(
+            sgi1r(0x44_0033_2225, 3),
+            0x44 << 48 | 2 << 44 | 0x33 << 32 | 3 << 24 | 0x22 << 16 | 1 << 5
+        );
+    }
+
+    #[test]
+    fn specifiers() {
+        let irq = |intid, trigger| Some(IrqSpec { intid, trigger });
+        assert_eq!(translate(&[0, 3, 4]), irq(35, 4));
+        assert_eq!(translate(&[0, 3, 1, 0]), irq(35, 1));
+        // PPI 14 with a GICv2 CPU mask in flags[15:8]
+        assert_eq!(translate(&[1, 14, 0xf08]), irq(30, 8));
+        assert_eq!(translate(&[0, 987, 4]), irq(1019, 4));
+        assert_eq!(translate(&[0, 988, 4]), None);
+        assert_eq!(translate(&[0, u32::MAX, 4]), None);
+        assert_eq!(translate(&[1, 16, 4]), None);
+        assert_eq!(translate(&[2, 0, 4]), None);
+        assert_eq!(translate(&[0, 3]), None);
+    }
+
+    #[test]
+    fn spi_types() {
+        let mut t = SpiTypes::new();
+        let spec = |intid, trigger| IrqSpec { intid, trigger };
+        // No type said: as the distributor was set up
+        assert_eq!(t.set(spec(33, 0)), Ok(()));
+        assert_eq!(t.icfgr(0, 33), 0);
+        assert_eq!(t.set(spec(33, 1)), Ok(()));
+        assert_eq!(t.icfgr(0, 33), 2 << 2);
+        assert_eq!(t.icfgr(!0, 33), !0);
+        // Another user of the line may say nothing or the same
+        assert_eq!(t.set(spec(33, 0)), Ok(()));
+        assert_eq!(t.set(spec(33, 1)), Ok(()));
+        assert!(t.set(spec(33, 4)).is_err());
+        assert_eq!(t.icfgr(0, 33), 2 << 2);
+        // Level: only its own field changes
+        assert_eq!(t.set(spec(1019, 4)), Ok(()));
+        assert_eq!(t.icfgr(!0, 1019), !(2 << 22));
+        // An SPI is neither falling edge nor active low
+        assert!(t.set(spec(40, 2)).is_err());
+        assert!(t.set(spec(40, 8)).is_err());
+        assert!(t.set(spec(40, 3)).is_err());
+    }
+
+    /// A region's GICR_TYPERs, `GICR_LEN` apart times `step`
+    fn typers(affs: &'static [u32], step: usize, flags: u64) -> impl Fn(usize) -> u64 {
+        move |off| {
+            let i = off / (GICR_LEN * step);
+            assert!(off.is_multiple_of(GICR_LEN * step) && i < affs.len());
+            let last = if i + 1 == affs.len() {
+                GICR_TYPER_LAST
+            } else {
+                0
+            };
+            u64::from(affs[i]) << 32 | last | flags
+        }
+    }
+
+    /// Redistributors are matched by affinity, in any order, and the walk
+    /// ends at the last one or at the region's end
+    #[test]
+    fn rdist_by_affinity() {
+        const AFFS: &[u32] = &[0x100, 0x0, 0x4400_0001, 0x10f];
+        let find = |hwid| {
+            find_rdist(1 << 20, 0, typer_affinity(hwid), typers(AFFS, 1, 0)).map(|o| o / GICR_LEN)
+        };
+        assert_eq!(find(0x100), Some(0));
+        assert_eq!(find(0), Some(1));
+        assert_eq!(find(0x44_0000_0001), Some(2));
+        assert_eq!(find(0x10f), Some(3));
+        assert_eq!(find(0x1), None);
+        // A region that ends before the LAST frame
+        let f = find_rdist(2 * GICR_LEN, 0, 0x10f, typers(AFFS, 1, 0));
+        assert_eq!(f, None);
+        assert_eq!(find_rdist(0, 0, 0, |_| unreachable!()), None);
+    }
+
+    /// GICv4 redistributors have four frames; `redistributor-stride`
+    /// overrides both
+    #[test]
+    fn rdist_stride() {
+        const AFFS: &[u32] = &[0, 1];
+        let t = typers(AFFS, 2, GICR_TYPER_VLPIS);
+        assert_eq!(find_rdist(1 << 20, 0, 1, t), Some(2 * GICR_LEN));
+        let t = typers(AFFS, 4, 0);
+        assert_eq!(find_rdist(1 << 20, 4 * GICR_LEN, 1, t), Some(4 * GICR_LEN));
     }
 }

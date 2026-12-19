@@ -11,13 +11,15 @@
 //!   `MODALIAS`) and `/sys/class/rtc/rtc0` + `/dev/rtc0` (`RTC_RD_TIME`).
 
 use hk_syscall::{
-    O_NONBLOCK, O_RDONLY, O_RDWR, POLLOUT, PollFd, Stat, Timespec, sys_close, sys_delete_module,
-    sys_ioctl, sys_lseek, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_poll, sys_pread64,
-    sys_read, sys_readlink, sys_rmdir, sys_stat, sys_umount2,
+    O_NONBLOCK, O_RDONLY, O_RDWR, POLLOUT, PollFd, Stat, sys_close, sys_delete_module, sys_ioctl,
+    sys_lseek, sys_mkdir, sys_mount, sys_open, sys_poll, sys_pread64, sys_read, sys_readlink,
+    sys_rmdir, sys_stat, sys_umount2,
 };
 
 use crate::harness::{fail_why, pass};
-use crate::helpers::{coldplug_modules, dev_major, dev_minor, host_mode, println, read_file, skip};
+use crate::helpers::{
+    coldplug_modules, dev_major, dev_minor, host_mode, println, read_file, skip, wait_usb_disks,
+};
 use crate::proc::sysfs::each_entry;
 
 const S_IFMT: u32 = 0o170000;
@@ -27,37 +29,15 @@ const EAGAIN: i64 = 11;
 
 pub fn run_tests() {
     println(b"=== Device Topology Tests ===");
-    wait_for_usb_scsi();
+    wait_usb_disks();
     test_bus_scsi();
     test_scsi_sg_io();
     test_usb_topology();
     test_usbfs_devio();
     test_bus_amba();
     test_rtc_class();
+    test_removable_disk();
     test_module_usb_scsi_lifecycle();
-}
-
-/// On reference Linux, USB host/hub/scsi scanning runs asynchronously on
-/// workqueues; wait briefly for both USB disks (`sda` and `sdb`) and `rtc0`
-/// so differential checks don't race module probe.
-fn wait_for_usb_scsi() {
-    if !host_mode() {
-        return;
-    }
-    let ts = Timespec {
-        tv_sec: 0,
-        tv_nsec: 20_000_000,
-    };
-    for _ in 0..250 {
-        let mut st = Stat::default();
-        let has_sda = sys_stat(b"/dev/sda\0".as_ptr(), &mut st) == 0;
-        let has_sdb = sys_stat(b"/dev/sdb\0".as_ptr(), &mut st) == 0;
-        let has_sg1 = sys_stat(b"/dev/sg1\0".as_ptr(), &mut st) == 0;
-        if has_sda && has_sdb && has_sg1 {
-            break;
-        }
-        sys_nanosleep(&ts, core::ptr::null_mut());
-    }
 }
 
 /// Up to 32 directory entry names of at most 63 bytes
@@ -1353,6 +1333,10 @@ fn test_module_usb_scsi_lifecycle() {
 
     // 5. Reload entire stack via modalias coldplug and verify end-to-end I/O.
     coldplug_modules();
+    if !wait_usb_disks() {
+        cleanup_trace();
+        return fail_why(N, b"USB disks after reload", 0);
+    }
 
     if stat(TRACE_XHCI).is_err() {
         cleanup_trace();
@@ -1390,5 +1374,46 @@ fn test_module_usb_scsi_lifecycle() {
     }
     let _ = sys_close(sg_fd as u64);
 
+    pass(N);
+}
+
+/// One of the two USB disks is removable (its INQUIRY says so), and opens
+/// and reads like the other: an open asks it for its medium first
+fn test_removable_disk() {
+    const N: &[u8] = b"SYSFS_BLK_REMOVABLE";
+    if !wait_usb_disks() {
+        return skip(N, b"no USB disks");
+    }
+    let mut removable = 0;
+    for (attr, dev) in [
+        (
+            b"/sys/block/sda/removable\0".as_slice(),
+            b"/dev/sda\0".as_slice(),
+        ),
+        (b"/sys/block/sdb/removable\0", b"/dev/sdb\0"),
+    ] {
+        let mut b = [0u8; 8];
+        let n = read_file(attr, &mut b);
+        if n != 2 || !matches!(&b[..2], b"0\n" | b"1\n") {
+            return fail_why(N, b"removable attribute", n);
+        }
+        removable += i64::from(b[0] == b'1');
+        // Twice: the second open finds the same medium
+        for _ in 0..2 {
+            let fd = sys_open(dev.as_ptr(), O_RDONLY, 0);
+            if fd < 0 {
+                return fail_why(N, b"open", fd);
+            }
+            let mut sec = [0u8; 512];
+            let n = sys_pread64(fd as i32, sec.as_mut_ptr(), 512, 0);
+            let _ = sys_close(fd as u64);
+            if n != 512 || sec[510..] != [0x55, 0xaa] {
+                return fail_why(N, b"read the boot sector", n);
+            }
+        }
+    }
+    if removable != 1 {
+        return fail_why(N, b"removable disks", removable);
+    }
     pass(N);
 }

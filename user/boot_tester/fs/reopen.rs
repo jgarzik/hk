@@ -11,13 +11,14 @@
 use crate::harness::{R, check, report_r};
 use crate::helpers::linux_at_least;
 use hk_syscall::{
-    AF_UNIX, LinuxStatFs, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY, SOCK_STREAM, Stat,
-    sys_chdir, sys_close, sys_eventfd2, sys_exit, sys_fork, sys_fstat, sys_fstatfs, sys_lstat,
-    sys_mkdir, sys_open, sys_openat, sys_pipe2, sys_read, sys_rmdir, sys_socketpair, sys_unlink,
-    sys_wait4, sys_write,
+    AF_UNIX, ITimerVal, LinuxStatFs, O_CREAT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
+    SIG_BLOCK, SIGPIPE, SOCK_STREAM, Stat, sys_chdir, sys_close, sys_eventfd2, sys_exit, sys_fork,
+    sys_fstat, sys_fstatfs, sys_lstat, sys_mkdir, sys_open, sys_openat, sys_pipe2, sys_read,
+    sys_rmdir, sys_rt_sigprocmask, sys_setitimer, sys_socketpair, sys_unlink, sys_wait4, sys_write,
 };
 
 const ENXIO: i64 = -6;
+const EPIPE: i64 = -32;
 const ENOENT: i64 = -2;
 const O_EMPTYPATH: u32 = 1 << 26;
 const PIPEFS_MAGIC: i64 = 0x5049_5045;
@@ -29,9 +30,56 @@ pub fn run_tests() {
     report_r(b"REOPEN_ANON", anon());
     report_r(b"REOPEN_SOCKET", socket());
     report_r(b"REOPEN_PIPE_PROC", pipe_proc());
+    report_r(b"REOPEN_PIPE_ALONE", child(pipe_alone));
     report_r(b"REOPEN_PIPE_EMPTYPATH", pipe_emptypath());
     report_r(b"REOPEN_CREAT_DELETED", creat_deleted());
     report_r(b"REOPEN_CWD_DELETED", child(cwd_deleted));
+}
+
+/// Opening a pipe end whose other end is closed never waits for a
+/// partner, as a FIFO would (Linux fifo_open's is_pipe): a reader gets
+/// what is left, then EOF, which is how `cat <(cmd)` reads a command that
+/// has already exited; a writer opens, nonblocking or not, and its write
+/// is EPIPE. In a child, which a wait leaves to SIGALRM
+fn pipe_alone() -> u64 {
+    let mut p = [0i32; 2];
+    let blocked = 1u64 << (SIGPIPE - 1);
+    sys_rt_sigprocmask(SIG_BLOCK, &raw const blocked as u64, 0, 8);
+    let mut it = ITimerVal::default();
+    it.it_value.tv_sec = 5;
+    if sys_setitimer(0, &raw const it, core::ptr::null_mut()) != 0
+        || sys_pipe2(p.as_mut_ptr(), 0) != 0
+    {
+        return 1;
+    }
+    sys_write(p[1] as u64, b"left".as_ptr(), 4);
+    sys_close(p[1] as u64);
+    let r = proc_reopen(p[0], O_RDONLY);
+    if r < 0 {
+        return 2;
+    }
+    let mut b = [0u8; 8];
+    if sys_read(r as u64, b.as_mut_ptr(), 8) != 4 {
+        return 3;
+    }
+    if sys_read(r as u64, b.as_mut_ptr(), 8) != 0 {
+        return 4;
+    }
+    if sys_pipe2(p.as_mut_ptr(), 0) != 0 {
+        return 5;
+    }
+    sys_close(p[0] as u64);
+    if proc_reopen(p[1], O_WRONLY | O_NONBLOCK) < 0 {
+        return 6;
+    }
+    let w = proc_reopen(p[1], O_WRONLY);
+    if w < 0 {
+        return 7;
+    }
+    if sys_write(w as u64, b"x".as_ptr(), 1) != EPIPE {
+        return 8;
+    }
+    0
 }
 
 const DIR: &[u8] = b"/tmp/ro\0";

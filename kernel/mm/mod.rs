@@ -41,6 +41,7 @@ pub mod oom_kill;
 pub mod page;
 pub mod page_alloc;
 pub mod pagewalk;
+pub mod pgdat;
 pub mod pgtable;
 pub mod ptl;
 pub mod remote;

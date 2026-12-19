@@ -563,6 +563,11 @@ impl TcpCb {
 
     /// A pure ACK of everything received (also the RFC 5961 challenge ACK)
     pub(super) fn send_ack(&mut self, out: &mut Out) {
+        // Linux __tcp_send_ack: "If we have been reset, we may not send
+        // again" (a reader may still empty the receive queue)
+        if self.state == TcpState::Closed {
+            return;
+        }
         self.send_ctl(self.snd_nxt, flags::ACK, out);
     }
 

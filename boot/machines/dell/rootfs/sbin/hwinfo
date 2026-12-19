@@ -1,0 +1,68 @@
+#!/bin/sh
+# Hardware inventory of the running machine: what was found, which
+# driver took it, what is missing. Reads only /proc, /sys and the log.
+
+section() { printf '\n== %s\n' "$*"; }
+rd() { cat "$1" 2>/dev/null; }
+# The name a symlink ends in, or "-"
+target() { [ -L "$1" ] && basename "$(readlink "$1")" || echo -; }
+
+section "System"
+uname -a
+echo "cmdline: $(rd /proc/cmdline)"
+echo "CPUs: $(nproc) of $(rd /sys/devices/system/cpu/possible)"
+grep -E '^(MemTotal|MemFree)' /proc/meminfo
+dmesg | grep -E '^(\[[^]]*\] )?(ACPI|IOAPIC|SMP|TIMER|CLOCK|NUMA|FB|fbcon|MEM):?'
+
+section "PCI functions (address class vendor:device irq driver)"
+for d in /sys/bus/pci/devices/*; do
+    [ -e "$d/vendor" ] || continue
+    drv=$(target "$d/driver")
+    note=
+    # No driver, though some module claims the device: worth a look
+    if [ "$drv" = - ] && modprobe -D "$(rd "$d/modalias")" >/dev/null 2>&1; then
+        note="  <- a module matches, not bound"
+    fi
+    v=$(rd "$d/vendor") p=$(rd "$d/device")
+    echo "$(basename "$d") $(rd "$d/class") ${v#0x}:${p#0x} irq $(rd "$d/irq") $drv$note"
+done
+
+if [ -r /proc/interrupts ]; then
+    section "Interrupts"
+    cat /proc/interrupts
+fi
+
+section "Disks (sectors of 512 bytes)"
+for b in /sys/block/*; do
+    case ${b##*/} in loop* | ram* | '*') continue ;; esac
+    n=${b##*/}
+    ro=rw
+    [ "$(blockdev --getro "/dev/$n" 2>/dev/null)" = 0 ] || ro=READ-ONLY
+    echo "$n $(rd "$b/size") $ro $(rd "$b/device/vendor") $(rd "$b/device/model")"
+done
+rd /proc/partitions
+
+section "USB devices"
+for d in /sys/bus/usb/devices/*; do
+    [ -e "$d/idVendor" ] || continue
+    echo "$(basename "$d") $(rd "$d/idVendor"):$(rd "$d/idProduct") class $(rd "$d/bDeviceClass") speed $(rd "$d/speed")"
+done
+
+section "Network"
+for n in /sys/class/net/*; do
+    echo "$(basename "$n") $(rd "$n/address") $(rd "$n/operstate") driver $(target "$n/device/driver")"
+done
+ip -4 addr show 2>/dev/null | grep inet
+
+section "Input"
+for i in /sys/class/input/input*; do
+    [ -e "$i/name" ] && echo "$(basename "$i") $(rd "$i/name")"
+done
+
+section "Modules"
+cut -d' ' -f1-4 /proc/modules
+section "Firmware files in the image"
+find /lib/firmware -type f 2>/dev/null | grep . || echo "none (make iso MACHINE=dell FIRMWARE_DIR=/lib/firmware adds r8169's)"
+
+section "Warnings and errors in the log"
+dmesg | grep -iE 'fail|error|warn|timeout|nobody cared|unsupported|missing' | tail -n 40

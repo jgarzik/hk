@@ -4,7 +4,7 @@
 pub const SGI_RESCHEDULE: u32 = 0;
 pub const SGI_CALL_FUNCTION: u32 = 1;
 
-/// MPIDR of logical CPU `cpu`
+/// Hardware id of logical CPU `cpu`
 fn mpidr(cpu: u32) -> u64 {
     super::percpu::get_percpu(cpu).mpidr()
 }

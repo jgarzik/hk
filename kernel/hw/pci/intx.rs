@@ -13,6 +13,8 @@ pub struct IntxMapEntry {
     pub pin: u32,
     /// Parent interrupt (GIC INTID)
     pub intid: u32,
+    /// Trigger type from its specifier (Linux IRQ_TYPE_*)
+    pub trigger: u8,
 }
 
 /// Child unit-address phys.hi cell for a PCI function
@@ -29,13 +31,13 @@ pub fn match_interrupt_map(
     device: u8,
     function: u8,
     pin: u8,
-) -> Option<u32> {
+) -> Option<IntxMapEntry> {
     let key_hi = phys_hi(bus, device, function) & mask_hi;
     let key_pin = u32::from(pin) & mask_pin;
     entries
         .iter()
         .find(|e| e.phys_hi == key_hi && e.pin == key_pin)
-        .map(|e| e.intid)
+        .copied()
 }
 
 /// QEMU virt fixed INTx routing (hw/arm/virt.c create_pcie_irq_map): slot
@@ -66,16 +68,17 @@ mod tests {
                     phys_hi: phys_hi(0, slot, 0) & 0x1800,
                     pin: pin as u32,
                     intid: qemu_virt_swizzle(slot, pin),
+                    trigger: 4,
                 });
             }
         }
         // Slot 5 aliases slot 1 under the mask; function bits are masked
         assert_eq!(
-            match_interrupt_map(&entries, 0x1800, 7, 0, 5, 3, 1),
-            Some(36)
+            match_interrupt_map(&entries, 0x1800, 7, 0, 5, 3, 1).map(|e| (e.intid, e.trigger)),
+            Some((36, 4))
         );
         assert_eq!(
-            match_interrupt_map(&entries, 0x1800, 7, 0, 2, 0, 2),
+            match_interrupt_map(&entries, 0x1800, 7, 0, 2, 0, 2).map(|e| e.intid),
             Some(32 + 3 + 3)
         );
         assert_eq!(match_interrupt_map(&entries, 0x1800, 7, 0, 2, 0, 5), None);

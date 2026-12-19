@@ -9,7 +9,8 @@
 //! zone lock an `IrqSpinlock` leaf).
 
 use crate::arch::FrameAlloc;
-use crate::mm::page_alloc::{Gfp, Wmark, Zone};
+use crate::mm::page_alloc::{Gfp, Pcp, Wmark, Zone};
+use crate::mm::pgdat::{Pgdat, ZoneType};
 
 /// Page/frame size (4KB)
 pub const FRAME_SIZE: usize = 4096;
@@ -17,9 +18,9 @@ pub const FRAME_SIZE: usize = 4096;
 /// Order of a 2MB huge page (512 frames)
 const HUGE_ORDER: u32 = 9;
 
-/// The frame allocator: one zone over all RAM
+/// The frame allocator: the node that holds all RAM
 pub struct FrameAllocator {
-    zone: Zone,
+    node: Pgdat,
 }
 
 fn pfn(frame: u64) -> u64 {
@@ -31,39 +32,46 @@ fn phys(pfn: u64) -> u64 {
 }
 
 crate::percpu! {
-    /// The kernel zone's per-CPU page lists (Linux zone->per_cpu_pageset):
+    /// ZONE_DMA32's per-CPU page lists (Linux zone->per_cpu_pageset):
     /// `FRAME_ALLOCATOR`'s
-    pub static ZONE_PCP: crate::mm::page_alloc::Pcp = crate::mm::page_alloc::Pcp::new();
+    pub static DMA32_PCP: Pcp = Pcp::new();
+}
+
+crate::percpu! {
+    /// ZONE_NORMAL's per-CPU page lists: `FRAME_ALLOCATOR`'s
+    pub static NORMAL_PCP: Pcp = Pcp::new();
 }
 
 impl FrameAllocator {
-    /// An allocator whose zone keeps its per-CPU page lists in `pcp`,
-    /// its own (Linux: each zone's per_cpu_pageset)
-    pub const fn new(pcp: &'static crate::cpu::PerCpu<crate::mm::page_alloc::Pcp>) -> Self {
+    /// An allocator whose zones keep their per-CPU page lists in `dma32`
+    /// and `normal`, its own (Linux: each zone's per_cpu_pageset)
+    pub const fn new(
+        dma32: &'static crate::cpu::PerCpu<Pcp>,
+        normal: &'static crate::cpu::PerCpu<Pcp>,
+    ) -> Self {
         Self {
-            zone: Zone::new(pcp),
+            node: Pgdat::new(dma32, normal),
         }
     }
 
     /// An allocator with per-CPU lists of its own (host tests)
     #[cfg(test)]
-    fn new_test() -> Self {
-        Self {
-            zone: Zone::new(crate::mm::page_alloc::tests::test_pcp()),
-        }
+    pub(crate) fn new_test() -> Self {
+        use crate::mm::page_alloc::tests::test_pcp;
+        Self::new(test_pcp(), test_pcp())
     }
 
     /// Span the physical range [base, base + size) with struct pages at
     /// `map` + pfn * 64 (the vmemmap); every frame starts in use
     pub fn init_at(&self, map: usize, base: u64, size: u64) {
-        self.zone.init(map, pfn(base), pfn(base + size), false);
+        self.node.init(map, pfn(base), pfn(base + size), false);
     }
 
     /// Span [base, base + size) of the vmemmap (boot): only pfns of
     /// RAM sections have struct pages
     pub fn init(&self, base: u64, size: u64) {
         let map = crate::arch::paging::VMEMMAP_START as usize;
-        self.zone.init(map, pfn(base), pfn(base + size), true);
+        self.node.init(map, pfn(base), pfn(base + size), true);
     }
 
     /// Hand the free RAM [start, end) to the allocator (boot, from
@@ -81,50 +89,49 @@ impl FrameAllocator {
         if first >= past {
             return 0;
         }
-        self.zone.free_range(first, past)
+        self.node.free_range(first, past)
     }
 
     /// Boot is done handing out free memory: set the watermarks and
     /// size the per-CPU lists
     pub fn init_done(&self) {
-        self.zone.setup_wmarks(None);
-        self.zone.setup_pcp();
+        self.node.init_done();
     }
 
-    /// A frame of the zone that the allocator handed out (not reserved)
-    fn ours(&self, frame: u64) -> Option<u64> {
+    /// A frame that the allocator handed out (not reserved): its zone
+    /// and pfn
+    fn ours(&self, frame: u64) -> Option<(&Zone, u64)> {
         let p = pfn(frame);
-        let ok = frame.is_multiple_of(FRAME_SIZE as u64)
-            && self.zone.valid(p)
-            && !self.zone.page(p).is_reserved();
-        ok.then_some(p)
+        let z = self.node.zone(p);
+        let ok = frame.is_multiple_of(FRAME_SIZE as u64) && z.valid(p) && !z.page(p).is_reserved();
+        ok.then_some((z, p))
     }
 
-    /// Head pfn of an allocated 2MB huge page
-    fn huge(&self, frame: u64) -> Option<u64> {
+    /// Zone and head pfn of an allocated 2MB huge page
+    fn huge(&self, frame: u64) -> Option<(&Zone, u64)> {
         use core::sync::atomic::Ordering::Relaxed;
-        let p = self.ours(frame)?;
-        let pg = self.zone.page(p);
+        let (z, p) = self.ours(frame)?;
+        let pg = z.page(p);
         let head = pg.flags.load(Relaxed) & crate::mm::page::PG_HEAD != 0;
-        (head && u32::from(pg.order.load(Relaxed)) == HUGE_ORDER).then_some(p)
+        (head && u32::from(pg.order.load(Relaxed)) == HUGE_ORDER).then_some((z, p))
     }
 
     /// Allocate a frame with `gfp`
     #[track_caller]
     pub fn alloc_gfp(&self, gfp: Gfp) -> Option<u64> {
-        self.zone.alloc_pages(0, gfp).map(phys)
+        self.node.alloc_pages(0, gfp).map(phys)
     }
 
     /// Allocate 2^order contiguous frames (count 1 on the first)
     #[track_caller]
     pub fn alloc_pages(&self, order: u32, gfp: Gfp) -> Option<u64> {
-        self.zone.alloc_pages(order, gfp).map(phys)
+        self.node.alloc_pages(order, gfp).map(phys)
     }
 
     /// Free what `alloc_pages(order)` returned
     pub fn free_pages(&self, frame: u64, order: u32) {
-        if let Some(p) = self.ours(frame) {
-            self.zone.free_pages(p, order);
+        if let Some((z, p)) = self.ours(frame) {
+            z.free_pages(p, order);
         }
     }
 
@@ -136,15 +143,15 @@ impl FrameAllocator {
 
     /// Free a frame whatever its count (its owner is done with it)
     pub fn free(&self, frame: u64) {
-        if let Some(p) = self.ours(frame) {
-            self.zone.free_pages(p, 0);
+        if let Some((z, p)) = self.ours(frame) {
+            z.free_pages(p, 0);
         }
     }
 
     /// Free a frame its owner froze to count 0 (reclaim)
     pub fn free_frozen(&self, frame: u64) {
-        if let Some(p) = self.ours(frame) {
-            self.zone.free_frozen(p);
+        if let Some((z, p)) = self.ours(frame) {
+            z.free_frozen(p);
         }
     }
 
@@ -152,30 +159,30 @@ impl FrameAllocator {
     /// get_page_unless_zero); true for frames the allocator does not
     /// manage (nothing to count)
     pub fn incref(&self, frame: u64) -> bool {
-        self.ours(frame).is_none_or(|p| self.zone.get(p))
+        self.ours(frame).is_none_or(|(z, p)| z.get(p))
     }
 
     /// Drop a reference; true if that freed the frame
     pub fn decref(&self, frame: u64) -> bool {
-        self.ours(frame).is_some_and(|p| self.zone.put(p))
+        self.ours(frame).is_some_and(|(z, p)| z.put(p))
     }
 
     /// Take `n` references at once (a pin, `mm::gup`) unless the frame
     /// is free or its count near saturation; false for frames the
     /// allocator does not manage
     pub fn get_refs(&self, frame: u64, n: u32) -> bool {
-        self.ours(frame).is_some_and(|p| self.zone.get_n(p, n))
+        self.ours(frame).is_some_and(|(z, p)| z.get_n(p, n))
     }
 
     /// Drop `n` references at once; true if that freed the frame
     pub fn put_refs(&self, frame: u64, n: u32) -> bool {
-        self.ours(frame).is_some_and(|p| self.zone.put_n(p, n))
+        self.ours(frame).is_some_and(|(z, p)| z.put_n(p, n))
     }
 
     /// References to the frame (0 for frames the allocator does not
     /// manage, such as MMIO)
     pub fn refcount(&self, frame: u64) -> u32 {
-        self.ours(frame).map_or(0, |p| self.zone.count(p))
+        self.ours(frame).map_or(0, |(z, p)| z.count(p))
     }
 
     // =========================================================================
@@ -184,7 +191,7 @@ impl FrameAllocator {
 
     /// Allocate a 2MB-aligned compound huge page with `gfp`
     pub fn alloc_huge_gfp(&self, gfp: Gfp) -> Option<u64> {
-        self.zone
+        self.node
             .alloc_pages(HUGE_ORDER, gfp.with(Gfp::COMP))
             .map(phys)
     }
@@ -197,32 +204,32 @@ impl FrameAllocator {
 
     /// Free a 2MB huge page whatever its count
     pub fn free_huge(&self, frame: u64) {
-        if let Some(p) = self.huge(frame) {
-            self.zone.free_pages(p, HUGE_ORDER);
+        if let Some((z, p)) = self.huge(frame) {
+            z.free_pages(p, HUGE_ORDER);
         }
     }
 
     /// A huge page was split into 512 4KB mappings: every frame now
     /// carries the head's count, so each is released by its own PTE
     pub fn split_huge(&self, frame: u64) {
-        if let Some(p) = self.huge(frame) {
-            self.zone.split(p);
+        if let Some((z, p)) = self.huge(frame) {
+            z.split(p);
         }
     }
 
     /// Take a reference on a huge page unless it is free
     pub fn incref_huge(&self, frame: u64) -> bool {
-        self.huge(frame).is_some_and(|p| self.zone.get(p))
+        self.huge(frame).is_some_and(|(z, p)| z.get(p))
     }
 
     /// Drop a reference on a huge page; true if that freed it
     pub fn decref_huge(&self, frame: u64) -> bool {
-        self.huge(frame).is_some_and(|p| self.zone.put(p))
+        self.huge(frame).is_some_and(|(z, p)| z.put(p))
     }
 
     /// References to a huge page (0 if `frame` heads none)
     pub fn refcount_huge(&self, frame: u64) -> u32 {
-        self.huge(frame).map_or(0, |p| self.zone.count(p))
+        self.huge(frame).map_or(0, |(z, p)| z.count(p))
     }
 
     /// `frame` heads an allocated 2MB huge page
@@ -248,56 +255,62 @@ impl FrameAllocator {
             return None;
         }
         let order = n.next_power_of_two().trailing_zeros();
-        let p = self.zone.alloc_pages(order, gfp)?;
-        self.zone.split_block(p, order);
+        let p = self.node.alloc_pages(order, gfp)?;
+        let z = self.node.zone(p);
+        z.split_block(p, order);
         for i in n as u64..1 << order {
-            self.zone.free_pages(p + i, 0);
+            z.free_pages(p + i, 0);
         }
         Some(phys(p))
     }
 
     /// Free frames now (per-CPU lists included)
     pub fn free_frames(&self) -> usize {
-        self.zone.free_pages_all()
+        self.node.free_pages_all()
+    }
+
+    /// Free pages that allocations up to `highest` may use
+    pub fn free_frames_to(&self, highest: ZoneType) -> usize {
+        self.node.free_pages_to(highest)
     }
 
     /// Free pages above the high watermark (Linux nr_free_buffer_pages,
     /// which sizes the network memory limits)
     pub fn buffer_pages(&self) -> usize {
-        self.free_frames()
-            .saturating_sub(self.zone.wmark(Wmark::High))
+        self.node.buffer_pages()
     }
 
-    /// Free memory is down to the low watermark, where user data
+    /// Free pages user data never gets (Linux totalreserve_pages)
+    pub fn total_reserve(&self) -> usize {
+        self.node.total_reserve()
+    }
+
+    /// Free memory is down to the low watermarks, where user data
     /// (anonymous pages, unevictable page cache) stops
     pub fn low(&self) -> bool {
-        self.zone.below(Wmark::Low)
+        !self.watermark_ok(Wmark::Low, ZoneType::Normal)
     }
 
-    /// A watermark, in frames
-    pub fn wmark(&self, w: Wmark) -> usize {
-        self.zone.wmark(w)
-    }
-
-    /// Free memory is at or below `wmark`
-    pub fn below_watermark(&self, wmark: Wmark) -> bool {
-        self.zone.below(wmark)
+    /// A zone that allocations up to `highest` may use is above its
+    /// watermark `w` (`Pgdat::watermark_ok`)
+    pub fn watermark_ok(&self, w: Wmark, highest: ZoneType) -> bool {
+        self.node.watermark_ok(w, highest)
     }
 
     /// vm.min_free_kbytes
     pub fn min_free_kbytes(&self) -> usize {
-        self.zone.min_free_kb()
+        self.node.min_free_kb()
     }
 
     /// Set vm.min_free_kbytes and the watermarks from it
     pub fn set_min_free_kbytes(&self, kb: usize) {
-        self.zone.setup_wmarks(Some(kb));
+        self.node.set_min_free_kb(Some(kb));
     }
 
     /// Total (managed) and free memory
     pub fn stats(&self) -> MemoryStats {
         MemoryStats {
-            total_bytes: (self.zone.managed() * FRAME_SIZE) as u64,
+            total_bytes: (self.node.managed() * FRAME_SIZE) as u64,
             free_bytes: (self.free_frames() * FRAME_SIZE) as u64,
         }
     }
@@ -401,7 +414,7 @@ mod tests {
         a.init_at(base, BASE, (n * FRAME_SIZE) as u64);
         a.free_range(pa(1), pa(n));
         a.init_done();
-        a.zone.clear_wmarks();
+        a.node.clear_wmarks();
         (a, map)
     }
 

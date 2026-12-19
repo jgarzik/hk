@@ -37,6 +37,14 @@ infallible, so each one is investigated, not written off.
   never OutTimestampReps. hk's icmp_reply matches it (the
   `IpParams::icmp_type` override); `net/icmp_ts` tests the Linux count.
 
+- **busybox 1.36 udhcpc refuses some good DHCP offers**
+  (`user/boot_tester/exec/busybox.rs`): a UDP checksum that computes to
+  0 is sent as 0xffff (RFC 768), and udhcpc's packet socket path takes
+  that for a bad one. Its transaction ID is random and kept over the
+  retries, so for about one ID in 65536 it takes none of slirp's
+  offers, and for as many none of its ACKs. BUSYBOX_UDHCPC runs it again
+  after such a reply; drop that when the image's busybox has a fix.
+
 ## unsafe not yet wrapped or documented (doc/UNSAFE.md)
 
 Files marked `#![expect(clippy::undocumented_unsafe_blocks)]
@@ -204,6 +212,193 @@ A device MTU change leaves path MTU exceptions (`route::NhExceptions`)
 as they are (Linux NETDEV_CHANGEMTU fib_sync_mtu lowers them with it and
 raises those equal to the old MTU).
 
+## netns_cleanup selftest fails on many CPUs
+
+**Location**: `selftest.rs` (`netns_cleanup`)
+
+Failed once with QEMU_SMP=18 on a loaded host: the dead namespace's
+loopback still had a reference when the wait ended. Either the wait is
+too short for that many CPUs' grace periods, or the reference leaks.
+
+## Networking differences from Linux, found by reading
+
+Compared side by side with Linux; none is reproduced yet. Each needs its
+test first. Worst first within a group.
+
+Devices and interrupts:
+- **NAPI can be scheduled before the first open** (`net/core/dev.rs`
+  `Napi::new`; virtio_net, e1000): a frame between probe and the first
+  up links the NAPI, `napi_enable` clears SCHED, and a second schedule
+  links it again: a list panic, or two CPUs polling it. Linux
+  netif_napi_add_weight creates it with SCHED set. The backlog NAPI is
+  never enabled, and napi_disable on a never-enabled one must not hang.
+- `ip link set DEV promisc on` stores the flag and never tells the
+  driver (`rtnl.rs dev_change_flags`; Linux __dev_set_promiscuity);
+  IFLA_PROMISCUITY shows the flag, not the count.
+- veth does not drop frames longer than the peer's MTU, nor clear
+  skb->mark between namespaces (`vdev.rs`; Linux __dev_forward_skb).
+- e1000_stop leaves the receiver and transmitter on: frames that came
+  while down are delivered after the next up (Linux e1000_down).
+- NETDEV_UP/DOWN effects are announced before the link's own
+  RTM_NEWLINK, and a carrier change of a down device is announced (Linux
+  __dev_notify_flags, linkwatch_do_dev).
+- ITS command errors are ignored: `alloc_msi` returns a vector that may
+  never fire (`arch/aarch64/gic_its.rs`).
+- Unproven: r8169 and e1000e clear the pending causes after enabling the
+  NAPI, which can lose a link change on a shared INTx line; operstate is
+  computed and stored without a lock against carrier changes.
+- virtio_net uses INTx only (Linux vp_find_vqs tries MSI-X first), and
+  MSIs of removed devices print "Unhandled LPI" in every arm64 boot.
+
+IPv4, ARP and routing:
+- **Deleting a device that is one hop of a multipath route hangs**
+  (`inet/fib.rs fib_sync_down_dev`): only that hop dies and keeps its
+  device reference, so `netdev_run_todo` waits forever. Linux drops the
+  whole route on NETDEV_UNREGISTER. Also after the device moved to
+  another namespace.
+- **A host does not receive its own broadcasts** (`ipv4.rs ip_output`):
+  no looped copy (Linux ip_mc_output); `classify` would drop it as a
+  martian, so it must keep the output route.
+- Routes are not ordered by TOS: a TOS-0 route hides one with a TOS for
+  the same prefix (Linux fib_find_alias).
+- Echo and timestamp replies carry DF (Linux: IP_PMTUDISC_DONT).
+- A gateway is not looked up in the route's own table first (Linux
+  fib_check_nh_v4_gw).
+- ARP from a multicast sender MAC is dropped (Linux arp_process takes
+  it: Microsoft NLB), as are gratuitous replies within locktime and
+  ar_hrd 6 (arp_is_garp).
+- Reassembly keeps the first fragment's ECN only (ip_frag_ecn_table).
+- IP_RECVERR's ee_info is shifted wrongly for parameter problem and raw
+  for other types; "reassembly time exceeded" reaches sockets (Linux
+  icmp_unreach stops it).
+- Path MTUs below min_pmtu keep DF, so nothing gets through (Linux
+  locks the metric and drops DF).
+- base_reachable_time 0 makes the neighbour GC work requeue itself
+  without a delay (Linux: at least a second).
+- 0.0.0.0 to 0.0.0.0 is a martian (Linux: brd_input); a STALE neighbour
+  collected in the middle of a send drops the packet.
+- Losing the carrier does not flush ARP entries (Linux
+  arp_netdev_event); a dead default gateway is not left for another of
+  the same metric (fib_select_default).
+
+Sockets and poll:
+- **accept() at the fd limit destroys the connection** (`syscall.rs
+  sys_accept4`): the fd is taken after the accept, so EMFILE drops the
+  child, and an empty queue blocks instead of EMFILE.
+- **SO_LINGER with a negative time aborts the connection**, losing
+  unsent data (Linux: waits without limit); l_onoff 0 overwrites the
+  stored time.
+- select() takes POLLHUP for writable and POLLERR for exceptional
+  (Linux POLLOUT_SET, POLLEX_SET).
+- poll() starts its timeout over after a signal without a handler
+  (SIGSTOP, SIGCONT; Linux do_restart_poll), leaves revents stale on
+  EINTR and writes back `events`.
+- recvmmsg: MSG_WAITFORONE is EINVAL on AF_PACKET; an error after the
+  first message is lost (Linux: sk_err), the time left is not written
+  back, and MSG_OOB does not stop it.
+- connect(AF_UNSPEC): a raw socket keeps the connect's source address
+  and device and goes on receiving; a ping socket keeps its device
+  (Linux __udp_disconnect).
+- getpeername succeeds after a connect to port 0 (raw, ping, udp).
+- Raw sends report ENOBUFS without IP_RECVERR and ignore MSG_MORE.
+- SO_TIMESTAMP and SO_TIMESTAMPNS are independent (Linux: one state).
+- AF_PACKET: PACKET_STATISTICS can miss a frame already received;
+  memberships stop at 256; 802.1AD frames get the VLAN's 4 extra bytes;
+  sends are not charged to SO_SNDBUF; a ring send's timeout starts over
+  at each wait. recvmsg writes msg_namelen 0 when msg_name is NULL.
+- Unproven: UDP takes SO_MARK and SO_PRIORITY control messages and
+  ignores them.
+
+TCP (`net/tcp/`):
+- **The socket error is published after the shutdown bits and their
+  wakeup** (`mod.rs TcpSock::emit`): a poller on another CPU sees a
+  refused connect as POLLHUP without POLLERR and reads SO_ERROR 0. Linux
+  tcp_done_with_error stores sk_err first. It can give
+  TCP_ETH0_REFUSED's "refused got 0"; that test drops the poll events,
+  so print them.
+- **A short skb that is not the queue's tail waits for the whole
+  flight** (`output.rs next_seg`): after the MSS drops with data queued,
+  throughput falls to about one segment per round trip (Linux
+  tcp_write_xmit: TCP_NAGLE_PUSH for all but the tail).
+- A zero window sent for memory pressure is not recorded (`cb.rs
+  select_window`), so draining the socket sends no window update and the
+  peer waits for its probe.
+- recv after the peer's FIN reports a later error (Linux SOCK_DONE: 0).
+- connect: an interrupted or timed-out one is forgotten (the next call
+  gives EISCONN, or starts over after a refusal); a failed one does not
+  disconnect the socket (old source address, shutdown bits); a TIME_WAIT
+  tuple is never reused (Linux tcp_twsk_unique).
+- A FIN beyond a hole is missed when the fast path fills the hole: EOF
+  waits for the peer to send it again.
+- Sequence checks: ACKs and resets ignore a shrunk peer window (Linux
+  tcp_acceptable_seq); `acceptable` starts at rcv_nxt and not rcv_wup; a
+  RST at rcv_nxt - 1 after the FIN, or at the right SACK edge, is not
+  taken.
+- Timers: SYN_SENT with a bad ACK waits a full RTO; the delayed ACK is
+  not capped at tcp_delack_max and ignores SO_RCVLOWAT; ICMP
+  unreachable does not undo the RTO backoff; no
+  tcp_syn_linear_timeouts.
+- Tuning older than current Linux: receive buffer growth, the collapse
+  credit, HyStart's ACK delay allowance; a lingering close counts as an
+  orphan; a retransmit that finds no memory backs off.
+- Unproven: the fast path takes data past the window and ACKs older
+  than snd_una.
+
+Netlink (`net/netlink/`):
+- **A netlink socket can stay congested for ever and hear nothing**
+  (`mod.rs NlSock::recv`): `congested` set by an overrun after the
+  reader emptied the queue is never cleared, so every later message is
+  refused without an error. Linux netlink_recvmsg runs netlink_rcv_wake
+  on every exit. Setting NETLINK_NO_ENOBUFS must clear it too.
+- **Link messages can arrive out of order, so a listener keeps a stale
+  carrier state** (networkd then starts no DHCP): RTM_GETLINK and the
+  carrier's `notify_link` fill and queue without RTNL (Linux
+  linkwatch_event and, since 6bdcf4b4e99d, rtnl_getlink hold it).
+- Dump parts are 8 KiB whatever the reader's buffer: one of 4 KiB gets
+  MSG_TRUNC and loses entries (Linux netlink_dump starts below a page
+  and grows to the largest recvmsg seen). `DiagDump` leaves no room for
+  NLMSG_DONE, so its last part can pass 8 KiB.
+- Dumps resume by position: one deleted entry makes another vanish or
+  repeat, and NLM_F_DUMP_INTR is never set (Linux resumes by ifindex,
+  address index, trie key, bucket).
+- NETLINK_ADD_MEMBERSHIP binds the socket, so a later bind is EINVAL.
+- A connected netlink socket takes unicasts from any port (Linux:
+  ECONNREFUSED).
+- sock_diag: inet dumps ignore sport and dport, want both NLM_F_DUMP
+  bits, and netlink sockets always show 0 drops.
+- Strict dumps: the route filter ignores protocol, type and RTA_OIF, a
+  missing table is empty and not ENOENT, and IFLA_TARGET_NETNSID is
+  ignored for links.
+- RTM_NEWLINK that fails to configure leaves the new dummy or veth
+  registered; a new link is announced before and after its flags.
+- Low: a dump part is lost silently when its `Arc` cannot be allocated;
+  a generic netlink group no family owns can be joined; SCM_RIGHTS,
+  empty sends and MSG_OOB are accepted; NETLINK_LISTEN_ALL_NSID needs no
+  CAP_NET_BROADCAST; dump parts pass the socket filter by; a multicast
+  that also names a port reaches a subscribed target twice. Unproven:
+  control messages with NLM_F_ACK get no ACK.
+
+ethtool, proc and sysctl:
+- veth does not answer link settings (Linux: 10000, full, TP); dummy
+  answers GLINK, GMSGLVL and GSTATS (Linux: EOPNOTSUPP); the link of a
+  device that is down shows its carrier; a dump request naming a device
+  is EINVAL; STRSET without a device is an empty reply; FEATURES_GET's HW
+  bitset has no mask.
+- `net.unix.max_dgram_qlen` takes negative values, which lift the limit;
+  `/proc/net/route` prints the metric signed; tcp_rmem goes down to 1.
+- icmp_msgs_per_sec and _burst, tcp_rmem[2] and tcp_wmem[2] have other
+  defaults than current Linux; compare with the reference kernels.
+
+AF_UNIX (`net/unix/`):
+- **The collector can purge a live socket's queue on weakly ordered
+  CPUs** (`gc.rs peek_fpl` returns early when no collection is seen to
+  run; Linux dropped that test in 0edbc945eb9e).
+- Explicit SCM_CREDENTIALS go with the first skb of a long stream write
+  only (Linux unix_scm_to_skb: every skb).
+- bind ignores the socket inode's mode (fchmod before bind);
+  SO_SNDTIMEO is one budget for a whole stream write (Linux: for each
+  buffer).
+
 ## Memory management gaps
 
 **Location**: `mm/`, `arch/*/paging.rs`, `ipc/shm.rs`, `fs/inode.rs`
@@ -248,7 +443,7 @@ Missing:
 
 ## NUMA gaps
 
-**Location**: `mm/numa.rs`, `mm/mempolicy.rs`, `mm/page_alloc.rs`
+**Location**: `mm/numa.rs`, `mm/mempolicy.rs`, `mm/pgdat.rs`
 
 Topology is discovered (ACPI SRAT/SLIT, DT `numa-node-id`) and
 getcpu reports it; nothing else uses it. Missing (Linux
@@ -257,8 +452,8 @@ getcpu reports it; nothing else uses it. Missing (Linux
 - No shared policy: mbind on a shmem or SysV shm mapping sets only
   that VMA's `mempolicy` (Linux shmem_set_policy keeps it on the
   inode, seen by every mapping of it).
-- One buddy zone for all RAM: no per-node zones (pg_data_t) or
-  node-aware allocation, so no policy (BIND, PREFERRED, INTERLEAVE,
+- One node (`mm/pgdat.rs`) holds all RAM: no per-node zones
+  (pg_data_t) or node-aware allocation, so no policy (BIND, PREFERRED, INTERLEAVE,
   local) affects where pages come from.
 - No page migration: migrate_pages, move_pages and mbind's
   MPOL_MF_MOVE move nothing (mbind counts a page off the policy's
@@ -278,31 +473,34 @@ getcpu reports it; nothing else uses it. Missing (Linux
   node,nodeid=0,memdev=m0,cpus=0-1 -numa node,nodeid=1,memdev=m1,cpus=2-3"
   make check`).
 
-## arm64 SPIs are all level-triggered
+## arm64 no-map memory is mapped until the final page tables are live
 
-**Location**: `arch/aarch64/gic.rs` (`enable_spi`), `arch/aarch64/irq.rs`
+**Location**: `arch/aarch64/boot.S` (`create_boot_tables`),
+`arch/aarch64/kmap.rs` (`init`)
 
-Every SPI is configured level-sensitive; the trigger type in the
-device tree `interrupts` cell is ignored (Linux gic_irq_domain_translate
-and gic_set_type). Fine on QEMU virt, whose devices are all level.
+The boot tables map RAM in 1GB blocks, /reserved-memory `no-map` ranges
+included, and so does the identity map each CPU starts on: until
+`kmap::init` (a CPU's `drop_idmap`) it may speculatively read a secure
+carve-out. Linux maps only the kernel image, the DTB and its identity
+text before paging_init.
 
-## arm64 SMP assumes one-cell, Aff0-only CPU ids
+## arm64 SError, FIQ and SP_EL0 exceptions hang silently
 
-**Location**: `arch/aarch64/dtb.rs` (`parse_dtb`), `arch/aarch64/smp.rs`
-(`init`), `arch/aarch64/mod.rs` (`fallback_acpi_info`)
+**Location**: `arch/aarch64/vectors.S` (`unhandled_exception`)
 
-Fine on QEMU virt (one `reg` cell, Aff0 only); wrong on multi-cluster
-hardware (Linux arm64 smp_init_cpus / of_get_cpu_hwid):
+The CPU stops in a WFI loop with nothing printed; Linux panics with the
+registers and ESR (do_serror, __panic_unhandled). An SError is how real
+hardware reports a bad access to a device or a secure region.
 
-- The DT CPU list reads `reg` as one u32: with `#address-cells = 2`
-  every CPU gets the Aff3 cell (0). `CpuInfo.hw_cpu_id` is a u32, so
-  Aff3 is lost anyway, and it is passed as is to PSCI CPU_ON.
-- The boot CPU is taken to be `reg == 0` in the DT list, and smp::init
-  skips the CPU whose id equals MPIDR Aff0 (`mpidr & 0xff`): with
-  clusters (0x100, ...) it can skip the wrong CPU or try to start
-  itself. Linux matches the full MPIDR_HWID_BITMASK affinity.
-- Without a usable DT, a hardcoded table of 4 CPUs (ids 0-3) is used
-  instead of booting just the boot CPU.
+## arm64 PSCI is called by HVC only
+
+**Location**: `arch/aarch64/power.rs`
+
+The `method` property of the device tree's PSCI node is ignored (Linux
+psci_dt_init, get_set_conduit_method). On a machine whose firmware
+answers at EL3 (`method = "smc"`) the HVC is undefined, or goes to
+whatever runs at EL2: the first one, in `smp::init`, can end the boot
+with a kernel panic.
 
 ## CPU-time timer gaps
 
@@ -316,14 +514,23 @@ process's registry (Linux posix_cpu_nsleep's timer is not hashed: the
 next timer_create id does not move). rseq is ENOSYS (glibc runs
 without it).
 
+## getrusage gaps
+
+**Location**: `kernel/task/misc.rs` (`sys_getrusage`, `put_rusage_times`)
+
+`getrusage`, `wait4` and `waitid` report CPU times only: `ru_maxrss`,
+`ru_minflt`, `ru_majflt`, `ru_inblock`, `ru_oublock`, `ru_nvcsw` and
+`ru_nivcsw` are 0. The tasks count faults already; what is missing is the
+sum over a process's ended threads and its reaped children (Linux
+signal->min_flt, signal->cmin_flt, ..).
+
 ## AF_PACKET gaps
 
 **Location**: `net/packet/`
 
-Memberships only count promiscuity/allmulti users (the
-drivers have no promiscuous or multicast filtering; set_promisc is a
-no-op on e1000 and virtio-net, which has no control queue: QEMU then
-delivers all frames).
+set_promisc is a no-op on e1000 and virtio-net (which has no control
+queue: QEMU then delivers all frames), and no driver filters multicast:
+allmulti users are only counted.
 Checksum state (TP_STATUS_CSUMNOTREADY, PACKET_VNET_HDR's NEEDS_CSUM):
 UDP and TCP segments over lo are CHECKSUM_PARTIAL
 (`SkBuff::csum_partial`), but a corked UDP datagram is too (Linux
@@ -633,11 +840,13 @@ return trampoline stands in for the vDSO's sigtramp, shown as
 
 ## ptrace request gaps
 
-**Location**: `task/ptrace.rs`
+**Location**: `task/ptrace.rs`, `task/ptrace_regs.rs`
 
-PTRACE_PEEKUSER/POKEUSER, PTRACE_GETFPREGS/SETFPREGS and
-PTRACE_GETREGSET/SETREGSET are EINVAL (Linux arch_ptrace: gdb reads
-debug registers and FP state through them).
+PTRACE_PEEKUSER/POKEUSER, PTRACE_GETFPREGS/SETFPREGS and, but for
+NT_PRSTATUS, PTRACE_GETREGSET/SETREGSET are EINVAL (Linux arch_ptrace,
+user_regset: gdb reads debug registers and FP state through them, arm64
+tracers change the syscall with NT_ARM_SYSTEM_CALL).
+PTRACE_SET_SYSCALL_INFO is unknown (EIO).
 
 PTRACE_TRACER_SIPID (`user/boot_tester/signal/ptrace_stop.rs`
 `test_tracer_sipid`) hung once in 20 `make check-stress OVERFLOW=1` x86
@@ -741,8 +950,19 @@ stress-test CPUs 2 and 5, or keep gate QEMUs off them (taskset).
 
 One "KERNEL PANIC" from the arm64 `exceptions.rs` kernel instruction
 abort handler, rare across many `make check-arm` runs (QEMU neoverse-n1
-with PAN, -smp 4);
-ELR/FAR were not captured. Next occurrence: capture the Message line.
+with PAN, -smp 4); its registers are not known. The panic message has
+ESR, ELR, FAR, SPSR, LR, SP and the task, and the registers and the page
+table entries of FAR come before it: keep the whole serial log of the
+next one. What each would mean: ELR = FAR a user address with EL1 in
+SPSR, an ERET with a damaged frame or a jump through a bad pointer (LR
+names the caller); a kernel text or module address whose entries are
+valid and executable, a stale TLB entry; one whose entries are not, a
+freed or not yet executable module.
+
+No cause was found by reading the path against Linux: exception entry
+and return (IRQs masked while ELR/SPSR_EL1 are restored), the IRQ stack
+switch, the PSTATE user code can set, the task switch and a dead task's
+stack, the stack area's lazy flush, ASID rollover.
 
 ## tmpfs gaps
 
@@ -893,9 +1113,15 @@ QEMU's xHCI hides all of them.
   (`configure_endpoints`): isochronous and non-default control
   endpoints are skipped.
 - Only 4 KiB controller pages and up to 512 scratchpad buffers.
-- INTx only (Linux tries MSI-X, then MSI): see "x86 has no IOAPIC or
-  MSI"; a controller without an INTx line is not started, as Linux
-  without any interrupt.
+- One interrupter, so one interrupt vector (Linux: up to one per CPU).
+
+## AHCI has one interrupt for all ports
+
+**Location**: `modules/ata/ahci/lib.rs` (`wire_irq`)
+
+Linux ahci_init_irq asks for one MSI or MSI-X vector per port first and
+falls back to one for the controller (also when it reports MRSM); hk
+takes only the latter.
 
 ## USB core gaps
 
@@ -924,46 +1150,44 @@ QEMU's xHCI hides all of them.
   `ttyUSB0`, but has no usb-serial bus, no baud rate or modem control
   requests, and the bulk IN endpoint is never read.
 
-## No DMA for 32-bit devices with RAM above 4GB
+## /proc/<pid>/smaps gaps
 
-**Location**: `kernel/hw/dma.rs`, `kernel/mm/frame_alloc.rs`,
-`modules/net/e1000/lib.rs`, `modules/usb/host/xhci_hcd/xhci.rs`
+**Location**: `kernel/fs/proc/task_mmu.rs`
 
-`DirectDmaOps` only checks the mask: a buffer or coherent frame above
-the device's mask fails (`None`) instead of being bounced (Linux
-swiotlb) or allocated low (Linux ZONE_DMA32 / GFP_DMA32). PCI devices
-default to a 32-bit mask, so with RAM above 4GB:
-- e1000 never widens its mask (Linux does only for PCI-X; QEMU's e1000
-  is PCI): its ring and buffer allocations fail once frames above 4GB
-  are handed out (`NIC=e1000` with `QEMU_MEM` > ~3.5G).
-- An xHCI without HCCPARAMS1.AC64 gets the 32-bit mask, but its DCBAA,
-  scratchpads, command and event rings come straight from the frame
-  allocator with no mask check.
+- A tmpfs page swapped out and no longer in the page table is not in
+  `Swap` (Linux smaps_pte_hole_lookup, shmem_swap_usage).
+- `LazyFree` is 0: MADV_FREE frees at once.
+- `smaps_rollup` of a task without an address space reads as empty, not
+  ESRCH. There is no `numa_maps` or `pagemap`.
+- `/proc/vmstat` has the counters hk keeps, not all of Linux's: no
+  nr_writeback, nr_mapped, nr_anon_pages, pgalloc, pgfree, pgscan,
+  pgsteal, workingset or compaction lines.
 
-## x86 has no IOAPIC or MSI
+## /proc/interrupts and /proc/cpuinfo
 
-**Location**: `arch/x86_64/irq.rs`, `hw/pci/mod.rs`
+**Location**: `kernel/irq.rs` (`proc_interrupts`),
+`kernel/arch/x86_64/cpuinfo.rs`, `kernel/arch/aarch64/cpuinfo.rs`
 
-Device interrupts reach the CPUs only through the 8259 PIC, on the
-line firmware wrote into each function's Interrupt Line register (PIC
-mode, legacy BIOS boot), delivered to the boot CPU only. Real hardware
-in APIC mode (UEFI boot; Linux on the Dell uses IOAPIC 16-23 and MSI)
-needs IOAPIC with ACPI `_PRT` routing, or MSI/MSI-X, which xHCI, AHCI
-and r8169 all support: MSI-X exists (`hw/pci/msix.rs`, x86 vectors in
-`arch/x86_64/irq.rs`) but only virtio-blk uses it, and plain MSI (the
-MSI capability, which RTL8168g and some AHCI parts offer alone) is
-missing. The MADT parser skips IOAPIC entries (Linux
-acpi_parse_ioapic registers them).
+- `/proc/interrupts` has the device lines only: no architecture rows
+  (x86 NMI, LOC, RES, CAL, TLB, ERR; arm64 IPI0.., Err), and a PCI
+  interrupt is named by its function's address, not by the driver.
+  `/proc/stat`'s `intr` line stays 0.
+- `/proc/cpuinfo` describes the reading CPU for all of them (wrong on a
+  machine with unlike cores). x86 has no `microcode`, `bugs` and `vmx
+  flags` lines, none of Linux's own flags (constant_tsc, rep_good, ..),
+  and `cpu MHz` is the TSC's frequency.
 
-## UEFI boot finds no ACPI tables
+## x86 interrupt and PCI window gaps
 
-**Location**: `arch/x86_64/acpi.rs` (`find_rsdp`), `arch/x86_64/multiboot2.rs`
+**Location**: `arch/x86_64/ioapic.rs`, `arch/x86_64/mod.rs` (`pci_mmio`)
 
-The RSDP is found only by scanning the legacy BIOS areas (EBDA,
-0xE0000-0xFFFFF). Under UEFI it is not there: GRUB passes it in the
-multiboot2 ACPI old/new RSDP tags (types 14 and 15; Linux takes it from
-the EFI system table or boot_params.acpi_rsdp_addr), which hk ignores,
-so a UEFI boot of the Dell OptiPlex 3020 panics without ACPI.
+- Every I/O APIC line goes to the boot CPU (no affinity, no irqbalance
+  interface: no /proc/irq/N/smp_affinity).
+- MSI cannot name an APIC id above 255 (no interrupt remapping).
+- A BAR the firmware left unassigned gets an address from a fixed
+  window, not from the host bridge's `_CRS` less what is reserved (Linux
+  pci_assign_unassigned_resources): it can land on the ECAM region
+  (q35: 0xe0000000) or on another device's BAR.
 
 ## TLB gaps
 
@@ -1016,14 +1240,13 @@ its no-writeback skip, before it relies on sync.
   UnixWare, Minix, AIX or DM6 subpartitions. GPT: like Linux without
   the `gpt` parameter, a bad primary header is not replaced by the
   backup.
-- BLKDISCARD, BLKZEROOUT, BLKSECDISCARD, BLKGETDISKSEQ, BLKROTATIONAL,
-  BLKDISCARDZEROES, BLKRAGET/BLKRASET, BLKFRAGET/BLKFRASET, BLKTRACE*,
+- BLKDISCARD, BLKZEROOUT, BLKSECDISCARD, BLKROTATIONAL, BLKDISCARDZEROES,
+  BLKRAGET/BLKRASET, BLKFRAGET/BLKFRASET, BLKTRACE*,
   the zone, persistent reservation and BLKPG partition ioctls are
   ENOTTY. HDIO_GETGEO is ENOTTY on sd disks (Linux sd_getgeo:
   scsicam_bios_param from the MBR, else a computed CHS).
 - virtio-blk: modern devices only (QEMU needs `disable-legacy=on`;
-  Linux also drives transitional devices), INTx on arm64 (no MSI: the
-  GICv3 ITS has no driver; Linux uses it on QEMU virt),
+  Linux also drives transitional devices),
   capacity changes (config interrupts) are ignored, no DISCARD,
   WRITE_ZEROES, GET_ID (serial) or secure erase. The disk's queues are
   fixed at probe.
@@ -1039,6 +1262,15 @@ its no-writeback skip, before it relies on sync.
 - No /proc/devices block section; the first disk
   registered decides the dynamic major (254 down, like Linux, but Linux
   usually has other dynamic majors registered first).
+- Removable disks: another medium is taken only at an open while nothing
+  else has the disk open (`genhd::check_media`); until then I/O to it
+  fails. Linux takes it at any open (it has the holder operations below
+  to shut a mounted filesystem down). No polling and no `events` files
+  (disk_events), so nothing is announced before an open; a drive that is
+  empty at probe gets no disk; an open with O_NONBLOCK fails without a
+  medium too; a medium with another sector size is refused (the queue
+  limits are fixed); the drive is not locked while open
+  (scsi_set_medium_removal).
 - Exclusive claims have no holder operations (Linux blk_holder_ops:
   mark_dead, sync, freeze, thaw of a mounted filesystem when its device
   goes away or is frozen), no BLK_OPEN_RESTRICT_WRITES and no
@@ -1088,9 +1320,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
 1. **pcp_free drains the hot end** (J). `mm/page_alloc.rs` `pcp_free`: a
    freed page is pushed at the head and a drain pops from the head;
    Linux returns the cold tail.
-2. **arm64 /reserved-memory no-map regions are linear-mapped** (D;
-   real HW). `arch/aarch64/dtb.rs` `for_each_firmware_reserved`: Linux memblock_mark_nomap
-   removes them (speculative access to secure carve-outs).
 3. **memblock does not grow its arrays** (J). `mm/memblock.rs`: 512
    ranges per set; RAM ranges past that are dropped with a warning (as
    Linux before memblock_allow_resize), but a reservation past it still
@@ -1119,11 +1348,12 @@ Tag = roadmap phase (doc/ROADMAP.md).
    prints the poll events, TCP state, local and peer ports, the port
    range and the /proc/net/tcp lines of the dead port.
 
-10. **TCP_ETH0_REFUSED flake** (cause unknown): `TCP_ETH0_REFUSED:FAIL
-    refused got 0` (hk x86 LOCKDEP=1, once; once earlier on hk
-    x86): a connect through slirp to 10.0.2.2 port 1, refused on the
-    host, completed (SO_ERROR 0, POLLOUT). Not reproduced on rerun;
-    the socket is an active connect (no listener-side code involved).
+10. **TCP_ETH0_REFUSED flake** (cause unproven): `TCP_ETH0_REFUSED:FAIL
+    refused got 0` (hk x86, with and without LOCKDEP): a connect
+    through slirp to 10.0.2.2 port 1, refused on the host, read SO_ERROR
+    0 after poll returned. The late socket error under "Networking
+    differences" (TCP) gives this output; the test drops the poll
+    events, so print them to tell.
 
 12. **FORK_PGRP_SIGNAL flake** (hk x86, once in three local `check`
     runs): `FORK_PGRP_SIGNAL:FAIL got 11`: in round 1 a child forked

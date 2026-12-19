@@ -16,6 +16,9 @@ sudo apt install qemu-system-x86 qemu-system-arm
 # Build tools for userspace, the ISO and the test disk images
 sudo apt install build-essential cpio grub-pc-bin grub-common mtools xorriso dosfstools fdisk
 
+# UEFI boot test (make check-uefi, part of make gate on x86-64)
+sudo apt install ovmf grub-efi-amd64-bin
+
 # Cross-compiler for aarch64 userspace
 sudo apt install gcc-aarch64-linux-gnu
 
@@ -90,6 +93,13 @@ The kernel reads raw firmware, including files under `updates/<release>`,
 By default the build includes no host firmware. Check vendor redistribution
 terms before sharing an image that includes firmware.
 
+`make iso MACHINE=dell FIRMWARE_DIR=/lib/firmware` makes the diagnostic
+image for the Dell OptiPlex 3020 (`target/dell.iso`, for a USB stick; UEFI
+boot). Its init (`boot/machines/dell/rootfs/sbin/hk-diag`) loads the drivers,
+makes every disk read-only, shows the hardware inventory (`hwinfo`) and gives
+a BusyBox shell; it writes to no disk. The kernel log shows on the screen from
+early boot (`earlycon=efifb`), panics included. `make check-dell` boots it in
+QEMU: complete inventory, unwritten disk, readable early panic.
 
 ```bash
 # x86-64
@@ -234,7 +244,7 @@ make run-arm        # aarch64
 ### QEMU configuration
 
 The default QEMU setup:
-- Memory: 512MB, 4 CPUs (`QEMU_MEM=SIZE` and `QEMU_SMP=N` override, for hk and the Linux reference; `make check-bigmem` boots x86 with 6GB, RAM above 4GB)
+- Memory: 512MB, 4 CPUs (`QEMU_MEM=SIZE` and `QEMU_SMP=N` override, for hk and the Linux reference; `make check-bigmem` boots x86 with 6GB, RAM above 4GB, then again with e1000, a 32-bit device, and 512MB below; `make check-uefi` boots x86 through OVMF on q35 with the Dell's 2 CPUs and 3400MB; `HK_CMDLINE=swiotlb=force` bounces every streaming DMA mapping on any guest)
 - Serial output: logged to `target/qemu/serial.log` (x86-64) or `target/qemu/serial_arm.log` (aarch64); `QEMU_LOG_DIR` overrides the directory
 - Display: `-nographic` (console mode)
 - x86-64: Boots from ISO with GRUB
@@ -424,6 +434,13 @@ UID/GID ranges. Use `nice make check-debian DEBIAN_TARGET=l4` for a shorter
 diagnostic run. `DEBIAN_NOCACHE=1` rebuilds the image and bypasses cached
 verdicts. Look under `target/debian/` for serial logs and compatibility
 ledgers. `nice make test-debian` runs just the host harness tests.
+
+`nice make check-apps` (arm64: `check-apps-arm`) runs unmodified Debian
+programs at real work on both kernels at once: procps, strace, SQLite, Git,
+Redis, nginx, OpenSSH (`tools/debian-apps-test.sh`). `APPS="git redis"` runs
+only those. Each step prints `APP <name>: OK` or `FAIL` with the failing
+line; the serial logs are `target/debian/serial-{linux,hk}-<arch>-apps.log`.
+It is not in the gate. The image needs 3GB of guest RAM (`DEBIAN_MEM`).
 
 Run `nice tools/debian-boot.sh --kernel linux --arch x86_64 --mode full`
 and repeat with `--kernel hk` after building the kernel. Compare the logs with

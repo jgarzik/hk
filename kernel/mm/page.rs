@@ -111,7 +111,7 @@ pub struct Page {
     pub memcg_id: AtomicU16,
     /// References (Linux _refcount): 0 = free
     pub refcount: AtomicU32,
-    /// Page table entries mapping an anonymous page (Linux _mapcount)
+    /// User page table entries mapping the page (Linux _mapcount; `rmap`)
     pub mapcount: AtomicU32,
     /// Anonymous: AnonVma pointer with the low bit set, holding one
     /// reference; slab: its cache
@@ -323,6 +323,8 @@ impl Page {
     #[inline]
     pub fn dec_mapcount(&self) -> u32 {
         let mut c = self.mapcount.load(Ordering::Relaxed);
+        #[cfg(all(feature = "mmcheck", not(test)))]
+        assert!(c != 0, "mmcheck: page unmapped more often than mapped");
         loop {
             let n = c.saturating_sub(1);
             match self
@@ -389,6 +391,9 @@ impl Page {
     pub fn free_prepare(&self) -> u64 {
         let old = self.mapping.swap(0, Ordering::AcqRel);
         self.flags.store(0, Ordering::Relaxed);
+        // Linux free_page_is_bad
+        #[cfg(all(feature = "mmcheck", not(test)))]
+        assert!(self.mapcount() == 0, "mmcheck: mapped page freed");
         self.mapcount.store(0, Ordering::Relaxed);
         self.index.store(0, Ordering::Relaxed);
         old

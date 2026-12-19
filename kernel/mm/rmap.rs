@@ -1,9 +1,16 @@
-//! Reverse mapping of anonymous pages (Linux mm/rmap.c)
+//! Map counts, and the reverse mapping of anonymous pages (Linux
+//! mm/rmap.c)
+//!
+//! Every user page table entry that maps an allocator page counts in its
+//! map count, whatever the page: anonymous, page cache or a driver's.
+//! Whoever installs the entry adds one (`page_add_anon_rmap`,
+//! `page_add_file_rmap`) under its PTE lock, and whoever removes it takes
+//! one off (`page_remove_rmap`) before dropping the entry's reference.
 //!
 //! An anonymous page records its AnonVma (`Page.mapping`, a reference
 //! held until the page is freed, so a walker holding a page reference
-//! can always reach it) and its linear index (`Page.index`); its map
-//! count counts the PTEs mapping it. See `anon_vma` for the chains.
+//! can always reach it) and its linear index (`Page.index`). See
+//! `anon_vma` for the chains.
 
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
@@ -22,12 +29,19 @@ pub fn page_add_anon_rmap(phys: u64, anon_vma: &Arc<AnonVma>, index: u64) {
     }
 }
 
-/// A PTE stopped mapping the anonymous page `phys` (Linux
-/// folio_remove_rmap_pte): its mapping stays until the page is freed
+/// A PTE now maps `phys`, a page off the anonymous reverse map: the page
+/// cache's, a driver's, or one only its page table knows (Linux
+/// folio_add_file_rmap_pte)
+pub fn page_add_file_rmap(phys: u64) {
+    if let Some(page) = phys_to_page(phys) {
+        page.inc_mapcount();
+    }
+}
+
+/// A PTE stopped mapping `phys` (Linux folio_remove_rmap_pte): an
+/// anonymous page's mapping stays until the page is freed
 pub fn page_remove_rmap(phys: u64) {
-    if let Some(page) = phys_to_page(phys)
-        && page.is_anon()
-    {
+    if let Some(page) = phys_to_page(phys) {
         page.dec_mapcount();
     }
 }
@@ -281,6 +295,7 @@ pub fn try_to_unmap_file(m: &crate::mm::filemap::AddressSpace, index: u64, phys:
                     }
                     crate::mm::tlb::flush_tlb_page(&mm, addr);
                     mm.add_rss(-1);
+                    page_remove_rmap(phys);
                     decref = true;
                     break;
                 }

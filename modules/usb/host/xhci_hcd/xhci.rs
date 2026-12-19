@@ -17,13 +17,15 @@ impl XhciQuirks {
     pub const SPURIOUS_WAKEUP: Self = Self(1 << 2);
     pub const NO_SOFT_RETRY: Self = Self(1 << 3);
     pub const SPURIOUS_SUCCESS: Self = Self(1 << 4);
+    pub const BROKEN_MSI: Self = Self(1 << 5);
 
     const ALL: Self = Self(
         Self::INTEL_HOST.0
             | Self::SPURIOUS_REBOOT.0
             | Self::SPURIOUS_WAKEUP.0
             | Self::NO_SOFT_RETRY.0
-            | Self::SPURIOUS_SUCCESS.0,
+            | Self::SPURIOUS_SUCCESS.0
+            | Self::BROKEN_MSI.0,
     );
 
     #[inline]
@@ -80,6 +82,11 @@ impl XhciQuirks {
         match (vendor, device) {
             (0x1b6f, 0x7023 | 0x7052) | (0x1022, 0x43b9 | 0x43bb) => {
                 q |= Self::NO_SOFT_RETRY;
+                return q;
+            }
+            // Fresco Logic PDK and FL1400 claim MSI but never send one
+            (0x1b73, 0x1000 | 0x1400) => {
+                q |= Self::BROKEN_MSI;
                 return q;
             }
             (0x1b21, 0x1042) => {
@@ -224,8 +231,7 @@ pub mod imp {
     use hk_mod::dma::{DmaAddr, DmaBox, DmaRing, FRAME_SIZE, IoMem, IoRemap};
     use hk_mod::drv_abi::{HkDevice, HkDriverOps};
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
-    use hk_mod::irq::IrqRegistration;
-    use hk_mod::pci::PciDev;
+    use hk_mod::pci::{PCI_IRQ_LEGACY, PCI_IRQ_MSI, PCI_IRQ_MSIX, PciDev, PciIrq};
     use hk_mod::sync::{Completion, IrqSpinlock, SleepMutex, SpinLock, poll_timeout, udelay};
     use hk_mod::work::DelayedWork;
     use hk_mod::{try_arc, try_box};
@@ -936,7 +942,7 @@ pub mod imp {
                 .write64(ir::ERSTBA, st.event_ring.erst_dma().raw());
         }
 
-        fn start(self: &Arc<Self>) -> Result<IrqRegistration, UsbError> {
+        fn start(self: &Arc<Self>) -> Result<PciIrq, UsbError> {
             let weak = Arc::downgrade(self);
             let dw = DelayedWork::try_new(move || {
                 if let Some(x) = weak.upgrade() {
@@ -948,13 +954,25 @@ pub mod imp {
             self.cmd_timer.store(dw_raw, Ordering::Release);
 
             let x_irq = self.clone();
+            // Linux xhci_try_enable_msi
+            let tries: &[u32] = if self.quirks.contains(XhciQuirks::BROKEN_MSI) {
+                &[PCI_IRQ_LEGACY]
+            } else {
+                &[PCI_IRQ_MSIX | PCI_IRQ_MSI, PCI_IRQ_LEGACY]
+            };
             let irq = self
                 .pci_dev()
-                .request_irq(move |_irq| x_irq.xhci_irq())
+                .request_one_irq(tries, move |_irq| x_irq.xhci_irq())
                 .map_err(|e| {
                     hk_mod::printkln!("xHCI: no IRQ ({e})");
                     UsbError::NoDevice
                 })?;
+            hk_mod::printkln!(
+                "xHCI: {} IRQ {} ({:?})",
+                self.pci_dev().bus_id(),
+                irq.irq().unwrap_or(0),
+                irq.mode()
+            );
 
             let iman = self.regs.rt.read32(ir::IMAN);
             self.regs.rt.write32(ir::IMAN, iman | ir::IMAN_IE);
@@ -1572,7 +1590,7 @@ pub mod imp {
     struct XhciDeviceHandle {
         xhci: Arc<Xhci>,
         hcd: *mut HkUsbHcd,
-        irq: SpinLock<Option<IrqRegistration>>,
+        irq: SpinLock<Option<PciIrq>>,
         usb2: *mut HkUsbRootHub,
         usb3: *mut HkUsbRootHub,
     }
@@ -2016,6 +2034,8 @@ mod tests {
         ));
 
         // Etron / AMD NO_SOFT_RETRY and ASMedia SPURIOUS_SUCCESS
+        let fresco = XhciQuirks::of_ids(0x1b73, 0x1000, 0x96);
+        assert_eq!(fresco, XhciQuirks::BROKEN_MSI);
         let etron = XhciQuirks::of_ids(0x1b6f, 0x7023, 0x96);
         assert_eq!(etron, XhciQuirks::NO_SOFT_RETRY);
         let asm = XhciQuirks::of_ids(0x1b21, 0x1042, 0x96);

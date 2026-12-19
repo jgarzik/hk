@@ -45,12 +45,13 @@ resident kernel from loadable hardware drivers:
 |          Separate Module Tree (modules/, Unconditionally .ko)        |
 |            No compile-time option to build into the kernel           |
 |                                                                      |
-|  Block (brd, virtio_blk)        | Net (e1000, virtio_net)            |
+|  Block (brd, virtio_blk, nvme)  | Net (e1000, e1000e, r8169,         |
+|                                 |      virtio_net)                   |
 |  Virtio (virtio, virtio_pci)    | SCSI (scsi_mod, sd_mod, sg)        |
 |  USB (usbcore, xhci_hcd,        | Filesystems (vfat, jbd2, ext4)     |
 |       usb_storage, ftdi_sio)    | Graphics (simpledrm, virtio_gpu)   |
 |  ATA (libata, libahci, ahci)    | Input (atkbd, pcspkr, usbhid,      |
-|                                 |        virtio_input); Future: NVMe |
+|                                 |        virtio_input)               |
 +----------------------------------------------------------------------+
 ```
 
@@ -58,7 +59,7 @@ resident kernel from loadable hardware drivers:
 
 hk targets 64-bit `x86-64` and `aarch64` exclusively:
 
-- `x86-64` boots via Multiboot2 (GRUB; UEFI planned) and discovers CPUs and
+- `x86-64` boots via Multiboot2 (GRUB, from BIOS or UEFI) and discovers CPUs and
   interrupt controllers through ACPI.
 - `aarch64` boots via the Linux arm64 boot protocol and discovers platform
   hardware through the device tree.
@@ -130,8 +131,8 @@ The versioned `#[repr(C)]` kernel/driver ABI (`kernel/module/drv_abi.rs`,
 `no_std` driver SDK (`modules/hk_mod/`) separate `kernel/` and `modules/`
 into independent Cargo workspaces with zero crate dependency from `modules/`
 on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
-`virtio_blk`), network (`e1000`, `virtio_net`), virtio (`virtio`,
-`virtio_pci`), SCSI (`scsi_mod`, `sd_mod`, `sg`), ATA (`libata`,
+`virtio_blk`, `nvme`), network (`e1000`, `e1000e`, `r8169`,
+`virtio_net`), virtio (`virtio`, `virtio_pci`), SCSI (`scsi_mod`, `sd_mod`, `sg`), ATA (`libata`,
 `libahci`, `ahci`), USB (`usbcore`, `xhci_hcd`, `usb_storage`,
 `ftdi_sio`), input (`atkbd`, `pcspkr`, `usbhid`, `virtio_input`),
 graphics (`simpledrm`, `virtio_gpu`), and filesystems (`vfat`, `jbd2`,

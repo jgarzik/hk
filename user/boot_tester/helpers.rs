@@ -86,6 +86,7 @@ pub fn dev_setup() {
     } else {
         coldplug_modules();
     }
+    wait_usb_disks();
 }
 
 /// Invoke `/sbin/modprobe -q -- <arg>` (NUL-terminated `arg`); returns true on exit 0.
@@ -240,6 +241,9 @@ pub fn coldplug_modules() {
     );
     if scsi_fd >= 0 {
         let _ = sys_close(scsi_fd as u64);
+        // Disks may show up later than this pass (usb-storage's delayed
+        // scan), with no udevd here to load their driver then
+        let _ = run_modprobe(b"sd_mod\0");
         let _ = run_modprobe(b"sg\0");
     }
 
@@ -249,6 +253,28 @@ pub fn coldplug_modules() {
         let _ = run_modprobe(b"atkbd\0");
         let _ = run_modprobe(b"pcspkr\0");
     }
+}
+
+/// The USB disks (`sda`, `sdb`) are scanned a while after their devices
+/// bind (usb-storage's `delay_use`), on hk as on Linux: wait for both and
+/// their sg nodes, 5 seconds at most; false if they did not come or there
+/// is no usb-storage
+pub fn wait_usb_disks() -> bool {
+    let there = |p: &[u8]| hk_syscall::sys_stat(p.as_ptr(), &mut hk_syscall::Stat::default()) == 0;
+    if !there(b"/sys/bus/usb/drivers/usb-storage\0") {
+        return false;
+    }
+    let tick = hk_syscall::Timespec {
+        tv_sec: 0,
+        tv_nsec: 20_000_000,
+    };
+    for _ in 0..250 {
+        if there(b"/dev/sda\0") && there(b"/dev/sdb\0") && there(b"/dev/sg1\0") {
+            return true;
+        }
+        hk_syscall::sys_nanosleep(&tick, core::ptr::null_mut());
+    }
+    false
 }
 
 /// Read all of `path` into `buf` (NUL-terminated path); bytes read or

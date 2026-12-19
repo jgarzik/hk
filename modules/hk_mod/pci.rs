@@ -17,7 +17,7 @@ use crate::drv_abi::{
     hk_pci_msix_enable, hk_pci_msix_free_handler, hk_pci_msix_free_vectors, hk_pci_msix_len,
     hk_pci_msix_request, hk_pci_set_power_d3hot, hk_pci_vendor_id,
 };
-use crate::err::{ENOMEM, ModResult};
+use crate::err::{ENODEV, ENOMEM, ModResult};
 use crate::irq::{IrqRegistration, IrqReturn};
 use crate::try_box;
 
@@ -269,6 +269,31 @@ impl PciDev {
         Ok(PciIrqVectors { raw })
     }
 
+    /// One interrupt for the whole function: the first entry of `tries`
+    /// (each a set of `PCI_IRQ_*` types, tried in the order MSI-X, MSI,
+    /// INTx) that gives a vector `handler` can be registered on
+    pub fn request_one_irq<F: Fn(u32) -> IrqReturn + Clone + Send + Sync + 'static>(
+        &self,
+        tries: &[u32],
+        handler: F,
+    ) -> ModResult<PciIrq> {
+        let mut err = ENODEV;
+        for &types in tries {
+            let got = self.alloc_irq_vectors(1, 1, types).and_then(|vecs| {
+                let handler = vecs.request(0, handler.clone())?;
+                Ok(PciIrq {
+                    _handler: handler,
+                    vecs,
+                })
+            });
+            match got {
+                Ok(irq) => return Ok(irq),
+                Err(e) => err = e,
+            }
+        }
+        Err(err)
+    }
+
     pub fn request_irq<F: Fn(u32) -> IrqReturn + Send + Sync + 'static>(
         &self,
         handler: F,
@@ -491,6 +516,26 @@ impl Drop for PciIrqVectors {
             // SAFETY: `self.raw` came from `hk_pci_alloc_irq_vectors`.
             unsafe { hk_pci_free_irq_vectors(self.raw) };
         }
+    }
+}
+
+/// A function's only interrupt, from [`PciDev::request_one_irq`].
+/// Dropping it waits out a running handler, then releases the vector
+/// (the fields' order).
+pub struct PciIrq {
+    _handler: PciIrqHandler,
+    vecs: PciIrqVectors,
+}
+
+impl PciIrq {
+    /// How the interrupt is delivered
+    pub fn mode(&self) -> PciIrqMode {
+        self.vecs.mode()
+    }
+
+    /// Its OS IRQ number
+    pub fn irq(&self) -> Option<u32> {
+        self.vecs.irq_vector(0)
     }
 }
 

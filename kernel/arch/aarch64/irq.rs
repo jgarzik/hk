@@ -4,16 +4,18 @@
 //! ARM GIC interrupt number ranges:
 //! - SGI (Software Generated Interrupts): 0-15 (used for IPIs)
 //! - PPI (Private Peripheral Interrupts): 16-31 (per-CPU, e.g., timer)
-//! - SPI (Shared Peripheral Interrupts): 32-287 (shared across CPUs)
+//! - SPI (Shared Peripheral Interrupts): 32-1019 (shared across CPUs)
 //! - LPI (Locality-specific Peripheral Interrupts via GICv3 ITS): kernel IRQs
-//!   288-543 mapped 1-to-1 to hardware LPI INTIDs 8192-8447
+//!   from 1024, above every SPI, mapped 1-to-1 to hardware LPI INTIDs from
+//!   8192
 
 use super::{Aarch64Arch, gic, gic_its};
 use crate::arch::IrqChipOps;
 
 impl IrqChipOps for Aarch64Arch {
     const FIRST_IRQ: u32 = 32;
-    const NR_IRQS: usize = 256 + gic_its::NR_LPI_IRQS;
+    const NR_IRQS: usize =
+        (gic_its::FIRST_LPI_IRQ - Self::FIRST_IRQ) as usize + gic_its::NR_LPI_IRQS;
 
     fn irq_unmask(irq: u32) {
         if irq < gic_its::FIRST_LPI_IRQ {
@@ -57,5 +59,15 @@ impl IrqChipOps for Aarch64Arch {
 
     fn msi_free(irq: u32) {
         gic_its::free_msi(irq);
+    }
+
+    fn irq_chip(irq: u32) -> crate::irq::ChipInfo {
+        // LPIs are edge triggered, SPIs as the device tree says
+        let (name, hwirq, flow) = match irq.checked_sub(gic_its::FIRST_LPI_IRQ) {
+            Some(i) => ("ITS-MSI", gic_its::LPI_BASE_INTID + i, " Edge"),
+            None if gic::is_edge(irq) => ("GICv3", irq, " Edge"),
+            None => ("GICv3", irq, " Level"),
+        };
+        crate::irq::ChipInfo { name, hwirq, flow }
     }
 }

@@ -162,6 +162,11 @@ pub fn use_xsave() -> bool {
     USE_XSAVE.load(Ordering::Relaxed)
 }
 
+/// Whether the AVX state is among `xfeatures`
+pub fn has_avx(xfeatures: u64) -> bool {
+    xfeatures & XFEATURE_AVX != 0
+}
+
 /// Enabled XSAVE features (XCR0; 0 without XSAVE)
 pub fn xfeatures() -> u64 {
     XCR0.load(Ordering::Relaxed)

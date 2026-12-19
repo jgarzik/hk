@@ -11,7 +11,7 @@ use hk_syscall::{
 };
 
 use crate::harness::{fail_why, pass};
-use crate::helpers::{host_mode, linux_at_least, println, read_file, skip};
+use crate::helpers::{host_mode, linux_at_least, println, read_file, skip, wait_usb_disks};
 use crate::net::nl::{nladdr, recv_creds};
 
 const EACCES: i64 = -13;
@@ -288,7 +288,7 @@ fn uevent_sock() -> Option<i32> {
     Some(fd)
 }
 
-fn write_str(path: &[u8], data: &[u8]) -> i64 {
+pub fn write_str(path: &[u8], data: &[u8]) -> i64 {
     let fd = sys_open(path.as_ptr(), O_WRONLY, 0);
     if fd < 0 {
         return fd;
@@ -1506,8 +1506,6 @@ fn test_bind_fail_nth() {
 
 /// The run of `test_bind_fail_nth`, with fail-nth at `fi`; MemFree lost
 fn bind_fail_nth(fi: i32) -> Result<i64, (&'static [u8], i64)> {
-    use crate::io::fault_inject::{get, set};
-    use crate::mm::mm_life::meminfo;
     let mut dl = [0u8; 256];
     let k = sys_readlink(
         b"/sys/class/net/eth0/device/driver\0".as_ptr(),
@@ -1530,6 +1528,21 @@ fn bind_fail_nth(fi: i32) -> Result<i64, (&'static [u8], i64)> {
         .rsplit(|&c| c == b'/')
         .next()
         .unwrap_or(b"");
+    binds_failing_nth(fi, drv, name, proc_has_eth0)
+}
+
+/// Device `name` bound to the driver at /sys/`drv` with its 1st, 2nd, ...
+/// allocation failing, with fail-nth at `fi`, until a bind reaches none:
+/// after a failed bind it has no driver and is not `there`. It ends
+/// bound; MemFree lost (kB)
+pub fn binds_failing_nth(
+    fi: i32,
+    drv: &[u8],
+    name: &[u8],
+    there: fn() -> bool,
+) -> Result<i64, (&'static [u8], i64)> {
+    use crate::io::fault_inject::{get, set};
+    use crate::mm::mm_life::meminfo;
     let (mut bp, mut up, mut dp) = ([0u8; 256], [0u8; 256], [0u8; 256]);
     let bind = path(&mut bp, &[b"/sys", drv, b"/bind\0"]);
     let unbind = path(&mut up, &[b"/sys", drv, b"/unbind\0"]);
@@ -1562,7 +1575,7 @@ fn bind_fail_nth(fi: i32) -> Result<i64, (&'static [u8], i64)> {
             if write_str(unbind, name) != full {
                 return Err((b"unbind after an injected bind", i64::from(nth)));
             }
-        } else if stat(link).is_ok() || proc_has_eth0() {
+        } else if stat(link).is_ok() || there() {
             return Err((b"failed bind left the device bound", i64::from(nth)));
         }
         nth += 1;
@@ -1572,7 +1585,7 @@ fn bind_fail_nth(fi: i32) -> Result<i64, (&'static [u8], i64)> {
         return Err((b"final unbind", 0));
     }
     let after = meminfo(b"MemFree:");
-    if write_str(bind, name) != full || !proc_has_eth0() {
+    if write_str(bind, name) != full || !there() {
         return Err((b"final bind", 0));
     }
     let lost = before - after;
@@ -1769,21 +1782,21 @@ fn sda_sector() -> Option<[u8; 512]> {
 }
 
 /// An event's action and the end of its path
-type Event = (&'static [u8], &'static [u8]);
+type Event<'a> = (&'static [u8], &'a [u8]);
 
 /// Unbind `dev` from driver directory `drv` (with its trailing /) and
 /// bind it back: sda must be gone after the `down` events, back after
 /// the `up` ones (`dev` stands for an empty tail: the device's own
 /// event), its first sector `sector` again
-fn usb_unbind_rebind(
+fn usb_unbind_rebind<'a>(
     fd: i32,
     drv: &[u8],
-    dev: &[u8],
-    down: &[Event],
-    up: &[Event],
+    dev: &'a [u8],
+    down: &[Event<'a>],
+    up: &[Event<'a>],
     sector: &[u8; 512],
 ) -> Result<(), (&'static [u8], i64)> {
-    let tail = |t: &'static [u8]| if t.is_empty() { dev } else { t };
+    let tail = |t: &'a [u8]| if t.is_empty() { dev } else { t };
     let mut b = [0u8; 256];
     if write_str(path(&mut b, &[drv, b"unbind"]), dev) != dev.len() as i64 {
         return Err((b"unbind write", 0));
@@ -1874,10 +1887,55 @@ fn test_usb_busnum() {
     }
 }
 
+/// `/usbN` of the controller `hc`'s first root hub
+fn first_root_hub(hc: &[u8]) -> Option<([u8; 8], usize)> {
+    let mut pb = [0u8; 256];
+    let kids = Names::of(path(&mut pb, &[b"/sys/bus/pci/devices/", hc]), DT_DIR);
+    let n = (0..kids.n)
+        .filter_map(|k| kids.get(k).strip_prefix(b"usb").map(dec))
+        .min()
+        .filter(|n| (1..100).contains(n))?;
+    let mut b = *b"/usb\0\0\0\0";
+    let mut l = 4;
+    if n >= 10 {
+        b[l] = b'0' + (n / 10) as u8;
+        l += 1;
+    }
+    b[l] = b'0' + (n % 10) as u8;
+    Some((b, l + 1))
+}
+
+/// usb-storage's scan runs after its probe: a device unbound before the
+/// scan is due never gets a disk, and leaves nothing that could scan it
+/// later
+fn usb_unbind_pending_scan(intf: &[u8]) -> Result<(), (&'static [u8], i64)> {
+    let drv = b"/sys/bus/usb/drivers/usb-storage/";
+    let mut b = [0u8; 256];
+    for op in [&b"unbind"[..], b"bind", b"unbind"] {
+        if write_str(path(&mut b, &[drv, op]), intf) != intf.len() as i64 {
+            return Err((b"pending scan: write", 0));
+        }
+    }
+    // Past delay_use, 1 second
+    let t = hk_syscall::Timespec {
+        tv_sec: 1,
+        tv_nsec: 500_000_000,
+    };
+    hk_syscall::sys_nanosleep(&t, core::ptr::null_mut());
+    if stat(b"/sys/block/sda\0").is_ok() {
+        return Err((b"pending scan: disk of an unbound device", 0));
+    }
+    if write_str(path(&mut b, &[drv, b"bind"]), intf) != intf.len() as i64 || !wait_usb_disks() {
+        return Err((b"pending scan: disk after bind", 0));
+    }
+    Ok(())
+}
+
 /// Driver unbind and rebind (hk): the usb-storage interface (its disk,
 /// sda, goes with del_gendisk semantics and comes back the same), then
-/// the xHCI (the whole USB tree goes and is enumerated again). The
-/// reference VM has no USB
+/// the xHCI (the whole USB tree goes and is enumerated again). Binding
+/// does not wait for the disk, which may take minutes to spin up: "bind"
+/// comes before the disk's "add". The reference VM has no USB
 fn test_unbind_usb() {
     const N: &[u8] = b"SYSFS_UNBIND_USB";
     if host_mode() {
@@ -1889,9 +1947,17 @@ fn test_unbind_usb() {
     let Some((pb, pl)) = storage_hc(&ib[..il]) else {
         return fail_why(N, b"no xhci_hcd device", 0);
     };
+    // Either disk may be sda: their scans run at the same time
+    let Some((hb, hl)) = first_root_hub(&pb[..pl]) else {
+        return fail_why(N, b"no root hub", 0);
+    };
+    let hub = &hb[..hl];
     let Some(sector) = sda_sector() else {
         return fail_why(N, b"read sda", 0);
     };
+    if let Err((why, v)) = usb_unbind_pending_scan(&ib[..il]) {
+        return fail_why(N, why, v);
+    }
     let Some(fd) = uevent_sock() else {
         return fail_why(N, b"socket", 0);
     };
@@ -1900,7 +1966,7 @@ fn test_unbind_usb() {
         b"/sys/bus/usb/drivers/usb-storage/",
         &ib[..il],
         &[(b"remove@", b"/block/sda"), (b"unbind@", b"")],
-        &[(b"add@", b"/block/sda"), (b"bind@", b"")],
+        &[(b"bind@", b""), (b"add@", b"/block/sda")],
         &sector,
     )
     .and_then(|()| {
@@ -1910,21 +1976,20 @@ fn test_unbind_usb() {
             &pb[..pl],
             &[
                 (b"remove@", b"/block/sda"),
-                (b"remove@", b"/usb1"),
+                (b"remove@", hub),
                 (b"unbind@", b""),
             ],
-            &[
-                (b"add@", b"/usb1"),
-                (b"add@", b"/block/sda"),
-                (b"bind@", b""),
-            ],
+            &[(b"add@", hub), (b"bind@", b""), (b"add@", b"/block/sda")],
             &sector,
         )
         .map_err(|(why, v)| (why, v + 100))
     })
-    .and_then(|()| match stat(b"/sys/bus/usb/devices/usb1\0") {
-        Ok(_) => Ok(()),
-        Err(e) => Err((&b"usb1 after bind"[..], e)),
+    .and_then(|()| {
+        let mut p = [0u8; 256];
+        match stat(path(&mut p, &[b"/sys/bus/usb/devices", hub])) {
+            Ok(_) => Ok(()),
+            Err(e) => Err((&b"root hub after bind"[..], e)),
+        }
     });
     sys_close(fd as u64);
     match r {

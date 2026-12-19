@@ -600,7 +600,7 @@ fn pl011_irq(_irq: u32) -> IrqReturn {
 fn rx_irq_init(irq: u32) -> Option<IrqRegistration<IrqFn>> {
     UART.uart.set_irq_nr(irq as i32);
     let h = try_arc(IrqFn(pl011_irq)).ok()?;
-    let reg = crate::irq::request_irq(irq, h)
+    let reg = crate::irq::request_irq(irq, "uart-pl011", h)
         .inspect_err(|e| crate::printkln!("ttyAMA0: no IRQ {}: {:?}", irq, e))
         .ok()?;
     UART.uart

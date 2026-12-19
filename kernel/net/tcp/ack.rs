@@ -12,6 +12,7 @@
 //! FINs and window-edge trims are acknowledged immediately (`ack_now`).
 
 use super::cb::{Out, TcpCb, TcpState};
+use super::flags;
 
 /// Linux TCP_ATO_MIN / TCP_DELACK_MIN / TCP_DELACK_MAX (ms)
 pub const ATO_MIN: u64 = 40;
@@ -20,6 +21,32 @@ pub const DELACK_MAX: u64 = 200;
 pub const MAX_QUICKACKS: u32 = 16;
 /// Smallest rcv_mss estimate (Linux TCP_MIN_MSS)
 const MIN_MSS: u32 = 88;
+/// Linux TCP_MSS_DEFAULT
+const MSS_DEFAULT: u32 = 536;
+
+/// A data segment received, as [`TcpCb::data_recv`] measures it
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SegLen {
+    /// Payload bytes
+    pub len: u32,
+    /// TCP header bytes, options included
+    pub hlen: u32,
+    pub truesize: u32,
+    /// Linux TCPHDR_* flags
+    pub flags: u8,
+}
+
+impl SegLen {
+    /// `skb`'s, its header pulled
+    pub fn of(skb: &crate::net::skb::SkBuff) -> Self {
+        Self {
+            len: skb.len() as u32,
+            hlen: u32::from(skb.tcp().doff) * 4,
+            truesize: skb.truesize() as u32,
+            flags: skb.tcp().flags,
+        }
+    }
+}
 
 /// Delayed ACK state (Linux inet_connection_sock.icsk_ack); `quick`,
 /// `pingpong` and `ato`, which /proc/net/tcp reads, are in `cb::Live`
@@ -27,8 +54,14 @@ const MIN_MSS: u32 = 88;
 pub struct Dack {
     /// An ACK is owed for received data
     pub pending: bool,
-    /// A segment shorter than `rcv_mss` arrived since the last ACK
+    /// A segment shorter than `rcv_mss`, or one with PSH, arrived since
+    /// the last ACK (Linux ICSK_ACK_PUSHED)
     pub pushed: bool,
+    /// And a shorter one after it (ICSK_ACK_PUSHED2)
+    pub pushed2: bool,
+    /// The last segment's size if it was shorter than `rcv_mss` but could
+    /// be full-sized, else 0
+    pub last_seg_size: u32,
     /// When data last arrived
     pub lrcvtime: u64,
     /// Estimated peer MSS
@@ -63,20 +96,11 @@ impl TcpCb {
     }
 
     /// In-order data of `len` bytes in an skb of `truesize` arrived
-    /// (Linux tcp_event_data_recv + tcp_measure_rcv_mss): owe an ACK,
-    /// adapt the ATO, measure the payload share of truesize when the
-    /// MSS estimate changes, maybe grow the window
-    pub(super) fn data_recv(&mut self, len: u32, truesize: u32, now: u64) {
+    /// (Linux tcp_event_data_recv): owe an ACK, measure the segment,
+    /// adapt the ATO, maybe grow the window
+    pub(super) fn data_recv(&mut self, seg: SegLen, now: u64) {
         self.dack.pending = true;
-        if len >= self.dack.rcv_mss {
-            if len != self.dack.rcv_mss {
-                let r = (u64::from(len) << 8) / u64::from(truesize.max(1));
-                self.scaling_ratio = r.clamp(1, 255) as u8;
-            }
-            self.dack.rcv_mss = len.min(self.adv_mss).max(MIN_MSS);
-        } else {
-            self.dack.pushed = true;
-        }
+        self.measure_rcv_mss(seg);
         self.rcv_rtt_measure();
         let ato = self.live.ato.get();
         let rto = self.live.rto.get();
@@ -97,7 +121,47 @@ impl TcpCb {
         }
         self.dack.lrcvtime = now;
         self.stats.last_data_recv = now;
-        self.data_grow(len, truesize);
+        self.data_grow(seg.len, seg.truesize);
+    }
+
+    /// Linux tcp_measure_rcv_mss: estimate the peer's MSS; when the
+    /// estimate changes, measure the payload share of truesize and what
+    /// window the buffer holds then
+    fn measure_rcv_mss(&mut self, seg: SegLen) {
+        let mut len = seg.len;
+        let lss = core::mem::take(&mut self.dack.last_seg_size);
+        if len >= self.dack.rcv_mss {
+            if len != self.dack.rcv_mss {
+                let r = (u64::from(len) << 8) / u64::from(seg.truesize.max(1));
+                let r = r.clamp(1, 255) as u8;
+                if r != core::mem::replace(&mut self.scaling_ratio, r) {
+                    self.scaling_ratio_changed();
+                }
+            }
+            self.dack.rcv_mss = len.min(self.adv_mss).max(MIN_MSS);
+            // Likely the end of a write, whose sender may wait for the
+            // ACK: the reader that takes it all sends one
+            if seg.flags & flags::PSH != 0 {
+                self.dack.pushed = true;
+            }
+            return;
+        }
+        // With its header, since SACK blocks take from the payload. A
+        // segment that nothing cut short should be full-sized, also on a
+        // link with a small MTU (Linux TCP_REMNANT)
+        const REMNANT: u8 = flags::FIN | flags::SYN | flags::PSH | flags::URG;
+        len += seg.hlen;
+        let hlen = super::output::HLEN as u32;
+        if len >= MSS_DEFAULT + hlen || (len >= MIN_MSS + hlen && seg.flags & REMNANT == 0) {
+            len = len.saturating_sub(self.tcp_header_len());
+            self.dack.last_seg_size = len;
+            if len == lss {
+                self.dack.rcv_mss = len;
+                return;
+            }
+        }
+        self.dack.pushed2 |= self.dack.pushed;
+        self.dack.pushed = true;
     }
 
     /// An ACK went out (Linux tcp_event_ack_sent): nothing owed any more
@@ -110,6 +174,7 @@ impl TcpCb {
         }
         self.dack.pending = false;
         self.dack.pushed = false;
+        self.dack.pushed2 = false;
         self.dack.at = None;
         self.ack_now = false;
         self.ack_nomem = false;
@@ -195,7 +260,7 @@ impl TcpCb {
     }
 
     /// TCP_QUICKACK (Linux __tcp_sock_set_quickack): nonzero leaves
-    /// interactive mode and sends an owed ACK; zero (or an even value
+    /// interactive mode and sends an owed ACK if all data was read; zero (or an even value
     /// after the ACK) enters it
     pub fn set_quickack(&mut self, val: i32, out: &mut Out) {
         if val == 0 {
@@ -204,7 +269,8 @@ impl TcpCb {
         }
         self.live.pingpong.set(false);
         if matches!(self.state, TcpState::Established | TcpState::CloseWait) && self.dack.pending {
-            self.send_ack(out);
+            self.dack.pushed = true;
+            self.cleanup_rbuf(out);
             if val & 1 == 0 {
                 self.live.pingpong.set(true);
             }

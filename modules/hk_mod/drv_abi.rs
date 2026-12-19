@@ -247,6 +247,7 @@ pub const HK_BIO_FLUSH: u32 = 2;
 pub const HK_MQ_STARTED: i32 = 0;
 pub const HK_MQ_BUSY: i32 = 1;
 pub const HK_MQ_FAILED: i32 = 2;
+pub const HK_MQ_RESOURCE: i32 = 3;
 
 pub const HK_NAPI_POLL_WEIGHT: usize = 64;
 pub const HK_NET_SKB_PAD: usize = 64;
@@ -595,6 +596,10 @@ pub struct HkDiskOps {
         unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
     >,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    /// A removable disk's check for another medium, at the first open: 1
+    /// if it changed, its size in `*sectors`; 0 if not; -ENOMEDIUM
+    /// without one
+    pub check_media: Option<unsafe extern "C" fn(ctx: *mut c_void, sectors: *mut u64) -> i32>,
 }
 
 #[repr(C)]
@@ -824,6 +829,7 @@ unsafe extern "C" {
     // Time, sleep, alloc scopes, IDA, uaccess
     pub fn hk_monotonic_ns() -> u64;
     pub fn hk_mdelay(ms: u64);
+    pub fn hk_msleep(ms: u64);
     pub fn hk_udelay(us: u64);
     pub fn hk_might_sleep();
     pub fn hk_with_gfp_atomic(
@@ -1149,6 +1155,7 @@ unsafe extern "C" {
     pub fn hk_pci_free_irq_vectors(vecs: *mut HkPciIrqVectors);
     pub fn hk_dma_map_single(dma_mask: u64, cpu_addr: *const u8, size: usize, dir: u32) -> u64;
     pub fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32);
+    pub fn hk_dma_max_mapping_size(dma_mask: u64) -> usize;
 
     // Block major unregister & blk-mq
     pub fn hk_unregister_blkdev(major: u16, name: *const u8, name_len: usize);
@@ -1334,7 +1341,7 @@ mod tests {
         assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);
         assert_eq!(size_of::<HkNetDevOps>(), 72);
         assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
-        assert_eq!(size_of::<HkDiskOps>(), 32);
+        assert_eq!(size_of::<HkDiskOps>(), 40);
         assert_eq!(size_of::<HkTtyOps>(), 104);
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);

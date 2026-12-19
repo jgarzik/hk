@@ -23,6 +23,7 @@ pub mod opcode {
     pub const TEST_UNIT_READY: u8 = 0x00;
     pub const REQUEST_SENSE: u8 = 0x03;
     pub const INQUIRY: u8 = 0x12;
+    pub const START_STOP_UNIT: u8 = 0x1B;
     pub const READ_CAPACITY_10: u8 = 0x25;
     pub const READ_10: u8 = 0x28;
     pub const WRITE_10: u8 = 0x2A;
@@ -139,6 +140,16 @@ impl Cdb {
         c
     }
 
+    /// START STOP UNIT: start spinning the disk up and return at once
+    /// (IMMED, as Linux sd_spinup_disk)
+    pub fn start_unit() -> Self {
+        let mut c = Self::new(6);
+        c.bytes[0] = opcode::START_STOP_UNIT;
+        c.bytes[1] = 1;
+        c.bytes[4] = 1;
+        c
+    }
+
     pub fn request_sense(alloc_len: u8) -> Self {
         let mut c = Self::new(6);
         c.bytes[0] = opcode::REQUEST_SENSE;
@@ -240,6 +251,11 @@ impl InquiryData {
 
     pub fn device_type(&self) -> u8 {
         self.peripheral & 0x1F
+    }
+
+    /// Its medium can be changed (the RMB bit)
+    pub fn removable(&self) -> bool {
+        self.rmb & 0x80 != 0
     }
 
     pub fn scsi_level(&self) -> u8 {
@@ -435,7 +451,9 @@ impl HkScsiCmd {
 pub struct HkScsiCompletion {
     pub transferred: usize,
     pub sam_status: u8,
-    pub _pad0: u8,
+    /// `scsi_mod`: the sense reports the transport's own reset, so the
+    /// command may be sent again (Linux `expecting_cc_ua`)
+    pub reset_ua: bool,
     pub host_status: u16,
     pub sense_len: u32,
     pub sense: [u8; SCSI_SENSE_BUFFERSIZE],
@@ -446,7 +464,7 @@ impl Default for HkScsiCompletion {
         Self {
             transferred: 0,
             sam_status: sam_status::GOOD,
-            _pad0: 0,
+            reset_ua: false,
             host_status: host_status::DID_OK,
             sense_len: 0,
             sense: [0; SCSI_SENSE_BUFFERSIZE],
@@ -461,6 +479,9 @@ impl HkScsiCompletion {
 }
 
 /// Transport ops table passed to `hk_scsi_host_alloc`.
+///
+/// `execute` returns `-EIO` or `-ETIMEDOUT` after it failed a command and
+/// reset the bus for it, so each device's next command reports a reset.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkScsiHostOps {
@@ -494,7 +515,7 @@ pub struct HkScsiDevInfo {
     pub dev_type: u8,
     pub inq_periph_qual: u8,
     pub scsi_level: u8,
-    pub _pad1: u8,
+    pub removable: bool,
     pub queue_depth: u32,
     pub timeout_secs: u32,
     pub cmd_per_lun: i16,
@@ -571,6 +592,34 @@ unsafe extern "C" {
 mod tests {
     use super::*;
     use core::mem::size_of;
+
+    /// A command's length goes with its group: the opcode's top 3 bits
+    /// (Linux COMMAND_SIZE)
+    #[test]
+    fn cdb_lengths() {
+        for c in [
+            Cdb::test_unit_ready(),
+            Cdb::start_unit(),
+            Cdb::request_sense(18),
+            Cdb::inquiry(36),
+            Cdb::read_capacity_10(),
+            Cdb::read_capacity_16(),
+            Cdb::synchronize_cache_10(),
+            Cdb::rw(false, 0, 1, false),
+            Cdb::rw(true, 0, 1, true),
+        ] {
+            let want = [6, 10, 10, 12, 16, 12, 10, 10][usize::from(c.bytes[0] >> 5)];
+            assert_eq!(c.len, want, "opcode {:#x}", c.bytes[0]);
+        }
+    }
+
+    /// START UNIT returns at once (IMMED) and the caller polls: a disk
+    /// slower than the command's timeout is not reset while it spins up
+    #[test]
+    fn start_unit_immed() {
+        let c = Cdb::start_unit();
+        assert_eq!(c.bytes[..6], [opcode::START_STOP_UNIT, 1, 0, 0, 1, 0]);
+    }
 
     #[test]
     fn scsi_proto_and_abi() {

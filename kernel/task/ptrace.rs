@@ -161,6 +161,10 @@ pub const PTRACE_EVENT_VFORK_DONE: u32 = 5;
 pub const PTRACE_EVENT_EXIT: u32 = 6;
 /// Seccomp event
 pub const PTRACE_EVENT_SECCOMP: u32 = 7;
+
+/// The event message of a syscall stop (Linux PTRACE_EVENTMSG_*)
+pub const EVENTMSG_SYSCALL_ENTRY: u64 = 1;
+pub const EVENTMSG_SYSCALL_EXIT: u64 = 2;
 /// Stop event (for PTRACE_INTERRUPT)
 pub const PTRACE_EVENT_STOP: u32 = 128;
 
@@ -779,19 +783,22 @@ fn ptrace_setoptions(target_pid: Pid, options: u32) -> KernelResult<i64> {
 // =============================================================================
 
 /// Get the event message for the last ptrace event.
+/// Stopped tracee `t`'s stop siginfo, if it has one, under its siglock
+/// (Linux ptrace_getsiginfo: lock_task_sighand)
+pub(super) fn stop_siginfo(t: &Task) -> KernelResult<Option<crate::signal::SigInfo>> {
+    let rcu = crate::sync::rcu::read_lock();
+    let g = signal::lock_task_sighand(t, &rcu).ok_or(KernelError::NoProcess)?;
+    Ok(signal::sig_of(t, &g).last_siginfo)
+}
+
 /// PTRACE_GETSIGINFO: the stopped tracee's stop siginfo to `data`
 /// (Linux ptrace_getsiginfo): EINVAL if the stop has none
 #[inline(never)]
 fn ptrace_getsiginfo(target_pid: Pid, data: u64) -> KernelResult<i64> {
     let task = tracee(target_pid)?;
     let _frozen = ptrace_check_attach(&task)?;
-    // Under its siglock (Linux ptrace_getsiginfo: lock_task_sighand)
-    let info = {
-        let rcu = crate::sync::rcu::read_lock();
-        let g = signal::lock_task_sighand(&task, &rcu).ok_or(KernelError::NoProcess)?;
-        signal::sig_of(&task, &g).last_siginfo
-    };
-    info.ok_or(KernelError::InvalidArgument)?
+    stop_siginfo(&task)?
+        .ok_or(KernelError::InvalidArgument)?
         .copy_to_user(data)?;
     Ok(0)
 }
@@ -1189,7 +1196,11 @@ pub fn ptrace_report_syscall(entry: bool) {
         if t.task.ptrace() & PT_SYSCALL_TRACE == 0 {
             return;
         }
-        t.ptrace_message = if entry { 1 } else { 2 };
+        t.ptrace_message = if entry {
+            EVENTMSG_SYSCALL_ENTRY
+        } else {
+            EVENTMSG_SYSCALL_EXIT
+        };
         t.ptrace_options
     };
     let code = if options & PTRACE_O_TRACESYSGOOD != 0 {
@@ -1337,9 +1348,21 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> KernelResult<
         PTRACE_GETREGS => ptrace_getregs(pid as Pid, data),
         PTRACE_SETREGS => ptrace_setregs(pid as Pid, data),
 
+        PTRACE_GET_SYSCALL_INFO => {
+            let t = tracee(pid as Pid)?;
+            let _frozen = ptrace_check_attach(&t)?;
+            super::ptrace_regs::get_syscall_info(&t, addr, data)
+        }
+        PTRACE_GETREGSET | PTRACE_SETREGSET => {
+            let t = tracee(pid as Pid)?;
+            let _frozen = ptrace_check_attach(&t)?;
+            super::ptrace_regs::regset(&t, request == PTRACE_SETREGSET, addr, data)
+        }
+
         // Not yet implemented
-        PTRACE_PEEKUSER | PTRACE_POKEUSER | PTRACE_GETFPREGS | PTRACE_SETFPREGS
-        | PTRACE_GETREGSET | PTRACE_SETREGSET => Err(KernelError::InvalidArgument),
+        PTRACE_PEEKUSER | PTRACE_POKEUSER | PTRACE_GETFPREGS | PTRACE_SETFPREGS => {
+            Err(KernelError::InvalidArgument)
+        }
 
         _ => ptrace_unknown(pid as Pid),
     }

@@ -1423,7 +1423,8 @@ pub mod ko {
             intr_in_mps,
             intr_in_ep,
             has_intr_in_ep: has_intr_in,
-            _pad: [0; 2],
+            disconnected: h.node.is_disconnected(),
+            _pad: 0,
         };
         // SAFETY: caller contract.
         unsafe { *out = info };

@@ -49,6 +49,14 @@ impl Workqueue {
         unsafe { hk_delayed_work_cancel(self.raw, dw.raw) }
     }
 
+    /// Take `dw` back, or wait until its run ends (Linux
+    /// cancel_delayed_work_sync), with everything else queued here. Sleeps
+    pub fn cancel_delayed_sync(&self, dw: &DelayedWork) -> bool {
+        let was = self.cancel_delayed(dw);
+        self.flush();
+        was
+    }
+
     pub fn flush(&self) {
         // SAFETY: `self.raw` is a live workqueue.
         unsafe { hk_workqueue_flush(self.raw) };

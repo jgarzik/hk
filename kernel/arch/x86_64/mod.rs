@@ -13,6 +13,7 @@ pub mod acpi;
 pub mod barrier;
 pub mod context;
 pub mod cpu;
+pub mod cpuinfo;
 pub mod entry;
 pub mod fpu;
 pub mod interrupts;
@@ -232,8 +233,9 @@ impl SchedArch for X86_64Arch {
 // ============================================================================
 
 use crate::arch::{
-    AcpiInfo, AcpiOps, ArchBusOps, CpuInfo, EarlyConOps, ExceptionOps, HaltOps, InitramfsOps,
-    LocalTimerOps, MemoryLayoutOps, PowerInfo, PowerOps, SmpOps, TimekeeperOps, VfsInitOps,
+    ArchBusOps, EarlyConOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps, LocalTimerOps,
+    MemoryLayoutOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps, SmpOps, TimekeeperOps,
+    VfsInitOps,
 };
 
 impl HaltOps for X86_64Arch {
@@ -290,7 +292,7 @@ impl EarlyConOps for X86_64Arch {
     }
 }
 
-impl AcpiOps for X86_64Arch {
+impl PlatformOps for X86_64Arch {
     fn numa_init() -> bool {
         // No SRAT: one node
         acpi::init_numa_topology().unwrap_or_else(|_| {
@@ -303,63 +305,31 @@ impl AcpiOps for X86_64Arch {
         multiboot2::get_framebuffer()
     }
 
-    fn parse_acpi() -> Option<AcpiInfo> {
-        let acpi_info = acpi::parse_acpi().ok()?;
-
-        // Convert x86-64 AcpiInfo to arch-generic AcpiInfo
-        Some(AcpiInfo {
-            interrupt_controller_base: acpi_info.lapic_base,
-            cpus: acpi_info
+    fn platform_info() -> Option<PlatformInfo> {
+        let info = acpi::parse_acpi().ok()?;
+        Some(PlatformInfo {
+            interrupt_controller_base: info.lapic_base,
+            cpus: info
                 .cpus
                 .iter()
-                .map(|cpu| CpuInfo {
-                    hw_cpu_id: cpu.apic_id,
-                    enabled: cpu.enabled,
-                    is_bsp: cpu.is_bsp,
-                })
+                .filter(|c| c.enabled)
+                .map(|c| HwCpuId::from(c.apic_id))
                 .collect(),
-            bsp_cpu_id: acpi_info.bsp_apic_id,
-            power_info: acpi_info.power_info,
+            power_info: info.power_info,
         })
     }
 }
 
 impl SmpOps for X86_64Arch {
     fn smp_init<FA: crate::arch::FrameAlloc<PhysAddr = u64>>(
-        acpi: &AcpiInfo,
+        platform: &PlatformInfo,
         frame_alloc: &mut FA,
     ) -> usize {
-        // Convert generic AcpiInfo back to x86-64 specific format for smp::init
-        let x86_acpi = acpi::AcpiInfo {
-            lapic_base: acpi.interrupt_controller_base,
-            cpus: acpi
-                .cpus
-                .iter()
-                .map(|cpu| acpi::CpuInfo {
-                    apic_id: cpu.hw_cpu_id,
-                    enabled: cpu.enabled,
-                    is_bsp: cpu.is_bsp,
-                })
-                .collect(),
-            bsp_apic_id: acpi.bsp_cpu_id,
-            power_info: acpi.power_info,
-            ioapics: alloc::vec::Vec::new(),
-            isos: alloc::vec::Vec::new(),
-        };
-
-        smp::init(&x86_acpi, frame_alloc)
+        smp::init(&platform.cpus, frame_alloc)
     }
 
     fn enable_ap_scheduling() {
         smp::enable_ap_scheduling();
-    }
-
-    fn set_bsp_cpu_id(acpi: &mut AcpiInfo, hw_id: u32) {
-        acpi.bsp_cpu_id = hw_id;
-        // Also mark the appropriate CPU as BSP
-        for cpu in acpi.cpus.iter_mut() {
-            cpu.is_bsp = cpu.hw_cpu_id == hw_id;
-        }
     }
 }
 
@@ -372,8 +342,8 @@ impl LocalTimerOps for X86_64Arch {
         }
     }
 
-    fn current_hw_cpu_id() -> u32 {
-        u32::from(lapic::current_apic_id())
+    fn current_hw_cpu_id() -> HwCpuId {
+        HwCpuId::from(lapic::current_apic_id())
     }
 
     fn calibrate_and_start_timer(vector: u8, interval_ms: u32) -> u32 {

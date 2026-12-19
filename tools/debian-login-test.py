@@ -30,6 +30,8 @@ import sys
 import tempfile
 import time
 
+from debian_shutdown import shutdown_seen
+
 TOP = Path(__file__).resolve().parent.parent
 
 
@@ -371,8 +373,8 @@ def run_session(arch: str, mem: str, smp: str, step_scale: float, log_path: Path
             rc = sess.drain_until_exit(45.0 * step_scale)
             if rc != 0:
                 raise RuntimeError(f"QEMU exited with non-zero status {rc} on poweroff")
-            if b"Will now halt." not in sess.buf and b"Switching to runlevel: 0" not in sess.buf:
-                raise RuntimeError("missing runlevel 0 halt banner during clean poweroff")
+            if not shutdown_seen(sess.buf.decode("utf-8", errors="replace")):
+                raise RuntimeError("missing runlevel 0 shutdown output during clean poweroff")
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()
