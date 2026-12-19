@@ -55,7 +55,6 @@ Boot, interrupt routing, storage and network drivers are exercised in
 QEMU (`make check-uefi`: OVMF, q35, the Dell's CPU count and RAM size).
 Remaining, in the Dell order:
 
-- DMA for 32-bit devices with RAM above 4GB.
 - On the machine itself, with the diagnostic image (`make iso
   MACHINE=dell`): UEFI cold and warm boot, USB keyboard and
   storage (Lynx Point xHCI, EHCI port routing), the AHCI `8086:8c02` PCS
