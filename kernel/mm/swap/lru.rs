@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::FRAME_ALLOCATOR;
 use crate::mm::page::{PG_ACTIVE, PG_LRU, PG_LRU_ANON, Page, pfn_to_page, phys_to_page};
+use crate::mm::pgdat::{NR_ZONES, ZoneType};
 use crate::sync::IrqSpinlock;
 
 /// The four reclaimable LRU lists (Linux enum lru_list)
@@ -61,18 +62,13 @@ struct Lists {
 /// The pages of the machine, by recency (Linux struct lruvec)
 pub struct Lruvec {
     lock: IrqSpinlock<Lists>,
-    /// Pages on each list (written under `lock`)
-    nr: [AtomicUsize; NR_LRU],
+    /// Pages on each list, by the zone they are in (Linux
+    /// mem_cgroup_per_node.lru_zone_size; written under `lock`)
+    nr: [[AtomicUsize; NR_ZONES]; NR_LRU],
 }
 
 /// The one lruvec
-pub static LRUVEC: Lruvec = Lruvec {
-    lock: IrqSpinlock::new(Lists {
-        head: [0; NR_LRU],
-        tail: [0; NR_LRU],
-    }),
-    nr: [const { AtomicUsize::new(0) }; NR_LRU],
-};
+pub static LRUVEC: Lruvec = Lruvec::new();
 
 fn page(pfn: u64) -> &'static Page {
     pfn_to_page(pfn)
@@ -96,6 +92,16 @@ fn list_of(pg: &Page) -> Lru {
 }
 
 impl Lruvec {
+    const fn new() -> Self {
+        Self {
+            lock: IrqSpinlock::new(Lists {
+                head: [0; NR_LRU],
+                tail: [0; NR_LRU],
+            }),
+            nr: [const { [const { AtomicUsize::new(0) }; NR_ZONES] }; NR_LRU],
+        }
+    }
+
     /// Link `pfn` at the head (or tail) of list `l` (Linux
     /// lruvec_add_folio), lock held
     fn add(&self, ls: &mut Lists, pfn: u64, l: Lru, tail: bool) {
@@ -129,7 +135,7 @@ impl Lruvec {
         } else {
             pg.clear_flag(PG_ACTIVE);
         }
-        self.nr[i].fetch_add(1, Ordering::Relaxed);
+        self.nr[i][ZoneType::of(pfn) as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Unlink `pfn` from its list (Linux lruvec_del_folio), lock held
@@ -151,12 +157,21 @@ impl Lruvec {
         pg.next.store(0, Ordering::Relaxed);
         pg.prev.store(0, Ordering::Relaxed);
         pg.clear_flag(PG_LRU | PG_ACTIVE | PG_LRU_ANON);
-        self.nr[i].fetch_sub(1, Ordering::Relaxed);
+        self.nr[i][ZoneType::of(pfn) as usize].fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Pages on list `l`
     pub fn len(&self, l: Lru) -> usize {
-        self.nr[l as usize].load(Ordering::Relaxed)
+        self.len_to(l, ZoneType::Normal)
+    }
+
+    /// Pages on list `l` in zones up to `highest` (Linux
+    /// lruvec_lru_size)
+    pub fn len_to(&self, l: Lru, highest: ZoneType) -> usize {
+        self.nr[l as usize][..=highest as usize]
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// Snapshot `[InactiveAnon, ActiveAnon, InactiveFile, ActiveFile]` counts
@@ -334,33 +349,102 @@ pub fn isolate(phys: u64) -> bool {
     true
 }
 
-/// Up to `nr` pages from the tail of list `l`, each with a reference
-/// (Linux isolate_lru_folios): pages being freed are skipped
-pub fn isolate_tail(l: Lru, nr: usize, out: &mut alloc::vec::Vec<u64>) {
-    isolate_tail_matching(l, nr, out, |_| true);
-}
+/// Pages of too high a zone one isolation passes over at most, interrupts
+/// off (Linux SWAP_CLUSTER_MAX_SKIPPED)
+const MAX_SKIPPED: usize = super::vmscan::SWAP_CLUSTER_MAX << 10;
 
-/// Up to `nr` pages from the tail of list `l` matching `pred(phys)`, each
-/// with a reference (used by memcg-scoped reclaim so other cgroups' pages
-/// stay untouched in place). `pred` must be lock-free (runs under `LRUVEC.lock`).
-pub fn isolate_tail_matching(
+/// `Lruvec::isolate_tail` of the machine's lists
+pub fn isolate_tail(
     l: Lru,
+    highest: ZoneType,
     nr: usize,
     out: &mut alloc::vec::Vec<u64>,
-    mut pred: impl FnMut(u64) -> bool,
+    pred: impl FnMut(u64) -> bool,
 ) {
-    let mut ls = LRUVEC.lock.lock();
-    let mut cur = ls.tail[l as usize];
-    let mut scanned = 0;
-    while cur != 0 && out.len() < nr && scanned < 4 * nr {
-        let pfn = cur - 1;
-        cur = page(pfn).prev.load(Ordering::Relaxed);
-        scanned += 1;
-        let phys = pfn << 12;
-        if pred(phys) && FRAME_ALLOCATOR.incref(phys) {
-            LRUVEC.del(&mut ls, pfn);
-            out.push(phys);
+    LRUVEC.isolate_tail(l, highest, nr, out, pred);
+}
+
+impl Lruvec {
+    /// Up to `nr` pages in zones up to `highest` from the tail of list
+    /// `l`, each with a reference (Linux isolate_lru_folios): pages being
+    /// freed are skipped. Only those matching `pred(phys)` are taken
+    /// (memcg reclaim: other cgroups' pages stay untouched in place); it
+    /// must be lock-free (runs under `lock`).
+    ///
+    /// A page of a higher zone moves to the head of the list, so the next
+    /// call starts past it (Linux puts the skipped folios back there).
+    fn isolate_tail(
+        &self,
+        l: Lru,
+        highest: ZoneType,
+        nr: usize,
+        out: &mut alloc::vec::Vec<u64>,
+        mut pred: impl FnMut(u64) -> bool,
+    ) {
+        let mut ls = self.lock.lock();
+        // Never further than the pages here now: skipped ones move in front
+        let mut skip = self.len(l).min(MAX_SKIPPED);
+        let mut cur = ls.tail[l as usize];
+        let mut scanned = 0;
+        while cur != 0 && out.len() < nr && scanned < 4 * nr {
+            let pfn = cur - 1;
+            cur = page(pfn).prev.load(Ordering::Relaxed);
+            if ZoneType::of(pfn) > highest {
+                if skip == 0 {
+                    break;
+                }
+                skip -= 1;
+                self.del(&mut ls, pfn);
+                self.add(&mut ls, pfn, l, false);
+                continue;
+            }
+            scanned += 1;
+            let phys = pfn << 12;
+            if pred(phys) && FRAME_ALLOCATOR.incref(phys) {
+                self.del(&mut ls, pfn);
+                out.push(phys);
+            }
         }
+    }
+}
+
+/// Isolation by zone, on lists of its own: None, or what failed. With no
+/// RAM above 4GB every page is taken whatever the zone.
+pub fn selftest() -> Option<&'static str> {
+    use crate::mm::page_alloc::Gfp;
+    const L: Lru = Lru::InactiveFile;
+    let v = Lruvec::new();
+    // Tail first: a page of any zone, then one below 4GB, and so on
+    let mut pages = alloc::vec::Vec::new();
+    for i in 0..8 {
+        let gfp = match i % 2 {
+            0 => Gfp::KERNEL,
+            _ => Gfp::KERNEL.with(Gfp::DMA32),
+        };
+        let Some(p) = FRAME_ALLOCATOR.alloc_gfp(gfp) else {
+            break;
+        };
+        v.add(&mut v.lock.lock(), p >> 12, L, false);
+        pages.push(p);
+    }
+    let dma32 = |p: &&u64| ZoneType::of(**p >> 12) == ZoneType::Dma32;
+    let want: alloc::vec::Vec<u64> = pages.iter().filter(dma32).copied().collect();
+    // Filled under the lists' lock: no growing then
+    let mut got = alloc::vec::Vec::with_capacity(8);
+    let counted = v.len_to(L, ZoneType::Dma32) == want.len() && v.len(L) == pages.len();
+    v.isolate_tail(L, ZoneType::Dma32, 2, &mut got, |_| true);
+    v.isolate_tail(L, ZoneType::Dma32, 8, &mut got, |_| true);
+    let low = got == want && v.len_to(L, ZoneType::Dma32) == 0;
+    v.isolate_tail(L, ZoneType::Normal, 8, &mut got, |_| true);
+    let all = got.len() == pages.len() && v.len(L) == 0;
+    got.iter().chain(&pages).for_each(|&p| {
+        FRAME_ALLOCATOR.decref(p);
+    });
+    match (pages.len() == 8 && counted, low, all) {
+        (false, ..) => Some("lru_zone_count"),
+        (_, false, _) => Some("lru_isolate_dma32"),
+        (_, _, false) => Some("lru_isolate_all"),
+        _ => None,
     }
 }
 

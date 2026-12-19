@@ -714,7 +714,8 @@ Address space: mmap_lock (sleeping RwSem; under i_rwsem: a write's user
 Memory allocator locks (Linux: ... → slab → pcp → zone->lock):
     slab per-CPU array (IRQs off) → KmemCache.list_lock (IrqSpinlock)
     → per-CPU page list lock (IrqSpinlock, one at a time) → Zone.lock
-    (IrqSpinlock leaf); a type-stable cache's call_rcu after
+    (IrqSpinlock leaf); Pgdat.min_kb (IrqSpinlock, thread context)
+    → Zone.lock; a type-stable cache's call_rcu after
     list_lock is dropped; 3.2 Heap Allocator, Frame Allocator
 
 Kernel mappings (3.2 Kernel Page Tables): vmalloc FLUSH (sleeping;
@@ -1964,10 +1965,17 @@ wait status word (`code << 8` or the killing signal).
 
 #### Frame Allocator (buddy + per-CPU lists)
 
-**Location:** `mm/page_alloc.rs` (Linux mm/page_alloc.c), API in
-`mm/frame_alloc.rs`
+**Location:** `mm/page_alloc.rs` (a zone's lists), `mm/pgdat.rs` (the
+node: zone choice, retries, watermarks; both Linux mm/page_alloc.c),
+API in `mm/frame_alloc.rs`
 
 ```rust
+pub struct Pgdat {
+    zones: [Zone; NR_ZONES],       // ZONE_DMA32 (below 4GB), ZONE_NORMAL
+    min_kb: IrqSpinlock<usize>,    // setup_per_zone_wmarks' lock
+    drain_lock: Mutex<()>,         // pcpu_drain_mutex
+}
+
 pub struct Zone {
     lock: IrqSpinlock<FreeArea>,   // zone->lock: buddy free lists
     pcp: [Pcp; NR_CPUS],           // per_cpu_pages, one per CPU
@@ -1984,10 +1992,13 @@ pub struct Zone {
   Linux drain_all_pages, which also drains remote lists under their
   pcp->lock from the calling CPU) and tries once more; atomic and
   opportunistic ones (`Gfp::TRANSHUGE_LIGHT`, the fault's huge-page
-  try) fail at once. A drain takes each list's lock in turn, never two
+  try) fail at once. Each zone has its own lists and locks; an
+  allocation that falls back from one zone to the next holds no lock
+  of the first (two `Zone.lock`s, or two zones' list locks, never
+  nest). A drain takes each list's lock in turn, never two
   at once, so CPUs draining each other cannot deadlock, and needs no
   IPI (it may run under any lock). One drain runs at a time
-  (`Zone.drain_lock`, a sleeping mutex only ever taken with try_lock,
+  (`Pgdat.drain_lock`, a sleeping mutex only ever taken with try_lock,
   Linux pcpu_drain_mutex's mutex_trylock in drain_all_pages(NULL)): a
   caller that finds one running never waits (it may hold a spinlock)
   and just retries its allocation. `Pcp.count` (under its list's lock)
@@ -2003,7 +2014,7 @@ pub struct Zone {
   (`Zone.span`: struct page base, pfn range, section checks; Linux
   zone_start_pfn / spanned_pages) in `init`, and the per-CPU lists'
   batch and high (`Zone.pcp_size`, Linux pcp->batch / pcp->high) in
-  `setup_pcp` at the end of the boot handover (`init_done`). Both are
+  `setup_pcp` at the end of the boot handover (`Pgdat::init_done`). Both are
   `spin::Once` (a second set panics); before the sizes exist no CPU
   uses its list (Linux boot_pageset: high 0, batch 1, the same).
   `Zone.managed` (Linux managed_pages) grows at boot and when reserved
@@ -2012,9 +2023,16 @@ pub struct Zone {
 - Both are IRQ-safe: allocating or freeing in interrupt context cannot
   deadlock against an interrupted allocator (policy is still no
   allocation in IRQ context).
-- Watermarks (min/low/high, from min_free_kbytes) are set at boot and
-  by vm.min_free_kbytes writes, all three under `Zone.lock` (Linux
-  __setup_per_zone_wmarks), and checked lock-free against the zone's free count (an atomic
+- Watermarks (min/low/high, each zone's share of min_free_kbytes by
+  its size) are set at boot and by vm.min_free_kbytes writes, one
+  writer at a time under `Pgdat.min_kb`'s lock (`IrqSpinlock`, thread
+  context; Linux setup_per_zone_wmarks' static lock), which holds the
+  sysctl's value, then each zone's three under `Zone.lock` (Linux
+  __setup_per_zone_wmarks). `Zone.lowmem_reserve` is written under the
+  same `min_kb` lock whenever a zone gains pages (Linux
+  adjust_managed_page_count). Both are checked lock-free (each a word
+  of its own: a check racing with the sysctl sees an old or a new
+  value, as in Linux) against the zone's free count (an atomic
   written under `Zone.lock`) plus this CPU's list count (its atomic;
   a refill only moves pages between the two), as Linux
   zone_watermark_ok.
@@ -2471,11 +2489,19 @@ pub struct Zone {
     holds any spinlock across I/O or a sleeping lock.
 - `kswapd0` (`KSWAPD_WAIT`, `WaitQueue` with `IrqSpinlock`, `pf::KSWAPD`):
   woken from `page_alloc` in any context (including atomic/softirq/IRQ,
-  outside allocator and run-queue locks) when free pages dip below
-  `Wmark::Low`; runs `balance_pgdat` with `PF_MEMALLOC | PF_KSWAPD` set
+  outside allocator and run-queue locks) when an allocation finds no
+  zone it may use above `Wmark::Low`. The waker raises
+  `KSWAPD_HIGHEST` (an atomic: the highest zone wanted, Linux
+  `pgdat->kswapd_highest_zoneidx`) and, if it was 0, wakes the queue;
+  kswapd0 takes it with a swap and sleeps only while it reads 0 with
+  itself queued, so no request is lost. It runs `balance_pgdat` with `PF_MEMALLOC | PF_KSWAPD` set
   (the sole reclaim path permitted to invoke filesystem `->writepage`),
-  reclaiming up to `Wmark::High` across `DEF_PRIORITY` (12..=0) with
-  `KSWAPD_FAILURES` backoff (`MAX_RECLAIM_RETRIES`).
+  reclaiming pages of the zones wanted (Linux `sc->reclaim_idx`) until
+  one of them is above `Wmark::High` (Linux `pgdat_balanced`) across `DEF_PRIORITY` (12..=0) with
+  `KSWAPD_FAILURES` backoff (`MAX_RECLAIM_RETRIES`). Isolation for
+  ZONE_DMA32 moves the higher zone's pages it passes to the head of
+  their list under `Lruvec.lock`, a bounded number per hold
+  (`MAX_SKIPPED`, Linux `SWAP_CLUSTER_MAX_SKIPPED`).
 
 #### OOM Killer and Memory Cgroup Charging (`mm/oom_kill.rs`, `cgroup/memory.rs`)
 

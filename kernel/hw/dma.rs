@@ -498,6 +498,36 @@ impl DirectDmaOps {
     fn check_mask(&self, phys: u64, mask: u64) -> bool {
         phys <= mask
     }
+
+    /// `n` contiguous frames (count 1 each) a device that addresses
+    /// `mask` reaches (Linux __dma_direct_alloc_pages): from below 4GB if
+    /// the mask says so (dma_direct_optimal_gfp_mask), and, for a mask
+    /// between 32 and 64 bits, from there too if the frames found first
+    /// are out of its reach
+    fn alloc_frames(&self, mask: u64, n: usize, gfp: Gfp) -> Option<u64> {
+        let mut gfp = if mask <= dma_mask::DMA_BIT_MASK_32 {
+            gfp.with(Gfp::DMA32)
+        } else {
+            gfp
+        };
+        loop {
+            let first = self.frame_alloc.alloc_contig_gfp(n, gfp)?;
+            if self.check_mask(first + (n * FRAME_SIZE) as u64 - 1, mask) {
+                return Some(first);
+            }
+            self.free_frames(first, n);
+            if gfp.has(Gfp::DMA32) {
+                return None;
+            }
+            gfp = gfp.with(Gfp::DMA32);
+        }
+    }
+
+    fn free_frames(&self, first: u64, n: usize) {
+        for i in 0..n {
+            self.frame_alloc.free(first + (i * FRAME_SIZE) as u64);
+        }
+    }
 }
 
 impl DmaOps for DirectDmaOps {
@@ -511,49 +541,14 @@ impl DmaOps for DirectDmaOps {
         if size == 0 || align > FRAME_SIZE {
             return None;
         }
-        // Calculate number of frames needed
-        let num_frames = size.div_ceil(FRAME_SIZE);
-
-        // Multi-frame buffers must be physically contiguous: frames
-        // allocated one by one are not, once memory has been freed
-        if num_frames > 1 {
-            let first_frame = self.frame_alloc.alloc_contig_gfp(num_frames, gfp)?;
-            let span = (num_frames * FRAME_SIZE) as u64;
-            let last = first_frame.checked_add(span - 1)?;
-            if !self.check_mask(last, config.coherent_dma_mask) {
-                for i in 0..num_frames {
-                    self.frame_alloc.free(first_frame + (i * FRAME_SIZE) as u64);
-                }
-                return None;
-            }
-
-            let cpu_addr = phys_to_virt(first_frame);
-            // SAFETY: freshly allocated contiguous frames cover `size` writable bytes.
-            unsafe {
-                core::ptr::write_bytes(cpu_addr, 0, size);
-            }
-
-            return Some(DmaCoherent {
-                cpu_addr,
-                dma_addr: DmaAddr(first_frame),
-                size,
-            });
-        }
-
-        // Single frame allocation
-        let phys = self.frame_alloc.alloc_gfp(gfp)?;
-        let last = phys.checked_add((size - 1) as u64)?;
-        if !self.check_mask(last, config.coherent_dma_mask) {
-            self.frame_alloc.free(phys);
-            return None;
-        }
-
+        // Physically contiguous: frames allocated one by one are not,
+        // once memory has been freed
+        let phys = self.alloc_frames(config.coherent_dma_mask, size.div_ceil(FRAME_SIZE), gfp)?;
         let cpu_addr = phys_to_virt(phys);
-        // SAFETY: freshly allocated frame covers `size <= FRAME_SIZE` writable bytes.
+        // SAFETY: freshly allocated contiguous frames cover `size` writable bytes.
         unsafe {
             core::ptr::write_bytes(cpu_addr, 0, size);
         }
-
         Some(DmaCoherent {
             cpu_addr,
             dma_addr: DmaAddr(phys),
@@ -562,11 +557,7 @@ impl DmaOps for DirectDmaOps {
     }
 
     fn free_coherent(&self, alloc: DmaCoherent) {
-        let num_frames = alloc.size.div_ceil(FRAME_SIZE);
-        for i in 0..num_frames {
-            let frame = alloc.dma_addr.0 + (i * FRAME_SIZE) as u64;
-            self.frame_alloc.free(frame);
-        }
+        self.free_frames(alloc.dma_addr.0, alloc.size.div_ceil(FRAME_SIZE));
     }
 
     fn map_single(
@@ -684,6 +675,23 @@ fn ops() -> Option<&'static dyn DmaOps> {
 pub fn dma_init(ops: &'static dyn DmaOps) {
     DMA_OPS.call_once(|| ops);
     crate::printkln!("DMA: Initialized with {} backend", ops.name());
+}
+
+/// A 32-bit device gets coherent memory below 4GB, one page and several,
+/// whatever RAM is free above: None, or what failed
+pub fn selftest() -> Option<&'static str> {
+    const MASK: u64 = dma_mask::DMA_BIT_MASK_32;
+    for size in [FRAME_SIZE, 5 * FRAME_SIZE] {
+        let Some((va, addr)) = dma_alloc_coherent_raw(MASK, size, FRAME_SIZE, Gfp::KERNEL) else {
+            return Some("dma32_coherent_alloc");
+        };
+        // SAFETY: just allocated with this size, and nobody else has it
+        unsafe { dma_free_coherent_raw(va, addr, size) };
+        if addr + size as u64 - 1 > MASK {
+            return Some("dma32_coherent_mask");
+        }
+    }
+    None
 }
 
 /// Allocate coherent DMA memory
@@ -1608,5 +1616,62 @@ mod tests {
         assert_eq!(OPS.syncs_cpu.load(Ordering::Relaxed), 1);
         m.unmap();
         assert_eq!(OPS.unmaps.load(Ordering::Relaxed), 1);
+    }
+
+    /// Direct ops over 4MB of RAM either side of 4GB (leaked)
+    fn split_ops() -> DirectDmaOps {
+        use crate::mm::page::Page;
+        const PAGES: u64 = 1024;
+        const LOW: u64 = (1 << 32) - PAGES * FRAME_SIZE as u64;
+        let map = Vec::leak((0..2 * PAGES).map(|_| Page::new()).collect());
+        let fa: &'static FrameAllocator =
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(FrameAllocator::new_test()));
+        let map = (map.as_ptr() as usize).wrapping_sub((LOW >> 12) as usize * size_of::<Page>());
+        let size = 2 * PAGES * FRAME_SIZE as u64;
+        fa.init_at(map, LOW, size);
+        fa.free_range(LOW, LOW + size);
+        DirectDmaOps::new(fa)
+    }
+
+    /// Coherent memory comes from where the device reaches it: below 4GB
+    /// for a 32-bit one (even with RAM free above), from above otherwise
+    #[test]
+    fn coherent_frames_honour_the_mask() {
+        use dma_mask::{DMA_BIT_MASK_32, DMA_BIT_MASK_64};
+        let ops = split_ops();
+        for n in [1, 4, 5] {
+            let end = (n * FRAME_SIZE) as u64;
+            let p = ops.alloc_frames(DMA_BIT_MASK_32, n, Gfp::KERNEL).unwrap();
+            assert!(p + end <= 1 << 32, "{n} frames at {p:#x}");
+            let q = ops.alloc_frames(DMA_BIT_MASK_64, n, Gfp::KERNEL).unwrap();
+            assert!(q >= 1 << 32, "{n} frames at {q:#x}");
+            ops.free_frames(p, n);
+            ops.free_frames(q, n);
+        }
+        assert_eq!(ops.frame_alloc.free_frames(), 2048);
+    }
+
+    /// A mask between 32 and 64 bits: the frames found first may be out
+    /// of reach, then those below 4GB are taken (Linux's GFP_DMA32
+    /// retry); a mask no RAM satisfies fails, and leaks nothing
+    #[test]
+    fn coherent_frames_retry_below_4gb() {
+        let ops = split_ops();
+        // Reaches the first page above 4GB only
+        let mask = (1 << 32) + FRAME_SIZE as u64 - 1;
+        let p = ops.alloc_frames(mask, 2, Gfp::KERNEL).unwrap();
+        assert!(p < 1 << 32);
+        ops.free_frames(p, 2);
+        assert_eq!(
+            ops.alloc_frames(dma_mask::DMA_BIT_MASK_24, 1, Gfp::KERNEL),
+            None
+        );
+        assert_eq!(ops.frame_alloc.free_frames(), 2048);
+        // ZONE_DMA32 exhausted: no fallback to memory out of reach
+        while ops
+            .alloc_frames(dma_mask::DMA_BIT_MASK_32, 1, Gfp::KERNEL)
+            .is_some()
+        {}
+        assert_eq!(ops.frame_alloc.free_frames(), 1024);
     }
 }

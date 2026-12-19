@@ -1,7 +1,9 @@
 //! Buddy page allocator with per-CPU page lists (Linux mm/page_alloc.c)
 //!
-//! One zone covers all RAM (single node; no DMA/DMA32 split yet). Free
-//! memory sits in power-of-two blocks of 2^0..2^MAX_ORDER pages on
+//! A `Zone` manages one range of physical memory: RAM below 4GB
+//! (ZONE_DMA32) or the rest (ZONE_NORMAL). This file is its mechanism;
+//! which zone an allocation comes from, the retries and reclaim are the
+//! node's (`mm::pgdat`). Free memory sits in power-of-two blocks of 2^0..2^MAX_ORDER pages on
 //! per-order free lists threaded through struct page (`next`/`prev`);
 //! a freed block merges with its free buddy. Order-0 pages go through a
 //! per-CPU list first (Linux per_cpu_pages): allocation and free touch
@@ -31,6 +33,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use super::pgdat::{NR_ZONES, ZoneType};
 use crate::mm::page::{PG_BUDDY, PG_HEAD, PG_RESERVED, PG_TAIL, Page, put_mapping};
 use crate::sync::IrqSpinlock;
 
@@ -77,6 +80,9 @@ impl Gfp {
     /// GFP_HIGHUSER): a 64-bit kernel has no highmem zone, so only
     /// fault injection (fail_page_alloc's ignore-gfp-highmem) reads it
     pub const HIGHMEM: Gfp = Gfp(1 << 8);
+    /// Only memory a 32-bit device reaches: ZONE_DMA32 (Linux
+    /// __GFP_DMA32); without it any zone will do
+    pub const DMA32: Gfp = Gfp(1 << 9);
     /// Kernel allocation from thread context
     pub const KERNEL: Gfp = Gfp::RECLAIM;
     /// Cannot sleep, may dip into reserves (interrupt context)
@@ -137,7 +143,7 @@ pub fn min_free_kbytes(managed: usize) -> usize {
 /// - `GFP_KERNEL` stops at `Wmark::Min` (`min_free_kbytes`).
 /// - `__GFP_HIGH` stops at half of `Min`, atomic (`__GFP_HIGH` without
 ///   `RECLAIM`) a quarter lower still.
-fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp) -> usize {
+pub(super) fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp) -> usize {
     if gfp.user() {
         return wmark[Wmark::Low as usize].load(Ordering::Relaxed);
     }
@@ -149,22 +155,6 @@ fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp) -> usize {
         }
     }
     min
-}
-
-/// True if the current task has `PF_MEMALLOC` (reclaim, `kswapd0`) or a fatal
-/// signal pending (dying OOM victim), granting `ALLOC_NO_WATERMARKS` reserve
-/// access without any cross-task `Task.flags` write.
-fn memalloc_bypass() -> bool {
-    #[cfg(not(test))]
-    {
-        if in_interrupt() || !crate::task::percpu::can_sleep() {
-            return false;
-        }
-        crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
-            || crate::signal::fatal_signal_pending()
-    }
-    #[cfg(test)]
-    false
 }
 
 // ============================================================================
@@ -195,54 +185,6 @@ impl Pcp {
 std::thread_local! {
     /// The CPU a host test thread plays
     pub static TEST_CPU: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
-
-/// Rounds of direct reclaim before an allocation fails (Linux
-/// MAX_RECLAIM_RETRIES)
-const MAX_RECLAIM_RETRIES: usize = 16;
-
-/// One pass of direct reclaim (none in host tests): pages freed
-fn direct_reclaim() -> usize {
-    #[cfg(not(test))]
-    {
-        // Allocations made while reclaiming do not reclaim again
-        // (Linux __perform_reclaim: memalloc_noreclaim_save)
-        crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
-            crate::mm::swap::vmscan::try_to_free_pages(crate::mm::swap::vmscan::SWAP_CLUSTER_MAX)
-        })
-    }
-    #[cfg(test)]
-    0
-}
-
-/// This allocation may run direct reclaim: it may sleep and is not
-/// made by reclaim itself (PF_MEMALLOC). Under PF_MEMALLOC_NOIO reclaim
-/// runs without I/O (`vmscan`). Linux: gfpflags_allow_blocking plus the
-/// PF_MEMALLOC check of the slowpath.
-fn may_direct_reclaim() -> bool {
-    #[cfg(not(test))]
-    {
-        crate::task::percpu::can_sleep()
-            && !crate::sync::in_atomic()
-            && !crate::task::percpu::current().has_flag(crate::task::pf::MEMALLOC)
-    }
-    #[cfg(test)]
-    false
-}
-
-/// In an interrupt handler: allocations there never drain or reclaim,
-/// whatever their flags (an IRQ-context caller must pass `Gfp::ATOMIC`;
-/// one that passes `Gfp::RECLAIM` is a bug, caught in debug builds)
-fn in_interrupt() -> bool {
-    #[cfg(not(test))]
-    {
-        use crate::arch::{CurrentArch, PerCpuOps};
-        let irq = CurrentArch::interrupt_depth() > 0;
-        debug_assert!(!irq, "Gfp::RECLAIM allocation in interrupt context");
-        irq
-    }
-    #[cfg(test)]
-    false
 }
 
 /// This CPU; None before its per-CPU data exists (a CPU coming up, or
@@ -294,7 +236,8 @@ struct PcpSize {
     high: usize,
 }
 
-/// A range of physical memory managed as one pool (Linux struct zone)
+/// A range of physical memory managed as one pool (Linux struct zone).
+/// It may hold no page at all (`managed` 0: no RAM above, or below, 4GB)
 pub struct Zone {
     /// Its struct pages and pfns, set once (`init`)
     span: spin::Once<Span>,
@@ -312,17 +255,17 @@ pub struct Zone {
     bad: AtomicUsize,
     /// Watermarks in pages (Wmark order)
     wmark: [AtomicUsize; 3],
-    /// vm.min_free_kbytes the watermarks come from
-    min_kb: AtomicUsize,
+    /// Pages an allocation that could use a higher zone must leave here
+    /// on top of its watermark, by the highest zone it may use (Linux
+    /// lowmem_reserve): written under `Pgdat.min_kb`'s lock, each a word
+    /// of its own read lock-free
+    lowmem_reserve: [AtomicUsize; NR_ZONES],
     /// The per-CPU lists' sizes, set once at the end of boot
     /// (`setup_pcp`); until then no CPU uses its list (Linux
     /// boot_pageset's high 0, batch 1 come to the same)
     pcp_size: spin::Once<PcpSize>,
     /// The per-CPU lists, each in its CPU's per-CPU area
     pcp: &'static crate::cpu::PerCpu<Pcp>,
-    /// Serializes draining every CPU's list (Linux pcpu_drain_mutex,
-    /// taken with mutex_trylock: a drain that finds one running returns)
-    drain_lock: crate::sync::Mutex<()>,
 }
 
 impl Zone {
@@ -337,10 +280,9 @@ impl Zone {
             managed: AtomicUsize::new(0),
             bad: AtomicUsize::new(0),
             wmark: [const { AtomicUsize::new(0) }; 3],
-            min_kb: AtomicUsize::new(0),
+            lowmem_reserve: [const { AtomicUsize::new(0) }; NR_ZONES],
             pcp_size: spin::Once::new(),
             pcp,
-            drain_lock: crate::sync::Mutex::new(()),
         }
     }
 
@@ -549,21 +491,9 @@ impl Zone {
     /// Give every CPU's list back to the buddy lists (Linux
     /// drain_all_pages, which drains each CPU's list under its pcp->lock
     /// from the calling CPU): pages there are invisible to watermarks
-    /// and buddy merging. One list lock at a time.
-    ///
-    /// One drain at a time (Linux pcpu_drain_mutex, taken with trylock):
-    /// a caller that finds one running returns at once, never waits
-    /// (it may hold spinlocks, or have interrupted the drainer); false
-    /// then.
-    pub fn drain_all(&self) -> bool {
-        let Some(_g) = self.drain_lock.try_lock() else {
-            return false;
-        };
-        self.drain_lists();
-        true
-    }
-
-    fn drain_lists(&self) {
+    /// and buddy merging. One list lock at a time. `Pgdat::drain_all`
+    /// lets one drain run at a time.
+    pub(super) fn drain_lists(&self) {
         for (_, p) in self.pcp.for_each_possible() {
             if p.count.load(Ordering::Relaxed) == 0 {
                 continue;
@@ -580,84 +510,11 @@ impl Zone {
     // Allocation
     // ------------------------------------------------------------------
 
-    /// Allocate 2^order pages; refcount 1 on the first (every page with
-    /// `__GFP_COMP`: tails point at the head). On failure an allocation
-    /// from thread context (`Gfp::RECLAIM`) drains the per-CPU lists and
-    /// tries once more (Linux __alloc_pages_slowpath); atomic and
-    /// opportunistic ones (a huge page the fault can do without) fail
-    /// at once.
-    #[track_caller]
-    pub fn alloc_pages(&self, order: u32, gfp: Gfp) -> Option<u64> {
-        if gfp.has(Gfp::RECLAIM) {
-            crate::sync::might_alloc_pages(order);
-        }
-        if order > MAX_ORDER {
-            return None;
-        }
-        // Linux prepare_alloc_pages
-        if crate::mm::fault_inject::should_fail_alloc_page(gfp, order) {
-            return None;
-        }
-        let pfn = self
-            .try_alloc(order, gfp, false)
-            .or_else(|| self.slowpath(order, gfp));
-        // Wake kswapd0 in background whenever free pages drop to/below low
-        // watermark (outside allocator locks; WaitQueue::wake_one is IRQ-safe
-        // so atomic/softirq/IRQ allocations also wake kswapd0, matching Linux).
-        #[cfg(not(test))]
-        if self.below(Wmark::Low) {
-            crate::mm::swap::vmscan::wakeup_kswapd();
-        }
-        pfn
-    }
-
-    /// The allocation failed its first attempt (Linux
-    /// __alloc_pages_slowpath)
-    fn slowpath(&self, order: u32, gfp: Gfp) -> Option<u64> {
-        if !gfp.has(Gfp::RECLAIM) || in_interrupt() {
-            return None;
-        }
-        #[cfg(not(test))]
-        crate::mm::swap::vmscan::wakeup_kswapd();
-        if !may_direct_reclaim() {
-            // A drain already running elsewhere is making progress:
-            // retry once either way (at Wmark::Min / PF_MEMALLOC bypass)
-            self.drain_all();
-            return self.try_alloc(order, gfp, true);
-        }
-        // Try down to Wmark::Min once after waking kswapd0 (Linux
-        // __alloc_pages_slowpath tries ALLOC_WMARK_MIN before direct reclaim)
-        if let Some(p) = self.try_alloc(order, gfp, true) {
-            return Some(p);
-        }
-        // Linux order: reclaim, drain, retry (should_reclaim_retry): allow up
-        // to 2 zero-progress rounds while aging clears initial PTE accessed
-        // bits before giving up, at most MAX_RECLAIM_RETRIES total rounds.
-        let mut no_progress = 0usize;
-        for _ in 0..MAX_RECLAIM_RETRIES {
-            let freed = direct_reclaim();
-            self.drain_all();
-            if let Some(p) = self.try_alloc(order, gfp, true) {
-                return Some(p);
-            }
-            if freed < 1 << order {
-                no_progress += 1;
-                if no_progress >= 2 {
-                    break;
-                }
-            } else {
-                no_progress = 0;
-            }
-        }
-        None
-    }
-
-    /// One allocation attempt from the per-CPU and buddy lists (Linux
-    /// get_page_from_freelist)
-    fn try_alloc(&self, order: u32, gfp: Gfp, slowpath: bool) -> Option<u64> {
-        if !self.watermark_ok_mode(order, gfp, slowpath) {
-            return None;
-        }
+    /// Take a block from the per-CPU (order 0) or buddy lists, refcount 1
+    /// on the first page (every page with `__GFP_COMP`: tails point at
+    /// the head), whatever the watermarks say (Linux rmqueue and
+    /// prep_new_page)
+    pub(super) fn rmqueue(&self, order: u32, gfp: Gfp) -> Option<u64> {
         loop {
             let pfn = if order == 0 {
                 self.pcp_alloc()?
@@ -945,28 +802,30 @@ impl Zone {
         self.pcp_size.call_once(|| PcpSize { batch, high });
     }
 
-    /// Set the watermarks from min_free_kbytes (Linux
-    /// __setup_per_zone_wmarks): min = min_free_kbytes in pages; low and
+    /// Set the watermarks from `min`, the zone's share of
+    /// min_free_kbytes in pages (Linux __setup_per_zone_wmarks): low and
     /// high add max(min / 4, managed * watermark_scale_factor / 10000)
     /// once and twice (scale factor 10)
     ///
-    /// Called once every boot memory range is in the zone (the base is
-    /// the final managed count), and again when vm.min_free_kbytes is
-    /// written (`kb`; None = the formula)
-    ///
-    /// Under the zone lock, as Linux: two writers of vm.min_free_kbytes
-    /// never leave one's min with the other's low and high; the
-    /// allocator reads them lock-free (each a word of its own)
-    pub fn setup_wmarks(&self, kb: Option<usize>) {
+    /// Under the zone lock, as Linux; the allocator reads them lock-free
+    /// (each a word of its own)
+    pub(super) fn set_wmarks(&self, min: usize) {
         let _z = self.lock.lock();
-        let managed = self.managed();
-        let kb = kb.unwrap_or_else(|| min_free_kbytes(managed));
-        self.min_kb.store(kb, Ordering::Relaxed);
-        let min = kb.div_ceil(4);
-        let step = (min / 4).max(managed * 10 / 10_000);
+        let step = (min / 4).max(self.managed() * 10 / 10_000);
         for (w, v) in self.wmark.iter().zip([min, min + step, min + 2 * step]) {
             w.store(v, Ordering::Relaxed);
         }
+    }
+
+    /// Pages an allocation that may use zones up to `highest` leaves
+    /// here on top of its watermark (Linux lowmem_reserve)
+    pub(super) fn lowmem_reserve(&self, highest: ZoneType) -> usize {
+        self.lowmem_reserve[highest as usize].load(Ordering::Relaxed)
+    }
+
+    /// Set the reserve (under `Pgdat.min_kb`'s lock)
+    pub(super) fn set_lowmem_reserve(&self, highest: ZoneType, pages: usize) {
+        self.lowmem_reserve[highest as usize].store(pages, Ordering::Relaxed);
     }
 
     /// Drop the watermarks (tests that exhaust a zone)
@@ -977,41 +836,27 @@ impl Zone {
             .for_each(|w| w.store(0, Ordering::Relaxed));
     }
 
-    /// vm.min_free_kbytes
-    pub fn min_free_kb(&self) -> usize {
-        self.min_kb.load(Ordering::Relaxed)
-    }
-
     /// A watermark, in pages
     pub fn wmark(&self, w: Wmark) -> usize {
         self.wmark[w as usize].load(Ordering::Relaxed)
     }
 
-    /// Taking 2^order pages leaves the zone above the allocation's
-    /// watermark (Linux zone_watermark_ok): the buddy lists' free pages
-    /// and this CPU's list (an order-0 refill moves `batch` pages there
-    /// at once; not counting them failed the next 30 allocations, each
-    /// then reclaiming); other CPUs' lists are not counted, as in Linux
-    pub fn watermark_ok(&self, order: u32, gfp: Gfp) -> bool {
-        self.watermark_ok_mode(order, gfp, false)
+    /// The watermark `gfp` stops at in this zone
+    pub(super) fn alloc_mark(&self, gfp: Gfp) -> usize {
+        alloc_mark(&self.wmark, gfp)
     }
 
-    fn watermark_ok_mode(&self, order: u32, gfp: Gfp, slowpath: bool) -> bool {
+    /// Taking 2^order pages leaves more than `mark` free (Linux
+    /// zone_watermark_ok): the buddy lists' free pages and this CPU's
+    /// list (an order-0 refill moves `batch` pages there at once; not
+    /// counting them failed the next 30 allocations, each then
+    /// reclaiming); other CPUs' lists are not counted, as in Linux
+    pub(super) fn watermark_ok(&self, order: u32, mark: usize) -> bool {
         let local = self
             .pcp()
             .map_or(0, |(p, _)| p.count.load(Ordering::Relaxed));
         let free = (self.nr_free() + local) as isize - (1isize << order) + 1;
-        let mark = if slowpath && memalloc_bypass() {
-            0
-        } else {
-            alloc_mark(&self.wmark, gfp)
-        };
         free > mark as isize
-    }
-
-    /// Free memory is at or below a watermark
-    pub fn below(&self, w: Wmark) -> bool {
-        self.nr_free() <= self.wmark(w)
     }
 
     /// Pages handed to the zone at boot
@@ -1043,6 +888,7 @@ impl Zone {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::mm::pgdat::Pgdat;
     use core::sync::atomic::AtomicU64;
 
     /// A zone's own per-CPU lists (host tests: leaked)
@@ -1052,135 +898,150 @@ pub(crate) mod tests {
         )))
     }
 
-    /// A zone over pfns [start, start + n) backed by a host array
-    struct TestZone {
-        z: Zone,
+    /// A node over pfns [start, start + n) backed by a host array
+    pub struct TestNode {
+        pub n: Pgdat,
+        start: u64,
         _map: Vec<Page>,
     }
 
-    fn zone(start: u64, n: usize) -> TestZone {
+    impl TestNode {
+        /// The zone of the first page
+        fn z(&self) -> &Zone {
+            self.n.zone(self.start)
+        }
+    }
+
+    pub fn node(start: u64, n: usize) -> TestNode {
         let map: Vec<Page> = (0..n).map(|_| Page::new()).collect();
-        let z = Zone::new(test_pcp());
         let base = (map.as_ptr() as usize).wrapping_sub(start as usize * 64);
-        z.init(base, start, start + n as u64, false);
-        TestZone { z, _map: map }
+        let n = Pgdat::new(test_pcp(), test_pcp());
+        n.init(base, start, start + map.len() as u64, false);
+        TestNode {
+            n,
+            start,
+            _map: map,
+        }
     }
 
     #[test]
     fn free_range_builds_maximal_blocks() {
-        let t = zone(0, 4096);
-        t.z.free_range(3, 4096);
+        let t = node(0, 4096);
+        t.n.free_range(3, 4096);
         // 3 | 4..8 | 8..16 | ... | 1024..2048 2048..3072 3072..4096
-        let nr = t.z.nr_blocks();
+        let nr = t.z().nr_blocks();
         assert_eq!(nr[0], 1);
         assert_eq!(nr[2], 1);
         assert_eq!(nr[10], 3);
-        assert_eq!(t.z.nr_free(), 4093);
-        assert_eq!(t.z.managed(), 4093);
-        assert!(t.z.page(0).is_reserved());
+        assert_eq!(t.z().nr_free(), 4093);
+        assert_eq!(t.z().managed(), 4093);
+        assert!(t.z().page(0).is_reserved());
     }
 
     #[test]
     fn split_and_merge_back() {
-        let t = zone(0, 1024);
-        t.z.free_range(0, 1024);
-        assert_eq!(t.z.nr_blocks()[10], 1);
-        let a = t.z.alloc_pages(3, Gfp::KERNEL).unwrap();
+        let t = node(0, 1024);
+        t.n.free_range(0, 1024);
+        assert_eq!(t.z().nr_blocks()[10], 1);
+        let a = t.n.alloc_pages(3, Gfp::KERNEL).unwrap();
         assert_eq!(a % 8, 0);
-        assert_eq!(t.z.nr_free(), 1016);
-        let b = t.z.alloc_pages(9, Gfp::KERNEL).unwrap();
+        assert_eq!(t.z().nr_free(), 1016);
+        let b = t.n.alloc_pages(9, Gfp::KERNEL).unwrap();
         assert_eq!(b % 512, 0);
-        t.z.free_pages(a, 3);
-        t.z.free_pages(b, 9);
-        assert_eq!(t.z.nr_blocks()[10], 1);
-        assert_eq!(t.z.nr_free(), 1024);
+        t.z().free_pages(a, 3);
+        t.z().free_pages(b, 9);
+        assert_eq!(t.z().nr_blocks()[10], 1);
+        assert_eq!(t.z().nr_free(), 1024);
     }
 
     #[test]
     fn exhaustion_and_reuse() {
-        let t = zone(512, 512);
-        t.z.free_range(512, 1024);
-        t.z.setup_pcp();
+        let t = node(512, 512);
+        t.n.free_range(512, 1024);
+        t.z().setup_pcp();
         let mut got = Vec::new();
-        while let Some(p) = t.z.alloc_pages(0, Gfp::KERNEL) {
+        while let Some(p) = t.n.alloc_pages(0, Gfp::KERNEL) {
             assert!((512..1024).contains(&p));
-            assert_eq!(t.z.count(p), 1);
+            assert_eq!(t.z().count(p), 1);
             got.push(p);
         }
         assert_eq!(got.len(), 512);
         got.sort();
         got.dedup();
         assert_eq!(got.len(), 512);
-        assert_eq!(t.z.alloc_pages(1, Gfp::KERNEL), None);
+        assert_eq!(t.n.alloc_pages(1, Gfp::KERNEL), None);
         for p in got {
-            assert!(t.z.put(p));
+            assert!(t.z().put(p));
         }
-        assert_eq!(t.z.free_pages_all(), 512);
+        assert_eq!(t.z().free_pages_all(), 512);
         // Higher orders come back once the per-CPU pages are merged
-        assert!(t.z.alloc_pages(8, Gfp::KERNEL).is_some());
+        assert!(t.n.alloc_pages(8, Gfp::KERNEL).is_some());
     }
 
     #[test]
     fn pcp_stays_bounded() {
-        let t = zone(0, 8192);
-        t.z.free_range(0, 8192);
-        t.z.setup_pcp();
-        let high = t.z.pcp_size.get().unwrap().high;
+        let t = node(0, 8192);
+        t.n.free_range(0, 8192);
+        t.z().setup_pcp();
+        let high = t.z().pcp_size.get().unwrap().high;
         let v: Vec<u64> = (0..2000)
-            .map(|_| t.z.alloc_pages(0, Gfp::KERNEL).unwrap())
+            .map(|_| t.n.alloc_pages(0, Gfp::KERNEL).unwrap())
             .collect();
         for p in v {
-            t.z.put(p);
+            t.z().put(p);
         }
-        let pcp = t.z.free_pages_all() - t.z.nr_free();
+        let pcp = t.z().free_pages_all() - t.z().nr_free();
         assert!(pcp <= high, "pcp {pcp} > high {high}");
-        assert_eq!(t.z.free_pages_all(), 8192);
+        assert_eq!(t.z().free_pages_all(), 8192);
     }
 
     #[test]
     fn compound_counts_on_head() {
-        let t = zone(0, 2048);
-        t.z.free_range(0, 2048);
-        let h = t.z.alloc_pages(9, Gfp::KERNEL.with(Gfp::COMP)).unwrap();
-        assert!(t.z.page(h).flags.load(Ordering::Relaxed) & PG_HEAD != 0);
-        assert_eq!(t.z.page(h + 7).private.load(Ordering::Relaxed), h);
-        t.z.get(h);
-        assert!(!t.z.put(h));
-        assert!(t.z.put(h));
-        assert_eq!(t.z.nr_free(), 2048);
-        assert_eq!(t.z.page(h + 7).flags.load(Ordering::Relaxed), 0);
+        let t = node(0, 2048);
+        t.n.free_range(0, 2048);
+        let h = t.n.alloc_pages(9, Gfp::KERNEL.with(Gfp::COMP)).unwrap();
+        assert!(t.z().page(h).flags.load(Ordering::Relaxed) & PG_HEAD != 0);
+        assert_eq!(t.z().page(h + 7).private.load(Ordering::Relaxed), h);
+        t.z().get(h);
+        assert!(!t.z().put(h));
+        assert!(t.z().put(h));
+        assert_eq!(t.z().nr_free(), 2048);
+        assert_eq!(t.z().page(h + 7).flags.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn split_compound_frees_page_by_page() {
-        let t = zone(0, 1024);
-        t.z.free_range(0, 1024);
-        t.z.setup_pcp();
-        let h = t.z.alloc_pages(9, Gfp::KERNEL.with(Gfp::COMP)).unwrap();
-        t.z.get(h);
-        t.z.split(h);
+        let t = node(0, 1024);
+        t.n.free_range(0, 1024);
+        t.z().setup_pcp();
+        let h = t.n.alloc_pages(9, Gfp::KERNEL.with(Gfp::COMP)).unwrap();
+        t.z().get(h);
+        t.z().split(h);
         for i in 0..512 {
-            assert_eq!(t.z.count(h + i), 2);
-            assert!(!t.z.put(h + i));
-            assert!(t.z.put(h + i));
+            assert_eq!(t.z().count(h + i), 2);
+            assert!(!t.z().put(h + i));
+            assert!(t.z().put(h + i));
         }
-        assert_eq!(t.z.free_pages_all(), 1024);
+        assert_eq!(t.z().free_pages_all(), 1024);
     }
 
     #[test]
     fn saturated_count_is_sticky() {
-        let t = zone(0, 16);
-        t.z.free_range(0, 16);
-        let p = t.z.alloc_pages(0, Gfp::KERNEL).unwrap();
-        t.z.page(p).refcount.store(u32::MAX - 1, Ordering::Relaxed);
-        assert!(t.z.get(p) && t.z.get(p));
-        assert_eq!(t.z.count(p), u32::MAX);
-        assert!(!t.z.put(p));
-        assert_eq!(t.z.count(p), u32::MAX);
+        let t = node(0, 16);
+        t.n.free_range(0, 16);
+        let p = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
+        t.z()
+            .page(p)
+            .refcount
+            .store(u32::MAX - 1, Ordering::Relaxed);
+        assert!(t.z().get(p) && t.z().get(p));
+        assert_eq!(t.z().count(p), u32::MAX);
+        assert!(!t.z().put(p));
+        assert_eq!(t.z().count(p), u32::MAX);
         // A free page's count is never dropped below zero
-        let q = t.z.alloc_pages(0, Gfp::KERNEL).unwrap();
-        assert!(t.z.put(q));
-        assert!(!t.z.put(q));
+        let q = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
+        assert!(t.z().put(q));
+        assert!(!t.z().put(q));
     }
 
     /// A pin's references come and go at once, the last unpin freeing the
@@ -1188,23 +1049,26 @@ pub(crate) mod tests {
     /// refuses a pin
     #[test]
     fn pin_refs() {
-        let t = zone(0, 16);
-        t.z.free_range(0, 16);
-        let p = t.z.alloc_pages(0, Gfp::KERNEL).unwrap();
-        assert!(t.z.get_n(p, 1024));
-        assert_eq!(t.z.count(p), 1025);
+        let t = node(0, 16);
+        t.n.free_range(0, 16);
+        let p = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
+        assert!(t.z().get_n(p, 1024));
+        assert_eq!(t.z().count(p), 1025);
         // The mapping goes first (munmap), the unpin frees
-        assert!(!t.z.put(p));
-        assert!(t.z.put_n(p, 1024));
-        assert_eq!(t.z.count(p), 0);
-        assert!(!t.z.get_n(p, 1024));
-        assert!(!t.z.put_n(p, 1024));
-        assert_eq!(t.z.count(p), 0);
-        let q = t.z.alloc_pages(0, Gfp::KERNEL).unwrap();
-        t.z.page(q).refcount.store(u32::MAX / 2, Ordering::Relaxed);
-        assert!(!t.z.get_n(q, 1024));
-        t.z.page(q).refcount.store(1, Ordering::Relaxed);
-        assert!(t.z.put(q));
+        assert!(!t.z().put(p));
+        assert!(t.z().put_n(p, 1024));
+        assert_eq!(t.z().count(p), 0);
+        assert!(!t.z().get_n(p, 1024));
+        assert!(!t.z().put_n(p, 1024));
+        assert_eq!(t.z().count(p), 0);
+        let q = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
+        t.z()
+            .page(q)
+            .refcount
+            .store(u32::MAX / 2, Ordering::Relaxed);
+        assert!(!t.z().get_n(q, 1024));
+        t.z().page(q).refcount.store(1, Ordering::Relaxed);
+        assert!(t.z().put(q));
     }
 
     /// A reference taken while another CPU drops the last one either
@@ -1215,8 +1079,8 @@ pub(crate) mod tests {
     fn get_never_revives_a_freed_page() {
         use core::sync::atomic::AtomicBool;
         const ROUNDS: u64 = 200_000;
-        let t = zone(0, 64);
-        t.z.free_range(0, 64);
+        let t = node(0, 64);
+        t.n.free_range(0, 64);
         let (go, done, page) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
         let freed = AtomicBool::new(false);
         let mut revived = 0;
@@ -1227,23 +1091,23 @@ pub(crate) mod tests {
                         core::hint::spin_loop();
                     }
                     let p = page.load(Ordering::Relaxed);
-                    freed.store(t.z.put(p), Ordering::Relaxed);
+                    freed.store(t.z().put(p), Ordering::Relaxed);
                     done.store(r, Ordering::Release);
                 }
             });
             for r in 1..=ROUNDS {
-                let p = t.z.alloc_pages(0, Gfp::KERNEL).unwrap();
+                let p = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
                 page.store(p, Ordering::Relaxed);
                 go.store(r, Ordering::Release);
-                let got = t.z.get(p);
+                let got = t.z().get(p);
                 while done.load(Ordering::Acquire) != r {
                     core::hint::spin_loop();
                 }
                 if !freed.load(Ordering::Relaxed) {
-                    assert!(got && t.z.put(p));
-                } else if t.z.count(p) != 0 {
+                    assert!(got && t.z().put(p));
+                } else if t.z().count(p) != 0 {
                     revived += 1;
-                    t.z.page(p).refcount.store(0, Ordering::Relaxed);
+                    t.z().page(p).refcount.store(0, Ordering::Relaxed);
                 }
             }
         });
@@ -1255,30 +1119,30 @@ pub(crate) mod tests {
     /// drained and it is tried again (Linux drain_all_pages)
     #[test]
     fn failed_alloc_drains_other_cpus() {
-        let t = zone(0, 64);
-        t.z.free_range(0, 64);
-        t.z.size_pcp(8, 32);
+        let t = node(0, 64);
+        t.n.free_range(0, 64);
+        t.z().size_pcp(8, 32);
         let mut got = Vec::new();
         std::thread::scope(|s| {
             s.spawn(|| {
                 TEST_CPU.with(|c| c.set(1));
                 let mut v = Vec::new();
-                while let Some(p) = t.z.alloc_pages(0, Gfp::KERNEL) {
+                while let Some(p) = t.n.alloc_pages(0, Gfp::KERNEL) {
                     v.push(p);
                 }
                 assert_eq!(v.len(), 64);
-                v.into_iter().for_each(|p| t.z.free_pages(p, 0));
+                v.into_iter().for_each(|p| t.z().free_pages(p, 0));
             });
         });
-        assert!(t.z.free_pages_all() - t.z.nr_free() > 0);
-        while let Some(p) = t.z.alloc_pages(0, Gfp::KERNEL) {
+        assert!(t.z().free_pages_all() - t.z().nr_free() > 0);
+        while let Some(p) = t.n.alloc_pages(0, Gfp::KERNEL) {
             got.push(p);
         }
         assert_eq!(got.len(), 64);
         // A large block forms again once the pages come back
-        got.into_iter().for_each(|p| t.z.free_pages(p, 0));
-        t.z.drain_all();
-        assert!(t.z.alloc_pages(5, Gfp::KERNEL).is_some());
+        got.into_iter().for_each(|p| t.z().free_pages(p, 0));
+        t.n.drain_all();
+        assert!(t.n.alloc_pages(5, Gfp::KERNEL).is_some());
     }
 
     /// User data stops at low (leaving low - min for GFP_KERNEL);
@@ -1298,79 +1162,68 @@ pub(crate) mod tests {
     /// watermark: the allocations after a refill do not fail
     #[test]
     fn local_list_counts_toward_watermark() {
-        let t = zone(0, 64);
-        t.z.free_range(0, 64);
-        t.z.size_pcp(8, 32);
-        t.z.wmark
+        let t = node(0, 64);
+        t.n.free_range(0, 64);
+        t.z().size_pcp(8, 32);
+        t.z()
+            .wmark
             .iter()
             .for_each(|w| w.store(50, Ordering::Relaxed));
         // 64 free, mark 50: 14 pages may go, whatever the refills did
         let got = (0..20)
-            .filter_map(|_| t.z.alloc_pages(0, Gfp::NOWAIT))
+            .filter_map(|_| t.n.alloc_pages(0, Gfp::NOWAIT))
             .count();
         assert_eq!(got, 14);
-    }
-
-    /// A drain that finds one running returns at once (never waits)
-    #[test]
-    fn nested_drain_returns_at_once() {
-        let t = zone(0, 64);
-        t.z.free_range(0, 64);
-        let g = t.z.drain_lock.try_lock().unwrap();
-        assert!(!t.z.drain_all());
-        drop(g);
-        assert!(t.z.drain_all());
-        assert!(t.z.drain_lock.try_lock().is_some());
     }
 
     /// Atomic and opportunistic allocations (a huge-page try on every
     /// fault) fail without draining other CPUs' lists
     #[test]
     fn nowait_alloc_does_not_drain() {
-        let t = zone(0, 64);
-        t.z.free_range(0, 64);
-        t.z.size_pcp(8, 32);
+        let t = node(0, 64);
+        t.n.free_range(0, 64);
+        t.z().size_pcp(8, 32);
         std::thread::scope(|s| {
             s.spawn(|| {
                 TEST_CPU.with(|c| c.set(1));
                 let v: Vec<_> = (0..64)
-                    .map_while(|_| t.z.alloc_pages(0, Gfp::KERNEL))
+                    .map_while(|_| t.n.alloc_pages(0, Gfp::KERNEL))
                     .collect();
-                v.into_iter().for_each(|p| t.z.free_pages(p, 0));
+                v.into_iter().for_each(|p| t.z().free_pages(p, 0));
             });
         });
-        let parked = t.z.pcp.get(1).count.load(Ordering::Relaxed);
+        let parked = t.z().pcp.get(1).count.load(Ordering::Relaxed);
         assert!(parked > 0);
-        while t.z.alloc_pages(0, Gfp::NOWAIT).is_some() {}
-        assert!(t.z.alloc_pages(0, Gfp::TRANSHUGE_LIGHT).is_none());
-        assert_eq!(t.z.pcp.get(1).count.load(Ordering::Relaxed), parked);
+        while t.n.alloc_pages(0, Gfp::NOWAIT).is_some() {}
+        assert!(t.n.alloc_pages(0, Gfp::TRANSHUGE_LIGHT).is_none());
+        assert_eq!(t.z().pcp.get(1).count.load(Ordering::Relaxed), parked);
         // A thread-context allocation drains it
-        assert!(t.z.alloc_pages(0, Gfp::KERNEL).is_some());
-        assert_eq!(t.z.pcp.get(1).count.load(Ordering::Relaxed), 0);
+        assert!(t.n.alloc_pages(0, Gfp::KERNEL).is_some());
+        assert_eq!(t.z().pcp.get(1).count.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn double_free_is_refused() {
-        let t = zone(0, 64);
-        t.z.free_range(0, 64);
-        t.z.setup_pcp();
-        let p = t.z.alloc_pages(0, Gfp::KERNEL).unwrap();
-        t.z.free_pages(p, 0);
-        let free = t.z.free_pages_all();
-        t.z.free_pages(p, 0);
-        assert!(!t.z.put(p));
-        assert!(!t.z.get(p));
-        assert_eq!(t.z.nr_bad(), 1);
-        assert_eq!(t.z.free_pages_all(), free);
+        let t = node(0, 64);
+        t.n.free_range(0, 64);
+        t.z().setup_pcp();
+        let p = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
+        t.z().free_pages(p, 0);
+        let free = t.z().free_pages_all();
+        t.z().free_pages(p, 0);
+        assert!(!t.z().put(p));
+        assert!(!t.z().get(p));
+        assert_eq!(t.z().nr_bad(), 1);
+        assert_eq!(t.z().free_pages_all(), free);
         // A page inside a free buddy block too
-        let q = t.z.alloc_pages(3, Gfp::KERNEL).unwrap();
-        t.z.free_pages(q, 3);
-        t.z.free_pages(q, 3);
-        assert_eq!(t.z.nr_bad(), 2);
-        assert_eq!(t.z.free_pages_all(), free);
+        let q = t.n.alloc_pages(3, Gfp::KERNEL).unwrap();
+        t.z().free_pages(q, 3);
+        t.z().free_pages(q, 3);
+        assert_eq!(t.z().nr_bad(), 2);
+        assert_eq!(t.z().free_pages_all(), free);
         // Every page still comes out exactly once
         let mut got = Vec::new();
-        while let Some(x) = t.z.alloc_pages(0, Gfp::KERNEL) {
+        while let Some(x) = t.n.alloc_pages(0, Gfp::KERNEL) {
             got.push(x);
         }
         let n = got.len();
@@ -1382,29 +1235,29 @@ pub(crate) mod tests {
     #[test]
     fn holes_are_refused_and_never_merged() {
         // RAM 0..512 and 520..1024: pages 512..520 stay reserved
-        let t = zone(0, 1024);
-        t.z.free_range(0, 512);
-        t.z.free_range(520, 1024);
-        t.z.setup_pcp();
-        t.z.free_pages(515, 0);
-        t.z.free_pages(512, 3);
-        assert_eq!(t.z.nr_bad(), 2);
-        assert_eq!(t.z.free_pages_all(), 1016);
+        let t = node(0, 1024);
+        t.n.free_range(0, 512);
+        t.n.free_range(520, 1024);
+        t.z().setup_pcp();
+        t.z().free_pages(515, 0);
+        t.z().free_pages(512, 3);
+        assert_eq!(t.z().nr_bad(), 2);
+        assert_eq!(t.z().free_pages_all(), 1016);
         let mut got = Vec::new();
-        while let Some(p) = t.z.alloc_pages(0, Gfp::KERNEL) {
+        while let Some(p) = t.n.alloc_pages(0, Gfp::KERNEL) {
             assert!(!(512..520).contains(&p));
             got.push(p);
         }
         for p in got {
-            assert!(t.z.put(p));
+            assert!(t.z().put(p));
         }
         // No block spans the hole
-        assert_eq!(t.z.nr_blocks()[10], 0);
-        assert!(t.z.alloc_pages(10, Gfp::KERNEL).is_none());
+        assert_eq!(t.z().nr_blocks()[10], 0);
+        assert!(t.n.alloc_pages(10, Gfp::KERNEL).is_none());
         // Outside the zone: ignored, nothing touched
-        t.z.free_pages(5000, 0);
-        t.z.free_pages(1023, 1);
-        assert_eq!(t.z.free_pages_all(), 1016);
+        t.z().free_pages(5000, 0);
+        t.z().free_pages(1023, 1);
+        assert_eq!(t.z().free_pages_all(), 1016);
     }
 
     #[test]
@@ -1417,48 +1270,48 @@ pub(crate) mod tests {
 
     #[test]
     fn watermarks_order_user_kernel_atomic() {
-        let t = zone(0, 16384);
-        t.z.free_range(0, 16384);
-        t.z.setup_wmarks(None);
+        let t = node(0, 16384);
+        t.n.free_range(0, 16384);
+        t.n.set_min_free_kb(None);
         let (min, low, high) = (
-            t.z.wmark(Wmark::Min),
-            t.z.wmark(Wmark::Low),
-            t.z.wmark(Wmark::High),
+            t.z().wmark(Wmark::Min),
+            t.z().wmark(Wmark::Low),
+            t.z().wmark(Wmark::High),
         );
         assert!(min > 0 && min < low && low < high);
         // Drain to just above low: user allocations stop at low,
         // kernel allocations proceed down to min
         let mut held = Vec::new();
-        while t.z.nr_free() > low + 1 {
-            held.push(t.z.alloc_pages(0, Gfp::KERNEL).unwrap());
+        while t.z().nr_free() > low + 1 {
+            held.push(t.n.alloc_pages(0, Gfp::KERNEL).unwrap());
         }
         let mut user = 0;
-        while t.z.alloc_pages(0, Gfp::HIGHUSER_MOVABLE).is_some() {
+        while t.n.alloc_pages(0, Gfp::HIGHUSER_MOVABLE).is_some() {
             user += 1;
         }
         assert!(user < 64, "{user}");
-        assert!(t.z.nr_free() >= low - 1);
+        assert!(t.z().nr_free() >= low - 1);
         let mut kernel = 0;
-        while t.z.alloc_pages(0, Gfp::KERNEL).is_some() {
+        while t.n.alloc_pages(0, Gfp::KERNEL).is_some() {
             kernel += 1;
         }
-        assert!(t.z.nr_free() <= min + 1 && kernel > 0);
-        assert!(t.z.alloc_pages(0, Gfp::KERNEL.with(Gfp::HIGH)).is_some());
-        while t.z.alloc_pages(0, Gfp::KERNEL.with(Gfp::HIGH)).is_some() {}
-        assert!(t.z.alloc_pages(0, Gfp::ATOMIC).is_some());
-        while t.z.alloc_pages(0, Gfp::ATOMIC).is_some() {}
-        assert!(t.z.nr_free() > 0);
-        assert!(t.z.below(Wmark::Min));
+        assert!(t.z().nr_free() <= min + 1 && kernel > 0);
+        assert!(t.n.alloc_pages(0, Gfp::KERNEL.with(Gfp::HIGH)).is_some());
+        while t.n.alloc_pages(0, Gfp::KERNEL.with(Gfp::HIGH)).is_some() {}
+        assert!(t.n.alloc_pages(0, Gfp::ATOMIC).is_some());
+        while t.n.alloc_pages(0, Gfp::ATOMIC).is_some() {}
+        assert!(t.z().nr_free() > 0);
+        assert!(t.z().nr_free() <= min);
     }
 
     #[test]
     fn unaligned_span_never_merges_outside() {
         // Buddies of pfns 100..103 lie below the span
-        let t = zone(100, 28);
-        t.z.free_range(100, 128);
-        assert_eq!(t.z.nr_free(), 28);
+        let t = node(100, 28);
+        t.n.free_range(100, 128);
+        assert_eq!(t.z().nr_free(), 28);
         let mut n = 0;
-        while let Some(p) = t.z.alloc_pages(0, Gfp::KERNEL) {
+        while let Some(p) = t.n.alloc_pages(0, Gfp::KERNEL) {
             assert!((100..128).contains(&p));
             n += 1;
         }

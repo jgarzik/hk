@@ -95,7 +95,7 @@ static ALLOCATOR: mm::heap::KernelAlloc = mm::heap::KernelAlloc::new();
 
 /// Global frame allocator
 static FRAME_ALLOCATOR: mm::frame_alloc::FrameAllocator =
-    mm::frame_alloc::FrameAllocator::new(&mm::frame_alloc::ZONE_PCP);
+    mm::frame_alloc::FrameAllocator::new(&mm::frame_alloc::DMA32_PCP, &mm::frame_alloc::NORMAL_PCP);
 
 /// Global DMA operations (direct mapping backend)
 static DIRECT_DMA_OPS: DirectDmaOps = DirectDmaOps::new(&FRAME_ALLOCATOR);

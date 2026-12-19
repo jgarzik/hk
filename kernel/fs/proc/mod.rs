@@ -2801,8 +2801,8 @@ fn gen_cmdline() -> Vec<u8> {
 /// 16-column labels, values in kB). Free memory is the frame
 /// allocator's exact count; Buffers is the block devices' caches,
 /// Cached the rest of the page cache (ramfs included, as Linux counts
-/// tmpfs), Unevictable ramfs's, MemAvailable free plus the clean
-/// evictable cache. Writeback is 0 (writes are synchronous). Shmem is
+/// tmpfs), Unevictable ramfs's, MemAvailable free beyond the reserves
+/// plus the clean evictable cache. Writeback is 0 (writes are synchronous). Shmem is
 /// tmpfs's pages (SysV shm and shared anonymous memory included). Slab
 /// is the slab caches' pages.
 /// /proc/cpuinfo: an entry per online CPU, in the architecture's format
@@ -2834,8 +2834,11 @@ fn gen_meminfo() -> Vec<u8> {
     let active = act_anon + act_file;
     let inactive = inact_anon + inact_file;
     // What reclaim could free without I/O (Linux si_mem_available,
-    // excluding unevictable, dirty, and swap-backed shmem/tmpfs pages)
-    let avail = free + file.saturating_sub(unevict + dirty + shmem);
+    // excluding unevictable, dirty, and swap-backed shmem/tmpfs pages),
+    // and the free pages that are not kept in reserve
+    let reserve = fa.total_reserve() as u64 * 4;
+    let cache = file.saturating_sub(unevict + dirty + shmem);
+    let avail = (free + cache).saturating_sub(reserve);
     for (label, kb) in [
         ("MemTotal:", total),
         ("MemFree:", free),

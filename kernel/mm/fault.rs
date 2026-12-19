@@ -316,7 +316,11 @@ fn leaf<'a>(mm: &Mm, t: PgTables<'a>, addr: u64) -> Result<Pte<'a>, VmFault> {
         if still_huge(t, addr) {
             return Err(VmFault::Retry);
         }
-        if super::swap::vmscan::try_to_free_pages(super::swap::vmscan::SWAP_CLUSTER_MAX) == 0 {
+        if super::swap::vmscan::try_to_free_pages(
+            super::swap::vmscan::SWAP_CLUSTER_MAX,
+            super::pgdat::ZoneType::Normal,
+        ) == 0
+        {
             return Err(VmFault::Oom);
         }
     }

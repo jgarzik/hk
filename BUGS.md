@@ -248,7 +248,7 @@ Missing:
 
 ## NUMA gaps
 
-**Location**: `mm/numa.rs`, `mm/mempolicy.rs`, `mm/page_alloc.rs`
+**Location**: `mm/numa.rs`, `mm/mempolicy.rs`, `mm/pgdat.rs`
 
 Topology is discovered (ACPI SRAT/SLIT, DT `numa-node-id`) and
 getcpu reports it; nothing else uses it. Missing (Linux
@@ -257,8 +257,8 @@ getcpu reports it; nothing else uses it. Missing (Linux
 - No shared policy: mbind on a shmem or SysV shm mapping sets only
   that VMA's `mempolicy` (Linux shmem_set_policy keeps it on the
   inode, seen by every mapping of it).
-- One buddy zone for all RAM: no per-node zones (pg_data_t) or
-  node-aware allocation, so no policy (BIND, PREFERRED, INTERLEAVE,
+- One node (`mm/pgdat.rs`) holds all RAM: no per-node zones
+  (pg_data_t) or node-aware allocation, so no policy (BIND, PREFERRED, INTERLEAVE,
   local) affects where pages come from.
 - No page migration: migrate_pages, move_pages and mbind's
   MPOL_MF_MOVE move nothing (mbind counts a page off the policy's
@@ -946,21 +946,13 @@ takes only the latter.
   `ttyUSB0`, but has no usb-serial bus, no baud rate or modem control
   requests, and the bulk IN endpoint is never read.
 
-## No DMA for 32-bit devices with RAM above 4GB
+## No streaming DMA to RAM a device cannot address
 
-**Location**: `kernel/hw/dma.rs`, `kernel/mm/frame_alloc.rs`,
-`modules/net/e1000/lib.rs`, `modules/usb/host/xhci_hcd/xhci.rs`
+**Location**: `kernel/hw/dma.rs`
 
-`DirectDmaOps` only checks the mask: a buffer or coherent frame above
-the device's mask fails (`None`) instead of being bounced (Linux
-swiotlb) or allocated low (Linux ZONE_DMA32 / GFP_DMA32). PCI devices
-default to a 32-bit mask, so with RAM above 4GB:
-- e1000 never widens its mask (Linux does only for PCI-X; QEMU's e1000
-  is PCI): its ring and buffer allocations fail once frames above 4GB
-  are handed out (`NIC=e1000` with `QEMU_MEM` > ~3.5G).
-- An xHCI without HCCPARAMS1.AC64 gets the 32-bit mask, but its DCBAA,
-  scratchpads, command and event rings come straight from the frame
-  allocator with no mask check.
+`DirectDmaOps::map_single` fails (`None`) for a buffer above the
+device's mask instead of bouncing it through memory below 4GB (Linux
+swiotlb). Coherent allocations are made within the mask.
 
 ## /proc/interrupts and /proc/cpuinfo
 

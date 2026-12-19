@@ -127,8 +127,16 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   backed, `pfn_valid` checks a section bitmap). Pages memblock kept start `PG_RESERVED` and are
   never freed. Flags, map count, mapping (an anonymous page's AnonVma,
   which it holds a reference on) and list links live there.
-- **Page allocator** (`mm/page_alloc.rs`, Linux buddy allocator): one
-  zone over all RAM; free blocks of 2^0..2^10 pages on per-order lists
+- **Zones** (`mm/pgdat.rs`, Linux pg_data_t): one node, RAM below 4GB
+  in ZONE_DMA32 and the rest in ZONE_NORMAL (no ZONE_DMA); either may
+  be empty. An allocation takes from ZONE_NORMAL first, then from
+  ZONE_DMA32; one with `Gfp::DMA32` from ZONE_DMA32 only. What could
+  use ZONE_NORMAL leaves `lowmem_reserve` pages (ZONE_NORMAL's size /
+  256) in ZONE_DMA32 beyond its watermark. Reclaim and kswapd work for
+  the zones an allocation may use: a `Gfp::DMA32` one reclaims pages
+  below 4GB only.
+- **Page allocator** (`mm/page_alloc.rs`, Linux buddy allocator), per
+  zone: free blocks of 2^0..2^10 pages on per-order lists
   in struct page, merged with their buddy on free; order-0 pages pass
   through per-CPU lists (batch = managed/1024 capped, /4, rounded to
   2^n-1; high = 4 batches). Reference counts are struct page atomics;
@@ -162,8 +170,8 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   shared copy-on-write). Unresolved: SIGSEGV or SIGBUS for a user
   access, EFAULT for a kernel uaccess.
 - Out of memory: pages for user data (pipe buffers included) and user
-  page tables stop at the zone's low watermark (vm.min_free_kbytes,
-  Linux's formula, `mm/page_alloc.rs`); kernel allocations, the heap
+  page tables stop at the zones' low watermarks (vm.min_free_kbytes,
+  Linux's formula, split by zone size, `mm/pgdat.rs`); kernel allocations, the heap
   included, go on to min; `__GFP_HIGH` ones to half of it, atomic ones
   (the heap in interrupt context) a quarter lower. A fault that finds
   free memory at low reclaims (direct reclaim: swaps the oldest
@@ -343,5 +351,7 @@ reference rules are in `doc/LOCKING.md` (Address Spaces).
   that leaves no one else needing the slot), swapoff reads every page
   back.
 - `/proc/meminfo` reports MemTotal and MemFree from the frame allocator
-  (exact free count; MemAvailable equals MemFree), the swap totals and
+  (exact free count), MemAvailable (free less the zones' high
+  watermarks and reserves, Linux totalreserve_pages, plus the clean page
+  cache), the swap totals and
   swap cache, and the slab caches' pages (Slab).
