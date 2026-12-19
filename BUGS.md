@@ -286,11 +286,6 @@ Sockets and poll:
   the file, drops the connection (`syscall.rs sys_accept4`: Linux
   do_accept allocates the file before it takes a connection; hk's
   `sock_alloc_file` wants the socket).
-- select() takes POLLHUP for writable and POLLERR for exceptional
-  (Linux POLLOUT_SET, POLLEX_SET).
-- poll() starts its timeout over after a signal without a handler
-  (SIGSTOP, SIGCONT; Linux do_restart_poll), leaves revents stale on
-  EINTR and writes back `events`.
 - connect(AF_UNSPEC): a raw socket keeps the connect's source address
   and device and goes on receiving; a ping socket keeps its device
   (Linux __udp_disconnect).

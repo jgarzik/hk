@@ -266,6 +266,9 @@ pub trait UserRegs {
     /// syscall instruction, its number or first argument back in the
     /// return register)
     fn restart_syscall(&mut self);
+    /// The same, but run restart_syscall(2) (Linux: its number in the
+    /// syscall number register)
+    fn restart_block(&mut self);
     /// Give the syscall's registers back as they were at entry, its
     /// return register included (Linux syscall_rollback: x86 RAX =
     /// orig_ax, arm64 x0 = orig_x0), for a skipped syscall's SIGSYS

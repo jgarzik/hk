@@ -488,6 +488,7 @@ pub fn run_all_tests() {
     process::prctl_extra::run_tests();
     arch::tls::run_tests();
     io::poll::run_tests();
+    io::restart::run_tests();
     time::timing::run_tests();
     time::timer_accuracy::run_tests();
     time::timer_rt::run_tests();

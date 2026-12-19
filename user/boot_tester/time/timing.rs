@@ -128,7 +128,7 @@ extern "C" fn record_handler(_sig: i32) {
     HANDLER_TIME_MS.store(now_ms(), Ordering::Relaxed);
 }
 
-fn set_handler(sig: u32, flags: u64) {
+pub fn set_handler(sig: u32, flags: u64) {
     let act = SigActionData {
         handler: record_handler as *const () as u64,
         flags: flags | SA_RESTORER,
@@ -138,7 +138,7 @@ fn set_handler(sig: u32, flags: u64) {
     sys_rt_sigaction(sig, &act as *const SigActionData as u64, 0, 8);
 }
 
-fn reset_handler(sig: u32) {
+pub fn reset_handler(sig: u32) {
     let act = SigActionData {
         handler: SIG_DFL,
         flags: 0,

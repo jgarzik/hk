@@ -188,10 +188,9 @@ pub fn signal_pending() -> bool {
 /// A deliverable signal is pending; callbacks queued on the task alone
 /// (TIF_NOTIFY_SIGNAL) run here and the sleep goes on (call with the
 /// task's state set for the sleep: it is Running on return, and the
-/// caller's loop sets it again). For sleeps whose interruption Linux
-/// restarts with the same deadline (-ERESTART_RESTARTBLOCK: futex and
-/// nanosleep timeouts) or reports as EINTR only for a signal
-/// (sigtimedwait), which hk has no restart_block for.
+/// caller's loop sets it again). For sleeps whose interruption is
+/// reported as EINTR only for a signal (sigtimedwait), or taken up again
+/// with the same deadline anyway (futex and nanosleep timeouts).
 pub fn signal_pending_run_work() -> bool {
     use crate::task::tif;
     let me = crate::task::percpu::current();

@@ -177,6 +177,7 @@ pub enum Sys {
     Pipe2,
     PivotRoot,
     Ppoll,
+    RestartSyscall,
     Prctl,
     Pread64,
     Preadv,
@@ -904,6 +905,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         Sys::PivotRoot => {
             crate::fs::syscall::sys_pivot_root(UserPtr::new(a[0]), UserPtr::new(a[1])).ret() as u64
         }
+        Sys::RestartSyscall => crate::signal::restart::sys_restart_syscall().ret() as u64,
         Sys::Ppoll => crate::fs::syscall::sys_ppoll(
             UserPtr::new(a[0]),
             a[1] as u32,

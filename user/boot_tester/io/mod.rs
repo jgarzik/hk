@@ -21,6 +21,7 @@ pub mod pipe_size;
 pub mod poll;
 pub mod pollperm;
 pub mod pty;
+pub mod restart;
 pub mod sigio;
 pub mod stdio;
 pub mod tty;

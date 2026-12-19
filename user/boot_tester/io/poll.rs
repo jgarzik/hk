@@ -24,6 +24,7 @@ pub fn run_tests() {
     test_poll_write_ready();
     test_select_pipe_readable();
     test_select_timeout_zero();
+    test_select_sets();
     test_ppoll_null_sigmask();
     test_ppoll_with_timeout();
     test_pselect6_null_sigmask();
@@ -446,4 +447,36 @@ fn test_pselect6_null_sigmask() {
 
     sys_close(pipefd[0] as u64);
     sys_close(pipefd[1] as u64);
+}
+
+/// Linux POLLIN_SET, POLLOUT_SET, POLLEX_SET: a hangup is readable
+/// only, an error readable and writable, neither exceptional
+fn test_select_sets() {
+    let mut t = crate::harness::T::new(b"SELECT_HUP_ERR");
+    let sel = |fd: i32| {
+        let mut sets = [const { FdSet::new() }; 3];
+        for s in &mut sets {
+            s.set(fd);
+        }
+        let [r, w, x] = &mut sets;
+        let mut tv = Timeval::default();
+        let n = sys_select(fd + 1, r, w, x, &mut tv);
+        (
+            n,
+            sets.iter()
+                .enumerate()
+                .map(|(i, s)| i64::from(s.is_set(fd)) << i)
+                .sum::<i64>(),
+        )
+    };
+    for (end, n, set) in [(0, 1, 1), (1, 2, 3)] {
+        let mut p = [-1i32; 2];
+        sys_pipe2(p.as_mut_ptr(), 0);
+        sys_close(p[1 - end] as u64);
+        let (got, sets) = sel(p[end]);
+        t.eq(b"sets", sets, set);
+        t.eq(b"count", got, n);
+        sys_close(p[end] as u64);
+    }
+    t.done();
 }

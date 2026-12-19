@@ -26,6 +26,7 @@ pub const SYS_GETTIMEOFDAY: u64 = 169;
 pub const SYS_SETTIMEOFDAY: u64 = 170;
 pub const SYS_PIPE2: u64 = 59;
 pub const SYS_PPOLL: u64 = 73;
+pub const SYS_RESTART_SYSCALL: u64 = 128;
 pub const SYS_PSELECT6: u64 = 72;
 pub const SYS_MKNODAT: u64 = 33;
 pub const SYS_MKDIRAT: u64 = 34;
@@ -756,6 +757,7 @@ pub fn sys_of(nr: u64) -> Option<Sys> {
         SYS_PIPE2 => Sys::Pipe2,
         SYS_PIVOT_ROOT => Sys::PivotRoot,
         SYS_PPOLL => Sys::Ppoll,
+        SYS_RESTART_SYSCALL => Sys::RestartSyscall,
         SYS_PRCTL => Sys::Prctl,
         SYS_PREAD64 => Sys::Pread64,
         SYS_PREADV => Sys::Preadv,

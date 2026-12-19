@@ -40,6 +40,7 @@ use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
+use crate::signal::restart::{RestartBlock, set_restart};
 use crate::sync::spin::Mutex as SpinMutex;
 use crate::task::Task;
 use crate::task::Tid;
@@ -573,10 +574,17 @@ pub fn futex_wait(
     match why {
         FutexSleep::Woken => Ok(()),
         FutexSleep::Timeout => Err(KernelError::TimedOut),
-        // Linux: -ERESTARTSYS without timeout; with one it restarts via
-        // restart_block, approximated here by -EINTR (callers retry)
-        FutexSleep::Signal if deadline_ns.is_none() => Err(KernelError::RestartSys),
-        FutexSleep::Signal => Err(KernelError::Interrupted),
+        // With a timeout, taken up again with the same deadline
+        FutexSleep::Signal => Err(deadline_ns.map_or(KernelError::RestartSys, |deadline| {
+            set_restart(RestartBlock::Futex {
+                uaddr,
+                val: expected,
+                deadline,
+                realtime,
+                bitset,
+                private: is_private,
+            })
+        })),
     }
 }
 
