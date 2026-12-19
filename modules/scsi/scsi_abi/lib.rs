@@ -142,7 +142,7 @@ impl Cdb {
 
     /// START STOP UNIT: spin the disk up
     pub fn start_unit() -> Self {
-        let mut c = Self::new(10);
+        let mut c = Self::new(6);
         c.bytes[0] = opcode::START_STOP_UNIT;
         c.bytes[4] = 1;
         c
@@ -580,6 +580,26 @@ unsafe extern "C" {
 mod tests {
     use super::*;
     use core::mem::size_of;
+
+    /// A command's length goes with its group: the opcode's top 3 bits
+    /// (Linux COMMAND_SIZE)
+    #[test]
+    fn cdb_lengths() {
+        for c in [
+            Cdb::test_unit_ready(),
+            Cdb::start_unit(),
+            Cdb::request_sense(18),
+            Cdb::inquiry(36),
+            Cdb::read_capacity_10(),
+            Cdb::read_capacity_16(),
+            Cdb::synchronize_cache_10(),
+            Cdb::rw(false, 0, 1, false),
+            Cdb::rw(true, 0, 1, true),
+        ] {
+            let want = [6, 10, 10, 12, 16, 12, 10, 10][usize::from(c.bytes[0] >> 5)];
+            assert_eq!(c.len, want, "opcode {:#x}", c.bytes[0]);
+        }
+    }
 
     #[test]
     fn scsi_proto_and_abi() {

@@ -33,20 +33,35 @@ fn no_medium(r: &Outcome) -> bool {
         && parse_sense_hdr(&c.sense, c.sense_len as usize).1 == 0x3a)
 }
 
-/// How often a command that ended in `r` is sent again in all. `io`: a
-/// read, write or cache flush; else a probe command (Linux
-/// scsi_decide_disposition and scsi_io_completion_action with
-/// SD_MAX_RETRIES; sd_spinup_disk's and read_capacity_10's
-/// failure_definitions).
-fn retries(r: &Outcome, io: bool) -> u32 {
-    const SD_MAX_RETRIES: u32 = 5;
+/// Whether a command is sent again
+#[derive(Debug, PartialEq, Eq)]
+enum Retry {
+    /// At once, this often in all (0: not at all)
+    Times(u32),
+    /// `QUEUE_DELAY_MS` later, as often as it takes: the disk is busy
+    Later,
+}
+
+/// Linux SD_MAX_RETRIES
+const SD_MAX_RETRIES: u32 = 5;
+
+/// Linux SCSI_QUEUE_DELAY
+#[cfg(not(test))]
+const QUEUE_DELAY_MS: u64 = 3;
+
+/// Whether a command that ended in `r` is sent again. `io`: a read, write
+/// or cache flush; else a probe command (Linux scsi_decide_disposition
+/// and scsi_io_completion_action with SD_MAX_RETRIES; sd_spinup_disk's and
+/// read_capacity_10's failure_definitions).
+fn retry(r: &Outcome, io: bool) -> Retry {
+    use Retry::{Later, Times};
     const PROBE: u32 = 3;
     const ON_RESET: u32 = 10;
     let c = match r {
         // The transport failed once and was reset (DID_ERROR)
-        Err(EIO) => return SD_MAX_RETRIES,
-        Err(ETIMEDOUT) if io => return SD_MAX_RETRIES,
-        Err(_) => return 0,
+        Err(EIO) => return Times(SD_MAX_RETRIES),
+        Err(ETIMEDOUT) if io => return Times(SD_MAX_RETRIES),
+        Err(_) => return Times(0),
         Ok(c) => c,
     };
     match c.host_status {
@@ -54,25 +69,26 @@ fn retries(r: &Outcome, io: bool) -> u32 {
         host_status::DID_ERROR
         | host_status::DID_BUS_BUSY
         | host_status::DID_PARITY
-        | host_status::DID_SOFT_ERROR => return SD_MAX_RETRIES,
-        host_status::DID_TIME_OUT if io => return SD_MAX_RETRIES,
-        _ => return 0,
+        | host_status::DID_SOFT_ERROR => return Times(SD_MAX_RETRIES),
+        host_status::DID_TIME_OUT if io => return Times(SD_MAX_RETRIES),
+        _ => return Times(0),
     }
-    if c.sam_status == sam_status::GOOD || no_medium(r) {
-        return 0;
-    }
-    if c.sam_status != sam_status::CHECK_CONDITION {
-        // BUSY, TASK SET FULL, TASK ABORTED
-        return if io { SD_MAX_RETRIES } else { PROBE };
+    match c.sam_status {
+        sam_status::BUSY | sam_status::TASK_SET_FULL => return Later,
+        sam_status::TASK_ABORTED => return Times(SD_MAX_RETRIES),
+        sam_status::CHECK_CONDITION if !no_medium(r) => {}
+        _ => return Times(0),
     }
     let (key, asc, ascq) = parse_sense_hdr(&c.sense, c.sense_len as usize);
     match (key, asc, ascq) {
-        (sense_key::UNIT_ATTENTION, 0x29, _) if !io => ON_RESET,
-        _ if !io => PROBE,
-        (sense_key::UNIT_ATTENTION | sense_key::ABORTED_COMMAND, ..) => SD_MAX_RETRIES,
-        // Becoming ready
-        (sense_key::NOT_READY, 0x04, 0x01) => SD_MAX_RETRIES,
-        _ => 0,
+        (sense_key::UNIT_ATTENTION, 0x29, _) if !io => Times(ON_RESET),
+        _ if !io => Times(PROBE),
+        (sense_key::UNIT_ATTENTION | sense_key::ABORTED_COMMAND, ..) => Times(SD_MAX_RETRIES),
+        // Becoming ready, or an operation that ends by itself is running
+        (sense_key::NOT_READY, 0x04, 0x01 | 0x04..=0x09 | 0x11 | 0x14 | 0x1a | 0x1b | 0x1d) => {
+            Later
+        }
+        _ => Times(0),
     }
 }
 
@@ -121,7 +137,7 @@ mod ko {
     use hk_mod::gendisk::{
         BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, disk_name, major, register_blkdev,
     };
-    use hk_mod::sync::{Ida, ModuleOwner, msleep};
+    use hk_mod::sync::{Ida, ModuleOwner, monotonic_ns, msleep};
     use hk_mod::{try_arc, try_box};
 
     use hk_scsi_abi::{
@@ -131,7 +147,10 @@ mod ko {
         hk_scsi_dev_put, hk_scsi_disk_class, hk_scsi_driver_register, hk_scsi_driver_unregister,
     };
 
-    use super::{Outcome, Spin, no_medium, retries, spin, validate_geometry};
+    use super::{
+        Outcome, QUEUE_DELAY_MS, Retry, SD_MAX_RETRIES, Spin, no_medium, retry, spin,
+        validate_geometry,
+    };
 
     /// Minors per disk: whole disk + 15 partitions (Linux `SD_MINORS`).
     const SD_MINORS: u16 = 16;
@@ -174,18 +193,25 @@ mod ko {
             ok.then_some(out)
         }
 
-        /// Send `cmd`, again while `retries` says so
+        /// Send `cmd`, again while `retry` says so, for at most the time
+        /// its tries may take (Linux scsi_cmd_runtime_exceeced)
         fn run(&self, cmd: &HkScsiCmd, io: bool) -> Outcome {
+            let wait_ns = u64::from(SD_MAX_RETRIES + 1) * u64::from(cmd.timeout_ms) * 1_000_000;
+            let end = monotonic_ns() + wait_ns;
             let mut sent = 0;
             loop {
                 let mut comp = HkScsiCompletion::default();
                 // SAFETY: `self.raw`, `cmd`, and `comp` are valid.
                 let rc = unsafe { hk_scsi_dev_execute(self.raw, cmd, &raw mut comp) };
                 let r = if rc < 0 { Err(rc) } else { Ok(comp) };
-                if sent >= retries(&r, io) {
+                if monotonic_ns() >= end {
                     return r;
                 }
-                sent += 1;
+                match retry(&r, io) {
+                    Retry::Times(n) if sent >= n => return r,
+                    Retry::Times(_) => sent += 1,
+                    Retry::Later => msleep(QUEUE_DELAY_MS),
+                }
             }
         }
 
@@ -779,35 +805,48 @@ mod tests {
 
     #[test]
     fn a_transport_error_is_retried() {
+        use Retry::Times;
         for io in [true, false] {
-            assert_eq!(retries(&Err(EIO), io), 5);
-            assert_eq!(retries(&host(host_status::DID_ERROR), io), 5);
-            assert_eq!(retries(&Err(-19), io), 0, "no device");
-            assert_eq!(retries(&host(host_status::DID_NO_CONNECT), io), 0);
-            assert_eq!(retries(&host(host_status::DID_OK), io), 0, "good");
+            assert_eq!(retry(&Err(EIO), io), Times(5));
+            assert_eq!(retry(&host(host_status::DID_ERROR), io), Times(5));
+            assert_eq!(retry(&Err(-19), io), Times(0), "no device");
+            assert_eq!(retry(&host(host_status::DID_NO_CONNECT), io), Times(0));
+            assert_eq!(retry(&host(host_status::DID_OK), io), Times(0), "good");
         }
         // A probe command that timed out is not sent again
-        assert_eq!(
-            (
-                retries(&Err(ETIMEDOUT), true),
-                retries(&Err(ETIMEDOUT), false)
-            ),
-            (5, 0)
-        );
+        assert_eq!(retry(&Err(ETIMEDOUT), true), Times(5));
+        assert_eq!(retry(&Err(ETIMEDOUT), false), Times(0));
     }
 
     #[test]
     fn sense_decides_the_retries() {
+        use Retry::{Later, Times};
         use sense_key::*;
         for (r, io, probe) in [
-            (sense(UNIT_ATTENTION, 0x29, 0), 5, 10),
-            (sense(ABORTED_COMMAND, 0, 0), 5, 3),
-            (sense(NOT_READY, 0x04, 0x01), 5, 3),
-            (sense(NOT_READY, 0x3a, 0), 0, 0),
-            (sense(MEDIUM_ERROR, 0x11, 0), 0, 3),
-            (sense(ILLEGAL_REQUEST, 0x20, 0), 0, 3),
+            (sense(UNIT_ATTENTION, 0x29, 0), Times(5), Times(10)),
+            (sense(ABORTED_COMMAND, 0, 0), Times(5), Times(3)),
+            (sense(NOT_READY, 0x04, 0x01), Later, Times(3)),
+            (sense(NOT_READY, 0x04, 0x24), Times(0), Times(3)),
+            (sense(NOT_READY, 0x3a, 0), Times(0), Times(0)),
+            (sense(MEDIUM_ERROR, 0x11, 0), Times(0), Times(3)),
+            (sense(ILLEGAL_REQUEST, 0x20, 0), Times(0), Times(3)),
         ] {
-            assert_eq!((retries(&r, true), retries(&r, false)), (io, probe));
+            assert_eq!((retry(&r, true), retry(&r, false)), (io, probe));
+        }
+    }
+
+    /// A busy disk is waited for, not asked again at once
+    #[test]
+    fn busy_waits() {
+        for sam_status in [sam_status::BUSY, sam_status::TASK_SET_FULL] {
+            let r = Ok(HkScsiCompletion {
+                sam_status,
+                ..HkScsiCompletion::default()
+            });
+            assert_eq!(
+                (retry(&r, true), retry(&r, false)),
+                (Retry::Later, Retry::Later)
+            );
         }
     }
 
