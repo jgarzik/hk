@@ -1,16 +1,20 @@
 //! What the host takes from the wire and how it answers
 
+use hk_syscall::{AF_INET, sys_socket};
+
 use super::*;
 use crate::net::neigh_nl;
 use crate::net::packet::recv_ll;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::{self, ANY, SOL_IP, SOL_SOCKET, bind, close, cmsg_find, setint};
+use crate::net::snmp::{Mib, SNMP};
 
 pub fn run_tests() {
     in_netns(b"IP_BCAST_SELF", bcast_self);
     in_netns(b"IP_ZERO_BCAST", zero_bcast);
     in_netns(b"ICMP_REPLY_DF", reply_df);
     in_netns(b"ICMP_EE_INFO", ee_info);
+    in_netns(b"ICMP_ERR_PROTO_RAW", err_proto_raw);
     in_netns(b"IP_FRAG_ECN", frag_ecn);
     in_netns(b"ARP_SENDERS", arp_senders);
     in_netns(b"ARP_GARP_REPLY", garp_reply);
@@ -160,6 +164,55 @@ fn ee_info(name: &'static [u8]) -> bool {
             }
         }
     }
+    close(fd);
+    !t.failed()
+}
+
+/// An ICMP error about a packet of protocol 255 is an input error: no
+/// IPPROTO_RAW socket hears of it, and no path MTU changes (Linux
+/// icmp_socket_deliver, CVE-2026-46266; a reference kernel may be older)
+fn err_proto_raw(name: &'static [u8]) -> bool {
+    const IPPROTO_RAW: u8 = 255;
+    const IP_MTU: i32 = 14;
+    const EAGAIN: i64 = -11;
+    let mut t = T::new(name);
+    let Some(w) = Wire::new(&mut t) else {
+        return false;
+    };
+    let fd = sys_socket(AF_INET, SOCK_RAW, i32::from(IPPROTO_RAW)) as i32;
+    t.ok(b"socket", fd >= 0, i64::from(fd));
+    t.eq(b"IP_RECVERR", setint(fd, SOL_IP, sk::IP_RECVERR, 1), 0);
+    let errors = || Mib::read(SNMP).map_or(-1, |m| m.val(b"Icmp", b"InErrors"));
+    let before = errors();
+    for (tc, rest) in [((3, 1), [0; 4]), ((3, 4), [0, 0, 3, 0xe8])] {
+        let (mut m, mut p) = ([0u8; 64], [0u8; 96]);
+        let k = icmp_err(tc, rest, 1, (PEER, 2), &mut m);
+        m[8 + 9] = IPPROTO_RAW;
+        m[2..4].fill(0);
+        let c = csum(&m[..k]);
+        m[2..4].copy_from_slice(&c.to_be_bytes());
+        let k = Ip::new(IPPROTO_ICMP, PEER, ME).build(&m[..k], &mut p);
+        w.put_ip(&p[..k]);
+    }
+    for _ in 0..100 {
+        if errors() - before >= 2 {
+            break;
+        }
+        msleep(10);
+    }
+    let mut b = [0u8; 64];
+    let r = crate::net::icmp::recv_err(fd, &mut b).0;
+    close(fd);
+    if r >= 0 && crate::helpers::host_mode() {
+        // Not fixed there
+        return !t.failed();
+    }
+    t.eq(b"no error", r, EAGAIN);
+    t.eq(b"InErrors", errors() - before, 2);
+    let fd = sk::udp();
+    sk::connect(fd, PEER, 6604);
+    let mtu = sk::getint(fd, SOL_IP, IP_MTU).1;
+    t.eq(b"path MTU", i64::from(mtu), 1500);
     close(fd);
     !t.failed()
 }

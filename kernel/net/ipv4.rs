@@ -23,6 +23,8 @@ use crate::net::udp;
 
 /// IP protocol numbers
 pub const IPPROTO_ICMP: u8 = 1;
+/// Any protocol, for sockets that only send
+pub const IPPROTO_RAW: u8 = 255;
 pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 

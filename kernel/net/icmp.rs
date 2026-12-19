@@ -489,10 +489,8 @@ fn icmp_unreach(net: &NetNamespace, skb: &SkBuff) {
     let d = skb.data();
     let inner = &d[ICMP_HLEN..];
     let ihl = inner.first().map_or(0, |b| usize::from(b & 0x0f) * 4);
-    // Linux icmp_unreach / icmp_socket_deliver: a quote too short or
-    // mangled is an input error
-    if inner.len() < IP_HLEN_MIN || inner[0] >> 4 != 4 || ihl < IP_HLEN_MIN || inner.len() < ihl + 8
-    {
+    // A mangled quote is an input error
+    if inner.len() < IP_HLEN_MIN || inner[0] >> 4 != 4 || ihl < IP_HLEN_MIN {
         net.mib.icmp.inc(ICMP_MIB_INERRORS);
         return;
     }
@@ -506,6 +504,13 @@ fn icmp_unreach(net: &NetNamespace, skb: &SkBuff) {
         (icmp_type::PARAMETERPROB, _) => u32::from(d[4]),
         _ => 0,
     };
+    // So is one too short for the protocols, or of the protocol whose
+    // sockets only send: a forged one could change the path MTU through
+    // them (Linux icmp_socket_deliver)
+    if inner.len() < ihl + 8 || inner[9] == ipv4::IPPROTO_RAW {
+        net.mib.icmp.inc(ICMP_MIB_INERRORS);
+        return;
+    }
     let e = IcmpErr {
         ty,
         code,
