@@ -412,7 +412,7 @@ test-debian:
 # unwritten. An image of its own (it powers off instead of giving a
 # shell): target/dell.iso is never a test image. By hand, not in the gate
 check-dell:
-	@$(MAKE) iso MACHINE=dell MACHINE_CMDLINE=hk.diag=test ISO_OUT=target/dell-test.iso
+	@$(MAKE) iso MACHINE=dell MACHINE_CMDLINE="hk.diag=test usb_storage.delay_use=30" ISO_OUT=target/dell-test.iso
 	python3 -B tools/check-dell.py target/dell-test.iso
 
 # Unmodified Debian programs (OpenSSH, nginx, SQLite, Redis, Git) on

@@ -55,13 +55,17 @@ def stop(proc: subprocess.Popen) -> None:
 
 
 def check_inventory(tmp: Path) -> list[str]:
-    disk = tmp / "disk.img"
+    # The image's command line (delay_use) has the USB disk's own scan come
+    # long after its driver, as if it were slow to spin up
+    disk, usb = tmp / "disk.img", tmp / "usb.img"
     disk.write_bytes(os.urandom(1 << 20) * 8)
-    before = hashlib.sha256(disk.read_bytes()).digest()
+    usb.write_bytes(os.urandom(1 << 20) * 4)
+    before = [hashlib.sha256(d.read_bytes()).digest() for d in (disk, usb)]
     proc = qemu(
         "inventory", tmp,
         "-drive", f"id=d0,if=none,format=raw,file={disk}", "-device", "ide-hd,drive=d0,bus=ide.0",
         "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0",
+        "-drive", f"id=u0,if=none,format=raw,file={usb}", "-device", "usb-storage,drive=u0,bus=xhci.0",
         "-netdev", "user,id=n0,ipv6=off", "-device", "e1000e,netdev=n0",
     )
     try:
@@ -77,7 +81,8 @@ def check_inventory(tmp: Path) -> list[str]:
         "AHCI bound": r" 8086:2922 irq \d+ ahci$",
         "xHCI bound": r" 1b36:000d irq \d+ xhci_hcd$",
         "NIC bound": r" 8086:10d3 irq \d+ e1000e$",
-        "the disk, read-only": r"^sda 16384 READ-ONLY ",
+        "the disk, read-only": r"^sd[ab] 16384 READ-ONLY ",
+        "the USB disk, read-only": r"^sd[ab] 8192 READ-ONLY ",
         "the USB keyboard": r" 0627:0001 class ",
         "a DHCP lease": r"\binet 10\.0\.2\.15/",
     }
@@ -86,8 +91,8 @@ def check_inventory(tmp: Path) -> list[str]:
         errors.append("inventory: kernel panic")
     if "not bound" in log:
         errors.append("inventory: a device with a matching module has no driver")
-    if hashlib.sha256(disk.read_bytes()).digest() != before:
-        errors.append("inventory: the disk was written")
+    if [hashlib.sha256(d.read_bytes()).digest() for d in (disk, usb)] != before:
+        errors.append("inventory: a disk was written")
     return errors
 
 

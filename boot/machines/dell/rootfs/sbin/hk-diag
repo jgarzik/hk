@@ -28,6 +28,16 @@ modprobe -q sd_mod
 modprobe -q atkbd
 # Links, USB devices and disks need a moment after their drivers
 sleep 5
+# usb-storage looks for its disks later by itself, and one may take
+# minutes to spin up: scan now, which returns when they are all there
+for h in /sys/class/scsi_host/host*; do
+    case $(readlink -f "$h") in
+    */usb*)
+        echo "Waiting for the USB disks of ${h##*/}..."
+        echo "- - -" >"$h/scan"
+        ;;
+    esac
+done
 
 # A second line of defence: nothing here writes to a disk anyway
 for b in /sys/block/*; do
