@@ -276,6 +276,15 @@ impl Nexthop {
             NhKind::Group(g) => g.members.iter().any(|m| m.nh.any_good(key)),
         }
     }
+
+    /// The first member's device, gateway and scope, if it has a gateway
+    pub fn first_gw(&self) -> Option<(Arc<NetDevice>, Ipv4Addr, u8)> {
+        let kind = self.kind();
+        match kind.as_ref() {
+            NhKind::Single(e) => Some((e.dev.clone()?, e.gateway?, e.scope)),
+            NhKind::Group(g) => g.members.first()?.nh.first_gw(),
+        }
+    }
 }
 
 /// Per-namespace nexthop table (sorted by ascending `id`).
@@ -409,10 +418,11 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
             if net.fib.addr_type(gw) != RouteType::Unicast {
                 return Err(KernelError::InvalidArgument);
             }
+            RT_SCOPE_LINK
         } else {
-            fib::fib_check_nh_gw_for_dev(net, oif, gw, RT_SCOPE_UNIVERSE, cfg.flags)?;
+            let main = fib::RT_TABLE_MAIN;
+            fib::fib_check_nh_gw_for_dev(net, oif, gw, main, RT_SCOPE_UNIVERSE, cfg.flags)?.1
         }
-        RT_SCOPE_UNIVERSE
     } else {
         if cfg.flags & RTNH_F_ONLINK != 0 {
             return Err(KernelError::InvalidArgument);

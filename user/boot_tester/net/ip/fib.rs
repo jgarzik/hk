@@ -1,15 +1,20 @@
 //! Which route a lookup takes
 
 use super::*;
+use crate::net::neigh_nl;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::vdev::create_dummy_req;
 
 const RTM_DELLINK: u16 = 17;
 const RTA_MULTIPATH: u16 = 9;
 const RTA_TABLE: u16 = 15;
+const NLM_F_APPEND: u16 = 0x800;
+const NUD_FAILED: u16 = 0x20;
 
 pub fn run_tests() {
     in_netns(b"FIB_TOS_ORDER", tos_order);
+    in_netns(b"FIB_GW_TABLE", gw_table);
+    in_netns(b"FIB_DEAD_GW", dead_gw);
     in_netns(b"FIB_LINKDOWN", linkdown);
     in_netns(b"FIB_MPATH_DEVDEL", mpath_devdel);
 }
@@ -76,6 +81,61 @@ fn tos_order(name: &'static [u8]) -> bool {
         t.eq(b"TOS 0", gw_of(&mut w.nl, d, 0), 20);
         t.eq(b"TOS 8", gw_of(&mut w.nl, d, 8), 20);
     }
+    !t.failed()
+}
+
+/// A gateway may be reachable by the route's own table alone (Linux
+/// fib_check_nh_v4_gw)
+fn gw_table(name: &'static [u8]) -> bool {
+    const ENETUNREACH: i64 = -101;
+    const TABLE: u32 = 100;
+    let mut t = T::new(name);
+    let Some(mut w) = Wire::new(&mut t) else {
+        return false;
+    };
+    let any = ([0; 4], 0);
+    t.eq(
+        b"not reachable",
+        add_route(&mut w, any, 0, 1, TABLE),
+        ENETUNREACH,
+    );
+    let h = rtmsg(24, 0, RTPROT_BOOT, RT_SCOPE_LINK, RTN_UNICAST);
+    let mut r = Req::new(RTM_NEWROUTE, NLM_F_CREATE, &h);
+    r.attr(RTA_DST, &[10, 77, 0, 0])
+        .u32(RTA_OIF, w.host)
+        .u32(RTA_TABLE, TABLE);
+    t.eq(b"on link", i64::from(w.nl.ack(&mut r)), 0);
+    t.eq(b"by its table", add_route(&mut w, any, 0, 1, TABLE), 0);
+    !t.failed()
+}
+
+/// Of two default routes of one metric the second is used while the
+/// first one's gateway does not answer (Linux fib_select_default)
+fn dead_gw(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut w) = Wire::new(&mut t) else {
+        return false;
+    };
+    for gw in [30, 31] {
+        let g = [10, 66, 0, gw];
+        let f = NLM_F_CREATE | NLM_F_APPEND;
+        t.eq(
+            b"add",
+            i64::from(route(&mut w.nl, true, [0; 4], 0, g, w.host, f)),
+            0,
+        );
+    }
+    let far = [198, 51, 100, 1];
+    t.eq(b"first", gw_of(&mut w.nl, far, 0), 30);
+    let set = |w: &mut Wire, gw: u8, state: u16, ll| {
+        let ip = [10, 66, 0, gw];
+        let f = NLM_F_CREATE | 0x100;
+        neigh_nl::add(&mut w.nl, w.host, f, (state, 0), ip, ll, 0)
+    };
+    t.eq(b"30 fails", set(&mut w, 30, NUD_FAILED, None), 0);
+    t.eq(b"second", gw_of(&mut w.nl, far, 0), 31);
+    t.eq(b"30 back", set(&mut w, 30, 0x80, Some(PEER_MAC)), 0);
+    t.eq(b"first again", gw_of(&mut w.nl, far, 0), 30);
     !t.failed()
 }
 

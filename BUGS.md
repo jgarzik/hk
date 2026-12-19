@@ -235,12 +235,6 @@ Devices and interrupts:
   device passes every frame on the wire, whoever it is for, and the stack
   drops them (Linux virtnet_set_rx_mode).
 
-IPv4, ARP and routing:
-- A gateway is not looked up in the route's own table first (Linux
-  fib_check_nh_v4_gw).
-- A dead default gateway is not left for another of the same metric
-  (fib_select_default).
-
 Sockets and poll:
 - accept() at the system's file limit (ENFILE), or without memory for
   the file, drops the connection (`syscall.rs sys_accept4`: Linux

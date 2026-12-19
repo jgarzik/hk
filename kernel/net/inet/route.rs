@@ -242,6 +242,12 @@ fn output_fib(
         rt.rtype = RouteType::Local;
         return Ok(rt);
     }
+    // Linux fib_select_path
+    let res = if oif == 0 {
+        net.fib.select_default(res, &key)
+    } else {
+        res
+    };
     let nh = res.select_nh(&key, net.hash_mix)?;
     if saddr.is_unspecified() {
         saddr = match res.prefsrc {

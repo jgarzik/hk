@@ -36,7 +36,7 @@
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
 
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::util::list::Link;
@@ -144,6 +144,10 @@ pub struct FibNh {
     pub weight: u16,
     /// User-supplied `RTNH_F_*` flags (`RTNH_F_ONLINK`).
     pub flags: u32,
+    /// Scope of the route its gateway is reached by (Linux
+    /// fib_nh_scope; RT_SCOPE_NOWHERE for a local address, HOST without
+    /// a gateway)
+    pub scope: u8,
     /// Dynamic `RTNH_F_DEAD` mark set under RTNL, read locklessly on lookup.
     nh_flags: AtomicU32,
     /// Learned PMTU exceptions for this nexthop (Linux `nhc_exceptions`).
@@ -243,6 +247,9 @@ pub struct FibEntry {
     /// Dead because its preferred source or nexthop object went: announced
     /// when flushed (Linux fi->pfsrc_removed); under RTNL
     pfsrc_removed: AtomicBool,
+    /// Of the first of several default routes: which of them was used
+    /// last, -1 = none (Linux fa_default: a plain int, as racy)
+    default_idx: AtomicI32,
     /// On its table's entries (Linux fa_list)
     link: Link,
     /// Freed through it a grace period after it leaves its table
@@ -317,6 +324,16 @@ impl FibEntry {
             return nh.any_good(key);
         }
         self.nexthops.is_empty() || self.nexthops.iter().any(|nh| nh.good(key))
+    }
+
+    /// The first nexthop's device, gateway and scope, if it has a
+    /// gateway (Linux fib_info_nhc(fi, 0))
+    fn first_gw(&self) -> Option<(Arc<NetDevice>, Ipv4Addr, u8)> {
+        if let Some(ref nh) = self.nh_obj {
+            return nh.first_gw();
+        }
+        let nh = self.nexthops.first()?;
+        Some((Arc::clone(&nh.dev), nh.gateway?, nh.scope))
     }
 
     /// Select a concrete nexthop for `key` (single-hop, inline ECMP multipath,
@@ -438,6 +455,8 @@ pub struct FibTable {
     /// first, then by priority, then in insertion order (Linux a trie
     /// leaf's fa_list); read under RCU, changed under RTNL
     entries: RcuList<FibLink>,
+    /// Default routes (Linux tb_num_default), changed under RTNL
+    num_default: AtomicU32,
     /// On `Fib.tables`
     link: Link,
 }
@@ -449,6 +468,7 @@ impl FibTable {
         try_arc(Self {
             id,
             entries: RcuList::new(),
+            num_default: AtomicU32::new(0),
             link: Link::new(),
         })
     }
@@ -497,6 +517,77 @@ impl FibTable {
         Ok(None)
     }
 
+    /// Of several default routes, one whose gateway is not known to be
+    /// dead, the last resort being the one used least long ago (Linux
+    /// fib_select_default): what a lookup that found `res` uses in its
+    /// place, None to keep it
+    fn select_default(
+        &self,
+        g: &RcuReadGuard,
+        res: &FibEntry,
+        key: &FlowKey,
+    ) -> Option<Arc<FibEntry>> {
+        let mut d = DefaultWalk {
+            dflt: -1,
+            last_idx: -1,
+            last_resort: None,
+        };
+        // The route looked at before, and the first of all, which keeps
+        // the choice
+        let mut fi: Option<RcuRef<'_, FibEntry>> = None;
+        let mut first: Option<RcuRef<'_, FibEntry>> = None;
+        let mut order = -1;
+        let (mut last_prio, mut last_tos) = (res.priority, 0);
+        for fa in self.entries.iter_ref(g).filter(|e| e.dst_len == 0) {
+            if fa.tos != 0 && fa.tos != key.tos {
+                continue;
+            }
+            if fa.priority > last_prio && fa.tos == last_tos {
+                if last_tos != 0 {
+                    continue;
+                }
+                break;
+            }
+            if fa.dead() {
+                continue;
+            }
+            (last_tos, last_prio) = (fa.tos, fa.priority);
+            if fa.scope != res.scope || fa.rtype != RouteType::Unicast {
+                continue;
+            }
+            if !fa.first_gw().is_some_and(|(_, _, s)| s == RT_SCOPE_LINK) {
+                continue;
+            }
+            if let Some(prev) = fi {
+                if !d.dead(prev, order) {
+                    first?.default_idx.store(order, Relaxed);
+                    return Some(prev.get());
+                }
+            } else {
+                if !core::ptr::eq(fa.item(), res) {
+                    break;
+                }
+                d.dflt = fa.default_idx.load(Relaxed);
+                first = Some(fa);
+            }
+            fi = Some(fa);
+            order += 1;
+        }
+        let (Some(first), Some(prev)) = (first, fi) else {
+            return None;
+        };
+        if order <= 0 {
+            first.default_idx.store(-1, Relaxed);
+            return None;
+        }
+        if !d.dead(prev, order) {
+            first.default_idx.store(order, Relaxed);
+            return Some(prev.get());
+        }
+        first.default_idx.store(d.last_idx, Relaxed);
+        d.last_resort.map(RcuRef::get)
+    }
+
     /// Insert with Linux fib_table_insert's duplicate rules (RTNL held)
     fn insert(&self, new: &Arc<FibEntry>, nlflags: u16) -> Result<(), KernelError> {
         /// Where the route goes
@@ -531,6 +622,9 @@ impl FibTable {
             }
         };
         // RTNL keeps the entries as walked: the positions are still there
+        if new.dst_len == 0 && !matches!(at, At::Replace(_)) {
+            self.num_default.fetch_add(1, Relaxed);
+        }
         let new = Arc::clone(new);
         match at {
             At::Replace(f) => {
@@ -552,6 +646,45 @@ impl FibTable {
             }
         }
         Ok(())
+    }
+
+    /// A route left the table
+    fn removed(&self, e: &FibEntry) {
+        if e.dst_len == 0 {
+            self.num_default.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// `FibTable::select_default`'s search for a live gateway
+struct DefaultWalk<'a> {
+    /// The route used last (fa_default)
+    dflt: i32,
+    last_idx: i32,
+    last_resort: Option<RcuRef<'a, FibEntry>>,
+}
+
+impl<'a> DefaultWalk<'a> {
+    /// The gateway of `e`, the `order`th default route, may be dead by
+    /// its neighbour entry (Linux fib_detect_death)
+    fn dead(&mut self, e: RcuRef<'a, FibEntry>, order: i32) -> bool {
+        use crate::net::neigh::{key4, nud};
+        let Some((dev, gw, _)) = e.first_gw() else {
+            return false;
+        };
+        let Some(n) = crate::net::arp::arp_tbl().lookup(&dev, &key4(gw)) else {
+            return false;
+        };
+        let state = n.state();
+        let valid = state & nud::VALID != 0;
+        if state == nud::REACHABLE || (valid && order != self.dflt) {
+            return false;
+        }
+        if valid || (self.last_idx < 0 && order > self.dflt && state != nud::INCOMPLETE) {
+            self.last_resort = Some(e);
+            self.last_idx = order;
+        }
+        true
     }
 }
 
@@ -623,6 +756,16 @@ impl Fib {
         }
     }
 
+    /// Look up in table `id` alone, if it is another than main (Linux
+    /// fib_check_nh_v4_gw's first try); None also for an error route
+    fn lookup_own(&self, id: u32, key: &FlowKey) -> Option<Arc<FibEntry>> {
+        if id == RT_TABLE_UNSPEC || id == RT_TABLE_MAIN {
+            return None;
+        }
+        let g = crate::sync::rcu::read_lock();
+        self.lookup_table(&g, id, key).ok()?.map(RcuRef::get)
+    }
+
     /// Full lookup through the rules (Linux fib_lookup ->
     /// __fib_lookup -> fib_rules_lookup with fib4_rule_action and
     /// fib4_rule_suppress); ENETUNREACH when no rule decides. The route
@@ -646,6 +789,22 @@ impl Fib {
             KernelError::NoProcess => KernelError::NetworkUnreachable,
             e => e,
         })
+    }
+
+    /// The route to use where a lookup of `key` found `res`: itself, or
+    /// another default route if its gateway looks dead (Linux
+    /// fib_select_path's fib_select_default call)
+    pub fn select_default(&self, res: Arc<FibEntry>, key: &FlowKey) -> Arc<FibEntry> {
+        if res.dst_len != 0 || res.rtype != RouteType::Unicast || res.nh_count() > 1 {
+            return res;
+        }
+        let g = crate::sync::rcu::read_lock();
+        match self.get_table(&g, res.table) {
+            Some(t) if t.num_default.load(Relaxed) > 1 => {
+                t.select_default(&g, &res, key).unwrap_or(res)
+            }
+            _ => res,
+        }
     }
 
     /// Linux inet_addr_type: classify `addr` by the local table
@@ -718,6 +877,7 @@ impl Fib {
         let mut n = 0;
         for t in self.tables(&g) {
             n += t.entries.remove_all(FibEntry::dead, |u| {
+                t.removed(u.item());
                 // Within the reserved capacity: no allocation under the
                 // list's lock
                 if u.item().pfsrc_removed.load(Relaxed) && pfsrc.len() < pfsrc.capacity() {
@@ -736,7 +896,10 @@ impl Fib {
         id: u32,
         pred: impl FnMut(&FibEntry) -> bool,
     ) -> Option<RcuUnlinked<FibLink>> {
-        self.tables.find(|t| t.id == id)?.entries.remove_first(pred)
+        let t = self.tables.find(|t| t.id == id)?;
+        let gone = t.entries.remove_first(pred)?;
+        t.removed(gone.item());
+        Some(gone)
     }
 }
 
@@ -802,6 +965,7 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
         flags: cfg.flags,
         fib_flags: AtomicU32::new(0),
         pfsrc_removed: AtomicBool::new(false),
+        default_idx: AtomicI32::new(-1),
         link: Link::new(),
         rcu: RcuHead::new(),
     };
@@ -850,8 +1014,8 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
             if hop.flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN) != 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            let dev = if let Some(gw) = hop.gateway {
-                fib_check_nh_gw_for_dev(net, hop.oif, gw, cfg.scope, hop.flags)?
+            let (dev, scope) = if let Some(gw) = hop.gateway {
+                fib_check_nh_gw_for_dev(net, hop.oif, gw, cfg.table, cfg.scope, hop.flags)?
             } else {
                 if hop.flags & RTNH_F_ONLINK != 0 {
                     return Err(KernelError::InvalidArgument);
@@ -860,13 +1024,14 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
                 if !dev.is_up() {
                     return Err(KernelError::NetworkDown);
                 }
-                dev
+                (dev, RT_SCOPE_HOST)
             };
             e.nexthops.push(FibNh {
                 dev,
                 gateway: hop.gateway,
                 weight: hop.weight.max(1),
                 flags: hop.flags,
+                scope,
                 nh_flags: AtomicU32::new(0),
                 exceptions: try_arc(NhExceptions::default())?,
             });
@@ -885,11 +1050,13 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
             gateway: None,
             weight: 1,
             flags: cfg.flags,
+            scope: RT_SCOPE_NOWHERE,
             nh_flags: AtomicU32::new(0),
             exceptions: try_arc(NhExceptions::default())?,
         });
     } else if let Some(gw) = cfg.gateway {
-        let dev = fib_check_nh_gw_for_dev(net, cfg.oif, gw, cfg.scope, cfg.flags)?;
+        let (dev, scope) =
+            fib_check_nh_gw_for_dev(net, cfg.oif, gw, cfg.table, cfg.scope, cfg.flags)?;
         e.nexthops
             .try_reserve_exact(1)
             .map_err(|_| KernelError::OutOfMemory)?;
@@ -898,6 +1065,7 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
             gateway: Some(gw),
             weight: 1,
             flags: cfg.flags,
+            scope,
             nh_flags: AtomicU32::new(0),
             exceptions: try_arc(NhExceptions::default())?,
         });
@@ -917,6 +1085,7 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
             gateway: None,
             weight: 1,
             flags: cfg.flags,
+            scope: RT_SCOPE_HOST,
             nh_flags: AtomicU32::new(0),
             exceptions: try_arc(NhExceptions::default())?,
         });
@@ -931,15 +1100,17 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
 }
 
 /// Gateway nexthop check (Linux fib_check_nh_v4_gw): the gateway must be
-/// reachable by a link/host-scope route (ENETUNREACH otherwise), through
-/// an up device (ENETDOWN)
+/// reachable by a link/host-scope route (ENETUNREACH otherwise) of the
+/// route's own table `table`, else of any, through an up device
+/// (ENETDOWN). The device and the nexthop's scope.
 pub(crate) fn fib_check_nh_gw_for_dev(
     net: &NetNamespace,
     oif: u32,
     gw: Ipv4Addr,
+    table: u32,
     scope: u8,
     flags: u32,
-) -> Result<Arc<NetDevice>, KernelError> {
+) -> Result<(Arc<NetDevice>, u8), KernelError> {
     if flags & RTNH_F_ONLINK != 0 {
         if scope >= RT_SCOPE_LINK {
             return Err(KernelError::InvalidArgument);
@@ -951,7 +1122,7 @@ pub(crate) fn fib_check_nh_gw_for_dev(
         if net.fib.addr_type(gw) != RouteType::Unicast {
             return Err(KernelError::InvalidArgument);
         }
-        return Ok(dev);
+        return Ok((dev, RT_SCOPE_LINK));
     }
     let key = FlowKey {
         daddr: gw,
@@ -961,7 +1132,10 @@ pub(crate) fn fib_check_nh_gw_for_dev(
         ignore_linkstate: true,
         ..Default::default()
     };
-    let res = net.fib.lookup(&key)?;
+    let res = match net.fib.lookup_own(table, &key) {
+        Some(r) => r,
+        None => net.fib.lookup(&key)?,
+    };
     if res.rtype != RouteType::Unicast && res.rtype != RouteType::Local {
         return Err(KernelError::InvalidArgument);
     }
@@ -972,7 +1146,7 @@ pub(crate) fn fib_check_nh_gw_for_dev(
     if !dev.is_up() {
         return Err(KernelError::NetworkDown);
     }
-    Ok(dev)
+    Ok((dev, res.scope))
 }
 
 /// Add a route (Linux fib_table_insert); notifies RTNLGRP_IPV4_ROUTE
@@ -1511,6 +1685,7 @@ mod tests {
             flags: 0,
             fib_flags: AtomicU32::new(0),
             pfsrc_removed: AtomicBool::new(false),
+            default_idx: AtomicI32::new(-1),
             link: Link::new(),
             rcu: RcuHead::new(),
         }
