@@ -2112,8 +2112,8 @@ fn fill_route_tb(
         }
         if let NhKind::Single(ref s) = *nh.kind() {
             rflags |= nh.flags();
-            if s.dev.as_ref().is_some_and(|d| !d.carrier_ok()) && e.rtype == RouteType::Unicast {
-                rflags |= RTNH_F_LINKDOWN;
+            if e.rtype == RouteType::Unicast {
+                rflags |= s.dev.as_ref().map_or(0, |d| linkdown_flags(d));
             }
         }
     } else if e.nexthops.len() == 1 {
@@ -2122,8 +2122,8 @@ fn fill_route_tb(
         if nh.is_dead() {
             rflags |= RTNH_F_DEAD;
         }
-        if !nh.dev.carrier_ok() && e.rtype == RouteType::Unicast {
-            rflags |= RTNH_F_LINKDOWN;
+        if e.rtype == RouteType::Unicast {
+            rflags |= linkdown_flags(&nh.dev);
         }
     }
     let table8 = u8::try_from(tb).unwrap_or(RT_TABLE_COMPAT);
@@ -2146,6 +2146,19 @@ fn fill_route_tb(
             nb.msg_cancel(m);
             Err(err)
         }
+    }
+}
+
+/// The flags of a nexthop through `dev` for its carrier: LINKDOWN
+/// without one, and DEAD if lookups skip it then (Linux
+/// fib_nexthop_info)
+fn linkdown_flags(dev: &NetDevice) -> u32 {
+    if dev.carrier_ok() {
+        0
+    } else if crate::net::inet::fib::linkdown_ignored(dev) {
+        RTNH_F_LINKDOWN | RTNH_F_DEAD
+    } else {
+        RTNH_F_LINKDOWN
     }
 }
 
@@ -2222,9 +2235,7 @@ fn route_attrs(nb: &mut NlBuf<'_>, e: &FibEntry, tb: u32) -> Result<(), KernelEr
                             if m.nh.is_dead() {
                                 mf |= RTNH_F_DEAD;
                             }
-                            if !dev.carrier_ok() {
-                                mf |= RTNH_F_LINKDOWN;
-                            }
+                            mf |= linkdown_flags(dev);
                             put_rtnh(nb, dev.ifindex(), s.gateway, m.weight, mf)?;
                         }
                     }
@@ -2241,9 +2252,7 @@ fn route_attrs(nb: &mut NlBuf<'_>, e: &FibEntry, tb: u32) -> Result<(), KernelEr
             if nh.is_dead() {
                 nf |= RTNH_F_DEAD;
             }
-            if !nh.dev.carrier_ok() {
-                nf |= RTNH_F_LINKDOWN;
-            }
+            nf |= linkdown_flags(&nh.dev);
             put_rtnh(nb, nh.oif(), nh.gateway, u32::from(nh.weight), nf)?;
         }
         nb.nest_end(nest)?;

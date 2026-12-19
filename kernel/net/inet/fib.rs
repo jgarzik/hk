@@ -166,6 +166,25 @@ impl FibNh {
     fn clear_dead(&self) {
         self.nh_flags.fetch_and(!RTNH_F_DEAD, Relaxed);
     }
+
+    /// It may be used for `key` (Linux fib_lookup_good_nhc)
+    fn good(&self, key: &FlowKey) -> bool {
+        !self.is_dead()
+            && (key.ignore_linkstate || !linkdown_ignored(&self.dev))
+            && (key.oif == 0 || self.oif() == key.oif)
+    }
+}
+
+/// `dev` has no carrier and its routes are to be skipped then (Linux
+/// RTNH_F_LINKDOWN with ip_ignore_linkdown: the device's own or the
+/// "all" ignore_routes_with_linkdown). The flag is the carrier itself
+/// here, not a copy kept in each nexthop.
+pub fn linkdown_ignored(dev: &NetDevice) -> bool {
+    use crate::net::inet::devconf::{ci, orconf};
+    !dev.carrier_ok()
+        && dev
+            .net()
+            .is_some_and(|net| orconf(&net, &dev.in_dev().cnf, ci::IGNORE_ROUTES_WITH_LINKDOWN))
 }
 
 /// One multipath hop in a [`FibConfig`] request (`RTA_MULTIPATH`).
@@ -291,17 +310,13 @@ impl FibEntry {
         self.first_dev().map_or(0, |d| d.ifindex())
     }
 
-    /// Whether any live nexthop matches output interface `oif` (0 = any).
-    pub fn matches_oif(&self, oif: u32) -> bool {
-        if oif == 0 {
-            return true;
-        }
+    /// Whether any nexthop may be used for `key` (Linux
+    /// fib_table_lookup's loop over fib_lookup_good_nhc).
+    fn any_good(&self, key: &FlowKey) -> bool {
         if let Some(ref nh) = self.nh_obj {
-            return nh.matches_oif(oif);
+            return nh.any_good(key);
         }
-        self.nexthops
-            .iter()
-            .any(|nh| !nh.is_dead() && nh.oif() == oif)
+        self.nexthops.is_empty() || self.nexthops.iter().any(|nh| nh.good(key))
     }
 
     /// Select a concrete nexthop for `key` (single-hop, inline ECMP multipath,
@@ -316,7 +331,7 @@ impl FibEntry {
         }
         if self.nexthops.len() == 1 {
             let nh = &self.nexthops[0];
-            if nh.is_dead() || (key.oif != 0 && nh.oif() != key.oif) {
+            if !nh.good(key) {
                 return Err(KernelError::NetworkUnreachable);
             }
             return Ok(SelectedNh {
@@ -325,34 +340,17 @@ impl FibEntry {
                 exceptions: Arc::clone(&nh.exceptions),
             });
         }
-        let mut total_up: u64 = 0;
-        let mut total_any: u64 = 0;
-        for nh in &self.nexthops {
-            if nh.is_dead() || (key.oif != 0 && nh.oif() != key.oif) {
-                continue;
-            }
-            total_any += u64::from(nh.weight);
-            if nh.dev.is_up() && nh.dev.carrier_ok() {
-                total_up += u64::from(nh.weight);
-            }
-        }
-        let (use_up, total) = if total_up > 0 {
-            (true, total_up)
-        } else if total_any > 0 {
-            (false, total_any)
-        } else {
+        // The weights of the usable hops share the hash range (Linux
+        // fib_rebalance, fib_select_multipath)
+        let usable = || self.nexthops.iter().filter(|nh| nh.good(key));
+        let total: u64 = usable().map(|nh| u64::from(nh.weight)).sum();
+        if total == 0 {
             return Err(KernelError::NetworkUnreachable);
-        };
+        }
         let target = u64::from(hash) % total;
         let mut acc: u64 = 0;
         let mut fallback: Option<SelectedNh> = None;
-        for nh in &self.nexthops {
-            if nh.is_dead() || (key.oif != 0 && nh.oif() != key.oif) {
-                continue;
-            }
-            if use_up && !(nh.dev.is_up() && nh.dev.carrier_ok()) {
-                continue;
-            }
+        for nh in usable() {
             let cand = SelectedNh {
                 dev: Arc::clone(&nh.dev),
                 gateway: nh.gateway,
@@ -428,14 +426,17 @@ pub struct FlowKey {
     pub proto: u8,
     pub sport: u16,
     pub dport: u16,
+    /// Take routes whose device has no carrier in any case (Linux
+    /// FIB_LOOKUP_IGNORE_LINKSTATE)
+    pub ignore_linkstate: bool,
 }
 
 /// One routing table (Linux struct fib_table)
 pub struct FibTable {
     pub id: u32,
-    /// Routes, longest prefix first; within a prefix by priority, then
-    /// in insertion order (Linux a trie leaf's fa_list); read under
-    /// RCU, changed under RTNL
+    /// Routes, longest prefix first; within a prefix the highest TOS
+    /// first, then by priority, then in insertion order (Linux a trie
+    /// leaf's fa_list); read under RCU, changed under RTNL
     entries: RcuList<FibLink>,
     /// On `Fib.tables`
     link: Link,
@@ -488,7 +489,7 @@ impl FibTable {
             {
                 return Err(KernelError::InvalidArgument);
             }
-            if key.oif != 0 && !e.matches_oif(key.oif) {
+            if !e.any_good(key) {
                 continue;
             }
             return Ok(Some(e));
@@ -540,9 +541,13 @@ impl FibTable {
             At::Before(f) => self.entries.insert_before(new, |x| core::ptr::eq(x, f)),
             At::After(l) => self.entries.insert_after(new, |x| core::ptr::eq(x, l)),
             At::Sorted => {
-                let (len, dst, prio) = (new.dst_len, new.dst, new.priority);
+                // Linux fib_find_alias
+                let (len, dst, tos, prio) = (new.dst_len, new.dst, new.tos, new.priority);
                 self.entries.insert_before(new, |x| {
-                    x.dst_len < len || (x.dst_len == len && x.dst == dst && x.priority > prio)
+                    x.dst_len < len
+                        || (x.dst_len == len
+                            && x.dst == dst
+                            && (x.tos < tos || (x.tos == tos && x.priority > prio)))
                 });
             }
         }
@@ -953,6 +958,7 @@ pub(crate) fn fib_check_nh_gw_for_dev(
         oif,
         scope: scope.saturating_add(1).max(RT_SCOPE_LINK),
         iif: crate::net::inet::route::LOOPBACK_IFINDEX,
+        ignore_linkstate: true,
         ..Default::default()
     };
     let res = net.fib.lookup(&key)?;

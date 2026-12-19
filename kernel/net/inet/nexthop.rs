@@ -264,15 +264,16 @@ impl Nexthop {
         }
     }
 
-    /// Whether any live member matches output interface `oif`.
-    pub fn matches_oif(&self, oif: u32) -> bool {
-        if oif == 0 {
-            return true;
-        }
+    /// Whether any member may be used for `key` (Linux
+    /// nexthop_get_nhc_lookup)
+    pub fn any_good(&self, key: &fib::FlowKey) -> bool {
         let kind = self.kind();
         match kind.as_ref() {
-            NhKind::Single(e) => e.dev.as_ref().is_some_and(|d| d.ifindex() == oif),
-            NhKind::Group(g) => g.members.iter().any(|m| m.nh.matches_oif(oif)),
+            NhKind::Single(e) => e.dev.as_ref().is_some_and(|d| {
+                (key.ignore_linkstate || !fib::linkdown_ignored(d))
+                    && (key.oif == 0 || d.ifindex() == key.oif)
+            }),
+            NhKind::Group(g) => g.members.iter().any(|m| m.nh.any_good(key)),
         }
     }
 }

@@ -176,7 +176,8 @@ No IP forwarding: net.ipv4.conf.*.forwarding
 hosts are still dropped (no ip_forward / ip_route_input forwarding
 path). Of the net.ipv4.conf.* attributes (`net/inet/devconf.rs`) only
 forwarding, proxy_arp, proxy_arp_pvlan, medium_id, route_localnet (in
-input-route checks), arp_evict_nocarrier and promote_secondaries act;
+input-route checks), arp_evict_nocarrier, ignore_routes_with_linkdown
+and promote_secondaries act;
 the rest are kept and shown only (rp_filter, accept/send/secure_redirects, accept_source_route,
 accept_local, log_martians, arp_filter / announce / ignore / accept /
 notify, shared_media, bootp_relay, tag, src_valid_mark,
@@ -235,14 +236,10 @@ Devices and interrupts:
   drops them (Linux virtnet_set_rx_mode).
 
 IPv4, ARP and routing:
-- Routes are not ordered by TOS: a TOS-0 route hides one with a TOS for
-  the same prefix (Linux fib_find_alias).
 - A gateway is not looked up in the route's own table first (Linux
   fib_check_nh_v4_gw).
 - A dead default gateway is not left for another of the same metric
   (fib_select_default).
-- `ignore_routes_with_linkdown` is stored and never read: a lookup takes
-  a route whose device has no carrier (Linux fib_lookup_good_nhc).
 
 Sockets and poll:
 - accept() at the system's file limit (ENFILE), or without memory for
