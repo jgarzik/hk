@@ -10,6 +10,7 @@
 //! refused (logged in BUGS.md).
 
 use crate::net::ethernet::ETH_HLEN;
+use crate::net::skb::data::View;
 use crate::util::error::KernelError;
 
 use super::ring::{TP_STATUS_CSUM_VALID, TP_STATUS_CSUMNOTREADY};
@@ -72,9 +73,9 @@ impl VnetHdr {
 /// Where a TCP/UDP checksum of an IPv4 frame lives: (start, offset)
 /// from the link header (Linux skb_checksum_start_offset, csum_offset
 /// of a CHECKSUM_PARTIAL skb)
-pub fn csum_loc(frame: &[u8]) -> Option<(u16, u16)> {
-    let ip = frame.get(ETH_HLEN..)?;
-    if frame.get(12..14)? != [0x08, 0x00] || ip.len() < 20 {
+pub fn csum_loc(frame: View<'_>) -> Option<(u16, u16)> {
+    let ip = frame.bytes::<20>(ETH_HLEN)?;
+    if frame.be16(12)? != 0x0800 {
         return None;
     }
     let start = (ETH_HLEN + usize::from(ip[0] & 0xf) * 4) as u16;
@@ -87,7 +88,7 @@ pub fn csum_loc(frame: &[u8]) -> Option<(u16, u16)> {
 
 /// Linux virtio_net_hdr_from_skb (no GSO, has_data_valid): from a
 /// frame's tp_status checksum bits
-pub fn from_frame(csum: u32, frame: &[u8]) -> VnetHdr {
+pub fn from_frame(csum: u32, frame: View<'_>) -> VnetHdr {
     let mut h = VnetHdr::default();
     if csum & TP_STATUS_CSUMNOTREADY != 0 {
         if let Some((start, off)) = csum_loc(frame) {

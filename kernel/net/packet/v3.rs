@@ -19,6 +19,7 @@
 //! `Weak` to its socket; it is stopped (sync) after a ring is swapped
 //! out, and finding no V3 ring it does not re-arm.
 
+use crate::net::skb::data::View;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{Ordering, fence};
 
@@ -362,7 +363,7 @@ impl PacketSock {
         &self,
         t: &Tap<'_>,
         proto: u16,
-        data: &[u8],
+        data: View<'_>,
         snaplen: usize,
         status: u32,
     ) {
@@ -397,7 +398,11 @@ impl PacketSock {
             );
         }
         if snaplen > 0 {
-            b.copy_in(off + macoff, &data[..snaplen]);
+            let mut at = off + macoff;
+            for d in data.first(snaplen).pieces() {
+                b.copy_in(at, d);
+                at += d.len();
+            }
         }
         let (sec, nsec) = now_ts();
         let st = b.read::<u32>(off + 20) | status;

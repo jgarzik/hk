@@ -99,8 +99,11 @@ impl PacketSock {
             dev_name(&t.dev.name()),
             t.frame.len(),
         );
-        let Some(skb) = frame_skb(&t.frame[..snap], cb, self.sk.drops.load(Ordering::Relaxed))
-        else {
+        let Some(skb) = frame_skb(
+            t.frame.first(snap),
+            cb,
+            self.sk.drops.load(Ordering::Relaxed),
+        ) else {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
         };

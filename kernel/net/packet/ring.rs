@@ -29,6 +29,7 @@ use crate::mm::shared::{PgVec, SharedRegion};
 use crate::mm::vma::{VmHold, VmOps};
 use crate::net::dev::Tap;
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
+use crate::net::skb::data::View;
 use crate::net::socket::{AF_PACKET, SOCK_DGRAM};
 use crate::util::error::KernelError;
 
@@ -367,7 +368,7 @@ impl PacketSock {
     /// next free ring frame, or count a drop. `data` is what the socket
     /// sees (from the link header for SOCK_RAW, the network header for
     /// SOCK_DGRAM), `snaplen` its length after the filter.
-    pub(super) fn tpacket_rcv(&self, t: &Tap<'_>, proto: u16, data: &[u8], snaplen: usize) {
+    pub(super) fn tpacket_rcv(&self, t: &Tap<'_>, proto: u16, data: View<'_>, snaplen: usize) {
         if self.ring_room() == Room::None {
             self.drops.fetch_add(1, Ordering::Relaxed);
             return;
@@ -451,7 +452,11 @@ impl PacketSock {
             );
         }
         if snaplen > 0 {
-            f.r.copy_in(f.off + macoff, &data[..snaplen]);
+            let mut at = f.off + macoff;
+            for d in data.first(snaplen).pieces() {
+                f.r.copy_in(at, d);
+                at += d.len();
+            }
         }
         let ns = crate::net::dgram::now();
         let (sec, nsec) = (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
@@ -500,7 +505,7 @@ impl PacketSock {
             halen: ETH_ALEN as u8,
             addr: [0; 8],
         };
-        sll.addr[..ETH_ALEN].copy_from_slice(&t.frame[6..12]);
+        let _ = t.frame.copy_bits(6, &mut sll.addr[..ETH_ALEN]);
         sll
     }
 }

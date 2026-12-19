@@ -336,11 +336,8 @@ impl Sock {
         let Some(f) = filter else {
             return true;
         };
-        let data = skb.data();
-        let (frame, net_off) = match (
-            skb.mac_view().map(|v| v.linear()),
-            skb.network_view().map(|v| v.linear()),
-        ) {
+        let data = skb.view();
+        let (frame, net_off) = match (skb.mac_view(), skb.network_view()) {
             (Some(mac), Some(nh)) => (mac, mac.len().saturating_sub(nh.len())),
             (Some(mac), None) => (mac, 0),
             (None, Some(nh)) => (nh, 0),

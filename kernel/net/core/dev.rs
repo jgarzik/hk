@@ -55,6 +55,7 @@ use spin::Once;
 
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, PktType};
+use crate::net::skb::data::View;
 use crate::net::skb::{SkBuff, SkbQueue};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
@@ -80,8 +81,8 @@ pub type PacketHandler = fn(Box<SkBuff>);
 /// frames after classification, transmitted ones as PACKET_OUTGOING
 pub struct Tap<'a> {
     pub dev: &'a Arc<NetDevice>,
-    /// The frame from its link-layer header
-    pub frame: &'a [u8],
+    /// The frame from its link-layer header, perhaps with fragments
+    pub frame: View<'a>,
     pub pkt_type: PktType,
     /// Sending socket of an outgoing frame (`SkBuff::owner`), 0 if none
     pub owner: usize,
@@ -98,7 +99,7 @@ pub struct Tap<'a> {
 impl Tap<'_> {
     /// What a socket filter sees of the frame, its packet bytes being
     /// `data` (Linux: the skb as the packet hook gets it)
-    pub fn filter_ctx<'a>(&'a self, data: &'a [u8], proto: u16) -> crate::net::filter::Ctx<'a> {
+    pub fn filter_ctx<'a>(&'a self, data: View<'a>, proto: u16) -> crate::net::filter::Ctx<'a> {
         let ifindex = self.dev.ifindex();
         let out = self.pkt_type == crate::net::ethernet::PktType::Outgoing;
         crate::net::filter::Ctx {
@@ -706,7 +707,7 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
     };
 
     // Taps (AF_PACKET) see every frame, including other hosts' frames
-    if let Some(frame) = skb.mac_view().map(|v| v.linear()) {
+    if let Some(frame) = skb.mac_view() {
         deliver_taps(&Tap {
             dev: &dev,
             frame,
@@ -741,7 +742,7 @@ pub fn dev_queue_xmit(skb: Box<SkBuff>) -> Result<(), crate::util::error::Kernel
     if dev.is_up() {
         deliver_taps(&Tap {
             dev: &dev,
-            frame: skb.data(),
+            frame: skb.view(),
             pkt_type: PktType::Outgoing,
             owner: skb.owner,
             csum_partial: skb.csum_partial,

@@ -137,12 +137,16 @@ impl Frags {
     }
 }
 
-/// A packet's bytes to read: linear ones, then fragments (Linux
-/// skb_header_pointer and skb_copy_bits on an skb)
+/// A packet's bytes to read, or a range of them: linear ones, then
+/// fragments (Linux skb_header_pointer and skb_copy_bits on an skb)
+///
+/// # Invariants
+/// `off + len` is at most the bytes of `head` and `frags`.
 #[derive(Clone, Copy, Default)]
 pub struct View<'a> {
     head: &'a [u8],
     frags: Option<&'a Frags>,
+    off: usize,
     len: usize,
 }
 
@@ -151,6 +155,7 @@ impl<'a> From<&'a [u8]> for View<'a> {
         Self {
             head,
             frags: None,
+            off: 0,
             len: head.len(),
         }
     }
@@ -165,23 +170,42 @@ impl<'a> View<'a> {
         self.len == 0
     }
 
-    /// The linear part
+    /// The range from `n` on (empty past the end)
+    pub fn skip(self, n: usize) -> Self {
+        let n = n.min(self.len);
+        Self {
+            off: self.off + n,
+            len: self.len - n,
+            ..self
+        }
+    }
+
+    /// The first `n` bytes of the range, or all of it
+    pub fn first(self, n: usize) -> Self {
+        Self {
+            len: self.len.min(n),
+            ..self
+        }
+    }
+
+    /// The linear part of the range
     pub fn head(&self) -> &'a [u8] {
-        self.head
+        let h = &self.head[self.off.min(self.head.len())..];
+        &h[..h.len().min(self.len)]
     }
 
     /// All of a packet that is linear by construction; panics on one
     /// with fragments
     #[track_caller]
     pub fn linear(&self) -> &'a [u8] {
-        assert!(self.head.len() == self.len, "skb: a paged packet");
-        self.head
+        let h = self.head();
+        assert!(h.len() == self.len, "skb: a paged packet");
+        h
     }
 
-    /// The bytes [off, off + len), piece by piece in order (cut at the
-    /// end of the packet)
-    pub fn pieces(&self, off: usize, len: usize) -> impl Iterator<Item = &'a [u8]> + use<'a> {
-        let (mut skip, mut left) = (off, len);
+    /// The bytes, piece by piece in order
+    pub fn pieces(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        let (mut skip, mut left) = (self.off, self.len);
         let frags = self.frags.into_iter().flat_map(Frags::iter);
         core::iter::once(self.head)
             .chain(frags.map(Frag::data))
@@ -194,22 +218,30 @@ impl<'a> View<'a> {
             })
     }
 
-    /// Copy the bytes at `off` to `to` (Linux skb_copy_bits); false, and
-    /// `to` partly written, if there are fewer
+    /// Copy the bytes at `off` to `to` (Linux skb_copy_bits); false,
+    /// and `to` unchanged, if there are fewer
     #[must_use]
     pub fn copy_bits(&self, off: usize, to: &mut [u8]) -> bool {
+        if off.checked_add(to.len()).is_none_or(|e| e > self.len) {
+            return false;
+        }
         let mut at = 0;
-        for d in self.pieces(off, to.len()) {
+        for d in self.skip(off).first(to.len()).pieces() {
             to[at..at + d.len()].copy_from_slice(d);
             at += d.len();
         }
-        at == to.len()
+        true
     }
 
     /// The `N` bytes at `off`, None past the end
     pub fn bytes<const N: usize>(&self, off: usize) -> Option<[u8; N]> {
         let mut b = [0; N];
         self.copy_bits(off, &mut b).then_some(b)
+    }
+
+    /// The big-endian 16 bits at `off`
+    pub fn be16(&self, off: usize) -> Option<u16> {
+        self.bytes(off).map(u16::from_be_bytes)
     }
 }
 
@@ -361,6 +393,7 @@ impl SkbData {
         View {
             head,
             frags: self.frags.as_deref(),
+            off: 0,
             len: head.len() + self.data_len,
         }
     }
@@ -1066,8 +1099,22 @@ mod tests {
                 }
             }
             let (off, n) = (r.below(m.len() + 1), r.below(m.len() + 1));
-            let v: Vec<u8> = d.view().pieces(off, n).flatten().copied().collect();
-            assert_eq!(v, &m[off..(off + n).min(m.len())]);
+            let v: Vec<u8> = d
+                .view()
+                .skip(off)
+                .first(n)
+                .pieces()
+                .flatten()
+                .copied()
+                .collect();
+            let want = &m[off..(off + n).min(m.len())];
+            assert_eq!(v, want);
+            let r = d.view().skip(off).first(n);
+            assert_eq!((r.len(), r.head()), (want.len(), &want[..r.head().len()]));
+            assert_eq!(
+                r.bytes::<4>(1),
+                want.get(1..5).map(|b| [b[0], b[1], b[2], b[3]])
+            );
         }
         assert!(done > 5000, "{done} operations done");
     }
@@ -1088,13 +1135,7 @@ mod tests {
         };
         let d = make();
         assert_eq!(d.network_offset(), Some(20));
-        let whole: Vec<u8> = d
-            .mac_view()
-            .unwrap()
-            .pieces(0, 99)
-            .flatten()
-            .copied()
-            .collect();
+        let whole: Vec<u8> = d.mac_view().unwrap().pieces().flatten().copied().collect();
         assert_eq!(whole, (0..40).collect::<Vec<u8>>());
         // More room, enough, only the network header's, none
         for (room, mac, nh) in [

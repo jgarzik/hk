@@ -17,6 +17,7 @@ use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNO
 use crate::net::dev::Tap;
 use crate::net::ethernet::{ETH_HLEN, PktType};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
+use crate::net::skb::data::View;
 use crate::net::sock::Sock;
 use crate::net::socket::SOCK_RAW;
 use crate::util::error::KernelError;
@@ -32,20 +33,23 @@ use super::ring::{TP_STATUS_CSUMNOTREADY, TP_STATUS_USER};
 /// addresses, protocol and, unless a fragment, TCP/UDP/SCTP ports;
 /// other frames by EtherType. Keyed by a boot-time random seed, as
 /// Linux's hashrnd (Linux uses siphash over flow_keys)
-pub(super) fn flow_hash(frame: &[u8], symmetric: bool) -> u32 {
+pub(super) fn flow_hash(frame: View<'_>, symmetric: bool) -> u32 {
     static SEED: spin::Once<u32> = spin::Once::new();
     let seed = *SEED.call_once(crate::random::get_random_u32);
     let ty = eth_proto(frame);
-    let ip = frame.get(ETH_HLEN..).unwrap_or(&[]);
-    if ty != 0x0800 || ip.len() < 20 || ip[0] >> 4 != 4 {
+    let Some(ip) = frame
+        .bytes::<20>(ETH_HLEN)
+        .filter(|ip| ty == 0x0800 && ip[0] >> 4 == 4)
+    else {
         return crate::util::jhash::jhash_1word(u32::from(ty), seed);
-    }
+    };
     let mut src = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
     let mut dst = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
     let proto = ip[9];
     let frag = u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0;
     let ihl = usize::from(ip[0] & 0xf) * 4;
-    let (mut sp, mut dp) = match (proto, (ihl >= 20).then(|| ip.get(ihl..ihl + 4)).flatten()) {
+    let ports = (ihl >= 20).then(|| frame.bytes::<4>(ETH_HLEN + ihl));
+    let (mut sp, mut dp) = match (proto, ports.flatten()) {
         (6 | 17 | 132, Some(p)) if !frag => (
             u16::from_be_bytes([p[0], p[1]]),
             u16::from_be_bytes([p[2], p[3]]),
@@ -246,7 +250,7 @@ pub fn deliver(
         if m.data.len() < vnet {
             return Err(KernelError::InvalidArgument);
         }
-        let h = super::vnet::from_frame(cb.csum, data).bytes();
+        let h = super::vnet::from_frame(cb.csum, data.into()).bytes();
         m.data.put(0, &h[..vnet])?;
     }
     let n = m.data.put(vnet, data)?;
@@ -345,11 +349,11 @@ impl PacketTable {
 }
 
 /// EtherType of a frame as Linux eth_type_trans reports it
-fn eth_proto(frame: &[u8]) -> u16 {
-    let ty = u16::from_be_bytes([frame[12], frame[13]]);
+fn eth_proto(frame: View<'_>) -> u16 {
+    let ty = frame.be16(12).unwrap_or(0);
     if ty >= 0x600 {
         ty
-    } else if frame.get(14..16) == Some(&[0xff, 0xff]) {
+    } else if frame.be16(14) == Some(0xffff) {
         ETH_P_802_3
     } else {
         ETH_P_802_2
@@ -382,7 +386,7 @@ impl PacketSock {
             return self.rcv_spkt(t, proto);
         }
         let raw = self.sk.stype == SOCK_RAW;
-        let data = if raw { t.frame } else { &t.frame[ETH_HLEN..] };
+        let data = if raw { t.frame } else { t.frame.skip(ETH_HLEN) };
         let mut snap = data.len();
         // The filter is cloned out and run with no lock held (an `if let`
         // scrutinee's guard would live across the run)
@@ -412,7 +416,8 @@ impl PacketSock {
         };
         // No memory for the copy: dropped and counted (Linux packet_rcv's
         // failed skb_clone(GFP_ATOMIC) goes to drop_n_acct)
-        let Some(skb) = frame_skb(&data[..snap], cb, self.sk.drops.load(Ordering::Relaxed)) else {
+        let Some(skb) = frame_skb(data.first(snap), cb, self.sk.drops.load(Ordering::Relaxed))
+        else {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             self.drops.fetch_add(1, Ordering::Relaxed);
             return;
@@ -427,9 +432,11 @@ impl PacketSock {
 /// A queued copy of a tapped frame's `data`, allocated GFP_ATOMIC (a
 /// receive or transmit path, possibly under a socket's lock) and
 /// wrapped in its `Arc` before any queue lock
-pub(super) fn frame_skb(data: &[u8], cb: PktCb, drops: u32) -> Option<Arc<SkBuff>> {
+pub(super) fn frame_skb(data: View<'_>, cb: PktCb, drops: u32) -> Option<Arc<SkBuff>> {
     let mut skb = SkBuff::alloc(0, data.len(), Gfp::ATOMIC)?;
-    skb.put_slice(data)?;
+    if !data.copy_bits(0, skb.put(data.len())?) {
+        return None;
+    }
     skb.cb = SkbCb::Pkt(cb);
     skb.tstamp = crate::net::dgram::now();
     skb.dropcount = drops;

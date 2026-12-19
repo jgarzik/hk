@@ -233,7 +233,7 @@ fn ctx<'a>(t: &'a Tap<'_>, proto: u16) -> Ctx<'a> {
     let data = if t.pkt_type == PktType::Outgoing {
         t.frame
     } else {
-        &t.frame[crate::net::ethernet::ETH_HLEN..]
+        t.frame.skip(crate::net::ethernet::ETH_HLEN)
     };
     t.filter_ctx(data, proto)
 }
