@@ -226,13 +226,10 @@ Compared side by side with Linux; none is reproduced yet. Each needs its
 test first. Worst first within a group.
 
 Devices and interrupts:
-- ITS command errors are ignored: `alloc_msi` returns a vector that may
-  never fire (`arch/aarch64/gic_its.rs`).
 - virtio_net negotiates no control queue (VIRTIO_NET_F_CTRL_RX): the
   device passes every frame on the wire, whoever it is for, and the stack
   drops them (Linux virtnet_set_rx_mode).
-- virtio_net uses INTx only (Linux vp_find_vqs tries MSI-X first), and
-  MSIs of removed devices print "Unhandled LPI" in every arm64 boot.
+- virtio_net uses INTx only (Linux vp_find_vqs tries MSI-X first).
 
 IPv4, ARP and routing:
 - **Deleting a device that is one hop of a multipath route hangs**
