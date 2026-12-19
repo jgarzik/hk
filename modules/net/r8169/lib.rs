@@ -300,7 +300,6 @@ mod driver {
                 let mut rx = self.rx.lock();
                 let rx = rx.as_mut().ok_or(ENODEV)?;
                 rx.reset_descriptors();
-                rx.napi_off = false;
                 rx.dma_addr_raw()
             };
             let tx_dma = {
@@ -325,6 +324,9 @@ mod driver {
             } else {
                 nd.carrier_off();
             }
+            if let Some(rx) = self.rx.lock().as_mut() {
+                rx.napi_off = false;
+            }
             if let Some(napi) = self.napi_ref() {
                 napi.enable();
             }
@@ -347,9 +349,12 @@ mod driver {
 
         fn set_promisc(&self, enable: bool) {
             let io = self.io();
+            let running = self.netdev().is_some_and(|d| d.is_running());
             let mut hw = self.hw.lock();
             hw.promisc = enable;
-            hw.apply_rx_mode(&io, [0xFFFF_FFFF, 0xFFFF_FFFF]);
+            if running {
+                hw.apply_rx_mode(&io, [0xFFFF_FFFF, 0xFFFF_FFFF]);
+            }
         }
 
         fn free_rings(&self) {
@@ -479,12 +484,7 @@ mod driver {
 
     impl R8169Bound {
         fn shutdown(&self) {
-            let name = self
-                .netdev
-                .lock()
-                .as_ref()
-                .map(NetDevRegistration::name)
-                .unwrap_or_default();
+            let name = self.device.netdev().map(|d| d.name()).unwrap_or_default();
             let polls = self.device.napi_ref().map_or(0, NapiHandle::polls);
             printkln!(
                 "r8169: {} irqs={} not_ours={} napi_polls={}",
@@ -694,6 +694,9 @@ mod driver {
         let napi_box = try_box(NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
             weak_dev.upgrade().map_or(0, |d| d.poll(budget))
         })?)?;
+        // Match Linux netif_napi_add(): start disabled until open() enables it
+        // after hw_start(), preventing shared-INTx ISRs from scheduling poll() early.
+        napi_box.disable();
         device
             .napi
             .store(Box::into_raw(napi_box), Ordering::Release);
@@ -701,9 +704,8 @@ mod driver {
         let cleanup_napi = |d: &R8169| {
             let p = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
             if !p.is_null() {
-                // SAFETY: NAPI was never scheduled or was disabled; `p` came from `Box::into_raw`.
+                // SAFETY: NAPI started disabled and was never enabled; `p` came from `Box::into_raw`.
                 unsafe {
-                    (*p).disable();
                     drop(Box::from_raw(p));
                 }
             }

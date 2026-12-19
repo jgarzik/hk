@@ -37,9 +37,12 @@ pub mod desc_bit {
 
 /// RX descriptor `opts1` / `opts2` status flags.
 pub mod rx_bit {
-    pub const BCAST: u32 = 1 << 27;
+    /// Multicast Address Received (MAR, bit 27).
+    pub const MCAST: u32 = 1 << 27;
+    /// Physical Address Matched (PAM, bit 26).
     pub const PAM: u32 = 1 << 26;
-    pub const MCAST: u32 = 1 << 25;
+    /// Broadcast Address Received (BAR, bit 25).
+    pub const BCAST: u32 = 1 << 25;
     pub const RWT: u32 = 1 << 22;
     pub const RES: u32 = 1 << 21;
     pub const RUNT: u32 = 1 << 20;
@@ -318,7 +321,7 @@ impl<R: DescRing<RxDesc>, B: DescBuf> RxRing<R, B> {
             desc,
             bufs,
             next: 0,
-            napi_off: false,
+            napi_off: true,
         };
         ring.reset_descriptors();
         ring

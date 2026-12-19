@@ -131,7 +131,7 @@ impl ParsedFirmware {
                 return Err(FwError::BadLength);
             }
             let count = data.len() / FW_OPCODE_SIZE;
-            let ver_end = fallback_name.len().min(RTL_VER_SIZE);
+            let ver_end = fallback_name.floor_char_boundary(fallback_name.len().min(RTL_VER_SIZE));
             (String::from(&fallback_name[..ver_end]), data, count)
         };
 
@@ -160,6 +160,7 @@ impl ParsedFirmware {
         let mut read_count: u16 = 0;
         let mut pc: usize = 0;
         let mut steps: usize = 0;
+        let mut total_delay_ms: u64 = 0;
 
         while pc < self.actions.len() {
             if steps >= max_steps {
@@ -244,7 +245,14 @@ impl ParsedFirmware {
                     pc += 1 + usize::from(regno);
                 }
                 FwOpcode::PhyDelayMs => {
-                    io.delay_ms(u64::from(data));
+                    // Cap per-op (50 ms) and cumulative (500 ms) busy-wait
+                    // so a crafted blob cannot spin indefinitely under RTNL + hw mutex.
+                    let rem = 500u64.saturating_sub(total_delay_ms);
+                    let ms = u64::from(data).min(50).min(rem);
+                    if ms > 0 {
+                        io.delay_ms(ms);
+                        total_delay_ms += ms;
+                    }
                     pc += 1;
                 }
             }

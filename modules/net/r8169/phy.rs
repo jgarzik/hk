@@ -344,6 +344,15 @@ impl HwState {
         // Ensure page selector starts at standard MII page 0 (some BIOSes leave it dirty).
         self.phy_write(io, mii::PAGE_SELECT, 0);
 
+        // Wake the PHY before applying firmware or paged config (Linux rtl8169_init_phy:
+        // phy_resume clears BMCR_PDOWN before r8169_hw_phy_config / rtl_apply_firmware,
+        // which also runs the RTL8168g ERI 0x1A8 suspend quirk).
+        let bmcr = self.phy_read(io, mii::BMCR).unwrap_or(0);
+        if bmcr & mii::BMCR_PDOWN != 0 {
+            self.phy_write(io, mii::BMCR, bmcr & !mii::BMCR_PDOWN);
+            io.delay_ms(1);
+        }
+
         if let Some(fw) = fw {
             self.apply_firmware(io, fw)?;
         }
@@ -524,6 +533,15 @@ impl HwState {
             io.write8(reg::MTPS, mtps::EARLY_SIZE);
         } else {
             io.write8(reg::MTPS, mtps::TX_PACKET_MAX);
+        }
+
+        if (self.mac_version as u32) >= (MacVersion::Ver32 as u32) {
+            // Disable PCIe ClkReq and ASPM before EPHY / PHY configuration
+            // (Linux rtl_hw_start / rtl_hw_start_8168g_1).
+            let cfg2 = io.read8(reg::CONFIG2);
+            io.write8(reg::CONFIG2, cfg2 & !config::CFG2_CLK_REQ_EN);
+            let cfg5 = io.read8(reg::CONFIG5);
+            io.write8(reg::CONFIG5, cfg5 & !config::CFG5_ASPM_EN);
         }
 
         if self.mac_version.is_8168g_up() {

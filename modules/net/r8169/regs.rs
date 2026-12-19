@@ -353,6 +353,7 @@ impl MacVersion {
             Self::Ver34
                 | Self::Ver35
                 | Self::Ver36
+                | Self::Ver37
                 | Self::Ver38
                 | Self::Ver40
                 | Self::Ver41
