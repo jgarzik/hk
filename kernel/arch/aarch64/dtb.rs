@@ -8,8 +8,10 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::cpu::MPIDR_HWID_BITMASK;
 use crate::arch::{HwCpuId, phys_to_virt};
-use crate::dt::DeviceTree;
+use crate::dt::{DeviceTree, Node};
+use crate::util::cpumask::NR_CPUS;
 
 /// Physical address of the boot DTB (0: none); set once by `set_boot`
 static DTB_PHYS: AtomicU64 = AtomicU64::new(0);
@@ -35,103 +37,150 @@ pub fn boot_phys() -> u64 {
 pub struct DtInfo {
     /// Physical base of the GIC distributor
     pub gic_base: u64,
-    /// The CPUs' MPIDR affinities
+    /// The CPUs' MPIDR affinities, the boot CPU's first
     pub cpus: Vec<HwCpuId>,
 }
 
-impl DtInfo {
-    /// QEMU virt's, for a boot without a usable DTB
-    pub fn qemu_virt() -> Self {
-        Self {
-            gic_base: 0x0800_0000,
-            cpus: (0..4).collect(),
-        }
-    }
-}
-
-/// Parse the DTB's hardware description; None without a usable one
-pub fn parse_dtb() -> Option<DtInfo> {
-    let dt = DeviceTree::from_fdt(blob()?).ok()?;
-
-    // Extract GIC distributor base address
-    let gic_base = extract_gic_base(&dt)?;
-
+/// The machine's interrupt controller and CPUs. Without a usable DTB:
+/// QEMU virt's GIC, and the boot CPU alone, as nothing names another
+pub fn parse_dtb() -> DtInfo {
+    let dt = blob().and_then(|b| DeviceTree::from_fdt(b).ok());
+    let boot = super::cpu::hw_id();
+    let Some(dt) = dt else {
+        crate::printkln!("DTB: none usable, booting CPU {boot:#x} alone");
+        return DtInfo {
+            gic_base: GicDt::QEMU_VIRT_DIST.0,
+            cpus: alloc::vec![boot],
+        };
+    };
     // PCI INTx routing (host bridge interrupt-map)
     super::pci_irq::init_from_dt(&dt);
-
-    let cpus = extract_cpus(&dt);
-    (!cpus.is_empty()).then_some(DtInfo { gic_base, cpus })
+    let mut cpus = smp_init_cpus(&dt, boot, |hwid, why| {
+        crate::printkln!("DTB: CPU {hwid:#x}: {why}");
+    });
+    if cpus.len() > NR_CPUS {
+        crate::printkln!("DTB: {} CPUs, using {NR_CPUS}", cpus.len());
+        cpus.truncate(NR_CPUS);
+    }
+    let gic = parse_gic(&dt).map_or(GicDt::QEMU_VIRT_DIST.0, |g| g.dist.0);
+    crate::printkln!("DTB: GIC at {:#x}, {} CPUs", gic, cpus.len());
+    DtInfo {
+        gic_base: gic,
+        cpus,
+    }
 }
 
-/// Extract GIC distributor base address from DTB
-fn extract_gic_base(dt: &DeviceTree<'_>) -> Option<u64> {
-    // Look for GICv3: compatible = "arm,gic-v3"
-    let gic_nodes = dt.find_compatible("arm,gic-v3");
-    if let Some(gic) = gic_nodes.first()
-        && let Some((Some(addr), _)) = gic.reg()
-    {
-        return Some(addr);
-    }
+/// A GICv3's register regions, as (physical base, size) (Linux
+/// Documentation/devicetree/bindings/interrupt-controller/arm,gic-v3.yaml)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GicDt {
+    pub dist: (u64, u64),
+    /// Redistributor regions: each holds frames for some of the CPUs
+    pub rdists: Vec<(u64, u64)>,
+    /// Bytes from one redistributor to the next; 0: as GICR_TYPER tells
+    pub stride: u64,
+}
 
-    // Fallback: Look for GICv2 variants
-    for compat in &["arm,gic-400", "arm,cortex-a15-gic", "arm,cortex-a9-gic"] {
-        let nodes = dt.find_compatible(compat);
-        if let Some(gic) = nodes.first()
-            && let Some((Some(addr), _)) = gic.reg()
-        {
-            return Some(addr);
+impl GicDt {
+    const QEMU_VIRT_DIST: (u64, u64) = (0x0800_0000, 0x1_0000);
+
+    /// QEMU virt's, for a boot without a usable DTB
+    fn qemu_virt() -> Self {
+        Self {
+            dist: Self::QEMU_VIRT_DIST,
+            rdists: alloc::vec![(0x080A_0000, 0xF6_0000)],
+            stride: 0,
         }
     }
-
-    None
 }
 
-/// Extract CPU list from DTB /cpus node
-fn extract_cpus(dt: &DeviceTree<'_>) -> Vec<HwCpuId> {
-    let mut cpus = Vec::new();
+/// The first `arm,gic-v3` node (Linux gic_of_init): `reg` is the
+/// distributor, then `#redistributor-regions` (default 1) regions, then
+/// the CPU interface frames of the GICv2 compatibility mode
+fn parse_gic(dt: &DeviceTree<'_>) -> Option<GicDt> {
+    let node = dt
+        .find_compatible("arm,gic-v3")
+        .into_iter()
+        .find(|n| n.is_available())?;
+    let nr = node
+        .property("#redistributor-regions")
+        .and_then(|p| p.as_u32())
+        .unwrap_or(1) as usize;
+    let mut regs = dt.reg_ranges(&node).into_iter();
+    let dist = regs.next()?;
+    let rdists: Vec<_> = regs.take(nr).collect();
+    if rdists.is_empty() {
+        return None;
+    }
+    let stride = node
+        .property("redistributor-stride")
+        .and_then(|p| p.as_u64())
+        .unwrap_or(0);
+    Some(GicDt {
+        dist,
+        rdists,
+        stride,
+    })
+}
 
-    let Some(cpus_node) = dt.find_node("/cpus") else {
-        return cpus;
+/// The machine's GIC
+pub fn gic() -> GicDt {
+    blob()
+        .and_then(|b| DeviceTree::from_fdt(b).ok())
+        .and_then(|dt| parse_gic(&dt))
+        .unwrap_or_else(GicDt::qemu_virt)
+}
+
+/// The usable CPU nodes and their hardware ids, `reg` read with the
+/// `#address-cells` of /cpus (Linux for_each_of_cpu_node,
+/// of_get_cpu_hwid); None: no usable `reg`. "disabled" CPUs are listed:
+/// they are only off until PSCI starts them
+fn cpu_nodes<'a>(dt: &DeviceTree<'a>) -> impl Iterator<Item = (Option<HwCpuId>, Node<'a>)> {
+    let cpus = dt.find_node("/cpus");
+    let cells = cpus.map_or(0, |n| n.cells().0);
+    let is_cpu = |n: &Node<'_>| {
+        n.name().split('@').next() == Some("cpu")
+            || n.property("device_type").and_then(|p| p.as_str()) == Some("cpu")
     };
+    cpus.into_iter()
+        .flat_map(|n| n.children())
+        .filter(move |n| is_cpu(n) && !n.is_failed())
+        .map(move |n| {
+            let hwid = n.regs((cells, 0)).next().map(|(id, _)| id);
+            (hwid.filter(|id| id & !MPIDR_HWID_BITMASK == 0), n)
+        })
+}
 
-    for cpu_child in cpus_node.children() {
-        // Check device_type property (should be "cpu")
-        let is_cpu = cpu_child
-            .property("device_type")
-            .and_then(|p| p.as_str())
-            .map(|s| s == "cpu")
-            .unwrap_or(false);
-
-        if !is_cpu {
-            // Also check if node name starts with "cpu@"
-            let name = cpu_child.name();
-            if !name.starts_with("cpu@") && name != "cpu" {
-                continue;
-            }
-        }
-
-        // Get CPU ID from reg property
-        let cpu_id: u32 = if let Some(reg_prop) = cpu_child.property("reg") {
-            reg_prop.as_u32().unwrap_or(0)
-        } else {
-            continue; // Skip CPUs without reg property
+/// The CPUs to bring up, the boot CPU `boot` first, then the others in
+/// device tree order (Linux smp_init_cpus, of_parse_and_init_cpus,
+/// smp_cpu_setup). If the tree does not list the boot CPU its ids cannot
+/// be trusted, and no other is started. `bad` hears of each id left out
+fn smp_init_cpus(
+    dt: &DeviceTree<'_>,
+    boot: HwCpuId,
+    mut bad: impl FnMut(HwCpuId, &str),
+) -> Vec<HwCpuId> {
+    let mut cpus = alloc::vec![boot];
+    let mut bootcpu_valid = false;
+    for (hwid, node) in cpu_nodes(dt) {
+        let Some(hwid) = hwid else {
+            bad(!0, "missing or bad reg property");
+            continue;
         };
-
-        // Check if CPU is enabled (status != "disabled")
-        let enabled = cpu_child
-            .property("status")
-            .and_then(|s| s.as_str())
-            .map(|s| s != "disabled")
-            .unwrap_or(true);
-
-        if enabled {
-            cpus.push(HwCpuId::from(cpu_id));
+        if hwid == boot && !bootcpu_valid {
+            bootcpu_valid = true;
+        } else if cpus.contains(&hwid) {
+            bad(hwid, "duplicate reg property");
+        } else if node.property("enable-method").and_then(|p| p.as_str()) != Some("psci") {
+            bad(hwid, "enable-method is not psci");
+        } else {
+            cpus.push(hwid);
         }
     }
-
-    // Sort by CPU ID for consistency
-    cpus.sort_unstable();
-
+    if !bootcpu_valid {
+        bad(boot, "missing boot CPU, not enabling secondaries");
+        cpus.truncate(1);
+    }
     cpus
 }
 
@@ -430,48 +479,20 @@ pub fn init_numa_topology() -> bool {
     }
 
     // Extract CPU NUMA affinity from /cpus/cpu@N nodes
-    if let Some(cpus_node) = dt.find_node("/cpus") {
-        for cpu_child in cpus_node.children() {
-            let name = cpu_child.name();
-            if !name.starts_with("cpu@") && name != "cpu" {
-                continue;
-            }
+    for (hwid, cpu) in cpu_nodes(&dt) {
+        if let Some(hwid) = hwid
+            && let Some(node_id) = cpu.property("numa-node-id").and_then(|p| p.as_u32())
+            && (node_id as usize) < MAX_NUMA_NODES
+        {
+            found_numa = true;
+            // By MPIDR affinity: the logical CPU joins at bring-up
+            topology.set_hwid_node(hwid, node_id);
 
-            // Check if this is actually a CPU node
-            let is_cpu = cpu_child
-                .property("device_type")
-                .and_then(|p| p.as_str())
-                .map(|s| s == "cpu")
-                .unwrap_or(name.starts_with("cpu@") || name == "cpu");
-
-            if !is_cpu {
-                continue;
-            }
-
-            // Its MPIDR affinity, from reg (one or two cells)
-            let hwid = match cpu_child.property("reg") {
-                Some(reg) if reg.data().len() >= 8 => reg.as_u64().unwrap_or(0),
-                Some(reg) => u64::from(reg.as_u32().unwrap_or(0)),
-                None => continue,
-            };
-            let hwid = hwid & super::cpu::MPIDR_HWID_BITMASK;
-
-            // Get numa-node-id if present
-            if let Some(numa_prop) = cpu_child.property("numa-node-id")
-                && let Some(node_id) = numa_prop.as_u32()
-            {
-                let node_id = node_id as usize;
-                if node_id < MAX_NUMA_NODES {
-                    found_numa = true;
-                    // By MPIDR affinity: the logical CPU joins at bring-up
-                    topology.set_hwid_node(hwid, node_id as u32);
-
-                    // Ensure node exists
-                    if topology.nodes[node_id].is_none() {
-                        topology.nodes[node_id] = Some(NumaNode::new(node_id as u32));
-                        topology.node_online_mask |= 1u64 << node_id;
-                    }
-                }
+            // Ensure node exists
+            let slot = &mut topology.nodes[node_id as usize];
+            if slot.is_none() {
+                *slot = Some(NumaNode::new(node_id));
+                topology.node_online_mask |= 1u64 << node_id;
             }
         }
     }
@@ -765,100 +786,147 @@ pub fn extract_gic_its() -> Option<ItsDtInfo> {
 mod tests {
     use super::*;
 
-    /// Build a minimal valid FDT containing an optional `arm,gic-v3-its` node
-    /// and a `pci-host-ecam-generic` node with `msi-map`.
-    fn build_its_fdt(with_its: bool) -> alloc::vec::Vec<u8> {
-        let mut strings = alloc::vec::Vec::new();
-        let mut add_str = |s: &str| -> u32 {
-            let off = strings.len() as u32;
-            strings.extend_from_slice(s.as_bytes());
-            strings.push(0);
-            off
-        };
-        let s_addr = add_str("#address-cells");
-        let s_size = add_str("#size-cells");
-        let s_compat = add_str("compatible");
-        let s_reg = add_str("reg");
-        let s_phandle = add_str("phandle");
-        let s_msimap = add_str("msi-map");
+    use crate::dt::builder::Fdt;
 
-        let mut st = alloc::vec::Vec::new();
-        let push_u32 = |v: &mut alloc::vec::Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
-        let pad4 = |v: &mut alloc::vec::Vec<u8>| {
-            while v.len() % 4 != 0 {
-                v.push(0);
-            }
-        };
-        let begin_node = |v: &mut alloc::vec::Vec<u8>, name: &str| {
-            push_u32(v, 1);
-            v.extend_from_slice(name.as_bytes());
-            v.push(0);
-            pad4(v);
-        };
-        let end_node = |v: &mut alloc::vec::Vec<u8>| push_u32(v, 2);
-        let prop = |v: &mut alloc::vec::Vec<u8>, name_off: u32, data: &[u8]| {
-            push_u32(v, 3);
-            push_u32(v, data.len() as u32);
-            push_u32(v, name_off);
-            v.extend_from_slice(data);
-            pad4(v);
-        };
-
-        // Root node
-        begin_node(&mut st, "");
-        prop(&mut st, s_addr, &2u32.to_be_bytes());
-        prop(&mut st, s_size, &2u32.to_be_bytes());
-
-        // PCIe host bridge with msi-map = <0 0x8006 0x100 0x2000>
-        begin_node(&mut st, "pcie@10000000");
-        prop(&mut st, s_compat, b"pci-host-ecam-generic\0");
-        let mut mmap = alloc::vec::Vec::new();
-        push_u32(&mut mmap, 0);
-        push_u32(&mut mmap, 0x8006);
-        push_u32(&mut mmap, 0x100);
-        push_u32(&mut mmap, 0x2000);
-        prop(&mut st, s_msimap, &mmap);
-        end_node(&mut st);
-
+    /// An optional `arm,gic-v3-its` node and a `pci-host-ecam-generic`
+    /// node with `msi-map`
+    fn build_its_fdt(with_its: bool) -> Vec<u8> {
+        let mut f = Fdt::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("pcie@10000000")
+            .str("compatible", "pci-host-ecam-generic")
+            .cells("msi-map", &[0, 0x8006, 0x100, 0x2000])
+            .end();
         if with_its {
-            begin_node(&mut st, "intc@8000000");
-            prop(&mut st, s_addr, &2u32.to_be_bytes());
-            prop(&mut st, s_size, &2u32.to_be_bytes());
-            begin_node(&mut st, "its@8080000");
-            prop(&mut st, s_compat, b"arm,gic-v3-its\0");
-            prop(&mut st, s_phandle, &0x8006u32.to_be_bytes());
-            let mut reg = alloc::vec::Vec::new();
-            reg.extend_from_slice(&0x0808_0000u64.to_be_bytes());
-            reg.extend_from_slice(&0x0002_0000u64.to_be_bytes());
-            prop(&mut st, s_reg, &reg);
-            end_node(&mut st);
-            end_node(&mut st);
+            f = f
+                .begin("intc@8000000")
+                .cells("#address-cells", &[2])
+                .cells("#size-cells", &[2])
+                .begin("its@8080000")
+                .str("compatible", "arm,gic-v3-its")
+                .cells("phandle", &[0x8006])
+                .cells("reg", &[0, 0x0808_0000, 0, 0x2_0000])
+                .end()
+                .end();
         }
+        f.end().build()
+    }
 
-        end_node(&mut st);
-        push_u32(&mut st, 9); // FDT_END
+    /// /cpus with `cells` address cells and a node per `(reg, status,
+    /// enable-method)`
+    fn build_cpus(cells: u32, cpus: &[(&[u32], &str, &str)]) -> Vec<u8> {
+        let mut f = Fdt::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("cpus")
+            .cells("#address-cells", &[cells])
+            .cells("#size-cells", &[0])
+            .begin("cpu-map")
+            .end();
+        for (reg, status, method) in cpus {
+            f = f.begin("cpu@x").str("device_type", "cpu").cells("reg", reg);
+            f = f.str("status", status).str("enable-method", method).end();
+        }
+        f.end().end().build()
+    }
 
-        // Header (40 bytes) + empty memrsvmap (16 bytes) + struct + strings
-        let off_mem_rsvmap = 40u32;
-        let off_dt_struct = off_mem_rsvmap + 16;
-        let off_dt_strings = off_dt_struct + st.len() as u32;
-        let totalsize = off_dt_strings + strings.len() as u32;
+    /// The CPUs brought up from `blob`, and the complaints
+    fn init_cpus(blob: &[u8], boot: HwCpuId) -> (Vec<HwCpuId>, Vec<HwCpuId>) {
+        let dt = DeviceTree::from_fdt(blob).unwrap();
+        let mut bad = Vec::new();
+        (smp_init_cpus(&dt, boot, |id, _| bad.push(id)), bad)
+    }
 
-        let mut fdt = alloc::vec::Vec::new();
-        push_u32(&mut fdt, 0xd00d_feed);
-        push_u32(&mut fdt, totalsize);
-        push_u32(&mut fdt, off_dt_struct);
-        push_u32(&mut fdt, off_dt_strings);
-        push_u32(&mut fdt, off_mem_rsvmap);
-        push_u32(&mut fdt, 17); // version
-        push_u32(&mut fdt, 16); // last_comp_version
-        push_u32(&mut fdt, 0); // boot_cpuid_phys
-        push_u32(&mut fdt, strings.len() as u32);
-        push_u32(&mut fdt, st.len() as u32);
-        fdt.extend_from_slice(&[0u8; 16]); // memrsvmap terminator
-        fdt.extend_from_slice(&st);
-        fdt.extend_from_slice(&strings);
-        fdt
+    /// Two-cell ids keep Aff3 and Aff1; the boot CPU is found by its
+    /// whole affinity and comes first, the rest stay in tree order
+    #[test]
+    fn cpus_by_full_affinity() {
+        let ok = "okay";
+        let blob = build_cpus(
+            2,
+            &[
+                (&[0, 0x0], ok, "psci"),
+                (&[0, 0x100], ok, "psci"),
+                (&[1, 0x0], "disabled", "psci"),
+                (&[0, 0x101], "fail", "psci"),
+                (&[0, 0x1], ok, "psci"),
+            ],
+        );
+        let (cpus, bad) = init_cpus(&blob, 0x100);
+        assert_eq!(cpus, [0x100, 0x0, 0x1_0000_0000, 0x1]);
+        assert!(bad.is_empty());
+    }
+
+    #[test]
+    fn one_cell_cpus() {
+        let blob = build_cpus(1, &[(&[0], "okay", ""), (&[0x10001], "okay", "psci")]);
+        assert_eq!(init_cpus(&blob, 0).0, [0, 0x10001]);
+    }
+
+    /// Duplicates, ids with bits outside the affinity fields, a `reg` too
+    /// short and CPUs PSCI does not start are left out
+    #[test]
+    fn bad_cpus_are_left_out() {
+        let blob = build_cpus(
+            2,
+            &[
+                (&[0, 0], "okay", "psci"),
+                (&[0, 0], "okay", "psci"),
+                (&[0, 1], "okay", "psci"),
+                (&[0, 1], "okay", "psci"),
+                (&[0, 0x8000_0002], "okay", "psci"),
+                (&[3], "okay", "psci"),
+                (&[0, 4], "okay", "spin-table"),
+            ],
+        );
+        let (cpus, bad) = init_cpus(&blob, 0);
+        assert_eq!(cpus, [0, 1]);
+        assert_eq!(bad, [0, 1, !0, !0, 4]);
+    }
+
+    /// A tree that does not know the boot CPU starts no other
+    #[test]
+    fn missing_boot_cpu() {
+        let blob = build_cpus(1, &[(&[0], "okay", "psci"), (&[1], "okay", "psci")]);
+        assert_eq!(init_cpus(&blob, 0x100).0, [0x100]);
+        let empty = Fdt::new().begin("").end().build();
+        assert_eq!(init_cpus(&empty, 7).0, [7]);
+    }
+
+    #[test]
+    fn gic_regions() {
+        let build = |regions: &[u32], reg: &[u32]| {
+            let mut f = Fdt::new()
+                .begin("")
+                .cells("#address-cells", &[2])
+                .cells("#size-cells", &[2])
+                .begin("intc@8000000")
+                .str("compatible", "arm,gic-v3")
+                .cells("reg", reg);
+            if !regions.is_empty() {
+                f = f
+                    .cells("#redistributor-regions", regions)
+                    .cells("redistributor-stride", &[0, 0x4_0000]);
+            }
+            f.end().end().build()
+        };
+        let parse = |b: &[u8]| parse_gic(&DeviceTree::from_fdt(b).unwrap());
+        // Distributor, one redistributor region, then GICC: not one
+        let d = [0, 0x0800_0000, 0, 0x1_0000];
+        let r = [0, 0x080A_0000, 0, 0xF6_0000];
+        let r2 = [0x40, 0, 0, 0x400_0000];
+        let one = parse(&build(&[], &[d, r, r2].concat())).unwrap();
+        assert_eq!(one, GicDt::qemu_virt());
+        let two = parse(&build(&[2], &[d, r, r2].concat())).unwrap();
+        assert_eq!(
+            two.rdists,
+            [(0x080A_0000, 0xF6_0000), (0x40 << 32, 0x400_0000)]
+        );
+        assert_eq!(two.stride, 0x4_0000);
+        assert_eq!(parse(&build(&[], &d)), None);
     }
 
     #[test]

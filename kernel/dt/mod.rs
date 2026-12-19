@@ -9,6 +9,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+#[cfg(test)]
+pub mod builder;
 pub mod registry;
 
 use registry::{DeviceInfo, DeviceRegistry};
@@ -159,6 +161,37 @@ impl<'a> DeviceTree<'a> {
         result
     }
 
+    /// The nodes above `node`, from the root to its parent
+    fn ancestors(&self, node: &Node<'a>) -> Vec<Node<'a>> {
+        let mut path = Vec::new();
+        let mut cur = self.root();
+        while let Some(n) = cur.filter(|n| n.offset < node.offset) {
+            path.push(n);
+            // Nodes lie in address order, each child past the one before
+            cur = n.children().take_while(|c| c.offset <= node.offset).last();
+        }
+        path
+    }
+
+    /// Every (address, size) of `node`'s `reg` as the CPU sees it: the
+    /// cells of its parent, translated through the `ranges` of every bus
+    /// above it (Linux of_address_to_resource). A range some bus does not
+    /// map is left out (Linux OF_BAD_ADDR)
+    pub fn reg_ranges(&self, node: &Node<'a>) -> Vec<(u64, u64)> {
+        let path = self.ancestors(node);
+        let Some(parent) = path.last() else {
+            return Vec::new();
+        };
+        let translate = |addr| {
+            path.windows(2)
+                .rev()
+                .try_fold(addr, |a, w| w[1].bus_to_parent(a, w[0].cells().0))
+        };
+        node.regs(parent.cells())
+            .filter_map(|(addr, size)| Some((translate(addr)?, size)))
+            .collect()
+    }
+
     /// Get the chosen/stdout-path property
     pub fn chosen_stdout_path(&self) -> Option<&'a str> {
         let chosen = self.find_node("/chosen")?;
@@ -303,13 +336,45 @@ impl<'a> Node<'a> {
         (get("#address-cells", 2), get("#size-cells", 1))
     }
 
+    /// Bus address `addr` of this bus's children in its parent's address
+    /// space, whose addresses take `pac` cells (Linux of_translate_one):
+    /// unchanged through an empty `ranges`, None without a mapping
+    fn bus_to_parent(&self, addr: u64, pac: usize) -> Option<u64> {
+        let data = self.property("ranges")?.data();
+        if data.is_empty() {
+            return Some(addr);
+        }
+        let (ac, sc) = self.cells();
+        if ![ac, pac, sc].iter().all(|c| (1..=2).contains(c)) {
+            return None;
+        }
+        data.chunks_exact((ac + pac + sc) * 4).find_map(|r| {
+            let off = addr.checked_sub(read_cells(r, 0, ac))?;
+            let size = read_cells(r, (ac + pac) * 4, sc);
+            (off < size).then(|| read_cells(r, ac * 4, pac).checked_add(off))?
+        })
+    }
+
+    /// `status` is "okay", or absent (Linux of_device_is_available)
+    pub fn is_available(&self) -> bool {
+        self.property("status")
+            .is_none_or(|p| matches!(p.as_str(), Some("okay" | "ok")))
+    }
+
+    /// `status` is "fail" or "fail-..." (Linux __of_device_is_fail)
+    pub fn is_failed(&self) -> bool {
+        self.property("status")
+            .and_then(|p| p.as_str())
+            .is_some_and(|s| s == "fail" || s.starts_with("fail-"))
+    }
+
     /// Every (address, size) pair of `reg`, with the parent's cell counts
-    /// (each 1 or 2)
+    /// (addresses take 1 or 2, sizes 0 to 2: CPU ids have none)
     pub fn regs(&self, cells: (usize, usize)) -> impl Iterator<Item = (u64, u64)> + 'a {
         let (ac, sc) = cells;
         let data = self.property("reg").map_or(&[][..], |p| p.data());
         let step = (ac + sc) * 4;
-        let ok = (1..=2).contains(&ac) && (1..=2).contains(&sc);
+        let ok = (1..=2).contains(&ac) && sc <= 2;
         let n = if ok { data.len() / step } else { 0 };
         (0..n).map(move |i| {
             let at = i * step;
@@ -587,12 +652,12 @@ fn skip_node(data: &[u8], info: &FdtInfo, mut offset: usize) -> usize {
     offset
 }
 
-/// A 1- or 2-cell big-endian number at `offset`
+/// A big-endian number of up to 2 cells at `offset`; 0 for none
 fn read_cells(data: &[u8], offset: usize, cells: usize) -> u64 {
-    if cells == 2 {
-        read_be64(data, offset)
-    } else {
-        u64::from(read_be32(data, offset))
+    match cells {
+        0 => 0,
+        1 => u64::from(read_be32(data, offset)),
+        _ => read_be64(data, offset),
     }
 }
 
@@ -656,6 +721,84 @@ mod tests {
         // strings offset past the end
         let h = header(64, 40, 1000, 8);
         assert!(matches!(DeviceTree::from_fdt(&h), Err(DtError::Truncated)));
+    }
+
+    /// `reg` is read with the parent's cells and translated through every
+    /// bus above it; a bus with no mapping hides its children
+    #[test]
+    fn reg_is_translated() {
+        let blob = builder::Fdt::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("soc")
+            .cells("#address-cells", &[1])
+            .cells("#size-cells", &[1])
+            .cells("ranges", &[0x1000, 0x8, 0, 0x2000])
+            .begin("dev@1000")
+            .str("compatible", "x,dev")
+            .cells("reg", &[0x1800, 0x100, 0x9000, 0x100])
+            .begin("sub@0")
+            .str("compatible", "x,sub")
+            .cells("#address-cells", &[1])
+            .end()
+            .end()
+            .end()
+            .begin("flat")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[1])
+            .prop("ranges", &[])
+            .begin("dev@2")
+            .str("compatible", "x,flat")
+            .cells("reg", &[0x1, 0x2, 0x3])
+            .end()
+            .end()
+            .begin("i2c")
+            .cells("#address-cells", &[1])
+            .cells("#size-cells", &[1])
+            .begin("dev@3")
+            .str("compatible", "x,hidden")
+            .cells("reg", &[0x3, 0x1])
+            .end()
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&blob).unwrap();
+        let reg = |c| dt.reg_ranges(&dt.find_compatible(c)[0]);
+        // 0x9000 is past the bus's window
+        assert_eq!(reg("x,dev"), [(0x8_0000_0800, 0x100)]);
+        assert_eq!(reg("x,flat"), [(0x1_0000_0002, 3)]);
+        assert!(reg("x,hidden").is_empty());
+        assert!(reg("x,sub").is_empty());
+        assert!(dt.reg_ranges(&dt.root().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn status() {
+        let blob = builder::Fdt::new()
+            .begin("")
+            .begin("a")
+            .end()
+            .begin("b")
+            .str("status", "okay")
+            .end()
+            .begin("c")
+            .str("status", "disabled")
+            .end()
+            .begin("d")
+            .str("status", "fail-sss")
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&blob).unwrap();
+        let of = |p| {
+            let n = dt.find_node(p).unwrap();
+            (n.is_available(), n.is_failed())
+        };
+        assert_eq!(of("/a"), (true, false));
+        assert_eq!(of("/b"), (true, false));
+        assert_eq!(of("/c"), (false, false));
+        assert_eq!(of("/d"), (false, true));
     }
 
     /// Levels below `n` reachable through children()

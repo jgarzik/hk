@@ -5,7 +5,9 @@
  *   x0 = DTB pointer (physical address of device tree blob)
  *   PC = entry point (_start, physical)
  *
- * CPU state: EL1, MMU off, interrupts masked.
+ * CPU state: EL1, MMU off, interrupts masked. Only the boot CPU comes
+ * here, whatever its MPIDR (Linux booting.rst: the others stay in the
+ * firmware until PSCI CPU_ON sends them to ap_entry_point).
  *
  * The image is linked in the TTBR1 half (kernel.ld) but entered at its
  * physical address: everything up to the MMU switch is position
@@ -101,11 +103,6 @@ real_start:
     mov     w11, #'\n'
     str     w11, [x10]
 
-    /* Only CPU 0 (BSP) continues, others wait */
-    mrs     x1, mpidr_el1
-    and     x1, x1, #0xFF
-    cbnz    x1, .Lspin_secondary
-
     /* Clear BSS (physical addresses: PC-relative) */
     adrp    x0, __bss_start
     add     x0, x0, :lo12:__bss_start
@@ -134,11 +131,6 @@ real_start:
 .Lhalt:
     wfi
     b       .Lhalt
-
-/* Secondary CPUs spin here until PSCI CPU_ON */
-.Lspin_secondary:
-    wfe
-    b       .Lspin_secondary
 
 /*
  * Fill the (zeroed) boot tables; MMU off, so adrp yields physical

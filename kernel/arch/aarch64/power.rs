@@ -40,7 +40,7 @@ pub fn psci_version() -> u32 {
 /// Call PSCI CPU_ON to start a secondary CPU
 ///
 /// # Arguments
-/// * `target_mpidr` - MPIDR of the target CPU (Aff0 = CPU ID for QEMU virt)
+/// * `target_mpidr` - MPIDR affinity fields of the target CPU (all of them)
 /// * `entry_point` - Physical address where the CPU should start execution
 /// * `context_id` - Value passed to the CPU in x0 register
 ///

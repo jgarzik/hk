@@ -6,6 +6,8 @@
 
 use core::arch::asm;
 
+use crate::arch::HwCpuId;
+
 /// Current Exception Level
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExceptionLevel {
@@ -32,12 +34,12 @@ pub fn current_el() -> ExceptionLevel {
 
 /// The affinity fields of MPIDR_EL1 (Aff3, Aff2..Aff0), as DT cpu `reg`
 /// holds them (Linux MPIDR_HWID_BITMASK)
-pub const MPIDR_HWID_BITMASK: u64 = 0xff_00ff_ffff;
+pub const MPIDR_HWID_BITMASK: HwCpuId = 0xff_00ff_ffff;
 
 /// Read MPIDR_EL1 (Multiprocessor Affinity Register)
 ///
 /// Returns the CPU's affinity values used to identify it in SMP systems.
-pub fn read_mpidr() -> u64 {
+fn read_mpidr() -> u64 {
     let mpidr: u64;
     unsafe {
         asm!("mrs {}, mpidr_el1", out(reg) mpidr);
@@ -45,11 +47,10 @@ pub fn read_mpidr() -> u64 {
     mpidr
 }
 
-/// Get the CPU ID from MPIDR (Aff0 field, bits [7:0])
-///
-/// This is typically the CPU number within a cluster.
-pub fn cpu_id() -> u32 {
-    (read_mpidr() & 0xFF) as u32
+/// The calling CPU's hardware id: every affinity field of its MPIDR
+/// (Linux read_cpuid_mpidr() & MPIDR_HWID_BITMASK)
+pub fn hw_id() -> HwCpuId {
+    read_mpidr() & MPIDR_HWID_BITMASK
 }
 
 /// Initialize CPU features and configuration

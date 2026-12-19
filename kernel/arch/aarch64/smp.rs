@@ -25,7 +25,7 @@ pub struct ApBootData {
     pub ttbr1: u64,
     /// Virtual address of Rust entry point
     pub entry_point: u64,
-    /// MPIDR of this CPU
+    /// Hardware id of this CPU (MPIDR affinity)
     pub mpidr: u64,
     /// Logical CPU ID
     pub cpu_id: u32,
@@ -63,8 +63,7 @@ unsafe extern "C" {
 
 /// Initialize SMP - bring up the APs among `cpus`
 pub fn init(cpus: &[HwCpuId]) -> usize {
-    let bsp_mpidr = cpu::read_mpidr();
-    let bsp_cpu_id = bsp_mpidr & 0xFF;
+    let boot_hwid = cpu::hw_id();
 
     // Get BSP kernel stack (from current SP, rounded to stack top)
     let bsp_stack: u64;
@@ -75,7 +74,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
     let bsp_stack_top = (bsp_stack + AP_STACK_SIZE as u64 - 1) & !(AP_STACK_SIZE as u64 - 1);
 
     // Initialize BSP per-CPU data
-    percpu::init_bsp(bsp_mpidr, bsp_stack_top);
+    percpu::init_bsp(boot_hwid, bsp_stack_top);
     match crate::mm::vmstack::alloc() {
         Some(s) => set_overflow_stack(0, s),
         None => printkln!("SMP: Failed to allocate the overflow stack for CPU 0"),
@@ -95,8 +94,13 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
     // Start each AP
     let mut cpu_id = 1u32;
     for &target_mpidr in cpus {
-        if target_mpidr == bsp_cpu_id {
+        if target_mpidr == boot_hwid {
             continue; // Skip BSP
+        }
+
+        if let Err(why) = gic::cpu_usable(target_mpidr) {
+            printkln!("SMP: CPU {target_mpidr:#x} not started: {why}");
+            continue;
         }
 
         if cpu_id as usize >= percpu::MAX_CPUS {
@@ -249,7 +253,7 @@ extern "C" fn ap_rust_entry(boot_data_phys: u64) -> ! {
     }
 
     // Initialize GIC for this CPU (redistributor + CPU interface)
-    gic::init();
+    gic::init_cpu();
 
     // Signal ready to BSP
     AP_READY.store(1, Ordering::SeqCst);

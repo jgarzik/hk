@@ -241,11 +241,6 @@ impl PlatformOps for Aarch64Arch {
 
     fn platform_info() -> Option<PlatformInfo> {
         let dt = dtb::parse_dtb();
-        match &dt {
-            Some(dt) => crate::printkln!("DTB: GIC at {:#x}, {} CPUs", dt.gic_base, dt.cpus.len()),
-            None => crate::printkln!("DTB: none usable, assuming QEMU virt"),
-        }
-        let dt = dt.unwrap_or_else(dtb::DtInfo::qemu_virt);
         Some(PlatformInfo {
             interrupt_controller_base: dt.gic_base,
             cpus: dt.cpus,
@@ -280,12 +275,11 @@ impl LocalTimerOps for Aarch64Arch {
     const TIMER_VECTOR: u8 = 30; // GIC PPI 30 for physical timer
 
     unsafe fn init_local_interrupt_controller(_base_virt: u64) {
-        // GIC is initialized separately in kmain_aarch64 via gic::init()
-        // This function is a no-op on aarch64 since we don't use a LAPIC-style model
+        // Done by `init_exceptions` (gic::init), and by each AP for itself
     }
 
     fn current_hw_cpu_id() -> HwCpuId {
-        HwCpuId::from(cpu::cpu_id())
+        cpu::hw_id()
     }
 
     fn calibrate_and_start_timer(_vector: u8, interval_ms: u32) -> u32 {
@@ -629,7 +623,8 @@ impl ExceptionOps for Aarch64Arch {
         tlb::init_cpu();
         // Debug state: no step, OS lock open
         ptrace::debug_init_cpu();
-        // Initialize GIC (distributor + redistributor + CPU interface)
+        // Initialize GIC (distributor, the boot CPU's redistributor and
+        // CPU interface)
         gic::init();
     }
 }

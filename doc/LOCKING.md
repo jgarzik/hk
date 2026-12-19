@@ -5768,7 +5768,7 @@ lock is dropped; a handler added to such a line unmasks it again (Linux
 __setup_irq clearing IRQS_SPURIOUS_DISABLED).
 
 - aarch64: SPIs are configured on unmask by `gic::enable_spi` (level/edge
-  in ICFGR, priority 0x80, Group 1, IROUTER -> CPU 0, ISENABLER); PCI INTx
+  in ICFGR, priority 0x80, Group 1, IROUTER -> the boot CPU, ISENABLER); PCI INTx
   comes from the host bridge DT `interrupt-map`/`interrupt-map-mask` parsed
   at boot (`arch/aarch64/pci_irq.rs`, matching in `hw/pci/intx.rs`), else
   the QEMU virt swizzle INTID 35 + (slot + pin - 1) % 4.
@@ -5780,9 +5780,12 @@ __setup_irq clearing IRQS_SPURIOUS_DISABLED).
   entry is their mask (`hw/pci/msix.rs`: unmasked after `request`,
   masked before the handler is dropped, under no lock). The entry acks
   the LAPIC, then runs `handle_irq` (edge).
-- aarch64: MSI lines are GICv3 ITS LPIs (`arch/aarch64/gic_its.rs`);
-  without an ITS in the device tree `msi_alloc` is None and drivers fall
-  back to INTx.
+- aarch64: each CPU records its own redistributor (per-CPU `spin::Once`,
+  found by its affinity) as it comes up, before it is online; other CPUs
+  read it lock-free. MSI lines are LPIs of the GICv3 ITS
+  (`arch/aarch64/gic_its.rs`), masked in their LPI property byte under
+  `ITS_LOCK`; `msi_alloc` is None without an ITS, and drivers fall back
+  to INTx.
 - Handlers run in IRQ context with their line's lock held: they must only ack
   the device, touch atomics/IrqSpinlocks and wake threads; they must not
   request or free IRQs. Once a registration's drop returns its handler is

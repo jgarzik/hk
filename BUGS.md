@@ -286,23 +286,14 @@ Every SPI is configured level-sensitive; the trigger type in the
 device tree `interrupts` cell is ignored (Linux gic_irq_domain_translate
 and gic_set_type). Fine on QEMU virt, whose devices are all level.
 
-## arm64 SMP assumes one-cell, Aff0-only CPU ids
+## arm64 PSCI is called by HVC only
 
-**Location**: `arch/aarch64/dtb.rs` (`parse_dtb`), `arch/aarch64/smp.rs`
-(`init`), `arch/aarch64/mod.rs` (`fallback_acpi_info`)
+**Location**: `arch/aarch64/power.rs`
 
-Fine on QEMU virt (one `reg` cell, Aff0 only); wrong on multi-cluster
-hardware (Linux arm64 smp_init_cpus / of_get_cpu_hwid):
-
-- The DT CPU list reads `reg` as one u32: with `#address-cells = 2`
-  every CPU gets the Aff3 cell (0). `CpuInfo.hw_cpu_id` is a u32, so
-  Aff3 is lost anyway, and it is passed as is to PSCI CPU_ON.
-- The boot CPU is taken to be `reg == 0` in the DT list, and smp::init
-  skips the CPU whose id equals MPIDR Aff0 (`mpidr & 0xff`): with
-  clusters (0x100, ...) it can skip the wrong CPU or try to start
-  itself. Linux matches the full MPIDR_HWID_BITMASK affinity.
-- Without a usable DT, a hardcoded table of 4 CPUs (ids 0-3) is used
-  instead of booting just the boot CPU.
+The `method` property of the device tree's PSCI node is ignored (Linux
+psci_dt_init, get_set_conduit_method): a machine whose firmware answers
+at EL3 (`method = "smc"`) brings up only its boot CPU and cannot power
+off or reboot.
 
 ## CPU-time timer gaps
 
