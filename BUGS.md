@@ -1347,19 +1347,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
     taken minutes apart in time and absorbs host contention; interleave
     the low and high batches, or compare more tries.
 
-16. **MEM_SLAB_TIME_WAIT near its bound** (hk x86): 2000 TIME_WAIT
-    entries grow Slab by 1800-2092 kB against a 2000 kB bound
-    (`user/boot_tester/mm/memcore.rs` `slab_time_wait`), failing about
-    one x86 boot in three; arm64 measures about 1570 kB (both measured
-    with `Arc<TimeWait>` in kmalloc-512). The test's comment puts an
-    entry at about 600 bytes; an `Arc<TimeWait>` is now 312 bytes from
-    its own cache (`mm/slab.rs` `TW_CACHE`, no rounding) and its ehash
-    `Arc<Eh>` 120 in kmalloc-128 (host build), yet the growth stayed
-    near 900 bytes an entry after 3 s of settling, so it is not
-    deferred frees. Find what else each entry allocates
-    (`net/tcp/timewait.rs` `TimeWait::new`, its timer, bhash owner and
-    ehash entries) before touching the bound.
-
 ## Namespace file gaps
 
 **Location**: `fs/pseudo/nsfs.rs`, `ns/setns.rs`

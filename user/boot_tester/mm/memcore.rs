@@ -15,7 +15,8 @@
 //!   peer's segment arriving after its FIN fails PAWS, the TIME_WAIT's
 //!   dup ACK finds the peer gone and draws an RST, which kills it with
 //!   tcp_rfc1337 off); on hk each entry costs at most 1KB of
-//!   Slab with its table and timer entries (about 600 bytes, 860 with
+//!   Slab with its table and timer entries (its own slab
+//!   object and two of kmalloc-128, about 650 bytes, 860 with
 //!   LOCKDEP's lock tracking: a compact timewait entry, not a whole
 //!   control block, which was over 1.3KB;
 //!   Linux's tw_sock slab varies with its other caches, so there only
@@ -261,12 +262,19 @@ fn slab_time_wait() {
         cycle(l, p, BASE - 100 + i);
     }
     sleep_ms(100);
-    let before = meminfo(b"Slab:");
     let rsts = out_rsts();
+    // Slab halfway: by then the caches that connections only pass through
+    // (sockets, skbs, files) have the slabs they keep, so the second half
+    // grows by its entries
+    let mut half = 0;
     // When each batch of 100 began closing: on a loaded TCG host the
     // loop can outlast TIME_WAIT (60 s), and the oldest entries expire
     let mut batch = [0u64; (N / 100) as usize];
     for i in 0..N {
+        if i == N / 2 {
+            sleep_ms(200);
+            half = meminfo(b"Slab:");
+        }
         if i % 100 == 0 {
             batch[(i / 100) as usize] = now_ms();
         }
@@ -278,7 +286,7 @@ fn slab_time_wait() {
     }
     sleep_ms(200);
     let tw = time_wait_count(BASE..BASE + N as u16);
-    let grew = meminfo(b"Slab:") - before;
+    let grew = meminfo(b"Slab:") - half;
     let reset = out_rsts() - rsts;
     // Batches begun less than TIME_WAIT (minus slack) ago are all listed
     let t = now_ms();
@@ -288,7 +296,7 @@ fn slab_time_wait() {
     print_num(tw);
     print(b" entries, Slab +");
     print_num(grew);
-    print(b" kB, ");
+    print(b" kB in the second half, ");
     print_num(reset);
     println(b" resets");
     if tw + reset < live {
@@ -299,5 +307,5 @@ fn slab_time_wait() {
         verdict_detail(b"MEM_SLAB_TIME_WAIT", true, 0);
         return;
     }
-    verdict_detail(b"MEM_SLAB_TIME_WAIT", grew * 1024 <= N * 1024, grew);
+    verdict_detail(b"MEM_SLAB_TIME_WAIT", grew * 1024 <= N / 2 * 1024, grew);
 }
