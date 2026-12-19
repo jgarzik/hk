@@ -28,7 +28,7 @@ use hk_mod::net::{
     NetDevWeak, Skb, ethtool,
 };
 use hk_mod::pci::{PciDev, PciDriver, PciId};
-use hk_mod::sync::SpinLock;
+use hk_mod::sync::{SpinLock, msleep};
 use hk_mod::{printkln, try_arc, try_box};
 
 const VENDOR_INTEL: u16 = 0x8086;
@@ -41,6 +41,7 @@ mod reg {
     pub const STATUS: u32 = 0x0008;
     pub const ICR: u32 = 0x00C0;
     pub const ITR: u32 = 0x00C4;
+    pub const ICS: u32 = 0x00C8;
     pub const IMS: u32 = 0x00D0;
     pub const IMC: u32 = 0x00D8;
     pub const RCTL: u32 = 0x0100;
@@ -178,6 +179,8 @@ struct TxRing {
     bufs: Vec<DmaBox>,
     tail: usize,
     clean: usize,
+    /// Frames are taken (Linux netif_start_queue, netif_tx_disable)
+    started: bool,
 }
 
 impl TxRing {
@@ -263,9 +266,12 @@ impl E1000 {
         }
     }
 
+    /// Give the device an empty receive ring and turn the receiver on
+    /// (Linux e1000_setup_rctl, e1000_configure_rx)
     fn init_rx(&self) {
-        let rx = self.rx.lock();
-        let Some(rx) = rx.as_ref() else { return };
+        let mut rx = self.rx.lock();
+        let Some(rx) = rx.as_mut() else { return };
+        rx.next = 0;
         for i in 0..RX_RING_SIZE {
             rx.desc.write(
                 i,
@@ -306,9 +312,12 @@ impl E1000 {
         }
     }
 
+    /// Give the device an empty transmit ring and turn the transmitter
+    /// on (Linux e1000_configure_tx)
     fn init_tx(&self) {
-        let tx = self.tx.lock();
-        let Some(tx) = tx.as_ref() else { return };
+        let mut tx = self.tx.lock();
+        let Some(tx) = tx.as_mut() else { return };
+        (tx.tail, tx.clean) = (0, 0);
         for i in 0..TX_RING_SIZE {
             tx.desc.write(
                 i,
@@ -330,6 +339,32 @@ impl E1000 {
             reg::TCTL,
             tctl::EN | tctl::PSP | (0x10 << tctl::CT_SHIFT) | (0x40 << tctl::COLD_SHIFT),
         );
+    }
+
+    /// Frames are taken for transmit from now on, or no longer: the lock
+    /// waits for one being queued
+    fn set_started(&self, on: bool) {
+        if let Some(tx) = self.tx.lock().as_mut() {
+            tx.started = on;
+        }
+    }
+
+    /// Stop the hardware and forget what is in the rings, so that nothing
+    /// of now is delivered or sent after the next open (Linux e1000_down)
+    fn down(&self, dev: NetDevBorrow) {
+        self.write_reg(reg::RCTL, self.read_reg(reg::RCTL) & !rctl::EN);
+        self.set_started(false);
+        self.write_reg(reg::TCTL, self.read_reg(reg::TCTL) & !tctl::EN);
+        // Flush both and let a frame under way finish
+        let _ = self.read_reg(reg::STATUS);
+        msleep(10);
+        dev.carrier_off();
+        if let Some(napi) = self.napi_ref() {
+            napi.disable();
+        }
+        self.mask();
+        self.reset();
+        self.pending_icr.store(0, Ordering::Release);
     }
 
     fn link_up(&self) -> bool {
@@ -359,6 +394,9 @@ impl E1000 {
         }
         let mut tx = self.tx.lock();
         let tx = tx.as_mut().ok_or(ENODEV)?;
+        if !tx.started {
+            return Err(ENOBUFS);
+        }
         tx.reclaim();
         let next = (tx.tail + 1) % TX_RING_SIZE;
         if next == tx.clean {
@@ -562,14 +600,18 @@ unsafe extern "C" fn e1000_open(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
     let d = unsafe { &*ctx.cast::<E1000>() };
     // SAFETY: `dev` is live during `open`.
     let nd = unsafe { NetDevBorrow::from_raw(dev) };
+    let c = d.read_reg(reg::CTRL);
+    d.write_reg(reg::CTRL, c | ctrl::SLU | ctrl::ASDE);
+    // Linux e1000_configure: probe and stop leave the device reset
+    d.set_mac_filter();
+    d.init_tx();
+    d.init_rx();
+    d.write_reg(reg::ITR, 0);
     if d.link_up() {
         nd.carrier_on();
     } else {
         nd.carrier_off();
     }
-    let c = d.read_reg(reg::CTRL);
-    d.write_reg(reg::CTRL, c | ctrl::SLU | ctrl::ASDE);
-    d.write_reg(reg::ITR, 0);
     if let Some(napi) = d.napi_ref() {
         napi.enable();
     }
@@ -577,18 +619,19 @@ unsafe extern "C" fn e1000_open(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
         rx.napi_off = false;
     }
     d.write_reg(reg::IMS, int::ENABLE);
+    d.set_started(true);
+    // Have the poll look at the link once more
+    d.write_reg(reg::ICS, int::LSC);
     0
 }
 
 /// # Safety
-/// Kernel calls with `ctx` from `Arc::into_raw(E1000)`.
-unsafe extern "C" fn e1000_stop(ctx: *mut c_void, _dev: *const HkNetDev) -> i32 {
+/// Kernel calls with `ctx` from `Arc::into_raw(E1000)` and live `dev`.
+unsafe extern "C" fn e1000_stop(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
     // SAFETY: `ctx` points to live `E1000`.
     let d = unsafe { &*ctx.cast::<E1000>() };
-    if let Some(napi) = d.napi_ref() {
-        napi.disable();
-    }
-    d.mask();
+    // SAFETY: `dev` is live during `stop`.
+    d.down(unsafe { NetDevBorrow::from_raw(dev) });
     0
 }
 
@@ -753,6 +796,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
                 bufs: tx_bufs,
                 tail: 0,
                 clean: 0,
+                started: false,
             }),
             6,
         )?,
@@ -788,12 +832,6 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
     device
         .napi
         .store(Box::into_raw(napi_box), Ordering::Release);
-
-    // Program RX/TX DMA rings only after all fallible pre-IRQ allocations succeed
-    // so an OOM can never free DMA buffers while the NIC has DMA enabled.
-    device.set_mac_filter();
-    device.init_rx();
-    device.init_tx();
 
     let cleanup_napi = |d: &E1000| {
         let p = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
