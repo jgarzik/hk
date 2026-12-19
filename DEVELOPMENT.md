@@ -244,7 +244,7 @@ make run-arm        # aarch64
 ### QEMU configuration
 
 The default QEMU setup:
-- Memory: 512MB, 4 CPUs (`QEMU_MEM=SIZE` and `QEMU_SMP=N` override, for hk and the Linux reference; `make check-bigmem` boots x86 with 6GB, RAM above 4GB; `make check-uefi` boots x86 through OVMF on q35 with the Dell's 2 CPUs and 3400MB)
+- Memory: 512MB, 4 CPUs (`QEMU_MEM=SIZE` and `QEMU_SMP=N` override, for hk and the Linux reference; `make check-bigmem` boots x86 with 6GB, RAM above 4GB, then again with e1000, a 32-bit device, and 512MB below; `make check-uefi` boots x86 through OVMF on q35 with the Dell's 2 CPUs and 3400MB; `HK_CMDLINE=swiotlb=force` bounces every streaming DMA mapping on any guest)
 - Serial output: logged to `target/qemu/serial.log` (x86-64) or `target/qemu/serial_arm.log` (aarch64); `QEMU_LOG_DIR` overrides the directory
 - Display: `-nographic` (console mode)
 - x86-64: Boots from ISO with GRUB

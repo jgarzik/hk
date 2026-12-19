@@ -69,7 +69,7 @@ help:
 	@echo "                  (STRESS_N=10 per arch, STRESS_JOBS=3 at a time)"
 	@echo "  make check-uefi - x86 boot test under UEFI (OVMF, q35, Dell-sized)"
 	@echo "  make check-dell - Dell diagnostic image: inventory, early panic screen"
-	@echo "  make check-bigmem - x86 boot test with 6GB RAM (RAM above 4GB)"
+	@echo "  make check-bigmem - x86 boot tests with RAM above 4GB, with virtio-net and e1000"
 	@echo ""
 	@echo "  make clippy   - Run clippy linter (x86-64)"
 	@echo "  make clippy-arm - Run clippy linter (aarch64)"
@@ -400,10 +400,11 @@ check-gfx:
 	@$(MAKE) build-arm modules-arm user-arm
 	python3 -B tools/check-gfx.py
 
-# x86 boot test with RAM above 4GB (DMA addressing); by hand, not in
-# the gate
+# x86 boot tests with RAM above 4GB (DMA addressing); by hand, not in
+# the gate. The second has a 32-bit NIC and little RAM it can reach
 check-bigmem:
 	@$(MAKE) check QEMU_MEM=6G
+	@$(MAKE) check QEMU_MEM=6G NIC=e1000 QEMU_EXTRA="-machine max-ram-below-4g=512M"
 
 test-debian:
 	python3 -B tools/debian-test.py
