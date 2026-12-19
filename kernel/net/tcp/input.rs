@@ -57,6 +57,11 @@ impl TcpCb {
 
     /// RFC 9293 3.10.7.3 (Linux tcp_rcv_synsent_state_process)
     fn rcv_syn_sent(&mut self, s: &SegIn, skb: Box<SkBuff>, now: u64, out: &mut Out) {
+        if self.defer_connect {
+            // "We sent nothing yet, so no segment belongs to this
+            // connection": no reset either
+            return;
+        }
         let ack_ok = s.has(flags::ACK);
         if ack_ok
             && (!after(s.ack, self.iss) || after(s.ack, self.snd_max) || !self.synack_ts_ok(s))

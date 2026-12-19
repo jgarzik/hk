@@ -40,10 +40,15 @@
 //!   TCPFastOpenPassive); TCP_FASTOPEN_CONNECT defers the SYN to the
 //!   first write, polling writable meanwhile (tcp_sendmsg_fastopen,
 //!   tcp_fastopen_defer_connect, the cookie cache)
+//! - TCP_FASTOPEN_DEFERRED: until that write no segment belongs to the
+//!   connection: a SYN, SYN-ACK or RST from the peer's address and port
+//!   is dropped without an answer, and the write then connects (Linux
+//!   DEFER_CONNECT in tcp_rcv_state_process; CVE-2026-143199: 6.8 takes
+//!   the SYN, so it may)
 
 use hk_syscall::{
-    AF_INET, SOCK_NONBLOCK, SOCK_STREAM, sys_accept, sys_getsockopt, sys_listen, sys_setsockopt,
-    sys_socket,
+    AF_INET, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, sys_accept, sys_getsockopt, sys_listen,
+    sys_setsockopt, sys_socket,
 };
 
 use crate::harness::T;
@@ -68,6 +73,7 @@ pub fn run_tests() {
     test_fastopen_server();
     test_fastopen_keys();
     test_fastopen_client();
+    test_fastopen_deferred();
 }
 
 /// SYN options: MSS 1460, SACK permitted, timestamps (`tsval`, 0),
@@ -597,6 +603,89 @@ fn test_fastopen_client() {
     t.eq(b"recv 3", recv(a, &mut b, 0), 1);
     t.eq(b"active 3", tcpext(b"TCPFastOpenActive") - after[1], 1);
     close(a);
+    close(c);
+    close(l);
+    write_file(TFO, &old[..n as usize - 1]);
+    t.done();
+}
+
+/// A TCP segment LO:`sport` -> LO:`dport` without data, checksummed
+fn forged_seg(sport: u16, dport: u16, ack: u32, flags: u8) -> [u8; 20] {
+    let mut p = [0u8; 32];
+    // Pseudo header, then the segment
+    p[..4].copy_from_slice(&LO);
+    p[4..8].copy_from_slice(&LO);
+    p[8..12].copy_from_slice(&[0, 6, 0, 20]);
+    p[12..14].copy_from_slice(&sport.to_be_bytes());
+    p[14..16].copy_from_slice(&dport.to_be_bytes());
+    p[16..20].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    p[20..24].copy_from_slice(&ack.to_be_bytes());
+    p[24..28].copy_from_slice(&[5 << 4, flags, 0xff, 0xff]);
+    let c = crate::net::raw::csum(&p);
+    p[28..30].copy_from_slice(&c.to_be_bytes());
+    let mut s = [0u8; 20];
+    s.copy_from_slice(&p[12..]);
+    s
+}
+
+/// Segments from LO:`port` that raw socket `r` got
+fn answers(r: i32, port: u16) -> i64 {
+    let (mut n, mut b) = (0, [0u8; 128]);
+    while recv(r, &mut b, MSG_DONTWAIT) >= 40 {
+        n += i64::from(b[20..22] == port.to_be_bytes());
+    }
+    n
+}
+
+fn test_fastopen_deferred() {
+    const TFO: &[u8] = b"/proc/sys/net/ipv4/tcp_fastopen\0";
+    const TCP_FASTOPEN_CONNECT: i32 = 30;
+    const TCP_INFO: i32 = 11;
+    const SYN_SENT: i64 = 2;
+    let mut t = T::new(b"TCP_FASTOPEN_DEFERRED");
+    let mut old = [0u8; 16];
+    let n = read_file(TFO, &mut old);
+    if !t.ok(b"read", n > 0, n) {
+        return t.done();
+    }
+    // Client and server, neither asking for a cookie
+    t.eq(b"enable", write_file(TFO, b"519"), 3);
+    let l = tcp();
+    bind(l, LO, 0);
+    let pl = port(l);
+    setint(l, IPPROTO_TCP, TCP_FASTOPEN, 5);
+    sys_listen(l, 8);
+    let c = tcp();
+    setint(c, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1);
+    t.eq(b"connect", connect(c, LO, pl), 0);
+    let pc = port(c);
+    let state = || {
+        let mut b = [0u8; 8];
+        let mut len = 8u32;
+        sys_getsockopt(c, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr(), &mut len);
+        i64::from(b[0])
+    };
+    t.eq(b"deferred", state(), SYN_SENT);
+    let r = sys_socket(AF_INET, SOCK_RAW, IPPROTO_TCP) as i32;
+    for (ack, flags) in [(77, SYN | ACK), (77, ACK), (0, RST), (0, SYN)] {
+        let s = forged_seg(pl, pc, ack, flags);
+        t.eq(b"forge", send_to(r, &s, LO, 0, 0), 20);
+    }
+    crate::net::nl::msleep(50);
+    let (st, ans) = (state(), answers(r, pc));
+    if st == SYN_SENT || !host_mode() {
+        t.eq(b"still deferred", st, SYN_SENT);
+        if !host_mode() {
+            t.eq(b"answers", ans, 0);
+        }
+        t.eq(b"write", send(c, b"later", 0), 5);
+        let a = accept_in(l, 1000);
+        t.ok(b"accept", a >= 0, i64::from(a));
+        let mut b = [0u8; 8];
+        t.eq(b"recv", recv(a, &mut b, 0), 5);
+        close(a);
+    }
+    close(r);
     close(c);
     close(l);
     write_file(TFO, &old[..n as usize - 1]);

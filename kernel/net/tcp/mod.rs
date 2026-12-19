@@ -2519,7 +2519,8 @@ impl TcpSock {
         recverr: bool,
         out: &mut Out,
     ) -> bool {
-        if g.cb.state == TcpState::Closed {
+        // Nothing sent yet: no error is about it
+        if g.cb.state == TcpState::Closed || g.cb.defer_connect {
             return false;
         }
         if g.cb.state != TcpState::Listen && !cb::between(seq, g.cb.snd_una, g.cb.snd_max) {
@@ -2570,7 +2571,7 @@ impl TcpSock {
             mib.inc(LINUX_MIB_LOCKDROPPEDICMPS);
         }
         let state = self.state();
-        if state == TcpState::Closed {
+        if state == TcpState::Closed || self.snap.defer.load(Ordering::Acquire) {
             return false;
         }
         let una = self.snap.snd_una.load(Ordering::Acquire);
