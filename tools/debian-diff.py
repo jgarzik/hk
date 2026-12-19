@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import sys
 
+from debian_shutdown import shutdown_seen
+
 BEGIN = "=== HK_DEB_TEST_BEGIN ==="
 END = "=== HK_DEB_TEST_END ==="
 
@@ -128,9 +130,7 @@ def valid_full(path: Path, block: list[str], mode: str = "full") -> bool:
             "MIGHT_ALLOC:FAIL", "MIGHT_SLEEP:FAIL",
             "HK_DEB_TEST_FAIL", "=missing", "=fail",
         ))
-        and any(banner in text.split(END)[1] for banner in (
-            "Will now halt.", "Switching to runlevel: 0",
-        ))
+        and shutdown_seen(text.split(END)[1])
     )
 
 

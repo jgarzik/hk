@@ -37,6 +37,8 @@ import sys
 import tempfile
 import time
 
+from debian_shutdown import shutdown_seen
+
 TOP = Path(__file__).resolve().parent.parent
 
 GUEST_SCRIPT = r"""#!/bin/bash
@@ -462,8 +464,8 @@ def run_net_test(
                 raise RuntimeError(f"missing HK_DEB_NET_OK (rc={rc}); tail:\n{tail}")
             if rc != 0:
                 raise RuntimeError(f"QEMU exited with non-zero status {rc} on poweroff")
-            if "Will now halt." not in text and "Switching to runlevel: 0" not in text:
-                raise RuntimeError("missing runlevel 0 halt banner during clean poweroff")
+            if not shutdown_seen(text):
+                raise RuntimeError("missing runlevel 0 shutdown output during clean poweroff")
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()
