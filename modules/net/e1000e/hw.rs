@@ -2,7 +2,7 @@
 //! and ICH/PCH I217/I218/I219) over `RegIo`.
 
 use crate::regs::{
-    ChipInfo, LinkInfo, RegIo, ctrl, ctrl_ext, decode_status_link, eecd, eiac_for_msix,
+    ChipInfo, LinkInfo, MacFamily, RegIo, ctrl, ctrl_ext, decode_status_link, eecd, eiac_for_msix,
     encode_ivar_82574, gcr, icr, rah, rctl, read_mac_from_eerd, read_mac_from_rar0, reg, rfctl,
     rxdctl, status, tctl, tipg, txdctl,
 };
@@ -82,34 +82,100 @@ impl HwState {
         io.write32(reg::TCTL, tctl::PSP);
         io.flush();
 
-        let _ = self.disable_pcie_master(io);
-
-        let c = io.read32(reg::CTRL);
-        io.write32(reg::CTRL, c | ctrl::RST);
-        // Delay before reading back registers (ICH/PCH hangs on an immediate flush).
-        io.udelay(1_000);
-
-        let mut cleared = false;
-        for _ in 0..500 {
-            if io.read32(reg::CTRL) & ctrl::RST == 0 {
-                cleared = true;
-                break;
-            }
-            io.udelay(100);
+        if !self.disable_pcie_master(io) {
+            return false;
         }
-
-        if !self.chip.is_pch {
-            for _ in 0..200 {
-                if io.read32(reg::EECD) & eecd::AUTO_RD != 0 {
-                    break;
-                }
-                io.udelay(50);
-            }
-        }
-
+        let ready = if self.chip.is_pch {
+            crate::pch::reset(io, self.chip.family)
+        } else {
+            self.reset_discrete(io)
+        };
         self.disable_irqs(io);
         let _ = io.read32(reg::ICR);
-        cleared
+        ready
+    }
+
+    fn reset_discrete(&self, io: &impl RegIo) -> bool {
+        const MDIO_OWN: u32 = 1 << 5;
+        let managed = matches!(self.chip.family, MacFamily::Mac82573 | MacFamily::Mac82574);
+        io.udelay(10_000);
+        if managed {
+            // 82573/4 share MDIO with firmware. Request ownership before reset.
+            let mut owned = false;
+            for _ in 0..10 {
+                let old = io.read32(reg::EXTCNF_CTRL);
+                io.write32(reg::EXTCNF_CTRL, old | MDIO_OWN);
+                let v = io.read32(reg::EXTCNF_CTRL);
+                if v != u32::MAX && v & MDIO_OWN != 0 {
+                    owned = true;
+                    break;
+                }
+                io.udelay(2_000);
+            }
+            if !owned {
+                return false;
+            }
+        }
+        let eeprom = io.read32(reg::EECD);
+        let flash = managed && (eeprom >> 15) & 3 == 3;
+        if flash {
+            io.write32(reg::EECD, eeprom & !(1 << 20));
+        }
+        io.write32(
+            reg::CTRL,
+            (io.read32(reg::CTRL) & !ctrl::PHY_RST) | ctrl::RST,
+        );
+        if managed {
+            io.write32(reg::EXTCNF_CTRL, io.read32(reg::EXTCNF_CTRL) & !MDIO_OWN);
+        }
+        if flash {
+            io.udelay(20);
+            io.write32(reg::CTRL_EXT, io.read32(reg::CTRL_EXT) | ctrl_ext::EE_RST);
+            io.flush();
+        }
+        for _ in 0..500 {
+            io.udelay(100);
+            let eecd = io.read32(reg::EECD);
+            if io.read32(reg::CTRL) & ctrl::RST == 0
+                && eecd != u32::MAX
+                && eecd & eecd::AUTO_RD != 0
+            {
+                if managed {
+                    // AUTO_RD only starts the PHY configuration on these parts.
+                    io.udelay(25_000);
+                } else {
+                    io.write32(reg::EECD, eecd & !(eecd::REQ | eecd::GNT));
+                    // 82571/2 report the management PHY configuration cycle
+                    // separately from the EEPROM auto-read (82571.c).
+                    for _ in 0..100 {
+                        let cfg = io.read32(0x1010);
+                        if cfg != u32::MAX && cfg & 0x40000 != 0 {
+                            return true;
+                        }
+                        io.udelay(1000);
+                    }
+                    return false;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn driver_loaded(&self, io: &impl RegIo, loaded: bool) {
+        let (off, mask) = if self.chip.family == MacFamily::Mac82573 {
+            (reg::SWSM, 8)
+        } else {
+            (reg::CTRL_EXT, ctrl_ext::DRV_LOAD)
+        };
+        let old = io.read32(off);
+        io.write32(off, if loaded { old | mask } else { old & !mask });
+        io.flush();
+    }
+
+    /// Finish all fallible hardware setup while PCI bus mastering is off.
+    pub fn prepare(&self, io: &impl RegIo) -> bool {
+        self.hw_reset(io) && self.program_rx_filters(io)
     }
 
     /// Read the permanent MAC address from `RAL0`/`RAH0`, falling back to `EERD`
@@ -124,24 +190,32 @@ impl HwState {
         None
     }
 
-    /// Program `RAL0`/`RAH0` with `self.mac`, clear secondary RARs, `MTA`, and `VFTA`.
-    pub fn program_rx_filters(&self, io: &impl RegIo) {
+    /// Install the station address and clear only host-owned filters.
+    fn program_rx_filters(&self, io: &impl RegIo) -> bool {
         let m = self.mac;
         let ral = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
         let rah = u32::from(m[4]) | (u32::from(m[5]) << 8) | rah::AV;
         io.write32(reg::RAL0, ral);
         io.write32(reg::RAH0, rah);
 
-        for i in 1..reg::RAR_COUNT {
-            io.write32(reg::ral(i), 0);
-            io.write32(reg::rah(i), 0);
+        if self.chip.is_pch {
+            if !crate::pch::clear_shared_addrs(io) {
+                return false;
+            }
+        } else {
+            // A reset on the other 82571 port may overwrite RAR0.
+            for i in 1..reg::RAR_COUNT {
+                let backup = self.chip.family == MacFamily::Mac82571 && i == reg::RAR_COUNT - 1;
+                io.write32(reg::ral(i), if backup { ral } else { 0 });
+                io.write32(reg::rah(i), if backup { rah } else { 0 });
+            }
         }
-        for i in 0..reg::MTA_COUNT {
+        let count = if self.chip.is_pch { 32 } else { reg::MTA_COUNT };
+        for i in 0..count {
             io.write32(reg::mta(i), 0);
         }
-        for i in 0..reg::VFTA_COUNT {
-            io.write32(reg::vfta(i), 0);
-        }
+        // RCTL.VFE stays clear. Preserve VLAN filters used by management.
+        true
     }
 
     /// Apply current promiscuous mode (`UPE | MPE`) to `RCTL`.
@@ -212,7 +286,7 @@ impl HwState {
         enable_irqs_raw(io, self.chip, self.irq);
     }
 
-    /// Reset and bring up the MAC, DMA rings, filters, and interrupt routing
+    /// After prepare(), bring up the MAC, DMA rings and interrupt routing
     /// (leaves interrupts masked until the caller enables NAPI and calls `enable_irqs`).
     pub fn hw_start(
         &self,
@@ -223,8 +297,6 @@ impl HwState {
         tx_dma: u64,
         tx_byte_len: usize,
     ) {
-        let _ = self.hw_reset(io);
-
         // Disable IEEE 802.3x flow control.
         io.write32(reg::FCAL, 0);
         io.write32(reg::FCAH, 0);
@@ -244,8 +316,7 @@ impl HwState {
         c |= ctrl::SLU | ctrl::ASDE;
         io.write32(reg::CTRL, c);
 
-        let cext = io.read32(reg::CTRL_EXT) | ctrl_ext::DRV_LOAD;
-        io.write32(reg::CTRL_EXT, cext);
+        self.driver_loaded(io, true);
 
         if matches!(
             self.chip.family,
@@ -254,8 +325,6 @@ impl HwState {
             let g = io.read32(reg::GCR) | gcr::L1_ACT_WITHOUT_L0S_RX;
             io.write32(reg::GCR, g);
         }
-
-        self.program_rx_filters(io);
 
         // Legacy 16-byte RX descriptors (`RFCTL.EXTEN = 0`) and software checksumming.
         let rfctl_val = io.read32(reg::RFCTL) & !rfctl::EXTEN;
@@ -298,6 +367,7 @@ impl HwState {
     /// Mask interrupts, stop RX/TX engines, and reset the controller.
     pub fn hw_quiesce(&self, io: &impl RegIo) {
         let _ = self.hw_reset(io);
+        self.driver_loaded(io, false);
     }
 
     /// Read current link status, speed, and duplex from `STATUS`.
@@ -374,12 +444,18 @@ mod tests {
             match off {
                 reg::CTRL => {
                     // Self-clearing RST and immediate GIO master disable response.
-                    let cleaned = val & !ctrl::RST;
+                    if val & ctrl::RST != 0 {
+                        regs.insert(reg::EXTCNF_CTRL, 0);
+                    }
+                    let cleaned = val & !(ctrl::RST | ctrl::PHY_RST);
                     regs.insert(reg::CTRL, cleaned);
                     if val & ctrl::GIO_MASTER_DISABLE != 0 {
                         let st = regs.get(&reg::STATUS).copied().unwrap_or(0);
                         regs.insert(reg::STATUS, st & !status::GIO_MASTER_ENABLE);
                     }
+                }
+                reg::MDIC => {
+                    regs.insert(off, val | crate::regs::mdic::READY);
                 }
                 reg::IMC => {
                     let ims = regs.get(&reg::IMS).copied().unwrap_or(0);
@@ -418,6 +494,7 @@ mod tests {
         hw.mac = mac;
         hw.irq = IrqConfig::new(chip, IrqMode::Msix, 3);
 
+        assert!(hw.prepare(&nic));
         hw.hw_start(&nic, 0x1_0000_1000, 256 * 16, 256, 0x1_0000_2000, 256 * 16);
 
         assert_eq!(nic.reg(reg::RDBAL), 0x0000_1000);
@@ -469,6 +546,7 @@ mod tests {
         let mut hw = HwState::new(chip);
         hw.mac = hw.read_mac(&nic).expect("MAC from RAR0");
         hw.irq = IrqConfig::new(chip, IrqMode::Msi, 1);
+        assert!(hw.prepare(&nic));
         hw.hw_start(&nic, 0x8000_0000, 256 * 16, 256, 0x8000_4000, 256 * 16);
         hw.enable_irqs(&nic);
 
@@ -476,5 +554,71 @@ mod tests {
         assert_eq!(nic.reg(reg::IVAR), 0xDEAD_BEEF);
         assert_ne!(nic.reg(reg::CTRL_EXT) & ctrl_ext::IAME, 0);
         assert_eq!(nic.reg(reg::IMS), icr::IMS_LEGACY_ENABLE);
+    }
+
+    #[test]
+    fn pch_shared_filters_obey_firmware_lock() {
+        let hw = HwState::new(identify_device(dev_id::PCH_SPT_I219_LM2).unwrap());
+        for (lock, last) in [(0, 11), (1, 0), (3, 3), (7, 7)] {
+            let nic = MockNic::new();
+            nic.write32(0x5b54, lock << 7);
+            for i in 1..16 {
+                nic.write32(reg::ral(i), 42);
+                nic.write32(reg::rah(i), 43);
+            }
+            nic.write32(reg::mta(31), 42);
+            nic.write32(reg::mta(32), 42);
+            nic.write32(reg::VFTA, 42);
+            assert!(hw.prepare(&nic));
+            for i in 1..16 {
+                assert_eq!(nic.reg(reg::ral(i)), if i <= last { 0 } else { 42 });
+                assert_eq!(nic.reg(reg::rah(i)), if i <= last { 0 } else { 43 });
+            }
+            assert_eq!(nic.reg(reg::mta(31)), 0);
+            assert_eq!(nic.reg(reg::mta(32)), 42);
+            assert_eq!(nic.reg(reg::VFTA), 42);
+            assert_eq!(nic.reg(reg::EXTCNF_CTRL), 0);
+            assert_eq!(nic.reg(reg::MDIC), 0);
+        }
+    }
+
+    #[test]
+    fn pch_requires_ownership_and_phy_completion() {
+        let hw = HwState::new(identify_device(dev_id::PCH_SPT_I219_LM2).unwrap());
+        let nic = MockNic::new();
+        nic.write32(reg::EXTCNF_CTRL, 32);
+        assert!(!hw.prepare(&nic));
+        assert_eq!(nic.reg(reg::EXTCNF_CTRL), 32);
+        nic.write32(reg::EXTCNF_CTRL, 0);
+        nic.write32(0x5b54, 64);
+        assert!(!hw.prepare(&nic));
+        nic.write32(reg::STATUS, 512);
+        nic.write32(0x28, 1 << 27);
+        nic.write32(0xf10, 0x42);
+        assert!(hw.prepare(&nic));
+        assert_eq!(nic.reg(reg::MDIC) & 0xffff, 0x444);
+        nic.write32(reg::STATUS, 512);
+        nic.write32(0xf08, 1 << 16);
+        // Invalid flash descriptor must abort configuration and release SWFLAG.
+        assert!(!hw.prepare(&nic));
+        assert_eq!(nic.reg(reg::EXTCNF_CTRL), 0);
+    }
+
+    #[test]
+    fn discrete_requires_configuration_and_preserves_management_vlan() {
+        let nic = MockNic::new();
+        let mut hw = HwState::new(identify_device(dev_id::I82571EB_COPPER).unwrap());
+        hw.mac = [2, 1, 2, 3, 4, 5];
+        assert!(!hw.prepare(&nic));
+        nic.write32(0x1010, 0x40000);
+        assert!(hw.prepare(&nic));
+        assert_eq!(nic.reg(reg::ral(14)), nic.reg(reg::RAL0));
+        let hw = HwState::new(identify_device(dev_id::I82574L).unwrap());
+        nic.write32(reg::EECD, 0);
+        assert!(!hw.prepare(&nic));
+        nic.write32(reg::EECD, eecd::AUTO_RD);
+        nic.write32(reg::VFTA, 42);
+        assert!(hw.prepare(&nic));
+        assert_eq!(nic.reg(reg::VFTA), 42);
     }
 }

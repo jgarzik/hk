@@ -251,6 +251,8 @@ pub mod reg {
     pub const EECD: usize = 0x00010;
     pub const EERD: usize = 0x00014;
     pub const CTRL_EXT: usize = 0x00018;
+    pub const EXTCNF_CTRL: usize = 0xf00;
+    pub const SWSM: usize = 0x5b50;
     pub const MDIC: usize = 0x00020;
     pub const FCAL: usize = 0x00028;
     pub const FCAH: usize = 0x0002C;
@@ -525,6 +527,9 @@ pub trait RegIo {
     fn read32(&self, off: usize) -> u32;
     fn write32(&self, off: usize, val: u32);
     fn udelay(&self, us: u64);
+    fn flash_bar(&self) -> Option<IoMem> {
+        None
+    }
 
     /// Posted-write flush (`e1e_flush()` -> `er32(STATUS)`).
     #[inline]
@@ -537,16 +542,20 @@ pub trait RegIo {
 #[derive(Clone, Copy)]
 pub struct MmioRegIo {
     io: IoMem,
+    flash: Option<IoMem>,
 }
 
 impl MmioRegIo {
     #[inline]
-    pub const fn new(io: IoMem) -> Self {
-        Self { io }
+    pub const fn new(io: IoMem, flash: Option<IoMem>) -> Self {
+        Self { io, flash }
     }
 }
 
 impl RegIo for MmioRegIo {
+    fn flash_bar(&self) -> Option<IoMem> {
+        self.flash
+    }
     #[inline]
     fn read32(&self, off: usize) -> u32 {
         self.io.read32(off)

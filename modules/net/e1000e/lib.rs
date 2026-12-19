@@ -14,6 +14,7 @@ extern crate alloc;
 
 pub mod desc;
 pub mod hw;
+mod pch;
 pub mod regs;
 
 #[cfg(not(test))]
@@ -60,6 +61,7 @@ mod driver {
     struct E1000e {
         pdev: DeviceRef,
         regs: IoRemap,
+        flash: Option<IoRemap>,
         chip: ChipInfo,
         irq_cfg: IrqConfig,
         /// Thread-context MAC reset, start/quiesce, and RX filter state (`SleepMutex` class 1).
@@ -86,7 +88,10 @@ mod driver {
 
         #[inline]
         fn io(&self) -> MmioRegIo {
-            MmioRegIo::new(self.regs.as_iomem())
+            MmioRegIo::new(
+                self.regs.as_iomem(),
+                self.flash.as_ref().map(IoRemap::as_iomem),
+            )
         }
 
         fn netdev(&self) -> Option<NetDevRef> {
@@ -313,6 +318,10 @@ mod driver {
         }
 
         fn open(&self, nd: NetDevBorrow) -> ModResult<()> {
+            let io = self.io();
+            if !self.hw.lock().prepare(&io) {
+                return Err(EIO);
+            }
             let (rx_dma, rx_bytes, rx_slots) = {
                 let mut rx = self.rx.lock();
                 let rx = rx.as_mut().ok_or(ENODEV)?;
@@ -326,7 +335,7 @@ mod driver {
                 tx.reset_descriptors();
                 (tx.dma_addr_raw(), tx.byte_len())
             };
-            let io = self.io();
+            self.pci().enable_bus_master();
             {
                 let hw = self.hw.lock();
                 hw.hw_start(&io, rx_dma, rx_bytes, rx_slots, tx_dma, tx_bytes);
@@ -353,8 +362,8 @@ mod driver {
                 rx.napi_off = true;
             }
             let io = self.io();
-            let hw = self.hw.lock();
-            hw.hw_quiesce(&io);
+            self.hw.lock().hw_quiesce(&io);
+            self.pci().disable_device();
         }
 
         fn set_promisc(&self, enable: bool) {
@@ -534,8 +543,8 @@ mod driver {
             }
             let weak = d.netdev.lock().take();
             drop(weak);
-            d.free_rings();
             d.pci().disable_device();
+            d.free_rings();
         }
     }
 
@@ -611,7 +620,17 @@ mod driver {
             printkln!("e1000e: failed to ioremap BAR0 ({:#x})", mmio_phys);
             return Err(ENODEV);
         };
-        let io = MmioRegIo::new(regs.as_iomem());
+        let flash = if chip.family == crate::regs::MacFamily::PchLpt
+            && pci.bar_is_mmio(1)
+            && pci.bar_size(1) >= 0x14
+            && let Some(addr) = pci.bar_addr(1).filter(|&addr| addr != 0)
+        {
+            // SAFETY: BAR1 covers the Lynx Point flash sequencer through FDATA0.
+            Some(unsafe { IoRemap::new(addr, 0x14) }.ok_or(ENOMEM)?)
+        } else {
+            None
+        };
+        let io = MmioRegIo::new(regs.as_iomem(), flash.as_ref().map(IoRemap::as_iomem));
         if io.read32(reg::STATUS) == u32::MAX {
             printkln!("e1000e: PCI MMIO read failed (0xFFFFFFFF)");
             return Err(EIO);
@@ -619,7 +638,8 @@ mod driver {
 
         let mut hw_state = HwState::new(chip);
         if !hw_state.hw_reset(&io) {
-            printkln!("e1000e: warning: MAC reset timed out");
+            printkln!("e1000e: reset or PHY initialization failed");
+            return Err(EIO);
         }
         let mac = hw_state.read_mac(&io).unwrap_or_else(random_local_mac);
         hw_state.mac = mac;
@@ -648,6 +668,7 @@ mod driver {
         let device = try_arc(E1000e {
             pdev: pdev_ref.clone(),
             regs,
+            flash,
             chip,
             irq_cfg,
             hw: hw_lock,
@@ -788,7 +809,7 @@ mod driver {
         }
 
         pci.enable_memory_space();
-        pci.enable_bus_master();
+        pci.disable_device();
 
         let bound = match e1000e_setup(pdev_ref, pci, chip, mmio_phys, mmio_len) {
             Ok(b) => b,
