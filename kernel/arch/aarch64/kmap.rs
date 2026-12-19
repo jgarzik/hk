@@ -238,16 +238,17 @@ pub unsafe fn init() {
     // running image and the linear map
     unsafe {
         let root = swapper();
+        map_image(root);
+        map_io(root);
+        // vmemmap's top-level entry (filled by `map_page`)
+        next(root, idx(VMEMMAP_START, 39));
+        // Last: it may use up the pool, and only it can go on without
         let mut end = 0;
         while let Some(r) = next_ram(end) {
             map_linear(root, r.base, r.end);
             end = r.end;
         }
         set_direct_end(end);
-        map_image(root);
-        map_io(root);
-        // vmemmap's top-level entry (filled by `map_page`)
-        next(root, idx(VMEMMAP_START, 39));
         // Table writes must reach memory before the walker uses them
         asm!("dsb ishst", options(nostack));
         // The switch runs from the identity map (TTBR0), so no TTBR1
