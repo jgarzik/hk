@@ -421,8 +421,10 @@ mod driver {
             }
             let io = self.io();
             self.hw.lock().hw_quiesce(&io);
-            self.purge_tx();
+            // Bus mastering goes off before the skbs do: the reset may have
+            // failed, and the device would still read them
             self.pci().disable_device();
+            self.purge_tx();
         }
 
         fn set_promisc(&self, enable: bool) {
