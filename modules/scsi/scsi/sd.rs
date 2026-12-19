@@ -1,15 +1,10 @@
-//! Loadable SCSI Disk Driver (`sd_mod.ko`, Linux `drivers/scsi/sd.c`).
+//! The SCSI disk driver (Linux `drivers/scsi/sd.c`)
 //!
-//! Registers the `sd` driver on `SCSI_BUS` (`scsi_mod.ko`) matching direct-access
-//! block devices (`TYPE_DISK`, `TYPE_MOD`, `TYPE_RBC`), creates
-//! `/sys/class/scsi_disk/H:C:I:L` and bio-based gendisks (`/dev/sda`, `/dev/sdb`,
-//! ... on block major 8, 16 minors each), and delegates SCSI ioctls (`SG_IO`,
-//! `SG_GET_SCSI_ID`, etc.) to `scsi_mod.ko`.
-
-#![cfg_attr(not(test), no_std)]
-
-#[cfg(not(test))]
-extern crate alloc;
+//! The `sd` driver of `/sys/bus/scsi` binds direct-access block devices
+//! (`TYPE_DISK`, `TYPE_MOD`, `TYPE_RBC`): `/sys/class/scsi_disk/H:C:I:L`
+//! and a bio-based disk each (`/dev/sda`, `/dev/sdb`, ... on block major
+//! 8, 16 minors each). The ioctls that are not a disk's own (`SG_IO`,
+//! `SG_GET_SCSI_ID`, ...) are `ioctl.rs`'s.
 
 use hk_scsi_abi::{HkScsiCompletion, host_status, parse_sense_hdr, sam_status, sense_key};
 
@@ -144,7 +139,7 @@ fn spin(r: &Outcome) -> Spin {
 }
 
 #[cfg(not(test))]
-mod ko {
+pub(crate) mod ko {
     use alloc::boxed::Box;
     use alloc::format;
     use alloc::string::String;
@@ -184,12 +179,12 @@ mod ko {
     /// Lockdep class of `ScsiDisk.changed`
     const CHANGED_LOCK_CLASS: u32 = 6;
 
-    /// Owned handle to a `ScsiDevice` exported by `scsi_mod.ko`.
+    /// Owned handle to a `ScsiDevice` of the midlayer.
     struct ScsiDevHandle {
         raw: *mut HkScsiDev,
     }
 
-    // SAFETY: `HkScsiDev` is an `Arc<ScsiDevice>` (`Send + Sync`) inside `scsi_mod.ko`.
+    // SAFETY: `HkScsiDev` is an `Arc<ScsiDevice>` (`Send + Sync`) inside the midlayer.
     unsafe impl Send for ScsiDevHandle {}
     // SAFETY: same as Send.
     unsafe impl Sync for ScsiDevHandle {}
@@ -663,7 +658,7 @@ mod ko {
     }
 
     /// # Safety
-    /// Invoked by `scsi_mod` / driver core when a matching `ScsiDevice` binds.
+    /// Invoked by driver core when a matching `ScsiDevice` binds.
     unsafe extern "C" fn sd_probe(
         ctx: *mut c_void,
         dev: *const HkDevice,
@@ -683,7 +678,7 @@ mod ko {
 
     #[inline(never)]
     fn create_sd_class_dev(parent_ref: &DeviceRef, dev_name: &str) -> ModResult<DeviceRef> {
-        // SAFETY: `hk_scsi_disk_class` returns the live class owned by `scsi_mod.ko`.
+        // SAFETY: `hk_scsi_disk_class` returns the live class owned by the midlayer.
         let disk_class = unsafe { hk_scsi_disk_class() };
         if disk_class.is_null() {
             return Err(ENODEV);
@@ -752,7 +747,7 @@ mod ko {
                 .as_ref()
                 .map(|_| sd_check_media as CheckMedia),
         };
-        // SAFETY: `disk_ops` callbacks live until `sd_disk_drop`; `owner` pins `sd_mod.ko`
+        // SAFETY: `disk_ops` callbacks live until `sd_disk_drop`; `owner` pins the module
         // while any open bdev exists.
         let disk_reg = match unsafe {
             DiskRegistration::add_raw(
@@ -850,70 +845,47 @@ mod ko {
     static SD_DRIVER: AtomicPtr<HkDriver> = AtomicPtr::new(core::ptr::null_mut());
     static SD_TYPES: [u8; 3] = [device_type::DISK, device_type::MOD, device_type::RBC];
 
-    extern "C" fn sd_mod_init() -> i32 {
-        let init = || -> ModResult<*mut HkDriver> {
-            let owner = ModuleOwner::capture();
-            let ida = try_arc(Ida::try_new()?)?;
-            let ctx = try_box(SdDrvCtx { ida, owner })?;
-            let ctx_raw = Box::into_raw(ctx).cast::<c_void>();
-            let ops = HkDriverOps {
-                ctx: ctx_raw,
-                probe: sd_probe,
-                remove: Some(sd_remove),
-                shutdown: Some(sd_shutdown),
-                drop_bound: Some(sd_drop_bound),
-                drop_ctx: Some(sd_drop_ctx),
-            };
-            // SAFETY: `SD_TYPES` is static; `ops` callbacks live until `sd_mod_exit`.
-            let drv = unsafe {
-                hk_scsi_driver_register(
-                    b"sd".as_ptr(),
-                    2,
-                    b"sd_mod".as_ptr(),
-                    6,
-                    SD_TYPES.as_ptr(),
-                    SD_TYPES.len(),
-                    false,
-                    &raw const ops,
-                )
-            };
-            if drv.is_null() {
-                // `hk_scsi_driver_register` invokes `ops.drop_ctx` if `hk_driver_register`
-                // failed, EXCEPT if it failed earlier before wrapping `ops`!
-                // Wait: let's check: if `scsi_mod` is absent or OOM before `ScsiDrvCtx`,
-                // `drop_ctx` wasn't invoked. Keep `ctx` safe by letting `sd_mod_init` only
-                // fail cleanly if `hk_scsi_bus` is non-null.
-                return Err(ENOMEM);
-            }
-            Ok(drv)
+    /// Register the driver; the midlayer is up
+    pub(crate) fn init() -> ModResult<()> {
+        let owner = ModuleOwner::capture();
+        let ida = try_arc(Ida::try_new()?)?;
+        let ctx = try_box(SdDrvCtx { ida, owner })?;
+        let ops = HkDriverOps {
+            ctx: Box::into_raw(ctx).cast::<c_void>(),
+            probe: sd_probe,
+            remove: Some(sd_remove),
+            shutdown: Some(sd_shutdown),
+            drop_bound: Some(sd_drop_bound),
+            drop_ctx: Some(sd_drop_ctx),
         };
-        match init() {
-            Ok(drv) => {
-                SD_DRIVER.store(drv, Ordering::Release);
-                0
-            }
-            Err(e) => e,
+        // SAFETY: `SD_TYPES` is static; `ops` callbacks live until `exit`.
+        let drv = unsafe {
+            hk_scsi_driver_register(
+                b"sd".as_ptr(),
+                2,
+                b"scsi".as_ptr(),
+                4,
+                SD_TYPES.as_ptr(),
+                SD_TYPES.len(),
+                false,
+                &raw const ops,
+            )
+        };
+        if drv.is_null() {
+            // `ops.drop_ctx` has run
+            return Err(ENOMEM);
         }
+        SD_DRIVER.store(drv, Ordering::Release);
+        Ok(())
     }
 
-    extern "C" fn sd_mod_exit() {
+    /// Unregister the driver: every disk goes
+    pub(crate) fn exit() {
         let drv = SD_DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !drv.is_null() {
             // SAFETY: `drv` was returned by `hk_scsi_driver_register`.
             unsafe { hk_scsi_driver_unregister(drv) };
         }
-        hk_mod::printkln!("sd_mod: unloaded");
-    }
-
-    hk_mod::define_module! {
-        name: "sd_mod",
-        license: "MIT",
-        description: "SCSI disk (sd) driver",
-        alias: "scsi:t-0x00*",
-        alias: "scsi:t-0x07*",
-        alias: "scsi:t-0x0e*",
-        init: sd_mod_init,
-        exit: Some(sd_mod_exit),
     }
 }
 

@@ -243,8 +243,15 @@ pub fn coldplug_modules() {
         let _ = sys_close(scsi_fd as u64);
         // Disks may show up later than this pass (usb-storage's delayed
         // scan), with no udevd here to load their driver then
-        let _ = run_modprobe(b"sd_mod\0");
-        let _ = run_modprobe(b"sg\0");
+        let drivers: &[&[u8]] = if host_mode() {
+            &[b"sd_mod\0", b"sg\0"]
+        } else {
+            // One module with the midlayer
+            &[b"scsi\0"]
+        };
+        for m in drivers {
+            let _ = run_modprobe(m);
+        }
     }
 
     // Legacy x86 ISA input modules (no PCI/VirtIO/USB bus modalias).

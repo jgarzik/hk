@@ -24,7 +24,7 @@ for pass in 1 2 3; do
     [ "$(wc -l </proc/modules)" = "$before" ] && break
     sleep 1
 done
-modprobe -q sd_mod
+modprobe -q scsi
 modprobe -q atkbd
 # Links, USB devices and disks need a moment after their drivers
 sleep 5

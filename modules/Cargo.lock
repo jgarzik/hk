@@ -111,23 +111,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hk-mod-scsi-mod"
-version = "0.3.0"
-dependencies = [
- "hk-mod",
- "hk-scsi-abi",
-]
-
-[[package]]
-name = "hk-mod-sd-mod"
-version = "0.3.0"
-dependencies = [
- "hk-mod",
- "hk-scsi-abi",
-]
-
-[[package]]
-name = "hk-mod-sg"
+name = "hk-mod-scsi"
 version = "0.3.0"
 dependencies = [
  "hk-mod",

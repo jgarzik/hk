@@ -1,16 +1,9 @@
-//! Loadable SCSI Generic (`sg.ko`, Linux `drivers/scsi/sg.c`) character driver.
+//! The SCSI generic character devices (Linux `drivers/scsi/sg.c`)
 //!
-//! Registers a class-interface hook with `scsi_mod.ko` (`hk_scsi_register_sg_ops`)
-//! that creates `/dev/sgN` (character major 21), `/sys/class/scsi_generic/sgN`,
-//! and a `generic` symlink on every `ScsiDevice` — both already-scanned devices
-//! (retroactively on `modprobe sg`) and subsequently discovered devices.
-//! Handles `SG_GET_TIMEOUT` / `SG_SET_TIMEOUT` locally and delegates `SG_IO` and
-//! shared `SG_GET_*` ioctls to `hk_scsi_dev_ioctl` in `scsi_mod.ko`.
-
-#![cfg_attr(not(test), no_std)]
-
-#[cfg(not(test))]
-extern crate alloc;
+//! `/dev/sgN` (character major 21), `/sys/class/scsi_generic/sgN` and a
+//! `generic` symlink for every SCSI device. `SG_GET_TIMEOUT` and
+//! `SG_SET_TIMEOUT` are answered here, `SG_IO` and the other ioctls it has
+//! in common with the disks in `ioctl.rs`.
 
 /// Local `sg` character device ioctl commands (Linux `include/scsi/sg.h`).
 pub const SG_SET_TIMEOUT: u32 = 0x2201;
@@ -20,7 +13,7 @@ pub const SG_GET_TIMEOUT: u32 = 0x2202;
 pub const SG_DEFAULT_TIMEOUT_USER_HZ: i32 = 60 * 100;
 
 #[cfg(not(test))]
-mod ko {
+pub(crate) mod ko {
     use alloc::boxed::Box;
     use alloc::format;
     use alloc::sync::Arc;
@@ -45,12 +38,12 @@ mod ko {
 
     const SG_MAX_DEVS: u32 = 256;
 
-    /// Owned handle to a `ScsiDevice` exported by `scsi_mod.ko`.
+    /// Owned handle to a `ScsiDevice` of the midlayer.
     struct ScsiDevHandle {
         raw: *mut HkScsiDev,
     }
 
-    // SAFETY: `HkScsiDev` is an `Arc<ScsiDevice>` (`Send + Sync`) inside `scsi_mod.ko`.
+    // SAFETY: `HkScsiDev` is an `Arc<ScsiDevice>` (`Send + Sync`) inside the midlayer.
     unsafe impl Send for ScsiDevHandle {}
     // SAFETY: same as Send.
     unsafe impl Sync for ScsiDevHandle {}
@@ -207,7 +200,7 @@ mod ko {
     }
 
     /// # Safety
-    /// Invoked by `scsi_mod` for every live or newly discovered `ScsiDevice`.
+    /// Invoked by the midlayer for every live or newly discovered `ScsiDevice`.
     unsafe extern "C" fn sg_attach(
         ctx: *mut c_void,
         sdev: *const HkScsiDev,
@@ -262,7 +255,7 @@ mod ko {
             positional: false,
             _pad: [0; 6],
         };
-        // SAFETY: `cops` callbacks live until `sg_char_drop`; `drv.owner` pins `sg.ko`
+        // SAFETY: `cops` callbacks live until `sg_char_drop`; `drv.owner` pins the module
         // while any `/dev/sgN` fd is open.
         let cdev = unsafe {
             CharDevRegistration::register_raw(
@@ -274,7 +267,7 @@ mod ko {
             )
         }?;
 
-        // SAFETY: `hk_scsi_generic_class` returns the live class owned by `scsi_mod.ko`.
+        // SAFETY: `hk_scsi_generic_class` returns the live class owned by the midlayer.
         let sg_class = unsafe { hk_scsi_generic_class() };
         if sg_class.is_null() {
             return Err(ENODEV);
@@ -310,7 +303,7 @@ mod ko {
     }
 
     /// # Safety
-    /// Invoked once per attached `SgAttachment` on device teardown or `rmmod sg`.
+    /// Invoked once per attached `SgAttachment` on device teardown or module exit.
     unsafe extern "C" fn sg_detach(sg_handle: *mut c_void) {
         if !sg_handle.is_null() {
             // SAFETY: `sg_handle` came from `Box::into_raw(try_box(SgAttachment))`.
@@ -325,54 +318,34 @@ mod ko {
 
     static SG_CTX: AtomicPtr<SgDrvCtx> = AtomicPtr::new(core::ptr::null_mut());
 
-    extern "C" fn sg_init() -> i32 {
-        let init = || -> ModResult<()> {
-            let owner = ModuleOwner::capture();
-            let ida = try_arc(Ida::try_new()?)?;
-            let ctx = Box::into_raw(try_box(SgDrvCtx { ida, owner })?);
-            SG_CTX.store(ctx, Ordering::Release);
-            let ops = HkScsiSgOps {
-                ctx: ctx.cast::<c_void>(),
-                attach: sg_attach,
-                detach: sg_detach,
-            };
-            // SAFETY: `ops` callbacks and `ctx` remain valid until `sg_exit`.
-            let rc = unsafe { hk_scsi_register_sg_ops(&raw const ops) };
-            if rc != 0 {
-                let p = SG_CTX.swap(core::ptr::null_mut(), Ordering::AcqRel);
-                if !p.is_null() {
-                    // SAFETY: registration failed; reclaim `ctx`.
-                    unsafe { drop(Box::from_raw(p)) };
-                }
-                return check(rc);
-            }
-            Ok(())
+    /// Register the hooks; the midlayer is up
+    pub(crate) fn init() -> ModResult<()> {
+        let owner = ModuleOwner::capture();
+        let ida = try_arc(Ida::try_new()?)?;
+        let ctx = Box::into_raw(try_box(SgDrvCtx { ida, owner })?);
+        SG_CTX.store(ctx, Ordering::Release);
+        let ops = HkScsiSgOps {
+            ctx: ctx.cast::<c_void>(),
+            attach: sg_attach,
+            detach: sg_detach,
         };
-        match init() {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
+        // SAFETY: `ops` callbacks and `ctx` remain valid until `exit`.
+        check(unsafe { hk_scsi_register_sg_ops(&raw const ops) }).inspect_err(|_| free_ctx())
     }
 
-    extern "C" fn sg_exit() {
-        // Detach all live `/dev/sgN` attachments BEFORE freeing `SG_CTX`.
-        // SAFETY: `sg_init` succeeded; no open `/dev/sgN` fds exist (pinned by `owner`).
+    /// Detach every `/dev/sgN`
+    pub(crate) fn exit() {
+        // SAFETY: `init` succeeded; no `/dev/sgN` is open (pinned by `owner`).
         unsafe { hk_scsi_unregister_sg_ops() };
+        free_ctx();
+    }
+
+    fn free_ctx() {
         let p = SG_CTX.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw` in `sg_init`.
+            // SAFETY: `p` came from `Box::into_raw` in `init`; its hooks are gone.
             unsafe { drop(Box::from_raw(p)) };
         }
-        hk_mod::printkln!("sg: unloaded");
-    }
-
-    hk_mod::define_module! {
-        name: "sg",
-        license: "MIT",
-        description: "SCSI generic (/dev/sgN) character driver",
-        alias: "char-major-21-*",
-        init: sg_init,
-        exit: Some(sg_exit),
     }
 }
 

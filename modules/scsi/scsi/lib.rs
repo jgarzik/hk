@@ -1,10 +1,11 @@
-//! Loadable SCSI Midlayer (`scsi_mod.ko`, Linux `drivers/scsi/`).
+//! Loadable SCSI subsystem (`scsi.ko`, Linux `drivers/scsi/`): the
+//! midlayer with the disk (`sd.rs`) and generic (`sg.rs`) drivers, which
+//! are modules of their own in Linux (`scsi_mod`, `sd_mod`, `sg`).
 //!
-//! Owns `/sys/bus/scsi` (`SCSI_BUS`), `/sys/class/scsi_host`,
-//! `/sys/class/scsi_device`, `/sys/class/scsi_disk`, and
-//! `/sys/class/scsi_generic`, exports `hk_scsi_*` symbols via `__ksymtab`
-//! for `sd_mod.ko`, `sg.ko`, and transport modules (`usb_storage.ko`), and
-//! implements full safe `rmmod` cleanup.
+//! The midlayer owns `/sys/bus/scsi` (`SCSI_BUS`), `/sys/class/scsi_host`,
+//! `/sys/class/scsi_device`, `/sys/class/scsi_disk` and
+//! `/sys/class/scsi_generic`, and exports `hk_scsi_*` to the transports
+//! (`usb_storage.ko`, `ata.ko`).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -20,6 +21,8 @@ mod host;
 pub mod ioctl;
 #[cfg(not(test))]
 mod scan;
+mod sd;
+mod sg;
 pub mod state;
 #[cfg(not(test))]
 mod sysfs;
@@ -82,6 +85,7 @@ mod runtime {
 
     use crate::bus::{scsi_bus_match, scsi_bus_uevent, sg_devnode};
     use crate::host::ScsiHostDev;
+    use crate::{sd, sg};
 
     pub(crate) struct ScsiModGlobals {
         pub(crate) bus: Bus,
@@ -106,7 +110,7 @@ mod runtime {
         }
     }
 
-    extern "C" fn scsi_mod_init() -> i32 {
+    fn mid_init() -> ModResult<()> {
         let init = || -> ModResult<Box<ScsiModGlobals>> {
             let bus_ops = HkBusOps {
                 ctx: core::ptr::null_mut(),
@@ -147,32 +151,60 @@ mod runtime {
                 live_hosts,
             })
         };
-        match init() {
-            Ok(g) => {
-                GLOBALS.store(Box::into_raw(g), Ordering::Release);
-                hk_mod::printkln!("scsi_mod: SCSI subsystem initialized");
-                0
-            }
-            Err(e) => e,
+        GLOBALS.store(Box::into_raw(init()?), Ordering::Release);
+        Ok(())
+    }
+
+    fn mid_exit() {
+        let p = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !p.is_null() {
+            // SAFETY: `p` was created in `mid_init`; the drivers are gone and
+            // the transports' modules, which use this one, are unloaded.
+            unsafe { drop(Box::from_raw(p)) };
         }
     }
 
-    extern "C" fn scsi_mod_exit() {
-        let p = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: `p` was created in `scsi_mod_init`; all dependent modules
-            // (`sd_mod`, `sg`, `usb_storage`) have already been unloaded.
-            unsafe { drop(Box::from_raw(p)) };
+    /// The midlayer, then its drivers; what is up goes in reverse order if
+    /// one fails
+    fn init() -> ModResult<()> {
+        mid_init()?;
+        sd::ko::init().inspect_err(|_| mid_exit())?;
+        sg::ko::init().inspect_err(|_| {
+            sd::ko::exit();
+            mid_exit();
+        })
+    }
+
+    extern "C" fn scsi_init() -> i32 {
+        match init() {
+            Ok(()) => {
+                hk_mod::printkln!("SCSI subsystem initialized");
+                0
+            }
+            Err(e) => {
+                hk_mod::printkln!("SCSI subsystem failed to initialize, error = {}", -e);
+                e
+            }
         }
-        hk_mod::printkln!("scsi_mod: unloaded");
+    }
+
+    extern "C" fn scsi_exit() {
+        sg::ko::exit();
+        sd::ko::exit();
+        mid_exit();
+        hk_mod::printkln!("scsi: unloaded");
     }
 
     hk_mod::define_module! {
-        name: "scsi_mod",
+        name: "scsi",
         license: "MIT",
-        description: "SCSI midlayer (bus, classes, scanning, SG_IO)",
-        init: scsi_mod_init,
-        exit: Some(scsi_mod_exit),
+        description: "SCSI subsystem: midlayer, disk (sd) and generic (sg) drivers",
+        alias: "scsi:t-0x00*",
+        alias: "scsi:t-0x07*",
+        alias: "scsi:t-0x0e*",
+        alias: "char-major-21-*",
+        init: scsi_init,
+        exit: Some(scsi_exit),
     }
 }
 

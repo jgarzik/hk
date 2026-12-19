@@ -47,7 +47,7 @@ resident kernel from loadable hardware drivers:
 |                                                                      |
 |  Block (brd, virtio_blk, nvme)  | Net (e1000, e1000e, r8169,         |
 |                                 |      virtio_net)                   |
-|  Virtio (virtio, virtio_pci)    | SCSI (scsi_mod, sd_mod, sg)        |
+|  Virtio (virtio, virtio_pci)    | SCSI (scsi: midlayer, sd, sg)      |
 |  USB (usbcore, xhci_hcd,        | Filesystems (vfat, jbd2, ext4)     |
 |       usb_storage, ftdi_sio)    | Graphics (simpledrm, virtio_gpu)   |
 |  ATA (libata, libahci, ahci)    | Input (atkbd, pcspkr, usbhid,      |
@@ -132,7 +132,7 @@ The versioned `#[repr(C)]` kernel/driver ABI (`kernel/module/drv_abi.rs`,
 into independent Cargo workspaces with zero crate dependency from `modules/`
 on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
 `virtio_blk`, `nvme`), network (`e1000`, `e1000e`, `r8169`,
-`virtio_net`), virtio (`virtio`, `virtio_pci`), SCSI (`scsi_mod`, `sd_mod`, `sg`), ATA (`libata`,
+`virtio_net`), virtio (`virtio`, `virtio_pci`), SCSI (`scsi`: midlayer, `sd` and `sg`), ATA (`libata`,
 `libahci`, `ahci`), USB (`usbcore`, `xhci_hcd`, `usb_storage`,
 `ftdi_sio`), input (`atkbd`, `pcspkr`, `usbhid`, `virtio_input`),
 graphics (`simpledrm`, `virtio_gpu`), and filesystems (`vfat`, `jbd2`,

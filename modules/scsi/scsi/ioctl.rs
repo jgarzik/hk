@@ -1,4 +1,4 @@
-//! Shared `SG_IO` and SCSI ioctls (`scsi_mod.ko`, Linux `block/scsi_ioctl.c`,
+//! Shared `SG_IO` and SCSI ioctls (Linux `block/scsi_ioctl.c`,
 //! `include/scsi/sg.h`).
 
 #[cfg(not(test))]

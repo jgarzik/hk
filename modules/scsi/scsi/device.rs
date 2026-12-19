@@ -1,5 +1,5 @@
-//! SCSI devices: their commands, removal, and the C ABI for `sd_mod.ko` and
-//! `sg.ko` (Linux `drivers/scsi/scsi.c`, `scsi_lib.c`)
+//! SCSI devices: their commands, removal, and the C ABI for `sd.rs` and
+//! `sg.rs` (Linux `drivers/scsi/scsi.c`, `scsi_lib.c`)
 
 use alloc::format;
 use alloc::string::String;
@@ -27,7 +27,7 @@ pub(crate) struct SgHandle {
     detach: unsafe extern "C" fn(*mut c_void),
 }
 
-// SAFETY: `sg.ko` warrants `ptr` is thread-safe and freed via `detach`.
+// SAFETY: `sg.rs` warrants `ptr` is thread-safe and freed via `detach`.
 unsafe impl Send for SgHandle {}
 // SAFETY: same as Send.
 unsafe impl Sync for SgHandle {}

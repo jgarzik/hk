@@ -1,5 +1,5 @@
 //! End-to-end loadable AHCI/libahci/libata SATA module tests (x86-64 & arm64):
-//! - `modprobe ahci` loads `libata`, `libahci`, `ahci` over `scsi_mod`/`sd_mod`/`sg`
+//! - `modprobe ahci` loads `libata`, `libahci`, `ahci` over `scsi`
 //! - Discovers the ICH9 AHCI SCSI host (`proc_name == "ahci"`), `/dev/sdX`, `/dev/sgN`
 //! - Reads MBR/FAT32 sector 0 and mounts VFAT read-only to verify `HELLO.TXT`
 //! - Multi-sector (8 KiB) write + `fsync` (`SYNCHRONIZE CACHE` -> `FLUSH CACHE EXT`)
@@ -534,7 +534,7 @@ pub fn run_tests() {
 
     println(b"=== AHCI / libahci / libata E2E Tests ===");
 
-    // 1. Load AHCI stack via `modprobe ahci` (resolves ahci -> libahci -> libata -> scsi_mod)
+    // 1. Load AHCI stack via `modprobe ahci` (resolves ahci -> libahci -> libata -> scsi)
     if !run_modprobe(b"ahci\0") {
         return fail_why(N, b"modprobe ahci", -1);
     }
@@ -547,8 +547,7 @@ pub fn run_tests() {
     }
     let mtxt = &mods[..n as usize];
     for req in [
-        b"scsi_mod ".as_slice(),
-        b"sd_mod ".as_slice(),
+        b"scsi ".as_slice(),
         b"libata ".as_slice(),
         b"libahci ".as_slice(),
         b"ahci ".as_slice(),
@@ -606,11 +605,11 @@ pub fn run_tests() {
         let _ = unload_ahci_stack();
         return fail_why(N, b"open ahci disk for refcnt", pin_fd);
     }
-    let r = sys_delete_module(b"sd_mod\0".as_ptr(), 0);
+    let r = sys_delete_module(b"scsi\0".as_ptr(), 0);
     let _ = sys_close(pin_fd as u64);
     if r != -EAGAIN {
         let _ = unload_ahci_stack();
-        return fail_why(N, b"sd_mod open refcnt", r);
+        return fail_why(N, b"scsi open refcnt", r);
     }
 
     // 6. Clean rmmod: ahci -> libahci -> libata
