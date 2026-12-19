@@ -107,8 +107,12 @@ pub struct SkBuff {
     pub dst_pending_confirm: bool,
     /// The received IP header's compiled options (Linux IPCB(skb)->opt)
     pub ip_opt: crate::net::inet::options::OptMeta,
-    /// Run when the skb is freed or orphaned (Linux skb->destructor
-    /// with skb->sk: a TX ring frame's completion); not cloned
+    /// The socket that sent it and its charge, given back when the skb
+    /// is freed or orphaned (Linux skb->sk with sock_wfree); not cloned
+    pub sk: Option<crate::net::wmem::Charge>,
+    /// Run when the skb is freed or orphaned, before `sk` goes (Linux
+    /// another skb->destructor: a TX ring frame's completion); not
+    /// cloned
     pub destructor: Option<Box<dyn SkbDestructor>>,
     /// Arrival time, CLOCK_REALTIME ns (Linux skb->tstamp, a ktime_t;
     /// 0: not stamped yet, the receiving socket stamps it as it queues);
@@ -187,6 +191,7 @@ impl SkBuff {
     /// skb_orphan, as loopback_xmit before looping a frame back)
     pub fn orphan(&mut self) {
         self.destructor = None;
+        self.sk = None;
     }
 }
 
@@ -569,6 +574,7 @@ impl SkBuff {
             csum_partial: self.csum_partial,
             dst_pending_confirm: self.dst_pending_confirm,
             ip_opt: self.ip_opt,
+            sk: None,
             destructor: None,
             tstamp: self.tstamp,
             dropcount: self.dropcount,

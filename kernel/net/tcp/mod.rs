@@ -754,7 +754,7 @@ impl TcpSock {
         // in TCP_CLOSE, tcp_time_wait): with its timers stopped, its
         // last reference goes (sk_free)
         if g.cb.orphan && g.cb.state == TcpState::Closed {
-            self.sk.inuse_end();
+            self.sk.free();
         }
         ready
     }

@@ -49,14 +49,13 @@ mod spkt;
 mod tx;
 mod v3;
 mod vnet;
-mod wmem;
 
 use crate::mm::page_alloc::Gfp;
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::net::device::{ARPHRD_ETHER, NetDevice};
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
@@ -169,8 +168,6 @@ pub struct PacketSock {
     bind_lock: crate::sync::spin::Mutex<()>,
     flags: AtomicU32,
     rxq: rcv::PktQueue,
-    /// Bytes charged for frames not yet freed (Linux sk_wmem_alloc)
-    wmem: AtomicUsize,
     /// PACKET_STATISTICS since the last read (Linux po->stats,
     /// po->tp_drops)
     packets: AtomicU32,
@@ -240,7 +237,6 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
         bind_lock: crate::sync::spin::Mutex::new(()),
         flags: AtomicU32::new(0),
         rxq: rcv::PktQueue::default(),
-        wmem: AtomicUsize::new(0),
         packets: AtomicU32::new(0),
         drops: AtomicU32::new(0),
         freeze_q_cnt: AtomicU32::new(0),
@@ -577,6 +573,22 @@ fn extra_vlan_allowed(dev: &NetDevice, frame: &[u8]) -> bool {
     dev.link().dev_type == ARPHRD_ETHER && frame.get(12..14) == Some(&ETH_P_8021Q.to_be_bytes()[..])
 }
 
+impl crate::net::wmem::SkbSock for PacketSock {
+    fn sk(&self) -> &Sock {
+        &self.sk
+    }
+}
+
+impl PacketSock {
+    /// A reference to itself, for the skbs it sends
+    fn arc(&self) -> Result<Arc<Self>, KernelError> {
+        self.me
+            .get()
+            .and_then(alloc::sync::Weak::upgrade)
+            .ok_or(KernelError::NoBufferSpace)
+    }
+}
+
 impl ProtoOps for PacketSock {
     fn as_any(&self) -> &dyn Any {
         self
@@ -611,7 +623,7 @@ impl ProtoOps for PacketSock {
         self.rxq.clear();
         self.sk.purge_err();
         // Linux packet_release's sock_put: the last reference
-        self.sk.inuse_end();
+        self.sk.free();
     }
 
     /// Linux packet_bind: a sockaddr_ll
@@ -652,7 +664,7 @@ impl ProtoOps for PacketSock {
     /// has a filled frame
     fn poll(&self) -> u16 {
         fanout::try_clear_pressure(self);
-        let mut mask = self.rxq.poll(&self.sk, self.writable());
+        let mut mask = self.rxq.poll(&self.sk, self.sk.writable());
         if self.ring_readable() {
             mask |= crate::io::poll::POLLIN | crate::io::poll::POLLRDNORM;
         }
@@ -693,7 +705,7 @@ impl ProtoOps for PacketSock {
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         let v = match cmd {
             SIOCINQ => self.rxq.inq(),
-            SIOCOUTQ => self.wmem.load(Ordering::Acquire),
+            SIOCOUTQ => self.sk.wmem(),
             _ => return Err(KernelError::NotTty),
         };
         crate::uaccess::ioctl_read(arg, || Ok(v as i32))
@@ -766,7 +778,7 @@ impl ProtoOps for PacketSock {
         if len > max_len {
             return Err(KernelError::MessageTooLong);
         }
-        self.wmem_wait(flags & MSG_DONTWAIT != 0)?;
+        self.sk.wmem_wait(flags & MSG_DONTWAIT != 0)?;
         let mut data = m.data.take_at(vnet, len)?;
         // dev_validate_header: a whole Ethernet header
         let raw = self.sk.stype == SOCK_RAW;
@@ -787,7 +799,7 @@ impl ProtoOps for PacketSock {
         skb.owner = self.id();
         skb.mark = sockc.mark;
         skb.priority = sockc.priority;
-        self.own(&mut skb)?;
+        skb.set_owner_w(self.arc()?);
         crate::net::dev::dev_queue_xmit(skb)?;
         Ok(total)
     }

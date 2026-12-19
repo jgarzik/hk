@@ -30,6 +30,13 @@ infallible, so each one is investigated, not written off.
   a SYN cookie. hk keeps the ISN with the segment, as current Linux.
   TCP_SYNCOOKIE and TCP_TW_ISN's ISN check skip on the host; drop the
   skips once the reference kernels carry the fix.
+- **A send fragment is charged by its bytes, not by the block it keeps**
+  (`mm/page_frag.rs`, `net/tcp/cb.rs` send_with; found by reading, not
+  reproduced): a task's sockets share its 32 KiB block, so one byte
+  queued on a stalled socket keeps the whole block while the rest goes
+  to a socket that drains, and far more memory can be pinned than
+  SO_SNDBUF and tcp_mem count. Linux accounts the same way
+  (skb_copy_to_page_nocache, sk_page_frag).
 - **ICMP reply counted as echo reply:** Linux icmp_reply leaves
   fl4_icmp_type 0 and the ICMP control socket is SOCK_RAW, so
   __ip_make_skb's icmp_out_count counts every reply (timestamp replies
@@ -145,10 +152,11 @@ skb as one GSO packet), and pcount above 1 only arises when the MSS
 shrinks under queued skbs. A driver gets a paged skb linearized
 (`ModNetDevOps::xmit`; Linux maps the fragments of one with
 NETIF_F_SG).
-An skb holds no reference to its socket (Linux skb->sk with
-sk_wmem_alloc, released by sock_wfree): a closed socket's sent frames
-still queued on a device do not delay its __sk_free, so "sockets:
-used" drops while they are in flight.
+UDP, raw, ping and TCP sockets do not own the skbs they send (Linux
+sock_alloc_send_skb, __tcp_transmit_skb; the charge is `net/wmem.rs`,
+which AF_PACKET uses): a closed one's frames still queued on a device do
+not delay its __sk_free, so "sockets: used" drops while they are in
+flight.
 A listener's requests are full child sockets in SYN_RECEIVED on its
 SYN queue (`TcpSock::child`), not Linux request socks (struct
 request_sock in ehash as TCP_NEW_SYN_RECV, inet_reqsk_alloc,

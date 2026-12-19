@@ -24,8 +24,8 @@ use crate::util::error::KernelError;
 
 use super::ring::{Frame, PgRing, TPACKET_V2, TPACKET_V3};
 use super::vnet::{VNET_HDR_LEN, VnetHdr};
-use super::wmem::Charge;
 use super::{Dest, PacketSock, SLL_LEN, VLAN_HLEN, pf};
+use crate::net::wmem::Charge;
 
 /// Frame header status words (transmit)
 pub const TP_STATUS_AVAILABLE: u32 = 0;
@@ -214,7 +214,7 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
             Ok(Some((off, tp_len))) => {
                 // Linux sock_alloc_send_skb: what was sent so far, else
                 // the error; the frame stays requested
-                if let Err(e) = s.wmem_wait(!need_wait) {
+                if let Err(e) = s.sk.wmem_wait(!need_wait) {
                     return sent_or(len_sum, e);
                 }
                 s.tx_skb(&d, &f, off, tp_len, sockc).map(Some)
@@ -225,9 +225,10 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
         match r {
             Ok(Some((mut skb, tp_len))) => {
                 // Linux tpacket_snd's failed uarg allocation, likewise
-                let done = s.charge(&skb).and_then(|wmem| {
+                let done = s.arc().and_then(|sk| {
                     crate::util::kalloc::try_box(TxDone {
-                        wmem,
+                        _wmem: Charge::new(sk.clone(), skb.truesize()),
+                        sk,
                         ring: Arc::as_ptr(&ring).addr(),
                         frame: head,
                     })
@@ -288,7 +289,9 @@ fn sent_or(sent: usize, e: KernelError) -> Result<usize, KernelError> {
 /// not held: a ring is freed only by `set_ring`, in thread context,
 /// never by an skb freed in atomic context.
 struct TxDone {
-    wmem: Charge,
+    sk: Arc<PacketSock>,
+    /// Given back after the rest
+    _wmem: Charge,
     /// The ring's address, compared only
     ring: usize,
     frame: u32,
@@ -298,7 +301,7 @@ impl crate::net::skb::SkbDestructor for TxDone {}
 
 impl Drop for TxDone {
     fn drop(&mut self) {
-        let s = &self.wmem.sk;
+        let s = &self.sk;
         let left = {
             let tx = s.tx.lock();
             let Some(ring) = tx

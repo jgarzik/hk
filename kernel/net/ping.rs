@@ -241,7 +241,7 @@ impl ProtoOps for PingSock {
         self.rxq.clear();
         self.sk.purge_err();
         // Linux sk_common_release's sock_put: the last reference
-        self.sk.inuse_end();
+        self.sk.free();
     }
 
     /// Linux ping_bind

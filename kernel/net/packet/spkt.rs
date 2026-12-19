@@ -136,7 +136,7 @@ impl PacketSock {
             return Err(KernelError::MessageTooLong);
         }
         // Linux sock_wmalloc: no waiting
-        if !self.wmem_room() {
+        if !self.sk.wmem_room() {
             return Err(KernelError::NoBufferSpace);
         }
         let data = m.data.take(len)?;
@@ -156,7 +156,7 @@ impl PacketSock {
         skb.owner = self.id();
         skb.mark = sockc.mark;
         skb.priority = sockc.priority;
-        self.own(&mut skb)?;
+        skb.set_owner_w(self.arc()?);
         crate::net::dev::dev_queue_xmit(skb)?;
         Ok(len)
     }

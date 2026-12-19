@@ -20,7 +20,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{
-    AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 
 use crate::io::fasync::{FasyncList, POLL_ERR, POLL_IN, POLL_OUT, kill_fasync};
@@ -153,6 +153,11 @@ pub struct Sock {
     shutdown: AtomicU8,
     rcvbuf: AtomicU32,
     sndbuf: AtomicU32,
+    /// Truesize of its skbs in flight, and one for the socket until
+    /// `free` (Linux sk_wmem_alloc, `net/wmem.rs`)
+    pub(super) wmem_alloc: AtomicUsize,
+    /// `free` ran
+    pub(super) freed: AtomicBool,
     rcvlowat: AtomicI32,
     /// SO_RCVTIMEO / SO_SNDTIMEO in ns (`TIMEO_FOREVER` = none)
     rcvtimeo: AtomicU64,
@@ -213,7 +218,12 @@ impl Sock {
     /// New socket state in `net`, created by the current task; counted
     /// in its namespace while it lives (Linux sk_alloc's sock_inuse_add)
     pub fn new(net: NetRef, family: u16, stype: i32, protocol: i32) -> Self {
-        let s = Self::uncounted(net, family, stype, protocol);
+        Self::with_cred(net, family, stype, protocol, crate::task::current_cred())
+    }
+
+    /// `new`, created by a task with `cred`
+    pub fn with_cred(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Cred) -> Self {
+        let s = Self::uncounted(net, family, stype, protocol, cred);
         s.inuse_start();
         s
     }
@@ -239,27 +249,36 @@ impl Sock {
     /// at sk_free before the memory's RCU-deferred release with
     /// SOCK_RCU_FREE): out of the count, once, never counted again. hk's
     /// table references are released a grace period after unhashing,
-    /// so the protocols call this where Linux drops the last
-    /// sk_refcnt (datagram release, TCP destroy of an orphan)
-    pub fn inuse_end(&self) {
+    /// so the protocols call `free` where Linux drops the last
+    /// sk_refcnt (datagram release, TCP destroy of an orphan), and this
+    /// runs then or as the last skb in flight goes
+    pub(super) fn inuse_end(&self) {
         if self.inuse.swap(INUSE_ENDED, Ordering::Relaxed) == INUSE_COUNTED {
             self.net.mib.inuse_add(crate::net::mib::INUSE_ALL, false);
         }
     }
 
-    /// `new`, not yet counted
-    fn uncounted(net: NetRef, family: u16, stype: i32, protocol: i32) -> Self {
+    /// Whether it is counted in its namespace
+    #[cfg(test)]
+    pub fn in_use(&self) -> bool {
+        self.inuse.load(Ordering::Relaxed) == INUSE_COUNTED
+    }
+
+    /// `with_cred`, not yet counted
+    fn uncounted(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Cred) -> Self {
         Self {
             family,
             stype,
             protocol,
             net,
-            cred: crate::task::current_cred(),
+            cred,
             wq: WaitQueue::new(),
             err: AtomicI32::new(0),
             shutdown: AtomicU8::new(0),
             rcvbuf: AtomicU32::new(BUF_DEFAULT),
             sndbuf: AtomicU32::new(BUF_DEFAULT),
+            wmem_alloc: AtomicUsize::new(1),
+            freed: AtomicBool::new(false),
             rcvlowat: AtomicI32::new(1),
             rcvtimeo: AtomicU64::new(TIMEO_FOREVER),
             sndtimeo: AtomicU64::new(TIMEO_FOREVER),
@@ -302,8 +321,8 @@ impl Sock {
     /// whatever task runs the receive path); not counted until
     /// `inuse_start`
     pub fn clone_from(p: &Sock) -> Self {
-        let mut s = Self::uncounted(p.net.clone(), p.family, p.stype, p.protocol);
-        s.cred = p.cred.clone();
+        let cred = p.cred.clone();
+        let mut s = Self::uncounted(p.net.clone(), p.family, p.stype, p.protocol, cred);
         s.rcvbuf.store(p.rcvbuf(), Ordering::Relaxed);
         s.sndbuf.store(p.sndbuf(), Ordering::Relaxed);
         s.rcvtimeo
