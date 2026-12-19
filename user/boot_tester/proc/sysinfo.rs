@@ -6,6 +6,7 @@
 //! - sethostname() - set hostname
 //! - setdomainname() - set domain name
 //! - PROC_CMDLINE: /proc/cmdline
+//! - PROC_UPTIME: /proc/uptime against the clock, and idle time
 //! - sethostname() EINVAL - too long name
 //! - clock_settime() - set realtime clock
 //! - clock_settime() EINVAL - cannot set CLOCK_MONOTONIC
@@ -48,6 +49,7 @@ pub fn run_tests() {
     test_clock_settime_invalid_nsec();
     test_clock_settime_storm();
     test_loadavg();
+    test_uptime();
     test_cmdline();
     test_settimeofday_basic();
     test_settimeofday_invalid_usec();
@@ -293,6 +295,49 @@ fn skip(b: &[u8], i: &mut usize, c: u8) -> bool {
     let ok = *i < b.len() && b[*i] == c;
     *i += ok as usize;
     ok
+}
+
+/// PROC_UPTIME: "<up>.cc <idle>.cc": up is CLOCK_BOOTTIME, and idle grows
+/// while nothing runs
+fn test_uptime() {
+    use hk_syscall::sys_nanosleep;
+    const CLOCK_BOOTTIME: i32 = 7;
+    fn read() -> Option<(u64, u64)> {
+        let mut b = [0u8; 64];
+        let n = crate::helpers::read_file(b"/proc/uptime\0", &mut b);
+        let b = &b[..n.max(0) as usize];
+        let mut i = 0;
+        let mut v = [0u64; 2];
+        for (x, end) in v.iter_mut().zip([b' ', b'\n']) {
+            *x = num(b, &mut i)? * 100;
+            let dot = skip(b, &mut i, b'.');
+            let from = i;
+            *x += num(b, &mut i)?;
+            if !dot || i - from != 2 || !skip(b, &mut i, end) {
+                return None;
+            }
+        }
+        (i == b.len()).then_some((v[0], v[1]))
+    }
+    let mut t = T::new(b"PROC_UPTIME");
+    let mut now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    sys_clock_gettime(CLOCK_BOOTTIME, &mut now);
+    let (up, idle) = read().unwrap_or((0, 0));
+    let clock = now.tv_sec as u64 * 100 + now.tv_nsec as u64 / 10_000_000;
+    t.ok(b"format", up != 0, 0);
+    t.ok(b"uptime", up >= clock && up - clock < 500, up as i64);
+    let half = Timespec {
+        tv_sec: 0,
+        tv_nsec: 500_000_000,
+    };
+    sys_nanosleep(&half, core::ptr::null_mut());
+    let (up2, idle2) = read().unwrap_or((0, 0));
+    t.ok(b"uptime rose by", up2 >= up + 50, up2 as i64 - up as i64);
+    t.ok(b"idle rose by", idle2 > idle, idle2 as i64 - idle as i64);
+    t.done();
 }
 
 /// LOADAVG: /proc/loadavg reads "a.bb c.dd e.ff run/total lastpid"

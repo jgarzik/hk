@@ -3125,6 +3125,8 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         ProcfsInodeData::FixedLink(b"self/mounts"),
     )?;
     root.file(sb, "meminfo", ro, file(gen_meminfo))?;
+    root.file(sb, "uptime", ro, file(crate::task::percpu::proc_uptime))?;
+    root.file(sb, "vmstat", ro, file(crate::mm::vmstat::proc_vmstat))?;
     root.file(sb, "loadavg", ro, file(crate::task::loadavg::proc_loadavg))?;
     // Linux ioresources_init: /proc/ioports
     root.file(

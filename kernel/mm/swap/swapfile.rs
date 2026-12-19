@@ -730,6 +730,8 @@ pub fn free_swap_and_cache(e: SwapEntry) {
 // Swap I/O
 // ============================================================================
 
+use crate::mm::vmstat::{Event, count};
+
 /// The device and first sector of slot `off` (Linux swap_page_sector:
 /// a swap file's through its extents); None past them
 fn swap_page_sector(si: &SwapInfo, off: u64) -> Option<(&BlockDevice, u64)> {
@@ -760,11 +762,13 @@ fn swap_rw_frame(entry: SwapEntry, op: BioOp, frame_phys: u64) -> KernelResult<(
 
 /// Read slot `entry` into the frame at `frame_phys` (may sleep)
 pub fn swap_read_page(entry: SwapEntry, frame_phys: u64) -> KernelResult<()> {
+    count(Event::PswpIn, 1);
     swap_rw_frame(entry, BioOp::Read, frame_phys)
 }
 
 /// Write the frame at `frame_phys` to slot `entry` (may sleep)
 pub fn swap_write_page(entry: SwapEntry, frame_phys: u64) -> KernelResult<()> {
+    count(Event::PswpOut, 1);
     // Allocations on the way to the device (bio, buffers, the file's
     // own) must not reclaim through swap I/O again (Linux: swap_writepage
     // under memalloc_noio / PF_MEMALLOC)

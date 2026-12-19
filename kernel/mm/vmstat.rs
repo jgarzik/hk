@@ -6,8 +6,11 @@
 //! once per threshold changes; a read is one load of the global, off by
 //! at most the threshold per CPU for at most a second (Linux
 //! global_node_page_state).
+//!
+//! Events (Linux vm_event_states) only count up: a word per CPU, summed
+//! by the reader. /proc/vmstat shows both.
 
-use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 /// A counter (Linux enum node_stat_item)
 #[derive(Clone, Copy)]
@@ -59,6 +62,77 @@ pub fn add(item: Item, v: i64) {
 /// global_node_page_state)
 pub fn read(item: Item) -> u64 {
     GLOBAL[item as usize].load(Ordering::Relaxed).max(0) as u64
+}
+
+/// An event (Linux enum vm_event_item)
+#[derive(Clone, Copy)]
+pub enum Event {
+    /// Sectors read from block devices (PGPGIN)
+    PgPgIn,
+    /// Sectors written to them (PGPGOUT)
+    PgPgOut,
+    /// Pages read from swap (PSWPIN)
+    PswpIn,
+    /// Pages written to swap (PSWPOUT)
+    PswpOut,
+    /// Page faults (PGFAULT)
+    PgFault,
+    /// Those that waited for I/O (PGMAJFAULT)
+    PgMajFault,
+}
+
+const NR_EVENTS: usize = 6;
+
+crate::percpu! {
+    /// Written by its CPU alone, interrupts off
+    static EVENTS: [AtomicU64; NR_EVENTS] = [const { AtomicU64::new(0) }; NR_EVENTS];
+}
+
+/// `n` more of `e` (Linux count_vm_events); any context
+pub fn count(e: Event, n: u64) {
+    let irq = crate::sync::local_irq_save();
+    let w = &EVENTS.this()[e as usize];
+    w.store(w.load(Ordering::Relaxed) + n, Ordering::Relaxed);
+    crate::sync::local_irq_restore(irq);
+}
+
+/// `e` on all CPUs (Linux all_vm_events)
+fn events(e: Event) -> u64 {
+    EVENTS
+        .for_each_possible()
+        .map(|(_, w)| w[e as usize].load(Ordering::Relaxed))
+        .sum()
+}
+
+/// /proc/vmstat: Linux's names, those hk counts, in Linux's order
+pub fn proc_vmstat() -> alloc::vec::Vec<u8> {
+    use crate::mm::{slab, swap};
+    use core::fmt::Write;
+    let [inact_anon, act_anon, inact_file, act_file] = swap::lru::LRUVEC.counts().map(|n| n as u64);
+    let mut out = alloc::string::String::new();
+    for (name, v) in [
+        ("nr_free_pages", crate::FRAME_ALLOCATOR.free_frames() as u64),
+        ("nr_inactive_anon", inact_anon),
+        ("nr_active_anon", act_anon),
+        ("nr_inactive_file", inact_file),
+        ("nr_active_file", act_file),
+        ("nr_unevictable", read(Item::Unevictable)),
+        ("nr_slab_unreclaimable", slab::slab_bytes() as u64 / 4096),
+        ("nr_file_pages", read(Item::FilePages)),
+        ("nr_dirty", read(Item::FileDirty)),
+        ("nr_shmem", read(Item::Shmem)),
+        ("nr_swapcached", swap::swap_state::total_cached()),
+        // Sectors to kB (Linux vmstat_start)
+        ("pgpgin", events(Event::PgPgIn) / 2),
+        ("pgpgout", events(Event::PgPgOut) / 2),
+        ("pswpin", events(Event::PswpIn)),
+        ("pswpout", events(Event::PswpOut)),
+        ("pgfault", events(Event::PgFault)),
+        ("pgmajfault", events(Event::PgMajFault)),
+    ] {
+        let _ = writeln!(out, "{name} {v}");
+    }
+    out.into_bytes()
 }
 
 /// Ticks between folds: a second (Linux sysctl_stat_interval = HZ)

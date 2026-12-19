@@ -2879,7 +2879,9 @@ buffer lock.)
   limits and /proc/meminfo read the global with one load. A CPU's
   dirtied pages since its last throttle check (`BDP_RATELIMITS`, Linux
   bdp_ratelimits) gate balance_dirty_pages to once per
-  `RATELIMIT_PAGES`.
+  `RATELIMIT_PAGES`. Events for /proc/vmstat (`vmstat::count`, Linux
+  count_vm_events) are such per-CPU words too, never folded: the reader
+  sums them.
 - Reclaim and drop_caches (`shrink_cache`, `drop_pagecache`) walk
   the cached inodes in place, allocating nothing: one inode reference
   at a time is taken under its inode-cache bucket lock (or the block

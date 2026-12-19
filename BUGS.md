@@ -958,6 +958,9 @@ takes only the latter.
 - `LazyFree` is 0: MADV_FREE frees at once.
 - `smaps_rollup` of a task without an address space reads as empty, not
   ESRCH. There is no `numa_maps` or `pagemap`.
+- `/proc/vmstat` has the counters hk keeps, not all of Linux's: no
+  nr_writeback, nr_mapped, nr_anon_pages, pgalloc, pgfree, pgscan,
+  pgsteal, workingset or compaction lines.
 
 ## /proc/interrupts and /proc/cpuinfo
 

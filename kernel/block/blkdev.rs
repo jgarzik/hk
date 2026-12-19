@@ -1411,6 +1411,12 @@ pub(super) fn disk_release(disk: &Disk) {
 /// of the device, remapped to the disk; completes through `end_io`. The
 /// caller keeps `bdev` (so its disk and queue) until then.
 pub fn submit_bio(bdev: &BlockDevice, mut bio: Box<Bio>) {
+    use crate::mm::vmstat::{Event, count};
+    match bio.op {
+        BioOp::Read => count(Event::PgPgIn, bio.sectors()),
+        BioOp::Write => count(Event::PgPgOut, bio.sectors()),
+        _ => {}
+    }
     // A removed disk's I/O fails with EIO (Linux bio_queue_enter on a
     // dead disk: bio_io_error)
     if bdev.is_dead() {

@@ -20,3 +20,4 @@ pub mod sysfs;
 pub mod sysinfo;
 pub mod topology;
 pub mod tracefs;
+pub mod vmstat;
