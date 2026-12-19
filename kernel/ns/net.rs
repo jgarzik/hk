@@ -526,6 +526,10 @@ impl NetDeviceOps for LoopbackOps {
     fn max_mtu(&self) -> u32 {
         0 // no limit (Linux loopback leaves max_mtu 0)
     }
+
+    fn set_mac(&self, mac: &[u8; 6]) -> Result<(), KernelError> {
+        crate::net::vdev::eth_mac_addr(mac)
+    }
 }
 
 /// A loopback device (down, no addresses)

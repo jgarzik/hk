@@ -21,7 +21,7 @@ use super::attr::{
 use super::policy::{DEPRECATED_STRICT, LIBERAL, Policy, STRICT};
 use super::*;
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::device::{NetDevice, addr_assign};
 use crate::net::inet::fib::{
     self, FibConfig, FibEntry, FibNhCfg, FlowKey, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
     RT_TABLE_MAIN, RTNH_F_DEAD, RTNH_F_ONLINK, RouteType,
@@ -978,6 +978,12 @@ fn apply_create_attrs(
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
     validate_linkmsg(dev, a, ext)?;
+    let assign = if a.has(IFLA_ADDRESS) {
+        addr_assign::SET
+    } else {
+        addr_assign::RANDOM
+    };
+    dev.store_mac(&dev.mac(), assign);
     // Reject unsupported attributes matching do_setlink BEFORE registering,
     // so failed creation leaves no device behind (Linux rtnl_newlink_create).
     if let Some(m) = a.u32(IFLA_MASTER)?
@@ -1300,9 +1306,14 @@ fn do_setlink(
         rtnl::dev_change_net_namespace(r, dev, t, pat)?;
         active_net = t;
     }
-    // No ndo_set_config, no ndo_set_mac_address in hk drivers
-    if a.has(IFLA_MAP) || a.has(IFLA_ADDRESS) {
+    // No ndo_set_config in hk drivers
+    if a.has(IFLA_MAP) {
         return Err(OperationNotSupported);
+    }
+    // Length checked by validate_linkmsg
+    if let Some(m) = a.get(IFLA_ADDRESS) {
+        let m = m.first_chunk().ok_or(InvalidArgument)?;
+        rtnl::dev_set_mac_address(r, active_net, dev, m)?;
     }
     if let Some(mtu) = a.u32(IFLA_MTU)? {
         // Linux do_setlink hands the u32 to an int parameter: above
@@ -1351,9 +1362,8 @@ fn do_setlink(
             None => InvalidArgument,
         });
     }
-    // No ndo_change_carrier
-    if a.u8(IFLA_CARRIER)?.is_some() {
-        return Err(OperationNotSupported);
+    if let Some(on) = a.u8(IFLA_CARRIER)? {
+        dev.change_carrier(on != 0)?;
     }
     if let Some(q) = a.u32(IFLA_TXQLEN)? {
         // Linux dev_change_tx_queue_len: NETDEV_CHANGE_TX_QUEUE_LEN

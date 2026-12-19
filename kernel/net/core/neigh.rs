@@ -1583,8 +1583,8 @@ impl NeighTable {
         self.flush_entries(dev, false);
     }
 
-    /// Flush `dev`'s entries, except permanent ones if `skip_perm`
-    /// (Linux neigh_flush_dev)
+    /// Flush `dev`'s entries, except permanent and externally validated
+    /// ones if `skip_perm` (Linux neigh_flush_dev)
     fn flush_entries(&self, dev: &NetDevice, skip_perm: bool) {
         let mut o = self.lock.lock();
         let g = rcu::read_lock();
@@ -1594,7 +1594,11 @@ impl NeighTable {
             let Some(n) = dev.neighbours.access(&o).front() else {
                 break;
             };
-            if skip_perm && n.inner.lock().st.state & nud::PERMANENT != 0 {
+            let stays = skip_perm && {
+                let st = &n.inner.lock().st;
+                st.state & nud::PERMANENT != 0 || st.flags & ntf::EXT_VALIDATED != 0
+            };
+            if stays {
                 let l = dev.neighbours.access_mut(&mut o);
                 drop(l.remove(&n));
                 l.push_back(n);

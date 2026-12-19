@@ -370,6 +370,28 @@ pub fn dev_set_mtu(
     Ok(())
 }
 
+/// Change a device's hardware address (Linux netif_set_mac_address, RTNL
+/// held): its neighbours are asked again (NETDEV_CHANGEADDR), and it is
+/// announced
+pub fn dev_set_mac_address(
+    _rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &NetDevice,
+    mac: &[u8; 6],
+) -> Result<(), KernelError> {
+    match dev.try_mac(mac) {
+        // The one it has is as good as any
+        Err(e) if e == KernelError::OperationNotSupported || dev.mac() != *mac => return Err(e),
+        _ => {}
+    }
+    dev.store_mac(mac, crate::net::device::addr_assign::SET);
+    if let Some(tbl) = crate::net::arp::arp_tbl_get() {
+        tbl.changeaddr(dev);
+    }
+    rtnetlink::notify_link(net, dev, 0);
+    Ok(())
+}
+
 /// Rename a network interface (Linux `netif_change_name` / `dev_change_name`,
 /// RTNL held): validates the name (expanding `%d` templates), enforces
 /// uniqueness (`EEXIST`), renames its sysfs directory/symlink (emitting a

@@ -88,6 +88,13 @@ fn mac_word(m: &[u8; 6]) -> u64 {
     u64::from_le_bytes([m[0], m[1], m[2], m[3], m[4], m[5], 0, 0])
 }
 
+/// Where a device's address comes from (Linux NET_ADDR_*)
+pub mod addr_assign {
+    pub const PERM: u8 = 0;
+    pub const RANDOM: u8 = 1;
+    pub const SET: u8 = 3;
+}
+
 /// Link-layer types (Linux ARPHRD_*)
 pub const ARPHRD_ETHER: u16 = 1;
 pub const ARPHRD_LOOPBACK: u16 = 772;
@@ -126,6 +133,17 @@ pub trait NetDeviceOps: Send + Sync {
     /// Stop the interface
     fn stop(&self, _dev: &NetDevice) -> Result<(), KernelError> {
         Ok(())
+    }
+
+    /// May take address `mac`, the device up or not (Linux
+    /// ndo_set_mac_address; `rtnl::dev_set_mac_address` stores it)
+    fn set_mac(&self, _mac: &[u8; 6]) -> Result<(), KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
+
+    /// Pretend the carrier is on or off (Linux ndo_change_carrier)
+    fn change_carrier(&self, _dev: &NetDevice, _on: bool) -> Result<(), KernelError> {
+        Err(KernelError::OperationNotSupported)
     }
 
     /// Set promiscuous mode
@@ -308,8 +326,11 @@ pub struct NetDevice {
     /// Link-layer description
     link: LinkInfo,
 
-    /// Hardware MAC address
-    mac: [u8; 6],
+    /// Hardware address in the low 6 bytes (Linux dev->dev_addr): set
+    /// under RTNL, read per frame
+    mac: AtomicU64,
+    /// Where it comes from (Linux dev->addr_assign_type, NET_ADDR_*)
+    assign_type: AtomicU8,
 
     /// Maximum Transmission Unit
     mtu: AtomicU32,
@@ -435,7 +456,8 @@ impl NetDevice {
             name: RwLock::new(Arc::from(name.as_str())),
             ifindex: AtomicU32::new(0),
             link,
-            mac,
+            mac: AtomicU64::new(mac_word(&mac)),
+            assign_type: AtomicU8::new(addr_assign::PERM),
             mtu: AtomicU32::new(mtu),
             flags: AtomicU32::new(flags),
             ops: RwLock::new(Some(ops)),
@@ -747,7 +769,30 @@ impl NetDevice {
 
     /// Get MAC address
     pub fn mac(&self) -> [u8; 6] {
-        self.mac
+        let b = self.mac.load(Ordering::Relaxed).to_le_bytes();
+        [b[0], b[1], b[2], b[3], b[4], b[5]]
+    }
+
+    /// Set the address, its origin `assign` (RTNL held)
+    pub(crate) fn store_mac(&self, m: &[u8; 6], assign: u8) {
+        self.mac.store(mac_word(m), Ordering::Relaxed);
+        self.assign_type.store(assign, Ordering::Relaxed);
+    }
+
+    /// The driver's answer to taking address `m` (RTNL held)
+    pub(crate) fn try_mac(&self, m: &[u8; 6]) -> Result<(), KernelError> {
+        self.ops().ok_or(KernelError::NoDevice)?.set_mac(m)
+    }
+
+    /// Linux netif_change_carrier (RTNL held)
+    pub(crate) fn change_carrier(&self, on: bool) -> Result<(), KernelError> {
+        let ops = self.ops().ok_or(KernelError::NoDevice)?;
+        ops.change_carrier(self, on)
+    }
+
+    /// The address's origin (`addr_assign`)
+    pub fn addr_assign_type(&self) -> u8 {
+        self.assign_type.load(Ordering::Relaxed)
     }
 
     /// Link-layer description (type, broadcast, txqlen)

@@ -38,6 +38,7 @@ pub const SIOCSIFNETMASK: u32 = 0x891C;
 pub const SIOCGIFMTU: u32 = 0x8921;
 pub const SIOCSIFMTU: u32 = 0x8922;
 pub const SIOCSIFNAME: u32 = 0x8923;
+pub const SIOCSIFHWADDR: u32 = 0x8924;
 pub const SIOCGIFHWADDR: u32 = 0x8927;
 pub const SIOCGIFINDEX: u32 = 0x8933;
 pub const SIOCGIFTXQLEN: u32 = 0x8942;
@@ -231,7 +232,7 @@ pub fn ioctl(net: &NetNamespace, inet: bool, cmd: u32, arg: u64) -> Result<i64, 
         SIOCGIFNAME | SIOCGIFINDEX | SIOCGIFFLAGS | SIOCGIFMTU | SIOCGIFHWADDR | SIOCGIFTXQLEN => {
             ioctl_rw::<Ifreq>(arg, |ifr| dev_ifreq(net, cmd, ifr))
         }
-        SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFNAME | SIOCSIFTXQLEN => {
+        SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFNAME | SIOCSIFTXQLEN | SIOCSIFHWADDR => {
             ioctl_write::<Ifreq>(arg, |mut ifr| dev_ifreq(net, cmd, &mut ifr))
         }
         SIOCGIFADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK if inet => {
@@ -256,7 +257,10 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
     }
     // Changes look the device up under RTNL (Linux dev_ifsioc runs
     // under rtnl_lock): an unregistered device is never found
-    let r = if matches!(cmd, SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFNAME | SIOCSIFTXQLEN) {
+    let r = if matches!(
+        cmd,
+        SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFNAME | SIOCSIFTXQLEN | SIOCSIFHWADDR
+    ) {
         need_admin()?;
         Some(rtnl::lock())
     } else {
@@ -286,6 +290,15 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
             let new_name =
                 core::str::from_utf8(&ifr.data[..n]).map_err(|_| KernelError::InvalidArgument)?;
             rtnl::dev_change_name(r, net, &dev, new_name)?;
+        }
+        SIOCSIFHWADDR => {
+            let r = r.as_ref().ok_or(KernelError::InvalidArgument)?;
+            // Linux netif_set_mac_address: the device's own kind
+            let sa = ifr.data_get::<SockAddrHw>();
+            if sa.family != dev.link().dev_type {
+                return Err(KernelError::InvalidArgument);
+            }
+            rtnl::dev_set_mac_address(r, net, &dev, &sa.mac)?;
         }
         SIOCSIFTXQLEN => {
             let q = ifr.i32();

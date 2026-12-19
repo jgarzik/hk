@@ -77,8 +77,9 @@ const ATTRS: [NAttr; 17] = [
         Ok(format!("{}\n", mac_str(&n.broadcast())))
     }),
     (b"addr_len", |_| Ok(String::from("6\n"))),
-    // NET_ADDR_PERM: the device's own address
-    (b"addr_assign_type", |_| Ok(String::from("0\n"))),
+    (b"addr_assign_type", |n| {
+        Ok(format!("{}\n", n.addr_assign_type()))
+    }),
     (b"type", |n| Ok(format!("{}\n", n.link().dev_type))),
     (b"ifindex", |n| Ok(format!("{}\n", n.ifindex()))),
     (b"iflink", |n| Ok(format!("{}\n", n.iflink()))),

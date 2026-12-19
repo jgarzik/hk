@@ -50,6 +50,16 @@ pub fn is_valid_ether_addr(addr: &[u8; 6]) -> bool {
     (addr[0] & 0x01) == 0 && *addr != [0; 6]
 }
 
+/// `set_mac` of a device that takes any station's address, up or not
+/// (Linux eth_mac_addr with IFF_LIVE_ADDR_CHANGE)
+pub fn eth_mac_addr(mac: &[u8; 6]) -> Result<(), KernelError> {
+    if is_valid_ether_addr(mac) {
+        Ok(())
+    } else {
+        Err(KernelError::AddressNotAvailable)
+    }
+}
+
 /// Validate a network interface name (Linux `dev_valid_name`): non-empty,
 /// shorter than `IFNAMSIZ`, not `"."` or `".."`, and containing no `'/'`,
 /// `':'`, or ASCII whitespace.
@@ -93,6 +103,20 @@ impl NetDeviceOps for DummyOps {
     fn max_mtu(&self) -> u32 {
         // Linux dummy_setup: max_mtu = 0 (unlimited)
         0
+    }
+
+    fn set_mac(&self, mac: &[u8; 6]) -> Result<(), KernelError> {
+        eth_mac_addr(mac)
+    }
+
+    /// Linux dummy_change_carrier
+    fn change_carrier(&self, dev: &NetDevice, on: bool) -> Result<(), KernelError> {
+        if on {
+            dev.netif_carrier_on();
+        } else {
+            dev.netif_carrier_off();
+        }
+        Ok(())
     }
 
     fn link_kind(&self) -> Option<&'static str> {
@@ -215,6 +239,10 @@ impl NetDeviceOps for VethOps {
             peer.netif_carrier_off();
         }
         Ok(())
+    }
+
+    fn set_mac(&self, mac: &[u8; 6]) -> Result<(), KernelError> {
+        eth_mac_addr(mac)
     }
 
     fn link_kind(&self) -> Option<&'static str> {
