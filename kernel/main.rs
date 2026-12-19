@@ -253,7 +253,8 @@ pub(crate) fn kmain() -> ! {
             }
         }
     } else {
-        printkln!("SMP: Platform discovery failed (ACPI/device tree)");
+        // No interrupt controller, timer or CPU list: nothing below works
+        panic!("no usable ACPI tables or device tree");
     }
 
     // ACPI mode (Linux acpi_bus_init -> acpi_enable_subsystem), timed by

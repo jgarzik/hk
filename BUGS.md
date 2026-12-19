@@ -955,16 +955,6 @@ MSI capability, which RTL8168g and some AHCI parts offer alone) is
 missing. The MADT parser skips IOAPIC entries (Linux
 acpi_parse_ioapic registers them).
 
-## UEFI boot finds no ACPI tables
-
-**Location**: `arch/x86_64/acpi.rs` (`find_rsdp`), `arch/x86_64/multiboot2.rs`
-
-The RSDP is found only by scanning the legacy BIOS areas (EBDA,
-0xE0000-0xFFFFF). Under UEFI it is not there: GRUB passes it in the
-multiboot2 ACPI old/new RSDP tags (types 14 and 15; Linux takes it from
-the EFI system table or boot_params.acpi_rsdp_addr), which hk ignores,
-so a UEFI boot of the Dell OptiPlex 3020 panics without ACPI.
-
 ## TLB gaps
 
 **Location**: `arch/x86_64/tlb.rs`, `mm/tlb.rs`, `arch/aarch64/`
