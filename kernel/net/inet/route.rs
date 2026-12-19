@@ -460,7 +460,7 @@ fn make(
 }
 
 /// ip_rt_min_pmtu / ip_rt_mtu_expires
-pub const MIN_PMTU: u32 = 552;
+const MIN_PMTU: u32 = 552;
 const PMTU_EXPIRES: u64 = 600_000;
 
 /// Exception chains per nexthop, and the depth past which the oldest

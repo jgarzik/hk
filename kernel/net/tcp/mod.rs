@@ -1801,9 +1801,8 @@ impl TcpSock {
         };
         let disc = self.inet.pmtudisc();
         // "Something is about to be wrong": a smaller path than the
-        // route believes, and no fragments (Linux ip_dont_fragment; a
-        // path MTU below the minimum goes without DF)
-        let df = disc == pmtu::DO || (disc == pmtu::WANT && mtu >= route::MIN_PMTU);
+        // route believes, and no fragments (Linux ip_dont_fragment)
+        let df = disc == pmtu::DO || (disc == pmtu::WANT && !new.mtu_locked);
         if mtu < new.mtu && df {
             g.cb.soft_err = Some(KernelError::MessageTooLong);
         }
