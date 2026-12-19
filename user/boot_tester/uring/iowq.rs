@@ -24,6 +24,7 @@ use super::wait::now_ms;
 use super::{Ring, sqe};
 use crate::harness::{R, check, report_r};
 use crate::helpers::{msleep, read_file};
+use core::ffi::CStr;
 use hk_syscall::{
     AT_FDCWD, IORING_ENTER_GETEVENTS, IORING_OP_NOP, IORING_OP_OPENAT, IORING_OP_READ,
     IORING_OP_READ_FIXED, IORING_REGISTER_BUFFERS, IoVec, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE,
@@ -137,7 +138,7 @@ fn punt_pipe() -> R {
 /// This process's threads (/proc/self/status Threads)
 fn threads() -> i64 {
     let mut b = [0u8; 2048];
-    let n = read_file(b"/proc/self/status\0", &mut b);
+    let n = read_file(c"/proc/self/status", &mut b);
     let s = &b[..n.max(0) as usize];
     s.split(|&c| c == b'\n')
         .find(|l| l.starts_with(b"Threads:"))
@@ -312,7 +313,7 @@ fn link() -> R {
 }
 
 fn fixed_pages() -> R {
-    let fd = sys_memfd_create(b"fx\0".as_ptr(), 0);
+    let fd = sys_memfd_create(c"fx", 0);
     check(b"memfd", fd >= 0, fd)?;
     let fd = fd as i32;
     let res = (|| {
@@ -359,11 +360,11 @@ fn fixed_pages() -> R {
     res
 }
 
-const CRED_OPEN: &[u8] = b"/tmp/uring_cred_open\0";
-const CRED_ROOT: &[u8] = b"/tmp/uring_cred_root\0";
+const CRED_OPEN: &CStr = c"/tmp/uring_cred_open";
+const CRED_ROOT: &CStr = c"/tmp/uring_cred_root";
 
 /// An IOSQE_ASYNC openat of `path` read-only through `r`: its result
-fn async_open(r: &mut Ring, path: &[u8], ud: u64) -> i64 {
+fn async_open(r: &mut Ring, path: &CStr, ud: u64) -> i64 {
     let mut s = sqe(IORING_OP_OPENAT, AT_FDCWD, path.as_ptr() as u64, 0, 0, ud);
     s.op_flags = O_RDONLY;
     s.flags = IOSQE_ASYNC;
@@ -388,7 +389,7 @@ fn cred_child() -> u64 {
         return 3;
     }
     // The submitter itself is refused
-    let d = sys_openat(AT_FDCWD, CRED_ROOT.as_ptr(), O_RDONLY, 0);
+    let d = sys_openat(AT_FDCWD, CRED_ROOT, O_RDONLY, 0);
     if d != EACCES {
         return 4;
     }
@@ -400,8 +401,8 @@ fn cred_child() -> u64 {
 }
 
 /// A file at `path` with `mode`, made as root
-fn make_file(path: &[u8], mode: u32) -> R {
-    let fd = sys_openat(AT_FDCWD, path.as_ptr(), O_CREAT | O_WRONLY, mode);
+fn make_file(path: &CStr, mode: u32) -> R {
+    let fd = sys_openat(AT_FDCWD, path, O_CREAT | O_WRONLY, mode);
     check(b"create", fd >= 0, fd)?;
     sys_fchmod(fd as i32, mode);
     sys_close(fd as u64);
@@ -421,7 +422,7 @@ fn worker_cred() -> R {
         sys_wait4(pid, &mut st, 0, 0);
         check(b"child", st >> 8 == 0, i64::from(st >> 8))
     })();
-    sys_unlink(CRED_OPEN.as_ptr());
-    sys_unlink(CRED_ROOT.as_ptr());
+    sys_unlink(CRED_OPEN);
+    sys_unlink(CRED_ROOT);
     res
 }

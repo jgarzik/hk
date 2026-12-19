@@ -19,7 +19,7 @@ const BASE: u64 = 0x4_0000;
 const PAGES: u64 = 64;
 
 pub fn run_tests() {
-    let fd = sys_open(b"/proc/self/maps\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/maps", O_RDONLY, 0);
     let mut out = [0u8; 16384];
     let mut len = 0;
     let mut k = 0;

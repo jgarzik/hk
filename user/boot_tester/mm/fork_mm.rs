@@ -81,6 +81,7 @@
 //!   removes the segment midway; at the end the id is gone and the
 //!   memory comes back
 
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::harness::report_code;
@@ -283,11 +284,11 @@ fn shared_late(p: u64) -> i64 {
     code
 }
 
-const FILE: &[u8] = b"/tmp/fork_mm_shared\0";
+const FILE: &CStr = c"/tmp/fork_mm_shared";
 
 /// A file of `size` bytes, MAP_SHARED over `len`: (fd, address)
 fn map_file(size: i64, len: u64) -> Option<(i32, u64)> {
-    let fd = sys_open(FILE.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o600) as i32;
+    let fd = sys_open(FILE, O_RDWR | O_CREAT | O_TRUNC, 0o600) as i32;
     if fd < 0 || sys_ftruncate(fd, size) != 0 {
         return None;
     }
@@ -302,7 +303,7 @@ fn map_file(size: i64, len: u64) -> Option<(i32, u64)> {
 fn unmap_file(fd: i32, p: u64, len: u64) {
     sys_munmap(p, len);
     sys_close(fd as u64);
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
 }
 
 fn file_shared() {
@@ -463,7 +464,7 @@ fn file_private_rdonly() -> i64 {
     put(p + 40, BEFORE);
     sys_munmap(p, PAGE);
     sys_close(fd as u64);
-    let fd = sys_open(FILE.as_ptr(), O_RDONLY, 0) as i32;
+    let fd = sys_open(FILE, O_RDONLY, 0) as i32;
     let sh = sys_mmap(0, PAGE, PROT_READ, MAP_SHARED, fd, 0);
     let pv = sys_mmap(0, PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
     let mut code = 0;
@@ -491,7 +492,7 @@ fn file_private_rdonly() -> i64 {
     sys_munmap(sh as u64, PAGE);
     sys_munmap(pv as u64, PAGE);
     sys_close(fd as u64);
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
     code
 }
 
@@ -1408,7 +1409,7 @@ fn cow_race() {
 /// reads the parent's value and its own write shows in the parent
 fn zero_shared_fork() {
     const NAME: &[u8] = b"ZERO_SHARED_FORK";
-    let fd = sys_open(b"/dev/zero\0".as_ptr(), O_RDWR, 0) as i32;
+    let fd = sys_open(c"/dev/zero", O_RDWR, 0) as i32;
     let p = sys_mmap(0, PAGE, RW, MAP_SHARED, fd, 0);
     sys_close(fd as u64);
     if p < 0 {

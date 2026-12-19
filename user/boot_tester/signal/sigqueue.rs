@@ -185,7 +185,7 @@ fn num(s: &[u8]) -> (i64, usize) {
 /// /proc/self/status SigQ: (queued, limit), or (-1, -1)
 fn sigq() -> (i64, i64) {
     let mut buf = [0u8; 2048];
-    let n = read_file(b"/proc/self/status\0", &mut buf);
+    let n = read_file(c"/proc/self/status", &mut buf);
     if n <= 0 {
         return (-1, -1);
     }
@@ -494,9 +494,9 @@ fn test_handler_info() {
 /// info is SI_MESGQ from this process with that value
 fn test_mq_info() {
     const SI_MESGQ: i32 = -3;
-    let name = b"sigqueue_mq\0";
+    let name = c"sigqueue_mq";
     let attr = MqAttr::new(4, 16);
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o600, &attr) as i32;
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o600, &attr) as i32;
     let old = block(bit(SIGRT));
     let sev = SigEvent {
         sigev_value: SigVal { sival_int: 777 },
@@ -511,7 +511,7 @@ fn test_mq_info() {
     let r = wait_sig(bit(SIGRT), 1, &mut info);
     setmask(old);
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
     if fd >= 0
         && n == 0
         && snd == 0
@@ -1220,7 +1220,7 @@ fn test_no_restorer() {
         sys_kill(sys_getpid(), SIGUSR1);
         // The trampoline's mapping: hk's [sigpage], Linux's [vdso]
         let mut buf = [0u8; 4096];
-        let n = read_file(b"/proc/self/maps\0", &mut buf).max(0) as usize;
+        let n = read_file(c"/proc/self/maps", &mut buf).max(0) as usize;
         let name: &[u8] = if crate::helpers::host_mode() {
             b"[vdso]"
         } else {
@@ -1304,17 +1304,8 @@ fn test_exit_signal_exec() {
     if p == 0 {
         block(bit(SIGCHLD) | bit(SIGUSR1));
         usr1_child(300);
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            b"chldsig\0".as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        hk_syscall::sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let argv = [c"boot_tester2", c"chldsig"];
+        hk_syscall::sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     }
     let mut st = 0i32;
@@ -1571,17 +1562,8 @@ fn test_exec_signals() {
         };
         block(bit(14));
         hk_syscall::sys_setitimer(0, &it, core::ptr::null_mut());
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            b"sigexec\0".as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        hk_syscall::sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let argv = [c"boot_tester2", c"sigexec"];
+        hk_syscall::sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     }
     let mut st = 0i32;
@@ -1636,9 +1618,8 @@ fn test_exec_shared_sighand() {
     let flags = CLONE_VM | CLONE_SIGHAND | CLONE_VFORK | SIGCHLD as u64;
     let c = hk_syscall::sys_clone(flags, 0, 0, 0, 0);
     if c == 0 {
-        let argv: [*const u8; 2] = [b"true\0".as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        hk_syscall::sys_execve(b"/bin/busybox\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let argv = [c"true"];
+        hk_syscall::sys_execve(c"/bin/busybox", &argv, &[]);
         sys_exit(127);
     }
     let mut now = [0u64; 4];
@@ -1668,7 +1649,7 @@ fn test_exec_shared_sighand() {
 
 /// The state letter in /proc/<pid>/stat, or 0
 fn stat_state(pid: i64) -> u8 {
-    let path = crate::exec::exec_identity::proc_path(pid, b"stat\0");
+    let path = crate::exec::exec_identity::proc_path(pid, b"stat");
     let mut b = [0u8; 128];
     let n = read_file(&path, &mut b);
     if n <= 0 {

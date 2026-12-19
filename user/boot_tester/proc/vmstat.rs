@@ -13,7 +13,7 @@ use hk_syscall::*;
 /// The line "`key` <n>" of /proc/vmstat
 pub fn counter(key: &[u8]) -> i64 {
     let mut buf = [0u8; 16384];
-    let n = read_file(b"/proc/vmstat\0", &mut buf).max(0) as usize;
+    let n = read_file(c"/proc/vmstat", &mut buf).max(0) as usize;
     buf[..n]
         .split(|&c| c == b'\n')
         .find_map(|l| l.strip_prefix(key)?.strip_prefix(b" "))
@@ -48,7 +48,7 @@ fn read_disk() -> Result<bool, Why> {
     #[repr(align(4096))]
     struct Page([u8; 4096]);
     let mut page = Page([0; 4096]);
-    let fd = sys_open(b"/dev/vda\0".as_ptr(), O_RDONLY | O_DIRECT, 0);
+    let fd = sys_open(c"/dev/vda", O_RDONLY | O_DIRECT, 0);
     if fd < 0 {
         return if host_mode() {
             Ok(false)
@@ -87,7 +87,7 @@ fn counts() -> Result<(), Why> {
 /// This process's major faults (/proc/self/stat, field 12)
 pub fn majflt() -> i64 {
     let mut buf = [0u8; 512];
-    let n = read_file(b"/proc/self/stat\0", &mut buf).max(0) as usize;
+    let n = read_file(c"/proc/self/stat", &mut buf).max(0) as usize;
     let comm_end = buf[..n].iter().rposition(|&c| c == b')').unwrap_or(0);
     buf[comm_end..n]
         .split(|&c| c == b' ')
@@ -114,7 +114,7 @@ fn map_disk(fd: i64) -> Result<(i64, i64), Why> {
 
 fn major_faults() -> Result<(), Why> {
     const POSIX_FADV_DONTNEED: i32 = 4;
-    let fd = sys_open(b"/dev/vda\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/dev/vda", O_RDONLY, 0);
     if fd < 0 {
         return if host_mode() {
             Ok(())

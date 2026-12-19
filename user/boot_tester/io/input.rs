@@ -2,6 +2,7 @@
 //!
 //! Runs identically on both hk and reference Linux (x86-64 and arm64).
 
+use crate::path::Path;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -123,20 +124,9 @@ fn emit(ufd: i64, type_: u16, code: u16, value: i32) -> R {
 }
 
 fn find_evdev_by_name(target: &[u8]) -> Option<i64> {
-    let mut path = *b"/dev/input/event00\0";
     for i in 0..32usize {
-        let len = if i < 10 {
-            path[16] = b'0' + i as u8;
-            path[17] = 0;
-            18
-        } else {
-            path[16] = b'0' + (i / 10) as u8;
-            path[17] = b'0' + (i % 10) as u8;
-            path[18] = 0;
-            19
-        };
-        let _ = len;
-        let fd = sys_open(path.as_ptr(), O_RDWR | O_NONBLOCK, 0);
+        let path: Path = Path::new().add(b"/dev/input/event").add(i);
+        let fd = sys_open(&path, O_RDWR | O_NONBLOCK, 0);
         if fd < 0 {
             continue;
         }
@@ -158,7 +148,7 @@ fn find_evdev_by_name(target: &[u8]) -> Option<i64> {
 }
 
 fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
-    let ufd = sys_open(b"/dev/uinput\0".as_ptr(), O_RDWR | O_NONBLOCK, 0);
+    let ufd = sys_open(c"/dev/uinput", O_RDWR | O_NONBLOCK, 0);
     if ufd == ENOENT {
         return Ok(Some(b"no /dev/uinput"));
     }
@@ -613,7 +603,7 @@ fn test_atkbd_diff() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         let _ = sys_close(fd as u64);
         cap_r?;
 
-        let tfd = sys_open(b"/dev/tty1\0".as_ptr(), O_RDWR | O_NONBLOCK | O_NOCTTY, 0);
+        let tfd = sys_open(c"/dev/tty1", O_RDWR | O_NONBLOCK | O_NOCTTY, 0);
         if tfd < 0 {
             return Err((b"atkbd_open_tty1", tfd));
         }
@@ -659,17 +649,9 @@ fn test_atkbd_diff() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
 }
 
 fn find_evdev_by_prefix(prefix: &[u8]) -> Option<i64> {
-    let mut path = *b"/dev/input/event00\0";
     for i in 0..32usize {
-        if i < 10 {
-            path[16] = b'0' + i as u8;
-            path[17] = 0;
-        } else {
-            path[16] = b'0' + (i / 10) as u8;
-            path[17] = b'0' + (i % 10) as u8;
-            path[18] = 0;
-        }
-        let fd = sys_open(path.as_ptr(), O_RDWR | O_NONBLOCK, 0);
+        let path: Path = Path::new().add(b"/dev/input/event").add(i);
+        let fd = sys_open(&path, O_RDWR | O_NONBLOCK, 0);
         if fd < 0 {
             continue;
         }
@@ -728,7 +710,7 @@ fn test_hw_input_drivers() -> Result<Option<&'static [u8]>, (&'static [u8], i64)
 
     // 3. Unload `virtio_input` WHILE `vi_fd` is still open, then close `vi_fd`
     //    after rmmod (exercises ModInputDevOps synchronous detach).
-    let rm = sys_delete_module(b"virtio_input\0".as_ptr(), 0);
+    let rm = sys_delete_module(c"virtio_input", 0);
     let _ = sys_close(vi_fd as u64);
     check(b"rmmod_virtio_input", rm == 0, rm)?;
     check(
@@ -736,7 +718,7 @@ fn test_hw_input_drivers() -> Result<Option<&'static [u8]>, (&'static [u8], i64)
         find_evdev_by_prefix(b"QEMU Virtio Keyboard").is_none(),
         0,
     )?;
-    check(b"modprobe_virtio_input", run_modprobe(b"virtio_input\0"), 0)?;
+    check(b"modprobe_virtio_input", run_modprobe(c"virtio_input"), 0)?;
     let vi_fd2 = find_evdev_by_prefix(b"QEMU Virtio Keyboard")
         .ok_or((b"virtio_input_reprobe_missing".as_slice(), 0))?;
     let r = check_kbd_evdev_caps(vi_fd2, b"virtio_input_reprobe_caps");
@@ -744,14 +726,14 @@ fn test_hw_input_drivers() -> Result<Option<&'static [u8]>, (&'static [u8], i64)
     r?;
 
     // 4. Clean rmmod + modprobe cycle for `usbhid`
-    let rm = sys_delete_module(b"usbhid\0".as_ptr(), 0);
+    let rm = sys_delete_module(c"usbhid", 0);
     check(b"rmmod_usbhid", rm == 0, rm)?;
     check(
         b"usbhid_gone",
         find_evdev_by_prefix(b"USB HID Keyboard").is_none(),
         0,
     )?;
-    check(b"modprobe_usbhid", run_modprobe(b"usbhid\0"), 0)?;
+    check(b"modprobe_usbhid", run_modprobe(c"usbhid"), 0)?;
     let usb_fd2 = find_evdev_by_prefix(b"USB HID Keyboard")
         .ok_or((b"usbhid_reprobe_missing".as_slice(), 0))?;
     let r = check_kbd_evdev_caps(usb_fd2, b"usbhid_reprobe_caps");
@@ -761,14 +743,14 @@ fn test_hw_input_drivers() -> Result<Option<&'static [u8]>, (&'static [u8], i64)
     // 5. On x86-64, verify clean rmmod + modprobe for x86-only `atkbd` and `pcspkr`
     #[cfg(target_arch = "x86_64")]
     {
-        let rm = sys_delete_module(b"atkbd\0".as_ptr(), 0);
+        let rm = sys_delete_module(c"atkbd", 0);
         check(b"rmmod_atkbd", rm == 0, rm)?;
         check(
             b"atkbd_gone",
             find_evdev_by_name(b"AT Translated Set 2 keyboard").is_none(),
             0,
         )?;
-        check(b"modprobe_atkbd", run_modprobe(b"atkbd\0"), 0)?;
+        check(b"modprobe_atkbd", run_modprobe(c"atkbd"), 0)?;
         let at_fd = find_evdev_by_name(b"AT Translated Set 2 keyboard")
             .ok_or((b"atkbd_reprobe_missing".as_slice(), 0))?;
         let r = check_kbd_evdev_caps(at_fd, b"atkbd_reprobe_caps");
@@ -798,14 +780,14 @@ fn test_hw_input_drivers() -> Result<Option<&'static [u8]>, (&'static [u8], i64)
             r1 >= 0 && r2 >= 0 && has_ev_snd && has_bell && has_tone,
             i64::from(sndbits[0]),
         )?;
-        let rm = sys_delete_module(b"pcspkr\0".as_ptr(), 0);
+        let rm = sys_delete_module(c"pcspkr", 0);
         check(b"rmmod_pcspkr", rm == 0, rm)?;
         check(
             b"pcspkr_gone",
             find_evdev_by_name(b"PC Speaker").is_none(),
             0,
         )?;
-        check(b"modprobe_pcspkr", run_modprobe(b"pcspkr\0"), 0)?;
+        check(b"modprobe_pcspkr", run_modprobe(c"pcspkr"), 0)?;
         let spk_fd2 =
             find_evdev_by_name(b"PC Speaker").ok_or((b"pcspkr_reprobe_missing".as_slice(), 0))?;
         let _ = sys_close(spk_fd2 as u64);
@@ -1013,13 +995,13 @@ fn drain_tty(tfd: i64) {
 }
 
 fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
-    let ufd = sys_open(b"/dev/uinput\0".as_ptr(), O_RDWR | O_NONBLOCK, 0);
+    let ufd = sys_open(c"/dev/uinput", O_RDWR | O_NONBLOCK, 0);
     if ufd == ENOENT {
         return Ok(Some(b"no /dev/uinput"));
     }
     check(b"kbd_open_uinput", ufd >= 0, ufd)?;
 
-    let tfd = sys_open(b"/dev/tty1\0".as_ptr(), O_RDWR | O_NONBLOCK | O_NOCTTY, 0);
+    let tfd = sys_open(c"/dev/tty1", O_RDWR | O_NONBLOCK | O_NOCTTY, 0);
     if tfd == ENOENT {
         let _ = sys_close(ufd as u64);
         return Ok(Some(b"no /dev/tty1"));
@@ -1027,7 +1009,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
     check(b"kbd_open_tty1", tfd >= 0, tfd)?;
 
     // Allocate tty2 so Alt+F2 has an allocated target VC (matching Linux set_console).
-    let tfd2 = sys_open(b"/dev/tty2\0".as_ptr(), O_RDWR | O_NONBLOCK | O_NOCTTY, 0);
+    let tfd2 = sys_open(c"/dev/tty2", O_RDWR | O_NONBLOCK | O_NOCTTY, 0);
     if tfd2 < 0 {
         let _ = sys_close(tfd as u64);
         let _ = sys_close(ufd as u64);

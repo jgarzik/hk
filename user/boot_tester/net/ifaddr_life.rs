@@ -10,6 +10,7 @@
 //!   promotes the first secondary (clearing `IFA_F_SECONDARY` and updating
 //!   the subnet route's `RTA_PREFSRC`).
 
+use core::ffi::CStr;
 use hk_syscall::{O_WRONLY, SOCK_DGRAM, sys_close, sys_ioctl, sys_open, sys_socket, sys_write};
 
 use crate::harness::T;
@@ -172,8 +173,8 @@ fn get_route_prefsrc(nl: &mut Nl, dst: [u8; 4]) -> Option<[u8; 4]> {
     out
 }
 
-fn write_sysctl(path_nul: &[u8], val: &[u8]) -> bool {
-    let fd = sys_open(path_nul.as_ptr(), O_WRONLY, 0);
+fn write_sysctl(path_nul: &CStr, val: &[u8]) -> bool {
+    let fd = sys_open(path_nul, O_WRONLY, 0);
     if fd < 0 {
         return false;
     }
@@ -412,10 +413,7 @@ fn test_promote(name: &'static [u8]) -> bool {
     // Enable promote_secondaries=1 on prom0.
     t.ok(
         b"enable promote",
-        write_sysctl(
-            b"/proc/sys/net/ipv4/conf/prom0/promote_secondaries\0",
-            b"1\n",
-        ),
+        write_sysctl(c"/proc/sys/net/ipv4/conf/prom0/promote_secondaries", b"1\n"),
         0,
     );
     // Add addresses with explicit broadcast so broadcast route promotion is tested too.

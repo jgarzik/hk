@@ -21,6 +21,7 @@ use super::*;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, linux_at_least, msleep};
 use crate::uring::dio::{Buf, is_pat, open};
+use core::ffi::CStr;
 use hk_syscall::{
     MADV_DOFORK, MAP_ANONYMOUS, MAP_PRIVATE, MREMAP_FIXED, MREMAP_MAYMOVE, O_RDONLY, PROT_READ,
     sys_exit, sys_flock, sys_fork, sys_kill, sys_madvise, sys_mincore, sys_mmap, sys_mremap,
@@ -64,7 +65,7 @@ fn reads(c: &Ctx, fd: i32, b: &Buf, cbs: &mut [Iocb; N]) -> R {
 fn destroy(d: &BlkDev) -> R {
     let fd = open(d, O_RDONLY | O_DIRECT)?;
     let r = (|| {
-        let base = sysctl(b"aio-nr\0");
+        let base = sysctl(b"aio-nr");
         let c = Ctx::new(64)?;
         let b = Buf::new(N * MIB)?;
         let mut cbs = [Iocb::default(); N];
@@ -76,7 +77,7 @@ fn destroy(d: &BlkDev) -> R {
             let ok = is_pat(b.bytes(i * MIB, MIB), ((i % 7) * MIB) as u64);
             check(b"data at return", ok, i as i64)?;
         }
-        let nr = sysctl(b"aio-nr\0");
+        let nr = sysctl(b"aio-nr");
         check(b"aio-nr back", nr == base, nr)
     })();
     sys_close(fd as u64);
@@ -138,7 +139,7 @@ fn exit_child(d: &BlkDev) -> u64 {
 }
 
 fn exit(d: &BlkDev) -> R {
-    let base = sysctl(b"aio-nr\0");
+    let base = sysctl(b"aio-nr");
     let pid = sys_fork();
     if pid == 0 {
         sys_exit(exit_child(d));
@@ -148,7 +149,7 @@ fn exit(d: &BlkDev) -> R {
     for _ in 0..500 {
         if sys_wait4(pid, &mut st, 1, 0) == pid {
             check(b"child status", st >> 8 == 0, i64::from(st >> 8))?;
-            let nr = sysctl(b"aio-nr\0");
+            let nr = sysctl(b"aio-nr");
             return check(b"aio-nr back", nr == base, nr);
         }
         msleep(10);
@@ -158,7 +159,7 @@ fn exit(d: &BlkDev) -> R {
     check(b"child never reaped", false, 0)
 }
 
-const FORKFILE: &[u8] = b"/tmp/aio_fork\0";
+const FORKFILE: &CStr = c"/tmp/aio_fork";
 
 /// In the fork child: nothing mapped at `id` (unless `inherit`), no
 /// context there; an inherited `len`-byte ring there cannot be moved
@@ -222,6 +223,6 @@ fn fork() -> R {
         check(b"parent's context", ev[0].res == 2, ev[0].res)
     })();
     sys_close(fd as u64);
-    sys_unlink(FORKFILE.as_ptr());
+    sys_unlink(FORKFILE);
     r
 }

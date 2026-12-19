@@ -11,6 +11,7 @@
 //! - ETHNL_FEATURES_HW: the changeable features come with a mask.
 //! - NET_SYSCTL_BOUNDS, PROC_ROUTE_METRIC.
 
+use core::ffi::CStr;
 use hk_syscall::{AF_INET, SOCK_DGRAM, sys_close, sys_ioctl, sys_socket};
 
 use crate::harness::T;
@@ -321,8 +322,8 @@ fn features_hw(name: &'static [u8]) -> bool {
 
 fn sysctl_bounds(name: &'static [u8]) -> bool {
     let mut t = T::new(name);
-    const QLEN: &[u8] = b"/proc/sys/net/unix/max_dgram_qlen\0";
-    const RMEM: &[u8] = b"/proc/sys/net/ipv4/tcp_rmem\0";
+    const QLEN: &CStr = c"/proc/sys/net/unix/max_dgram_qlen";
+    const RMEM: &CStr = c"/proc/sys/net/ipv4/tcp_rmem";
     let r = write_file(QLEN, b"-1");
     // Linux 6.8 takes these two
     t.ok(b"max_dgram_qlen -1", r == EINVAL || host_mode(), r);
@@ -352,7 +353,7 @@ fn route_metric(name: &'static [u8]) -> bool {
     r.u32(RTA_OIF, lo).u32(RTA_PRIORITY, 3_000_000_000);
     t.eq(b"route", i64::from(nl.ack(&mut r)), 0);
     let mut b = [0u8; 2048];
-    let n = read_file(b"/proc/net/route\0", &mut b).max(0) as usize;
+    let n = read_file(c"/proc/net/route", &mut b).max(0) as usize;
     let has = |s: &[u8]| b[..n].windows(s.len()).any(|w| w == s);
     // Linux 6.8 prints it signed
     let ok = has(b"\t3000000000\t") || (host_mode() && has(b"\t-1294967296\t"));

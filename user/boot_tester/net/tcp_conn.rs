@@ -2,6 +2,7 @@
 //! resets (close with unread data, SO_LINGER 0), the TIME_WAIT bind rule,
 //! refused and unanswered connects on eth0.
 
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
@@ -21,8 +22,8 @@ const EHOSTUNREACH: i64 = -113;
 const POLLIN: i16 = 1;
 const POLLOUT: i16 = 4;
 const POLLRDHUP: i16 = 0x2000;
-const SYN_RETRIES: &[u8] = b"/proc/sys/net/ipv4/tcp_syn_retries\0";
-const PORTS: &[u8] = b"/proc/sys/net/ipv4/ip_local_port_range\0";
+const SYN_RETRIES: &CStr = c"/proc/sys/net/ipv4/tcp_syn_retries";
+const PORTS: &CStr = c"/proc/sys/net/ipv4/ip_local_port_range";
 
 pub fn run_tests() {
     crate::helpers::println(b"=== TCP Connection Tests ===");
@@ -644,7 +645,7 @@ fn test_recv_after_fin() {
     t.done();
 }
 
-const TW_REUSE: &[u8] = b"/proc/sys/net/ipv4/tcp_tw_reuse\0";
+const TW_REUSE: &CStr = c"/proc/sys/net/ipv4/tcp_tw_reuse";
 
 /// Connect `c` to `p`, accepted on `l`, then close it first: its tuple
 /// is left in TIME_WAIT

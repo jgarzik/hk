@@ -10,6 +10,8 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::linux_at_least;
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     AF_UNIX, ITimerVal, LinuxStatFs, O_CREAT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY,
     SIG_BLOCK, SIGPIPE, SOCK_STREAM, Stat, sys_chdir, sys_close, sys_eventfd2, sys_exit, sys_fork,
@@ -82,18 +84,18 @@ fn pipe_alone() -> u64 {
     0
 }
 
-const DIR: &[u8] = b"/tmp/ro\0";
-const F: &[u8] = b"/tmp/ro/f\0";
-const GHOST: &[u8] = b"/tmp/ro/f (deleted)\0";
-const D: &[u8] = b"/tmp/ro/d\0";
+const DIR: &CStr = c"/tmp/ro";
+const F: &CStr = c"/tmp/ro/f";
+const GHOST: &CStr = c"/tmp/ro/f (deleted)";
+const D: &CStr = c"/tmp/ro/d";
 
 /// O_CREAT through /proc/self/fd of an unlinked file opens that file
 /// (the link jumps), making no "f (deleted)"
 fn creat_deleted() -> R {
-    sys_mkdir(DIR.as_ptr(), 0o755);
-    let fd = sys_open(F.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    sys_mkdir(DIR, 0o755);
+    let fd = sys_open(F, O_CREAT | O_RDWR, 0o644);
     check(b"create", fd >= 0, fd)?;
-    sys_unlink(F.as_ptr());
+    sys_unlink(F);
     let fd = fd as i32;
     let r = proc_reopen(fd, O_RDWR | O_CREAT);
     let (mut a, mut b) = (Stat::default(), Stat::default());
@@ -103,9 +105,9 @@ fn creat_deleted() -> R {
         sys_close(r as u64);
     }
     sys_close(fd as u64);
-    let ghost = sys_lstat(GHOST.as_ptr(), &mut Stat::default());
-    sys_unlink(GHOST.as_ptr());
-    sys_rmdir(DIR.as_ptr());
+    let ghost = sys_lstat(GHOST, &mut Stat::default());
+    sys_unlink(GHOST);
+    sys_rmdir(DIR);
     check(b"reopen", r >= 0, r)?;
     check(b"same file", a.st_ino == b.st_ino, b.st_ino as i64)?;
     check(b"no ghost", ghost == ENOENT, ghost)
@@ -125,16 +127,16 @@ fn child(f: fn() -> u64) -> R {
 /// /proc/self/cwd of a removed directory still opens (Linux
 /// proc_cwd_link + nd_jump_link; its text ends in " (deleted)")
 fn cwd_deleted() -> u64 {
-    sys_mkdir(DIR.as_ptr(), 0o755);
-    if sys_mkdir(D.as_ptr(), 0o755) != 0 || sys_chdir(D.as_ptr()) != 0 {
+    sys_mkdir(DIR, 0o755);
+    if sys_mkdir(D, 0o755) != 0 || sys_chdir(D) != 0 {
         return 1;
     }
-    if sys_rmdir(D.as_ptr()) != 0 {
+    if sys_rmdir(D) != 0 {
         return 2;
     }
-    let fd = sys_open(b"/proc/self/cwd\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0);
-    sys_chdir(b"/\0".as_ptr());
-    sys_rmdir(DIR.as_ptr());
+    let fd = sys_open(c"/proc/self/cwd", O_RDONLY | O_DIRECTORY, 0);
+    sys_chdir(c"/");
+    sys_rmdir(DIR);
     if fd < 0 {
         return 3;
     }
@@ -142,31 +144,14 @@ fn cwd_deleted() -> u64 {
     0
 }
 
-/// "/proc/self/fd/<fd>\0" in `b`
-fn fd_path(b: &mut [u8; 32], fd: i32) -> &[u8] {
-    let pre = b"/proc/self/fd/";
-    b[..pre.len()].copy_from_slice(pre);
-    let mut d = [0u8; 10];
-    let (mut v, mut k) = (fd as u32, 0);
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in 0..k {
-        b[pre.len() + i] = d[k - 1 - i];
-    }
-    b[pre.len() + k] = 0;
-    &b[..=pre.len() + k]
+/// /proc/self/fd/<fd>
+fn fd_path(fd: i32) -> Path {
+    Path::new().add(b"/proc/self/fd/").add(fd)
 }
 
 /// Open `fd` again through /proc/self/fd with `flags`
 fn proc_reopen(fd: i32, flags: u32) -> i64 {
-    let mut b = [0u8; 32];
-    sys_open(fd_path(&mut b, fd).as_ptr(), flags, 0)
+    sys_open(&fd_path(fd), flags, 0)
 }
 
 fn magic(fd: i32) -> i64 {
@@ -205,7 +190,7 @@ fn anon() -> R {
     check(b"eventfd", e >= 0, e)?;
     let e = e as i32;
     let r1 = proc_reopen(e, O_RDWR);
-    let r2 = sys_openat(e, b"\0".as_ptr(), O_RDWR | O_EMPTYPATH, 0);
+    let r2 = sys_openat(e, c"", O_RDWR | O_EMPTYPATH, 0);
     sys_close(e as u64);
     for r in [r1, r2] {
         if r >= 0 {
@@ -264,7 +249,7 @@ fn pipe_emptypath() -> R {
     let mut p = [0i32; 2];
     let r = sys_pipe2(p.as_mut_ptr(), 0);
     check(b"pipe", r == 0, r)?;
-    let w = sys_openat(p[1], b"\0".as_ptr(), O_WRONLY | O_EMPTYPATH, 0);
+    let w = sys_openat(p[1], c"", O_WRONLY | O_EMPTYPATH, 0);
     let r = if linux_at_least(7, 2) {
         check(b"reopen", w >= 0, w).and_then(|()| flows(w, p[0], b'z'))
     } else {

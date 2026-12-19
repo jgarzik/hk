@@ -19,8 +19,8 @@ pub fn run_tests() {
 
 /// Read /test.txt from ramfs
 fn test_read_file() {
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         print(b"ERROR: open(/test.txt) failed: ");
         print_num(fd);
@@ -45,8 +45,8 @@ fn test_read_file() {
 
 /// Read /proc/version from procfs
 fn test_read_proc_version() {
-    let path = b"/proc/version\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/proc/version";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         print(b"ERROR: open(/proc/version) failed: ");
         print_num(fd);
@@ -71,8 +71,8 @@ fn test_read_proc_version() {
 
 /// List /proc directory
 fn test_list_proc_dir() {
-    let path = b"/proc\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let path = c"/proc";
+    let fd = sys_open(path, O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         print(b"ERROR: open(/proc) failed: ");
         print_num(fd);

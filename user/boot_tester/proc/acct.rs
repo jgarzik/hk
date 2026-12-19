@@ -20,6 +20,7 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use crate::mm::fork_mm::spawn_thread;
+use core::ffi::CStr;
 use core::ptr;
 use hk_syscall::{
     O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, Timespec, sys_acct, sys_close, sys_exit_group, sys_fork,
@@ -35,12 +36,12 @@ pub fn run_tests() {
     test_acct_pidns();
 }
 
-const ACCT_X: &[u8] = b"/tmp/acct_ns_x\0";
-const ACCT_Y: &[u8] = b"/tmp/acct_ns_y\0";
+const ACCT_X: &CStr = c"/tmp/acct_ns_x";
+const ACCT_Y: &CStr = c"/tmp/acct_ns_y";
 
 /// An empty file at `path`
-fn create(path: &[u8]) {
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_WRONLY | O_TRUNC, 0o600);
+fn create(path: &CStr) {
+    let fd = sys_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o600);
     if fd >= 0 {
         sys_close(fd as u64);
     }
@@ -48,10 +49,10 @@ fn create(path: &[u8]) {
 
 /// The (ac_pid, ac_ppid) of each acct_v3 record of `path` (up to 16),
 /// and how many there were
-fn records(path: &[u8]) -> ([(u32, u32); 16], usize) {
+fn records(path: &CStr) -> ([(u32, u32); 16], usize) {
     let mut out = [(0, 0); 16];
     let mut buf = [0u8; 64 * 16];
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(path, O_RDONLY, 0);
     let n = if fd >= 0 {
         let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64).max(0) as usize;
         sys_close(fd as u64);
@@ -80,7 +81,7 @@ fn reap(pid: i64) -> i64 {
 /// The namespace's init: accounting on inside, a child that exits,
 /// accounting off (its own record); the first failed step
 fn acct_ns_init() -> u64 {
-    if sys_acct(ACCT_Y.as_ptr()) != 0 {
+    if sys_acct(Some(ACCT_Y)) != 0 {
         return 1;
     }
     let z = sys_fork();
@@ -88,7 +89,7 @@ fn acct_ns_init() -> u64 {
         sys_exit_group(0);
     }
     let st = reap(z);
-    let off = sys_acct(ptr::null());
+    let off = sys_acct(None);
     [z == 2, st == 0, off == 0]
         .iter()
         .position(|ok| !ok)
@@ -101,7 +102,7 @@ fn test_acct_pidns() {
     const SIGCHLD: u64 = 17;
     create(ACCT_X);
     create(ACCT_Y);
-    if sys_acct(ACCT_X.as_ptr()) != 0 {
+    if sys_acct(Some(ACCT_X)) != 0 {
         println(b"ACCT_PIDNS:FAIL acct on");
         return;
     }
@@ -110,13 +111,13 @@ fn test_acct_pidns() {
         sys_exit_group(acct_ns_init());
     }
     let st = reap(y);
-    sys_acct(ptr::null());
+    sys_acct(None);
     let me = sys_getpid() as u32;
     let (inner, ni) = records(ACCT_Y);
     let (outer, no) = records(ACCT_X);
     let outer = &outer[..no];
-    sys_unlink(ACCT_X.as_ptr());
-    sys_unlink(ACCT_Y.as_ptr());
+    sys_unlink(ACCT_X);
+    sys_unlink(ACCT_Y);
     let y = y as u32;
     let steps = [
         st == 0,
@@ -152,10 +153,10 @@ extern "C" fn sleeper(_: u64) -> ! {
 /// does any other process that ends meanwhile (a kernel thread too):
 /// here one more child
 fn test_acct_group_once() {
-    let path = b"/tmp/acct_group\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_WRONLY | O_TRUNC, 0o600);
+    let path = c"/tmp/acct_group";
+    let fd = sys_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o600);
     sys_close(fd as u64);
-    if sys_acct(path.as_ptr()) != 0 {
+    if sys_acct(Some(path)) != 0 {
         print(b"ACCT_GROUP_ONCE:FAIL acct on");
         println(b"");
         return;
@@ -183,13 +184,13 @@ fn test_acct_group_once() {
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
     sys_wait4(other, &mut st, 0, 0);
-    sys_acct(ptr::null());
+    sys_acct(None);
     // acct_v3 records: ac_pid at byte 16 of each 64
     let mut buf = [0u8; 4096];
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(path, O_RDONLY, 0);
     let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64).max(0) as usize;
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     let pid_of = |r: &[u8]| u32::from_ne_bytes([r[16], r[17], r[18], r[19]]) as i64;
     let recs = buf[..n - n % 64].chunks(64);
     let count = |p| recs.clone().filter(|r| pid_of(r) == p).count();
@@ -212,7 +213,7 @@ fn test_acct_group_once() {
 /// Test acct disable (NULL filename)
 fn test_acct_disable() {
     // Disable accounting (should work if already disabled)
-    let ret = sys_acct(ptr::null());
+    let ret = sys_acct(None);
     // This might return EPERM (-1) if we don't have CAP_SYS_PACCT
     // or 0 if we have the capability
     if ret != 0 && ret != -1 {
@@ -225,8 +226,8 @@ fn test_acct_disable() {
 
 /// Test acct with non-existent file (needs capability)
 fn test_acct_invalid_path() {
-    let path = b"/nonexistent/acct/file\0";
-    let ret = sys_acct(path.as_ptr());
+    let path = c"/nonexistent/acct/file";
+    let ret = sys_acct(Some(path));
 
     // This should return either:
     // -1 (EPERM) if we don't have CAP_SYS_PACCT
@@ -248,10 +249,10 @@ const ASU: u8 = 0x02;
 /// Two root children, one that uses a capability (setuid(0):
 /// CAP_SETUID) and one that does not: only the first is ASU, both AFORK
 fn test_acct_asu() {
-    let path = b"/tmp/acct_asu\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_WRONLY | O_TRUNC, 0o600);
+    let path = c"/tmp/acct_asu";
+    let fd = sys_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o600);
     sys_close(fd as u64);
-    if sys_acct(path.as_ptr()) != 0 {
+    if sys_acct(Some(path)) != 0 {
         println(b"ACCT_ASU:FAIL acct on");
         return;
     }
@@ -281,12 +282,12 @@ fn test_acct_asu() {
         sys_exit_group(0);
     }
     sys_wait4(unneeded, &mut st, 0, 0);
-    sys_acct(ptr::null());
+    sys_acct(None);
     let mut buf = [0u8; 512];
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(path, O_RDONLY, 0);
     let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64).max(0) as usize;
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     let pid_of = |r: &[u8]| u32::from_ne_bytes([r[16], r[17], r[18], r[19]]) as i64;
     let flag_of = |pid| {
         buf[..n - n % 64]

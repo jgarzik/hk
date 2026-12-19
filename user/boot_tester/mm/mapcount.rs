@@ -6,6 +6,7 @@
 
 use crate::harness::verdict;
 use crate::helpers::{println, read_file};
+use core::ffi::CStr;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_WRONLY, PROT_NONE, PROT_READ, sys_close, sys_mmap, sys_mprotect,
     sys_munmap, sys_open, sys_write,
@@ -13,7 +14,7 @@ use hk_syscall::{
 
 const PAGE: u64 = 4096;
 const ENOMEM: i64 = -12;
-const PATH: &[u8] = b"/proc/sys/vm/max_map_count\0";
+const PATH: &CStr = c"/proc/sys/vm/max_map_count";
 
 fn read_limit() -> i64 {
     let mut b = [0u8; 32];
@@ -39,7 +40,7 @@ fn write_limit(v: i64) -> bool {
             break;
         }
     }
-    let fd = sys_open(PATH.as_ptr(), O_WRONLY, 0);
+    let fd = sys_open(PATH, O_WRONLY, 0);
     if fd < 0 {
         return false;
     }
@@ -52,7 +53,7 @@ fn write_limit(v: i64) -> bool {
 /// x86 [vsyscall] (a gate area, not a VMA)
 fn map_count() -> i64 {
     let mut b = [0u8; 16384];
-    let n = read_file(b"/proc/self/maps\0", &mut b);
+    let n = read_file(c"/proc/self/maps", &mut b);
     if n <= 0 {
         return -1;
     }

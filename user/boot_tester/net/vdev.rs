@@ -10,6 +10,8 @@
 //!   `IFLA_NET_NS_PID`, run real cross-netns IPv4 ARP + UDP + TCP traffic,
 //!   and verify parent end disappears when child netns exits.
 
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     AF_INET, CLONE_NEWNET, O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_accept, sys_bind, sys_close,
     sys_connect, sys_exit, sys_finit_module, sys_fork, sys_ioctl, sys_listen, sys_open, sys_pipe2,
@@ -74,15 +76,12 @@ pub fn ensure_vdev_modules() {
         return;
     }
     for (path, params) in [
-        (
-            b"/lib/modules/dummy.ko\0".as_slice(),
-            b"numdummies=0\0".as_slice(),
-        ),
-        (b"/lib/modules/veth.ko\0".as_slice(), b"\0".as_slice()),
+        (c"/lib/modules/dummy.ko", c"numdummies=0"),
+        (c"/lib/modules/veth.ko", c""),
     ] {
-        let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(path, O_RDONLY, 0);
         if fd >= 0 {
-            let _ = sys_finit_module(fd as i32, params.as_ptr(), 0);
+            let _ = sys_finit_module(fd as i32, params, 0);
             let _ = sys_close(fd as u64);
         }
     }
@@ -220,8 +219,8 @@ fn set_link_up(nl: &mut Nl, idx: u32, up: bool) -> i64 {
     i64::from(nl.ack(&mut r))
 }
 
-fn read_sysfs_u32(path_nul: &[u8]) -> Option<u32> {
-    let fd = sys_open(path_nul.as_ptr(), O_RDONLY, 0);
+fn read_sysfs_u32(path_nul: &CStr) -> Option<u32> {
+    let fd = sys_open(path_nul, O_RDONLY, 0);
     if fd < 0 {
         return None;
     }
@@ -680,12 +679,12 @@ fn test_veth_sysfs() {
     ) {
         t.eq(
             b"sysfs iflink0",
-            read_sysfs_u32(b"/sys/class/net/vs0/iflink\0").map_or(-1, i64::from),
+            read_sysfs_u32(c"/sys/class/net/vs0/iflink").map_or(-1, i64::from),
             q1.ifindex as i64,
         );
         t.eq(
             b"sysfs iflink1",
-            read_sysfs_u32(b"/sys/class/net/vs1/iflink\0").map_or(-1, i64::from),
+            read_sysfs_u32(c"/sys/class/net/vs1/iflink").map_or(-1, i64::from),
             q0.ifindex as i64,
         );
         t.eq(b"del", del_link_by_index(&mut nl, q0.ifindex), 0);
@@ -725,8 +724,8 @@ fn rename_link_ioctl(old_name: &[u8], new_name: &[u8]) -> i64 {
     ret
 }
 
-fn path_exists(path_nul: &[u8]) -> bool {
-    let fd = sys_open(path_nul.as_ptr(), O_RDONLY, 0);
+fn path_exists(path_nul: &CStr) -> bool {
+    let fd = sys_open(path_nul, O_RDONLY, 0);
     if fd >= 0 {
         let _ = sys_close(fd as u64);
         true
@@ -769,12 +768,12 @@ fn test_rename(name: &'static [u8]) -> bool {
     }
     t.ok(
         b"proc old gone",
-        !path_exists(b"/proc/sys/net/ipv4/conf/dum_ren0/forwarding\0"),
+        !path_exists(c"/proc/sys/net/ipv4/conf/dum_ren0/forwarding"),
         0,
     );
     t.ok(
         b"proc new exists",
-        path_exists(b"/proc/sys/net/ipv4/conf/dum_ren1/forwarding\0"),
+        path_exists(c"/proc/sys/net/ipv4/conf/dum_ren1/forwarding"),
         0,
     );
 
@@ -847,7 +846,7 @@ fn test_rename_sysfs_uevent() {
     if let Ok(q0) = get_link_by_name(&mut nl, b"dumsys0\0") {
         t.eq(
             b"sysfs old",
-            read_sysfs_u32(b"/sys/class/net/dumsys0/ifindex\0").map_or(-1, i64::from),
+            read_sysfs_u32(c"/sys/class/net/dumsys0/ifindex").map_or(-1, i64::from),
             q0.ifindex as i64,
         );
         // Drain any "add" uevents before renaming.
@@ -869,12 +868,12 @@ fn test_rename_sysfs_uevent() {
         );
         t.ok(
             b"sysfs old gone",
-            !path_exists(b"/sys/class/net/dumsys0/ifindex\0"),
+            !path_exists(c"/sys/class/net/dumsys0/ifindex"),
             0,
         );
         t.eq(
             b"sysfs new",
-            read_sysfs_u32(b"/sys/class/net/dumsys1/ifindex\0").map_or(-1, i64::from),
+            read_sysfs_u32(c"/sys/class/net/dumsys1/ifindex").map_or(-1, i64::from),
             q0.ifindex as i64,
         );
 
@@ -912,32 +911,8 @@ fn test_rename_sysfs_uevent() {
     t.done();
 }
 
-fn fmt_ns_path(buf: &mut [u8; 32], pid: i64) -> &[u8] {
-    let mut digits = [0u8; 20];
-    let mut n = 0;
-    let mut v = pid as u64;
-    loop {
-        digits[n] = b'0' + (v % 10) as u8;
-        n += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    let mut len = 0;
-    for &b in b"/proc/" {
-        buf[len] = b;
-        len += 1;
-    }
-    for i in (0..n).rev() {
-        buf[len] = digits[i];
-        len += 1;
-    }
-    for &b in b"/ns/net\0" {
-        buf[len] = b;
-        len += 1;
-    }
-    &buf[..len]
+fn fmt_ns_path(pid: i64) -> Path {
+    Path::new().add(b"/proc/").add(pid).add(b"/ns/net")
 }
 
 /// Move an existing `veth` end into a child netns via `IFLA_NET_NS_FD` +
@@ -1034,8 +1009,7 @@ fn test_move_netns(name: &'static [u8]) -> bool {
         t.eq(b"create dpid0", create_dummy_req(&mut nl, b"dpid0\0"), 0);
         t.eq(b"create clash0", create_dummy_req(&mut nl, b"clash0\0"), 0);
 
-        let mut nsp = [0u8; 32];
-        let nsfd = sys_open(fmt_ns_path(&mut nsp, pid).as_ptr(), O_RDONLY, 0) as i32;
+        let nsfd = sys_open(&fmt_ns_path(pid), O_RDONLY, 0) as i32;
         t.ok(b"open nsfd", nsfd >= 0, nsfd as i64);
 
         if let (Ok(q0), Ok(q1), Ok(qd), Ok(qc)) = (
@@ -1290,7 +1264,7 @@ fn test_operstate_sysfs() {
     if let Ok(q) = get_link_by_name(&mut nl, b"dop0\0") {
         t.eq(
             b"sysfs lm 0",
-            read_sysfs_u32(b"/sys/class/net/dop0/link_mode\0").map_or(-1, i64::from),
+            read_sysfs_u32(c"/sys/class/net/dop0/link_mode").map_or(-1, i64::from),
             0,
         );
         t.eq(b"up", set_link_up(&mut nl, q.ifindex, true), 0);
@@ -1307,11 +1281,11 @@ fn test_operstate_sysfs() {
         t.eq(b"set dormant", i64::from(nl.ack(&mut r)), 0);
         t.eq(
             b"sysfs lm 1",
-            read_sysfs_u32(b"/sys/class/net/dop0/link_mode\0").map_or(-1, i64::from),
+            read_sysfs_u32(c"/sys/class/net/dop0/link_mode").map_or(-1, i64::from),
             1,
         );
         // Check operstate file reads "dormant\n".
-        let fd = sys_open(b"/sys/class/net/dop0/operstate\0".as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(c"/sys/class/net/dop0/operstate", O_RDONLY, 0);
         let mut buf = [0u8; 32];
         let n = if fd >= 0 {
             let k = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
@@ -1786,7 +1760,7 @@ fn test_move_sysfs_uevent() {
     // Prime old netns sysfs dentry cache for /sys/class/net/mvsys0.
     t.eq(
         b"sysfs before move",
-        read_sysfs_u32(b"/sys/class/net/mvsys0/ifindex\0").map_or(-1, i64::from),
+        read_sysfs_u32(c"/sys/class/net/mvsys0/ifindex").map_or(-1, i64::from),
         i64::from(qm.ifindex),
     );
 
@@ -1854,7 +1828,7 @@ fn test_move_sysfs_uevent() {
     t.eq(b"move mvsys0", i64::from(nl.ack(&mut mv)), 0);
 
     // #10: Cached dentry in old netns sysfs must now return ENOENT.
-    let fd_after = sys_open(b"/sys/class/net/mvsys0/ifindex\0".as_ptr(), O_RDONLY, 0);
+    let fd_after = sys_open(c"/sys/class/net/mvsys0/ifindex", O_RDONLY, 0);
     if fd_after >= 0 {
         let _ = sys_close(fd_after as u64);
     }

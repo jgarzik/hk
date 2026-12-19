@@ -234,7 +234,7 @@ fn hex(s: &[u8]) -> (u64, usize) {
 /// Call `f` with (start, end, perms) of each /proc/self/maps line
 fn maps(f: &mut dyn FnMut(u64, u64, &[u8])) {
     let mut buf = [0u8; 16384];
-    let fd = sys_open(b"/proc/self/maps\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/maps", O_RDONLY, 0);
     if fd < 0 {
         return;
     }

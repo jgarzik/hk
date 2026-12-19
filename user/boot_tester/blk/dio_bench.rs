@@ -12,6 +12,7 @@
 //! command line has `hk.bench` (`make check BENCH=1`).
 
 use crate::helpers::{find_blkdev, print, print_num, println, read_file};
+use core::ffi::CStr;
 use hk_syscall::{
     IoVec, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
     PROT_READ, PROT_WRITE, Timespec, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_fsync,
@@ -49,7 +50,7 @@ struct Run {
 /// The kernel command line asks for benchmarks
 pub fn wanted() -> bool {
     let mut b = [0u8; 2048];
-    let n = read_file(b"/proc/cmdline\0", &mut b);
+    let n = read_file(c"/proc/cmdline", &mut b);
     let line = &b[..n.max(0) as usize];
     line.split(|c| c.is_ascii_whitespace())
         .any(|w| w == b"hk.bench")
@@ -63,10 +64,9 @@ pub fn run_tests() {
         println(b"DIO_BENCH: no vda3");
         return;
     };
-    let mut p = [0u8; 48];
-    let path = p3.path(&mut p);
-    let d = sys_open(path.as_ptr(), O_RDONLY | O_DIRECT, 0) as i32;
-    let b = sys_open(path.as_ptr(), O_RDONLY, 0) as i32;
+    let path = p3.path();
+    let d = sys_open(&path, O_RDONLY | O_DIRECT, 0) as i32;
+    let b = sys_open(&path, O_RDONLY, 0) as i32;
     let buf = sys_mmap(
         0,
         MIB,
@@ -142,11 +142,10 @@ const DSYNC: u64 = 4 * MIB;
 /// the first error. `ro` is the read-only direct fd: a writable one is
 /// opened here
 fn dsync(ro: i32, buf: u64) -> i64 {
-    let mut p = [0u8; 48];
     let Some(p3) = find_blkdev(b"vd", 16384) else {
         return -1;
     };
-    let fd = sys_open(p3.path(&mut p).as_ptr(), O_RDWR | O_DIRECT, 0) as i32;
+    let fd = sys_open(&p3.path(), O_RDWR | O_DIRECT, 0) as i32;
     if fd < 0 {
         return fd as i64;
     }
@@ -313,13 +312,13 @@ pub fn line(what: &[u8], row: &[(&[u8], i64)], bytes: u64, ios: u64) {
 }
 
 /// The vfat file the vfat rows read (16 MiB on vda1, 512-byte clusters)
-const VFAT_FILE: &[u8] = b"/tmp/vfat_bench/BENCH.BIN\0";
-const VFAT_MNT: &[u8] = b"/tmp/vfat_bench\0";
+const VFAT_FILE: &CStr = c"/tmp/vfat_bench/BENCH.BIN";
+const VFAT_MNT: &CStr = c"/tmp/vfat_bench";
 const VFAT_SIZE: u64 = 16 * MIB;
 
 /// Drop the clean page cache (vm.drop_caches 1): a cold buffered run
 fn drop_caches() {
-    let fd = sys_open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_WRONLY, 0);
+    let fd = sys_open(c"/proc/sys/vm/drop_caches", O_WRONLY, 0);
     if fd >= 0 {
         sys_write(fd as u64, b"1\n".as_ptr(), 2);
         sys_close(fd as u64);
@@ -333,12 +332,11 @@ fn vfat(buf: u64) {
         println(b"DIO_BENCH: no vda1");
         return;
     };
-    let mut p = [0u8; 48];
-    sys_mkdir(VFAT_MNT.as_ptr(), 0o755);
+    sys_mkdir(VFAT_MNT, 0o755);
     let m = sys_mount(
-        p1.path(&mut p).as_ptr(),
-        VFAT_MNT.as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&p1.path()),
+        VFAT_MNT,
+        Some(c"vfat"),
         0,
         b"iocharset=cp437\0".as_ptr() as u64,
     );
@@ -347,8 +345,8 @@ fn vfat(buf: u64) {
         return;
     }
     if vfat_fill(buf) {
-        let b = sys_open(VFAT_FILE.as_ptr(), O_RDONLY, 0) as i32;
-        let d = sys_open(VFAT_FILE.as_ptr(), O_RDONLY | O_DIRECT, 0) as i32;
+        let b = sys_open(VFAT_FILE, O_RDONLY, 0) as i32;
+        let d = sys_open(VFAT_FILE, O_RDONLY | O_DIRECT, 0) as i32;
         let seq = Run {
             len: MIB,
             n: SEQ / MIB,
@@ -380,14 +378,14 @@ fn vfat(buf: u64) {
     } else {
         println(b"DIO_BENCH: vfat file error");
     }
-    sys_unlink(VFAT_FILE.as_ptr());
-    sys_umount2(VFAT_MNT.as_ptr(), 0);
-    sys_rmdir(VFAT_MNT.as_ptr());
+    sys_unlink(VFAT_FILE);
+    sys_umount2(VFAT_MNT, 0);
+    sys_rmdir(VFAT_MNT);
 }
 
 /// Write the vfat file, 1 MiB at a time through `buf`, and fsync it
 fn vfat_fill(buf: u64) -> bool {
-    let fd = sys_open(VFAT_FILE.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644) as i32;
+    let fd = sys_open(VFAT_FILE, O_RDWR | O_CREAT | O_TRUNC, 0o644) as i32;
     if fd < 0 {
         return false;
     }

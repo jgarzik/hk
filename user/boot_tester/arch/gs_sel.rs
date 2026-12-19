@@ -47,7 +47,7 @@ fn test_gs_load_keeps_creds() {
             sys_exit(3);
         }
         load_gs_user_ds();
-        let fd = sys_open(b"/dev/zero\0".as_ptr(), 0, 0);
+        let fd = sys_open(c"/dev/zero", 0, 0);
         if fd < 0 {
             sys_exit(4);
         }

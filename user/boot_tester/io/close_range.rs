@@ -17,7 +17,7 @@ const EINVAL: i64 = -22;
 const EBADF: i64 = -9;
 
 pub fn run_tests() {
-    let base = sys_open(b"/\0".as_ptr(), O_RDONLY, 0) as i32;
+    let base = sys_open(c"/", O_RDONLY, 0) as i32;
     if base < 0 {
         verdict(b"CLOSE_RANGE_OPEN", false, base as i64);
         return;

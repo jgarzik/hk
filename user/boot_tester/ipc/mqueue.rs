@@ -31,6 +31,8 @@
 
 use crate::harness::{R, check, fail_num, pass, report_r};
 use crate::helpers::{print, print_num, println};
+use crate::path::{Padded, Path};
+use core::ffi::CStr;
 use hk_syscall::{
     MqAttr, O_CREAT, O_EXCL, O_NONBLOCK, O_RDWR, sys_close, sys_mq_getsetattr, sys_mq_open,
     sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink, sys_read, sys_write,
@@ -77,10 +79,10 @@ pub fn run_tests() {
 }
 
 fn test_mq_len_unsigned() {
-    let name = b"mq_len_unsigned\0";
+    let name = c"mq_len_unsigned";
     let attr = MqAttr::new(4, 64);
     let flags = O_RDWR as i32 | O_CREAT as i32 | O_NONBLOCK as i32;
-    let fd = sys_mq_open(name.as_ptr(), flags, 0o600, &attr) as i32;
+    let fd = sys_mq_open(name, flags, 0o600, &attr) as i32;
     let b = [0u8; 8];
     let s = sys_mq_timedsend(fd, b.as_ptr(), usize::MAX, 0, core::ptr::null());
     let mut rb = [0u8; 64];
@@ -92,7 +94,7 @@ fn test_mq_len_unsigned() {
         core::ptr::null(),
     );
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
     crate::harness::verdict(
         b"MQ_LEN_UNSIGNED",
         fd >= 0 && s == EMSGSIZE && r == EAGAIN,
@@ -114,24 +116,21 @@ fn mq_rlimit_child() -> i64 {
     }
     let flags = O_RDWR as i32 | O_CREAT as i32;
     // One default queue (10 * (8192 + 96) = 82880 bytes) fits, two not
-    let a = sys_mq_open(b"mq_rl_a\0".as_ptr(), flags, 0o600, core::ptr::null());
-    let b = sys_mq_open(b"mq_rl_b\0".as_ptr(), flags, 0o600, core::ptr::null());
-    sys_mq_unlink(b"mq_rl_a\0".as_ptr());
-    sys_mq_unlink(b"mq_rl_b\0".as_ptr());
+    let a = sys_mq_open(c"mq_rl_a", flags, 0o600, core::ptr::null());
+    let b = sys_mq_open(c"mq_rl_b", flags, 0o600, core::ptr::null());
+    sys_mq_unlink(c"mq_rl_a");
+    sys_mq_unlink(c"mq_rl_b");
     if a < 0 || b != -24 {
         return 2;
     }
     sys_close(a as u64);
     // queues_max (256 in the namespace): tiny queues until refused
     let attr = MqAttr::new(1, 1);
-    let mut name = *b"mq_rl_000\0";
+    let name = |i: u32| -> Path { Path::new().add(b"mq_rl_").add(Padded(i, 3)) };
     let mut first_err = 0;
     let mut made = 0;
     for i in 0..300u32 {
-        name[6] = b'0' + (i / 100) as u8;
-        name[7] = b'0' + (i / 10 % 10) as u8;
-        name[8] = b'0' + (i % 10) as u8;
-        let fd = sys_mq_open(name.as_ptr(), flags, 0o600, &attr);
+        let fd = sys_mq_open(&name(i), flags, 0o600, &attr);
         if fd < 0 {
             first_err = fd;
             break;
@@ -140,10 +139,7 @@ fn mq_rlimit_child() -> i64 {
         made += 1;
     }
     for i in 0..made {
-        name[6] = b'0' + (i / 100) as u8;
-        name[7] = b'0' + (i / 10 % 10) as u8;
-        name[8] = b'0' + (i % 10) as u8;
-        sys_mq_unlink(name.as_ptr());
+        sys_mq_unlink(&name(i));
     }
     const ENOSPC: i64 = -28;
     if first_err != ENOSPC || made == 0 || made > 256 {
@@ -177,9 +173,9 @@ fn notify_none(fd: i32) -> i64 {
 fn test_mq_notify_signo() {
     use hk_syscall::{SigEvent, sys_mq_notify};
     let mut t = crate::harness::T::new(b"MQ_NOTIFY_SIGNO");
-    let name = b"test_mq_notify_signo\0";
+    let name = c"test_mq_notify_signo";
     let attr = MqAttr::new(4, 64);
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o600, &attr) as i32;
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o600, &attr) as i32;
     if t.ok(b"open", fd >= 0, i64::from(fd)) {
         t.eq(b"99", sys_mq_notify(fd, &SigEvent::signal(99)), EINVAL);
         // Signal 0 is EINVAL since Linux 7.3 (accepted, never sent,
@@ -201,7 +197,7 @@ fn test_mq_notify_signo() {
         t.eq(b"sigusr1", sys_mq_notify(fd, &SigEvent::signal(10)), 0);
         t.eq(b"unregister", sys_mq_notify(fd, core::ptr::null()), 0);
         sys_close(fd as u64);
-        sys_mq_unlink(name.as_ptr());
+        sys_mq_unlink(name);
     }
     t.done();
 }
@@ -225,10 +221,10 @@ fn test_mq_notify_thread() {
     const ENOTSOCK: i64 = -88;
 
     let mut t = crate::harness::T::new(b"MQ_NOTIFY_THREAD");
-    let name = b"test_mq_notify_thread\0";
+    let name = c"test_mq_notify_thread";
     let attr = MqAttr::new(4, 64);
     let fd = sys_mq_open(
-        name.as_ptr(),
+        name,
         O_RDWR as i32 | O_CREAT as i32 | O_NONBLOCK as i32,
         0o600,
         &attr,
@@ -546,14 +542,14 @@ fn test_mq_notify_thread() {
     sys_close(udp as u64);
     sys_close(nl as u64);
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
     t.done();
 }
 
 fn test_mq_notify_owner_exit() {
-    let name = b"test_mq_notify_exit\0";
+    let name = c"test_mq_notify_exit";
     let attr = MqAttr::new(4, 64);
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o600, &attr) as i32;
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o600, &attr) as i32;
     if fd < 0 {
         println(b"MQ_NOTIFY_OWNER_EXIT:FAIL open");
         return;
@@ -575,7 +571,7 @@ fn test_mq_notify_owner_exit() {
         println(b"");
     }
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 /// A message size above the hard maximum is rejected before any
@@ -583,7 +579,7 @@ fn test_mq_notify_owner_exit() {
 /// giant kernel allocation. The hard cap applies to everyone, so this
 /// runs as root and agrees with Linux.
 fn test_mq_attr_limits() {
-    let name = b"mq_attr_lim\0";
+    let name = c"mq_attr_lim";
     let huge = MqAttr {
         mq_flags: 0,
         mq_maxmsg: 10,
@@ -591,10 +587,10 @@ fn test_mq_attr_limits() {
         mq_curmsgs: 0,
         __reserved: [0; 4],
     };
-    let r = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &huge);
+    let r = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &huge);
     if r >= 0 {
         sys_close(r as u64);
-        sys_mq_unlink(name.as_ptr());
+        sys_mq_unlink(name);
     }
     if r == EINVAL as i64 {
         pass(b"MQ_MSGSIZE_LIMIT");
@@ -605,11 +601,11 @@ fn test_mq_attr_limits() {
 
 /// Test mq_open creates a new queue
 fn test_mq_open_create() {
-    let name = b"test_mq_create\0";
+    let name = c"test_mq_create";
 
     // Create a new queue
     let attr = MqAttr::new(10, 256);
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
 
     if fd < 0 {
         print(b"MQ_OPEN_CREATE:FAIL: returned ");
@@ -619,18 +615,18 @@ fn test_mq_open_create() {
 
     // Clean up
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 
     pass(b"MQ_OPEN_CREATE");
 }
 
 /// Test mq_open opens existing queue
 fn test_mq_open_existing() {
-    let name = b"test_mq_existing\0";
+    let name = c"test_mq_existing";
 
     // Create the queue first
     let attr = MqAttr::new(10, 256);
-    let fd1 = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
+    let fd1 = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
     if fd1 < 0 {
         print(b"MQ_OPEN_EXISTING:FAIL: create returned ");
         print_num(fd1);
@@ -638,12 +634,12 @@ fn test_mq_open_existing() {
     }
 
     // Open the same queue again (without O_CREAT)
-    let fd2 = sys_mq_open(name.as_ptr(), O_RDWR as i32, 0, core::ptr::null());
+    let fd2 = sys_mq_open(name, O_RDWR as i32, 0, core::ptr::null());
     if fd2 < 0 {
         print(b"MQ_OPEN_EXISTING:FAIL: reopen returned ");
         print_num(fd2);
         sys_close(fd1 as u64);
-        sys_mq_unlink(name.as_ptr());
+        sys_mq_unlink(name);
         return;
     }
 
@@ -659,16 +655,16 @@ fn test_mq_open_existing() {
 
     sys_close(fd1 as u64);
     sys_close(fd2 as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 /// Test mq_open with O_CREAT|O_EXCL returns EEXIST if queue exists
 fn test_mq_open_excl() {
-    let name = b"test_mq_excl\0";
+    let name = c"test_mq_excl";
 
     // Create the queue first
     let attr = MqAttr::new(10, 256);
-    let fd1 = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
+    let fd1 = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
     if fd1 < 0 {
         print(b"MQ_OPEN_EXCL:FAIL: first create returned ");
         print_num(fd1);
@@ -677,7 +673,7 @@ fn test_mq_open_excl() {
 
     // Try to create again with O_EXCL - should fail
     let fd2 = sys_mq_open(
-        name.as_ptr(),
+        name,
         O_RDWR as i32 | O_CREAT as i32 | O_EXCL as i32,
         0o644,
         &attr,
@@ -690,15 +686,15 @@ fn test_mq_open_excl() {
     }
 
     sys_close(fd1 as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 /// Test mq_open without O_CREAT returns ENOENT for non-existent queue
 fn test_mq_open_enoent() {
-    let name = b"test_mq_nonexistent\0";
+    let name = c"test_mq_nonexistent";
 
     // Try to open non-existent queue without O_CREAT
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32, 0, core::ptr::null());
+    let fd = sys_mq_open(name, O_RDWR as i32, 0, core::ptr::null());
     if fd == ENOENT {
         pass(b"MQ_OPEN_ENOENT");
     } else {
@@ -706,18 +702,18 @@ fn test_mq_open_enoent() {
         print_num(fd);
         if fd >= 0 {
             sys_close(fd as u64);
-            sys_mq_unlink(name.as_ptr());
+            sys_mq_unlink(name);
         }
     }
 }
 
 /// Test mq_unlink removes queue
 fn test_mq_unlink() {
-    let name = b"test_mq_unlink\0";
+    let name = c"test_mq_unlink";
 
     // Create queue
     let attr = MqAttr::new(10, 256);
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
     if fd < 0 {
         print(b"MQ_UNLINK:FAIL: create returned ");
         print_num(fd);
@@ -726,7 +722,7 @@ fn test_mq_unlink() {
     sys_close(fd as u64);
 
     // Unlink it
-    let ret = sys_mq_unlink(name.as_ptr());
+    let ret = sys_mq_unlink(name);
     if ret != 0 {
         print(b"MQ_UNLINK:FAIL: unlink returned ");
         print_num(ret);
@@ -734,7 +730,7 @@ fn test_mq_unlink() {
     }
 
     // Try to open again - should fail with ENOENT
-    let fd2 = sys_mq_open(name.as_ptr(), O_RDWR as i32, 0, core::ptr::null());
+    let fd2 = sys_mq_open(name, O_RDWR as i32, 0, core::ptr::null());
     if fd2 == ENOENT {
         pass(b"MQ_UNLINK");
     } else {
@@ -742,19 +738,19 @@ fn test_mq_unlink() {
         print_num(fd2);
         if fd2 >= 0 {
             sys_close(fd2 as u64);
-            sys_mq_unlink(name.as_ptr());
+            sys_mq_unlink(name);
         }
     }
 }
 
 /// Test mq_send and mq_receive
 fn test_mq_send_receive() {
-    let name = b"test_mq_sendrecv\0";
+    let name = c"test_mq_sendrecv";
     let msg = b"Hello, mqueue!";
 
     // Create queue
     let attr = MqAttr::new(10, 256);
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
     if fd < 0 {
         print(b"MQ_SEND_RECEIVE:FAIL: create returned ");
         print_num(fd);
@@ -767,7 +763,7 @@ fn test_mq_send_receive() {
         print(b"MQ_SEND_RECEIVE:FAIL: send returned ");
         print_num(ret);
         sys_close(fd as u64);
-        sys_mq_unlink(name.as_ptr());
+        sys_mq_unlink(name);
         return;
     }
 
@@ -785,7 +781,7 @@ fn test_mq_send_receive() {
         print(b"MQ_SEND_RECEIVE:FAIL: receive returned ");
         print_num(ret);
         sys_close(fd as u64);
-        sys_mq_unlink(name.as_ptr());
+        sys_mq_unlink(name);
         return;
     }
 
@@ -798,18 +794,18 @@ fn test_mq_send_receive() {
     }
 
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 /// Test mq_priority ordering (higher priority received first)
 fn test_mq_priority_ordering() {
-    let name = b"test_mq_priority\0";
+    let name = c"test_mq_priority";
     let msg_lo = b"low priority";
     let msg_hi = b"high priority";
 
     // Create queue
     let attr = MqAttr::new(10, 256);
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
     if fd < 0 {
         print(b"MQ_PRIORITY:FAIL: create returned ");
         print_num(fd);
@@ -828,7 +824,7 @@ fn test_mq_priority_ordering() {
         print(b"MQ_PRIORITY:FAIL: send low returned ");
         print_num(ret);
         sys_close(fd as u64);
-        sys_mq_unlink(name.as_ptr());
+        sys_mq_unlink(name);
         return;
     }
 
@@ -844,7 +840,7 @@ fn test_mq_priority_ordering() {
         print(b"MQ_PRIORITY:FAIL: send high returned ");
         print_num(ret);
         sys_close(fd as u64);
-        sys_mq_unlink(name.as_ptr());
+        sys_mq_unlink(name);
         return;
     }
 
@@ -862,7 +858,7 @@ fn test_mq_priority_ordering() {
         print(b"MQ_PRIORITY:FAIL: receive returned ");
         print_num(ret);
         sys_close(fd as u64);
-        sys_mq_unlink(name.as_ptr());
+        sys_mq_unlink(name);
         return;
     }
 
@@ -875,7 +871,7 @@ fn test_mq_priority_ordering() {
     }
 
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 /// Send `(prio, tag)` pairs, then receive them all: the tags in the
@@ -906,9 +902,9 @@ fn mq_round(fd: i32, sends: &[(u32, u8)], out: &mut [u8]) -> Result<(), i64> {
 }
 
 fn mq_fifo() -> R {
-    let name = b"hk_mq_fifo\0";
+    let name = c"hk_mq_fifo";
     let attr = MqAttr::new(10, 16);
-    let fd = sys_mq_open(name.as_ptr(), (O_CREAT | O_RDWR) as i32, 0o600, &attr) as i32;
+    let fd = sys_mq_open(name, (O_CREAT | O_RDWR) as i32, 0o600, &attr) as i32;
     check(b"open", fd >= 0, fd as i64)?;
     let sends = [
         (3, b'a'),
@@ -927,7 +923,7 @@ fn mq_fifo() -> R {
         &mut again,
     );
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
     check(b"round 1", r1.is_ok(), r1.err().unwrap_or(0))?;
     check(b"order 1", &first == b"acefbd", first[0] as i64)?;
     check(b"round 2", r2.is_ok(), r2.err().unwrap_or(0))?;
@@ -936,12 +932,12 @@ fn mq_fifo() -> R {
 
 /// Test mq_nonblock returns EAGAIN on empty queue
 fn test_mq_nonblock_eagain() {
-    let name = b"test_mq_nonblock\0";
+    let name = c"test_mq_nonblock";
 
     // Create queue with O_NONBLOCK
     let attr = MqAttr::new(10, 256);
     let fd = sys_mq_open(
-        name.as_ptr(),
+        name,
         O_RDWR as i32 | O_CREAT as i32 | O_NONBLOCK as i32,
         0o644,
         &attr,
@@ -970,16 +966,16 @@ fn test_mq_nonblock_eagain() {
     }
 
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 /// Test mq_getsetattr
 fn test_mq_getsetattr() {
-    let name = b"test_mq_attr\0";
+    let name = c"test_mq_attr";
 
     // Create queue
     let attr = MqAttr::new(10, 256);
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
     if fd < 0 {
         print(b"MQ_GETSETATTR:FAIL: create returned ");
         print_num(fd);
@@ -993,7 +989,7 @@ fn test_mq_getsetattr() {
         print(b"MQ_GETSETATTR:FAIL: getattr returned ");
         print_num(ret);
         sys_close(fd as u64);
-        sys_mq_unlink(name.as_ptr());
+        sys_mq_unlink(name);
         return;
     }
 
@@ -1008,16 +1004,16 @@ fn test_mq_getsetattr() {
     }
 
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 /// Test mq operations on closed fd returns EBADF
 fn test_mq_close_fd() {
-    let name = b"test_mq_close\0";
+    let name = c"test_mq_close";
 
     // Create and immediately close
     let attr = MqAttr::new(10, 256);
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
     if fd < 0 {
         print(b"MQ_CLOSE_FD:FAIL: create returned ");
         print_num(fd);
@@ -1042,16 +1038,16 @@ fn test_mq_close_fd() {
         print_num(ret);
     }
 
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 /// Test mq_send with message too large returns EMSGSIZE
 fn test_mq_emsgsize() {
-    let name = b"test_mq_msgsize\0";
+    let name = c"test_mq_msgsize";
 
     // Create queue with small message size
     let attr = MqAttr::new(10, 16); // Only 16 bytes max
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
     if fd < 0 {
         print(b"MQ_EMSGSIZE:FAIL: create returned ");
         print_num(fd);
@@ -1069,7 +1065,7 @@ fn test_mq_emsgsize() {
     }
 
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 /// Test raw mq_open/mq_unlink reject names containing '/'
@@ -1078,10 +1074,10 @@ fn test_mq_emsgsize() {
 /// A '/' anywhere in the name is rejected with EACCES (ipc/mqueue.c ->
 /// lookup_noperm_common() in fs/namei.c).
 fn test_mq_name_slash() {
-    let names: [&[u8]; 3] = [b"/test_mq_slash\0", b"test/mq_slash\0", b"..\0"];
+    let names: [&CStr; 3] = [c"/test_mq_slash", c"test/mq_slash", c".."];
     for name in names {
         let fd = sys_mq_open(
-            name.as_ptr(),
+            name,
             O_RDWR as i32 | O_CREAT as i32,
             0o600,
             core::ptr::null(),
@@ -1090,12 +1086,12 @@ fn test_mq_name_slash() {
             fail_num(b"MQ_NAME_SLASH:FAIL: mq_open expected -13, got ", fd);
             if fd >= 0 {
                 sys_close(fd as u64);
-                sys_mq_unlink(name.as_ptr());
+                sys_mq_unlink(name);
             }
             return;
         }
     }
-    let ret = sys_mq_unlink(b"/test_mq_slash\0".as_ptr());
+    let ret = sys_mq_unlink(c"/test_mq_slash");
     if ret != EACCES {
         fail_num(b"MQ_NAME_SLASH:FAIL: mq_unlink expected -13, got ", ret);
         return;
@@ -1106,8 +1102,8 @@ fn test_mq_name_slash() {
 /// A name longer than NAME_MAX is ENAMETOOLONG for mq_open and
 /// mq_unlink (Linux: getname, then the lookup in the mqueue root)
 fn test_mq_name_toolong() {
-    let mut name = [b'q'; 301];
-    name[300] = 0;
+    let name = (0..300).fold(Path::<301>::new(), |n, _| n.add(b"q"));
+    let name = &*name;
     let attr = MqAttr {
         mq_flags: 0,
         mq_maxmsg: 4,
@@ -1115,8 +1111,8 @@ fn test_mq_name_toolong() {
         mq_curmsgs: 0,
         __reserved: [0; 4],
     };
-    let o = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
-    let u = sys_mq_unlink(name.as_ptr());
+    let o = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o644, &attr);
+    let u = sys_mq_unlink(name);
     if o >= 0 {
         sys_close(o as u64);
     }
@@ -1135,13 +1131,8 @@ fn test_mq_name_toolong() {
 /// mqueue_read_file: "QSIZE:<bytes queued> NOTIFY:..."), leaving the
 /// messages queued; write() is EINVAL
 fn test_mq_read_status() {
-    let name = b"hk_mq_status\0";
-    let fd = sys_mq_open(
-        name.as_ptr(),
-        (O_CREAT | O_RDWR) as i32,
-        0o600,
-        core::ptr::null(),
-    ) as i32;
+    let name = c"hk_mq_status";
+    let fd = sys_mq_open(name, (O_CREAT | O_RDWR) as i32, 0o600, core::ptr::null()) as i32;
     let msg = *b"hello";
     sys_mq_timedsend(fd, msg.as_ptr(), msg.len(), 0, core::ptr::null());
     let mut buf = [0u8; 128];
@@ -1150,7 +1141,7 @@ fn test_mq_read_status() {
     let mut attr = MqAttr::default();
     sys_mq_getsetattr(fd, core::ptr::null(), &mut attr);
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
     let line = &buf[..n.max(0) as usize];
     if line.starts_with(b"QSIZE:5 ") && line.ends_with(b"\n") && w == EINVAL && attr.mq_curmsgs == 1
     {

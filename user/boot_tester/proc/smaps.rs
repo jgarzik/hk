@@ -13,6 +13,7 @@
 
 use crate::harness::{T, verdict_detail};
 use crate::helpers::*;
+use core::ffi::CStr;
 use hk_syscall::*;
 
 const PAGE: u64 = 4096;
@@ -29,7 +30,7 @@ fn kb(text: &[u8], key: &[u8]) -> i64 {
 /// The entry of the mapping that starts at `start` in /proc/self/smaps,
 /// from its maps line to its VmFlags line
 fn entry(start: u64, buf: &mut [u8]) -> &[u8] {
-    let n = read_file(b"/proc/self/smaps\0", buf).max(0) as usize;
+    let n = read_file(c"/proc/self/smaps", buf).max(0) as usize;
     let mut want = [b'0'; 17];
     for (i, c) in want[..16].iter_mut().enumerate() {
         *c = b"0123456789abcdef"[(start >> (60 - 4 * i)) as usize & 15];
@@ -131,8 +132,8 @@ fn test_smaps(buf: &mut [u8]) {
 /// Write a page to the new file `name`, map it and touch it: private
 /// with a full Pss, also while a pipe holds the page, and shared with a
 /// forked child
-fn file_page(t: &mut T, name: &[u8], buf: &mut [u8]) {
-    let fd = sys_open(name.as_ptr(), O_CREAT | O_TRUNC | O_RDWR, 0o600);
+fn file_page(t: &mut T, name: &CStr, buf: &mut [u8]) {
+    let fd = sys_open(name, O_CREAT | O_TRUNC | O_RDWR, 0o600);
     if !t.ok(b"open", fd >= 0, fd) {
         return;
     }
@@ -192,27 +193,26 @@ fn file_page(t: &mut T, name: &[u8], buf: &mut [u8]) {
     private(t, buf);
     sys_munmap(p, PAGE);
     sys_close(fd as u64);
-    sys_unlink(name.as_ptr());
+    sys_unlink(name);
 }
 
 fn test_file(buf: &mut [u8]) {
-    const MNT: &[u8] = b"/tmp/smaps\0";
+    const MNT: &CStr = c"/tmp/smaps";
     let mut t = T::new(b"PROC_SMAPS_FILE");
-    file_page(&mut t, b"/tmp/smaps_file\0", buf);
+    file_page(&mut t, c"/tmp/smaps_file", buf);
     // vda1's vfat, which keeps buffer heads on its pages
-    let mut d = [0u8; 48];
     match find_blkdev(b"vd", 32768) {
         Some(p1) => {
-            sys_mkdir(MNT.as_ptr(), 0o755);
-            let dev = p1.path(&mut d);
+            sys_mkdir(MNT, 0o755);
+            let dev = p1.path();
             // A charset every Linux config has (its default may be absent)
             let opts = b"iocharset=cp437\0".as_ptr() as u64;
-            let r = sys_mount(dev.as_ptr(), MNT.as_ptr(), b"vfat\0".as_ptr(), 0, opts);
+            let r = sys_mount(Some(&dev), MNT, Some(c"vfat"), 0, opts);
             if t.eq(b"mount", r, 0) {
-                file_page(&mut t, b"/tmp/smaps/SMAPS\0", buf);
-                t.eq(b"umount", sys_umount2(MNT.as_ptr(), 0), 0);
+                file_page(&mut t, c"/tmp/smaps/SMAPS", buf);
+                t.eq(b"umount", sys_umount2(MNT, 0), 0);
             }
-            sys_rmdir(MNT.as_ptr());
+            sys_rmdir(MNT);
         }
         None => {
             t.ok(b"no vda1", false, 0);
@@ -224,7 +224,7 @@ fn test_file(buf: &mut [u8]) {
 fn test_rollup(buf: &mut [u8]) {
     let p = map(MAP_PRIVATE);
     (0..4).for_each(|i| poke(p + i * PAGE));
-    let n = read_file(b"/proc/self/smaps_rollup\0", buf).max(0) as usize;
+    let n = read_file(c"/proc/self/smaps_rollup", buf).max(0) as usize;
     let e = &buf[..n];
     let first = e.split(|&c| c == b'\n').next().unwrap_or(b"");
     let rss = kb(e, b"Rss");

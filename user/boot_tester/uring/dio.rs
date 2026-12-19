@@ -116,8 +116,7 @@ pub fn is_pat(s: &[u8], dev: u64) -> bool {
 
 /// vda3 opened with `flags`
 pub fn open(d: &BlkDev, flags: u32) -> Result<i32, (&'static [u8], i64)> {
-    let mut path = [0u8; 48];
-    let fd = sys_open(d.path(&mut path).as_ptr(), flags, 0);
+    let fd = sys_open(&d.path(), flags, 0);
     check(b"open vda3", fd >= 0, fd)?;
     Ok(fd as i32)
 }
@@ -321,7 +320,7 @@ fn futex(d: &BlkDev) -> R {
 }
 
 fn nonowait() -> R {
-    let fd = sys_open(b"/dev/sda\0".as_ptr(), O_RDONLY | O_DIRECT, 0);
+    let fd = sys_open(c"/dev/sda", O_RDONLY | O_DIRECT, 0);
     check(b"open sda", fd >= 0, fd)?;
     let fd = fd as i32;
     let r = (|| {

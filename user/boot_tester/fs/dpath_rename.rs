@@ -10,6 +10,7 @@
 //!   Each round the parent also tries to rename the chain's top onto
 //!   its own bottom, which is EINVAL (is_subdir) every time.
 
+use crate::path::Path;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::harness::T;
@@ -52,59 +53,34 @@ fn wait(f: impl Fn() -> bool) -> bool {
 /// Length of a chain's path with its NUL
 const LEN: usize = 11 + 2 * DEPTH + 1;
 
-/// /tmp/dr/p/a/d/.../d (`p`) or /tmp/dr/q/b/d/.../d, NUL included, in
-/// `buf`
-fn chain(buf: &mut [u8; LEN], p: bool) -> &[u8] {
-    buf[..11].copy_from_slice(if p { b"/tmp/dr/p/a" } else { b"/tmp/dr/q/b" });
-    let mut n = 11;
-    for _ in 0..DEPTH {
-        buf[n] = b'/';
-        buf[n + 1] = b'd';
-        n += 2;
-    }
-    buf[n] = 0;
-    &buf[..=n]
+/// /tmp/dr/p/a/d/.../d (`p`) or /tmp/dr/q/b/d/.../d
+fn chain(p: bool) -> Path<LEN> {
+    let top = if p { b"/tmp/dr/p/a" } else { b"/tmp/dr/q/b" };
+    (0..DEPTH).fold(Path::new().add(top), |c, _| c.add(b"/d"))
 }
 
 pub fn run_tests() {
     let mut t = T::new(b"DPATH_RENAME");
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    for d in [
-        &b"/tmp/dr\0"[..],
-        b"/tmp/dr/p\0",
-        b"/tmp/dr/q\0",
-        b"/tmp/dr/p/a\0",
-    ] {
-        sys_mkdir(d.as_ptr(), 0o755);
+    sys_mkdir(c"/tmp", 0o1777);
+    for d in [c"/tmp/dr", c"/tmp/dr/p", c"/tmp/dr/q", c"/tmp/dr/p/a"] {
+        sys_mkdir(d, 0o755);
     }
-    sys_chdir(b"/tmp/dr/p/a\0".as_ptr());
+    sys_chdir(c"/tmp/dr/p/a");
     let mut made = 0;
-    while made < DEPTH && sys_mkdir(b"d\0".as_ptr(), 0o755) == 0 && sys_chdir(b"d\0".as_ptr()) == 0
-    {
+    while made < DEPTH && sys_mkdir(c"d", 0o755) == 0 && sys_chdir(c"d") == 0 {
         made += 1;
     }
-    sys_chdir(b"/\0".as_ptr());
+    sys_chdir(c"/");
     if t.eq(b"chain", made as i64, DEPTH as i64) {
         race(&mut t);
     }
     // Bottom up, from whichever name the top has now
-    let mut buf = [0u8; LEN];
-    let c = chain(&mut buf, true);
-    let mut path = [0u8; LEN];
-    let mut n = c.len() - 1;
-    path[..=n].copy_from_slice(c);
-    for _ in 0..DEPTH {
-        sys_rmdir(path.as_ptr());
-        n -= 2;
-        path[n] = 0;
+    let top: Path<LEN> = Path::new().add(b"/tmp/dr/p/a");
+    for depth in (1..=DEPTH).rev() {
+        sys_rmdir(&(0..depth).fold(top, |p, _| p.add(b"/d")));
     }
-    for d in [
-        &b"/tmp/dr/p/a\0"[..],
-        b"/tmp/dr/p\0",
-        b"/tmp/dr/q\0",
-        b"/tmp/dr\0",
-    ] {
-        sys_rmdir(d.as_ptr());
+    for d in [c"/tmp/dr/p/a", c"/tmp/dr/p", c"/tmp/dr/q", c"/tmp/dr"] {
+        sys_rmdir(d);
     }
     t.done();
 }
@@ -133,14 +109,13 @@ fn race(t: &mut T) {
         wait(|| sh.ready.load(Ordering::Acquire) != 0),
         0,
     ) {
-        let mut bottom = [0u8; LEN];
         for _ in 0..ROUNDS {
-            sys_rename(b"/tmp/dr/p/a\0".as_ptr(), b"/tmp/dr/q/b\0".as_ptr());
+            sys_rename(c"/tmp/dr/p/a", c"/tmp/dr/q/b");
             // The top into its own bottom: a loop (Linux is_subdir)
-            let c = chain(&mut bottom, false);
-            let r = sys_rename(b"/tmp/dr/q/b\0".as_ptr(), c.as_ptr());
+            let c = chain(false);
+            let r = sys_rename(c"/tmp/dr/q/b", &c);
             einval &= r == EINVAL;
-            sys_rename(b"/tmp/dr/q/b\0".as_ptr(), b"/tmp/dr/p/a\0".as_ptr());
+            sys_rename(c"/tmp/dr/q/b", c"/tmp/dr/p/a");
         }
     }
     sh.stop.store(1, Ordering::Release);
@@ -164,10 +139,8 @@ fn race(t: &mut T) {
 /// The child: stand at the chain's bottom and name it until told to
 /// stop
 fn walker(sh: &Sh) -> ! {
-    let mut ca = [0u8; LEN];
-    let mut cb = [0u8; LEN];
-    let (a, b) = (chain(&mut ca, true), chain(&mut cb, false));
-    if sys_chdir(a.as_ptr()) != 0 {
+    let (a, b) = (chain(true), chain(false));
+    if sys_chdir(&a) != 0 {
         sys_exit(1);
     }
     sh.ready.store(1, Ordering::Release);
@@ -175,8 +148,10 @@ fn walker(sh: &Sh) -> ! {
     let (mut calls, mut bad) = (0u32, 0u32);
     while sh.stop.load(Ordering::Acquire) == 0 {
         let r = sys_getcwd(buf.as_mut_ptr(), buf.len());
-        let name = &buf[..a.len()];
-        if r != a.len() as i64 || (name != a && name != b) {
+        let name = &buf[..a.bytes().len() + 1];
+        if r != name.len() as i64
+            || (name != a.to_bytes_with_nul() && name != b.to_bytes_with_nul())
+        {
             bad += 1;
         }
         calls += 1;

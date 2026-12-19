@@ -3,12 +3,14 @@
 
 use crate::harness::verdict_detail;
 use crate::helpers::{host_mode, print, print_num, println, skip};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
-    CLONE_SIGHAND, CLONE_VM, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MREMAP_FIXED, MREMAP_MAYMOVE,
-    O_RDONLY, P_PID, PROT_NONE, PROT_READ, PROT_WRITE, SigInfo, Timespec, WEXITED, Zeroable,
-    sys_clone, sys_close, sys_execve, sys_exit, sys_fork, sys_getcpu, sys_kill, sys_madvise,
-    sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_munmap, sys_nanosleep, sys_open,
-    sys_pread64, sys_read, sys_sched_getaffinity, sys_sched_setaffinity, sys_sched_yield,
+    CLONE_SIGHAND, CLONE_VM, EXEC_STRINGS, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MREMAP_FIXED,
+    MREMAP_MAYMOVE, O_RDONLY, P_PID, PROT_NONE, PROT_READ, PROT_WRITE, SigInfo, Timespec, WEXITED,
+    Zeroable, sys_clone, sys_close, sys_execve, sys_exit, sys_fork, sys_getcpu, sys_kill,
+    sys_madvise, sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_munmap, sys_nanosleep,
+    sys_open, sys_pread64, sys_read, sys_sched_getaffinity, sys_sched_setaffinity, sys_sched_yield,
     sys_vfork, sys_wait4, sys_waitid,
 };
 
@@ -43,7 +45,7 @@ pub fn run_tests() {
 
 /// Read /proc/meminfo into `buf`; its length (0 on error)
 fn read_meminfo(buf: &mut [u8]) -> usize {
-    let fd = sys_open(b"/proc/meminfo\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/meminfo", O_RDONLY, 0);
     if fd < 0 {
         return 0;
     }
@@ -296,34 +298,30 @@ fn fork_exit() -> bool {
     reap_ok(pid)
 }
 
-const BB: &[u8] = b"/bin/busybox\0";
-const ENVP: [*const u8; 1] = [core::ptr::null()];
+const BB: &CStr = c"/bin/busybox";
 
-/// exec `busybox args...` (NUL-terminated), exit 127 if that fails
-fn exec_bb(args: &[&[u8]]) -> ! {
-    let mut argv: [*const u8; 96] = [core::ptr::null(); 96];
-    argv[0] = BB.as_ptr();
-    for (i, a) in args.iter().take(94).enumerate() {
-        argv[i + 1] = a.as_ptr();
-    }
-    sys_execve(BB.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+/// exec `busybox args...`, exit 127 if that fails
+fn exec_bb(args: &[&CStr]) -> ! {
+    let mut argv = [BB; EXEC_STRINGS];
+    argv[1..=args.len()].copy_from_slice(args);
+    sys_execve(BB, &argv[..=args.len()], &[]);
     sys_exit(127)
 }
 
 fn fork_exec() -> bool {
     let pid = sys_fork();
     if pid == 0 {
-        exec_bb(&[b"true\0"]);
+        exec_bb(&[c"true"]);
     }
     reap_ok(pid)
 }
 
 /// vfork child: shares the parent's address space until its exec
 fn vfork_exec() -> bool {
-    let argv: [*const u8; 3] = [BB.as_ptr(), b"true\0".as_ptr(), core::ptr::null()];
+    let argv = [BB, c"true"];
     let pid = sys_vfork();
     if pid == 0 {
-        sys_execve(BB.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+        sys_execve(BB, &argv, &[]);
         sys_exit(127);
     }
     reap_ok(pid)
@@ -333,12 +331,12 @@ fn vfork_exec() -> bool {
 fn exec_chain() -> bool {
     let pid = sys_fork();
     if pid == 0 {
-        let mut args: [&[u8]; 81] = [b"\0"; 81];
+        let mut args = [c""; 81];
         for i in 0..40 {
-            args[2 * i] = b"env\0";
+            args[2 * i] = c"env";
             args[2 * i + 1] = BB;
         }
-        args[80] = b"true\0";
+        args[80] = c"true";
         exec_bb(&args);
     }
     reap_ok(pid)
@@ -435,7 +433,7 @@ fn maps_after_exit() {
         sys_exit(0);
     }
     let path = proc_path(pid, b"maps");
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0) as i32;
+    let fd = sys_open(&path, O_RDONLY, 0) as i32;
     let mut buf = [0u8; 512];
     let mut read = || sys_pread64(fd, buf.as_mut_ptr(), 512, 0);
     let live = read();
@@ -457,26 +455,8 @@ fn maps_after_exit() {
 }
 
 /// "/proc/<pid>/<name>\0"
-fn proc_path(pid: i64, name: &[u8]) -> [u8; 48] {
-    let mut digits = [0u8; 20];
-    let mut n = pid;
-    let mut d = 0;
-    loop {
-        digits[d] = b'0' + (n % 10) as u8;
-        d += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let mut path = [0u8; 48];
-    path[..6].copy_from_slice(b"/proc/");
-    for i in 0..d {
-        path[6 + i] = digits[d - 1 - i];
-    }
-    path[6 + d] = b'/';
-    path[7 + d..7 + d + name.len()].copy_from_slice(name);
-    path
+fn proc_path(pid: i64, name: &[u8]) -> Path {
+    Path::new().add(b"/proc/").add(pid).add(b"/").add(name)
 }
 
 /// munmap of the second page of two keeps the first mapped, with its
@@ -576,13 +556,13 @@ fn mremap_fixed_replace() {
 /// nr_dentry of /proc/sys/fs/dentry-state once unused dentries and
 /// inodes are dropped (drop_caches 2): what is still referenced
 fn live_dentries() -> i64 {
-    let fd = sys_open(b"/proc/sys/vm/drop_caches\0".as_ptr(), 1, 0); // O_WRONLY
+    let fd = sys_open(c"/proc/sys/vm/drop_caches", 1, 0); // O_WRONLY
     if fd >= 0 {
         hk_syscall::sys_write(fd as u64, b"2".as_ptr(), 1);
         sys_close(fd as u64);
     }
     let mut b = [0u8; 128];
-    let n = crate::helpers::read_file(b"/proc/sys/fs/dentry-state\0", &mut b);
+    let n = crate::helpers::read_file(c"/proc/sys/fs/dentry-state", &mut b);
     if n <= 0 {
         return -1;
     }
@@ -610,7 +590,7 @@ impl Slabs {
             name: [[0; 32]; MAX_CACHES],
             active: [0; MAX_CACHES],
         };
-        let fd = sys_open(b"/proc/slabinfo\0".as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(c"/proc/slabinfo", O_RDONLY, 0);
         if fd < 0 {
             return s;
         }

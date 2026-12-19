@@ -9,6 +9,7 @@
 //! - `capset` `CAP_SETPCAP` inheritable rules
 
 use crate::harness::verdict_detail;
+use core::ffi::CStr;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
     sys_capget, sys_capset, sys_chmod, sys_chown, sys_close, sys_execve, sys_exit, sys_fork,
@@ -41,8 +42,8 @@ const CAP_SYS_ADMIN: u64 = 21;
 const EINVAL: i64 = -22;
 const EPERM: i64 = -1;
 
-const DIR: &[u8] = b"/tmp/bt2_cap\0";
-const SUID: &[u8] = b"/tmp/bt2_cap/suid\0";
+const DIR: &CStr = c"/tmp/bt2_cap";
+const SUID: &CStr = c"/tmp/bt2_cap/suid";
 
 pub fn run_tests() {
     let r = in_child(test_capbset);
@@ -81,10 +82,9 @@ fn wait_exit(pid: i64) -> i32 {
     }
 }
 
-fn exec_bt2(path: &[u8], mode: &[u8]) -> ! {
-    let argv: [*const u8; 3] = [b"boot_tester2\0".as_ptr(), mode.as_ptr(), core::ptr::null()];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    let r = sys_execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+fn exec_bt2(path: &CStr, mode: &CStr) -> ! {
+    let argv = [c"boot_tester2", mode];
+    let r = sys_execve(path, &argv, &[]);
     sys_exit(0x80 | (-r) as u64 & 0x7f);
 }
 
@@ -106,20 +106,20 @@ fn set_caps(data: &[CapUserData; 2]) -> i64 {
 }
 
 fn make_suid_copy() -> bool {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    if sys_mkdir(DIR.as_ptr(), 0o755) != 0 {
+    sys_mkdir(c"/tmp", 0o1777);
+    if sys_mkdir(DIR, 0o755) != 0 {
         return false;
     }
-    if sys_mount(b"none\0".as_ptr(), DIR.as_ptr(), b"ramfs\0".as_ptr(), 0, 0) != 0 {
-        sys_rmdir(DIR.as_ptr());
+    if sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, 0) != 0 {
+        sys_rmdir(DIR);
         return false;
     }
-    let src = sys_open(b"/bin/boot_tester2\0".as_ptr(), O_RDONLY, 0);
+    let src = sys_open(c"/bin/boot_tester2", O_RDONLY, 0);
     if src < 0 {
         cleanup_suid();
         return false;
     }
-    let dst = sys_open(SUID.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    let dst = sys_open(SUID, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
     if dst < 0 {
         sys_close(src as u64);
         cleanup_suid();
@@ -137,7 +137,7 @@ fn make_suid_copy() -> bool {
     }
     sys_close(src as u64);
     sys_close(dst as u64);
-    ok = ok && sys_chown(SUID.as_ptr(), 0, 0) == 0 && sys_chmod(SUID.as_ptr(), 0o4755) == 0;
+    ok = ok && sys_chown(SUID, 0, 0) == 0 && sys_chmod(SUID, 0o4755) == 0;
     if !ok {
         cleanup_suid();
     }
@@ -145,9 +145,9 @@ fn make_suid_copy() -> bool {
 }
 
 fn cleanup_suid() {
-    sys_unlink(SUID.as_ptr());
-    sys_umount2(DIR.as_ptr(), 0);
-    sys_rmdir(DIR.as_ptr());
+    sys_unlink(SUID);
+    sys_umount2(DIR, 0);
+    sys_rmdir(DIR);
 }
 
 fn test_capbset() -> i32 {
@@ -181,7 +181,7 @@ fn test_capbset() -> i32 {
             if sys_prctl(PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0) != EPERM {
                 return 22;
             }
-            exec_bt2(SUID, b"capbsetdrop\0");
+            exec_bt2(SUID, c"capbsetdrop");
         });
         sub
     });
@@ -237,7 +237,7 @@ fn test_securebits_noroot() -> i32 {
     if sys_prctl(PR_SET_SECUREBITS, SECBIT_NOROOT, 0, 0, 0) != 0 {
         return 1;
     }
-    exec_bt2(b"/bin/boot_tester2\0", b"capnoroot\0");
+    exec_bt2(c"/bin/boot_tester2", c"capnoroot");
 }
 
 fn test_securebits_no_setuid_fixup() -> i32 {
@@ -271,7 +271,7 @@ fn test_keepcaps_fork_exec() -> i32 {
         if sys_setresgid(1000, 1000, 1000) != 0 || sys_setresuid(1000, 1000, 1000) != 0 {
             return 4;
         }
-        exec_bt2(b"/bin/boot_tester2\0", b"idkeepcaps\0");
+        exec_bt2(c"/bin/boot_tester2", c"idkeepcaps");
     })
 }
 
@@ -315,7 +315,7 @@ fn test_cap_ambient() -> i32 {
         return 10;
     }
     // Ambient survives plain exec as uid 1000
-    let rc = in_child(|| exec_bt2(b"/bin/boot_tester2\0", b"capamb\0"));
+    let rc = in_child(|| exec_bt2(c"/bin/boot_tester2", c"capamb"));
     if rc != 0 {
         return 20 + rc;
     }

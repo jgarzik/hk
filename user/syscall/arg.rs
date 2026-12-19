@@ -1,5 +1,8 @@
 //! Values that go into a syscall's argument register
 
+use core::ffi::CStr;
+use core::ptr;
+
 /// A value as its argument register holds it
 pub(crate) trait Arg {
     fn reg(self) -> u64;
@@ -30,6 +33,21 @@ impl<T> Arg for *mut T {
     #[inline(always)]
     fn reg(self) -> u64 {
         self.expose_provenance() as u64
+    }
+}
+
+impl Arg for &CStr {
+    #[inline(always)]
+    fn reg(self) -> u64 {
+        self.as_ptr().reg()
+    }
+}
+
+/// NULL for `None`
+impl Arg for Option<&CStr> {
+    #[inline(always)]
+    fn reg(self) -> u64 {
+        self.map_or(ptr::null(), CStr::as_ptr).reg()
     }
 }
 

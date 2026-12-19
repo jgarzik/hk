@@ -40,7 +40,7 @@ pub fn run_tests() {
 
 /// One round: 0, or what went wrong
 fn round() -> i64 {
-    let dir = sys_open(b"/\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0) as i32;
+    let dir = sys_open(c"/", O_RDONLY | O_DIRECTORY, 0) as i32;
     if dir < 0 {
         return 1;
     }
@@ -52,9 +52,9 @@ fn round() -> i64 {
     let mut r = 0;
     for i in 0..LOOKUPS {
         let n = if i % 2 == 0 {
-            sys_fstatat(dir, b"dev\0".as_ptr(), &mut st, 0)
+            sys_fstatat(dir, c"dev", &mut st, 0)
         } else {
-            let fd = sys_openat(dir, b"dev\0".as_ptr(), O_RDONLY, 0);
+            let fd = sys_openat(dir, c"dev", O_RDONLY, 0);
             if fd >= 0 {
                 sys_close(fd as u64);
             }

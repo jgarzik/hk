@@ -16,12 +16,15 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
+use core::ffi::CStr;
 use core::ptr;
-use hk_syscall::{RLIMIT_STACK, RLimit, sys_execve, sys_exit, sys_fork, sys_setrlimit, sys_wait4};
+use hk_syscall::{
+    RLIMIT_STACK, RLimit, SYS_EXECVE, sys_exit, sys_fork, sys_setrlimit, sys_wait4, syscall6,
+};
 
 const E2BIG: i64 = 7;
 const MAX_ARG_STRLEN: usize = 32 * 4096;
-const BUSYBOX: &[u8] = b"/bin/busybox\0";
+const BUSYBOX: &CStr = c"/bin/busybox";
 const MANY: usize = 2000;
 
 /// Argument bytes, shared by the cases (NUL-terminated where a case
@@ -93,15 +96,28 @@ fn big(len: usize) -> *const u8 {
     b.as_ptr()
 }
 
+/// execve with an empty environment and `argv` as it is: NULL, or more
+/// strings than `sys_execve` takes
+///
+/// # Safety
+/// `argv` is NULL or a NULL-terminated array of NUL-terminated strings.
+unsafe fn exec(path: &CStr, argv: *const *const u8) -> i64 {
+    let envp = [ptr::null::<u8>()];
+    let (path, argv) = (path.as_ptr() as u64, argv as u64);
+    // SAFETY: execve reads its arguments only: a string, the caller's
+    // array and a NULL-terminated one
+    unsafe { syscall6(SYS_EXECVE, path, argv, envp.as_ptr() as u64, 0, 0, 0) }
+}
+
 /// Exec boot_tester2 with no arguments (a NULL `argv`, or an empty
 /// array if `array`): it exits 123 when it got argc 1, 7 for argc 0
 fn argc0(name: &[u8], array: bool) {
     let pid = sys_fork();
     if pid == 0 {
-        let empty: [*const u8; 1] = [ptr::null()];
+        let empty = [ptr::null()];
         let argv = if array { empty.as_ptr() } else { ptr::null() };
-        let envp: [*const u8; 1] = [ptr::null()];
-        let r = sys_execve(b"/bin/boot_tester2\0".as_ptr(), argv, envp.as_ptr());
+        // SAFETY: `argv` is NULL or a NULL-terminated array
+        let r = unsafe { exec(c"/bin/boot_tester2", argv) };
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
@@ -129,8 +145,8 @@ fn case_rl(name: &[u8], want: i64, setup: fn(), build: fn(&mut [*const u8]) -> u
         let argv = unsafe { &mut *ptr::addr_of_mut!(ARGV) };
         let n = build(&mut argv[..MANY]);
         argv[n] = ptr::null();
-        let envp: [*const u8; 1] = [ptr::null()];
-        let r = sys_execve(BUSYBOX.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        // SAFETY: NULL-terminated above, and `build` put strings before
+        let r = unsafe { exec(BUSYBOX, argv.as_ptr()) };
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;

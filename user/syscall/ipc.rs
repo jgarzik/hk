@@ -2,16 +2,17 @@
 
 use crate::arch::*;
 use crate::types::*;
+use core::ffi::CStr;
 
 /// mq_open(name, oflag, mode, attr)
 #[inline(always)]
-pub fn sys_mq_open(name: *const u8, oflag: i32, mode: u32, attr: *const MqAttr) -> i64 {
+pub fn sys_mq_open(name: &CStr, oflag: i32, mode: u32, attr: *const MqAttr) -> i64 {
     unsafe { syscall!(SYS_MQ_OPEN, name, oflag, mode, attr) }
 }
 
 /// mq_unlink(name)
 #[inline(always)]
-pub fn sys_mq_unlink(name: *const u8) -> i64 {
+pub fn sys_mq_unlink(name: &CStr) -> i64 {
     unsafe { syscall!(SYS_MQ_UNLINK, name) }
 }
 

@@ -146,8 +146,8 @@ fn test_writev() {
 
 /// readv() - scatter read from file
 fn test_readv() {
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         print(b"ERROR: open(/test.txt) failed: ");
         print_num(fd);
@@ -246,8 +246,8 @@ fn test_readv_invalid_iovcnt() {
 /// pread64() - positioned read without changing file position
 fn test_pread64() {
     // Open /test.txt which contains "Hello from ramfs!" (17 bytes)
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREAD64:FAIL: open failed: ", fd);
         return;
@@ -306,8 +306,8 @@ fn test_pread64() {
 /// pwrite64() - positioned write without changing file position
 fn test_pwrite64() {
     // Create a test file in root (ramfs)
-    let path = b"/pwrite_test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/pwrite_test.txt";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"PWRITE64:FAIL: open failed: ", fd);
         return;
@@ -387,8 +387,8 @@ fn test_pwrite64() {
 /// preadv() - positioned scatter read without changing file position
 fn test_preadv() {
     // Open /test.txt which contains "Hello from ramfs!" (17 bytes)
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREADV:FAIL: open failed: ", fd);
         return;
@@ -484,8 +484,8 @@ fn test_preadv() {
 /// pwritev() - positioned gather write without changing file position
 fn test_pwritev() {
     // Create a test file
-    let path = b"/pwritev_test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/pwritev_test.txt";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"PWRITEV:FAIL: open failed: ", fd);
         return;
@@ -586,8 +586,8 @@ fn test_pwritev() {
 /// fcntl(F_DUPFD) - duplicate fd to lowest available >= arg
 fn test_fcntl_dupfd() {
     // Open /test.txt
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"FCNTL_DUPFD:FAIL: open failed: ", fd);
         return;
@@ -637,8 +637,8 @@ fn test_fcntl_dupfd() {
 /// fcntl(F_GETFD/F_SETFD) - get/set fd flags (FD_CLOEXEC)
 fn test_fcntl_cloexec() {
     // Open /test.txt
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"FCNTL_CLOEXEC:FAIL: open failed: ", fd);
         return;
@@ -693,8 +693,8 @@ fn test_fcntl_cloexec() {
 /// fcntl(F_DUPFD_CLOEXEC) - duplicate with cloexec
 fn test_fcntl_dupfd_cloexec() {
     // Open /test.txt
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"FCNTL_DUPFD_CLOEXEC:FAIL: open failed: ", fd);
         return;
@@ -875,8 +875,8 @@ fn test_ioctl_ebadf() {
 /// ioctl() on regular file returns -ENOTTY
 fn test_ioctl_enotty() {
     // Open a regular file
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"IOCTL_ENOTTY:FAIL: open failed: ", fd);
         return;
@@ -901,8 +901,8 @@ fn test_ioctl_enotty() {
 /// preadv2() - basic positioned scatter read with flags=0
 fn test_preadv2_basic() {
     // Open /test.txt which should contain "Hello from ramfs!"
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREADV2_BASIC:FAIL: open failed: ", fd);
         return;
@@ -938,8 +938,8 @@ fn test_preadv2_basic() {
 /// pwritev2() - basic positioned gather write with flags=0
 fn test_pwritev2_basic() {
     // Create a test file
-    let path = b"/pwritev2_test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/pwritev2_test.txt";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"PWRITEV2_BASIC:FAIL: open failed: ", fd);
         return;
@@ -975,8 +975,8 @@ fn test_pwritev2_basic() {
 
 /// preadv2() with offset=-1 uses current file position
 fn test_preadv2_offset_minus_one() {
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREADV2_OFFSET_NEG1:FAIL: open failed: ", fd);
         return;
@@ -1019,8 +1019,8 @@ fn test_preadv2_offset_minus_one() {
 
 /// pwritev2() with offset=-1 uses current file position
 fn test_pwritev2_offset_minus_one() {
-    let path = b"/pwritev2_neg1.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/pwritev2_neg1.txt";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"PWRITEV2_OFFSET_NEG1:FAIL: open failed: ", fd);
         return;
@@ -1072,8 +1072,8 @@ fn test_pwritev2_offset_minus_one() {
 
 /// pwritev2() with RWF_APPEND appends to file
 fn test_pwritev2_rwf_append() {
-    let path = b"/pwritev2_append.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/pwritev2_append.txt";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"PWRITEV2_RWF_APPEND:FAIL: open failed: ", fd);
         return;
@@ -1128,8 +1128,8 @@ fn test_pwritev2_rwf_append() {
 
 /// preadv2() with invalid flags returns -EOPNOTSUPP
 fn test_preadv2_invalid_flags() {
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREADV2_INVALID_FLAGS:FAIL: open failed: ", fd);
         return;
@@ -1161,8 +1161,8 @@ fn test_preadv2_invalid_flags() {
 /// preadv2() with RWF_NOWAIT on a ramfs file is EOPNOTSUPP:
 /// ramfs/tmpfs files lack FMODE_NOWAIT (Linux kiocb_set_rw_flags)
 fn test_preadv2_rwf_nowait() {
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREADV2_RWF_NOWAIT:FAIL: open failed: ", fd);
         return;
@@ -1233,9 +1233,9 @@ fn test_preadv2_rwf_nowait_pipe_eagain() {
 /// statfs() on root filesystem
 fn test_statfs_root() {
     let mut buf = LinuxStatFs::default();
-    let path = b"/\0";
+    let path = c"/";
 
-    let ret = sys_statfs(path.as_ptr(), &mut buf);
+    let ret = sys_statfs(path, &mut buf);
     if ret != 0 {
         fail_num(b"STATFS_ROOT:FAIL: statfs returned ", ret);
         return;
@@ -1269,9 +1269,9 @@ fn test_statfs_root() {
 /// statfs() on /proc filesystem
 fn test_statfs_proc() {
     let mut buf = LinuxStatFs::default();
-    let path = b"/proc\0";
+    let path = c"/proc";
 
-    let ret = sys_statfs(path.as_ptr(), &mut buf);
+    let ret = sys_statfs(path, &mut buf);
     if ret != 0 {
         fail_num(b"STATFS_PROC:FAIL: statfs returned ", ret);
         return;
@@ -1293,9 +1293,9 @@ fn test_statfs_proc() {
 /// statfs() on nonexistent path returns -ENOENT
 fn test_statfs_enoent() {
     let mut buf = LinuxStatFs::default();
-    let path = b"/nonexistent_path_12345\0";
+    let path = c"/nonexistent_path_12345";
 
-    let ret = sys_statfs(path.as_ptr(), &mut buf);
+    let ret = sys_statfs(path, &mut buf);
     if ret == -2 {
         // ENOENT = 2
         pass(b"STATFS_ENOENT");
@@ -1307,8 +1307,8 @@ fn test_statfs_enoent() {
 /// fstatfs() on open file descriptor
 fn test_fstatfs() {
     // Open a file
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"FSTATFS:FAIL: open failed: ", fd);
         return;
@@ -1350,9 +1350,9 @@ fn test_fstat_ebadf_first() {
 /// statx() basic usage
 fn test_statx_basic() {
     let mut buf = Statx::default();
-    let path = b"/test.txt\0";
+    let path = c"/test.txt";
 
-    let ret = sys_statx(AT_FDCWD, path.as_ptr(), 0, STATX_BASIC_STATS, &mut buf);
+    let ret = sys_statx(AT_FDCWD, path, 0, STATX_BASIC_STATS, &mut buf);
     if ret != 0 {
         fail_num(b"STATX_BASIC:FAIL: statx returned ", ret);
         return;
@@ -1395,24 +1395,18 @@ fn test_statx_basic() {
 /// statx() with AT_EMPTY_PATH on fd
 fn test_statx_at_empty_path() {
     // Open a file
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"STATX_EMPTY_PATH:FAIL: open failed: ", fd);
         return;
     }
 
     let mut buf = Statx::default();
-    let empty = b"\0";
+    let empty = c"";
 
     // statx on the fd itself using AT_EMPTY_PATH
-    let ret = sys_statx(
-        fd as i32,
-        empty.as_ptr(),
-        AT_EMPTY_PATH,
-        STATX_BASIC_STATS,
-        &mut buf,
-    );
+    let ret = sys_statx(fd as i32, empty, AT_EMPTY_PATH, STATX_BASIC_STATS, &mut buf);
     sys_close(fd as u64);
 
     if ret != 0 {
@@ -1552,8 +1546,8 @@ fn test_ioctl_fioclex() {
 /// data was, also inside the last page kept (Linux truncate_setsize
 /// zeroes the partial page)
 fn test_trunc_tail() {
-    let path = b"/tmp/trunc_tail\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let path = c"/tmp/trunc_tail";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let mut buf = [b'a'; 8192];
     let w = sys_pwrite64(fd, buf.as_ptr(), buf.len() as u64, 0);
     let t1 = sys_ftruncate(fd, 100);
@@ -1561,7 +1555,7 @@ fn test_trunc_tail() {
     buf.fill(b'x');
     let n = sys_pread64(fd, buf.as_mut_ptr(), buf.len() as u64, 0);
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     let ok = w == 8192
         && t1 == 0
         && t2 == 0
@@ -1584,8 +1578,8 @@ fn test_trunc_tail() {
 /// source fault must not wait on the page lock the write holds (Linux
 /// generic_perform_write faults the source in before locking)
 fn test_write_own_map() {
-    let path = b"/tmp/write_own_map\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let path = c"/tmp/write_own_map";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let mut buf = [b'a'; 8192];
     buf[4096..].fill(b'b');
     let w = sys_pwrite64(fd, buf.as_ptr(), 8192, 0);
@@ -1602,7 +1596,7 @@ fn test_write_own_map() {
     buf.fill(0);
     let n = sys_pread64(fd, buf.as_mut_ptr(), 8192, 0);
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     if w == 8192 && w1 == 4096 && w2 == 4096 && n == 8192 && buf.iter().all(|&c| c == b'b') {
         pass(b"WRITE_OWN_MAP");
     } else {
@@ -1620,8 +1614,8 @@ fn test_write_own_map() {
 /// move the first segment and return its length; readv advances the
 /// position by just that
 fn test_iov_partial_fault() {
-    let path = b"/tmp/iov_partial\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let path = c"/tmp/iov_partial";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let bad = sys_mmap(0, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     let data = [b'c'; 10];
     let mut back = [0u8; 10];
@@ -1658,7 +1652,7 @@ fn test_iov_partial_fault() {
         sys_munmap(bad as u64, 4096);
     }
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     if w == 10 && r == 10 && pos == 10 && back == data {
         pass(b"IOV_PARTIAL_FAULT");
     } else {
@@ -1678,8 +1672,8 @@ fn test_iov_partial_fault() {
 /// copies). A pipe read is EFAULT instead and consumes nothing (Linux
 /// pipe_read): the data is still there for a good buffer
 fn test_rw_straddle() {
-    let path = b"/tmp/rw_straddle\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let path = c"/tmp/rw_straddle";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let fill = [b'x'; 8192];
     sys_write(fd as u64, fill.as_ptr(), fill.len() as u64);
     let base = sys_mmap(0, 8192, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1710,7 +1704,7 @@ fn test_rw_straddle() {
         sys_munmap(base as u64, 4096);
     }
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     if r == 2048 && w == 2048 && pr == -14 {
         pass(b"RW_STRADDLE");
     } else {
@@ -1728,8 +1722,8 @@ fn test_rw_straddle() {
 /// store's data whole or not at all (EFAULT), so "12" alone is never
 /// stored
 fn test_sysctl_partial_fault() {
-    let path = b"/proc/sys/vm/dirty_expire_centisecs\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR, 0) as i32;
+    let path = c"/proc/sys/vm/dirty_expire_centisecs";
+    let fd = sys_open(path, O_RDWR, 0) as i32;
     let mut before = [0u8; 32];
     let nb = sys_read(fd as u64, before.as_mut_ptr(), 32);
     let bad = sys_mmap(0, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

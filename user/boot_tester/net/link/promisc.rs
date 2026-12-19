@@ -101,7 +101,7 @@ fn test_sysfs_flags() {
     let fd = bound(3, ETH_P_ALL, idx as i32);
     t.eq(b"member", member(fd, PACKET_ADD_MEMBERSHIP, idx), 0);
     let mut b = [0u8; 32];
-    let n = crate::proc::sysctl::read_file(b"/sys/class/net/pr1/flags\0", &mut b);
+    let n = crate::proc::sysctl::read_file(c"/sys/class/net/pr1/flags", &mut b);
     // IFF_UP | IFF_BROADCAST | IFF_NOARP | IFF_PROMISC
     t.ok(b"flags", b.starts_with(b"0x183\n"), n);
     sys_close(fd as u64);

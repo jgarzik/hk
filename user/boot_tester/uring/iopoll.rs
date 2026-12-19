@@ -139,7 +139,7 @@ fn iopoll_ops() -> R {
     check(b"nop enter", n == 1, n)?;
     let c = r.pop().ok_or((&b"no nop cqe"[..], 0))?;
     check(b"nop res", c.res == 0, i64::from(c.res))?;
-    let m = sys_memfd_create(b"p\0".as_ptr(), 0);
+    let m = sys_memfd_create(c"p", 0);
     check(b"memfd", m >= 0, m)?;
     let mut buf = [0u8; 16];
     r.push(sqe(

@@ -534,7 +534,7 @@ fn stackvma_check() -> ! {
     static mut MAPS: [u8; 16384] = [0; 16384];
     // SAFETY: single-threaded; only this function touches MAPS
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(MAPS) };
-    let fd = hk_syscall::sys_open(b"/proc/self/maps\0".as_ptr(), 0, 0);
+    let fd = hk_syscall::sys_open(c"/proc/self/maps", 0, 0);
     if fd < 0 {
         sys_exit(1);
     }
@@ -581,11 +581,7 @@ fn stackvma_check() -> ! {
 /// exe mode: /proc/self/exe is the executed file
 fn exe_check() -> ! {
     let mut buf = [0u8; 64];
-    let n = sys_readlink(
-        b"/proc/self/exe\0".as_ptr(),
-        buf.as_mut_ptr(),
-        buf.len() as u64,
-    );
+    let n = sys_readlink(c"/proc/self/exe", buf.as_mut_ptr(), buf.len() as u64);
     let want = b"/bin/boot_tester2";
     // byte loop: a slice compare becomes a bcmp call (no libc here)
     let ok = n == want.len() as i64

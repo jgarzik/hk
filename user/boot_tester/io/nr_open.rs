@@ -22,13 +22,14 @@
 
 use crate::harness::report_step;
 use crate::proc::sysctl::{read_file, write_file};
+use core::ffi::CStr;
 use core::ptr;
 use hk_syscall::{
     O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE, RLimit, sys_close, sys_dup3, sys_exit, sys_fcntl,
     sys_fork, sys_getrlimit, sys_open, sys_prlimit64, sys_setrlimit, sys_wait4,
 };
 
-const PATH: &[u8] = b"/proc/sys/fs/nr_open\0";
+const PATH: &CStr = c"/proc/sys/fs/nr_open";
 const DEFAULT: u64 = 1048576;
 const EBADF: i64 = -9;
 const EINVAL: i64 = -22;
@@ -138,7 +139,7 @@ fn alloc() -> i64 {
         rlim_max: 0,
     };
     sys_getrlimit(RLIMIT_NOFILE, &mut old);
-    let fd = sys_open(b"/\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/", O_RDONLY, 0);
     if fd < 0 || set_nofile(DEFAULT, DEFAULT) != 0 {
         sys_close(fd as u64);
         return 1;
@@ -176,7 +177,7 @@ fn dup3_rlimit() -> i64 {
         rlim_max: 0,
     };
     sys_getrlimit(RLIMIT_NOFILE, &mut old);
-    let fd = sys_open(b"/\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/", O_RDONLY, 0);
     if fd < 0 || sys_dup3(fd as i32, 100, 0) != 100 {
         sys_close(fd as u64);
         return 1;
@@ -202,7 +203,7 @@ fn dup3_rlimit() -> i64 {
 fn fd_size() -> i64 {
     const KEY: &[u8] = b"FDSize:";
     let mut b = [0u8; 4096];
-    let n = read_file(b"/proc/self/status\0", &mut b).max(0) as usize;
+    let n = read_file(c"/proc/self/status", &mut b).max(0) as usize;
     let Some(at) = b[..n].windows(KEY.len()).position(|w| w == KEY) else {
         return -1;
     };
@@ -242,7 +243,7 @@ fn grow() -> i64 {
         rlim_max: 0,
     };
     sys_getrlimit(RLIMIT_NOFILE, &mut old);
-    let fd = sys_open(b"/\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/", O_RDONLY, 0);
     if fd < 0 || set_nofile(HIGH as u64 + 1, HIGH as u64 + 1) != 0 {
         sys_close(fd as u64);
         return 1;

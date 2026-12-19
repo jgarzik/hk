@@ -1,6 +1,7 @@
 //! The host as a router: ip0 is one network (10.66.0.0/24), ip2 the
 //! other (10.67.0.0/24), each with its wire
 
+use core::ffi::CStr;
 use hk_syscall::sys_setsockopt;
 
 use super::*;
@@ -10,9 +11,10 @@ use crate::net::packet_vnet::{PACKET_VNET_HDR, vh};
 use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::{self, bind, close};
 use crate::net::snmp::{Mib, SNMP};
+use crate::path::Path;
 use crate::proc::sysctl::write_file;
 
-const NETSTAT: &[u8] = b"/proc/net/netstat\0";
+const NETSTAT: &CStr = c"/proc/net/netstat";
 /// The router's address on the second network, and a host there
 const ME2: [u8; 4] = [10, 67, 0, 1];
 const FAR: [u8; 4] = [10, 67, 0, 2];
@@ -43,13 +45,12 @@ pub fn run_tests() {
 
 /// Write `val` to net.ipv4.conf.`dev`.`name`
 pub fn conf(dev: &[u8], name: &[u8], val: &[u8]) -> bool {
-    let mut p = [0u8; 96];
-    let mut n = 0;
-    for part in [b"/proc/sys/net/ipv4/conf/", dev, b"/", name] {
-        p[n..n + part.len()].copy_from_slice(part);
-        n += part.len();
-    }
-    write_file(&p[..=n], val) > 0
+    let path: Path = Path::new()
+        .add(b"/proc/sys/net/ipv4/conf/")
+        .add(dev)
+        .add(b"/")
+        .add(name);
+    write_file(&path, val) > 0
 }
 
 /// The router
@@ -308,7 +309,7 @@ fn unreach(name: &'static [u8]) -> bool {
         return false;
     };
     // Only ip_error's own limit
-    write_file(b"/proc/sys/net/ipv4/icmp_ratemask\0", b"0\n");
+    write_file(c"/proc/sys/net/ipv4/icmp_ratemask", b"0\n");
     let mut p = [0u8; 100];
     let no = snmp(b"Ip", b"InNoRoutes");
     let no_x = Mib::read(NETSTAT).map_or(-1, |m| m.val(b"IpExt", b"InNoRoutes"));
@@ -742,9 +743,9 @@ fn bc_forwarding(name: &'static [u8]) -> bool {
 /// ip_forward_update_priority: the packet's priority comes from its TOS
 fn priority(name: &'static [u8]) -> bool {
     let mut t = T::new(name);
-    let file = b"/proc/sys/net/ipv4/ip_forward_update_priority\0";
+    let file = c"/proc/sys/net/ipv4/ip_forward_update_priority";
     t.ok(b"default", crate::proc::sysctl::reads(file, b"1\n"), 0);
-    let pmtu = b"/proc/sys/net/ipv4/ip_forward_use_pmtu\0";
+    let pmtu = c"/proc/sys/net/ipv4/ip_forward_use_pmtu";
     t.ok(b"use_pmtu", crate::proc::sysctl::reads(pmtu, b"0\n"), 0);
     t.eq(b"range", write_file(file, b"2\n"), sk::EINVAL);
     t.eq(b"off", write_file(file, b"0\n"), 2);

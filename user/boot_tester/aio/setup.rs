@@ -79,27 +79,27 @@ fn calls(c: &Ctx) -> R {
 
 fn setup() -> R {
     errnos()?;
-    let base = sysctl(b"aio-nr\0");
+    let base = sysctl(b"aio-nr");
     let c = Ctx::new(128)?;
     header(&c, 128)?;
     calls(&c)?;
-    let nr = sysctl(b"aio-nr\0");
+    let nr = sysctl(b"aio-nr");
     check(b"aio-nr counts", nr == base + 128, nr)?;
     // aio-max-nr: one more context of 128 no longer fits
-    let max = sysctl(b"aio-max-nr\0");
+    let max = sysctl(b"aio-max-nr");
     check(b"aio-max-nr", max == 0x10000, max)?;
-    let w = set_sysctl(b"aio-max-nr\0", nr + 64);
+    let w = set_sysctl(b"aio-max-nr", nr + 64);
     check(b"set aio-max-nr", w > 0, w)?;
     let mut id = 0u64;
     let r = sys_io_setup(128, &mut id);
-    set_sysctl(b"aio-max-nr\0", max);
+    set_sysctl(b"aio-max-nr", max);
     check(b"past aio-max-nr", r == EAGAIN, r)?;
     let r = sys_io_destroy(c.0);
     check(b"destroy", r == 0, r)?;
     let again = sys_io_destroy(c.0);
     c.forget();
     check(b"destroy twice", again == EINVAL, again)?;
-    let nr = sysctl(b"aio-nr\0");
+    let nr = sysctl(b"aio-nr");
     check(b"aio-nr back", nr == base, nr)
 }
 

@@ -3,6 +3,7 @@
 //! fork, newfstatat and interval timers.
 
 use crate::harness::verdict;
+use core::ffi::CStr;
 use hk_syscall::{
     ITIMER_REAL, ITimerVal, Stat, Timespec, Timeval, sys_execve, sys_exit, sys_fork, sys_fstatat,
     sys_getitimer, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setitimer, sys_wait4,
@@ -15,10 +16,10 @@ const SIG_BLOCK: i32 = 0;
 const SIG_UNBLOCK: i32 = 1;
 
 pub fn run_tests() {
-    test_exec_mode(b"EXEC_AUXV", b"auxv\0");
-    test_exec_mode(b"EXEC_STACK_LAZY", b"stack\0");
+    test_exec_mode(b"EXEC_AUXV", c"auxv");
+    test_exec_mode(b"EXEC_STACK_LAZY", c"stack");
     test_exec_stack_rlimit();
-    test_exec_mode(b"PROC_SELF_EXE", b"exe\0");
+    test_exec_mode(b"PROC_SELF_EXE", c"exe");
     test_fork_tls();
     test_tls_switch();
     test_newfstatat();
@@ -29,7 +30,7 @@ pub fn run_tests() {
 }
 
 /// Exit status of a child running `f`
-fn in_child(f: fn() -> !) -> i32 {
+fn in_child(f: impl FnOnce() -> !) -> i32 {
     let pid = sys_fork();
     if pid == 0 {
         f();
@@ -40,21 +41,11 @@ fn in_child(f: fn() -> !) -> i32 {
 }
 
 /// `/bin/boot_tester2 <mode>` exits 0 when its checks pass
-fn test_exec_mode(name: &[u8], mode: &'static [u8]) {
-    static mut MODE: &[u8] = b"";
-    unsafe { MODE = mode };
+fn test_exec_mode(name: &[u8], mode: &'static CStr) {
     let st = in_child(|| {
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            unsafe { MODE }.as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 2] = [b"HK=1\0".as_ptr(), core::ptr::null()];
-        sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let argv = [c"boot_tester2", mode];
+        let envp = [c"HK=1"];
+        sys_execve(c"/bin/boot_tester2", &argv, &envp);
         sys_exit(99);
     });
     verdict(name, st == 0, (st >> 8) as i64);
@@ -69,17 +60,8 @@ fn test_exec_stack_rlimit() {
             rlim_max: u64::MAX,
         };
         hk_syscall::sys_setrlimit(hk_syscall::RLIMIT_STACK, &r);
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            b"stackvma\0".as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let argv = [c"boot_tester2", c"stackvma"];
+        sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     });
     verdict(b"EXEC_STACK_RLIMIT", st == 0, (st >> 8) as i64);
@@ -185,10 +167,10 @@ fn test_tls_switch() {
 /// newfstatat (fstatat on arm64) on a directory and a missing path
 fn test_newfstatat() {
     let mut st = Stat::default();
-    let r = sys_fstatat(AT_FDCWD, b"/\0".as_ptr(), &mut st, 0);
+    let r = sys_fstatat(AT_FDCWD, c"/", &mut st, 0);
     let dir = r == 0 && st.st_mode & 0o170000 == 0o040000;
-    let r2 = sys_fstatat(AT_FDCWD, b"/\0".as_ptr(), &mut st, AT_SYMLINK_NOFOLLOW);
-    let r3 = sys_fstatat(AT_FDCWD, b"/no/such/file\0".as_ptr(), &mut st, 0);
+    let r2 = sys_fstatat(AT_FDCWD, c"/", &mut st, AT_SYMLINK_NOFOLLOW);
+    let r3 = sys_fstatat(AT_FDCWD, c"/no/such/file", &mut st, 0);
     verdict(b"NEWFSTATAT", dir && r2 == 0 && r3 == -2, r3);
 }
 

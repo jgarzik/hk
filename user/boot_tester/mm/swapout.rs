@@ -12,6 +12,7 @@ use crate::helpers::{
 };
 use crate::proc::vmstat::majflt;
 use crate::process::preempt::ncpus_allowed;
+use core::ffi::CStr;
 use hk_syscall::{
     MADV_COLD, MADV_PAGEOUT, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
     O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, PR_SET_IO_FLUSHER, PROT_READ, PROT_WRITE, sys_close,
@@ -56,7 +57,7 @@ fn writeback_settle() {
         tv_nsec: 10_000_000,
     };
     for _ in 0..1000 {
-        if proc_kb(b"/proc/meminfo\0", b"Writeback:") <= 0 {
+        if proc_kb(c"/proc/meminfo", b"Writeback:") <= 0 {
             return;
         }
         hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
@@ -102,11 +103,11 @@ fn check_from(p: u64, from: u64, to: u64, seed: u64) -> Option<u64> {
 }
 
 fn vmswap() -> i64 {
-    proc_kb(b"/proc/self/status\0", b"VmSwap:")
+    proc_kb(c"/proc/self/status", b"VmSwap:")
 }
 
 fn swapfree() -> i64 {
-    proc_kb(b"/proc/meminfo\0", b"SwapFree:")
+    proc_kb(c"/proc/meminfo", b"SwapFree:")
 }
 
 pub fn run_tests() {
@@ -114,11 +115,10 @@ pub fn run_tests() {
         println(b"SWAPOUT_FIND:FAIL no 64 MiB swap partition");
         return;
     };
-    let mut buf = [0u8; 48];
-    let path = p2.path(&mut buf);
-    let on = swap_on(path);
+    let path = p2.path();
+    let on = swap_on(&path);
     // mkswap of 64 MiB: 16383 usable pages
-    let total = proc_kb(b"/proc/meminfo\0", b"SwapTotal:");
+    let total = proc_kb(c"/proc/meminfo", b"SwapTotal:");
     verdict(
         b"SWAPOUT_SWAPON",
         on == 0 && total == 65532,
@@ -132,11 +132,11 @@ pub fn run_tests() {
     pageout_cycle(base);
     shmem_swapout(base);
     tmpfs_noswap(base);
-    shmem_swapoff(path);
+    shmem_swapoff(&path);
     direct_reclaim();
-    swapoff_swapped(path);
-    swapoff_race(path);
-    noio_reclaim(path);
+    swapoff_swapped(&path);
+    swapoff_race(&path);
+    noio_reclaim(&path);
 }
 
 /// Shared anonymous (`MAP_SHARED | MAP_ANONYMOUS`) swap-out via `MADV_PAGEOUT`,
@@ -174,43 +174,43 @@ fn shmem_swapout(base: i64) {
 
 /// tmpfs mounted with `noswap` keeps its pages in RAM even under `MADV_PAGEOUT`.
 fn tmpfs_noswap(_base: i64) {
-    let dir = b"/tmp/hk_noswap_test\0";
-    let file = b"/tmp/hk_noswap_test/f\0";
-    let _ = sys_umount2(dir.as_ptr(), 0);
-    let _ = sys_rmdir(dir.as_ptr());
-    if sys_mkdir(dir.as_ptr(), 0o755) != 0 {
+    let dir = c"/tmp/hk_noswap_test";
+    let file = c"/tmp/hk_noswap_test/f";
+    let _ = sys_umount2(dir, 0);
+    let _ = sys_rmdir(dir);
+    if sys_mkdir(dir, 0o755) != 0 {
         verdict(b"SWAPOUT_TMPFS_NOSWAP", false, -1);
         return;
     }
     let m = sys_mount(
-        b"tmpfs\0".as_ptr(),
-        dir.as_ptr(),
-        b"tmpfs\0".as_ptr(),
+        Some(c"tmpfs"),
+        dir,
+        Some(c"tmpfs"),
         0,
         b"size=16M,noswap\0".as_ptr() as u64,
     );
     if m != 0 {
-        let _ = sys_rmdir(dir.as_ptr());
+        let _ = sys_rmdir(dir);
         verdict(b"SWAPOUT_TMPFS_NOSWAP", false, m);
         return;
     }
     let len = 4 * MIB;
-    let fd = sys_open(file.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(file, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 || sys_ftruncate(fd as i32, len as i64) != 0 {
         if fd >= 0 {
             sys_close(fd as u64);
         }
-        let _ = sys_umount2(dir.as_ptr(), 0);
-        let _ = sys_rmdir(dir.as_ptr());
+        let _ = sys_umount2(dir, 0);
+        let _ = sys_rmdir(dir);
         verdict(b"SWAPOUT_TMPFS_NOSWAP", false, -2);
         return;
     }
     let p = sys_mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
     sys_close(fd as u64);
     if p < 0 {
-        let _ = sys_unlink(file.as_ptr());
-        let _ = sys_umount2(dir.as_ptr(), 0);
-        let _ = sys_rmdir(dir.as_ptr());
+        let _ = sys_unlink(file);
+        let _ = sys_umount2(dir, 0);
+        let _ = sys_rmdir(dir);
         verdict(b"SWAPOUT_TMPFS_NOSWAP", false, p);
         return;
     }
@@ -224,14 +224,14 @@ fn tmpfs_noswap(_base: i64) {
     let stayed = dropped_kb <= TOL + slot_slack(1);
     let intact = check(p, len, 0x905A).is_none();
     sys_munmap(p, len);
-    let _ = sys_unlink(file.as_ptr());
-    let _ = sys_umount2(dir.as_ptr(), 0);
-    let _ = sys_rmdir(dir.as_ptr());
+    let _ = sys_unlink(file);
+    let _ = sys_umount2(dir, 0);
+    let _ = sys_rmdir(dir);
     verdict(b"SWAPOUT_TMPFS_NOSWAP", stayed && intact, dropped_kb);
 }
 
 /// `swapoff` returns swapped tmpfs/shmem pages cleanly (Linux `shmem_unuse`).
-fn shmem_swapoff(path: &[u8]) {
+fn shmem_swapoff(path: &CStr) {
     let len = 4 * MIB;
     let p = sys_mmap(
         0,
@@ -267,7 +267,7 @@ fn shmem_swapoff(path: &[u8]) {
 /// without a spurious "(deleted)" tag (regression test for d_path's `reached`
 /// bool being misread as `deleted`).
 fn proc_swaps_check() {
-    let fd = sys_open(b"/proc/swaps\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/swaps", O_RDONLY, 0);
     let mut b = [0u8; 512];
     let n = if fd >= 0 {
         let r = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
@@ -282,11 +282,11 @@ fn proc_swaps_check() {
     verdict(b"SWAPOUT_PROC_SWAPS", has_part && !has_del, n as i64);
 }
 
-/// Read all of `path` (NUL-terminated) through the page cache: the
+/// Read all of `path` through the page cache: the
 /// descriptor, still open (the last close drops a block device's cache,
 /// Linux kill_bdev), or -1
-fn read_through(path: &[u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+fn read_through(path: &CStr) -> i64 {
+    let fd = sys_open(path, O_RDONLY, 0);
     let buf = map(MIB);
     if fd < 0 || buf == 0 {
         return -1;
@@ -311,14 +311,14 @@ fn read_through(path: &[u8]) -> i64 {
 /// page cache reclaimed for it (Linux: NOIO only bars reclaim I/O): the
 /// 64 MiB partition read into the cache (swap off), then more anonymous
 /// memory than is free touched
-fn noio_reclaim(path: &[u8]) {
+fn noio_reclaim(path: &CStr) {
     let fd = read_through(path);
     let pid = sys_fork();
     if pid == 0 {
         if sys_prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) != 0 {
             sys_exit(2);
         }
-        let free = proc_kb(b"/proc/meminfo\0", b"MemFree:");
+        let free = proc_kb(c"/proc/meminfo", b"MemFree:");
         let len = ((free as u64 * 1024) + 16 * MIB) & !(MIB - 1);
         let p = map(len);
         if free <= 0 || p == 0 {
@@ -420,13 +420,13 @@ fn moved(p: u64) -> u64 {
 /// More anonymous memory than is free: faults reclaim (swap out) the
 /// oldest pages instead of failing, and every page reads back intact
 fn direct_reclaim() {
-    let free = proc_kb(b"/proc/meminfo\0", b"MemFree:");
-    let cached = proc_kb(b"/proc/meminfo\0", b"Cached:").max(0);
+    let free = proc_kb(c"/proc/meminfo", b"MemFree:");
+    let cached = proc_kb(c"/proc/meminfo", b"Cached:").max(0);
     // Size past MemFree + reclaimable caches so both file/shmem reclaim and
     // anon direct swap-out are exercised, but within the 64 MiB swap of what
     // user memory can have: on a large machine the reserves alone (free pages
     // MemAvailable leaves out) are most of that.
-    let avail = proc_kb(b"/proc/meminfo\0", b"MemAvailable:");
+    let avail = proc_kb(c"/proc/meminfo", b"MemAvailable:");
     let kb = if host_mode() {
         free + 4 * 1024
     } else {
@@ -506,7 +506,7 @@ fn protnone_after_swapoff(q: u64) {
 }
 
 /// swapoff with pages out reads them all back
-fn swapoff_swapped(path: &[u8]) {
+fn swapoff_swapped(path: &CStr) {
     let len = 4 * MIB;
     let p = map(len);
     if p == 0 {
@@ -532,7 +532,7 @@ fn swapoff_swapped(path: &[u8]) {
     if q != 0 {
         protnone_after_swapoff(q);
     }
-    let total = proc_kb(b"/proc/meminfo\0", b"SwapTotal:");
+    let total = proc_kb(c"/proc/meminfo", b"SwapTotal:");
     let bad = check(p, len, 3);
     let ok = out >= (len / 1024) as i64 - TOL
         && off == 0
@@ -556,7 +556,10 @@ static RACE_RC: AtomicI64 = AtomicI64::new(i64::MIN);
 
 /// Thread: swapoff the area at the path in RACE_PATH
 extern "C" fn swapoff_thread(_: u64) -> ! {
-    let path = RACE_PATH.load(Ordering::Acquire) as *const u8;
+    let path = RACE_PATH.load(Ordering::Acquire) as *const core::ffi::c_char;
+    // SAFETY: `swapoff_race` stored its `&CStr` there, and joins this
+    // thread before it returns
+    let path = unsafe { CStr::from_ptr(path) };
     RACE_RC.store(hk_syscall::sys_swapoff(path), Ordering::Release);
     sys_exit(0)
 }
@@ -566,7 +569,7 @@ extern "C" fn swapoff_thread(_: u64) -> ! {
 /// page) as swapoff drains the device. Every swapoff succeeds and the
 /// data stays; the device is torn down only after its last user (hk:
 /// SwapInfo's release asserts a sleepable context)
-fn swapoff_race(path: &[u8]) {
+fn swapoff_race(path: &CStr) {
     use crate::mm::fork_mm::{join, spawn_thread};
     let len = RACE_PAGES * 4096;
     RACE_PATH.store(path.as_ptr() as u64, Ordering::Release);
@@ -599,7 +602,7 @@ fn swapoff_race(path: &[u8]) {
         fill(p, len, 100 + round);
         let joined = join(ctid);
         let rc = RACE_RC.load(Ordering::Acquire);
-        let total = proc_kb(b"/proc/meminfo\0", b"SwapTotal:");
+        let total = proc_kb(c"/proc/meminfo", b"SwapTotal:");
         let data = check(p, len, 100 + round).is_none();
         sys_munmap(p, len);
         if !(read && joined && rc == 0 && total == 0 && data) {

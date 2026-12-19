@@ -5,6 +5,7 @@
 //! SCM_CREDENTIALS checks,
 //! EPIPE/SIGPIPE, poll states, /proc/net/unix.
 
+use crate::path::Path;
 use hk_syscall::{
     AF_UNIX, EPOLL_CTL_ADD, EPOLLET, EPOLLOUT, EpollEvent, FIONREAD, IoVec, MsgHdr, O_RDONLY,
     SHUT_RD, SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
@@ -145,20 +146,18 @@ pub fn pair(t: i32) -> (i32, i32) {
     (sv[0], sv[1])
 }
 
-/// NUL-terminated copy of a path
-fn cpath(p: &[u8]) -> [u8; 128] {
-    let mut b = [0u8; 128];
-    b[..p.len()].copy_from_slice(p);
-    b
+/// `p` as a path
+fn cpath(p: &[u8]) -> Path {
+    Path::new().add(p)
 }
 
 fn unlink(p: &[u8]) {
-    sys_unlink(cpath(p).as_ptr());
+    sys_unlink(&cpath(p));
 }
 
 fn mode_of(p: &[u8]) -> (i64, u32) {
     let mut st = Stat::default();
-    let r = sys_stat(cpath(p).as_ptr(), &mut st);
+    let r = sys_stat(&cpath(p), &mut st);
     (r, st.st_mode)
 }
 
@@ -348,11 +347,7 @@ fn test_fs_bind() {
     t.eq(b"stat", r, 0);
     t.eq(b"S_IFSOCK", (mode & S_IFMT) as i64, S_IFSOCK as i64);
     t.eq(b"mode 0755", (mode & 0o777) as i64, 0o755);
-    t.eq(
-        b"open ENXIO",
-        sys_open(cpath(p).as_ptr(), O_RDONLY, 0),
-        ENXIO,
-    );
+    t.eq(b"open ENXIO", sys_open(&cpath(p), O_RDONLY, 0), ENXIO);
     let s2 = ux(SOCK_STREAM);
     t.eq(b"EADDRINUSE", ubind(s2, &a), EADDRINUSE);
     t.eq(b"rebind EINVAL", ubind(s, &sun_path(p2)), EINVAL);
@@ -410,11 +405,11 @@ fn test_fs_bind() {
 /// unlinking the name does not free it
 fn test_fs_bind_busy() {
     let mut t = T::new(b"UNIX_FS_BIND_BUSY");
-    let mp = b"/tmp/ux_mnt\0";
-    sys_mkdir(mp.as_ptr(), 0o755);
-    let r = sys_mount(b"none\0".as_ptr(), mp.as_ptr(), b"tmpfs\0".as_ptr(), 0, 0);
+    let mp = c"/tmp/ux_mnt";
+    sys_mkdir(mp, 0o755);
+    let r = sys_mount(Some(c"none"), mp, Some(c"tmpfs"), 0, 0);
     if !t.eq(b"mount", r, 0) {
-        sys_rmdir(mp.as_ptr());
+        sys_rmdir(mp);
         t.done();
         return;
     }
@@ -422,22 +417,22 @@ fn test_fs_bind_busy() {
     let a = sun_path(p);
     let s = listener(SOCK_STREAM, &a, 1);
     t.ok(b"bind", s >= 0, s as i64);
-    t.eq(b"umount bound EBUSY", sys_umount2(mp.as_ptr(), 0), EBUSY);
+    t.eq(b"umount bound EBUSY", sys_umount2(mp, 0), EBUSY);
     let c = ux(SOCK_STREAM);
     t.eq(b"connect", uconnect(c, &a), 0);
     let acc = sys_accept(s, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
     t.ok(b"accept", acc >= 0, acc as i64);
     unlink(p);
     close(s);
-    t.eq(b"umount accepted EBUSY", sys_umount2(mp.as_ptr(), 0), EBUSY);
+    t.eq(b"umount accepted EBUSY", sys_umount2(mp, 0), EBUSY);
     close(acc);
     close(c);
     // A failure above must not leave the mount for later tests: one
     // still busy is detached lazily
-    if !t.eq(b"umount", sys_umount2(mp.as_ptr(), 0), 0) {
-        sys_umount2(mp.as_ptr(), MNT_DETACH);
+    if !t.eq(b"umount", sys_umount2(mp, 0), 0) {
+        sys_umount2(mp, MNT_DETACH);
     }
-    sys_rmdir(mp.as_ptr());
+    sys_rmdir(mp);
     t.done();
 }
 
@@ -452,9 +447,9 @@ fn test_fs_connect_errors() {
     for p in [reg, nod, dg, idle] {
         unlink(p);
     }
-    let f = sys_open(cpath(reg).as_ptr(), 0o101, 0o644);
+    let f = sys_open(&cpath(reg), 0o101, 0o644);
     close(f as i32);
-    sys_mknod(cpath(nod).as_ptr(), S_IFSOCK | 0o666, 0);
+    sys_mknod(&cpath(nod), S_IFSOCK | 0o666, 0);
     t.eq(
         b"mknod S_IFSOCK",
         (mode_of(nod).1 & S_IFMT) as i64,
@@ -518,7 +513,7 @@ fn test_perm() {
         sys_exit(0);
     }
     t.eq(b"non-root refused", wait_status(pid) as i64, 0);
-    sys_chmod(cpath(p).as_ptr(), 0o777);
+    sys_chmod(&cpath(p), 0o777);
     let pid = sys_fork();
     if pid == 0 {
         if sys_setresgid(USER, USER, USER) != 0 || sys_setresuid(USER, USER, USER) != 0 {
@@ -1014,7 +1009,7 @@ fn test_dgram() {
 /// then EAGAIN (and no POLLOUT for a connected sender) until it reads
 fn test_dgram_queue() {
     let mut t = T::new(b"UNIX_DGRAM_QUEUE");
-    let f = sys_open(b"/proc/sys/net/unix/max_dgram_qlen\0".as_ptr(), O_RDONLY, 0) as i32;
+    let f = sys_open(c"/proc/sys/net/unix/max_dgram_qlen", O_RDONLY, 0) as i32;
     let mut v = [0u8; 8];
     let n = sys_read(f as u64, v.as_mut_ptr(), 8);
     close(f);
@@ -1702,7 +1697,7 @@ fn test_proc() {
     let l = listener(SOCK_STREAM, &sun_path(p), 5);
     let d = ux(SOCK_DGRAM);
     ubind(d, &sun_abs(b"hk-ux-proc"));
-    let f = sys_open(b"/proc/net/unix\0".as_ptr(), O_RDONLY, 0) as i32;
+    let f = sys_open(c"/proc/net/unix", O_RDONLY, 0) as i32;
     t.ok(b"open", f >= 0, f as i64);
     let mut buf = [0u8; 8192];
     let mut n = 0;
@@ -1758,7 +1753,7 @@ fn test_proc_big() {
             t.ok(b"bind", false, i as i64);
         }
     }
-    let f = sys_open(b"/proc/net/unix\0".as_ptr(), O_RDONLY, 0) as i32;
+    let f = sys_open(c"/proc/net/unix", O_RDONLY, 0) as i32;
     let buf = &mut [0u8; 32768];
     let mut n = 0;
     loop {

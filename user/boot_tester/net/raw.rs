@@ -3,6 +3,7 @@
 //! protocol unreachable, and reassembly of crafted fragments
 //! (duplicates tolerated, overlaps dropped).
 
+use core::ffi::CStr;
 use hk_syscall::{
     AF_INET, CLONE_NEWNET, SOCK_RAW, sys_exit, sys_fork, sys_getsockopt, sys_setresuid,
     sys_setsockopt, sys_socket, sys_unshare, sys_wait4,
@@ -45,7 +46,7 @@ fn test_proc() {
     let fd = raw(253);
     t.eq(b"bind", bind(fd, LO, 0), 0);
     let mut buf = [0u8; 4096];
-    let n = crate::proc::sysctl::read_file(b"/proc/net/raw\0", &mut buf);
+    let n = crate::proc::sysctl::read_file(c"/proc/net/raw", &mut buf);
     t.ok(b"read", n > 0, n);
     let text = &buf[..n.max(0) as usize];
     t.ok(
@@ -57,7 +58,7 @@ fn test_proc() {
     );
     t.ok(b"bound", has(text, b": 0100007F:00FD 00000000:0000 07 "), 0);
     t.eq(b"connect", connect(fd, LO, 0), 0);
-    let n = crate::proc::sysctl::read_file(b"/proc/net/raw\0", &mut buf);
+    let n = crate::proc::sysctl::read_file(c"/proc/net/raw", &mut buf);
     let text = &buf[..n.max(0) as usize];
     t.ok(
         b"connected",
@@ -65,7 +66,7 @@ fn test_proc() {
         0,
     );
     close(fd);
-    let n = crate::proc::sysctl::read_file(b"/proc/net/raw\0", &mut buf);
+    let n = crate::proc::sysctl::read_file(c"/proc/net/raw", &mut buf);
     t.ok(b"gone", !has(&buf[..n.max(0) as usize], b":00FD "), 0);
     t.done();
 }
@@ -380,7 +381,7 @@ fn test_frag_overlap() {
 /// sent more than 64 other fragments between two of its own starts
 /// over, so it never completes; with the check off (0) it does
 fn test_frag_dist() {
-    const DIST: &[u8] = b"/proc/sys/net/ipv4/ipfrag_max_dist\0";
+    const DIST: &CStr = c"/proc/sys/net/ipv4/ipfrag_max_dist";
     let mut t = T::new(b"RAW_FRAG_DIST");
     t.ok(b"default", crate::proc::sysctl::reads(DIST, b"64\n"), 0);
     let (u, pu) = udp_lo();
@@ -440,7 +441,7 @@ fn frag_expire() {
     let mut t = T::new(b"RAW_FRAG_EXPIRE");
     t.eq(
         b"ipfrag_time",
-        crate::proc::sysctl::write_file(b"/proc/sys/net/ipv4/ipfrag_time\0", b"1"),
+        crate::proc::sysctl::write_file(c"/proc/sys/net/ipv4/ipfrag_time", b"1"),
         1,
     );
     let ok = Nl::open().map(|mut nl| addr(&mut nl, true, 1, [10, 9, 9, 1], 24, NLM_F_CREATE));

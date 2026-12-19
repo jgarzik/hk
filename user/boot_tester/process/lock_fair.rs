@@ -118,8 +118,8 @@ fn relocker(p: &Progress, i: usize, fd: u64, buf: u64) -> ! {
 
 fn test_mutex_handoff() {
     let mut t = T::new(b"MUTEX_HANDOFF");
-    let path = b"/tmp/mutex_handoff\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o600);
+    let path = c"/tmp/mutex_handoff";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o600);
     let buf = sys_mmap(
         0,
         CHUNK,
@@ -172,7 +172,7 @@ fn test_mutex_handoff() {
         }
     }
     sys_close(fd);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     sys_munmap(buf, CHUNK);
     sys_munmap(shared as u64, 4096);
     t.ok(b"forks", forked, 0);

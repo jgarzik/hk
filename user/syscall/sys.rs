@@ -2,6 +2,7 @@
 
 use crate::arch::*;
 use crate::types::*;
+use core::ffi::CStr;
 
 /// syslog action codes
 pub const SYSLOG_ACTION_CLOSE: i32 = 0;
@@ -39,17 +40,17 @@ pub fn sys_getrandom(buf: *mut u8, buflen: usize, flags: u32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_init_module(module_image: *const u8, len: usize, param_values: *const u8) -> i64 {
+pub fn sys_init_module(module_image: *const u8, len: usize, param_values: &CStr) -> i64 {
     unsafe { syscall!(SYS_INIT_MODULE, module_image, len, param_values) }
 }
 
 #[inline(always)]
-pub fn sys_finit_module(fd: i32, param_values: *const u8, flags: u32) -> i64 {
+pub fn sys_finit_module(fd: i32, param_values: &CStr, flags: u32) -> i64 {
     unsafe { syscall!(SYS_FINIT_MODULE, fd, param_values, flags) }
 }
 
 #[inline(always)]
-pub fn sys_delete_module(name: *const u8, flags: u32) -> i64 {
+pub fn sys_delete_module(name: &CStr, flags: u32) -> i64 {
     unsafe { syscall!(SYS_DELETE_MODULE, name, flags) }
 }
 
@@ -90,7 +91,7 @@ pub fn sys_sysinfo(info: *mut u8) -> i64 {
 
 /// acct(filename) - enable/disable process accounting
 #[inline(always)]
-pub fn sys_acct(filename: *const u8) -> i64 {
+pub fn sys_acct(filename: Option<&CStr>) -> i64 {
     unsafe { syscall!(SYS_ACCT, filename) }
 }
 
@@ -133,8 +134,8 @@ pub fn sys_vhangup() -> i64 {
 /// Returns the key serial number on success, or a negative error code.
 #[inline(always)]
 pub fn sys_add_key(
-    key_type: *const u8,
-    description: *const u8,
+    key_type: &CStr,
+    description: &CStr,
     payload: *const u8,
     plen: usize,
     keyring: i32,
@@ -151,9 +152,9 @@ pub fn sys_add_key(
 /// Returns the key serial number on success, or a negative error code.
 #[inline(always)]
 pub fn sys_request_key(
-    key_type: *const u8,
-    description: *const u8,
-    callout_info: *const u8,
+    key_type: &CStr,
+    description: &CStr,
+    callout_info: Option<&CStr>,
     dest_keyring: i32,
 ) -> i64 {
     unsafe {

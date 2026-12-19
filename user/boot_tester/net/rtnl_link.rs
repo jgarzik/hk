@@ -13,6 +13,7 @@
 //!   a missing device is EINVAL, IFLA_MASTER 0 and IFLA_GROUP 0 are
 //!   no-ops, IFLA_PERM_ADDRESS is rejected (EINVAL)
 
+use crate::path::Path;
 use hk_syscall::{
     CLONE_NEWNET, O_RDONLY, sys_close, sys_exit, sys_fork, sys_open, sys_pipe2, sys_read,
     sys_unshare, sys_wait4, sys_write,
@@ -51,33 +52,9 @@ fn lo_req(nl: &mut Nl, ty: u16, attrs: &dyn Fn(&mut Req)) -> i64 {
     i64::from(nl.ack(&mut r))
 }
 
-/// "/proc/<pid>/ns/net", NUL-terminated, into `buf`
-fn ns_path(buf: &mut [u8; 32], pid: i64) -> &[u8] {
-    let mut digits = [0u8; 20];
-    let mut n = 0;
-    let mut v = pid as u64;
-    loop {
-        digits[n] = b'0' + (v % 10) as u8;
-        n += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    let mut len = 0;
-    for &b in b"/proc/" {
-        buf[len] = b;
-        len += 1;
-    }
-    for i in (0..n).rev() {
-        buf[len] = digits[i];
-        len += 1;
-    }
-    for &b in b"/ns/net\0" {
-        buf[len] = b;
-        len += 1;
-    }
-    &buf[..len]
+/// /proc/<pid>/ns/net
+fn ns_path(pid: i64) -> Path {
+    Path::new().add(b"/proc/").add(pid).add(b"/ns/net")
 }
 
 fn test_netns() {
@@ -114,8 +91,7 @@ fn test_netns() {
             EINVAL,
         );
     }
-    let mut buf = [0u8; 32];
-    let nsfd = sys_open(ns_path(&mut buf, pid).as_ptr(), O_RDONLY, 0) as i32;
+    let nsfd = sys_open(&ns_path(pid), O_RDONLY, 0) as i32;
     t.ok(b"open ns file", nsfd >= 0, nsfd as i64);
     t.eq(
         b"lo to fd's netns",

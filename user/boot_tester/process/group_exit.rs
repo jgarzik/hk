@@ -13,6 +13,7 @@
 use crate::harness::verdict;
 use crate::helpers::{linux_at_least, sleep_ms};
 use crate::mm::fork_mm::spawn_thread;
+use core::ffi::CStr;
 use hk_syscall::{
     P_PID, SigInfo, WEXITED, Zeroable, sys_close, sys_execve, sys_exit, sys_exit_group, sys_fork,
     sys_kill, sys_pipe2, sys_read, sys_tgkill, sys_wait4, sys_waitid, sys_write,
@@ -22,7 +23,7 @@ const SIGKILL: u32 = 9;
 const SIGTERM: u32 = 15;
 const WNOHANG: i32 = 1;
 const O_NONBLOCK: u32 = 0o4000;
-const BB: &[u8] = b"/bin/busybox\0";
+const BB: &CStr = c"/bin/busybox";
 
 pub fn run_tests() {
     test_exit_group();
@@ -341,16 +342,9 @@ fn notice_steps() -> u64 {
 }
 
 /// exec `busybox sh -c "exit <code>"`
-fn exec_exit(code: &[u8]) -> ! {
-    let argv: [*const u8; 5] = [
-        BB.as_ptr(),
-        b"sh\0".as_ptr(),
-        b"-c\0".as_ptr(),
-        code.as_ptr(),
-        core::ptr::null(),
-    ];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    sys_execve(BB.as_ptr(), argv.as_ptr(), envp.as_ptr());
+fn exec_exit(code: &CStr) -> ! {
+    let argv = [BB, c"sh", c"-c", code];
+    sys_execve(BB, &argv, &[]);
     sys_exit_group(127)
 }
 
@@ -360,7 +354,7 @@ fn test_exec_leader() {
     let pid = sys_fork();
     if pid == 0 {
         spawn_blocked(&p);
-        exec_exit(b"exit 3\0");
+        exec_exit(c"exit 3");
     }
     parent_side(&p);
     let (st, gone) = reap(pid, &p);
@@ -372,7 +366,7 @@ fn test_exec_leader() {
 }
 
 extern "C" fn exec_thread(_: u64) -> ! {
-    exec_exit(b"exit 5\0")
+    exec_exit(c"exit 5")
 }
 
 /// execve from a non-leader thread ends the main thread (blocked in
@@ -397,7 +391,7 @@ fn test_exec_thread() {
 extern "C" fn exec_on_go(go: u64) -> ! {
     let mut c = [0u8; 1];
     sys_read(go, c.as_mut_ptr(), 1);
-    exec_exit(b"sleep 1; exit 7\0")
+    exec_exit(c"sleep 1; exit 7")
 }
 
 /// Wait up to 5 s for traced thread `tid` to be a zombie, leaving it
@@ -447,7 +441,7 @@ fn test_exec_traced_sibling() {
     let tids = parent_side(&p);
     let seized = hk_syscall::sys_ptrace(PTRACE_SEIZE, tids[0], 0, 0);
     sys_write(p.block[1] as u64, b"x".as_ptr(), 1);
-    let stat = crate::exec::exec_identity::proc_path(pid, b"stat\0");
+    let stat = crate::exec::exec_identity::proc_path(pid, b"stat");
     let mut buf = [0u8; 64];
     let execd = |buf: &mut [u8; 64]| {
         let n = crate::helpers::read_file(&stat, buf);

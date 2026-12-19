@@ -3,6 +3,7 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
+use core::ffi::CStr;
 use hk_syscall::{
     O_CREAT, O_TRUNC, O_WRONLY, sys_close, sys_execve, sys_exit, sys_fork, sys_open, sys_unlink,
     sys_wait4, sys_write,
@@ -13,10 +14,10 @@ const EM: u16 = 62;
 #[cfg(target_arch = "aarch64")]
 const EM: u16 = 183;
 
-const PATH: &[u8] = b"/elf_bad\0";
-const BAD_INTERP: &[u8] = b"/elf_bad_interp\0";
-const HUGE_INTERP: &[u8] = b"/elf_huge_interp\0";
-const FIXED_INTERP: &[u8] = b"/elf_fixed_interp\0";
+const PATH: &CStr = c"/elf_bad";
+const BAD_INTERP: &CStr = c"/elf_bad_interp";
+const HUGE_INTERP: &CStr = c"/elf_huge_interp";
+const FIXED_INTERP: &CStr = c"/elf_fixed_interp";
 const LEN: usize = 0x2000;
 
 /// How Linux treats the file
@@ -36,7 +37,7 @@ enum Want {
 
 pub fn run_tests() {
     // An executable file that is not ELF, for ELF_EXEC_BAD_INTERP
-    let fd = sys_open(BAD_INTERP.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    let fd = sys_open(BAD_INTERP, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
     sys_write(fd as u64, [b'x'; 128].as_ptr(), 128);
     sys_close(fd as u64);
     // Interpreters that cannot be placed
@@ -119,15 +120,15 @@ fn large_files() {
     set64(&mut f, 32, BIG as u64 + 0x1000); // phoff past EOF
     check_big(b"ELF_EXEC_LARGE_TRUNCATED", &f[..64], Want::Errno(8));
     exec_still_works();
-    sys_unlink(BAD_INTERP.as_ptr());
-    sys_unlink(HUGE_INTERP.as_ptr());
-    sys_unlink(FIXED_INTERP.as_ptr());
+    sys_unlink(BAD_INTERP);
+    sys_unlink(HUGE_INTERP);
+    sys_unlink(FIXED_INTERP);
 }
 
 /// `head` followed by zeros up to BIG bytes, exec'd as in `check`
 fn check_big(name: &[u8], head: &[u8], want: Want) {
     static ZERO: [u8; 65536] = [0; 65536];
-    let fd = sys_open(PATH.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    let fd = sys_open(PATH, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
     let mut ok =
         fd >= 0 && sys_write(fd as u64, head.as_ptr(), head.len() as u64) == head.len() as i64;
     let mut left = BIG - head.len();
@@ -142,7 +143,7 @@ fn check_big(name: &[u8], head: &[u8], want: Want) {
     if !ok {
         print(name);
         println(b":FAIL write");
-        sys_unlink(PATH.as_ptr());
+        sys_unlink(PATH);
         return;
     }
     run(name, want);
@@ -152,10 +153,9 @@ fn check_big(name: &[u8], head: &[u8], want: Want) {
 fn exec_still_works() {
     let pid = sys_fork();
     if pid == 0 {
-        let path = b"/bin/busybox\0";
-        let argv: [*const u8; 3] = [b"busybox\0".as_ptr(), b"true\0".as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        sys_execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let path = c"/bin/busybox";
+        let argv = [c"busybox", c"true"];
+        sys_execve(path, &argv, &[]);
         sys_exit(127);
     }
     let mut st = 0i32;
@@ -208,15 +208,15 @@ fn valid(f: &mut [u8]) {
 
 /// PT_INTERP naming a file that does not exist
 fn missing_interp(f: &mut [u8]) -> usize {
-    with_interp(f, b"/no/such/ld.so\0")
+    with_interp(f, c"/no/such/ld.so")
 }
 
 /// Write an interpreter: the template ELF, changed by `mutate`
-fn write_interp(path: &[u8], mutate: fn(&mut [u8])) {
+fn write_interp(path: &CStr, mutate: fn(&mut [u8])) {
     let mut f = [0u8; LEN];
     valid(&mut f);
     mutate(&mut f);
-    let fd = sys_open(path.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    let fd = sys_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
     sys_write(fd as u64, f.as_ptr(), LEN as u64);
     sys_close(fd as u64);
 }
@@ -227,7 +227,8 @@ fn bad_interp(f: &mut [u8]) -> usize {
 }
 
 /// A second program header: PT_INTERP naming `path`
-fn with_interp(f: &mut [u8], path: &[u8]) -> usize {
+fn with_interp(f: &mut [u8], path: &CStr) -> usize {
+    let path = path.to_bytes_with_nul();
     set16(f, 56, 2);
     f[0x1000..0x1000 + path.len()].copy_from_slice(path);
     phdr(
@@ -241,7 +242,7 @@ fn with_interp(f: &mut [u8], path: &[u8]) -> usize {
 
 /// Write `img` as an executable, exec it in a child and compare
 fn check(name: &[u8], img: &[u8], want: Want) {
-    let fd = sys_open(PATH.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    let fd = sys_open(PATH, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
     if fd < 0 || sys_write(fd as u64, img.as_ptr(), img.len() as u64) != img.len() as i64 {
         print(name);
         println(b":FAIL write");
@@ -255,14 +256,13 @@ fn check(name: &[u8], img: &[u8], want: Want) {
 fn run(name: &[u8], want: Want) {
     let pid = sys_fork();
     if pid == 0 {
-        let argv: [*const u8; 2] = [PATH.as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        let r = sys_execve(PATH.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let argv = [PATH];
+        let r = sys_execve(PATH, &argv, &[]);
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
-    sys_unlink(PATH.as_ptr());
+    sys_unlink(PATH);
     let exited = st & 0x7f == 0;
     let code = ((st >> 8) & 0xff) as i64;
     let ok = match want {

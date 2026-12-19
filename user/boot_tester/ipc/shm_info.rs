@@ -133,7 +133,7 @@ fn info() {
     t.ok(b"SHM_STAT_ANY", found.1, 0);
     // /proc/sysvipc/shm: "%10d %10d  %4o %21lu ..."
     let mut buf = [0u8; 8192];
-    let n = read_file(b"/proc/sysvipc/shm\0", &mut buf).max(0) as usize;
+    let n = read_file(c"/proc/sysvipc/shm", &mut buf).max(0) as usize;
     let head = b"       key      shmid perms                  size  cpid  lpid nattch";
     t.ok(b"sysvipc header", buf[..n].starts_with(head), n as i64);
     let mut want = [0u8; 64];

@@ -4,6 +4,7 @@
 //! SIOCUNIXFILE; what a long stream write sends with each buffer and how
 //! long it waits; the mode of a bound file.
 
+use crate::path::Path;
 use hk_syscall::{
     AF_UNIX, O_PATH, Stat, sys_bind, sys_fstat, sys_ioctl, sys_socket, sys_stat, sys_unlink,
 };
@@ -135,21 +136,8 @@ fn test_peek_off(ty: i32) {
 
 /// The `Pid:` of a pidfd's /proc/self/fdinfo (-1000 if unreadable)
 fn fdinfo_pid(fd: i32) -> i64 {
-    let mut path = *b"/proc/self/fdinfo/\0\0\0\0\0";
-    let mut d = [0u8; 5];
-    let (mut v, mut k) = (fd as u32, 0);
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in 0..k {
-        path[18 + i] = d[k - 1 - i];
-    }
-    let f = sys_open(path.as_ptr(), O_RDONLY, 0) as i32;
+    let path: Path = Path::new().add(b"/proc/self/fdinfo/").add(fd);
+    let f = sys_open(&path, O_RDONLY, 0) as i32;
     if f < 0 {
         return -1000;
     }
@@ -281,11 +269,11 @@ fn sun(p: &[u8]) -> ([u8; 110], u32) {
 /// a filesystem name bound; ENOENT unbound or abstract
 fn test_unixfile() {
     let mut t = T::new(b"UNIX_SIOCUNIXFILE");
-    let path = b"/tmp/ux_unixfile\0";
-    sys_unlink(path.as_ptr());
+    let path = c"/tmp/ux_unixfile";
+    sys_unlink(path);
     let s = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
     t.eq(b"unbound", sys_ioctl(s, SIOCUNIXFILE, 0), -2);
-    let (a, len) = sun(&path[..path.len() - 1]);
+    let (a, len) = sun(path.to_bytes());
     t.eq(b"bind", sys_bind(s, a.as_ptr(), len), 0);
     let fd = sys_ioctl(s, SIOCUNIXFILE, 0);
     t.ok(b"open", fd >= 0, fd);
@@ -297,7 +285,7 @@ fn test_unixfile() {
         let mut st = Stat::default();
         let mut st2 = Stat::default();
         t.eq(b"fstat", sys_fstat(fd, &mut st), 0);
-        sys_stat(path.as_ptr(), &mut st2);
+        sys_stat(path, &mut st2);
         t.ok(
             b"socket inode",
             st.st_mode & 0o170000 == 0o140000 && st.st_ino == st2.st_ino,
@@ -314,7 +302,7 @@ fn test_unixfile() {
     t.eq(b"abstract", sys_ioctl(d, SIOCUNIXFILE, 0), -2);
     close(d);
     close(s);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     t.done();
 }
 
@@ -409,22 +397,22 @@ fn test_sndtimeo() {
 /// (Linux unix_bind_bsd): fchmod before it decides who may connect
 fn test_bind_mode() {
     let mut t = T::new(b"UNIX_BIND_FCHMOD");
-    let path = b"/tmp/ux_mode\0";
-    let (a, len) = sun(&path[..path.len() - 1]);
+    let path = c"/tmp/ux_mode";
+    let (a, len) = sun(path.to_bytes());
     let old = sys_umask(0o022);
     for (mode, want) in [(None, 0o755), (Some(0o620), 0o600), (Some(0o4777), 0o4755)] {
-        sys_unlink(path.as_ptr());
+        sys_unlink(path);
         let s = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
         if let Some(m) = mode {
             t.eq(b"fchmod", sys_fchmod(s, m), 0);
         }
         t.eq(b"bind", sys_bind(s, a.as_ptr(), len), 0);
         let mut st = Stat::default();
-        t.eq(b"stat", sys_stat(path.as_ptr(), &mut st), 0);
+        t.eq(b"stat", sys_stat(path, &mut st), 0);
         t.eq(b"mode", st.st_mode as i64, 0o140000 | want);
         close(s);
     }
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     sys_umask(old as u32);
     t.done();
 }

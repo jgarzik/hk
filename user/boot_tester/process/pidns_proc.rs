@@ -19,6 +19,8 @@
 
 use super::pidns::{child, first_fail, outer, status};
 use crate::helpers::{msleep, println, read_file};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWNS, CLONE_NEWPID, O_DIRECTORY, O_RDONLY, SIGKILL, sys_clone, sys_close, sys_exit,
     sys_getdents64, sys_getpid, sys_kill, sys_mkdir, sys_mount, sys_open, sys_pidfd_open,
@@ -31,16 +33,16 @@ const MS_REC: u64 = 0x4000;
 const MS_PRIVATE: u64 = 1 << 18;
 const MNT_DETACH: u64 = 2;
 /// Where Y mounts its namespace's procfs
-const MP: &[u8] = b"/tmp/pnsp\0";
+const MP: &CStr = c"/tmp/pnsp";
 
 pub fn run_tests() {
     println(b"[PIDNS PROC TESTS]");
-    sys_mkdir(MP.as_ptr(), 0o755);
+    sys_mkdir(MP, 0o755);
     outer(b"PIDNS_PROC_MOUNT", || in_ns(proc_mount));
     outer(b"PIDNS_PROC_STATUS_NSPID", || in_ns(status_nspid));
     outer(b"PIDNS_PROC_STAT", || in_ns(stat));
     outer(b"PIDNS_PIDFD_FDINFO", || in_ns(pidfd_fdinfo));
-    sys_rmdir(MP.as_ptr());
+    sys_rmdir(MP);
 }
 
 /// X's pid, for Y to check (set by X before Y exists)
@@ -75,18 +77,11 @@ static mut F: Option<fn(i64) -> i32> = None;
 /// Y: private mounts, procfs at MP, a child; the test's result (50+ if
 /// the setup failed)
 fn ns_init() -> i32 {
-    let none = core::ptr::null();
-    if sys_mount(
-        b"none\0".as_ptr(),
-        b"/\0".as_ptr(),
-        none,
-        MS_REC | MS_PRIVATE,
-        0,
-    ) != 0
-    {
+    let none = None;
+    if sys_mount(Some(c"none"), c"/", none, MS_REC | MS_PRIVATE, 0) != 0 {
         return 50;
     }
-    if sys_mount(b"proc\0".as_ptr(), MP.as_ptr(), b"proc\0".as_ptr(), 0, 0) != 0 {
+    if sys_mount(Some(c"proc"), MP, Some(c"proc"), 0, 0) != 0 {
         return 51;
     }
     let z = child(|| {
@@ -99,28 +94,23 @@ fn ns_init() -> i32 {
     let r = f.map_or(52, |f| f(z));
     sys_kill(z, SIGKILL);
     status(z);
-    sys_umount2(MP.as_ptr(), MNT_DETACH);
+    sys_umount2(MP, MNT_DETACH);
     r
 }
 
-/// `MP` joined with `rest` (NUL-terminated)
-fn mp(rest: &[u8], out: &mut [u8; 96]) -> usize {
-    let base = &MP[..MP.len() - 1];
-    out[..base.len()].copy_from_slice(base);
-    out[base.len()..base.len() + rest.len()].copy_from_slice(rest);
-    base.len() + rest.len()
+/// `MP` joined with `rest`
+fn mp(rest: &[u8]) -> Path {
+    Path::new().add(MP).add(rest)
 }
 
 /// The contents of file `path` (empty if it cannot be read)
-fn read(path: &[u8], buf: &mut [u8]) -> usize {
+fn read(path: &CStr, buf: &mut [u8]) -> usize {
     read_file(path, buf).max(0) as usize
 }
 
 /// The contents of `MP` + `rest`
 fn read_mp(rest: &[u8], buf: &mut [u8]) -> usize {
-    let mut p = [0u8; 96];
-    mp(rest, &mut p);
-    read(&p, buf)
+    read(&mp(rest), buf)
 }
 
 /// The text after `key` on its line (e.g. "NSpid:")
@@ -159,8 +149,8 @@ fn num(f: &[u8]) -> i64 {
 
 /// The numeric entries of directory `path`: how many, and a bit for
 /// each below 64
-fn pid_entries(path: &[u8]) -> (u32, u64) {
-    let fd = sys_open(path.as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+fn pid_entries(path: &CStr) -> (u32, u64) {
+    let fd = sys_open(path, O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         return (0, 0);
     }
@@ -192,17 +182,13 @@ fn pid_entries(path: &[u8]) -> (u32, u64) {
 
 /// readlink of `MP` + `rest` as a number
 fn link_mp(rest: &[u8]) -> i64 {
-    let mut p = [0u8; 96];
-    mp(rest, &mut p);
     let mut b = [0u8; 32];
-    let n = sys_readlink(p.as_ptr(), b.as_mut_ptr(), b.len() as u64);
+    let n = sys_readlink(&mp(rest), b.as_mut_ptr(), b.len() as u64);
     if n < 0 { n } else { num(&b[..n as usize]) }
 }
 
 fn exists_mp(rest: &[u8]) -> i64 {
-    let mut p = [0u8; 96];
-    mp(rest, &mut p);
-    let fd = sys_open(p.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&mp(rest), O_RDONLY, 0);
     if fd >= 0 {
         sys_close(fd as u64);
         0
@@ -212,28 +198,26 @@ fn exists_mp(rest: &[u8]) -> i64 {
 }
 
 fn proc_mount(z: i64) -> i32 {
-    let mut p = [0u8; 96];
-    mp(b"\0", &mut p);
-    let (count, bits) = pid_entries(&p);
+    let (count, bits) = pid_entries(MP);
     let mut b = [0u8; 4096];
-    let n = read_mp(b"/1/status\0", &mut b);
+    let n = read_mp(b"/1/status", &mut b);
     let pid1 = nums(line(&b[..n], b"Pid:"));
     first_fail(&[
         z == 2,
         count == 2,
         bits == 0b110,
-        link_mp(b"/self\0") == 1,
+        link_mp(b"/self") == 1,
         pid1.1 == 1 && pid1.0[0] == 1,
-        exists_mp(b"/2/stat\0") == 0,
-        exists_mp(b"/3\0") == ENOENT,
-        exists_mp(b"/1/task/1/stat\0") == 0,
-        exists_mp(b"/1/task/2\0") == ENOENT,
+        exists_mp(b"/2/stat") == 0,
+        exists_mp(b"/3") == ENOENT,
+        exists_mp(b"/1/task/1/stat") == 0,
+        exists_mp(b"/1/task/2") == ENOENT,
     ])
 }
 
 fn status_nspid(_z: i64) -> i32 {
     let mut b = [0u8; 4096];
-    let n = read(b"/proc/self/status\0", &mut b);
+    let n = read(c"/proc/self/status", &mut b);
     let o = &b[..n];
     let (pid, np) = nums(line(o, b"Pid:"));
     let (nspid, nn) = nums(line(o, b"NSpid:"));
@@ -250,13 +234,13 @@ fn status_nspid(_z: i64) -> i32 {
         && nspgid[0] == x_pid()
         && nspgid[1] == 0;
     let mut c = [0u8; 4096];
-    let n = read_mp(b"/self/status\0", &mut c);
+    let n = read_mp(b"/self/status", &mut c);
     let i = &c[..n];
     let inner_ok = nums(line(i, b"NSpid:")) == ([1, -1, -1, -1], 1)
         && nums(line(i, b"NStgid:")) == ([1, -1, -1, -1], 1)
         && nums(line(i, b"NSpgid:")) == ([0, -1, -1, -1], 1)
         && nums(line(i, b"PPid:")) == ([0, -1, -1, -1], 1);
-    let n = read_mp(b"/2/status\0", &mut c);
+    let n = read_mp(b"/2/status", &mut c);
     let z = &c[..n];
     let child_ok = nums(line(z, b"PPid:")) == ([1, -1, -1, -1], 1)
         && nums(line(z, b"NSpid:")) == ([2, -1, -1, -1], 1);
@@ -278,11 +262,11 @@ fn stat_ids(b: &[u8]) -> [i64; 4] {
 
 fn stat(_z: i64) -> i32 {
     let mut b = [0u8; 1024];
-    let n = read_mp(b"/1/stat\0", &mut b);
+    let n = read_mp(b"/1/stat", &mut b);
     let inner = stat_ids(&b[..n]);
-    let n = read_mp(b"/2/stat\0", &mut b);
+    let n = read_mp(b"/2/stat", &mut b);
     let kid = stat_ids(&b[..n]);
-    let n = read(b"/proc/self/stat\0", &mut b);
+    let n = read(c"/proc/self/stat", &mut b);
     let outer = stat_ids(&b[..n]);
     first_fail(&[
         inner == [1, 0, 0, 0],
@@ -297,35 +281,16 @@ fn pidfd_fdinfo(_z: i64) -> i32 {
         return 20;
     }
     // "/self/fdinfo/<fd>"
-    let mut rest = [0u8; 32];
-    let pre = b"/self/fdinfo/";
-    rest[..pre.len()].copy_from_slice(pre);
-    let mut k = pre.len();
-    let mut d = [0u8; 4];
-    let (mut v, mut m) = (fd as u32, 0);
-    loop {
-        d[m] = b'0' + (v % 10) as u8;
-        m += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in 0..m {
-        rest[k] = d[m - 1 - i];
-        k += 1;
-    }
-    let mut outer = [0u8; 40];
-    outer[..5].copy_from_slice(b"/proc");
-    outer[5..5 + k].copy_from_slice(&rest[..k]);
+    let rest = Path::<32>::new().add(b"/self/fdinfo/").add(fd);
+    let outer = Path::<40>::new().add(b"/proc").add(rest.bytes());
     let mut b = [0u8; 1024];
-    let n = read(&outer[..6 + k], &mut b);
+    let n = read(&outer, &mut b);
     let o = &b[..n];
     let (pid, _) = nums(line(o, b"Pid:"));
     let (nspid, nn) = nums(line(o, b"NSpid:"));
     let outer_ok = pid[0] > 1 && nn == 2 && nspid[0] == pid[0] && nspid[1] == 1;
     let mut c = [0u8; 1024];
-    let n = read_mp(&rest[..k + 1], &mut c);
+    let n = read_mp(rest.bytes(), &mut c);
     let i = &c[..n];
     let inner_ok = nums(line(i, b"Pid:")) == ([1, -1, -1, -1], 1)
         && nums(line(i, b"NSpid:")) == ([1, -1, -1, -1], 1);

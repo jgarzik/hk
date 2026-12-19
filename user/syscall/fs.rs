@@ -2,6 +2,7 @@
 
 use crate::arch::*;
 use crate::types::*;
+use core::ffi::CStr;
 
 pub const XATTR_CREATE: i32 = 0x1;
 pub const XATTR_REPLACE: i32 = 0x2;
@@ -33,13 +34,13 @@ pub const FAN_CLOSE_NOWRITE: u64 = 0x00000010;
 pub const FAN_OPEN: u64 = 0x00000020;
 
 #[inline(always)]
-pub fn sys_openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> i64 {
+pub fn sys_openat(dirfd: i32, path: &CStr, flags: u32, mode: u32) -> i64 {
     unsafe { syscall!(SYS_OPENAT, dirfd, path, flags, mode) }
 }
 
 /// openat2(dirfd, path, how, size)
 #[inline(always)]
-pub fn sys_openat2(dirfd: i32, path: *const u8, how: *const u8, size: usize) -> i64 {
+pub fn sys_openat2(dirfd: i32, path: &CStr, how: *const u8, size: usize) -> i64 {
     unsafe { syscall!(SYS_OPENAT2, dirfd, path, how, size) }
 }
 
@@ -47,7 +48,7 @@ pub fn sys_openat2(dirfd: i32, path: *const u8, how: *const u8, size: usize) -> 
 #[inline(always)]
 pub fn sys_name_to_handle_at(
     dfd: i32,
-    name: *const u8,
+    name: &CStr,
     handle: *mut u8,
     mnt_id: *mut u8,
     flag: i32,
@@ -62,29 +63,23 @@ pub fn sys_open_by_handle_at(mountdirfd: i32, handle: *const u8, flags: u32) -> 
 }
 
 #[inline(always)]
-pub fn sys_mknodat(dirfd: i32, pathname: *const u8, mode: u32, dev: u64) -> i64 {
+pub fn sys_mknodat(dirfd: i32, pathname: &CStr, mode: u32, dev: u64) -> i64 {
     unsafe { syscall!(SYS_MKNODAT, dirfd, pathname, mode, dev) }
 }
 
 #[inline(always)]
-pub fn sys_fchownat(dirfd: i32, pathname: *const u8, owner: u32, group: u32, flags: i32) -> i64 {
+pub fn sys_fchownat(dirfd: i32, pathname: &CStr, owner: u32, group: u32, flags: i32) -> i64 {
     unsafe { syscall!(SYS_FCHOWNAT, dirfd, pathname, owner, group, flags) }
 }
 
 #[inline(always)]
-pub fn sys_readlinkat(dirfd: i32, pathname: *const u8, buf: *mut u8, bufsiz: u64) -> i64 {
+pub fn sys_readlinkat(dirfd: i32, pathname: &CStr, buf: *mut u8, bufsiz: u64) -> i64 {
     unsafe { syscall!(SYS_READLINKAT, dirfd, pathname, buf, bufsiz) }
 }
 
 /// linkat(olddirfd, oldpath, newdirfd, newpath, flags)
 #[inline(always)]
-pub fn sys_linkat(
-    olddirfd: i32,
-    oldpath: *const u8,
-    newdirfd: i32,
-    newpath: *const u8,
-    flags: i32,
-) -> i64 {
+pub fn sys_linkat(olddirfd: i32, oldpath: &CStr, newdirfd: i32, newpath: &CStr, flags: i32) -> i64 {
     unsafe { syscall!(SYS_LINKAT, olddirfd, oldpath, newdirfd, newpath, flags) }
 }
 
@@ -92,9 +87,9 @@ pub fn sys_linkat(
 #[inline(always)]
 pub fn sys_renameat2(
     olddirfd: i32,
-    oldpath: *const u8,
+    oldpath: &CStr,
     newdirfd: i32,
-    newpath: *const u8,
+    newpath: &CStr,
     flags: u32,
 ) -> i64 {
     unsafe { syscall!(SYS_RENAMEAT2, olddirfd, oldpath, newdirfd, newpath, flags) }
@@ -106,7 +101,7 @@ pub fn sys_ftruncate(fd: i32, length: i64) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_truncate(pathname: *const u8, length: i64) -> i64 {
+pub fn sys_truncate(pathname: &CStr, length: i64) -> i64 {
     unsafe { syscall!(SYS_TRUNCATE, pathname, length) }
 }
 
@@ -126,12 +121,12 @@ pub fn sys_umask(mask: u32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_chroot(pathname: *const u8) -> i64 {
+pub fn sys_chroot(pathname: &CStr) -> i64 {
     unsafe { syscall!(SYS_CHROOT, pathname) }
 }
 
 /// chdir(pathname)
-pub fn sys_chdir(pathname: *const u8) -> i64 {
+pub fn sys_chdir(pathname: &CStr) -> i64 {
     unsafe { syscall!(SYS_CHDIR, pathname) }
 }
 
@@ -142,17 +137,22 @@ pub fn sys_fchdir(fd: i32) -> i64 {
 
 /// faccessat(dirfd, pathname, mode, flags) (the syscall has no flags
 /// argument: flags other than 0 go through faccessat2 in libc)
-pub fn sys_faccessat(dirfd: i32, pathname: *const u8, mode: i32) -> i64 {
+pub fn sys_faccessat(dirfd: i32, pathname: &CStr, mode: i32) -> i64 {
     unsafe { syscall!(SYS_FACCESSAT, dirfd, pathname, mode) }
 }
 
 #[inline(always)]
-pub fn sys_fchmodat2(dirfd: i32, pathname: *const u8, mode: u32, flags: i32) -> i64 {
+pub fn sys_fchmodat2(dirfd: i32, pathname: &CStr, mode: u32, flags: i32) -> i64 {
     unsafe { syscall!(SYS_FCHMODAT2, dirfd, pathname, mode, flags) }
 }
 
 #[inline(always)]
-pub fn sys_utimensat(dirfd: i32, pathname: *const u8, times: *const Timespec, flags: i32) -> i64 {
+pub fn sys_utimensat(
+    dirfd: i32,
+    pathname: Option<&CStr>,
+    times: *const Timespec,
+    flags: i32,
+) -> i64 {
     unsafe { syscall!(SYS_UTIMENSAT, dirfd, pathname, times, flags) }
 }
 
@@ -199,7 +199,7 @@ pub fn sys_fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_statfs(pathname: *const u8, buf: *mut LinuxStatFs) -> i64 {
+pub fn sys_statfs(pathname: &CStr, buf: *mut LinuxStatFs) -> i64 {
     unsafe { syscall!(SYS_STATFS, pathname, buf) }
 }
 
@@ -209,59 +209,47 @@ pub fn sys_fstatfs(fd: i32, buf: *mut LinuxStatFs) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_statx(dirfd: i32, pathname: *const u8, flags: i32, mask: u32, buf: *mut Statx) -> i64 {
+pub fn sys_statx(dirfd: i32, pathname: &CStr, flags: i32, mask: u32, buf: *mut Statx) -> i64 {
     unsafe { syscall!(SYS_STATX, dirfd, pathname, flags, mask, buf) }
 }
 
 #[inline(always)]
-pub fn sys_setxattr(
-    path: *const u8,
-    name: *const u8,
-    value: *const u8,
-    size: usize,
-    flags: i32,
-) -> i64 {
+pub fn sys_setxattr(path: &CStr, name: &CStr, value: *const u8, size: usize, flags: i32) -> i64 {
     unsafe { syscall!(SYS_SETXATTR, path, name, value, size, flags) }
 }
 
 #[inline(always)]
-pub fn sys_lsetxattr(
-    path: *const u8,
-    name: *const u8,
-    value: *const u8,
-    size: usize,
-    flags: i32,
-) -> i64 {
+pub fn sys_lsetxattr(path: &CStr, name: &CStr, value: *const u8, size: usize, flags: i32) -> i64 {
     unsafe { syscall!(SYS_LSETXATTR, path, name, value, size, flags) }
 }
 
 #[inline(always)]
-pub fn sys_fsetxattr(fd: i32, name: *const u8, value: *const u8, size: usize, flags: i32) -> i64 {
+pub fn sys_fsetxattr(fd: i32, name: &CStr, value: *const u8, size: usize, flags: i32) -> i64 {
     unsafe { syscall!(SYS_FSETXATTR, fd, name, value, size, flags) }
 }
 
 #[inline(always)]
-pub fn sys_getxattr(path: *const u8, name: *const u8, value: *mut u8, size: usize) -> i64 {
+pub fn sys_getxattr(path: &CStr, name: &CStr, value: *mut u8, size: usize) -> i64 {
     unsafe { syscall!(SYS_GETXATTR, path, name, value, size) }
 }
 
 #[inline(always)]
-pub fn sys_lgetxattr(path: *const u8, name: *const u8, value: *mut u8, size: usize) -> i64 {
+pub fn sys_lgetxattr(path: &CStr, name: &CStr, value: *mut u8, size: usize) -> i64 {
     unsafe { syscall!(SYS_LGETXATTR, path, name, value, size) }
 }
 
 #[inline(always)]
-pub fn sys_fgetxattr(fd: i32, name: *const u8, value: *mut u8, size: usize) -> i64 {
+pub fn sys_fgetxattr(fd: i32, name: &CStr, value: *mut u8, size: usize) -> i64 {
     unsafe { syscall!(SYS_FGETXATTR, fd, name, value, size) }
 }
 
 #[inline(always)]
-pub fn sys_listxattr(path: *const u8, list: *mut u8, size: usize) -> i64 {
+pub fn sys_listxattr(path: &CStr, list: *mut u8, size: usize) -> i64 {
     unsafe { syscall!(SYS_LISTXATTR, path, list, size) }
 }
 
 #[inline(always)]
-pub fn sys_llistxattr(path: *const u8, list: *mut u8, size: usize) -> i64 {
+pub fn sys_llistxattr(path: &CStr, list: *mut u8, size: usize) -> i64 {
     unsafe { syscall!(SYS_LLISTXATTR, path, list, size) }
 }
 
@@ -271,17 +259,17 @@ pub fn sys_flistxattr(fd: i32, list: *mut u8, size: usize) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_removexattr(path: *const u8, name: *const u8) -> i64 {
+pub fn sys_removexattr(path: &CStr, name: &CStr) -> i64 {
     unsafe { syscall!(SYS_REMOVEXATTR, path, name) }
 }
 
 #[inline(always)]
-pub fn sys_lremovexattr(path: *const u8, name: *const u8) -> i64 {
+pub fn sys_lremovexattr(path: &CStr, name: &CStr) -> i64 {
     unsafe { syscall!(SYS_LREMOVEXATTR, path, name) }
 }
 
 #[inline(always)]
-pub fn sys_fremovexattr(fd: i32, name: *const u8) -> i64 {
+pub fn sys_fremovexattr(fd: i32, name: &CStr) -> i64 {
     unsafe { syscall!(SYS_FREMOVEXATTR, fd, name) }
 }
 
@@ -293,7 +281,7 @@ pub fn sys_inotify_init1(flags: i32) -> i64 {
 
 /// inotify_add_watch(fd, pathname, mask) - add watch to inotify instance
 #[inline(always)]
-pub fn sys_inotify_add_watch(fd: i32, pathname: *const u8, mask: u32) -> i64 {
+pub fn sys_inotify_add_watch(fd: i32, pathname: &CStr, mask: u32) -> i64 {
     unsafe { syscall!(SYS_INOTIFY_ADD_WATCH, fd, pathname, mask) }
 }
 
@@ -311,7 +299,13 @@ pub fn sys_fanotify_init(flags: u32, event_f_flags: u32) -> i64 {
 
 /// fanotify_mark(fd, flags, mask, dirfd, pathname) - add/remove/flush marks
 #[inline(always)]
-pub fn sys_fanotify_mark(fd: i32, flags: u32, mask: u64, dirfd: i32, pathname: *const u8) -> i64 {
+pub fn sys_fanotify_mark(
+    fd: i32,
+    flags: u32,
+    mask: u64,
+    dirfd: i32,
+    pathname: Option<&CStr>,
+) -> i64 {
     unsafe { syscall!(SYS_FANOTIFY_MARK, fd, flags, mask, dirfd, pathname) }
 }
 
@@ -331,36 +325,36 @@ pub fn sys_readahead(fd: i32, offset: i64, count: usize) -> i64 {
 
 /// newfstatat(dirfd, pathname, statbuf, flags)
 #[inline(always)]
-pub fn sys_fstatat(dirfd: i32, pathname: *const u8, statbuf: *mut Stat, flags: i32) -> i64 {
+pub fn sys_fstatat(dirfd: i32, pathname: &CStr, statbuf: *mut Stat, flags: i32) -> i64 {
     unsafe { syscall!(SYS_NEWFSTATAT, dirfd, pathname, statbuf, flags) }
 }
 
 /// mkdirat(dirfd, pathname, mode)
 #[inline(always)]
-pub fn sys_mkdirat(dirfd: i32, pathname: *const u8, mode: u32) -> i64 {
+pub fn sys_mkdirat(dirfd: i32, pathname: &CStr, mode: u32) -> i64 {
     unsafe { syscall!(SYS_MKDIRAT, dirfd, pathname, mode) }
 }
 
 /// unlinkat(dirfd, pathname, flags)
 #[inline(always)]
-pub fn sys_unlinkat(dirfd: i32, pathname: *const u8, flags: i32) -> i64 {
+pub fn sys_unlinkat(dirfd: i32, pathname: &CStr, flags: i32) -> i64 {
     unsafe { syscall!(SYS_UNLINKAT, dirfd, pathname, flags) }
 }
 
 /// symlinkat(target, newdirfd, linkpath)
 #[inline(always)]
-pub fn sys_symlinkat(target: *const u8, newdirfd: i32, linkpath: *const u8) -> i64 {
+pub fn sys_symlinkat(target: &CStr, newdirfd: i32, linkpath: &CStr) -> i64 {
     unsafe { syscall!(SYS_SYMLINKAT, target, newdirfd, linkpath) }
 }
 
 /// fchmodat(dirfd, pathname, mode, flags)
 #[inline(always)]
-pub fn sys_fchmodat(dirfd: i32, pathname: *const u8, mode: u32, flags: i32) -> i64 {
+pub fn sys_fchmodat(dirfd: i32, pathname: &CStr, mode: u32, flags: i32) -> i64 {
     unsafe { syscall!(SYS_FCHMODAT, dirfd, pathname, mode, flags) }
 }
 
 /// renameat(olddirfd, oldpath, newdirfd, newpath)
 #[inline(always)]
-pub fn sys_renameat(olddirfd: i32, oldpath: *const u8, newdirfd: i32, newpath: *const u8) -> i64 {
+pub fn sys_renameat(olddirfd: i32, oldpath: &CStr, newdirfd: i32, newpath: &CStr) -> i64 {
     unsafe { syscall!(SYS_RENAMEAT, olddirfd, oldpath, newdirfd, newpath) }
 }

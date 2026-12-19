@@ -7,6 +7,7 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
+use core::ffi::CStr;
 use hk_syscall::{
     O_EXCL, O_RDONLY, O_RDWR, sys_close, sys_ioctl, sys_mkdir, sys_mount, sys_open, sys_rmdir,
     sys_umount2,
@@ -15,30 +16,28 @@ use hk_syscall::{
 const BLKBSZGET: u64 = 0x8008_1270;
 const BLKBSZSET: u64 = 0x4008_1271;
 const EBUSY: i64 = -16;
-const MNT: &[u8] = b"/tmp/bdev_excl\0";
+const MNT: &CStr = c"/tmp/bdev_excl";
 
 pub fn run_tests() {
     let Some(p1) = find_blkdev(b"vd", 32768) else {
         report_r(b"BLK_EXCL", check(b"no vda1", false, 0));
         return;
     };
-    sys_mkdir(MNT.as_ptr(), 0o755);
+    sys_mkdir(MNT, 0o755);
     report_r(b"BLK_EXCL_MOUNTED", mounted(&p1));
     report_r(b"BLK_EXCL_OPEN", excl_open(&p1));
-    sys_rmdir(MNT.as_ptr());
+    sys_rmdir(MNT);
 }
 
 fn open_dev(d: &BlkDev, flags: u32) -> i64 {
-    let mut p = [0u8; 48];
-    sys_open(d.path(&mut p).as_ptr(), flags, 0)
+    sys_open(&d.path(), flags, 0)
 }
 
 fn mount(d: &BlkDev) -> i64 {
-    let mut p = [0u8; 48];
     sys_mount(
-        d.path(&mut p).as_ptr(),
-        MNT.as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&d.path()),
+        MNT,
+        Some(c"vfat"),
         0,
         b"iocharset=cp437\0".as_ptr() as u64,
     )
@@ -59,7 +58,7 @@ fn mounted(d: &BlkDev) -> R {
     let m = mount(d);
     check(b"mount", m == 0, m)?;
     let r = mounted_checks(d);
-    let u = sys_umount2(MNT.as_ptr(), 0);
+    let u = sys_umount2(MNT, 0);
     r?;
     check(b"umount", u == 0, u)
 }
@@ -96,7 +95,7 @@ fn excl_open(d: &BlkDev) -> R {
     let cur = bsz(fd);
     let m = mount(d);
     if m == 0 {
-        sys_umount2(MNT.as_ptr(), 0);
+        sys_umount2(MNT, 0);
     }
     let other = set_bsz(fd, cur);
     let own = set_bsz(x, cur);

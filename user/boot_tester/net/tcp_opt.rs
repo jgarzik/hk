@@ -6,6 +6,7 @@
 //! TCP sysctls, and SACK (TCPI_OPT_SACK, tcp_sack / tcp_dsack per
 //! namespace).
 
+use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWNET, SHUT_WR, sys_exit, sys_fork, sys_getsockopt, sys_listen, sys_setsockopt,
     sys_shutdown, sys_unshare,
@@ -45,8 +46,8 @@ const TCPI_OPT_TIMESTAMPS: u8 = 1;
 const TCPI_OPT_SACK: u8 = 2;
 const TCPI_OPT_WSCALE: u8 = 4;
 const EINVAL: i64 = -22;
-const TCP_SACK: &[u8] = b"/proc/sys/net/ipv4/tcp_sack\0";
-const TCP_DSACK: &[u8] = b"/proc/sys/net/ipv4/tcp_dsack\0";
+const TCP_SACK: &CStr = c"/proc/sys/net/ipv4/tcp_sack";
+const TCP_DSACK: &CStr = c"/proc/sys/net/ipv4/tcp_dsack";
 
 pub fn run_tests() {
     crate::helpers::println(b"=== TCP Option Tests ===");
@@ -280,8 +281,8 @@ fn test_congestion() {
     t.done();
 }
 
-const ALLOWED: &[u8] = b"/proc/sys/net/ipv4/tcp_allowed_congestion_control\0";
-const CA_DEFAULT: &[u8] = b"/proc/sys/net/ipv4/tcp_congestion_control\0";
+const ALLOWED: &CStr = c"/proc/sys/net/ipv4/tcp_allowed_congestion_control";
+const CA_DEFAULT: &CStr = c"/proc/sys/net/ipv4/tcp_congestion_control";
 
 /// A child namespace's tcp_congestion_control takes only an allowed
 /// algorithm (Linux tcp_set_default_congestion_control: EPERM): the
@@ -502,7 +503,7 @@ fn test_proc_net_tcp() {
     let s = accept(l);
     let cp = port(c);
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(PROC) };
-    let n = read_file(b"/proc/net/tcp\0", buf);
+    let n = read_file(c"/proc/net/tcp", buf);
     t.ok(b"read", n > 0, n);
     let text = &buf[..n.max(0) as usize];
     t.ok(
@@ -551,29 +552,25 @@ fn test_sysctls() {
     let mut b = [0u8; 128];
     for (path, want) in [
         (
-            &b"/proc/sys/net/ipv4/tcp_available_congestion_control\0"[..],
+            c"/proc/sys/net/ipv4/tcp_available_congestion_control",
             &b"reno cubic\n"[..],
         ),
         (ALLOWED, b"reno cubic\n"),
-        (b"/proc/sys/net/ipv4/tcp_congestion_control\0", b"cubic\n"),
-        (b"/proc/sys/net/ipv4/tcp_window_scaling\0", b"1\n"),
-        (b"/proc/sys/net/ipv4/tcp_timestamps\0", b"1\n"),
-        (b"/proc/sys/net/ipv4/tcp_keepalive_time\0", b"7200\n"),
-        (b"/proc/sys/net/ipv4/tcp_keepalive_intvl\0", b"75\n"),
-        (b"/proc/sys/net/ipv4/tcp_keepalive_probes\0", b"9\n"),
-        (b"/proc/sys/net/ipv4/tcp_frto\0", b"2\n"),
-        (b"/proc/sys/net/ipv4/tcp_min_rtt_wlen\0", b"300\n"),
-        (b"/proc/sys/net/ipv4/tcp_slow_start_after_idle\0", b"1\n"),
-        (b"/proc/sys/net/ipv4/tcp_orphan_retries\0", b"0\n"),
+        (c"/proc/sys/net/ipv4/tcp_congestion_control", b"cubic\n"),
+        (c"/proc/sys/net/ipv4/tcp_window_scaling", b"1\n"),
+        (c"/proc/sys/net/ipv4/tcp_timestamps", b"1\n"),
+        (c"/proc/sys/net/ipv4/tcp_keepalive_time", b"7200\n"),
+        (c"/proc/sys/net/ipv4/tcp_keepalive_intvl", b"75\n"),
+        (c"/proc/sys/net/ipv4/tcp_keepalive_probes", b"9\n"),
+        (c"/proc/sys/net/ipv4/tcp_frto", b"2\n"),
+        (c"/proc/sys/net/ipv4/tcp_min_rtt_wlen", b"300\n"),
+        (c"/proc/sys/net/ipv4/tcp_slow_start_after_idle", b"1\n"),
+        (c"/proc/sys/net/ipv4/tcp_orphan_retries", b"0\n"),
     ] {
         let n = read_file(path, &mut b);
-        t.ok(
-            &path[..path.len() - 1],
-            n > 0 && &b[..n as usize] == want,
-            n,
-        );
+        t.ok(path.to_bytes(), n > 0 && &b[..n as usize] == want, n);
     }
-    let n = read_file(b"/proc/sys/net/ipv4/tcp_rmem\0", &mut b);
+    let n = read_file(c"/proc/sys/net/ipv4/tcp_rmem", &mut b);
     t.ok(
         b"tcp_rmem 3 values",
         n > 0 && b[..n as usize].iter().filter(|&&c| c == b'\t').count() == 2,

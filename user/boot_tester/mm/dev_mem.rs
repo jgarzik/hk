@@ -43,13 +43,9 @@ fn dev(rdev: u64) -> (u64, u64) {
 }
 
 fn nodes() {
-    for (path, minor) in [
-        (&b"/dev/full\0"[..], 7),
-        (b"/dev/random\0", 8),
-        (b"/dev/urandom\0", 9),
-    ] {
+    for (path, minor) in [(c"/dev/full", 7), (c"/dev/random", 8), (c"/dev/urandom", 9)] {
         let mut st = Stat::default();
-        if sys_stat(path.as_ptr(), &mut st) != 0 {
+        if sys_stat(path, &mut st) != 0 {
             return report(b"DEV_MEM_NODES", b"stat");
         }
         if st.st_mode & S_IFMT != S_IFCHR || dev(st.st_rdev) != (1, minor) {
@@ -60,7 +56,7 @@ fn nodes() {
 }
 
 fn full() {
-    let fd = sys_open(b"/dev/full\0".as_ptr(), O_RDWR, 0);
+    let fd = sys_open(c"/dev/full", O_RDWR, 0);
     if fd < 0 {
         return report(b"DEV_FULL", b"open");
     }
@@ -79,7 +75,7 @@ fn full() {
 }
 
 fn urandom() {
-    let fd = sys_open(b"/dev/urandom\0".as_ptr(), O_RDWR, 0);
+    let fd = sys_open(c"/dev/urandom", O_RDWR, 0);
     if fd < 0 {
         return report(b"DEV_URANDOM", b"open");
     }
@@ -102,7 +98,7 @@ fn urandom() {
 }
 
 fn random() {
-    let fd = sys_open(b"/dev/random\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/dev/random", O_RDONLY, 0);
     if fd < 0 {
         return report(b"DEV_RANDOM", b"open");
     }

@@ -36,7 +36,7 @@ pub fn run_tests() {
 
 /// Read /proc/net/dev into `buf`; returns the length (or <0)
 fn read_proc_net_dev(buf: &mut [u8]) -> i64 {
-    let fd = sys_open(b"/proc/net/dev\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/net/dev", O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }

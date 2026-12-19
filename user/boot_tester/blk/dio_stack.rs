@@ -9,6 +9,7 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
+use core::ffi::CStr;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, PROT_READ, PROT_WRITE, sys_close, sys_madvise,
     sys_mincore, sys_mmap, sys_munmap, sys_open, sys_pread64,
@@ -51,8 +52,7 @@ pub fn run_tests() {
 /// Every page state on `d` at byte `off`, checked against a buffered
 /// read of the same bytes
 fn dev(d: &BlkDev, off: i64) -> R {
-    let mut p = [0u8; 48];
-    let path = d.path(&mut p);
+    let path = d.path();
     let want = sys_mmap(
         0,
         LEN as u64,
@@ -62,20 +62,20 @@ fn dev(d: &BlkDev, off: i64) -> R {
         0,
     );
     check(b"mmap", want > 0, want)?;
-    let r = with_want(path, off, want as *mut u8);
+    let r = with_want(&path, off, want as *mut u8);
     sys_munmap(want as u64, LEN as u64);
     r
 }
 
-fn with_want(path: &[u8], off: i64, want: *mut u8) -> R {
-    let b = sys_open(path.as_ptr(), O_RDONLY, 0);
+fn with_want(path: &CStr, off: i64, want: *mut u8) -> R {
+    let b = sys_open(path, O_RDONLY, 0);
     check(b"open buffered", b >= 0, b)?;
     let n = sys_pread64(b as i32, want, LEN as u64, off);
     sys_close(b as u64);
     check(b"buffered read", n == LEN as i64, n)?;
     // SAFETY: the mapping holds LEN bytes and lives across the call
     let want = unsafe { core::slice::from_raw_parts(want, LEN) };
-    let fd = sys_open(path.as_ptr(), O_RDONLY | O_DIRECT, 0);
+    let fd = sys_open(path, O_RDONLY | O_DIRECT, 0);
     check(b"open direct", fd >= 0, fd)?;
     let mut r = Ok(());
     for p in [Page::Touched, Page::Unfaulted, Page::Zero] {

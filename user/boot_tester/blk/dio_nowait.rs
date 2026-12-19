@@ -75,7 +75,7 @@ fn reads(buf: u64) -> R {
         (b"direct read", O_RDONLY | O_DIRECT, PAGE, 0, PAGE as i64),
     ];
     for (what, flags, len, rwf, want) in cases {
-        let fd = sys_open(b"/dev/sda\0".as_ptr(), flags, 0);
+        let fd = sys_open(c"/dev/sda", flags, 0);
         check(b"open sda", fd >= 0, fd)?;
         let iov = IoVec {
             iov_base: buf as *const u8,

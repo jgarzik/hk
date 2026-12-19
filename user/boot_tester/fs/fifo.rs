@@ -23,13 +23,14 @@
 //!   sendfile into it is EBADF, vmsplice on it puts nothing in the FIFO
 
 use crate::harness::report_step;
+use core::ffi::CStr;
 use hk_syscall::{
     O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, PollFd, Stat, Timespec, sys_close, sys_exit, sys_fork,
     sys_lseek, sys_mknod, sys_nanosleep, sys_open, sys_poll, sys_read, sys_stat, sys_unlink,
     sys_wait4, sys_write,
 };
 
-const PATH: &[u8] = b"/fifo_test\0";
+const PATH: &CStr = c"/fifo_test";
 const S_IFMT: u32 = 0o170000;
 const S_IFIFO: u32 = 0o010000;
 const ENXIO: i64 = -6;
@@ -39,8 +40,8 @@ const POLLIN: i16 = 1;
 const POLLHUP: i16 = 0x10;
 
 pub fn run_tests() {
-    sys_unlink(PATH.as_ptr());
-    if sys_mknod(PATH.as_ptr(), S_IFIFO | 0o666, 0) != 0 {
+    sys_unlink(PATH);
+    if sys_mknod(PATH, S_IFIFO | 0o666, 0) != 0 {
         report_step(b"FIFO_NODE", 1);
         return;
     }
@@ -52,11 +53,11 @@ pub fn run_tests() {
     pollhup_present();
     splice();
     rdonly_inject();
-    sys_unlink(PATH.as_ptr());
+    sys_unlink(PATH);
 }
 
 fn open(flags: u32) -> i64 {
-    sys_open(PATH.as_ptr(), flags, 0)
+    sys_open(PATH, flags, 0)
 }
 
 fn close(fd: i64) {
@@ -65,7 +66,7 @@ fn close(fd: i64) {
 
 fn node() {
     let mut st = Stat::default();
-    let r = sys_stat(PATH.as_ptr(), &mut st);
+    let r = sys_stat(PATH, &mut st);
     report_step(
         b"FIFO_NODE",
         if r == 0 && st.st_mode & S_IFMT == S_IFIFO {
@@ -274,7 +275,7 @@ fn rdonly_inject() {
     let n = b"FIFO_RDONLY_INJECT";
     let rw = open(O_RDWR | O_NONBLOCK);
     let r = open(O_RDONLY | O_NONBLOCK);
-    let src = sys_open(b"/test.txt\0".as_ptr(), O_RDONLY, 0);
+    let src = sys_open(c"/test.txt", O_RDONLY, 0);
     if rw < 0 || r < 0 || src < 0 {
         close(rw);
         close(r);

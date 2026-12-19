@@ -2,6 +2,7 @@
 //!
 //! Runs identically on both hk and reference Linux (x86-64 and arm64).
 
+use core::ffi::CStr;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -456,9 +457,9 @@ fn minor(rdev: u64) -> u64 {
     (rdev & 0xff) | ((rdev >> 12) & !0xff)
 }
 
-fn check_chr(path: &[u8], exp_maj: u64, exp_min: u64, tag: &'static [u8]) -> R {
+fn check_chr(path: &CStr, exp_maj: u64, exp_min: u64, tag: &'static [u8]) -> R {
     let mut st = Stat::default();
-    let r = sys_stat(path.as_ptr(), &mut st);
+    let r = sys_stat(path, &mut st);
     check(tag, r == 0, r)?;
     check(tag, (st.st_mode & S_IFMT) == S_IFCHR, i64::from(st.st_mode))?;
     let maj = major(st.st_rdev);
@@ -472,23 +473,23 @@ fn check_chr(path: &[u8], exp_maj: u64, exp_min: u64, tag: &'static [u8]) -> R {
 }
 
 fn test_vt_nodes() -> R {
-    check_chr(b"/dev/tty0\0", 4, 0, b"stat_tty0")?;
-    check_chr(b"/dev/tty1\0", 4, 1, b"stat_tty1")?;
-    check_chr(b"/dev/tty63\0", 4, 63, b"stat_tty63")?;
-    check_chr(b"/dev/vcs\0", 7, 0, b"stat_vcs")?;
-    check_chr(b"/dev/vcsu\0", 7, 64, b"stat_vcsu")?;
-    check_chr(b"/dev/vcsa\0", 7, 128, b"stat_vcsa")?;
-    check_chr(b"/dev/vcs1\0", 7, 1, b"stat_vcs1")?;
-    check_chr(b"/dev/vcsu1\0", 7, 65, b"stat_vcsu1")?;
-    check_chr(b"/dev/vcsa1\0", 7, 129, b"stat_vcsa1")?;
+    check_chr(c"/dev/tty0", 4, 0, b"stat_tty0")?;
+    check_chr(c"/dev/tty1", 4, 1, b"stat_tty1")?;
+    check_chr(c"/dev/tty63", 4, 63, b"stat_tty63")?;
+    check_chr(c"/dev/vcs", 7, 0, b"stat_vcs")?;
+    check_chr(c"/dev/vcsu", 7, 64, b"stat_vcsu")?;
+    check_chr(c"/dev/vcsa", 7, 128, b"stat_vcsa")?;
+    check_chr(c"/dev/vcs1", 7, 1, b"stat_vcs1")?;
+    check_chr(c"/dev/vcsu1", 7, 65, b"stat_vcsu1")?;
+    check_chr(c"/dev/vcsa1", 7, 129, b"stat_vcsa1")?;
 
     // Opening /dev/tty2 allocates VC 2 and creates /dev/vcs2, vcsu2, vcsa2.
-    let fd2 = sys_open(b"/dev/tty2\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let fd2 = sys_open(c"/dev/tty2", O_RDWR | O_NOCTTY, 0);
     check(b"open_tty2_nodes", fd2 >= 0, fd2)?;
     let res = (|| -> R {
-        check_chr(b"/dev/vcs2\0", 7, 2, b"stat_vcs2")?;
-        check_chr(b"/dev/vcsu2\0", 7, 66, b"stat_vcsu2")?;
-        check_chr(b"/dev/vcsa2\0", 7, 130, b"stat_vcsa2")?;
+        check_chr(c"/dev/vcs2", 7, 2, b"stat_vcs2")?;
+        check_chr(c"/dev/vcsu2", 7, 66, b"stat_vcsu2")?;
+        check_chr(c"/dev/vcsa2", 7, 130, b"stat_vcsa2")?;
         Ok(())
     })();
     let _ = sys_close(fd2 as u64);
@@ -496,7 +497,7 @@ fn test_vt_nodes() -> R {
 }
 
 fn test_vt_ioctls_p1() -> R {
-    let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDONLY | O_NOCTTY, 0);
+    let fd0 = sys_open(c"/dev/tty0", O_RDONLY | O_NOCTTY, 0);
     check(b"open_tty0", fd0 >= 0, fd0)?;
 
     // KDGKBTYPE -> KB_101 on tty0
@@ -554,7 +555,7 @@ fn test_vt_ioctls_p1() -> R {
     )?;
 
     // Open tty2, verify TIOCGWINSZ and C0 write
-    let fd2 = sys_open(b"/dev/tty2\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let fd2 = sys_open(c"/dev/tty2", O_RDWR | O_NOCTTY, 0);
     check(b"open_tty2", fd2 >= 0, fd2)?;
     let mut ws = Winsize::default();
     let r = sys_ioctl(fd2 as i32, TIOCGWINSZ, (&raw mut ws) as u64);
@@ -654,11 +655,11 @@ fn read_tty_resp(fd: i64, dst: &mut [u8]) -> usize {
 }
 
 fn test_vt_esc() -> R {
-    let fd = sys_open(b"/dev/tty2\0".as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
+    let fd = sys_open(c"/dev/tty2", O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
     check(b"esc_open_tty2", fd >= 0, fd)?;
-    let fda = sys_open(b"/dev/vcsa2\0".as_ptr(), O_RDWR, 0);
+    let fda = sys_open(c"/dev/vcsa2", O_RDWR, 0);
     check(b"esc_open_vcsa2", fda >= 0, fda)?;
-    let fdu = sys_open(b"/dev/vcsu2\0".as_ptr(), O_RDONLY, 0);
+    let fdu = sys_open(c"/dev/vcsu2", O_RDONLY, 0);
     check(b"esc_open_vcsu2", fdu >= 0, fdu)?;
 
     let res = (|| -> R {
@@ -856,11 +857,11 @@ fn read_tty0_active(fd: i64, buf: &mut [u8; 16]) -> Result<usize, (&'static [u8]
 }
 
 fn test_vt_switch() -> R {
-    let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let fd0 = sys_open(c"/dev/tty0", O_RDWR | O_NOCTTY, 0);
     check(b"sw_open_tty0", fd0 >= 0, fd0)?;
-    let fd1 = sys_open(b"/dev/tty1\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let fd1 = sys_open(c"/dev/tty1", O_RDWR | O_NOCTTY, 0);
     check(b"sw_open_tty1", fd1 >= 0, fd1)?;
-    let act = sys_open(b"/sys/class/tty/tty0/active\0".as_ptr(), O_RDONLY, 0);
+    let act = sys_open(c"/sys/class/tty/tty0/active", O_RDONLY, 0);
     check(b"sw_open_active", act >= 0, act)?;
 
     let res = (|| -> R {
@@ -1065,7 +1066,7 @@ fn test_vt_switch() -> R {
         let cpid = sys_fork();
         check(b"sw_fork_dead", cpid >= 0, cpid)?;
         if cpid == 0 {
-            let cfd2 = sys_open(b"/dev/tty2\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+            let cfd2 = sys_open(c"/dev/tty2", O_RDWR | O_NOCTTY, 0);
             if cfd2 >= 0 {
                 let m = VtMode {
                     mode: VT_PROCESS,
@@ -1087,7 +1088,7 @@ fn test_vt_switch() -> R {
         check(b"sw_dead_act2", r == 0, r)?;
         let r = sys_ioctl(fd0 as i32, VT_WAITACTIVE, 2);
         check(b"sw_dead_wait2", r == 0, r)?;
-        let fd2 = sys_open(b"/dev/tty2\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        let fd2 = sys_open(c"/dev/tty2", O_RDWR | O_NOCTTY, 0);
         check(b"sw_dead_open2", fd2 >= 0, fd2)?;
         let mut m2 = VtMode::default();
         let mut kd2: i32 = -1;
@@ -1148,12 +1149,12 @@ fn test_vt_switch() -> R {
         let mut st_v4 = Stat::default();
         check(
             b"sw_vcs4_exists",
-            sys_stat(b"/dev/vcs4\0".as_ptr(), &mut st_v4) == 0,
+            sys_stat(c"/dev/vcs4", &mut st_v4) == 0,
             0,
         )?;
         let r = sys_ioctl(fd0 as i32, VT_DISALLOCATE, 4);
         check(b"sw_disalloc4", r == 0, r)?;
-        let r = sys_stat(b"/dev/vcs4\0".as_ptr(), &mut st_v4);
+        let r = sys_stat(c"/dev/vcs4", &mut st_v4);
         check(b"sw_vcs4_gone", r == ENOENT, r)?;
         let r = sys_ioctl(fd0 as i32, VT_DISALLOCATE, 1);
         check(b"sw_disalloc1_busy", r == EBUSY, r)?;
@@ -1215,7 +1216,7 @@ fn wait_snd_tone<F: Fn(i32) -> bool>(ufd: i32, timeout_ms: i32, pred: F) -> Opti
 /// console fonts (`KDFONTOP`, `VT_GETHIFONTMASK`), and PC speaker tone
 /// (`KIOCSOUND`/`KDMKTONE` via `/dev/uinput` `EV_SND`).
 fn test_vt_p8() -> R {
-    let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let fd0 = sys_open(c"/dev/tty0", O_RDWR | O_NOCTTY, 0);
     check(b"p8_open_tty0", fd0 >= 0, fd0)?;
 
     let res: R = (|| {
@@ -1450,9 +1451,9 @@ fn test_vt_p8() -> R {
             let _ = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut rop) as u64);
 
             // SET_DEFAULT: ENOSYS on vgacon (as Linux), 0 on fbcon
-            let fb = b"/sys/bus/platform/devices/simple-framebuffer/modalias\0";
+            let fb = c"/sys/bus/platform/devices/simple-framebuffer/modalias";
             let mut st = Stat::default();
-            let want = if sys_stat(fb.as_ptr(), &mut st) == 0 {
+            let want = if sys_stat(fb, &mut st) == 0 {
                 0
             } else {
                 ENOSYS
@@ -1496,7 +1497,7 @@ fn test_vt_p8() -> R {
         }
 
         // 5. KIOCSOUND & KDMKTONE via /dev/uinput EV_SND device
-        let ufd = sys_open(b"/dev/uinput\0".as_ptr(), O_RDWR | O_NONBLOCK, 0);
+        let ufd = sys_open(c"/dev/uinput", O_RDWR | O_NONBLOCK, 0);
         if ufd >= 0 {
             let sres: R = (|| {
                 let r = sys_ioctl(ufd as i32, UI_SET_EVBIT, u64::from(EV_SND));
@@ -1586,11 +1587,11 @@ fn test_virtio_gpu() -> R {
     }
 
     // Load `virtio_gpu.ko` via VirtIO modalias (device ID 16 = 0x10).
-    let loaded = run_modprobe(b"virtio:d00000010v00001AF4\0");
+    let loaded = run_modprobe(c"virtio:d00000010v00001AF4");
     check(b"vgpu_modprobe", loaded, 0)?;
 
     let res: R = (|| {
-        let drm_fd = sys_open(b"/dev/dri/card0\0".as_ptr(), O_RDWR, 0);
+        let drm_fd = sys_open(c"/dev/dri/card0", O_RDWR, 0);
         check(b"vgpu_open_card0", drm_fd >= 0, drm_fd)?;
 
         let inner: R = (|| {
@@ -1882,7 +1883,7 @@ fn test_virtio_gpu() -> R {
                 // 1. A second fd cannot map, destroy, addfb, dirtyfb, rmfb, or mmap fd1's objects.
                 // 2. Objects created on fd2 are freed immediately when fd2 closes.
                 // 3. Closing fd2 must not reset fd1's active CRTC.
-                let drm_fd2 = sys_open(b"/dev/dri/card0\0".as_ptr(), O_RDWR, 0);
+                let drm_fd2 = sys_open(c"/dev/dri/card0", O_RDWR, 0);
                 check(b"vgpu_open_card0_dup", drm_fd2 >= 0, drm_fd2)?;
                 let mut steal_map = DrmModeMapDumb {
                     handle: dumb.handle,
@@ -1952,7 +1953,7 @@ fn test_virtio_gpu() -> R {
 
                 // KD_GRAPHICS -> KD_TEXT on foreground VT must restore fbcon scanout
                 // even while drm_fd remains open.
-                let tty_fd = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+                let tty_fd = sys_open(c"/dev/tty0", O_RDWR | O_NOCTTY, 0);
                 check(b"vgpu_open_tty0_kd", tty_fd >= 0, tty_fd)?;
                 let r1 = sys_ioctl(tty_fd as i32, KDSETMODE, 1); // KD_GRAPHICS
                 let r2 = sys_ioctl(tty_fd as i32, KDSETMODE, 0); // KD_TEXT
@@ -2113,7 +2114,7 @@ fn test_virtio_gpu() -> R {
             check(b"vgpu_mmap_destroyed_einval", stale_r == EINVAL, stale_r)?;
 
             // 7. Verify fbcon took over /dev/tty0 (`KDFONTOP SET_DEFAULT` returns 0 on fbcon)
-            let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+            let fd0 = sys_open(c"/dev/tty0", O_RDWR | O_NOCTTY, 0);
             check(b"vgpu_open_tty0", fd0 >= 0, fd0)?;
             let mut dop = ConsoleFontOp {
                 op: KD_FONT_OP_SET_DEFAULT,
@@ -2139,15 +2140,15 @@ fn test_virtio_gpu() -> R {
     })();
 
     // 8. Unload `virtio_gpu` and verify `/dev/dri/card0` is removed & fallback Consw restored.
-    let rm_rc = sys_delete_module(b"virtio_gpu\0".as_ptr(), 0);
+    let rm_rc = sys_delete_module(c"virtio_gpu", 0);
     res?;
     check(b"vgpu_rmmod", rm_rc == 0, rm_rc)?;
 
     let mut st = Stat::default();
-    let st_rc = sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st);
+    let st_rc = sys_stat(c"/dev/dri/card0", &mut st);
     check(b"vgpu_card0_gone", st_rc == ENOENT, st_rc)?;
 
-    let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let fd0 = sys_open(c"/dev/tty0", O_RDWR | O_NOCTTY, 0);
     check(b"vgpu_tty0_after", fd0 >= 0, fd0)?;
     let mut dop = ConsoleFontOp {
         op: KD_FONT_OP_SET_DEFAULT,
@@ -2177,23 +2178,23 @@ fn test_simpledrm() -> R {
 
     let mut st = Stat::default();
     let has_fb = sys_stat(
-        b"/sys/bus/platform/devices/simple-framebuffer/modalias\0".as_ptr(),
+        c"/sys/bus/platform/devices/simple-framebuffer/modalias",
         &mut st,
     ) == 0;
     if !has_fb {
-        let loaded = run_modprobe(b"simpledrm\0");
+        let loaded = run_modprobe(c"simpledrm");
         check(b"simpledrm_no_fb_enodev", !loaded, 0)?;
-        let st_rc = sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st);
+        let st_rc = sys_stat(c"/dev/dri/card0", &mut st);
         check(b"simpledrm_no_card0", st_rc == ENOENT, st_rc)?;
         return Ok(());
     }
 
-    if sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st) != 0 {
-        let loaded = run_modprobe(b"platform:simple-framebuffer\0");
+    if sys_stat(c"/dev/dri/card0", &mut st) != 0 {
+        let loaded = run_modprobe(c"platform:simple-framebuffer");
         check(b"simpledrm_modprobe", loaded, 0)?;
     }
 
-    let drm_fd = sys_open(b"/dev/dri/card0\0".as_ptr(), O_RDWR, 0);
+    let drm_fd = sys_open(c"/dev/dri/card0", O_RDWR, 0);
     check(b"simpledrm_open_card0", drm_fd >= 0, drm_fd)?;
 
     let res: R = (|| {
@@ -2374,13 +2375,13 @@ fn test_simpledrm() -> R {
     let _ = sys_close(drm_fd as u64);
     res?;
 
-    let rm_rc = sys_delete_module(b"simpledrm\0".as_ptr(), 0);
+    let rm_rc = sys_delete_module(c"simpledrm", 0);
     check(b"simpledrm_rmmod", rm_rc == 0, rm_rc)?;
-    let st_rc = sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st);
+    let st_rc = sys_stat(c"/dev/dri/card0", &mut st);
     check(b"simpledrm_card0_gone", st_rc == ENOENT, st_rc)?;
 
     // Boot fbcon remains active after unloading simpledrm.
-    let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let fd0 = sys_open(c"/dev/tty0", O_RDWR | O_NOCTTY, 0);
     check(b"simpledrm_tty0_after", fd0 >= 0, fd0)?;
     let mut dop = ConsoleFontOp {
         op: KD_FONT_OP_SET_DEFAULT,
@@ -2394,13 +2395,13 @@ fn test_simpledrm() -> R {
     let _ = sys_close(fd0 as u64);
     check(b"simpledrm_fbcon_stays", r == 0, r)?;
 
-    let reloaded = run_modprobe(b"platform:simple-framebuffer\0");
+    let reloaded = run_modprobe(c"platform:simple-framebuffer");
     check(b"simpledrm_reload", reloaded, 0)?;
-    let st_rc = sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st);
+    let st_rc = sys_stat(c"/dev/dri/card0", &mut st);
     check(b"simpledrm_card0_back", st_rc == 0, st_rc)?;
     // Leave `/dev/dri/card0` clear so `test_virtio_gpu()` can bind card0 cleanly
     // when both firmware FB and virtio-gpu are present on the same boot.
-    let _ = sys_delete_module(b"simpledrm\0".as_ptr(), 0);
+    let _ = sys_delete_module(c"simpledrm", 0);
     Ok(())
 }
 

@@ -53,7 +53,7 @@ fn check(text: &[u8]) -> i64 {
 
 pub fn run_tests() {
     let mut buf = [0u8; 8192];
-    let n = read_file(b"/proc/interrupts\0", &mut buf).max(0) as usize;
+    let n = read_file(c"/proc/interrupts", &mut buf).max(0) as usize;
     let bad = check(&buf[..n]);
     verdict_detail(b"PROC_INTERRUPTS", bad == 0, bad);
 }

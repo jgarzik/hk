@@ -16,6 +16,7 @@
 
 use crate::harness::{R, check, report_r};
 use crate::proc::sysctl::{read_file, write_file};
+use core::ffi::CStr;
 use hk_syscall::{
     CapUserData, CapUserHeader, O_RDONLY, sys_capget, sys_capset, sys_close, sys_exit, sys_fcntl,
     sys_fork, sys_open, sys_pipe2, sys_read, sys_wait4, sys_write,
@@ -31,9 +32,9 @@ const EINVAL: i64 = -22;
 const EPERM: i64 = -1;
 const CAP_SYS_RESOURCE: u32 = 24;
 const PAGE: usize = 4096;
-const MAX: &[u8] = b"/proc/sys/fs/pipe-max-size\0";
-const SOFT: &[u8] = b"/proc/sys/fs/pipe-user-pages-soft\0";
-const HARD: &[u8] = b"/proc/sys/fs/pipe-user-pages-hard\0";
+const MAX: &CStr = c"/proc/sys/fs/pipe-max-size";
+const SOFT: &CStr = c"/proc/sys/fs/pipe-user-pages-soft";
+const HARD: &CStr = c"/proc/sys/fs/pipe-user-pages-hard";
 const ENFILE: i64 = -23;
 
 pub fn run_tests() {
@@ -99,7 +100,7 @@ fn sizes(r: i32, w: i32) -> R {
     check(b"one page fits", n == PAGE as i64, n)?;
     let n = sys_write(w as u64, page.as_ptr(), 1);
     check(b"one page full", n == EAGAIN, n)?;
-    let fd = sys_open(b"/dev/null\0".as_ptr(), O_RDONLY, 0) as i32;
+    let fd = sys_open(c"/dev/null", O_RDONLY, 0) as i32;
     let n = get(fd);
     sys_close(fd as u64);
     check(b"not a pipe", n == EBADF, n)

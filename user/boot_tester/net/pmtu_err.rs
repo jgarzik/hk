@@ -249,7 +249,7 @@ fn icmp_errs(name: &'static [u8]) -> bool {
     };
     n.needed(ICMP, peer(40), [0, 0, 0, 0, 0, 1, 0, 1]);
     t.eq(b"echo reply", lowered(peer(40)), i64::from(LOW));
-    let w = write_file(b"/proc/sys/net/ipv4/ping_group_range\0", b"0 0\n");
+    let w = write_file(c"/proc/sys/net/ipv4/ping_group_range", b"0 0\n");
     t.eq(b"ping_group_range", w, 4);
     let p = ping_socket();
     t.ok(b"ping socket", p >= 0, i64::from(p));

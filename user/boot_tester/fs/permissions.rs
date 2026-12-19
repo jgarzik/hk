@@ -43,9 +43,9 @@ pub fn run_tests() {
 
 /// chmod() - change file permissions by path
 fn test_chmod() {
-    let chmod_test_file = b"/chmod_test_file\0";
+    let chmod_test_file = c"/chmod_test_file";
     // Create file with 0644 permissions using O_CREAT
-    let fd = sys_open(chmod_test_file.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let fd = sys_open(chmod_test_file, O_CREAT | O_RDWR, 0o644);
     if fd < 0 {
         print(b"chmod test setup failed: open returned ");
         print_num(fd);
@@ -53,14 +53,14 @@ fn test_chmod() {
         sys_close(fd as u64);
 
         // Change permissions to 0755
-        let ret = sys_chmod(chmod_test_file.as_ptr(), 0o755);
+        let ret = sys_chmod(chmod_test_file, 0o755);
         if ret != 0 {
             print(b"CHMOD:FAIL: chmod returned ");
             print_num(ret);
         } else {
             // Verify with stat
             let mut statbuf = Stat::default();
-            let ret = sys_stat(chmod_test_file.as_ptr(), &mut statbuf as *mut Stat);
+            let ret = sys_stat(chmod_test_file, &mut statbuf as *mut Stat);
             if ret != 0 {
                 print(b"CHMOD:FAIL: stat returned ");
                 print_num(ret);
@@ -75,15 +75,15 @@ fn test_chmod() {
                 }
             }
         }
-        sys_unlink(chmod_test_file.as_ptr());
+        sys_unlink(chmod_test_file);
     }
 }
 
 /// fchmod() - change file permissions by fd
 fn test_fchmod() {
-    let fchmod_test_file = b"/fchmod_test_file\0";
+    let fchmod_test_file = c"/fchmod_test_file";
     // Create file with 0644 permissions
-    let fd = sys_open(fchmod_test_file.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let fd = sys_open(fchmod_test_file, O_CREAT | O_RDWR, 0o644);
     if fd < 0 {
         print(b"fchmod test setup failed: open returned ");
         print_num(fd);
@@ -96,7 +96,7 @@ fn test_fchmod() {
         } else {
             // Verify with stat
             let mut statbuf = Stat::default();
-            let ret = sys_stat(fchmod_test_file.as_ptr(), &mut statbuf as *mut Stat);
+            let ret = sys_stat(fchmod_test_file, &mut statbuf as *mut Stat);
             if ret != 0 {
                 print(b"FCHMOD:FAIL: stat returned ");
                 print_num(ret);
@@ -112,7 +112,7 @@ fn test_fchmod() {
             }
         }
         sys_close(fd as u64);
-        sys_unlink(fchmod_test_file.as_ptr());
+        sys_unlink(fchmod_test_file);
     }
 }
 
@@ -130,21 +130,21 @@ fn test_fchmod_ebadf() {
 
 /// chown() - change file ownership by path
 fn test_chown() {
-    let chown_test_file = b"/chown_test_file\0";
+    let chown_test_file = c"/chown_test_file";
     // Create test file
-    let fd = sys_open(chown_test_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(chown_test_file, O_CREAT | O_WRONLY, 0o644);
     if fd >= 0 {
         sys_close(fd as u64);
 
         // Change ownership to uid=1000, gid=1000
-        let ret = sys_chown(chown_test_file.as_ptr(), 1000, 1000);
+        let ret = sys_chown(chown_test_file, 1000, 1000);
         if ret != 0 {
             print(b"CHOWN:FAIL: chown returned ");
             print_num(ret);
         } else {
             // Verify with stat
             let mut stat_buf = Stat::default();
-            let ret = sys_stat(chown_test_file.as_ptr(), &mut stat_buf as *mut Stat);
+            let ret = sys_stat(chown_test_file, &mut stat_buf as *mut Stat);
             if ret != 0 {
                 print(b"CHOWN:FAIL: stat returned ");
                 print_num(ret);
@@ -157,14 +157,14 @@ fn test_chown() {
                 print_num(stat_buf.st_gid as i64);
             }
         }
-        sys_unlink(chown_test_file.as_ptr());
+        sys_unlink(chown_test_file);
     }
 }
 
 /// fchown() - change file ownership by fd
 fn test_fchown() {
-    let fchown_test_file = b"/fchown_test_file\0";
-    let fd = sys_open(fchown_test_file.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let fchown_test_file = c"/fchown_test_file";
+    let fd = sys_open(fchown_test_file, O_CREAT | O_RDWR, 0o644);
     if fd >= 0 {
         // Change ownership to uid=2000, gid=2000
         let ret = sys_fchown(fd as i32, 2000, 2000);
@@ -174,7 +174,7 @@ fn test_fchown() {
         } else {
             // Verify with stat
             let mut stat_buf = Stat::default();
-            let ret = sys_stat(fchown_test_file.as_ptr(), &mut stat_buf as *mut Stat);
+            let ret = sys_stat(fchown_test_file, &mut stat_buf as *mut Stat);
             if ret != 0 {
                 print(b"FCHOWN:FAIL: stat returned ");
                 print_num(ret);
@@ -188,7 +188,7 @@ fn test_fchown() {
             }
         }
         sys_close(fd as u64);
-        sys_unlink(fchown_test_file.as_ptr());
+        sys_unlink(fchown_test_file);
     }
 }
 
@@ -206,26 +206,26 @@ fn test_fchown_ebadf() {
 
 /// lchown() - change symlink ownership (not target)
 fn test_lchown() {
-    let lchown_target = b"/lchown_target\0";
-    let lchown_link = b"/lchown_link\0";
+    let lchown_target = c"/lchown_target";
+    let lchown_link = c"/lchown_link";
 
     // Create target file
-    let fd = sys_open(lchown_target.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(lchown_target, O_CREAT | O_WRONLY, 0o644);
     if fd >= 0 {
         sys_close(fd as u64);
 
         // Create symlink to target
-        let ret = sys_symlink(lchown_target.as_ptr(), lchown_link.as_ptr());
+        let ret = sys_symlink(lchown_target, lchown_link);
         if ret == 0 {
             // Change symlink ownership (should change symlink, not target)
-            let ret = sys_lchown(lchown_link.as_ptr(), 3000, 3000);
+            let ret = sys_lchown(lchown_link, 3000, 3000);
             if ret != 0 {
                 print(b"LCHOWN:FAIL: lchown returned ");
                 print_num(ret);
             } else {
                 // Use lstat to check symlink ownership
                 let mut stat_buf = Stat::default();
-                let ret = sys_lstat(lchown_link.as_ptr(), &mut stat_buf as *mut Stat);
+                let ret = sys_lstat(lchown_link, &mut stat_buf as *mut Stat);
                 if ret != 0 {
                     print(b"LCHOWN:FAIL: lstat returned ");
                     print_num(ret);
@@ -238,30 +238,30 @@ fn test_lchown() {
                     print_num(stat_buf.st_gid as i64);
                 }
             }
-            sys_unlink(lchown_link.as_ptr());
+            sys_unlink(lchown_link);
         }
-        sys_unlink(lchown_target.as_ptr());
+        sys_unlink(lchown_target);
     }
 }
 
 /// chown() with -1 to keep existing value
 fn test_chown_minus1() {
-    let chown_minus1_file = b"/chown_minus1_test\0";
-    let fd = sys_open(chown_minus1_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let chown_minus1_file = c"/chown_minus1_test";
+    let fd = sys_open(chown_minus1_file, O_CREAT | O_WRONLY, 0o644);
     if fd >= 0 {
         sys_close(fd as u64);
 
         // First set to known values
-        sys_chown(chown_minus1_file.as_ptr(), 100, 200);
+        sys_chown(chown_minus1_file, 100, 200);
 
         // Change only uid (gid = -1 means keep existing)
-        let ret = sys_chown(chown_minus1_file.as_ptr(), 150, 0xFFFFFFFF);
+        let ret = sys_chown(chown_minus1_file, 150, 0xFFFFFFFF);
         if ret != 0 {
             print(b"CHOWN_MINUS1:FAIL: chown returned ");
             print_num(ret);
         } else {
             let mut stat_buf = Stat::default();
-            let ret = sys_stat(chown_minus1_file.as_ptr(), &mut stat_buf as *mut Stat);
+            let ret = sys_stat(chown_minus1_file, &mut stat_buf as *mut Stat);
             if ret != 0 {
                 print(b"CHOWN_MINUS1:FAIL: stat returned ");
                 print_num(ret);
@@ -274,7 +274,7 @@ fn test_chown_minus1() {
                 print_num(stat_buf.st_gid as i64);
             }
         }
-        sys_unlink(chown_minus1_file.as_ptr());
+        sys_unlink(chown_minus1_file);
     }
 }
 
@@ -300,8 +300,8 @@ fn test_umask() {
 /// utimensat() - update file timestamps
 fn test_utimensat() {
     // Create a test file
-    let utimensat_file = b"/utimensat_test.txt\0";
-    let fd = sys_open(utimensat_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let utimensat_file = c"/utimensat_test.txt";
+    let fd = sys_open(utimensat_file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print(b"UTIMENSAT:FAIL: create file failed: ");
         print_num(fd);
@@ -319,7 +319,7 @@ fn test_utimensat() {
                 tv_nsec: 500000,
             }, // mtime
         ];
-        let ret = sys_utimensat(-100, utimensat_file.as_ptr(), times.as_ptr(), 0);
+        let ret = sys_utimensat(-100, Some(utimensat_file), times.as_ptr(), 0);
         if ret < 0 {
             print(b"UTIMENSAT:FAIL: set times failed: ");
             print_num(ret);
@@ -335,13 +335,13 @@ fn test_utimensat() {
                     tv_nsec: UTIME_OMIT,
                 }, // mtime = unchanged
             ];
-            let ret2 = sys_utimensat(-100, utimensat_file.as_ptr(), times_now.as_ptr(), 0);
+            let ret2 = sys_utimensat(-100, Some(utimensat_file), times_now.as_ptr(), 0);
             if ret2 < 0 {
                 print(b"UTIMENSAT:FAIL: UTIME_NOW failed: ");
                 print_num(ret2);
             } else {
                 // NULL times should set both to current time
-                let ret3 = sys_utimensat(-100, utimensat_file.as_ptr(), core::ptr::null(), 0);
+                let ret3 = sys_utimensat(-100, Some(utimensat_file), core::ptr::null(), 0);
                 if ret3 < 0 {
                     print(b"UTIMENSAT:FAIL: NULL times failed: ");
                     print_num(ret3);
@@ -350,7 +350,7 @@ fn test_utimensat() {
                 }
             }
         }
-        sys_unlink(utimensat_file.as_ptr());
+        sys_unlink(utimensat_file);
     }
 }
 
@@ -359,10 +359,10 @@ const AT_FDCWD: i32 = -100;
 
 /// fchmodat2() - change file permissions with flags
 fn test_fchmodat2() {
-    let fchmodat2_file = b"/fchmodat2_test.txt\0";
+    let fchmodat2_file = c"/fchmodat2_test.txt";
 
     // Create file with 0644 permissions
-    let fd = sys_open(fchmodat2_file.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let fd = sys_open(fchmodat2_file, O_CREAT | O_RDWR, 0o644);
     if fd < 0 {
         print(b"FCHMODAT2:FAIL: create file failed: ");
         print_num(fd);
@@ -371,17 +371,17 @@ fn test_fchmodat2() {
     sys_close(fd as u64);
 
     // Change permissions to 0755 using fchmodat2 with no flags
-    let ret = sys_fchmodat2(AT_FDCWD, fchmodat2_file.as_ptr(), 0o755, 0);
+    let ret = sys_fchmodat2(AT_FDCWD, fchmodat2_file, 0o755, 0);
     if ret != 0 {
         print(b"FCHMODAT2:FAIL: fchmodat2 returned ");
         print_num(ret);
-        sys_unlink(fchmodat2_file.as_ptr());
+        sys_unlink(fchmodat2_file);
         return;
     }
 
     // Verify with stat
     let mut statbuf = Stat::default();
-    let ret = sys_stat(fchmodat2_file.as_ptr(), &mut statbuf as *mut Stat);
+    let ret = sys_stat(fchmodat2_file, &mut statbuf as *mut Stat);
     if ret != 0 {
         print(b"FCHMODAT2:FAIL: stat returned ");
         print_num(ret);
@@ -394,15 +394,15 @@ fn test_fchmodat2() {
             print_num(perm as i64);
         }
     }
-    sys_unlink(fchmodat2_file.as_ptr());
+    sys_unlink(fchmodat2_file);
 }
 
 /// fchmodat2() with invalid flags should return EINVAL
 fn test_fchmodat2_invalid_flags() {
-    let fchmodat2_inv_file = b"/fchmodat2_inv_test.txt\0";
+    let fchmodat2_inv_file = c"/fchmodat2_inv_test.txt";
 
     // Create file
-    let fd = sys_open(fchmodat2_inv_file.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let fd = sys_open(fchmodat2_inv_file, O_CREAT | O_RDWR, 0o644);
     if fd < 0 {
         print(b"FCHMODAT2_INV:FAIL: create file failed: ");
         print_num(fd);
@@ -411,7 +411,7 @@ fn test_fchmodat2_invalid_flags() {
     sys_close(fd as u64);
 
     // Try fchmodat2 with invalid flags (0x12345678 is not valid)
-    let ret = sys_fchmodat2(AT_FDCWD, fchmodat2_inv_file.as_ptr(), 0o755, 0x12345678);
+    let ret = sys_fchmodat2(AT_FDCWD, fchmodat2_inv_file, 0o755, 0x12345678);
     if ret == -22 {
         // EINVAL = -22
         pass(b"FCHMODAT2_INV");
@@ -419,16 +419,16 @@ fn test_fchmodat2_invalid_flags() {
         print(b"FCHMODAT2_INV:FAIL: expected -22 (EINVAL), got ");
         print_num(ret);
     }
-    sys_unlink(fchmodat2_inv_file.as_ptr());
+    sys_unlink(fchmodat2_inv_file);
 }
 
 /// chroot() - change root directory
 fn test_chroot() {
     // Note: chroot requires CAP_SYS_CHROOT (or root), which we have in boot_tester
-    let chroot_dir = b"/chroot_test_dir\0";
+    let chroot_dir = c"/chroot_test_dir";
 
     // Create a directory for chroot
-    let ret = sys_mkdir(chroot_dir.as_ptr(), 0o755);
+    let ret = sys_mkdir(chroot_dir, 0o755);
     if ret != 0 && ret != -17 {
         // -17 = EEXIST, which is OK
         print(b"CHROOT:FAIL: mkdir returned ");
@@ -442,14 +442,14 @@ fn test_chroot() {
     // the root, 6 getcwd at the root
     let pid = sys_fork();
     if pid == 0 {
-        let ret = sys_chroot(chroot_dir.as_ptr());
+        let ret = sys_chroot(chroot_dir);
         if ret == -1 {
             sys_exit(1);
         } else if ret != 0 {
             sys_exit(2);
         }
         // /proc is outside the new root
-        if sys_open(b"/proc\0".as_ptr(), 0, 0) != -2 {
+        if sys_open(c"/proc", 0, 0) != -2 {
             sys_exit(3);
         }
         // The cwd ("/" of the old root) is outside the new one
@@ -460,15 +460,15 @@ fn test_chroot() {
         }
         // ".." at the root stays there: a file made in the new root is
         // found through "/.."
-        let fd = sys_open(b"/hk_in_root\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+        let fd = sys_open(c"/hk_in_root", O_CREAT | O_WRONLY, 0o644);
         sys_close(fd as u64);
-        let found = sys_open(b"/../hk_in_root\0".as_ptr(), 0, 0);
-        sys_unlink(b"/hk_in_root\0".as_ptr());
+        let found = sys_open(c"/../hk_in_root", 0, 0);
+        sys_unlink(c"/hk_in_root");
         if fd < 0 || found < 0 {
             sys_exit(5);
         }
         sys_close(found as u64);
-        sys_chdir(b"/\0".as_ptr());
+        sys_chdir(c"/");
         let n = sys_getcwd(buf.as_mut_ptr(), buf.len());
         if n != 2 || buf[..2] != *b"/\0" {
             sys_exit(6);

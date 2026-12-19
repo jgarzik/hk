@@ -350,7 +350,7 @@ fn garp_reply(name: &'static [u8]) -> bool {
         [2, 0x66, 0, 0, 0, 0xc],
     );
     // 10 s: the test must not outlast it
-    let lock = b"/proc/sys/net/ipv4/neigh/ip0/locktime\0";
+    let lock = c"/proc/sys/net/ipv4/neigh/ip0/locktime";
     t.ok(
         b"locktime",
         crate::proc::sysctl::write_file(lock, b"1000\n") > 0,

@@ -15,6 +15,7 @@
 //!   RCU-deferred free of SOCK_RCU_FREE sockets), not a grace period
 //!   later
 
+use core::ffi::CStr;
 use hk_syscall::{
     AF_INET, CLONE_NEWNET, SOCK_DGRAM, SOCK_RAW, sys_exit, sys_fork, sys_socket, sys_unshare,
 };
@@ -38,7 +39,7 @@ impl Stat {
             buf: [0; 1024],
             len: 0,
         };
-        let n = read_file(b"/proc/net/sockstat\0", &mut s.buf);
+        let n = read_file(c"/proc/net/sockstat", &mut s.buf);
         if n <= 0 || n as usize == s.buf.len() {
             return None;
         }
@@ -227,7 +228,7 @@ fn counts() {
 }
 
 const AF_PACKET: i32 = 17;
-const PING_RANGE: &[u8] = b"/proc/sys/net/ipv4/ping_group_range\0";
+const PING_RANGE: &CStr = c"/proc/sys/net/ipv4/ping_group_range";
 /// Sockets of each kind
 const EACH: usize = 4;
 

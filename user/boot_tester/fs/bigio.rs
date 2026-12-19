@@ -5,6 +5,7 @@
 use crate::helpers::msleep;
 use crate::helpers::{print, print_num, println};
 use crate::mm::mm_life::{SI_FREERAM, SI_TOTALRAM, exhaust_ok, sysinfo_ram};
+use core::ffi::CStr;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, sys_close,
     sys_exit, sys_fork, sys_mmap, sys_open, sys_pipe, sys_pread64, sys_read, sys_unlink, sys_wait4,
@@ -43,16 +44,12 @@ fn verdict(name: &[u8], why: &[u8], got: i64) {
 /// not count against that cap, and other files keep working
 fn test_ramfs_pages() {
     const N: &[u8] = b"BIGIO_RAMFS_PAGES";
-    let fd = sys_open(b"/ramfs_big\0".as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let fd = sys_open(c"/ramfs_big", O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if fd < 0 {
         return verdict(N, b"open", fd);
     }
     let n = write_mb(fd, 8);
-    let small = sys_open(
-        b"/ramfs_small\0".as_ptr(),
-        O_CREAT | O_RDWR | O_TRUNC,
-        0o644,
-    );
+    let small = sys_open(c"/ramfs_small", O_CREAT | O_RDWR | O_TRUNC, 0o644);
     let w = sys_write(small as u64, b"ok".as_ptr(), 2);
     let mut b = [0u8; 2];
     let r = sys_pread64(small as i32, b.as_mut_ptr(), 2, 0);
@@ -60,8 +57,8 @@ fn test_ramfs_pages() {
     let tail = sys_pread64(fd as i32, last.as_mut_ptr(), 1, (8 * MB - 1) as i64);
     sys_close(fd as u64);
     sys_close(small as u64);
-    sys_unlink(b"/ramfs_big\0".as_ptr());
-    sys_unlink(b"/ramfs_small\0".as_ptr());
+    sys_unlink(c"/ramfs_big");
+    sys_unlink(c"/ramfs_small");
     if n != 8 * MB as i64 {
         return verdict(N, b"big write", n);
     }
@@ -93,13 +90,13 @@ fn write_mb(fd: i64, mb: usize) -> i64 {
 }
 
 /// Directory every user may write in
-const RDIR: &[u8] = b"/ramfs_t\0";
-const RFILE: &[u8] = b"/ramfs_t/f\0";
+const RDIR: &CStr = c"/ramfs_t";
+const RFILE: &CStr = c"/ramfs_t/f";
 
 /// Run `f` as an unprivileged user (nobody) in a child; its exit status
 fn as_nobody(f: fn() -> i32) -> i32 {
-    hk_syscall::sys_mkdir(RDIR.as_ptr(), 0o777);
-    hk_syscall::sys_chmod(RDIR.as_ptr(), 0o777);
+    hk_syscall::sys_mkdir(RDIR, 0o777);
+    hk_syscall::sys_chmod(RDIR, 0o777);
     let pid = sys_fork();
     if pid == 0 {
         if hk_syscall::sys_setresuid(65534, 65534, 65534) != 0 {
@@ -109,7 +106,7 @@ fn as_nobody(f: fn() -> i32) -> i32 {
     }
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
-    hk_syscall::sys_rmdir(RDIR.as_ptr());
+    hk_syscall::sys_rmdir(RDIR);
     st
 }
 
@@ -120,13 +117,13 @@ fn test_ramfs_unlink() {
     fn body() -> i32 {
         let mut base = 0;
         for i in 0..50 {
-            let fd = sys_open(RFILE.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+            let fd = sys_open(RFILE, O_CREAT | O_RDWR | O_TRUNC, 0o644);
             if fd < 0 {
                 return 1;
             }
             let n = write_mb(fd, 4);
             sys_close(fd as u64);
-            sys_unlink(RFILE.as_ptr());
+            sys_unlink(RFILE);
             if n != 4 * MB as i64 {
                 return 2;
             }
@@ -160,7 +157,7 @@ fn test_ramfs_full() {
     }
     fn body() -> i32 {
         const ENOSPC: i64 = -28;
-        let fd = sys_open(RFILE.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+        let fd = sys_open(RFILE, O_CREAT | O_RDWR | O_TRUNC, 0o644);
         if fd < 0 {
             return 1;
         }
@@ -179,7 +176,7 @@ fn test_ramfs_full() {
             }
         };
         sys_close(fd as u64);
-        sys_unlink(RFILE.as_ptr());
+        sys_unlink(RFILE);
         if err != ENOSPC {
             return 2;
         }
@@ -196,10 +193,10 @@ fn test_ramfs_full() {
         if pid < 0 || st != 7 << 8 {
             return 4;
         }
-        let fd = sys_open(RFILE.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+        let fd = sys_open(RFILE, O_CREAT | O_RDWR | O_TRUNC, 0o644);
         let n = write_mb(fd, 4);
         sys_close(fd as u64);
-        sys_unlink(RFILE.as_ptr());
+        sys_unlink(RFILE);
         if n != 4 * MB as i64 {
             return 5;
         }
@@ -261,11 +258,11 @@ fn test_file() {
     for (i, b) in w.iter_mut().enumerate() {
         *b = pattern(i);
     }
-    let path = b"/tmp/bigio\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o600);
+    let path = c"/tmp/bigio";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o600);
     let why = file_check(fd, w, r);
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     match why {
         Ok(()) => verdict(NAME, b"", 0),
         Err((w, got)) => verdict(NAME, w, got),
@@ -308,7 +305,7 @@ fn test_null() {
     let Some(w) = map(len) else {
         return verdict(NAME, b"mmap", -1);
     };
-    let fd = sys_open(b"/dev/null\0".as_ptr(), O_RDWR, 0);
+    let fd = sys_open(c"/dev/null", O_RDWR, 0);
     let n = sys_write(fd as u64, w.as_ptr(), len as u64);
     sys_close(fd as u64);
     if n == len as i64 {

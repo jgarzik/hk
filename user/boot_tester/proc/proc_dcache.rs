@@ -9,6 +9,8 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, print, print_num, println};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     O_DIRECTORY, O_RDONLY, PR_SET_DUMPABLE, Stat, sys_close, sys_exit, sys_fork, sys_kill,
     sys_open, sys_pipe2, sys_prctl, sys_read, sys_readlink, sys_setgid, sys_setuid, sys_stat,
@@ -31,11 +33,11 @@ pub fn run_tests() {
 }
 
 /// openat2 from `dfd` with `flags` and `resolve`
-fn open2(dfd: i32, p: &[u8], flags: u64, resolve: u64) -> i64 {
+fn open2(dfd: i32, p: &CStr, flags: u64, resolve: u64) -> i64 {
     let mut b = [0u8; 24];
     b[..8].copy_from_slice(&flags.to_ne_bytes());
     b[16..].copy_from_slice(&resolve.to_ne_bytes());
-    hk_syscall::sys_openat2(dfd, p.as_ptr(), b.as_ptr(), 24)
+    hk_syscall::sys_openat2(dfd, p, b.as_ptr(), 24)
 }
 
 /// A process's /proc entries answer an RCU walk (Linux pid_revalidate
@@ -46,10 +48,10 @@ fn rcu_cached() -> R {
     const O_PATH: u64 = 0o10_000_000;
     const RESOLVE_CACHED: u64 = 0x20;
     const EAGAIN: i64 = -11;
-    let dir = sys_open(b"/proc/self\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let dir = sys_open(c"/proc/self", O_RDONLY | O_DIRECTORY, 0);
     check(b"open /proc/self", dir >= 0, dir)?;
-    let warm = |p: &[u8]| {
-        let fd = sys_open(p.as_ptr(), O_RDONLY, 0);
+    let warm = |p: &CStr| {
+        let fd = sys_open(p, O_RDONLY, 0);
         if fd >= 0 {
             sys_close(fd as u64);
         }
@@ -57,20 +59,20 @@ fn rcu_cached() -> R {
     };
     // Looked up, then again a clock tick later (the link's atime then
     // needs no update: relatime)
-    let ok = warm(b"/proc/self/status\0");
+    let ok = warm(c"/proc/self/status");
     crate::helpers::msleep(30);
-    let ok = ok && warm(b"/proc/self/status\0");
+    let ok = ok && warm(c"/proc/self/status");
     check(b"warm", ok, -1)?;
-    let r = open2(dir as i32, b"status\0", O_PATH, RESOLVE_CACHED);
+    let r = open2(dir as i32, c"status", O_PATH, RESOLVE_CACHED);
     let from_dir = r;
     if r >= 0 {
         sys_close(r as u64);
     }
-    let r = open2(-100, b"/proc/self/status\0", O_PATH, RESOLVE_CACHED);
+    let r = open2(-100, c"/proc/self/status", O_PATH, RESOLVE_CACHED);
     if r >= 0 {
         sys_close(r as u64);
     }
-    let fd0 = open2(-100, b"/proc/self/fd/0\0", O_PATH, RESOLVE_CACHED);
+    let fd0 = open2(-100, c"/proc/self/fd/0", O_PATH, RESOLVE_CACHED);
     if fd0 >= 0 {
         sys_close(fd0 as u64);
     }
@@ -97,7 +99,7 @@ fn flush_detach() -> R {
 
 /// Whether /proc/self/mountinfo shows a mount from source `src`
 fn mounted(src: &[u8]) -> bool {
-    let fd = sys_open(b"/proc/self/mountinfo\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/mountinfo", O_RDONLY, 0);
     if fd < 0 {
         return false;
     }
@@ -118,22 +120,14 @@ fn flush_detach_child() -> u64 {
     const CLONE_NEWNS: u64 = 0x0002_0000;
     const MS_REC: u64 = 16384;
     const MS_PRIVATE: u64 = 1 << 18;
-    let none = core::ptr::null();
     if hk_syscall::sys_unshare(CLONE_NEWNS) != 0
-        || hk_syscall::sys_mount(none, b"/\0".as_ptr(), none, MS_REC | MS_PRIVATE, 0) != 0
+        || hk_syscall::sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0
     {
         return 1;
     }
     let (pid, w) = waiting_child();
-    let mut b = [0u8; 64];
-    let dir = proc_path(&mut b, pid, b"");
-    let r = hk_syscall::sys_mount(
-        b"hkflushsrc\0".as_ptr(),
-        dir.as_ptr(),
-        b"tmpfs\0".as_ptr(),
-        0,
-        0,
-    );
+    let dir = proc_path(pid, b"");
+    let r = hk_syscall::sys_mount(Some(c"hkflushsrc"), &dir, Some(c"tmpfs"), 0, 0);
     let on = r == 0 && mounted(b" hkflushsrc ");
     sys_kill(pid, SIGKILL);
     let mut ws = 0i32;
@@ -145,39 +139,23 @@ fn flush_detach_child() -> u64 {
     if mounted(b" hkflushsrc ") {
         return 3;
     }
-    if stat(dir).err() != Some(ENOENT) {
+    if stat(&dir).err() != Some(ENOENT) {
         return 4;
     }
     0
 }
 
-fn stat(p: &[u8]) -> Result<Stat, i64> {
+fn stat(p: &CStr) -> Result<Stat, i64> {
     let mut st = Stat::default();
-    match sys_stat(p.as_ptr(), &mut st) {
+    match sys_stat(p, &mut st) {
         0 => Ok(st),
         e => Err(e),
     }
 }
 
-/// "/proc/<n>/<rest>" NUL-terminated in `buf`
-fn proc_path<'a>(buf: &'a mut [u8; 64], n: i64, rest: &[u8]) -> &'a [u8] {
-    let mut d = [0u8; 20];
-    let (mut v, mut k) = (n as u64, 0);
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    let mut i = 0;
-    for &c in b"/proc/".iter().chain(d[..k].iter().rev()).chain(rest) {
-        buf[i] = c;
-        i += 1;
-    }
-    buf[i] = 0;
-    &buf[..=i]
+/// /proc/<n><rest>
+fn proc_path(n: i64, rest: &[u8]) -> Path {
+    Path::new().add(b"/proc/").add(n).add(rest)
 }
 
 /// A child that waits until its stdin pipe closes or it is killed
@@ -198,10 +176,8 @@ fn waiting_child() -> (i64, i32) {
 /// Looked up while the process lived, gone once it is reaped
 fn pid_gone() -> R {
     let (pid, w) = waiting_child();
-    let mut b = [0u8; 64];
-    let dir = proc_path(&mut b, pid, b"");
-    let mut b2 = [0u8; 64];
-    let status = proc_path(&mut b2, pid, b"/status");
+    let dir = proc_path(pid, b"");
+    let status = proc_path(pid, b"/status");
     let alive = stat(&dir).is_ok() && stat(&status).is_ok();
     sys_kill(pid, SIGKILL);
     let mut ws = 0i32;
@@ -217,16 +193,9 @@ fn pid_gone() -> R {
 fn open_reaped() -> R {
     const ESRCH: i64 = -3;
     let (pid, w) = waiting_child();
-    let mut b = [0u8; 64];
-    let mut b2 = [0u8; 64];
-    let mut b3 = [0u8; 64];
-    let status = sys_open(proc_path(&mut b, pid, b"/status").as_ptr(), O_RDONLY, 0);
-    let st = sys_open(proc_path(&mut b2, pid, b"/stat").as_ptr(), O_RDONLY, 0);
-    let dir = sys_open(
-        proc_path(&mut b3, pid, b"").as_ptr(),
-        O_RDONLY | O_DIRECTORY,
-        0,
-    );
+    let status = sys_open(&proc_path(pid, b"/status"), O_RDONLY, 0);
+    let st = sys_open(&proc_path(pid, b"/stat"), O_RDONLY, 0);
+    let dir = sys_open(&proc_path(pid, b""), O_RDONLY | O_DIRECTORY, 0);
     sys_kill(pid, SIGKILL);
     let mut ws = 0i32;
     sys_wait4(pid, &mut ws, 0, 0);
@@ -252,34 +221,17 @@ fn open_reaped() -> R {
 
 /// /proc/self/fd/N and fdinfo/N go with the fd
 fn fd_closed() -> R {
-    let fd = sys_open(b"/proc/self/status\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/status", O_RDONLY, 0);
     check(b"open", fd >= 0, fd)?;
     let me = hk_syscall::sys_getpid();
-    let mut b = [0u8; 64];
-    let mut rest = *b"/fd/\0\0\0\0";
-    let mut rest2 = *b"/fdinfo/\0\0\0\0";
-    let (mut v, mut d, mut k) = (fd as u32, [0u8; 4], 0);
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in 0..k {
-        rest[4 + i] = d[k - 1 - i];
-        rest2[8 + i] = d[k - 1 - i];
-    }
-    let link = proc_path(&mut b, me, &rest[..4 + k]);
-    let mut b2 = [0u8; 64];
-    let info = proc_path(&mut b2, me, &rest2[..8 + k]);
+    let link = proc_path(me, b"/fd/").add(fd);
+    let info = proc_path(me, b"/fdinfo/").add(fd);
     let open = stat(&link).is_ok() && stat(&info).is_ok();
     sys_close(fd as u64);
     check(b"open entries", open, -1)?;
     check(b"link gone", stat(&link).err() == Some(ENOENT), -1)?;
     let mut t = [0u8; 32];
-    let r = sys_readlink(link.as_ptr(), t.as_mut_ptr(), t.len() as u64);
+    let r = sys_readlink(&link, t.as_mut_ptr(), t.len() as u64);
     check(b"readlink gone", r == ENOENT, r)?;
     check(b"fdinfo gone", stat(&info).err() == Some(ENOENT), -1)
 }
@@ -304,8 +256,7 @@ fn owner_refresh() -> R {
         sys_exit(0);
     }
     let mut b = [0u8; 1];
-    let mut pb = [0u8; 64];
-    let env = proc_path(&mut pb, pid, b"/environ");
+    let env = proc_path(pid, b"/environ");
     sys_read(done[0] as u64, b.as_mut_ptr(), 1);
     let before = stat(&env).map_or(-1, |s| s.st_uid as i64);
     sys_write(go[1] as u64, b"g".as_ptr(), 1);
@@ -323,15 +274,15 @@ fn owner_refresh() -> R {
 
 /// Distinct entries have distinct inode numbers
 fn ino_unique() -> R {
-    let ino = |p: &[u8]| stat(p).map_or(0, |s| s.st_ino);
-    let task = ino(b"/proc/self/task\0");
-    let status = ino(b"/proc/self/status\0");
+    let ino = |p: &CStr| stat(p).map_or(0, |s| s.st_ino);
+    let task = ino(c"/proc/self/task");
+    let status = ino(c"/proc/self/status");
     check(b"task vs status", task != 0 && task != status, task as i64)?;
-    let fd0 = ino(b"/proc/self/fd/0\0");
-    let info0 = ino(b"/proc/self/fdinfo/0\0");
+    let fd0 = ino(c"/proc/self/fd/0");
+    let info0 = ino(c"/proc/self/fdinfo/0");
     check(b"fd vs fdinfo", fd0 != 0 && fd0 != info0, fd0 as i64)?;
-    let init = ino(b"/proc/1\0");
-    let me = ino(b"/proc/self/\0");
+    let init = ino(c"/proc/1");
+    let me = ino(c"/proc/self/");
     check(
         b"pid dirs",
         init != 0 && (init != me || hk_syscall::sys_getpid() == 1),
@@ -341,7 +292,7 @@ fn ino_unique() -> R {
 
 /// nr_dentry of /proc/sys/fs/dentry-state
 fn nr_dentry() -> i64 {
-    let fd = sys_open(b"/proc/sys/fs/dentry-state\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/sys/fs/dentry-state", O_RDONLY, 0);
     let mut b = [0u8; 128];
     let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
     sys_close(fd as u64);
@@ -359,31 +310,17 @@ fn nr_dentry() -> i64 {
 /// both kernels, ramfs ones are pinned on Linux: 120 /proc/self/fd/N
 /// looked up), while a mount's place and what is open stay
 fn drop_dentries() -> R {
-    let mp = b"/tmp/dcm\0";
-    hk_syscall::sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    hk_syscall::sys_mkdir(mp.as_ptr(), 0o755);
-    let mounted = hk_syscall::sys_mount(b"none\0".as_ptr(), mp.as_ptr(), b"ramfs\0".as_ptr(), 0, 0);
+    let mp = c"/tmp/dcm";
+    hk_syscall::sys_mkdir(c"/tmp", 0o1777);
+    hk_syscall::sys_mkdir(mp, 0o755);
+    let mounted = hk_syscall::sys_mount(Some(c"none"), mp, Some(c"ramfs"), 0, 0);
     let me = hk_syscall::sys_getpid();
     let mut fds = [0i64; 120];
     for f in fds.iter_mut() {
-        *f = sys_open(b"/proc/self/status\0".as_ptr(), O_RDONLY, 0);
+        *f = sys_open(c"/proc/self/status", O_RDONLY, 0);
     }
     for &f in &fds {
-        let mut b = [0u8; 64];
-        let mut rest = *b"/fd/\0\0\0\0";
-        let (mut v, mut d, mut k) = (f as u32, [0u8; 4], 0);
-        loop {
-            d[k] = b'0' + (v % 10) as u8;
-            k += 1;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        for i in 0..k {
-            rest[4 + i] = d[k - 1 - i];
-        }
-        let _ = stat(proc_path(&mut b, me, &rest[..4 + k]));
+        let _ = stat(&proc_path(me, b"/fd/").add(f));
     }
     let before = nr_dentry();
     // Until they go: drop_caches is best effort. A pass may only clear
@@ -393,7 +330,7 @@ fn drop_dentries() -> R {
     let tries = if host_mode() { 8 } else { 2 };
     let (mut w, mut after) = (0, before);
     for _ in 0..tries {
-        let fd = sys_open(b"/proc/sys/vm/drop_caches\0".as_ptr(), 1, 0);
+        let fd = sys_open(c"/proc/sys/vm/drop_caches", 1, 0);
         w = sys_write(fd as u64, b"2\n".as_ptr(), 2);
         sys_close(fd as u64);
         after = nr_dentry();
@@ -401,15 +338,15 @@ fn drop_dentries() -> R {
             break;
         }
     }
-    let still = match (stat(mp), stat(b"/tmp\0")) {
+    let still = match (stat(mp), stat(c"/tmp")) {
         (Ok(a), Ok(b)) => a.st_dev != b.st_dev,
         _ => false,
     };
     for &f in &fds {
         sys_close(f as u64);
     }
-    hk_syscall::sys_umount2(mp.as_ptr(), 0);
-    hk_syscall::sys_rmdir(mp.as_ptr());
+    hk_syscall::sys_umount2(mp, 0);
+    hk_syscall::sys_rmdir(mp);
     check(b"mount", mounted == 0, mounted)?;
     check(b"write", w == 2, w)?;
     if before - after < 100 {
@@ -425,7 +362,7 @@ fn drop_dentries() -> R {
 
 fn drop_caches2() {
     for _ in 0..2 {
-        let fd = sys_open(b"/proc/sys/vm/drop_caches\0".as_ptr(), 1, 0);
+        let fd = sys_open(c"/proc/sys/vm/drop_caches", 1, 0);
         sys_write(fd as u64, b"2\n".as_ptr(), 2);
         sys_close(fd as u64);
     }
@@ -435,38 +372,25 @@ fn drop_caches2() {
 /// shrink_dcache_for_umount): a procfs mounted, 60 entries looked up,
 /// unmounted, leaves nr_dentry where it was
 fn umount_freed() -> R {
-    let mp = b"/tmp/dlk\0";
-    hk_syscall::sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    hk_syscall::sys_mkdir(mp.as_ptr(), 0o755);
+    let mp = c"/tmp/dlk";
+    hk_syscall::sys_mkdir(c"/tmp", 0o1777);
+    hk_syscall::sys_mkdir(mp, 0o755);
     drop_caches2();
     let before = nr_dentry();
-    let r = hk_syscall::sys_mount(b"proc\0".as_ptr(), mp.as_ptr(), b"proc\0".as_ptr(), 0, 0);
+    let r = hk_syscall::sys_mount(Some(c"proc"), mp, Some(c"proc"), 0, 0);
     let mut fds = [0i64; 60];
     for f in fds.iter_mut() {
-        *f = sys_open(b"/tmp/dlk/self/status\0".as_ptr(), O_RDONLY, 0);
+        *f = sys_open(c"/tmp/dlk/self/status", O_RDONLY, 0);
     }
-    let mut p = *b"/tmp/dlk/self/fd/\0\0\0\0";
     for &f in &fds {
-        let (mut v, mut d, mut k) = (f as u32, [0u8; 4], 0);
-        loop {
-            d[k] = b'0' + (v % 10) as u8;
-            k += 1;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        for i in 0..k {
-            p[17 + i] = d[k - 1 - i];
-        }
-        p[17 + k] = 0;
-        let _ = stat(&p[..18 + k]);
+        let p: Path = Path::new().add(b"/tmp/dlk/self/fd/").add(f);
+        let _ = stat(&p);
     }
     for &f in &fds {
         sys_close(f as u64);
     }
-    let u = hk_syscall::sys_umount2(mp.as_ptr(), 0);
-    hk_syscall::sys_rmdir(mp.as_ptr());
+    let u = hk_syscall::sys_umount2(mp, 0);
+    hk_syscall::sys_rmdir(mp);
     drop_caches2();
     let after = nr_dentry();
     check(b"mount", r == 0, r)?;

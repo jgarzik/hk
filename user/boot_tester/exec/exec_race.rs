@@ -42,9 +42,8 @@ pub fn run_tests() {
 }
 
 fn exec_true() -> ! {
-    let argv: [*const u8; 2] = [b"true\0".as_ptr(), core::ptr::null()];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    sys_execve(b"/bin/busybox\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+    let argv = [c"true"];
+    sys_execve(c"/bin/busybox", &argv, &[]);
     sys_exit(127)
 }
 

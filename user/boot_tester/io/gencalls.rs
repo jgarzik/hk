@@ -49,7 +49,7 @@ fn int_args() {
 }
 
 fn dup() {
-    let fd = sys_open(b"/test.txt\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/test.txt", O_RDONLY, 0);
     if fd < 0 {
         verdict_detail(b"GEN_DUP", false, fd);
         return;
@@ -79,15 +79,8 @@ fn getcwd() {
 fn execveat() {
     let pid = sys_fork();
     if pid == 0 {
-        let argv = [b"true\0".as_ptr(), core::ptr::null()];
-        let envp = [core::ptr::null()];
-        let r = sys_execveat(
-            AT_FDCWD,
-            b"/bin/busybox\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-            0,
-        );
+        let argv = [c"true"];
+        let r = sys_execveat(AT_FDCWD, c"/bin/busybox", &argv, &[], 0);
         sys_exit((-r) as u64 & 0x7f | 0x80);
     }
     let mut st = 0i32;

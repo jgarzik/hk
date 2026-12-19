@@ -6,6 +6,7 @@
 //! - processes sharing one open file (fork) never read the same data
 
 use crate::harness::verdict;
+use core::ffi::CStr;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
     PROT_READ, PROT_WRITE, SEEK_CUR, Stat, sys_close, sys_exit, sys_fork, sys_fstat, sys_lseek,
@@ -28,8 +29,8 @@ pub fn run_tests() {
 /// do_mmap refuses only an append-only inode, IS_APPEND, not the open
 /// flag); stores through it reach the file
 fn test_append_mmap() {
-    let path = b"/tmp/append_map\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC | O_APPEND, 0o644);
+    let path = c"/tmp/append_map";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC | O_APPEND, 0o644);
     if fd < 0 {
         return verdict(b"APPEND_MMAP_SHARED", false, fd);
     }
@@ -44,7 +45,7 @@ fn test_append_mmap() {
         sys_pread64(fd as i32, buf.as_mut_ptr(), 4, 0);
     }
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     verdict(b"APPEND_MMAP_SHARED", m >= 0 && &buf == b"MAP!", m);
 }
 
@@ -57,8 +58,8 @@ fn size_of(fd: i64) -> i64 {
 }
 
 /// Child: append NREC records of `tag` through its own O_APPEND fd
-fn appender(path: &[u8], tag: u8) -> ! {
-    let fd = sys_open(path.as_ptr(), O_WRONLY | O_APPEND, 0);
+fn appender(path: &CStr, tag: u8) -> ! {
+    let fd = sys_open(path, O_WRONLY | O_APPEND, 0);
     if fd < 0 {
         sys_exit(2);
     }
@@ -75,8 +76,8 @@ fn appender(path: &[u8], tag: u8) -> ! {
 /// Two processes append 1000 fixed-size records each: the size is exact
 /// and every record is intact
 fn test_append_race() {
-    let path = b"/tmp/append_race\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let path = c"/tmp/append_race";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if fd < 0 {
         return verdict(b"APPEND_RACE", false, fd);
     }
@@ -111,7 +112,7 @@ fn test_append_race() {
         count[(t - b'A') as usize] += 1;
     }
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     let ok = sa == 0 && sb == 0 && size == (2 * NREC * REC) as i64 && bad == 0;
     verdict(
         b"APPEND_RACE",
@@ -124,8 +125,8 @@ const BIG: usize = 1 << 20;
 
 /// Child: one 1 MiB O_APPEND write from untouched anonymous memory (the
 /// copy faults in every page) racing NREC small appends
-fn big_appender(path: &[u8]) -> ! {
-    let fd = sys_open(path.as_ptr(), O_WRONLY | O_APPEND, 0);
+fn big_appender(path: &CStr) -> ! {
+    let fd = sys_open(path, O_WRONLY | O_APPEND, 0);
     let buf = sys_mmap(0, BIG as u64, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if fd < 0 || buf < 0 {
         sys_exit(2);
@@ -137,8 +138,8 @@ fn big_appender(path: &[u8]) -> ! {
 /// The big write lands in one piece (writes are atomic under i_rwsem),
 /// the records around it stay intact, nothing deadlocks
 fn test_faulting_writer() {
-    let path = b"/tmp/append_fault\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let path = c"/tmp/append_fault";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if fd < 0 {
         return verdict(b"APPEND_FAULTING_WRITER", false, fd);
     }
@@ -180,7 +181,7 @@ fn test_faulting_writer() {
         }
     }
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     let ok = sa == 0 && sb == 0 && size == (BIG + NREC * REC) as i64;
     verdict(
         b"APPEND_FAULTING_WRITER",
@@ -192,8 +193,8 @@ fn test_faulting_writer() {
 /// O_APPEND: write() leaves the position at the end, pwrite() appends
 /// regardless of its offset
 fn test_append_pwrite() {
-    let path = b"/tmp/append_pw\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC | O_APPEND, 0o644);
+    let path = c"/tmp/append_pw";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC | O_APPEND, 0o644);
     if fd < 0 {
         return verdict(b"APPEND_PWRITE", false, fd);
     }
@@ -203,7 +204,7 @@ fn test_append_pwrite() {
     let mut buf = [0u8; 8];
     let n = sys_pread64(fd as i32, buf.as_mut_ptr(), buf.len() as u64, 0);
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     let ok = pos == 3 && w == 2 && n == 5 && &buf[..5] == b"abcXY";
     verdict(b"APPEND_PWRITE", ok, n * 100 + pos);
 }
@@ -225,8 +226,8 @@ fn reader(fd: i64) -> (u64, u64) {
 /// Parent and child read one shared open file concurrently: together
 /// they see every record exactly once
 fn test_shared_pos() {
-    let path = b"/tmp/shared_pos\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let path = c"/tmp/shared_pos";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if fd < 0 {
         return verdict(b"SHARED_FPOS", false, fd);
     }
@@ -236,7 +237,7 @@ fn test_shared_pos() {
         sys_write(fd as u64, rec.as_ptr(), SREC as u64);
     }
     sys_close(fd as u64);
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(path, O_RDONLY, 0);
     let mut p = [0i32; 2];
     sys_pipe(p.as_mut_ptr());
     let pid = sys_fork();
@@ -254,7 +255,7 @@ fn test_shared_pos() {
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     let n = mine.0 + u64::from_ne_bytes(out[..8].try_into().unwrap());
     let sum = mine.1 + u64::from_ne_bytes(out[8..].try_into().unwrap());
     let want = (SNREC * (SNREC - 1) / 2) as u64;

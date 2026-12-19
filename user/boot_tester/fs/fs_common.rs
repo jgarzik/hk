@@ -4,6 +4,8 @@
 //! to run identically on ramfs, vfat, or any other filesystem.
 
 use crate::helpers::{print, print_cstr, print_num, println};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET, sys_close,
     sys_ftruncate, sys_lseek, sys_mkdir, sys_mknod, sys_open, sys_read, sys_rename, sys_rmdir,
@@ -14,40 +16,16 @@ use hk_syscall::{
 /// Returns a slice containing the null-terminated path.
 ///
 /// Example: make_path(b"/vfat_test", b"testdir", buf) -> "/vfat_test/testdir\0"
-fn make_path<'a>(prefix: &[u8], suffix: &[u8], buf: &'a mut [u8; 128]) -> &'a [u8] {
-    let mut i = 0;
-
-    // Copy prefix (skip null terminator if present)
-    for &b in prefix {
-        if b == 0 {
-            break;
-        }
-        buf[i] = b;
-        i += 1;
-    }
-
-    // Add separator if prefix doesn't end with / and suffix doesn't start with /
-    if i > 0 && buf[i - 1] != b'/' && !suffix.is_empty() && suffix[0] != b'/' {
-        buf[i] = b'/';
-        i += 1;
-    }
-
-    // Copy suffix (skip null terminator if present)
-    for &b in suffix {
-        if b == 0 {
-            break;
-        }
-        buf[i] = b;
-        i += 1;
-    }
-
-    // Null terminate
-    buf[i] = 0;
-    &buf[..=i]
+fn make_path(prefix: &CStr, suffix: &[u8]) -> Path {
+    let pre = prefix.to_bytes();
+    let joined =
+        pre.is_empty() || pre.ends_with(b"/") || suffix.is_empty() || suffix.starts_with(b"/");
+    let sep: &[u8] = if joined { b"" } else { b"/" };
+    Path::new().add(pre).add(sep).add(suffix)
 }
 
 /// getdents64 resume/rewind/seekdir/unlink-walk on 40 entries
-fn test_getdents(prefix: &[u8], fs_name: &[u8]) {
+fn test_getdents(prefix: &CStr, fs_name: &[u8]) {
     let mut name = [0u8; 32];
     let mut i = 0;
     for &b in fs_name.iter().take_while(|&&b| b != 0).chain(b"_GETDENTS") {
@@ -74,7 +52,7 @@ fn print_marker(fs_name: &[u8], test_name: &[u8], success: bool) {
 /// # Arguments
 /// * `prefix` - Base path (e.g., "" for root, "/vfat_test" for mounted vfat)
 /// * `fs_name` - Filesystem name for test output (e.g., "RAMFS", "VFAT")
-pub fn run_normalized_tests(prefix: &[u8], fs_name: &[u8]) {
+pub fn run_normalized_tests(prefix: &CStr, fs_name: &[u8]) {
     print(b"=== Running normalized tests on ");
     print_cstr(fs_name);
     println(b" ===");
@@ -100,14 +78,13 @@ pub fn run_normalized_tests(prefix: &[u8], fs_name: &[u8]) {
 /// lseek as Linux generic_file_llseek_size: below 0 or past s_maxbytes
 /// is EINVAL (vfat: 4 GiB - 1); SEEK_DATA/SEEK_HOLE see one data run
 /// and the end as the hole, ENXIO at or past the end
-fn test_lseek_limits(prefix: &[u8], fs_name: &[u8]) {
+fn test_lseek_limits(prefix: &CStr, fs_name: &[u8]) {
     const EINVAL: i64 = -22;
     const ENXIO: i64 = -6;
     const SEEK_DATA: i32 = 3;
     const SEEK_HOLE: i32 = 4;
-    let mut path_buf = [0u8; 128];
-    let test_file = make_path(prefix, b"norm_lseek_lim.txt", &mut path_buf);
-    let fd = sys_open(test_file.as_ptr(), O_CREAT | O_RDWR, 0o644) as i32;
+    let test_file = make_path(prefix, b"norm_lseek_lim.txt");
+    let fd = sys_open(&test_file, O_CREAT | O_RDWR, 0o644) as i32;
     let step = (|| {
         if fd < 0 {
             return 1;
@@ -133,7 +110,7 @@ fn test_lseek_limits(prefix: &[u8], fs_name: &[u8]) {
     if fd >= 0 {
         sys_close(fd as u64);
     }
-    sys_unlink(test_file.as_ptr());
+    sys_unlink(&test_file);
     if step != 0 {
         print(b"  lseek limits step ");
         print_num(step);
@@ -146,13 +123,12 @@ fn test_lseek_limits(prefix: &[u8], fs_name: &[u8]) {
 /// inode_newsize_ok): an end past LLONG_MAX is EINVAL; a write crossing
 /// RLIMIT_FSIZE is cut short at it, and one at it is SIGXFSZ (which
 /// kills); on vfat, growing past 4 GiB - 1 (s_maxbytes) is EFBIG
-fn test_write_limits(prefix: &[u8], fs_name: &[u8]) {
+fn test_write_limits(prefix: &CStr, fs_name: &[u8]) {
     const EINVAL: i64 = -22;
     const EFBIG: i64 = -27;
     const SIGXFSZ: i32 = 25;
-    let mut path_buf = [0u8; 128];
-    let test_file = make_path(prefix, b"norm_limits.txt", &mut path_buf);
-    let fd = sys_open(test_file.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let test_file = make_path(prefix, b"norm_limits.txt");
+    let fd = sys_open(&test_file, O_CREAT | O_RDWR, 0o644);
     let buf = [b'z'; 200];
     let step = (|| {
         if fd < 0 {
@@ -206,7 +182,7 @@ fn test_write_limits(prefix: &[u8], fs_name: &[u8]) {
     if fd >= 0 {
         sys_close(fd as u64);
     }
-    sys_unlink(test_file.as_ptr());
+    sys_unlink(&test_file);
     if step != 0 {
         print(b"  write limits step ");
         print_num(step);
@@ -216,14 +192,13 @@ fn test_write_limits(prefix: &[u8], fs_name: &[u8]) {
 }
 
 /// Test: mkdir - create a directory
-fn test_mkdir(prefix: &[u8], fs_name: &[u8]) {
-    let mut path_buf = [0u8; 128];
-    let test_dir = make_path(prefix, b"norm_testdir", &mut path_buf);
+fn test_mkdir(prefix: &CStr, fs_name: &[u8]) {
+    let test_dir = make_path(prefix, b"norm_testdir");
 
-    let ret = sys_mkdir(test_dir.as_ptr(), 0o755);
+    let ret = sys_mkdir(&test_dir, 0o755);
     if ret == 0 {
         // Verify by opening as directory
-        let fd = sys_open(test_dir.as_ptr(), O_DIRECTORY, 0);
+        let fd = sys_open(&test_dir, O_DIRECTORY, 0);
         if fd >= 0 {
             sys_close(fd as u64);
             print_marker(fs_name, b"MKDIR", true);
@@ -233,7 +208,7 @@ fn test_mkdir(prefix: &[u8], fs_name: &[u8]) {
             print_marker(fs_name, b"MKDIR", false);
         }
         // Cleanup
-        sys_rmdir(test_dir.as_ptr());
+        sys_rmdir(&test_dir);
     } else {
         print(b"  mkdir returned ");
         print_num(ret);
@@ -242,12 +217,11 @@ fn test_mkdir(prefix: &[u8], fs_name: &[u8]) {
 }
 
 /// Test: rmdir - remove empty directory
-fn test_rmdir(prefix: &[u8], fs_name: &[u8]) {
-    let mut path_buf = [0u8; 128];
-    let test_dir = make_path(prefix, b"norm_rmdir_test", &mut path_buf);
+fn test_rmdir(prefix: &CStr, fs_name: &[u8]) {
+    let test_dir = make_path(prefix, b"norm_rmdir_test");
 
     // Create directory first
-    let ret = sys_mkdir(test_dir.as_ptr(), 0o755);
+    let ret = sys_mkdir(&test_dir, 0o755);
     if ret != 0 {
         print(b"  setup failed: mkdir returned ");
         print_num(ret);
@@ -256,10 +230,10 @@ fn test_rmdir(prefix: &[u8], fs_name: &[u8]) {
     }
 
     // Remove it
-    let ret = sys_rmdir(test_dir.as_ptr());
+    let ret = sys_rmdir(&test_dir);
     if ret == 0 {
         // Verify it's gone (open should fail with ENOENT)
-        let fd = sys_open(test_dir.as_ptr(), O_DIRECTORY, 0);
+        let fd = sys_open(&test_dir, O_DIRECTORY, 0);
         if fd == -2 {
             // ENOENT
             print_marker(fs_name, b"RMDIR", true);
@@ -279,13 +253,11 @@ fn test_rmdir(prefix: &[u8], fs_name: &[u8]) {
 }
 
 /// Test: rmdir on non-empty directory should fail with ENOTEMPTY
-fn test_rmdir_nonempty(prefix: &[u8], fs_name: &[u8]) {
-    let mut parent_buf = [0u8; 128];
-    let mut child_buf = [0u8; 128];
-    let parent_dir = make_path(prefix, b"norm_nonempty", &mut parent_buf);
+fn test_rmdir_nonempty(prefix: &CStr, fs_name: &[u8]) {
+    let parent_dir = make_path(prefix, b"norm_nonempty");
 
     // Create parent directory
-    let ret = sys_mkdir(parent_dir.as_ptr(), 0o755);
+    let ret = sys_mkdir(&parent_dir, 0o755);
     if ret != 0 {
         print(b"  setup failed: mkdir parent returned ");
         print_num(ret);
@@ -294,18 +266,18 @@ fn test_rmdir_nonempty(prefix: &[u8], fs_name: &[u8]) {
     }
 
     // Create a file inside
-    let child_file = make_path(prefix, b"norm_nonempty/file", &mut child_buf);
-    let ret = sys_mknod(child_file.as_ptr(), 0o100644, 0);
+    let child_file = make_path(prefix, b"norm_nonempty/file");
+    let ret = sys_mknod(&child_file, 0o100644, 0);
     if ret != 0 {
         print(b"  setup failed: mknod child returned ");
         print_num(ret);
-        sys_rmdir(parent_dir.as_ptr());
+        sys_rmdir(&parent_dir);
         print_marker(fs_name, b"RMDIR_NONEMPTY", false);
         return;
     }
 
     // Try to remove parent - should fail with ENOTEMPTY (-39)
-    let ret = sys_rmdir(parent_dir.as_ptr());
+    let ret = sys_rmdir(&parent_dir);
     if ret == -39 {
         print_marker(fs_name, b"RMDIR_NONEMPTY", true);
     } else {
@@ -315,18 +287,17 @@ fn test_rmdir_nonempty(prefix: &[u8], fs_name: &[u8]) {
     }
 
     // Cleanup
-    sys_unlink(child_file.as_ptr());
-    sys_rmdir(parent_dir.as_ptr());
+    sys_unlink(&child_file);
+    sys_rmdir(&parent_dir);
 }
 
 /// Test: create file, write data, read back, verify
-fn test_create_write_read(prefix: &[u8], fs_name: &[u8]) {
-    let mut path_buf = [0u8; 128];
-    let test_file = make_path(prefix, b"norm_write_test.txt", &mut path_buf);
+fn test_create_write_read(prefix: &CStr, fs_name: &[u8]) {
+    let test_file = make_path(prefix, b"norm_write_test.txt");
     let test_data = b"Hello from normalized test!";
 
     // Create and write
-    let fd = sys_open(test_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(&test_file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print(b"  open for write failed: ");
         print_num(fd);
@@ -342,17 +313,17 @@ fn test_create_write_read(prefix: &[u8], fs_name: &[u8]) {
         print_num(written);
         print(b", expected ");
         print_num(test_data.len() as i64);
-        sys_unlink(test_file.as_ptr());
+        sys_unlink(&test_file);
         print_marker(fs_name, b"WRITE_READ", false);
         return;
     }
 
     // Read back and verify
-    let fd = sys_open(test_file.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&test_file, O_RDONLY, 0);
     if fd < 0 {
         print(b"  open for read failed: ");
         print_num(fd);
-        sys_unlink(test_file.as_ptr());
+        sys_unlink(&test_file);
         print_marker(fs_name, b"WRITE_READ", false);
         return;
     }
@@ -371,16 +342,15 @@ fn test_create_write_read(prefix: &[u8], fs_name: &[u8]) {
     }
 
     // Cleanup
-    sys_unlink(test_file.as_ptr());
+    sys_unlink(&test_file);
 }
 
 /// Test: unlink - delete a file
-fn test_unlink(prefix: &[u8], fs_name: &[u8]) {
-    let mut path_buf = [0u8; 128];
-    let test_file = make_path(prefix, b"norm_unlink_test", &mut path_buf);
+fn test_unlink(prefix: &CStr, fs_name: &[u8]) {
+    let test_file = make_path(prefix, b"norm_unlink_test");
 
     // Create file first
-    let ret = sys_mknod(test_file.as_ptr(), 0o100644, 0);
+    let ret = sys_mknod(&test_file, 0o100644, 0);
     if ret != 0 {
         print(b"  setup failed: mknod returned ");
         print_num(ret);
@@ -389,10 +359,10 @@ fn test_unlink(prefix: &[u8], fs_name: &[u8]) {
     }
 
     // Delete it
-    let ret = sys_unlink(test_file.as_ptr());
+    let ret = sys_unlink(&test_file);
     if ret == 0 {
         // Verify it's gone
-        let fd = sys_open(test_file.as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(&test_file, O_RDONLY, 0);
         if fd == -2 {
             // ENOENT
             print_marker(fs_name, b"UNLINK", true);
@@ -411,11 +381,10 @@ fn test_unlink(prefix: &[u8], fs_name: &[u8]) {
 }
 
 /// Test: unlink on non-existent file should return ENOENT
-fn test_unlink_enoent(prefix: &[u8], fs_name: &[u8]) {
-    let mut path_buf = [0u8; 128];
-    let test_file = make_path(prefix, b"norm_nonexistent_xyz", &mut path_buf);
+fn test_unlink_enoent(prefix: &CStr, fs_name: &[u8]) {
+    let test_file = make_path(prefix, b"norm_nonexistent_xyz");
 
-    let ret = sys_unlink(test_file.as_ptr());
+    let ret = sys_unlink(&test_file);
     if ret == -2 {
         // ENOENT
         print_marker(fs_name, b"UNLINK_ENOENT", true);
@@ -427,18 +396,17 @@ fn test_unlink_enoent(prefix: &[u8], fs_name: &[u8]) {
 }
 
 /// Test: lseek SEEK_SET
-fn test_lseek_set(prefix: &[u8], fs_name: &[u8]) {
+fn test_lseek_set(prefix: &CStr, fs_name: &[u8]) {
     print(b"  [lseek_set: starting ");
     print_cstr(fs_name);
     println(b"]");
 
-    let mut path_buf = [0u8; 128];
-    let test_file = make_path(prefix, b"norm_lseek_test.txt", &mut path_buf);
+    let test_file = make_path(prefix, b"norm_lseek_test.txt");
     let test_data = b"0123456789ABCDEF";
 
     println(b"  [lseek_set: creating file]");
     // Create file with test data
-    let fd = sys_open(test_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(&test_file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print(b"  setup failed: open returned ");
         print_num(fd);
@@ -449,11 +417,11 @@ fn test_lseek_set(prefix: &[u8], fs_name: &[u8]) {
     sys_close(fd as u64);
 
     // Open for read and seek
-    let fd = sys_open(test_file.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&test_file, O_RDONLY, 0);
     if fd < 0 {
         print(b"  open for read failed: ");
         print_num(fd);
-        sys_unlink(test_file.as_ptr());
+        sys_unlink(&test_file);
         print_marker(fs_name, b"LSEEK_SET", false);
         return;
     }
@@ -476,17 +444,16 @@ fn test_lseek_set(prefix: &[u8], fs_name: &[u8]) {
     }
 
     sys_close(fd as u64);
-    sys_unlink(test_file.as_ptr());
+    sys_unlink(&test_file);
 }
 
 /// Test: lseek SEEK_CUR
-fn test_lseek_cur(prefix: &[u8], fs_name: &[u8]) {
-    let mut path_buf = [0u8; 128];
-    let test_file = make_path(prefix, b"norm_lseek_cur.txt", &mut path_buf);
+fn test_lseek_cur(prefix: &CStr, fs_name: &[u8]) {
+    let test_file = make_path(prefix, b"norm_lseek_cur.txt");
     let test_data = b"0123456789ABCDEF";
 
     // Create file with test data
-    let fd = sys_open(test_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(&test_file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print_marker(fs_name, b"LSEEK_CUR", false);
         return;
@@ -495,9 +462,9 @@ fn test_lseek_cur(prefix: &[u8], fs_name: &[u8]) {
     sys_close(fd as u64);
 
     // Open and read 5 bytes, then seek forward 3
-    let fd = sys_open(test_file.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&test_file, O_RDONLY, 0);
     if fd < 0 {
-        sys_unlink(test_file.as_ptr());
+        sys_unlink(&test_file);
         print_marker(fs_name, b"LSEEK_CUR", false);
         return;
     }
@@ -520,17 +487,16 @@ fn test_lseek_cur(prefix: &[u8], fs_name: &[u8]) {
     }
 
     sys_close(fd as u64);
-    sys_unlink(test_file.as_ptr());
+    sys_unlink(&test_file);
 }
 
 /// Test: lseek SEEK_END
-fn test_lseek_end(prefix: &[u8], fs_name: &[u8]) {
-    let mut path_buf = [0u8; 128];
-    let test_file = make_path(prefix, b"norm_lseek_end.txt", &mut path_buf);
+fn test_lseek_end(prefix: &CStr, fs_name: &[u8]) {
+    let test_file = make_path(prefix, b"norm_lseek_end.txt");
     let test_data = b"0123456789ABCDEF"; // 16 bytes
 
     // Create file with test data
-    let fd = sys_open(test_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(&test_file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print_marker(fs_name, b"LSEEK_END", false);
         return;
@@ -539,9 +505,9 @@ fn test_lseek_end(prefix: &[u8], fs_name: &[u8]) {
     sys_close(fd as u64);
 
     // Open and seek to 4 bytes before end
-    let fd = sys_open(test_file.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&test_file, O_RDONLY, 0);
     if fd < 0 {
-        sys_unlink(test_file.as_ptr());
+        sys_unlink(&test_file);
         print_marker(fs_name, b"LSEEK_END", false);
         return;
     }
@@ -562,16 +528,15 @@ fn test_lseek_end(prefix: &[u8], fs_name: &[u8]) {
     }
 
     sys_close(fd as u64);
-    sys_unlink(test_file.as_ptr());
+    sys_unlink(&test_file);
 }
 
 /// Test: ftruncate to shrink file
-fn test_ftruncate_shrink(prefix: &[u8], fs_name: &[u8]) {
-    let mut path_buf = [0u8; 128];
-    let test_file = make_path(prefix, b"norm_ftrunc_shrink.txt", &mut path_buf);
+fn test_ftruncate_shrink(prefix: &CStr, fs_name: &[u8]) {
+    let test_file = make_path(prefix, b"norm_ftrunc_shrink.txt");
 
     // Create file with data
-    let fd = sys_open(test_file.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let fd = sys_open(&test_file, O_CREAT | O_RDWR, 0o644);
     if fd < 0 {
         print_marker(fs_name, b"FTRUNCATE_SHRINK", false);
         return;
@@ -586,7 +551,7 @@ fn test_ftruncate_shrink(prefix: &[u8], fs_name: &[u8]) {
         print(b"  ftruncate returned ");
         print_num(ret);
         sys_close(fd as u64);
-        sys_unlink(test_file.as_ptr());
+        sys_unlink(&test_file);
         print_marker(fs_name, b"FTRUNCATE_SHRINK", false);
         return;
     }
@@ -606,16 +571,15 @@ fn test_ftruncate_shrink(prefix: &[u8], fs_name: &[u8]) {
         print_marker(fs_name, b"FTRUNCATE_SHRINK", false);
     }
 
-    sys_unlink(test_file.as_ptr());
+    sys_unlink(&test_file);
 }
 
 /// Test: ftruncate to extend file with zeros
-fn test_ftruncate_extend(prefix: &[u8], fs_name: &[u8]) {
-    let mut path_buf = [0u8; 128];
-    let test_file = make_path(prefix, b"norm_ftrunc_extend.txt", &mut path_buf);
+fn test_ftruncate_extend(prefix: &CStr, fs_name: &[u8]) {
+    let test_file = make_path(prefix, b"norm_ftrunc_extend.txt");
 
     // Create file with data
-    let fd = sys_open(test_file.as_ptr(), O_CREAT | O_RDWR, 0o644);
+    let fd = sys_open(&test_file, O_CREAT | O_RDWR, 0o644);
     if fd < 0 {
         print_marker(fs_name, b"FTRUNCATE_EXTEND", false);
         return;
@@ -630,7 +594,7 @@ fn test_ftruncate_extend(prefix: &[u8], fs_name: &[u8]) {
         print(b"  ftruncate returned ");
         print_num(ret);
         sys_close(fd as u64);
-        sys_unlink(test_file.as_ptr());
+        sys_unlink(&test_file);
         print_marker(fs_name, b"FTRUNCATE_EXTEND", false);
         return;
     }
@@ -651,18 +615,16 @@ fn test_ftruncate_extend(prefix: &[u8], fs_name: &[u8]) {
         print_marker(fs_name, b"FTRUNCATE_EXTEND", false);
     }
 
-    sys_unlink(test_file.as_ptr());
+    sys_unlink(&test_file);
 }
 
 /// Test: rename a file
-fn test_rename(prefix: &[u8], fs_name: &[u8]) {
-    let mut old_buf = [0u8; 128];
-    let mut new_buf = [0u8; 128];
-    let old_path = make_path(prefix, b"norm_rename_old.txt", &mut old_buf);
-    let new_path = make_path(prefix, b"norm_rename_new.txt", &mut new_buf);
+fn test_rename(prefix: &CStr, fs_name: &[u8]) {
+    let old_path = make_path(prefix, b"norm_rename_old.txt");
+    let new_path = make_path(prefix, b"norm_rename_new.txt");
 
     // Create file with data
-    let fd = sys_open(old_path.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(&old_path, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print_marker(fs_name, b"RENAME", false);
         return;
@@ -672,27 +634,27 @@ fn test_rename(prefix: &[u8], fs_name: &[u8]) {
     sys_close(fd as u64);
 
     // Rename
-    let ret = sys_rename(old_path.as_ptr(), new_path.as_ptr());
+    let ret = sys_rename(&old_path, &new_path);
     if ret != 0 {
         print(b"  rename returned ");
         print_num(ret);
-        sys_unlink(old_path.as_ptr());
+        sys_unlink(&old_path);
         print_marker(fs_name, b"RENAME", false);
         return;
     }
 
     // Verify old is gone
-    let fd_old = sys_open(old_path.as_ptr(), O_RDONLY, 0);
+    let fd_old = sys_open(&old_path, O_RDONLY, 0);
     if fd_old >= 0 {
         sys_close(fd_old as u64);
         print(b"  old file still exists after rename");
-        sys_unlink(new_path.as_ptr());
+        sys_unlink(&new_path);
         print_marker(fs_name, b"RENAME", false);
         return;
     }
 
     // Verify new exists with correct content
-    let fd_new = sys_open(new_path.as_ptr(), O_RDONLY, 0);
+    let fd_new = sys_open(&new_path, O_RDONLY, 0);
     if fd_new < 0 {
         print(b"  new file not found after rename");
         print_marker(fs_name, b"RENAME", false);
@@ -710,18 +672,16 @@ fn test_rename(prefix: &[u8], fs_name: &[u8]) {
         print_marker(fs_name, b"RENAME", false);
     }
 
-    sys_unlink(new_path.as_ptr());
+    sys_unlink(&new_path);
 }
 
 /// Test: rename overwriting an existing file
-fn test_rename_overwrite(prefix: &[u8], fs_name: &[u8]) {
-    let mut src_buf = [0u8; 128];
-    let mut dst_buf = [0u8; 128];
-    let src_path = make_path(prefix, b"norm_rename_src.txt", &mut src_buf);
-    let dst_path = make_path(prefix, b"norm_rename_dst.txt", &mut dst_buf);
+fn test_rename_overwrite(prefix: &CStr, fs_name: &[u8]) {
+    let src_path = make_path(prefix, b"norm_rename_src.txt");
+    let dst_path = make_path(prefix, b"norm_rename_dst.txt");
 
     // Create source file
-    let fd = sys_open(src_path.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(&src_path, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print_marker(fs_name, b"RENAME_OVERWRITE", false);
         return;
@@ -731,9 +691,9 @@ fn test_rename_overwrite(prefix: &[u8], fs_name: &[u8]) {
     sys_close(fd as u64);
 
     // Create destination file (to be overwritten)
-    let fd = sys_open(dst_path.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(&dst_path, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
-        sys_unlink(src_path.as_ptr());
+        sys_unlink(&src_path);
         print_marker(fs_name, b"RENAME_OVERWRITE", false);
         return;
     }
@@ -742,27 +702,27 @@ fn test_rename_overwrite(prefix: &[u8], fs_name: &[u8]) {
     sys_close(fd as u64);
 
     // Rename src to dst (overwriting dst)
-    let ret = sys_rename(src_path.as_ptr(), dst_path.as_ptr());
+    let ret = sys_rename(&src_path, &dst_path);
     if ret != 0 {
         print(b"  rename returned ");
         print_num(ret);
-        sys_unlink(src_path.as_ptr());
-        sys_unlink(dst_path.as_ptr());
+        sys_unlink(&src_path);
+        sys_unlink(&dst_path);
         print_marker(fs_name, b"RENAME_OVERWRITE", false);
         return;
     }
 
     // Verify source is gone and destination has source content
-    let fd_src = sys_open(src_path.as_ptr(), O_RDONLY, 0);
+    let fd_src = sys_open(&src_path, O_RDONLY, 0);
     if fd_src >= 0 {
         sys_close(fd_src as u64);
         print(b"  source still exists");
-        sys_unlink(dst_path.as_ptr());
+        sys_unlink(&dst_path);
         print_marker(fs_name, b"RENAME_OVERWRITE", false);
         return;
     }
 
-    let fd_dst = sys_open(dst_path.as_ptr(), O_RDONLY, 0);
+    let fd_dst = sys_open(&dst_path, O_RDONLY, 0);
     if fd_dst < 0 {
         print(b"  destination not found");
         print_marker(fs_name, b"RENAME_OVERWRITE", false);
@@ -780,5 +740,5 @@ fn test_rename_overwrite(prefix: &[u8], fs_name: &[u8]) {
         print_marker(fs_name, b"RENAME_OVERWRITE", false);
     }
 
-    sys_unlink(dst_path.as_ptr());
+    sys_unlink(&dst_path);
 }

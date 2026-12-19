@@ -8,6 +8,8 @@
 //! of 8 (too small: EINVAL) and 2^32 + 4096 one of 4096
 
 use crate::helpers::{print, print_num, println};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY, SEEK_SET, Stat, sys_chdir, sys_close, sys_getcwd,
     sys_getdents64, sys_lseek, sys_mkdir, sys_open, sys_readlink, sys_rename, sys_rmdir, sys_stat,
@@ -19,8 +21,8 @@ const EINVAL: i64 = -22;
 const MAX_ENTRIES: usize = 4000;
 
 pub fn run_tests() {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777); // hk boots without /tmp
-    check_dir(b"/tmp", b"GETDENTS_RAMFS", 300);
+    sys_mkdir(c"/tmp", 0o1777); // hk boots without /tmp
+    check_dir(c"/tmp", b"GETDENTS_RAMFS", 300);
     check_utf8();
     check_nonutf8();
     check_proc();
@@ -30,7 +32,7 @@ pub fn run_tests() {
 }
 
 fn check_count_u32() {
-    let fd = sys_open(b"/\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(c"/", O_RDONLY | O_DIRECTORY, 0);
     let mut buf = [0u8; 4096];
     let small = sys_getdents64(fd as u64, buf.as_mut_ptr(), (1 << 32) + 8);
     let ok = sys_getdents64(fd as u64, buf.as_mut_ptr(), (1 << 32) + 4096);
@@ -48,24 +50,19 @@ fn check_count_u32() {
 fn check_legacy() {
     const NAME: &[u8] = b"GETDENTS_LEGACY";
     const N: usize = 40;
-    let mut p = [0u8; 64];
-    let dir: &[u8] = b"/tmp/gdl";
-    if sys_mkdir(join(&mut p, dir, b"").as_ptr(), 0o755) != 0 {
+    let dir = c"/tmp/gdl";
+    if sys_mkdir(&join(dir, b""), 0o755) != 0 {
         return verdict(NAME, b"mkdir", -1);
     }
     for i in 0..N {
-        let fd = sys_open(
-            join(&mut p, dir, &fname(i)).as_ptr(),
-            O_CREAT | O_WRONLY,
-            0o644,
-        );
+        let fd = sys_open(&join(dir, &fname(i)), O_CREAT | O_WRONLY, 0o644);
         sys_close(fd as u64);
     }
     let why = legacy_walk(dir, N);
     for i in 0..N {
-        sys_unlink(join(&mut p, dir, &fname(i)).as_ptr());
+        sys_unlink(&join(dir, &fname(i)));
     }
-    sys_rmdir(join(&mut p, dir, b"").as_ptr());
+    sys_rmdir(&join(dir, b""));
     match why {
         Ok(()) => verdict(NAME, b"", 0),
         Err((w, got)) => verdict(NAME, w, got),
@@ -73,11 +70,10 @@ fn check_legacy() {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn legacy_walk(dir: &[u8], n: usize) -> Result<(), (&'static [u8], i64)> {
+fn legacy_walk(dir: &CStr, n: usize) -> Result<(), (&'static [u8], i64)> {
     const DT_DIR: u8 = 4;
     const DT_REG: u8 = 8;
-    let mut p = [0u8; 64];
-    let fd = sys_open(join(&mut p, dir, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(&join(dir, b""), O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         return Err((b"open", fd));
     }
@@ -126,31 +122,30 @@ fn legacy_walk(dir: &[u8], n: usize) -> Result<(), (&'static [u8], i64)> {
 fn check_utf8() {
     const NAME: &[u8] = b"PATH_UTF8";
     // "été" and "ü→" in UTF-8
-    let file: &[u8] = b"/tmp/\xc3\xa9t\xc3\xa9\0";
-    let link: &[u8] = b"/tmp/u8link\0";
-    let target: &[u8] = b"\xc3\xbc\xe2\x86\x92";
-    let fd = sys_open(file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let file: &CStr = c"/tmp/\xc3\xa9t\xc3\xa9";
+    let link: &CStr = c"/tmp/u8link";
+    let target = c"\xc3\xbc\xe2\x86\x92";
+    let fd = sys_open(file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         return verdict(NAME, b"open", fd);
     }
     sys_close(fd as u64);
-    let mut t = [0u8; 16];
-    t[..target.len()].copy_from_slice(target);
-    let why: &[u8] = if sys_symlink(t.as_ptr(), link.as_ptr()) != 0 {
+    let why: &[u8] = if sys_symlink(target, link) != 0 {
         b"symlink"
     } else {
+        let target = target.to_bytes();
         let mut buf = [0u8; 32];
-        let n = sys_readlink(link.as_ptr(), buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_readlink(link, buf.as_mut_ptr(), buf.len() as u64);
         if n != target.len() as i64 || buf[..target.len()] != *target {
             b"readlink bytes" as &[u8]
-        } else if !listed(b"/tmp\0", &file[5..file.len() - 1]) {
+        } else if !listed(c"/tmp", &file.to_bytes()[5..]) {
             b"getdents name"
         } else {
             b""
         }
     };
-    sys_unlink(link.as_ptr());
-    sys_unlink(file.as_ptr());
+    sys_unlink(link);
+    sys_unlink(file);
     verdict(NAME, why, 0);
 }
 
@@ -159,16 +154,16 @@ fn check_utf8() {
 /// the cwd, all with invalid UTF-8, come back byte for byte
 fn check_nonutf8() {
     const NAME: &[u8] = b"PATH_NONUTF8";
-    let dir: &[u8] = b"/tmp/n\xff\0";
-    if sys_mkdir(dir.as_ptr(), 0o755) != 0 {
+    let dir: &CStr = c"/tmp/n\xff";
+    if sys_mkdir(dir, 0o755) != 0 {
         return verdict(NAME, b"mkdir", -1);
     }
     let why = nonutf8_ops();
-    sys_chdir(b"/\0".as_ptr());
-    sys_unlink(b"/tmp/n\xff/f\xfe\0".as_ptr());
-    sys_unlink(b"/tmp/n\xff/g\x80\0".as_ptr());
-    sys_unlink(b"/tmp/n\xff/l\0".as_ptr());
-    sys_rmdir(dir.as_ptr());
+    sys_chdir(c"/");
+    sys_unlink(c"/tmp/n\xff/f\xfe");
+    sys_unlink(c"/tmp/n\xff/g\x80");
+    sys_unlink(c"/tmp/n\xff/l");
+    sys_rmdir(dir);
     match why {
         Ok(()) => verdict(NAME, b"", 0),
         Err((w, got)) => verdict(NAME, w, got),
@@ -176,40 +171,36 @@ fn check_nonutf8() {
 }
 
 fn nonutf8_ops() -> Result<(), (&'static [u8], i64)> {
-    let f: &[u8] = b"/tmp/n\xff/f\xfe\0";
-    let g: &[u8] = b"/tmp/n\xff/g\x80\0";
-    let fd = sys_open(f.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let f: &CStr = c"/tmp/n\xff/f\xfe";
+    let g: &CStr = c"/tmp/n\xff/g\x80";
+    let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         return Err((b"create", fd));
     }
     sys_close(fd as u64);
     let mut st = Stat::default();
-    let r = sys_stat(f.as_ptr(), &mut st);
+    let r = sys_stat(f, &mut st);
     if r != 0 {
         return Err((b"stat", r));
     }
-    let r = sys_rename(f.as_ptr(), g.as_ptr());
+    let r = sys_rename(f, g);
     if r != 0 {
         return Err((b"rename", r));
     }
-    if !listed(b"/tmp/n\xff\0", b"g\x80") || listed(b"/tmp/n\xff\0", b"f\xfe") {
+    if !listed(c"/tmp/n\xff", b"g\x80") || listed(c"/tmp/n\xff", b"f\xfe") {
         return Err((b"getdents after rename", 0));
     }
     let target: &[u8] = b"\xff\xfe/x";
-    let r = sys_symlink(b"\xff\xfe/x\0".as_ptr(), b"/tmp/n\xff/l\0".as_ptr());
+    let r = sys_symlink(c"\xff\xfe/x", c"/tmp/n\xff/l");
     if r != 0 {
         return Err((b"symlink", r));
     }
     let mut buf = [0u8; 32];
-    let n = sys_readlink(
-        b"/tmp/n\xff/l\0".as_ptr(),
-        buf.as_mut_ptr(),
-        buf.len() as u64,
-    );
+    let n = sys_readlink(c"/tmp/n\xff/l", buf.as_mut_ptr(), buf.len() as u64);
     if n != target.len() as i64 || buf[..target.len()] != *target {
         return Err((b"readlink bytes", n));
     }
-    let r = sys_chdir(b"/tmp/n\xff\0".as_ptr());
+    let r = sys_chdir(c"/tmp/n\xff");
     if r != 0 {
         return Err((b"chdir", r));
     }
@@ -218,16 +209,16 @@ fn nonutf8_ops() -> Result<(), (&'static [u8], i64)> {
         return Err((b"getcwd bytes", n));
     }
     // Relative to the cwd, the renamed file again
-    let r = sys_stat(b"g\x80\0".as_ptr(), &mut st);
+    let r = sys_stat(c"g\x80", &mut st);
     if r != 0 {
         return Err((b"relative stat", r));
     }
     Ok(())
 }
 
-/// `name` is an entry of directory `dir` (NUL-terminated), byte for byte
-fn listed(dir: &[u8], name: &[u8]) -> bool {
-    let fd = sys_open(dir.as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+/// `name` is an entry of directory `dir`, byte for byte
+fn listed(dir: &CStr, name: &[u8]) -> bool {
+    let fd = sys_open(dir, O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         return false;
     }
@@ -294,16 +285,10 @@ fn idx(name: &[u8]) -> Option<usize> {
     Some(v)
 }
 
-/// `dir/name` NUL-terminated into `buf`
-fn join<'a>(buf: &'a mut [u8; 64], dir: &[u8], name: &[u8]) -> &'a [u8] {
+/// `dir/name`
+fn join(dir: &CStr, name: &[u8]) -> Path {
     let sep: &[u8] = if name.is_empty() { b"" } else { b"/" };
-    let mut i = 0;
-    for &b in dir.iter().chain(sep).chain(name) {
-        buf[i] = b;
-        i += 1;
-    }
-    buf[i] = 0;
-    &buf[..=i]
+    Path::new().add(dir).add(sep).add(name)
 }
 
 fn fname(i: usize) -> [u8; 4] {
@@ -339,40 +324,33 @@ fn full_pass(fd: i64, n: usize, seen: &mut [u8; 512]) -> Result<(), (&'static [u
 
 /// Create `n` files under `prefix/gdt`, then check iteration, rewind,
 /// seekdir and unlink-while-iterating; `n` <= 512
-pub fn check_dir(prefix: &[u8], name: &[u8], n: usize) {
-    let mut dbuf = [0u8; 64];
-    let dlen = join(&mut dbuf, prefix, b"gdt").len() - 1;
-    let dir = &dbuf[..dlen];
-    let mut p = [0u8; 64];
-    let r = sys_mkdir(join(&mut p, dir, b"").as_ptr(), 0o755);
+pub fn check_dir(prefix: &CStr, name: &[u8], n: usize) {
+    let dir = &*join(prefix, b"gdt");
+    let r = sys_mkdir(&join(dir, b""), 0o755);
     if r != 0 {
         return verdict(name, b"mkdir", r);
     }
     for i in 0..n {
-        let fd = sys_open(
-            join(&mut p, dir, &fname(i)).as_ptr(),
-            O_CREAT | O_WRONLY,
-            0o644,
-        );
+        let fd = sys_open(&join(dir, &fname(i)), O_CREAT | O_WRONLY, 0o644);
         if fd < 0 {
             return verdict(name, b"create", fd);
         }
         sys_close(fd as u64);
     }
-    let why = check_open_dir(&mut p, dir, n);
+    let why = check_open_dir(dir, n);
     // Remove whatever the checks left behind
     for i in 0..n {
-        sys_unlink(join(&mut p, dir, &fname(i)).as_ptr());
+        sys_unlink(&join(dir, &fname(i)));
     }
-    sys_rmdir(join(&mut p, dir, b"").as_ptr());
+    sys_rmdir(&join(dir, b""));
     match why {
         Ok(()) => verdict(name, b"", 0),
         Err((w, got)) => verdict(name, w, got),
     }
 }
 
-fn check_open_dir(p: &mut [u8; 64], dir: &[u8], n: usize) -> Result<(), (&'static [u8], i64)> {
-    let fd = sys_open(join(p, dir, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+fn check_open_dir(dir: &CStr, n: usize) -> Result<(), (&'static [u8], i64)> {
+    let fd = sys_open(&join(dir, b""), O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         return Err((b"open", fd));
     }
@@ -381,7 +359,7 @@ fn check_open_dir(p: &mut [u8; 64], dir: &[u8], n: usize) -> Result<(), (&'stati
     r
 }
 
-fn check_fd(fd: i64, dir: &[u8], n: usize) -> Result<(), (&'static [u8], i64)> {
+fn check_fd(fd: i64, dir: &CStr, n: usize) -> Result<(), (&'static [u8], i64)> {
     let mut buf = [0u8; 64];
     let r = sys_getdents64(fd as u64, buf.as_mut_ptr(), 8);
     if r != EINVAL {
@@ -451,8 +429,7 @@ fn check_fd(fd: i64, dir: &[u8], n: usize) -> Result<(), (&'static [u8], i64)> {
     let r = walk(fd, 128, &mut |name, _| {
         if let Some(i) = idx(name).filter(|&i| i < n) {
             seen[i] += 1;
-            let mut q = [0u8; 64];
-            sys_unlink(join(&mut q, dir, name).as_ptr());
+            sys_unlink(&join(dir, name));
         }
     });
     if r < 0 {
@@ -466,7 +443,7 @@ fn check_fd(fd: i64, dir: &[u8], n: usize) -> Result<(), (&'static [u8], i64)> {
 
 /// /proc read in small chunks: no name twice, "self" and "1" present
 fn check_proc() {
-    let fd = sys_open(b"/proc\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(c"/proc", O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         return verdict(b"GETDENTS_PROC", b"open", fd);
     }

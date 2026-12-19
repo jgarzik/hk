@@ -681,10 +681,10 @@ fn test_unix_filter() {
     // Re-filter on Tx::Dead peer replacement: fill rx1's recvq, block a sender
     // targeting path1, atomically rename rx2 (with drop-all filter) over path1,
     // then close rx1 so the sender retries against rx2.
-    let p1 = b"/tmp/hk_uf_rebind1\0";
-    let p2 = b"/tmp/hk_uf_rebind2\0";
-    let _ = sys_unlink(p1.as_ptr());
-    let _ = sys_unlink(p2.as_ptr());
+    let p1 = c"/tmp/hk_uf_rebind1";
+    let p2 = c"/tmp/hk_uf_rebind2";
+    let _ = sys_unlink(p1);
+    let _ = sys_unlink(p2);
     let mk_un = |p: &[u8]| -> ([u8; 110], u32) {
         let mut sa = [0u8; 110];
         sa[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
@@ -692,8 +692,8 @@ fn test_unix_filter() {
         sa[2..2 + n].copy_from_slice(&p[..n]);
         (sa, (2 + n) as u32)
     };
-    let (sa1, sl1) = mk_un(p1);
-    let (sa2, sl2) = mk_un(p2);
+    let (sa1, sl1) = mk_un(p1.to_bytes_with_nul());
+    let (sa2, sl2) = mk_un(p2.to_bytes_with_nul());
     let rx1 = sys_socket(AF_UNIX, SOCK_DGRAM, 0) as i32;
     let rx2 = sys_socket(AF_UNIX, SOCK_DGRAM, 0) as i32;
     let fill = sys_socket(AF_UNIX, SOCK_DGRAM, 0) as i32;
@@ -725,7 +725,7 @@ fn test_unix_filter() {
         sys_exit(if r == 7 { 0 } else { 1 });
     }
     sleep_ms(30);
-    t.eq(b"rebind rename", sys_rename(p2.as_ptr(), p1.as_ptr()), 0);
+    t.eq(b"rebind rename", sys_rename(p2, p1), 0);
     close_fd(rx1);
     let mut st = 0i32;
     let _ = sys_wait4(pid, &mut st, 0, 0);
@@ -743,8 +743,8 @@ fn test_unix_filter() {
 
     close_fd(fill);
     close_fd(rx2);
-    let _ = sys_unlink(p1.as_ptr());
-    let _ = sys_unlink(p2.as_ptr());
+    let _ = sys_unlink(p1);
+    let _ = sys_unlink(p2);
     t.done();
 }
 

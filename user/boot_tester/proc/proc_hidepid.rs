@@ -9,6 +9,8 @@
 
 use crate::harness::{R, check};
 use crate::helpers::{print, print_num, println};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     O_DIRECTORY, O_RDONLY, O_WRONLY, Stat, sys_close, sys_exit, sys_fork, sys_getdents64,
     sys_getpid, sys_mkdir, sys_mount, sys_open, sys_rmdir, sys_setresgid, sys_setresuid, sys_stat,
@@ -21,16 +23,16 @@ const EINVAL: i64 = -22;
 const EBUSY: i64 = -16;
 const MS_RDONLY: u64 = 1;
 const MS_REMOUNT: u64 = 32;
-const MP: &[u8] = b"/tmp/ph\0";
+const MP: &CStr = c"/tmp/ph";
 const GID: u32 = 4242;
 const UID: u32 = 5000;
 
 pub fn run_tests() {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(MP.as_ptr(), 0o755);
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(MP, 0o755);
     let r = run();
-    sys_umount2(MP.as_ptr(), 0);
-    sys_rmdir(MP.as_ptr());
+    sys_umount2(MP, 0);
+    sys_rmdir(MP);
     print(b"PROC_HIDEPID");
     match r {
         Ok(()) => println(b":OK"),
@@ -46,32 +48,32 @@ pub fn run_tests() {
 
 fn mount(flags: u64, opts: &[u8]) -> i64 {
     sys_mount(
-        b"proc\0".as_ptr(),
-        MP.as_ptr(),
-        b"proc\0".as_ptr(),
+        Some(c"proc"),
+        MP,
+        Some(c"proc"),
         flags,
         opts.as_ptr() as u64,
     )
 }
 
-fn stat(p: &[u8]) -> i64 {
+fn stat(p: &CStr) -> i64 {
     let mut st = Stat::default();
-    sys_stat(p.as_ptr(), &mut st)
+    sys_stat(p, &mut st)
 }
 
 /// The /proc/self/mounts options of MP contain `opt`
 fn shows(opt: &[u8]) -> bool {
     let mut b = [0u8; 8192];
-    let len = crate::helpers::read_file(b"/proc/self/mounts\0", &mut b);
+    let len = crate::helpers::read_file(c"/proc/self/mounts", &mut b);
     b[..len.max(0) as usize]
         .split(|&c| c == b'\n')
-        .filter(|l| l.split(|&c| c == b' ').nth(1) == Some(&MP[..MP.len() - 1]))
+        .filter(|l| l.split(|&c| c == b' ').nth(1) == Some(MP.to_bytes()))
         .any(|l| l.windows(opt.len()).any(|w| w == opt))
 }
 
 /// getdents of MP lists `name`
 fn lists(name: &[u8]) -> bool {
-    let fd = sys_open(MP.as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(MP, O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         return false;
     }
@@ -113,56 +115,38 @@ fn as_user(gid: u32, f: fn() -> i32) -> i64 {
 /// hidepid=invisible: pid 1 (root) is absent and unlisted; the caller's
 /// own process is there
 fn invisible() -> i32 {
-    if stat(b"/tmp/ph/1\0") != ENOENT {
+    if stat(c"/tmp/ph/1") != ENOENT {
         return 1;
     }
     if lists(b"1") {
         return 2;
     }
-    let mut p = [0u8; 32];
-    if stat(own(&mut p)) != 0 {
+    if stat(&own()) != 0 {
         return 3;
     }
     0
 }
 
 /// /tmp/ph/<own pid>
-fn own(buf: &mut [u8; 32]) -> &[u8] {
-    let pre = b"/tmp/ph/";
-    buf[..pre.len()].copy_from_slice(pre);
-    let mut n = sys_getpid() as u64;
-    let mut d = [0u8; 20];
-    let mut i = 0;
-    loop {
-        d[i] = b'0' + (n % 10) as u8;
-        i += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    for j in 0..i {
-        buf[pre.len() + j] = d[i - 1 - j];
-    }
-    buf[pre.len() + i] = 0;
-    &buf[..pre.len() + i + 1]
+fn own() -> Path {
+    Path::new().add(b"/tmp/ph/").add(sys_getpid())
 }
 
 /// gid= member: pid 1 is there
 fn exempt() -> i32 {
-    if stat(b"/tmp/ph/1\0") != 0 { 1 } else { 0 }
+    if stat(c"/tmp/ph/1") != 0 { 1 } else { 0 }
 }
 
 /// hidepid=noaccess: pid 1 is listed and its directory exists, but its
 /// files refuse (EPERM)
 fn noaccess() -> i32 {
-    if stat(b"/tmp/ph/1\0") != 0 {
+    if stat(c"/tmp/ph/1") != 0 {
         return 1;
     }
     if !lists(b"1") {
         return 2;
     }
-    if stat(b"/tmp/ph/1/status\0") != EPERM {
+    if stat(c"/tmp/ph/1/status") != EPERM {
         return 3;
     }
     0
@@ -174,7 +158,7 @@ fn run() -> R {
     let r = mount(0, b"hidepid=invisible,gid=4242\0");
     check(b"mount", r == 0, r)?;
     check(b"mounts shows", shows(b",gid=4242,hidepid=invisible"), 0)?;
-    check(b"root sees pid 1", stat(b"/tmp/ph/1\0") == 0, 0)?;
+    check(b"root sees pid 1", stat(c"/tmp/ph/1") == 0, 0)?;
     let v = as_user(UID, invisible);
     check(b"invisible", v == 0, v)?;
     let v = as_user(GID, exempt);
@@ -186,20 +170,20 @@ fn run() -> R {
     check(b"noaccess", v == 0, v)?;
     // A remount that fails (read-only while a file is open for writing)
     // changes nothing, its options included (Linux reconfigure_super)
-    let w = sys_open(b"/tmp/ph/sys/vm/drop_caches\0".as_ptr(), O_WRONLY, 0);
+    let w = sys_open(c"/tmp/ph/sys/vm/drop_caches", O_WRONLY, 0);
     let r = mount(MS_REMOUNT | MS_RDONLY, b"hidepid=invisible\0");
     if w >= 0 {
         sys_close(w as u64);
     }
     check(b"busy remount", w >= 0 && r == EBUSY, r)?;
     check(b"busy remount kept options", shows(b",hidepid=noaccess"), 0)?;
-    sys_umount2(MP.as_ptr(), 0);
+    sys_umount2(MP, 0);
     let r = mount(0, b"subset=pid\0");
     check(b"subset mount", r == 0, r)?;
     check(b"subset shows", shows(b",subset=pid"), 0)?;
-    let v = stat(b"/tmp/ph/version\0");
+    let v = stat(c"/tmp/ph/version");
     check(b"subset hides version", v == ENOENT, v)?;
-    check(b"subset keeps self", stat(b"/tmp/ph/self\0") == 0, 0)?;
-    check(b"subset keeps pid 1", stat(b"/tmp/ph/1\0") == 0, 0)?;
+    check(b"subset keeps self", stat(c"/tmp/ph/self") == 0, 0)?;
+    check(b"subset keeps pid 1", stat(c"/tmp/ph/1") == 0, 0)?;
     check(b"subset lists no version", !lists(b"version"), 0)
 }

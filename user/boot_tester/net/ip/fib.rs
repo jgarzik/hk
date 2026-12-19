@@ -5,6 +5,7 @@ use crate::net::neigh_nl;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::sk;
 use crate::net::vdev::create_dummy_req;
+use core::ffi::CStr;
 
 const RTM_DELLINK: u16 = 17;
 const RTA_MULTIPATH: u16 = 9;
@@ -153,7 +154,7 @@ fn dead_gw(name: &'static [u8]) -> bool {
 fn linkdown(name: &'static [u8]) -> bool {
     const RTNH_F_DEAD: i64 = 1;
     const RTNH_F_LINKDOWN: i64 = 16;
-    const CONF: &[u8] = b"/proc/sys/net/ipv4/conf/ip0/ignore_routes_with_linkdown\0";
+    const CONF: &CStr = c"/proc/sys/net/ipv4/conf/ip0/ignore_routes_with_linkdown";
     let mut t = T::new(name);
     let Some(mut w) = Wire::new(&mut t) else {
         return false;
@@ -209,7 +210,7 @@ fn linkdown(name: &'static [u8]) -> bool {
 /// it, also when added then (fib_check_nh).
 fn linkdown_local(name: &'static [u8]) -> bool {
     const DOWN: i64 = 16 | 1;
-    const CONF: &[u8] = b"/proc/sys/net/ipv4/conf/ip0/ignore_routes_with_linkdown\0";
+    const CONF: &CStr = c"/proc/sys/net/ipv4/conf/ip0/ignore_routes_with_linkdown";
     const ADDED: [u8; 4] = [10, 67, 0, 1];
     let mut t = T::new(name);
     let Some(mut w) = Wire::new(&mut t) else {

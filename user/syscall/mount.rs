@@ -1,12 +1,13 @@
 //! Mounts, the new mount API and swap
 
 use crate::arch::*;
+use core::ffi::CStr;
 
 #[inline(always)]
 pub fn sys_mount(
-    source: *const u8,
-    target: *const u8,
-    fstype: *const u8,
+    source: Option<&CStr>,
+    target: &CStr,
+    fstype: Option<&CStr>,
     flags: u64,
     data: u64,
 ) -> i64 {
@@ -14,37 +15,37 @@ pub fn sys_mount(
 }
 
 #[inline(always)]
-pub fn sys_umount2(target: *const u8, flags: u64) -> i64 {
+pub fn sys_umount2(target: &CStr, flags: u64) -> i64 {
     unsafe { syscall!(SYS_UMOUNT2, target, flags) }
 }
 
 /// pivot_root(new_root, put_old) - change the root filesystem
 #[inline(always)]
-pub fn sys_pivot_root(new_root: *const u8, put_old: *const u8) -> i64 {
+pub fn sys_pivot_root(new_root: &CStr, put_old: &CStr) -> i64 {
     unsafe { syscall!(SYS_PIVOT_ROOT, new_root, put_old) }
 }
 
 /// swapon(path, swapflags) - enable a swap device/file
 #[inline(always)]
-pub fn sys_swapon(path: *const u8, swapflags: i32) -> i64 {
+pub fn sys_swapon(path: &CStr, swapflags: i32) -> i64 {
     unsafe { syscall!(SYS_SWAPON, path, swapflags as u64) }
 }
 
 /// swapoff(path) - disable a swap device/file
 #[inline(always)]
-pub fn sys_swapoff(path: *const u8) -> i64 {
+pub fn sys_swapoff(path: &CStr) -> i64 {
     unsafe { syscall!(SYS_SWAPOFF, path) }
 }
 
-pub fn sys_open_tree(dfd: i32, path: *const u8, flags: u32) -> i64 {
+pub fn sys_open_tree(dfd: i32, path: &CStr, flags: u32) -> i64 {
     unsafe { syscall!(SYS_OPEN_TREE, dfd as u64, path, flags as u64) }
 }
 
 pub fn sys_move_mount(
     from_dfd: i32,
-    from_path: *const u8,
+    from_path: &CStr,
     to_dfd: i32,
-    to_path: *const u8,
+    to_path: &CStr,
     flags: u32,
 ) -> i64 {
     unsafe {
@@ -59,11 +60,11 @@ pub fn sys_move_mount(
     }
 }
 
-pub fn sys_fsopen(fs_name: *const u8, flags: u32) -> i64 {
+pub fn sys_fsopen(fs_name: &CStr, flags: u32) -> i64 {
     unsafe { syscall!(SYS_FSOPEN, fs_name, flags as u64) }
 }
 
-pub fn sys_fsconfig(fd: i32, cmd: u32, key: *const u8, value: *const u8, aux: i32) -> i64 {
+pub fn sys_fsconfig(fd: i32, cmd: u32, key: Option<&CStr>, value: Option<&CStr>, aux: i32) -> i64 {
     unsafe { syscall!(SYS_FSCONFIG, fd as u64, cmd as u64, key, value, aux as u64) }
 }
 
@@ -71,13 +72,13 @@ pub fn sys_fsmount(fs_fd: i32, flags: u32, attr_flags: u32) -> i64 {
     unsafe { syscall!(SYS_FSMOUNT, fs_fd as u64, flags as u64, attr_flags as u64) }
 }
 
-pub fn sys_fspick(dfd: i32, path: *const u8, flags: u32) -> i64 {
+pub fn sys_fspick(dfd: i32, path: &CStr, flags: u32) -> i64 {
     unsafe { syscall!(SYS_FSPICK, dfd as u64, path, flags as u64) }
 }
 
 pub fn sys_mount_setattr(
     dfd: i32,
-    path: *const u8,
+    path: Option<&CStr>,
     flags: u32,
     uattr: *const u8,
     usize_arg: usize,

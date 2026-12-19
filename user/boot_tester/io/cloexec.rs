@@ -23,8 +23,8 @@ pub fn run_tests() {
 
 /// open(O_CLOEXEC) sets FD_CLOEXEC; a plain open does not
 fn test_open_flag() {
-    let a = sys_open(b"/test.txt\0".as_ptr(), O_RDONLY | O_CLOEXEC, 0);
-    let b = sys_open(b"/test.txt\0".as_ptr(), O_RDONLY, 0);
+    let a = sys_open(c"/test.txt", O_RDONLY | O_CLOEXEC, 0);
+    let b = sys_open(c"/test.txt", O_RDONLY, 0);
     let fa = sys_fcntl(a as i32, F_GETFD, 0);
     let fb = sys_fcntl(b as i32, F_GETFD, 0);
     sys_close(a as u64);
@@ -38,8 +38,8 @@ fn test_open_flag() {
 
 /// fd 10 close-on-exec, fd 11 not, both on /test.txt
 fn setup_fds() {
-    let a = sys_open(b"/test.txt\0".as_ptr(), O_RDONLY | O_CLOEXEC, 0);
-    let b = sys_open(b"/test.txt\0".as_ptr(), O_RDONLY, 0);
+    let a = sys_open(c"/test.txt", O_RDONLY | O_CLOEXEC, 0);
+    let b = sys_open(c"/test.txt", O_RDONLY, 0);
     sys_dup3(a as i32, 10, O_CLOEXEC);
     sys_dup3(b as i32, 11, 0);
     sys_close(a as u64);
@@ -47,17 +47,8 @@ fn setup_fds() {
 }
 
 fn exec_fdcheck() -> ! {
-    let argv: [*const u8; 3] = [
-        b"boot_tester2\0".as_ptr(),
-        b"fdcheck\0".as_ptr(),
-        core::ptr::null(),
-    ];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    sys_execve(
-        b"/bin/boot_tester2\0".as_ptr(),
-        argv.as_ptr(),
-        envp.as_ptr(),
-    );
+    let argv = [c"boot_tester2", c"fdcheck"];
+    sys_execve(c"/bin/boot_tester2", &argv, &[]);
     sys_exit(99);
 }
 

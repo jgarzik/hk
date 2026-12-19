@@ -14,6 +14,8 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{host_mode, print, print_num, println, skip};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     O_CREAT, O_WRONLY, Stat, Timespec, sys_chmod, sys_chown, sys_close, sys_epoll_create1,
     sys_eventfd2, sys_fchmod, sys_fchown, sys_fstat, sys_getpid, sys_inotify_init1, sys_nanosleep,
@@ -49,13 +51,8 @@ fn fmt_num(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
 
 /// readlink("/proc/self/fd/<fd>") into `out`; length or -errno
 fn fd_link(fd: i64, out: &mut [u8; 64]) -> i64 {
-    let mut path = [0u8; 40];
-    let pre = b"/proc/self/fd/";
-    path[..pre.len()].copy_from_slice(pre);
-    let mut nb = [0u8; 20];
-    let d = fmt_num(fd as u64, &mut nb);
-    path[pre.len()..pre.len() + d.len()].copy_from_slice(d);
-    sys_readlink(path.as_ptr(), out.as_mut_ptr(), out.len() as u64)
+    let path: Path = Path::new().add(b"/proc/self/fd/").add(fd);
+    sys_readlink(&path, out.as_mut_ptr(), out.len() as u64)
 }
 
 /// The anonymous files under test, with their expected link targets
@@ -186,7 +183,7 @@ fn anon_setattr() {
     let fd = sys_eventfd2(0, 0);
     let a = sys_fchmod(fd as i32, 0o644);
     let b = sys_fchown(fd as i32, u32::MAX, u32::MAX);
-    let c = sys_utimensat(fd as i32, core::ptr::null(), core::ptr::null(), 0);
+    let c = sys_utimensat(fd as i32, None, core::ptr::null(), 0);
     let mut st = Stat::default();
     sys_fstat(fd as i32, &mut st);
     sys_close(fd as u64);
@@ -204,9 +201,9 @@ fn anon_setattr() {
 }
 
 /// ctime as nanoseconds
-fn ctime_ns(path: &[u8]) -> i64 {
+fn ctime_ns(path: &CStr) -> i64 {
     let mut st = Stat::default();
-    if sys_stat(path.as_ptr(), &mut st) != 0 {
+    if sys_stat(path, &mut st) != 0 {
         return -1;
     }
     st.st_ctime * 1_000_000_000 + st.st_ctime_nsec as i64
@@ -222,8 +219,8 @@ fn pause() {
 }
 
 fn chmod_ctime() {
-    let path = b"/tmp/ctime_test\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let path = c"/tmp/ctime_test";
+    let fd = sys_open(path, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         println(b"CHMOD_CTIME:FAIL open");
         return;
@@ -231,12 +228,12 @@ fn chmod_ctime() {
     sys_close(fd as u64);
     let t0 = ctime_ns(path);
     pause();
-    let r1 = sys_chmod(path.as_ptr(), 0o600);
+    let r1 = sys_chmod(path, 0o600);
     let t1 = ctime_ns(path);
     pause();
-    let r2 = sys_chown(path.as_ptr(), u32::MAX, u32::MAX);
+    let r2 = sys_chown(path, u32::MAX, u32::MAX);
     let t2 = ctime_ns(path);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     if r1 == 0 && r2 == 0 && t0 > 0 && t1 > t0 && t2 > t1 {
         pass(b"CHMOD_CTIME");
     } else {

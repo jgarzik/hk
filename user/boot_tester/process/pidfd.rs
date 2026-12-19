@@ -32,6 +32,7 @@
 use crate::harness::{fail_num, pass, verdict};
 use crate::helpers::{linux_at_least, msleep, print, print_num, println};
 use crate::mm::fork_mm::{join, spawn_thread};
+use crate::path::Path;
 use hk_syscall::{
     CloneArgs, O_NONBLOCK, P_PIDFD, POLLHUP, POLLIN, PollFd, RLIMIT_NOFILE, RLimit, SIGKILL,
     SigInfo, WEXITED, Zeroable, sys_clone, sys_clone3, sys_close, sys_exit, sys_exit_group,
@@ -435,30 +436,14 @@ fn test_pidfd_fdinfo() {
     }
 
     // Build path: /proc/<pid>/fdinfo/<fd>
-    let mut path = [0u8; 64];
-    let prefix = b"/proc/";
-    let mid = b"/fdinfo/";
-
-    let mut pos = 0;
-    for b in prefix {
-        path[pos] = *b;
-        pos += 1;
-    }
-
-    // Write pid as string
-    pos = write_num_to_buf(&mut path, pos, pid as u64);
-
-    for b in mid {
-        path[pos] = *b;
-        pos += 1;
-    }
-
-    // Write fd as string
-    pos = write_num_to_buf(&mut path, pos, pidfd as u64);
-    path[pos] = 0; // null terminate
+    let path: Path = Path::new()
+        .add(b"/proc/")
+        .add(pid)
+        .add(b"/fdinfo/")
+        .add(pidfd);
 
     // Open and read the fdinfo file
-    let fd = sys_open(path.as_ptr(), 0, 0);
+    let fd = sys_open(&path, 0, 0);
     if fd < 0 {
         fail_num(b"PIDFD_FDINFO:FAIL: open returned ", fd);
         sys_close(pidfd as u64);
@@ -726,31 +711,6 @@ fn clone_pidfd_efault() -> i32 {
     } else {
         0
     }
-}
-
-// Helper: write a number to a buffer as ASCII digits, return new position
-fn write_num_to_buf(buf: &mut [u8], start: usize, num: u64) -> usize {
-    if num == 0 {
-        buf[start] = b'0';
-        return start + 1;
-    }
-
-    let mut n = num;
-    let mut digits = [0u8; 20];
-    let mut count = 0;
-
-    while n > 0 {
-        digits[count] = b'0' + (n % 10) as u8;
-        n /= 10;
-        count += 1;
-    }
-
-    let mut pos = start;
-    for i in (0..count).rev() {
-        buf[pos] = digits[i];
-        pos += 1;
-    }
-    pos
 }
 
 // Helper: find needle bytes in haystack

@@ -11,6 +11,7 @@
 //!   and is EACCES for one that does not
 
 use crate::harness::report_step;
+use core::ffi::CStr;
 use hk_syscall::{
     O_CREAT, O_RDONLY, O_WRONLY, sys_chmod, sys_chown, sys_close, sys_exit, sys_fork,
     sys_getgroups, sys_open, sys_read, sys_setgroups, sys_setresgid, sys_setresuid, sys_unlink,
@@ -20,7 +21,7 @@ use hk_syscall::{
 const EINVAL: i64 = -22;
 const EPERM: i64 = -1;
 const EACCES: i64 = -13;
-const FILE: &[u8] = b"/grp_test\0";
+const FILE: &CStr = c"/grp_test";
 
 pub fn run_tests() {
     in_child(b"GROUPS_SET_GET", set_get);
@@ -64,7 +65,7 @@ fn set_get() -> u64 {
         return 4;
     }
     let mut buf = [0u8; 2048];
-    let fd = sys_open(b"/proc/self/status\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/status", O_RDONLY, 0);
     let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
     sys_close(fd as u64);
     if n <= 0 || !find(&buf[..n as usize], b"\nGroups:\t5 50 100 \n") {
@@ -113,7 +114,7 @@ fn open_as(groups: &[u32]) -> u64 {
     if sys_setresgid(1000, 1000, 1000) != 0 || sys_setresuid(1000, 1000, 1000) != 0 {
         return 2;
     }
-    let fd = sys_open(FILE.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(FILE, O_RDONLY, 0);
     if fd >= 0 {
         sys_close(fd as u64);
         return 0;
@@ -122,15 +123,15 @@ fn open_as(groups: &[u32]) -> u64 {
 }
 
 fn dac() {
-    let fd = sys_open(FILE.as_ptr(), O_CREAT | O_WRONLY, 0o640);
+    let fd = sys_open(FILE, O_CREAT | O_WRONLY, 0o640);
     sys_close(fd as u64);
-    if fd < 0 || sys_chown(FILE.as_ptr(), 0, 4242) != 0 || sys_chmod(FILE.as_ptr(), 0o640) != 0 {
+    if fd < 0 || sys_chown(FILE, 0, 4242) != 0 || sys_chmod(FILE, 0o640) != 0 {
         report_step(b"GROUPS_DAC", 90);
         return;
     }
     let with = run(|| open_as(&[4242]));
     let without = run(|| open_as(&[]));
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
     let step = if with != 0 {
         with
     } else if without != 10 {

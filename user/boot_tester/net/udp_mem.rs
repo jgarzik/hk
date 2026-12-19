@@ -14,8 +14,9 @@ use crate::harness::T;
 use crate::helpers::msleep;
 use crate::net::sk::*;
 use crate::proc::sysctl::{read_file, write_file};
+use core::ffi::CStr;
 
-const PATH: &[u8] = b"/proc/sys/net/ipv4/udp_mem\0";
+const PATH: &CStr = c"/proc/sys/net/ipv4/udp_mem";
 const SOCKS: usize = 4;
 const PER_SOCK: usize = 60;
 const DGRAM: usize = 60000;
@@ -45,7 +46,7 @@ fn nums<const N: usize>(b: &[u8]) -> Option<[i64; N]> {
     it.next().is_none().then_some(v)
 }
 
-fn read_nums<const N: usize>(path: &[u8]) -> Option<[i64; N]> {
+fn read_nums<const N: usize>(path: &CStr) -> Option<[i64; N]> {
     let mut buf = [0u8; 96];
     let n = read_file(path, &mut buf);
     nums(&buf[..n.max(0) as usize])
@@ -65,9 +66,9 @@ fn test_sysctl() {
             t.ok(b"format", false, 0);
         }
     }
-    let r = read_nums::<1>(b"/proc/sys/net/ipv4/udp_rmem_min\0");
+    let r = read_nums::<1>(c"/proc/sys/net/ipv4/udp_rmem_min");
     t.ok(b"udp_rmem_min", r == Some([4096]), r.map_or(-1, |v| v[0]));
-    let w = read_nums::<1>(b"/proc/sys/net/ipv4/udp_wmem_min\0");
+    let w = read_nums::<1>(c"/proc/sys/net/ipv4/udp_wmem_min");
     t.ok(b"udp_wmem_min", w == Some([4096]), w.map_or(-1, |v| v[0]));
     t.done();
 }
@@ -75,7 +76,7 @@ fn test_sysctl() {
 /// "UDP: inuse N mem M" of /proc/net/sockstat: M
 fn udp_mem() -> i64 {
     let mut buf = [0u8; 1024];
-    let n = crate::helpers::read_file(b"/proc/net/sockstat\0", &mut buf);
+    let n = crate::helpers::read_file(c"/proc/net/sockstat", &mut buf);
     let Some(line) = buf[..n.max(0) as usize]
         .split(|&b| b == b'\n')
         .find(|l| l.starts_with(b"UDP: "))

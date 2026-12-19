@@ -19,6 +19,7 @@
 
 use crate::harness::{R, check, fail_num, pass, report_r};
 use crate::helpers::{print, print_num, println};
+use core::ffi::CStr;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, AF_INET, CLONE_NEWNS, CLONE_NEWUSER, CapUserData, CapUserHeader,
     O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, SOCK_DGRAM, Stat, sys_capset, sys_close, sys_exit,
@@ -49,14 +50,13 @@ pub fn run_tests() {
 }
 
 /// A new mount (ramfs on both kernels) on `t`
-fn ramfs(t: &[u8]) -> i64 {
-    sys_mount(b"none\0".as_ptr(), t.as_ptr(), b"ramfs\0".as_ptr(), 0, 0)
+fn ramfs(t: &CStr) -> i64 {
+    sys_mount(Some(c"none"), t, Some(c"ramfs"), 0, 0)
 }
 
 /// mount(2) with no source or type: remounts and propagation changes
-fn remount(t: &[u8], flags: u64) -> i64 {
-    let none = core::ptr::null();
-    sys_mount(none, t.as_ptr(), none, flags, 0)
+fn remount(t: &CStr, flags: u64) -> i64 {
+    sys_mount(None, t, None, flags, 0)
 }
 
 /// The exit status of a child running `f`: the number of its first
@@ -80,23 +80,20 @@ fn first_bad(steps: &[bool]) -> u8 {
 /// A private namespace with /tmp/ml (ramfs) holding /tmp/ml/sub, a
 /// read-only nosuid ramfs over a file `secret`, and an empty /tmp/ml/b
 fn locked_setup() -> bool {
-    if sys_unshare(CLONE_NEWNS) != 0 || remount(b"/\0", MS_REC | MS_PRIVATE) != 0 {
+    if sys_unshare(CLONE_NEWNS) != 0 || remount(c"/", MS_REC | MS_PRIVATE) != 0 {
         return false;
     }
-    sys_mkdir(b"/tmp/ml\0".as_ptr(), 0o755);
-    if ramfs(b"/tmp/ml\0") != 0 {
+    sys_mkdir(c"/tmp/ml", 0o755);
+    if ramfs(c"/tmp/ml") != 0 {
         return false;
     }
-    sys_mkdir(b"/tmp/ml/sub\0".as_ptr(), 0o755);
-    sys_mkdir(b"/tmp/ml/b\0".as_ptr(), 0o755);
-    let fd = sys_open(b"/tmp/ml/sub/secret\0".as_ptr(), O_RDWR | O_CREAT, 0o644);
+    sys_mkdir(c"/tmp/ml/sub", 0o755);
+    sys_mkdir(c"/tmp/ml/b", 0o755);
+    let fd = sys_open(c"/tmp/ml/sub/secret", O_RDWR | O_CREAT, 0o644);
     sys_close(fd as u64);
     fd >= 0
-        && ramfs(b"/tmp/ml/sub\0") == 0
-        && remount(
-            b"/tmp/ml/sub\0",
-            MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID,
-        ) == 0
+        && ramfs(c"/tmp/ml/sub") == 0
+        && remount(c"/tmp/ml/sub", MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID) == 0
 }
 
 /// Child of MNT_LOCKED_USERNS (Linux copy_mnt_ns' lock_mnt_tree for a
@@ -108,12 +105,12 @@ fn locked_child() -> u8 {
     if sys_unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 {
         return 101;
     }
-    let sub = b"/tmp/ml/sub\0";
+    let sub = c"/tmp/ml/sub";
     let bind = MS_REMOUNT | MS_BIND;
     first_bad(&[
         // MNT_LOCKED: can_umount, lazy or not
-        sys_umount2(sub.as_ptr(), 0) == EINVAL,
-        sys_umount2(sub.as_ptr(), MNT_DETACH) == EINVAL,
+        sys_umount2(sub, 0) == EINVAL,
+        sys_umount2(sub, MNT_DETACH) == EINVAL,
         // MNT_LOCK_*: keeping every locked flag is fine
         remount(sub, bind | MS_RDONLY | MS_NOSUID) == 0,
         remount(sub, bind | MS_NOSUID) == EPERM,
@@ -121,24 +118,12 @@ fn locked_child() -> u8 {
         remount(sub, bind | MS_RDONLY | MS_NOSUID | MS_NOATIME) == EPERM,
         remount(sub, MS_REMOUNT | MS_NOSUID) == EPERM,
         // A lone bind would uncover the secret; a locked mount stays put
-        sys_mount(
-            b"/tmp/ml\0".as_ptr(),
-            b"/tmp/ml/b\0".as_ptr(),
-            core::ptr::null(),
-            MS_BIND,
-            0,
-        ) == EINVAL,
-        sys_mount(
-            sub.as_ptr(),
-            b"/tmp/ml/b\0".as_ptr(),
-            core::ptr::null(),
-            MS_MOVE,
-            0,
-        ) == EINVAL,
+        sys_mount(Some(c"/tmp/ml"), c"/tmp/ml/b", None, MS_BIND, 0) == EINVAL,
+        sys_mount(Some(sub), c"/tmp/ml/b", None, MS_MOVE, 0) == EINVAL,
         // What is mounted over a locked mount comes and goes freely
         ramfs(sub) == 0,
-        sys_umount2(sub.as_ptr(), 0) == 0,
-        sys_umount2(sub.as_ptr(), 0) == EINVAL,
+        sys_umount2(sub, 0) == 0,
+        sys_umount2(sub, 0) == EINVAL,
     ])
 }
 
@@ -153,25 +138,19 @@ fn cover_child() -> u8 {
     if sys_unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 {
         return 101;
     }
-    let b = b"/tmp/ml/b\0";
-    let bound = sys_mount(
-        b"/tmp/ml\0".as_ptr(),
-        b.as_ptr(),
-        core::ptr::null(),
-        MS_BIND | MS_REC,
-        0,
-    );
+    let b = c"/tmp/ml/b";
+    let bound = sys_mount(Some(c"/tmp/ml"), b, None, MS_BIND | MS_REC, 0);
     if bound != 0 {
         return 102;
     }
-    let fd = sys_open(b.as_ptr(), O_RDONLY | O_DIRECTORY, 0) as i32;
+    let fd = sys_open(b, O_RDONLY | O_DIRECTORY, 0) as i32;
     let mut st = Stat::default();
     first_bad(&[
         fd >= 0,
-        sys_fstatat(fd, b"sub/secret\0".as_ptr(), &mut st, 0) == ENOENT,
-        sys_umount2(b.as_ptr(), MNT_DETACH) == 0,
-        sys_fstatat(fd, b"sub\0".as_ptr(), &mut st, 0) == 0 && st.st_mode & 0o170000 == 0o040000,
-        sys_fstatat(fd, b"sub/secret\0".as_ptr(), &mut st, 0) == ENOENT,
+        sys_fstatat(fd, c"sub/secret", &mut st, 0) == ENOENT,
+        sys_umount2(b, MNT_DETACH) == 0,
+        sys_fstatat(fd, c"sub", &mut st, 0) == 0 && st.st_mode & 0o170000 == 0o040000,
+        sys_fstatat(fd, c"sub/secret", &mut st, 0) == ENOENT,
     ])
 }
 
@@ -186,21 +165,21 @@ fn locked_userns() -> R {
 /// reaches the grandchild with its submount locked (Linux
 /// attach_recursive_mnt: lock_mnt_tree across user namespaces)
 fn propagated_child() -> u8 {
-    if sys_unshare(CLONE_NEWNS) != 0 || remount(b"/\0", MS_REC | MS_PRIVATE) != 0 {
+    if sys_unshare(CLONE_NEWNS) != 0 || remount(c"/", MS_REC | MS_PRIVATE) != 0 {
         return 100;
     }
-    for d in [&b"/tmp/mp\0"[..], b"/tmp/mt\0"] {
-        sys_mkdir(d.as_ptr(), 0o755);
+    for d in [c"/tmp/mp", c"/tmp/mt"] {
+        sys_mkdir(d, 0o755);
     }
-    if ramfs(b"/tmp/mp\0") != 0 || remount(b"/tmp/mp\0", MS_SHARED) != 0 {
+    if ramfs(c"/tmp/mp") != 0 || remount(c"/tmp/mp", MS_SHARED) != 0 {
         return 101;
     }
-    if ramfs(b"/tmp/mt\0") != 0 {
+    if ramfs(c"/tmp/mt") != 0 {
         return 102;
     }
-    sys_mkdir(b"/tmp/mt/x\0".as_ptr(), 0o755);
-    sys_mkdir(b"/tmp/mp/t\0".as_ptr(), 0o755);
-    if ramfs(b"/tmp/mt/x\0") != 0 {
+    sys_mkdir(c"/tmp/mt/x", 0o755);
+    sys_mkdir(c"/tmp/mp/t", 0o755);
+    if ramfs(c"/tmp/mt/x") != 0 {
         return 103;
     }
     let (mut ready, mut go) = ([0i32; 2], [0i32; 2]);
@@ -215,20 +194,14 @@ fn propagated_child() -> u8 {
         sys_read(go[0] as u64, b.as_mut_ptr(), 1);
         let code = first_bad(&[
             ok,
-            sys_umount2(b"/tmp/mp/t/x\0".as_ptr(), 0) == EINVAL,
-            sys_umount2(b"/tmp/mp/t/x\0".as_ptr(), MNT_DETACH) == EINVAL,
+            sys_umount2(c"/tmp/mp/t/x", 0) == EINVAL,
+            sys_umount2(c"/tmp/mp/t/x", MNT_DETACH) == EINVAL,
         ]);
         sys_exit(u64::from(code));
     }
     let mut b = [0u8; 1];
     sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
-    let bound = sys_mount(
-        b"/tmp/mt\0".as_ptr(),
-        b"/tmp/mp/t\0".as_ptr(),
-        core::ptr::null(),
-        MS_BIND | MS_REC,
-        0,
-    );
+    let bound = sys_mount(Some(c"/tmp/mt"), c"/tmp/mp/t", None, MS_BIND | MS_REC, 0);
     sys_write(go[1] as u64, b"g".as_ptr(), 1);
     let mut ws = 0i32;
     sys_wait4(pid, &mut ws, 0, 0);
@@ -254,61 +227,48 @@ fn foreign_child(fd: i32) -> ! {
         sys_exit(64);
     }
     // Keep the parent's tree out of reach of propagation either way
-    sys_mount(
-        b"none\0".as_ptr(),
-        b"/\0".as_ptr(),
-        core::ptr::null(),
-        MS_REC | MS_PRIVATE,
-        0,
-    );
+    sys_mount(Some(c"none"), c"/", None, MS_REC | MS_PRIVATE, 0);
     if sys_fchdir(fd) != 0 {
         sys_exit(65);
     }
     let mut bad = 0;
-    let dot = b".\0".as_ptr();
-    let dst = b"/tmp/mntns_b\0".as_ptr();
-    if sys_mount(dot, dst, core::ptr::null(), MS_MOVE, 0) != EINVAL {
+    let dot = c".";
+    let dst = c"/tmp/mntns_b";
+    if sys_mount(Some(dot), dst, None, MS_MOVE, 0) != EINVAL {
         bad |= 1;
     }
-    if sys_mount(dot, dst, core::ptr::null(), MS_BIND, 0) != EINVAL {
+    if sys_mount(Some(dot), dst, None, MS_BIND, 0) != EINVAL {
         bad |= 2;
     }
-    if sys_mount(b"none\0".as_ptr(), dot, b"ramfs\0".as_ptr(), 0, 0) != EINVAL {
+    if sys_mount(Some(c"none"), dot, Some(c"ramfs"), 0, 0) != EINVAL {
         bad |= 4;
     }
     if sys_umount2(dot, MNT_DETACH) != EINVAL {
         bad |= 8;
     }
-    let none = core::ptr::null();
-    if sys_mount(none, dot, none, MS_REMOUNT | MS_BIND | MS_RDONLY, 0) != EINVAL {
+    if sys_mount(None, dot, None, MS_REMOUNT | MS_BIND | MS_RDONLY, 0) != EINVAL {
         bad |= 16;
     }
-    if sys_mount(none, dot, none, MS_REMOUNT | MS_RDONLY, 0) != EINVAL {
+    if sys_mount(None, dot, None, MS_REMOUNT | MS_RDONLY, 0) != EINVAL {
         bad |= 32;
     }
-    if sys_mount(none, dot, none, MS_PRIVATE, 0) != 0 {
+    if sys_mount(None, dot, None, MS_PRIVATE, 0) != 0 {
         bad |= 64;
     }
     sys_exit(bad);
 }
 
 fn test_foreign_mount() {
-    sys_mkdir(b"/tmp/mntns_a\0".as_ptr(), 0o755);
-    sys_mkdir(b"/tmp/mntns_b\0".as_ptr(), 0o755);
-    let r = sys_mount(
-        b"none\0".as_ptr(),
-        b"/tmp/mntns_a\0".as_ptr(),
-        b"ramfs\0".as_ptr(),
-        0,
-        0,
-    );
+    sys_mkdir(c"/tmp/mntns_a", 0o755);
+    sys_mkdir(c"/tmp/mntns_b", 0o755);
+    let r = sys_mount(Some(c"none"), c"/tmp/mntns_a", Some(c"ramfs"), 0, 0);
     if r != 0 {
         fail_num(b"MNTNS_FOREIGN:FAIL mount ", r);
         return;
     }
-    let marker = sys_open(b"/tmp/mntns_a/marker\0".as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let marker = sys_open(c"/tmp/mntns_a/marker", O_RDWR | O_CREAT, 0o644);
     sys_close(marker as u64);
-    let fd = sys_open(b"/tmp/mntns_a\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0) as i32;
+    let fd = sys_open(c"/tmp/mntns_a", O_RDONLY | O_DIRECTORY, 0) as i32;
     let child = sys_fork();
     if child == 0 {
         foreign_child(fd);
@@ -317,13 +277,13 @@ fn test_foreign_mount() {
     let mut status = 0i32;
     sys_wait4(child, &mut status, 0, 0);
     // The parent's mount is still there, with its file
-    let still = sys_open(b"/tmp/mntns_a/marker\0".as_ptr(), O_RDONLY, 0);
+    let still = sys_open(c"/tmp/mntns_a/marker", O_RDONLY, 0);
     if still >= 0 {
         sys_close(still as u64);
     }
-    let gone = sys_umount2(b"/tmp/mntns_a\0".as_ptr(), 0);
-    sys_rmdir(b"/tmp/mntns_a\0".as_ptr());
-    sys_rmdir(b"/tmp/mntns_b\0".as_ptr());
+    let gone = sys_umount2(c"/tmp/mntns_a", 0);
+    sys_rmdir(c"/tmp/mntns_a");
+    sys_rmdir(c"/tmp/mntns_b");
     if status == 0 && still >= 0 && gone == 0 {
         pass(b"MNTNS_FOREIGN");
     } else {

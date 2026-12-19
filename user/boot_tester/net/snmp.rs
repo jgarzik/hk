@@ -17,6 +17,7 @@
 //!   namespace, read by its parent through /proc/<pid>/net and
 //!   /proc/<pid>/task/<tid>/net, shows its own devices and counters
 
+use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWNET, sys_exit, sys_fork, sys_pipe2, sys_read, sys_readlink, sys_setsockopt,
     sys_unshare, sys_write,
@@ -28,8 +29,8 @@ use crate::net::sk::*;
 use crate::net::tcp_xfer::{accept, listener, set_timeo, wait_child};
 use crate::ns::pid_path;
 
-pub const SNMP: &[u8] = b"/proc/net/snmp\0";
-const NETSTAT: &[u8] = b"/proc/net/netstat\0";
+pub const SNMP: &CStr = c"/proc/net/snmp";
+const NETSTAT: &CStr = c"/proc/net/netstat";
 const ECONNREFUSED: i64 = -111;
 
 pub fn run_tests() {
@@ -47,7 +48,7 @@ pub struct Mib {
 }
 
 impl Mib {
-    pub fn read(path: &[u8]) -> Option<Mib> {
+    pub fn read(path: &CStr) -> Option<Mib> {
         let mut m = Mib {
             buf: [0; 8192],
             len: 0,
@@ -506,7 +507,7 @@ fn netns_udp() {
 
 /// The number of lines of a /proc/net/dev text (2 header lines, then
 /// one per device)
-fn dev_lines(path: &[u8]) -> i64 {
+fn dev_lines(path: &CStr) -> i64 {
     let mut b = [0u8; 4096];
     let n = read_file(path, &mut b);
     if n <= 0 {
@@ -525,7 +526,7 @@ fn dev_lines(path: &[u8]) -> i64 {
 fn test_proc_pid_net() {
     let mut t = T::new(b"PROC_PID_NET");
     let mut l = [0u8; 32];
-    let n = sys_readlink(b"/proc/net\0".as_ptr(), l.as_mut_ptr(), l.len() as u64);
+    let n = sys_readlink(c"/proc/net", l.as_mut_ptr(), l.len() as u64);
     t.ok(b"readlink", n == 8 && &l[..8] == b"self/net", n);
     let mut ready = [0i32; 2];
     let mut done = [0i32; 2];
@@ -575,14 +576,11 @@ fn test_proc_pid_net() {
         }
         return;
     }
-    let mut p = [0u8; 64];
-    let child = Mib::read(pid_path(&mut p, b"/proc/", pid, b"/net/snmp"));
+    let child = Mib::read(&pid_path(b"/proc/", pid, b"/net/snmp"));
     // The child is single-threaded: its tid is its pid
-    let mut t1 = [0u8; 64];
-    let task = pid_path(&mut t1, b"/proc/", pid, b"/task/");
-    let task = &task[..task.len() - 1];
-    let thread = Mib::read(pid_path(&mut p, task, pid, b"/net/snmp"));
-    let mine = Mib::read(b"/proc/self/net/snmp\0");
+    let task = pid_path(b"/proc/", pid, b"/task/");
+    let thread = Mib::read(&pid_path(task.bytes(), pid, b"/net/snmp"));
+    let mine = Mib::read(c"/proc/self/net/snmp");
     match (child, thread, mine) {
         (Some(c), Some(th), Some(m)) => {
             t.eq(b"child OutDatagrams", c.val(b"Udp", b"OutDatagrams"), SENT);
@@ -603,13 +601,13 @@ fn test_proc_pid_net() {
     }
     t.eq(
         b"child dev lines",
-        dev_lines(pid_path(&mut p, b"/proc/", pid, b"/net/dev")),
+        dev_lines(&pid_path(b"/proc/", pid, b"/net/dev")),
         3,
     );
     t.ok(
         b"own dev lines",
-        dev_lines(b"/proc/self/net/dev\0") > 3,
-        dev_lines(b"/proc/self/net/dev\0"),
+        dev_lines(c"/proc/self/net/dev") > 3,
+        dev_lines(c"/proc/self/net/dev"),
     );
     sys_write(done[1] as u64, b.as_ptr(), 1);
     wait_child(pid);

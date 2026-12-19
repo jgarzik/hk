@@ -80,7 +80,7 @@ const VARIANTS: [Variant; 4] = [
 
 /// Sockets of this namespace (/proc/net/unix lines past the header)
 fn count() -> i64 {
-    let f = sys_open(b"/proc/net/unix\0".as_ptr(), O_RDONLY, 0) as i32;
+    let f = sys_open(c"/proc/net/unix", O_RDONLY, 0) as i32;
     if f < 0 {
         return f as i64;
     }

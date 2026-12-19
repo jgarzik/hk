@@ -21,6 +21,7 @@
 //! - FALLOCATE_RACE: fallocate extending a file that a writer is
 //!   growing never moves its size backwards.
 
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::harness::{R, check, report_r};
@@ -41,9 +42,9 @@ pub fn run_tests() {
     report_r(b"FALLOCATE_RACE", fallocate_race());
 }
 
-fn stat(path: &[u8]) -> Option<Stat> {
+fn stat(path: &CStr) -> Option<Stat> {
     let mut st = Stat::default();
-    (sys_stat(path.as_ptr(), &mut st) == 0).then_some(st)
+    (sys_stat(path, &mut st) == 0).then_some(st)
 }
 
 /// Spin (yielding) until `w` reads `v`
@@ -53,11 +54,11 @@ fn wait_for(w: &AtomicI32, v: i32) {
     }
 }
 
-const FILE: &[u8] = b"/tmp/attr_race\0";
+const FILE: &CStr = c"/tmp/attr_race";
 
 fn chmod_chown_race() -> R {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    let fd = sys_open(FILE.as_ptr(), O_CREAT | O_WRONLY, 0o755);
+    sys_mkdir(c"/tmp", 0o1777);
+    let fd = sys_open(FILE, O_CREAT | O_WRONLY, 0o755);
     check(b"create", fd >= 0, fd)?;
     sys_close(fd as u64);
     // [0]: round the parent started; [1]: round the child finished
@@ -81,17 +82,17 @@ fn chmod_chown_race() -> R {
             }
             for round in 1..=ROUNDS {
                 wait_for(&sh[0], round);
-                sys_chmod(FILE.as_ptr(), 0o4755);
+                sys_chmod(FILE, 0o4755);
                 sh[1].store(round, Ordering::Release);
             }
             sys_exit(0);
         }
         for round in 1..=ROUNDS {
             // The user's file, not set-id
-            sys_chown(FILE.as_ptr(), 1000, 1000);
-            sys_chmod(FILE.as_ptr(), 0o755);
+            sys_chown(FILE, 1000, 1000);
+            sys_chmod(FILE, 0o755);
             sh[0].store(round, Ordering::Release);
-            sys_chown(FILE.as_ptr(), 0, u32::MAX);
+            sys_chown(FILE, 0, u32::MAX);
             wait_for(&sh[1], round);
             let st = stat(FILE).ok_or((&b"stat"[..], 0))?;
             if st.st_uid == 0 && st.st_mode & S_ISUID != 0 {
@@ -112,20 +113,16 @@ fn chmod_chown_race() -> R {
         check(b"setuid root", bad.is_none(), bad.unwrap_or(0) as i64)
     })();
     sys_munmap(p as u64, 4096);
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
     r
 }
 
 const CHUNK: usize = 64;
 const CHUNKS: u64 = 4000;
-const SIZE_FILE: &[u8] = b"/tmp/size_publish\0";
+const SIZE_FILE: &CStr = c"/tmp/size_publish";
 
 fn size_publish() -> R {
-    let fd = sys_open(
-        SIZE_FILE.as_ptr(),
-        O_CREAT | O_WRONLY | hk_syscall::O_TRUNC,
-        0o644,
-    );
+    let fd = sys_open(SIZE_FILE, O_CREAT | O_WRONLY | hk_syscall::O_TRUNC, 0o644);
     check(b"create", fd >= 0, fd)?;
     let pid = sys_fork();
     if pid == 0 {
@@ -140,7 +137,7 @@ fn size_publish() -> R {
         }
         sys_exit(0);
     }
-    let rd = sys_open(SIZE_FILE.as_ptr(), O_RDONLY, 0);
+    let rd = sys_open(SIZE_FILE, O_RDONLY, 0);
     let mut bad = None;
     let end = CHUNKS * CHUNK as u64;
     loop {
@@ -168,18 +165,18 @@ fn size_publish() -> R {
     sys_wait4(pid, &mut ws, 0, 0);
     sys_close(rd as u64);
     sys_close(fd as u64);
-    sys_unlink(SIZE_FILE.as_ptr());
+    sys_unlink(SIZE_FILE);
     check(b"stale bytes", bad.is_none(), bad.unwrap_or(0))
 }
 
 const KEEP_SIZE: i32 = 0x01;
 const PUNCH_HOLE: i32 = 0x02;
 const ZERO_RANGE: i32 = 0x10;
-const FALLOC_FILE: &[u8] = b"/tmp/falloc_race\0";
+const FALLOC_FILE: &CStr = c"/tmp/falloc_race";
 
 fn falloc_open() -> Result<i64, (&'static [u8], i64)> {
     let fd = sys_open(
-        FALLOC_FILE.as_ptr(),
+        FALLOC_FILE,
         O_CREAT | hk_syscall::O_RDWR | hk_syscall::O_TRUNC,
         0o644,
     );
@@ -205,7 +202,7 @@ fn fallocate_modes() -> R {
         check(b"zero range on tmpfs", r == -95, r)?;
         let r = f(fd, 0, i64::MAX - 1, 10);
         check(b"overflow", r == -27, r)?;
-        let rd = sys_open(FALLOC_FILE.as_ptr(), O_RDONLY, 0);
+        let rd = sys_open(FALLOC_FILE, O_RDONLY, 0);
         let r = f(rd, 0, 0, 1);
         sys_close(rd as u64);
         check(b"read-only", r == -9, r)?;
@@ -217,7 +214,7 @@ fn fallocate_modes() -> R {
         check(b"pipe", r == -29, r)
     })();
     sys_close(fd as u64);
-    sys_unlink(FALLOC_FILE.as_ptr());
+    sys_unlink(FALLOC_FILE);
     r
 }
 
@@ -252,7 +249,7 @@ fn fallocate_punch() -> R {
         Ok(())
     })();
     sys_close(fd as u64);
-    sys_unlink(FALLOC_FILE.as_ptr());
+    sys_unlink(FALLOC_FILE);
     r
 }
 
@@ -289,6 +286,6 @@ fn fallocate_race() -> R {
     let mut ws = 0;
     sys_wait4(pid, &mut ws, 0, 0);
     sys_close(fd as u64);
-    sys_unlink(FALLOC_FILE.as_ptr());
+    sys_unlink(FALLOC_FILE);
     check(b"size went back", bad.is_none(), bad.unwrap_or(0))
 }

@@ -11,6 +11,7 @@
 //!   leaves the position
 
 use crate::helpers::{print, print_num, println};
+use core::ffi::CStr;
 use hk_syscall::{
     O_RDONLY, O_RDWR, SEEK_END, SEEK_SET, sys_close, sys_lseek, sys_mkdir, sys_mount, sys_open,
     sys_pread64, sys_pwrite64, sys_read, sys_rmdir, sys_umount2,
@@ -41,14 +42,14 @@ fn report(name: &[u8], cases: &[(&[u8], i64, bool)]) {
     }
 }
 
-fn open(p: &[u8], flags: u32) -> i32 {
-    sys_open(p.as_ptr(), flags, 0) as i32
+fn open(p: &CStr, flags: u32) -> i32 {
+    sys_open(p, flags, 0) as i32
 }
 
 fn memdev() {
-    let null = open(b"/dev/null\0", O_RDWR);
-    let zero = open(b"/dev/zero\0", O_RDWR);
-    let rnd = open(b"/dev/urandom\0", O_RDONLY);
+    let null = open(c"/dev/null", O_RDWR);
+    let zero = open(c"/dev/zero", O_RDWR);
+    let rnd = open(c"/dev/urandom", O_RDONLY);
     let mut b = [0xffu8; 16];
     let z = sys_pread64(zero, b.as_mut_ptr(), 16, 100);
     let zeros = b.iter().all(|&c| c == 0);
@@ -94,7 +95,7 @@ fn pread_matches(fd: i32, off: usize) -> (i64, bool) {
 }
 
 fn procsys() {
-    let p = b"/proc/sys/vm/max_map_count\0";
+    let p = c"/proc/sys/vm/max_map_count";
     let fd = open(p, O_RDWR);
     // A number reads only from offset 0 (Linux do_proc_dointvec)
     let mut b = [0u8; 24];
@@ -123,14 +124,14 @@ fn procsys() {
 }
 
 fn cgroup() {
-    let mp = b"/tmp/cgp\0";
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(mp.as_ptr(), 0o755);
-    sys_mount(b"none\0".as_ptr(), mp.as_ptr(), b"cgroup2\0".as_ptr(), 0, 0);
-    let fd = open(b"/tmp/cgp/cgroup.stat\0", O_RDONLY);
+    let mp = c"/tmp/cgp";
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(mp, 0o755);
+    sys_mount(Some(c"none"), mp, Some(c"cgroup2"), 0, 0);
+    let fd = open(c"/tmp/cgp/cgroup.stat", O_RDONLY);
     let r = cgroup_pread(fd);
-    sys_umount2(mp.as_ptr(), 0);
-    sys_rmdir(mp.as_ptr());
+    sys_umount2(mp, 0);
+    sys_rmdir(mp);
     report(b"PREAD_CGROUP", &[r]);
 }
 

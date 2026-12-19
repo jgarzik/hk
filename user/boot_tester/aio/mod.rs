@@ -2,6 +2,8 @@
 //! and the user-space ring fast path some databases use: events read
 //! straight from the mapped `struct aio_ring`)
 
+use crate::path::Path;
+use core::ffi::CStr;
 pub mod bench;
 pub mod dio;
 pub mod life;
@@ -206,10 +208,7 @@ impl Drop for Ctx {
 
 /// /proc/sys/fs/<name> as a number
 pub fn sysctl(name: &[u8]) -> i64 {
-    let mut path = [0u8; 64];
-    let pre = b"/proc/sys/fs/";
-    path[..pre.len()].copy_from_slice(pre);
-    path[pre.len()..pre.len() + name.len()].copy_from_slice(name);
+    let path: Path = Path::new().add(b"/proc/sys/fs/").add(name);
     let mut b = [0u8; 32];
     let n = read_file(&path, &mut b);
     if n <= 0 {
@@ -221,13 +220,10 @@ pub fn sysctl(name: &[u8]) -> i64 {
         .fold(0i64, |v, &c| v * 10 + i64::from(c - b'0'))
 }
 
-/// Write `v` to /proc/sys/fs/<name> (NUL-terminated name)
+/// Write `v` to /proc/sys/fs/<name>
 pub fn set_sysctl(name: &[u8], v: i64) -> i64 {
-    let mut path = [0u8; 64];
-    let pre = b"/proc/sys/fs/";
-    path[..pre.len()].copy_from_slice(pre);
-    path[pre.len()..pre.len() + name.len()].copy_from_slice(name);
-    let fd = sys_open(path.as_ptr(), O_WRONLY, 0);
+    let path: Path = Path::new().add(b"/proc/sys/fs/").add(name);
+    let fd = sys_open(&path, O_WRONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -248,9 +244,9 @@ pub fn set_sysctl(name: &[u8], v: i64) -> i64 {
 }
 
 /// A scratch file on /tmp, read-write, truncated
-pub fn tmp_file(path: &[u8]) -> Result<i32, (&'static [u8], i64)> {
+pub fn tmp_file(path: &CStr) -> Result<i32, (&'static [u8], i64)> {
     let fd = sys_open(
-        path.as_ptr(),
+        path,
         O_RDWR | hk_syscall::O_CREAT | hk_syscall::O_TRUNC,
         0o600,
     );

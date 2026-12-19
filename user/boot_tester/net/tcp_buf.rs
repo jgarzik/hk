@@ -32,6 +32,7 @@
 //!   EOPNOTSUPP): MSG_PEEK reads from the offset and moves it on, a
 //!   read moves it back.
 
+use core::ffi::CStr;
 use hk_syscall::{sys_exit, sys_fork, sys_getsockopt};
 
 use crate::harness::T;
@@ -128,7 +129,7 @@ fn test_rcv_ssthresh() {
 }
 
 /// The integers of a sysctl file (up to 3)
-fn sysctl_ints(path: &[u8]) -> [i64; 3] {
+fn sysctl_ints(path: &CStr) -> [i64; 3] {
     let mut b = [0u8; 64];
     let n = read_file(path, &mut b).max(0) as usize;
     let mut v = [0i64; 3];
@@ -213,9 +214,9 @@ fn bulk(t: &mut T, rcvbuf: i32, limit: usize, stop_above: i64) -> (i64, i64) {
 
 fn test_autotune() {
     let mut t = T::new(b"TCP_RCVBUF_AUTOTUNE");
-    let moderate = sysctl_ints(b"/proc/sys/net/ipv4/tcp_moderate_rcvbuf\0");
+    let moderate = sysctl_ints(c"/proc/sys/net/ipv4/tcp_moderate_rcvbuf");
     t.eq(b"moderate_rcvbuf", moderate[0], 1);
-    let [_, def, max] = sysctl_ints(b"/proc/sys/net/ipv4/tcp_rmem\0");
+    let [_, def, max] = sysctl_ints(c"/proc/sys/net/ipv4/tcp_rmem");
     t.ok(b"tcp_rmem", def > 0 && max >= def, def);
     let fd = tcp();
     t.eq(b"initial", getint(fd, SOL_SOCKET, SO_RCVBUF).1 as i64, def);
@@ -231,7 +232,7 @@ fn test_autotune() {
 
 fn test_sndbuf() {
     let mut t = T::new(b"TCP_SNDBUF_EXPAND");
-    let [min, def, max] = sysctl_ints(b"/proc/sys/net/ipv4/tcp_wmem\0");
+    let [min, def, max] = sysctl_ints(c"/proc/sys/net/ipv4/tcp_wmem");
     t.ok(b"tcp_wmem", min > 0 && def >= min && max >= def, def);
     let fd = tcp();
     t.eq(b"initial", getint(fd, SOL_SOCKET, SO_SNDBUF).1 as i64, def);
@@ -254,11 +255,11 @@ fn test_sndbuf() {
     t.done();
 }
 
-const MAX_ORPHANS: &[u8] = b"/proc/sys/net/ipv4/tcp_max_orphans\0";
+const MAX_ORPHANS: &CStr = c"/proc/sys/net/ipv4/tcp_max_orphans";
 
 /// TcpExt TCPAbortOnMemory
 fn abort_on_memory() -> i64 {
-    Mib::read(b"/proc/net/netstat\0").map_or(-1, |m| m.val(b"TcpExt", b"TCPAbortOnMemory"))
+    Mib::read(c"/proc/net/netstat").map_or(-1, |m| m.val(b"TcpExt", b"TCPAbortOnMemory"))
 }
 
 fn test_max_orphans() {
@@ -315,7 +316,7 @@ fn test_max_orphans() {
     t.done();
 }
 
-const CHALLENGE: &[u8] = b"/proc/sys/net/ipv4/tcp_challenge_ack_limit\0";
+const CHALLENGE: &CStr = c"/proc/sys/net/ipv4/tcp_challenge_ack_limit";
 
 fn test_challenge_limit() {
     let mut t = T::new(b"TCP_CHALLENGE_ACK_LIMIT");
@@ -342,7 +343,7 @@ fn test_challenge_limit() {
     t.done();
 }
 
-const MAX_TW: &[u8] = b"/proc/sys/net/ipv4/tcp_max_tw_buckets\0";
+const MAX_TW: &CStr = c"/proc/sys/net/ipv4/tcp_max_tw_buckets";
 
 /// In a new namespace with tcp_max_tw_buckets 0: an active close's
 /// TIME_WAIT is refused (exit status 0 if so)
@@ -351,9 +352,8 @@ fn tw_refused() -> u64 {
     if write_file(MAX_TW, b"0\n") < 0 {
         return 1;
     }
-    let ovf = || {
-        Mib::read(b"/proc/net/netstat\0").map_or(-1, |m| m.val(b"TcpExt", b"TCPTimeWaitOverflow"))
-    };
+    let ovf =
+        || Mib::read(c"/proc/net/netstat").map_or(-1, |m| m.val(b"TcpExt", b"TCPTimeWaitOverflow"));
     let before = ovf();
     let (l, p) = listener(4);
     let c = tcp();
@@ -393,7 +393,7 @@ fn test_max_tw() {
 /// The sockstat "TCP: ... tw N" value
 fn sockstat_tw() -> i64 {
     let mut b = [0u8; 1024];
-    let n = read_file(b"/proc/net/sockstat\0", &mut b).max(0) as usize;
+    let n = read_file(c"/proc/net/sockstat", &mut b).max(0) as usize;
     let Some(line) = b[..n]
         .split(|&c| c == b'\n')
         .find(|l| l.starts_with(b"TCP:"))
@@ -432,7 +432,7 @@ fn fw2_entry() -> u64 {
         return 2;
     }
     let mut b = [0u8; 4096];
-    let n = read_file(b"/proc/net/tcp\0", &mut b).max(0) as usize;
+    let n = read_file(c"/proc/net/tcp", &mut b).max(0) as usize;
     // "sl local rem st tx:rx tr:when": state 05, timer 03
     let fw2 = b[..n].split(|&c| c == b'\n').any(|l| {
         let f: [&[u8]; 6] = {
@@ -529,7 +529,7 @@ fn test_linger2() {
     let mut t = T::new(b"TCP_LINGER2");
     let fd = tcp();
     let get = |fd| getint(fd, IPPROTO_TCP, TCP_LINGER2).1 as i64;
-    let fin = sysctl_ints(b"/proc/sys/net/ipv4/tcp_fin_timeout\0")[0];
+    let fin = sysctl_ints(c"/proc/sys/net/ipv4/tcp_fin_timeout")[0];
     t.eq(b"default", get(fd), fin);
     t.eq(b"set", setint(fd, IPPROTO_TCP, TCP_LINGER2, 30), 0);
     t.eq(b"30", get(fd), 30);

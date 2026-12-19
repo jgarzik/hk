@@ -40,7 +40,7 @@ pub fn run_tests() {
     let first = unsafe { *(buf as *const u8) };
     t.eq(b"copied byte", first as i64, 0x5a);
     // listxattr with a 1 GiB buffer: a size (maybe 0) or an error
-    let r = sys_listxattr(b"/\0".as_ptr(), buf as *mut u8, GIB as usize);
+    let r = sys_listxattr(c"/", buf as *mut u8, GIB as usize);
     t.ok(b"listxattr", r >= -95 && r < 65536, r);
     sys_munmap(buf as u64, GIB);
     t.done();

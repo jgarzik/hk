@@ -31,6 +31,8 @@
 use super::{first_bad, fstat, in_child, ns_link, pid_path, stat};
 use crate::harness::verdict_detail;
 use crate::helpers::linux_at_least;
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, O_CREAT, O_RDONLY,
     O_WRONLY, UtsName, sys_close, sys_exit, sys_fork, sys_getpid, sys_mkdir, sys_mount, sys_open,
@@ -72,12 +74,8 @@ const LINKS: [(&[u8], &[u8]); 8] = [
 
 /// st_dev and st_ino of /proc/<pid>/ns/<name>, (0, 0) on error
 fn ns_id(pid: i64, name: &[u8]) -> (u64, u64) {
-    let mut b = [0u8; 64];
-    let mut post = [0u8; 32];
-    post[..4].copy_from_slice(b"/ns/");
-    post[4..4 + name.len()].copy_from_slice(name);
-    let p = pid_path(&mut b, b"/proc/", pid, &post[..4 + name.len()]);
-    stat(p).map_or((0, 0), |s| (s.st_dev, s.st_ino))
+    let p = pid_path(b"/proc/", pid, b"/ns/").add(name);
+    stat(&p).map_or((0, 0), |s| (s.st_dev, s.st_ino))
 }
 
 /// Child of NSFS_INODE
@@ -85,15 +83,12 @@ fn inode_child() -> u8 {
     let mut dev = 0;
     for (k, (name, real)) in LINKS.iter().enumerate() {
         let step = 10 * (k as u8 + 1);
-        let mut path = [0u8; 40];
-        let pre = b"/proc/self/ns/";
-        path[..pre.len()].copy_from_slice(pre);
-        path[pre.len()..pre.len() + name.len()].copy_from_slice(name);
-        let p = &path[..=pre.len() + name.len()];
+        let p: Path = Path::new().add(b"/proc/self/ns/").add(*name);
+        let p = &*p;
         let inum = ns_link(p, real);
         let Some(st) = stat(p) else { return step };
-        let fa = sys_open(p.as_ptr(), O_RDONLY, 0);
-        let fb = sys_open(p.as_ptr(), O_RDONLY, 0);
+        let fa = sys_open(p, O_RDONLY, 0);
+        let fb = sys_open(p, O_RDONLY, 0);
         let (sa, sb) = (fstat(fa), fstat(fb));
         sys_close(fa as u64);
         sys_close(fb as u64);
@@ -159,26 +154,17 @@ fn pinned_task(up: [i32; 2], down: [i32; 2]) -> i64 {
 
 /// Child of NSFS_PIN, in a mount namespace of its own
 fn pin_child() -> u8 {
-    let none = core::ptr::null();
-    if sys_unshare(CLONE_NEWNS) != 0
-        || sys_mount(none, b"/\0".as_ptr(), none, MS_REC | MS_PRIVATE, 0) != 0
-    {
+    let none = None;
+    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0 {
         return 100;
     }
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(b"/tmp/nsfs\0".as_ptr(), 0o755);
-    if sys_mount(
-        b"none\0".as_ptr(),
-        b"/tmp/nsfs\0".as_ptr(),
-        b"ramfs\0".as_ptr(),
-        0,
-        0,
-    ) != 0
-    {
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(c"/tmp/nsfs", 0o755);
+    if sys_mount(Some(c"none"), c"/tmp/nsfs", Some(c"ramfs"), 0, 0) != 0 {
         return 101;
     }
-    let f = b"/tmp/nsfs/uts\0";
-    let fd = sys_open(f.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let f = c"/tmp/nsfs/uts";
+    let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
     sys_close(fd as u64);
     let (mut up, mut down) = ([0i32; 2], [0i32; 2]);
     if fd < 0 || sys_pipe(up.as_mut_ptr()) != 0 || sys_pipe(down.as_mut_ptr()) != 0 {
@@ -191,11 +177,10 @@ fn pin_child() -> u8 {
     if c < 0 || sys_read(up[0] as u64, &mut x, 1) != 1 {
         return 103;
     }
-    let mut b = [0u8; 64];
-    let link = pid_path(&mut b, b"/proc/", c, b"/ns/uts");
-    let inum = ns_link(link, b"uts");
-    let held = sys_open(link.as_ptr(), O_RDONLY, 0);
-    let bound = sys_mount(link.as_ptr(), f.as_ptr(), none, MS_BIND, 0);
+    let link = pid_path(b"/proc/", c, b"/ns/uts");
+    let inum = ns_link(&link, b"uts");
+    let held = sys_open(&link, O_RDONLY, 0);
+    let bound = sys_mount(Some(&link), f, none, MS_BIND, 0);
     // The last task in the namespace exits and is reaped
     sys_close(down[1] as u64);
     let mut ws = 0;
@@ -214,8 +199,8 @@ fn pin_child() -> u8 {
     let held_ino = fstat(held).map_or(0, |s| s.st_ino);
     sys_close(held as u64);
     // The bind mount alone holds it now
-    let byb = sys_open(f.as_ptr(), O_RDONLY, 0);
-    let reg = sys_open(b"/proc/self/status\0".as_ptr(), O_RDONLY, 0);
+    let byb = sys_open(f, O_RDONLY, 0);
+    let reg = sys_open(c"/proc/self/status", O_RDONLY, 0);
     let steps = [
         inum != 0 && held >= 0,
         bound == 0,
@@ -245,8 +230,7 @@ fn pidfd_child() -> u8 {
     if c < 0 || sys_read(up[0] as u64, &mut x, 1) != 1 {
         return 101;
     }
-    let mut b = [0u8; 64];
-    let net = ns_link(pid_path(&mut b, b"/proc/", c, b"/ns/net"), b"net");
+    let net = ns_link(&pid_path(b"/proc/", c, b"/ns/net"), b"net");
     let pfd = hk_syscall::sys_pidfd_open(c as i32, 0);
     let fd = pfd as i32;
     let steps1 = [
@@ -255,7 +239,7 @@ fn pidfd_child() -> u8 {
         sys_setns(fd, (CLONE_NEWUTS | 1) as i32) == EINVAL,
         sys_setns(fd, (CLONE_NEWUTS | CLONE_NEWNET) as i32) == 0,
         hostname_is(b"nsfspin"),
-        ns_link(b"/proc/self/ns/net\0", b"net") == net,
+        ns_link(c"/proc/self/ns/net", b"net") == net,
     ];
     sys_close(down[1] as u64);
     let mut ws = 0;
@@ -296,9 +280,9 @@ fn owner_uid(fd: i64) -> i64 {
 
 /// Child of NSFS_IOCTL
 fn ioctl_child() -> u8 {
-    let user = ns_link(b"/proc/self/ns/user\0", b"user");
-    let uts = sys_open(b"/proc/self/ns/uts\0".as_ptr(), O_RDONLY, 0);
-    let pid = sys_open(b"/proc/self/ns/pid\0".as_ptr(), O_RDONLY, 0);
+    let user = ns_link(c"/proc/self/ns/user", b"user");
+    let uts = sys_open(c"/proc/self/ns/uts", O_RDONLY, 0);
+    let pid = sys_open(c"/proc/self/ns/pid", O_RDONLY, 0);
     let u = nsio(uts, NS_GET_USERNS);
     let steps = [
         user != 0 && uts >= 0 && pid >= 0,
@@ -328,12 +312,12 @@ fn ioctl_child() -> u8 {
 fn ioctl_grandchild(user: u64, up: [i32; 2], down: [i32; 2]) -> ! {
     sys_close(up[0] as u64);
     sys_close(down[1] as u64);
-    let mine = |p: &[u8]| sys_open(p.as_ptr(), O_RDONLY, 0);
-    let pid = mine(b"/proc/self/ns/pid\0");
+    let mine = |p: &CStr| sys_open(p, O_RDONLY, 0);
+    let pid = mine(c"/proc/self/ns/pid");
     let new_user = sys_unshare(CLONE_NEWUSER | CLONE_NEWUTS) == 0;
-    let uts = mine(b"/proc/self/ns/uts\0");
-    let u = mine(b"/proc/self/ns/user\0");
-    let me = ns_link(b"/proc/self/ns/user\0", b"user");
+    let uts = mine(c"/proc/self/ns/uts");
+    let u = mine(c"/proc/self/ns/user");
+    let me = ns_link(c"/proc/self/ns/user", b"user");
     let o = nsio(uts, NS_GET_USERNS);
     let code = first_bad(&[
         new_user && me != 0 && me != user,
@@ -354,7 +338,7 @@ fn ioctl_grandchild(user: u64, up: [i32; 2], down: [i32; 2]) -> ! {
 /// NSFS_IOCTL on a child's new user, UTS and pid namespaces, seen from
 /// inside and from here
 fn child_ns_ioctls(user: u64) -> u8 {
-    let pidns = ns_link(b"/proc/self/ns/pid\0", b"pid");
+    let pidns = ns_link(c"/proc/self/ns/pid", b"pid");
     if sys_unshare(CLONE_NEWPID) != 0 {
         return 50;
     }
@@ -372,17 +356,8 @@ fn child_ns_ioctls(user: u64) -> u8 {
     if c < 0 || sys_read(up[0] as u64, &mut x, 1) != 1 {
         return 52;
     }
-    let mut b = [0u8; 64];
-    let u = sys_open(
-        pid_path(&mut b, b"/proc/", c, b"/ns/user").as_ptr(),
-        O_RDONLY,
-        0,
-    );
-    let p = sys_open(
-        pid_path(&mut b, b"/proc/", c, b"/ns/pid").as_ptr(),
-        O_RDONLY,
-        0,
-    );
+    let u = sys_open(&pid_path(b"/proc/", c, b"/ns/user"), O_RDONLY, 0);
+    let p = sys_open(&pid_path(b"/proc/", c, b"/ns/pid"), O_RDONLY, 0);
     let (pu, pp) = (nsio(u, NS_GET_PARENT), nsio(p, NS_GET_PARENT));
     let steps = [
         pu >= 0 && ino(pu) == user,
@@ -434,9 +409,9 @@ fn mnt_info(fd: i64, cmd: u64) -> (i64, [u32; 2], u64) {
 /// fixed ids from 6.19), NS_GET_MNTNS_ID (6.11), NS_MNT_GET_INFO,
 /// NS_MNT_GET_NEXT and NS_MNT_GET_PREV (6.12); ENOTTY before
 fn ids_child() -> u8 {
-    let open = |p: &[u8]| sys_open(p.as_ptr(), O_RDONLY, 0);
-    let mnt = open(b"/proc/self/ns/mnt\0");
-    let uts = open(b"/proc/self/ns/uts\0");
+    let open = |p: &CStr| sys_open(p, O_RDONLY, 0);
+    let mnt = open(c"/proc/self/ns/mnt");
+    let uts = open(c"/proc/self/ns/uts");
     if mnt < 0 || uts < 0 {
         return 1;
     }
@@ -454,13 +429,13 @@ fn ids_child() -> u8 {
     steps[2] = want(v618, gid.is_ok() && gid == mid, err(gid));
     if linux_at_least(6, 19) {
         // The initial namespaces' fixed ids (uapi init_ns_id)
-        let fixed: [(&[u8], u64); 6] = [
-            (b"/proc/self/ns/ipc\0", 1),
-            (b"/proc/self/ns/uts\0", 2),
-            (b"/proc/self/ns/user\0", 3),
-            (b"/proc/self/ns/pid\0", 4),
-            (b"/proc/self/ns/cgroup\0", 5),
-            (b"/proc/self/ns/mnt\0", 8),
+        let fixed: [(&CStr, u64); 6] = [
+            (c"/proc/self/ns/ipc", 1),
+            (c"/proc/self/ns/uts", 2),
+            (c"/proc/self/ns/user", 3),
+            (c"/proc/self/ns/pid", 4),
+            (c"/proc/self/ns/cgroup", 5),
+            (c"/proc/self/ns/mnt", 8),
         ];
         steps[3] = fixed.iter().all(|(p, id)| {
             let fd = open(p);
@@ -472,22 +447,15 @@ fn ids_child() -> u8 {
     let (r, [size, nr], id) = mnt_info(mnt, NS_MNT_GET_INFO);
     steps[4] = want(v612, r == 0 && size == 16 && Ok(id) == mid, r);
     // A new mount namespace: a higher id; one more mount, one more counted
-    let none = core::ptr::null();
-    let new_ok = sys_unshare(CLONE_NEWNS) == 0
-        && sys_mount(none, b"/\0".as_ptr(), none, MS_REC | MS_PRIVATE, 0) == 0;
-    let mine = open(b"/proc/self/ns/mnt\0");
+    let new_ok =
+        sys_unshare(CLONE_NEWNS) == 0 && sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) == 0;
+    let mine = open(c"/proc/self/ns/mnt");
     let nid = get_id(mine, NS_GET_MNTNS_ID);
     steps[5] = new_ok && want(v611, nid.is_ok_and(|n| mid.is_ok_and(|m| n > m)), err(nid));
     let (_, [_, nr0], _) = mnt_info(mine, NS_MNT_GET_INFO);
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(b"/tmp/nsid\0".as_ptr(), 0o755);
-    let ramfs = sys_mount(
-        b"none\0".as_ptr(),
-        b"/tmp/nsid\0".as_ptr(),
-        b"ramfs\0".as_ptr(),
-        0,
-        0,
-    ) == 0;
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(c"/tmp/nsid", 0o755);
+    let ramfs = sys_mount(Some(c"none"), c"/tmp/nsid", Some(c"ramfs"), 0, 0) == 0;
     let (r, [_, nr1], _) = mnt_info(mine, NS_MNT_GET_INFO);
     steps[6] = ramfs && want(v612, nr1 == nr0 + 1 && nr > 0, r);
     // Neighbours in id order, each a new descriptor with its info
@@ -533,7 +501,7 @@ fn xlate_child() -> u8 {
     if c == 0 {
         sys_close(up[0] as u64);
         sys_close(down[1] as u64);
-        let mnt = sys_open(b"/proc/self/ns/mnt\0".as_ptr(), O_RDONLY, 0);
+        let mnt = sys_open(c"/proc/self/ns/mnt", O_RDONLY, 0);
         let r = mnt_info(mnt, NS_MNT_GET_NEXT).0;
         let ok = if linux_at_least(6, 12) {
             r == EPERM
@@ -551,13 +519,8 @@ fn xlate_child() -> u8 {
     if c < 0 || sys_read(up[0] as u64, &mut x, 1) != 1 {
         return 52;
     }
-    let mut b = [0u8; 64];
-    let p = sys_open(
-        pid_path(&mut b, b"/proc/", c, b"/ns/pid").as_ptr(),
-        O_RDONLY,
-        0,
-    );
-    let uts = sys_open(b"/proc/self/ns/uts\0".as_ptr(), O_RDONLY, 0);
+    let p = sys_open(&pid_path(b"/proc/", c, b"/ns/pid"), O_RDONLY, 0);
+    let uts = sys_open(c"/proc/self/ns/uts", O_RDONLY, 0);
     let io = |fd: i64, cmd: u64, arg: i64| hk_syscall::sys_ioctl(fd as i32, cmd, arg as u64);
     let me = sys_getpid();
     let checks: [(i64, u64, i64, i64); 7] = [
@@ -587,13 +550,9 @@ fn xlate_child() -> u8 {
 /// /proc/self/mountinfo names a mount's root "<ty>:[<inum>]" (Linux
 /// nsfs_show_path), anywhere in the file however long it is
 fn mountinfo_has(ty: &[u8], inum: u64) -> bool {
-    let mut pre = [0u8; 16];
-    pre[..ty.len()].copy_from_slice(ty);
-    pre[ty.len()..ty.len() + 2].copy_from_slice(b":[");
-    let mut nb = [0u8; 64];
-    let needle = pid_path(&mut nb, &pre[..ty.len() + 2], inum as i64, b"]");
-    let needle = &needle[..needle.len() - 1];
-    let fd = sys_open(b"/proc/self/mountinfo\0".as_ptr(), O_RDONLY, 0);
+    let needle = Path::<64>::new().add(ty).add(b":[").add(inum).add(b"]");
+    let needle = needle.bytes();
+    let fd = sys_open(c"/proc/self/mountinfo", O_RDONLY, 0);
     if fd < 0 {
         return false;
     }

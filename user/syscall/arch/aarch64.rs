@@ -2,6 +2,7 @@
 //! what it has in place of the legacy calls it lacks
 
 use crate::*;
+use core::ffi::CStr;
 use core::ptr;
 
 /// The svc instruction: number in X8, arguments in X0 to X5, result in X0.
@@ -379,7 +380,7 @@ pub struct Semid64Ds {
 
 /// open(path, flags, mode) - compatibility wrapper using openat with AT_FDCWD
 #[inline(always)]
-pub fn sys_open(path: *const u8, flags: u32, mode: u32) -> i64 {
+pub fn sys_open(path: &CStr, flags: u32, mode: u32) -> i64 {
     sys_openat(AT_FDCWD, path, flags, mode)
 }
 
@@ -453,73 +454,73 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
 
 /// mkdir(pathname, mode) - compatibility wrapper
 #[inline(always)]
-pub fn sys_mkdir(pathname: *const u8, mode: u32) -> i64 {
+pub fn sys_mkdir(pathname: &CStr, mode: u32) -> i64 {
     sys_mkdirat(AT_FDCWD, pathname, mode)
 }
 
 /// rmdir(pathname) - compatibility wrapper using unlinkat with AT_REMOVEDIR
 #[inline(always)]
-pub fn sys_rmdir(pathname: *const u8) -> i64 {
+pub fn sys_rmdir(pathname: &CStr) -> i64 {
     sys_unlinkat(AT_FDCWD, pathname, AT_REMOVEDIR)
 }
 
 /// unlink(pathname) - compatibility wrapper
 #[inline(always)]
-pub fn sys_unlink(pathname: *const u8) -> i64 {
+pub fn sys_unlink(pathname: &CStr) -> i64 {
     sys_unlinkat(AT_FDCWD, pathname, 0)
 }
 
 /// mknod(pathname, mode, dev) - compatibility wrapper
 #[inline(always)]
-pub fn sys_mknod(pathname: *const u8, mode: u32, dev: u64) -> i64 {
+pub fn sys_mknod(pathname: &CStr, mode: u32, dev: u64) -> i64 {
     sys_mknodat(AT_FDCWD, pathname, mode, dev)
 }
 
 /// symlink(target, linkpath) - compatibility wrapper
 #[inline(always)]
-pub fn sys_symlink(target: *const u8, linkpath: *const u8) -> i64 {
+pub fn sys_symlink(target: &CStr, linkpath: &CStr) -> i64 {
     sys_symlinkat(target, AT_FDCWD, linkpath)
 }
 
 /// readlink(pathname, buf, bufsiz) - compatibility wrapper
 #[inline(always)]
-pub fn sys_readlink(pathname: *const u8, buf: *mut u8, bufsiz: u64) -> i64 {
+pub fn sys_readlink(pathname: &CStr, buf: *mut u8, bufsiz: u64) -> i64 {
     sys_readlinkat(AT_FDCWD, pathname, buf, bufsiz)
 }
 
 /// link(oldpath, newpath) - compatibility wrapper
 #[inline(always)]
-pub fn sys_link(oldpath: *const u8, newpath: *const u8) -> i64 {
+pub fn sys_link(oldpath: &CStr, newpath: &CStr) -> i64 {
     sys_linkat(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0)
 }
 
 /// chmod(pathname, mode) - compatibility wrapper
-pub fn sys_chmod(pathname: *const u8, mode: u32) -> i64 {
+pub fn sys_chmod(pathname: &CStr, mode: u32) -> i64 {
     sys_fchmodat(AT_FDCWD, pathname, mode, 0)
 }
 
 /// chown(pathname, owner, group) - compatibility wrapper
-pub fn sys_chown(pathname: *const u8, owner: u32, group: u32) -> i64 {
+pub fn sys_chown(pathname: &CStr, owner: u32, group: u32) -> i64 {
     sys_fchownat(AT_FDCWD, pathname, owner, group, 0)
 }
 
 /// lchown(pathname, owner, group) - compatibility wrapper
-pub fn sys_lchown(pathname: *const u8, owner: u32, group: u32) -> i64 {
+pub fn sys_lchown(pathname: &CStr, owner: u32, group: u32) -> i64 {
     sys_fchownat(AT_FDCWD, pathname, owner, group, AT_SYMLINK_NOFOLLOW)
 }
 
 /// stat(pathname, statbuf) - compatibility wrapper
-pub fn sys_stat(pathname: *const u8, statbuf: *mut Stat) -> i64 {
+pub fn sys_stat(pathname: &CStr, statbuf: *mut Stat) -> i64 {
     sys_fstatat(AT_FDCWD, pathname, statbuf, 0)
 }
 
 /// lstat(pathname, statbuf) - compatibility wrapper
-pub fn sys_lstat(pathname: *const u8, statbuf: *mut Stat) -> i64 {
+pub fn sys_lstat(pathname: &CStr, statbuf: *mut Stat) -> i64 {
     sys_fstatat(AT_FDCWD, pathname, statbuf, AT_SYMLINK_NOFOLLOW)
 }
 
 /// rename(oldpath, newpath) - compatibility wrapper
-pub fn sys_rename(oldpath: *const u8, newpath: *const u8) -> i64 {
+pub fn sys_rename(oldpath: &CStr, newpath: &CStr) -> i64 {
     sys_renameat(AT_FDCWD, oldpath, AT_FDCWD, newpath)
 }
 

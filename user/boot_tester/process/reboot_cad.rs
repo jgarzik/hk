@@ -7,14 +7,15 @@
 
 use crate::harness::verdict;
 use crate::proc::sysctl::{read_file, write_file};
+use core::ffi::CStr;
 use hk_syscall::sys_reboot_ret;
 
 const MAGIC1: u64 = 0xfee1_dead;
 const MAGIC2: u64 = 0x2812_1969;
 const CAD_ON: u64 = 0x89ab_cdef;
 const CAD_OFF: u64 = 0;
-const CTRL_ALT_DEL: &[u8] = b"/proc/sys/kernel/ctrl-alt-del\0";
-const CAD_PID: &[u8] = b"/proc/sys/kernel/cad_pid\0";
+const CTRL_ALT_DEL: &CStr = c"/proc/sys/kernel/ctrl-alt-del";
+const CAD_PID: &CStr = c"/proc/sys/kernel/cad_pid";
 
 pub fn run_tests() {
     let r = cad();
@@ -22,7 +23,7 @@ pub fn run_tests() {
 }
 
 /// The first byte of `path`'s text, or 0
-fn first(path: &[u8]) -> u8 {
+fn first(path: &CStr) -> u8 {
     let mut b = [0u8; 16];
     if read_file(path, &mut b) > 0 { b[0] } else { 0 }
 }

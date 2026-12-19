@@ -46,10 +46,9 @@ fn alias() -> R {
     let Some(p3) = find_blkdev(b"vd", 16384) else {
         return check(b"no vda3", false, 0);
     };
-    let mut p = [0u8; 48];
-    let path = p3.path(&mut p);
-    let dio = sys_open(path.as_ptr(), O_RDWR | O_DIRECT, 0);
-    let buf = sys_open(path.as_ptr(), O_RDWR, 0);
+    let path = p3.path();
+    let dio = sys_open(&path, O_RDWR | O_DIRECT, 0);
+    let buf = sys_open(&path, O_RDWR, 0);
     check(b"open", dio >= 0 && buf >= 0, dio.min(buf))?;
     let m = sys_mmap(
         0,

@@ -819,7 +819,7 @@ fn test_proc() {
     let mut t = T::new(b"PACKET_PROC");
     let fd = psock(SOCK_RAW, ETH_P_ALL);
     let mut buf = [0u8; 4096];
-    let n = crate::proc::sysctl::read_file(b"/proc/net/packet\0", &mut buf);
+    let n = crate::proc::sysctl::read_file(c"/proc/net/packet", &mut buf);
     t.ok(b"read", n > 0, n);
     let s = &buf[..n.max(0) as usize];
     t.ok(

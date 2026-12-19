@@ -8,6 +8,7 @@
 use crate::blk::dsync::p3_start;
 use crate::harness::verdict;
 use crate::helpers::{BlkDev, find_blkdev, print, print_num, println, read_file};
+use core::ffi::CStr;
 use hk_syscall::{
     O_RDONLY, O_RDWR, sys_close, sys_exit, sys_fork, sys_ioctl, sys_open, sys_pread64,
     sys_pwrite64, sys_setuid, sys_wait4,
@@ -34,8 +35,7 @@ const EINVAL: i64 = -22;
 const DISK_SECTORS: u64 = 128 * 2048;
 
 fn open_dev(d: &BlkDev, flags: u32) -> i32 {
-    let mut p = [0u8; 48];
-    sys_open(d.path(&mut p).as_ptr(), flags, 0) as i32
+    sys_open(&d.path(), flags, 0) as i32
 }
 
 fn get_int(fd: i32, cmd: u64) -> (i64, i32) {
@@ -48,7 +48,7 @@ fn set_int(fd: i32, cmd: u64, v: i32) -> i64 {
 }
 
 /// A decimal sysfs value; -1 if unreadable
-fn sys_num(path: &[u8]) -> i64 {
+fn sys_num(path: &CStr) -> i64 {
     let mut b = [0u8; 32];
     let n = read_file(path, &mut b);
     if n <= 0 {
@@ -88,7 +88,7 @@ fn io_sizes(w: i32, p: i32) {
     let (r0, pbs) = get_int(w, BLKPBSZGET);
     let (r1, min) = get_int(w, BLKIOMIN);
     let (r2, pmin) = get_int(p, BLKIOMIN);
-    let sys = sys_num(b"/sys/block/vda/queue/minimum_io_size\0");
+    let sys = sys_num(c"/sys/block/vda/queue/minimum_io_size");
     let ok = r0 == 0
         && r1 == 0
         && r2 == 0
@@ -100,7 +100,7 @@ fn io_sizes(w: i32, p: i32) {
     verdict(b"BLK_IOMIN", ok, if r1 != 0 { r1 } else { i64::from(min) });
     let (r1, opt) = get_int(w, BLKIOOPT);
     let (r2, popt) = get_int(p, BLKIOOPT);
-    let sys = sys_num(b"/sys/block/vda/queue/optimal_io_size\0");
+    let sys = sys_num(c"/sys/block/vda/queue/optimal_io_size");
     let ok = r1 == 0 && r2 == 0 && opt == popt && i64::from(opt) == sys && opt % pbs.max(1) == 0;
     verdict(b"BLK_IOOPT", ok, if r1 != 0 { r1 } else { i64::from(opt) });
 }
@@ -112,8 +112,8 @@ fn alignment(w: i32, p: i32) {
     let (r2, pa) = get_int(p, BLKALIGNOFF);
     let ok = r1 == 0
         && r2 == 0
-        && i64::from(wa) == sys_num(b"/sys/block/vda/alignment_offset\0")
-        && i64::from(pa) == sys_num(b"/sys/class/block/vda3/alignment_offset\0")
+        && i64::from(wa) == sys_num(c"/sys/block/vda/alignment_offset")
+        && i64::from(pa) == sys_num(c"/sys/class/block/vda3/alignment_offset")
         && wa == 0
         && pa == 0;
     verdict(
@@ -130,7 +130,7 @@ fn sectget(w: i32) {
     let mut v = [0xffu8; 4];
     let r = sys_ioctl(w, BLKSECTGET, v.as_mut_ptr() as u64);
     let got = u16::from_ne_bytes([v[0], v[1]]);
-    let kb = sys_num(b"/sys/block/vda/queue/max_sectors_kb\0");
+    let kb = sys_num(c"/sys/block/vda/queue/max_sectors_kb");
     let ok = r == 0 && kb > 0 && i64::from(got) == (kb * 2).min(65535) && v[2..] == [0xff; 2];
     verdict(b"BLK_SECTGET", ok, if r != 0 { r } else { i64::from(got) });
 }
@@ -262,7 +262,7 @@ fn roset(w: i32, p: i32) {
     let r = set_int(p, BLKROSET, 1);
     let (_, ro) = get_int(p, BLKROGET);
     let (_, wro) = get_int(w, BLKROGET);
-    let sys = sys_num(b"/sys/class/block/vda3/ro\0");
+    let sys = sys_num(c"/sys/class/block/vda3/ro");
     let wr = rewrite(p);
     let ok = r == 0 && ro == 1 && wro == 0 && sys == 1 && wr == EPERM;
     verdict(b"BLK_ROSET_PART", ok, if r != 0 { r } else { wr });
@@ -295,25 +295,25 @@ fn roset_mount() {
     use hk_syscall::{O_RDONLY, sys_close, sys_mkdir, sys_mount, sys_open, sys_rmdir, sys_umount2};
     const MS_RDONLY: u64 = 1;
     const EACCES: i64 = -13;
-    let dir = b"/tmp/rom\0";
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(dir.as_ptr(), 0o755);
-    let dev = b"/dev/vda1\0";
-    let fd = sys_open(dev.as_ptr(), O_RDONLY, 0) as i32;
+    let dir = c"/tmp/rom";
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(dir, 0o755);
+    let dev = c"/dev/vda1";
+    let fd = sys_open(dev, O_RDONLY, 0) as i32;
     let set = set_int(fd, BLKROSET, 1);
     let opts = b"iocharset=cp437\0".as_ptr() as u64;
-    let vfat = b"vfat\0".as_ptr();
-    let rw = sys_mount(dev.as_ptr(), dir.as_ptr(), vfat, 0, opts);
+    let vfat = c"vfat";
+    let rw = sys_mount(Some(dev), dir, Some(vfat), 0, opts);
     if rw == 0 {
-        sys_umount2(dir.as_ptr(), 0);
+        sys_umount2(dir, 0);
     }
-    let ro = sys_mount(dev.as_ptr(), dir.as_ptr(), vfat, MS_RDONLY, opts);
+    let ro = sys_mount(Some(dev), dir, Some(vfat), MS_RDONLY, opts);
     if ro == 0 {
-        sys_umount2(dir.as_ptr(), 0);
+        sys_umount2(dir, 0);
     }
     set_int(fd, BLKROSET, 0);
     sys_close(fd as u64);
-    sys_rmdir(dir.as_ptr());
+    sys_rmdir(dir);
     let ok = set == 0 && rw == EACCES && ro == 0;
     verdict(
         b"BLK_ROSET_MOUNT",

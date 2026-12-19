@@ -15,6 +15,7 @@
 
 use super::{first_bad, in_child, ns_link, pid_path, stat};
 use crate::harness::verdict_detail;
+use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, O_CREAT, O_WRONLY, sys_close, sys_exit, sys_fork,
     sys_mkdir, sys_mount, sys_open, sys_pipe, sys_read, sys_unshare, sys_wait4, sys_write,
@@ -34,47 +35,32 @@ pub fn run_tests() {
     verdict_detail(b"MOUNT_TOO_REVEALING", r == 0, r);
 }
 
-fn bind(src: &[u8], dst: &[u8], flags: u64) -> i64 {
-    sys_mount(
-        src.as_ptr(),
-        dst.as_ptr(),
-        core::ptr::null(),
-        MS_BIND | flags,
-        0,
-    )
+fn bind(src: &CStr, dst: &CStr, flags: u64) -> i64 {
+    sys_mount(Some(src), dst, None, MS_BIND | flags, 0)
 }
 
-fn touch(p: &[u8]) -> bool {
-    let fd = sys_open(p.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+fn touch(p: &CStr) -> bool {
+    let fd = sys_open(p, O_CREAT | O_WRONLY, 0o644);
     sys_close(fd as u64);
     fd >= 0
 }
 
-fn ino(p: &[u8]) -> u64 {
+fn ino(p: &CStr) -> u64 {
     stat(p).map_or(0, |s| s.st_ino)
 }
 
 /// A private namespace with a ramfs at /tmp/nsl holding files f and g
 fn setup() -> bool {
-    let none = core::ptr::null();
-    if sys_unshare(CLONE_NEWNS) != 0
-        || sys_mount(none, b"/\0".as_ptr(), none, MS_REC | MS_PRIVATE, 0) != 0
-    {
+    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0 {
         return false;
     }
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    for d in [&b"/tmp/nsl\0"[..], b"/tmp/nsl2\0", b"/tmp/nsl3\0"] {
-        sys_mkdir(d.as_ptr(), 0o755);
+    sys_mkdir(c"/tmp", 0o1777);
+    for d in [c"/tmp/nsl", c"/tmp/nsl2", c"/tmp/nsl3"] {
+        sys_mkdir(d, 0o755);
     }
-    sys_mount(
-        b"none\0".as_ptr(),
-        b"/tmp/nsl\0".as_ptr(),
-        b"ramfs\0".as_ptr(),
-        0,
-        0,
-    ) == 0
-        && touch(b"/tmp/nsl/f\0")
-        && touch(b"/tmp/nsl/g\0")
+    sys_mount(Some(c"none"), c"/tmp/nsl", Some(c"ramfs"), 0, 0) == 0
+        && touch(c"/tmp/nsl/f")
+        && touch(c"/tmp/nsl/g")
 }
 
 /// A child in a new mount namespace of its own, until `down` closes
@@ -108,38 +94,36 @@ fn loop_child() -> u8 {
     if c < 0 || sys_read(up[0] as u64, &mut x, 1) != 1 {
         return 102;
     }
-    let mut b = [0u8; 64];
-    let theirs = pid_path(&mut b, b"/proc/", c, b"/ns/mnt");
-    let inum = ns_link(theirs, b"mnt");
-    let own = bind(b"/proc/self/ns/mnt\0", b"/tmp/nsl/f\0", 0);
-    let newer = bind(theirs, b"/tmp/nsl/f\0", 0);
+    let theirs = pid_path(b"/proc/", c, b"/ns/mnt");
+    let inum = ns_link(&theirs, b"mnt");
+    let own = bind(c"/proc/self/ns/mnt", c"/tmp/nsl/f", 0);
+    let newer = bind(&theirs, c"/tmp/nsl/f", 0);
     // A copy of this namespace leaves the namespace file out: there
     // /tmp/nsl/f is the ramfs file (the child exits 1 if it is not)
     let d = sys_fork();
     if d == 0 {
-        let left_out = sys_unshare(CLONE_NEWNS) == 0 && ino(b"/tmp/nsl/f\0") != inum;
+        let left_out = sys_unshare(CLONE_NEWNS) == 0 && ino(c"/tmp/nsl/f") != inum;
         sys_exit(u64::from(!left_out));
     }
     let mut ws = 0;
     let copy_ok = d > 0 && sys_wait4(d, &mut ws, 0, 0) == d && ws == 0;
     // A recursive bind copies it
-    let rbind = bind(b"/tmp/nsl\0", b"/tmp/nsl3\0", MS_REC);
+    let rbind = bind(c"/tmp/nsl", c"/tmp/nsl3", MS_REC);
     // /tmp/nsl2 a peer of /tmp/nsl: what is mounted in one propagates
-    let none = core::ptr::null();
-    let shared = sys_mount(none, b"/tmp/nsl\0".as_ptr(), none, MS_SHARED, 0) == 0
-        && bind(b"/tmp/nsl\0", b"/tmp/nsl2\0", 0) == 0;
-    let net = ns_link(b"/proc/self/ns/net\0", b"net");
+    let shared = sys_mount(None, c"/tmp/nsl", None, MS_SHARED, 0) == 0
+        && bind(c"/tmp/nsl", c"/tmp/nsl2", 0) == 0;
+    let net = ns_link(c"/proc/self/ns/net", b"net");
     let steps = [
         inum != 0,
         own == EINVAL,
         newer == 0,
-        ino(b"/tmp/nsl/f\0") == inum,
+        ino(c"/tmp/nsl/f") == inum,
         copy_ok,
-        rbind == 0 && ino(b"/tmp/nsl3/f\0") == inum,
+        rbind == 0 && ino(c"/tmp/nsl3/f") == inum,
         shared,
-        bind(theirs, b"/tmp/nsl/g\0", 0) == EINVAL,
-        bind(b"/proc/self/ns/net\0", b"/tmp/nsl/g\0", 0) == 0,
-        net != 0 && ino(b"/tmp/nsl2/g\0") == net,
+        bind(&theirs, c"/tmp/nsl/g", 0) == EINVAL,
+        bind(c"/proc/self/ns/net", c"/tmp/nsl/g", 0) == 0,
+        net != 0 && ino(c"/tmp/nsl2/g") == net,
     ];
     sys_close(down[1] as u64);
     sys_wait4(c, &mut ws, 0, 0);
@@ -157,13 +141,7 @@ fn proc_in_userns(want: i64) -> bool {
         }
         let r = sys_fork();
         if r == 0 {
-            let got = sys_mount(
-                b"proc\0".as_ptr(),
-                b"/tmp/rv\0".as_ptr(),
-                b"proc\0".as_ptr(),
-                0,
-                0,
-            );
+            let got = sys_mount(Some(c"proc"), c"/tmp/rv", Some(c"proc"), 0, 0);
             sys_exit(u64::from(got != want));
         }
         let mut ws = 0;
@@ -176,23 +154,14 @@ fn proc_in_userns(want: i64) -> bool {
 
 /// Child of MOUNT_TOO_REVEALING
 fn reveal_child() -> u8 {
-    let none = core::ptr::null();
-    if sys_unshare(CLONE_NEWNS) != 0
-        || sys_mount(none, b"/\0".as_ptr(), none, MS_REC | MS_PRIVATE, 0) != 0
-    {
+    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0 {
         return 100;
     }
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(b"/tmp/rv\0".as_ptr(), 0o755);
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(c"/tmp/rv", 0o755);
     let visible = proc_in_userns(0);
     // A mount over the non-empty /proc/sys, locked in the copy for the
     // new user namespace, hides what a new proc would show
-    let covered = sys_mount(
-        b"none\0".as_ptr(),
-        b"/proc/sys\0".as_ptr(),
-        b"ramfs\0".as_ptr(),
-        0,
-        0,
-    ) == 0;
+    let covered = sys_mount(Some(c"none"), c"/proc/sys", Some(c"ramfs"), 0, 0) == 0;
     first_bad(&[visible, covered, covered && proc_in_userns(EPERM)])
 }

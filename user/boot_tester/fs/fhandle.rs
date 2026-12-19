@@ -38,6 +38,8 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::linux_at_least;
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, O_CREAT, O_DIRECTORY, O_EXCL, O_PATH,
     O_RDONLY, O_RDWR, O_WRONLY, Stat, Statx, sys_capget, sys_capset, sys_chdir, sys_close,
@@ -75,15 +77,15 @@ const MS_BIND: u64 = 4096;
 const CAP_DAC_READ_SEARCH: u32 = 2;
 const MAX_HANDLE_SZ: u32 = 128;
 
-const MP: &[u8] = b"/tmp/fh\0";
-const F: &[u8] = b"/tmp/fh/f\0";
-const D: &[u8] = b"/tmp/fh/d\0";
-const X: &[u8] = b"/tmp/fh/d/x\0";
-const S: &[u8] = b"/tmp/fh/s\0";
-const G: &[u8] = b"/tmp/fh/g\0";
-const RAM: &[u8] = b"/tmp/fhr\0";
-const RAMF: &[u8] = b"/tmp/fhr/f\0";
-const BIND: &[u8] = b"/tmp/fhb\0";
+const MP: &CStr = c"/tmp/fh";
+const F: &CStr = c"/tmp/fh/f";
+const D: &CStr = c"/tmp/fh/d";
+const X: &CStr = c"/tmp/fh/d/x";
+const S: &CStr = c"/tmp/fh/s";
+const G: &CStr = c"/tmp/fh/g";
+const RAM: &CStr = c"/tmp/fhr";
+const RAMF: &CStr = c"/tmp/fhr/f";
+const BIND: &CStr = c"/tmp/fhb";
 
 /// struct file_handle with room for MAX_HANDLE_SZ bytes
 #[repr(C)]
@@ -115,20 +117,20 @@ impl Fh {
 }
 
 pub fn run_tests() {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(MP.as_ptr(), 0o755);
-    let m = sys_mount(b"tmpfs\0".as_ptr(), MP.as_ptr(), b"tmpfs\0".as_ptr(), 0, 0);
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(MP, 0o755);
+    let m = sys_mount(Some(c"tmpfs"), MP, Some(c"tmpfs"), 0, 0);
     if m != 0 {
         report_r(b"FHANDLE_SETUP", Err((b"mount", m)));
-        sys_rmdir(MP.as_ptr());
+        sys_rmdir(MP);
         return;
     }
-    let fd = sys_open(F.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(F, O_CREAT | O_WRONLY, 0o644);
     sys_write(fd as u64, b"hello".as_ptr(), 5);
     sys_close(fd as u64);
-    sys_mkdir(D.as_ptr(), 0o755);
-    sys_close(sys_open(X.as_ptr(), O_CREAT | O_WRONLY, 0o644) as u64);
-    sys_symlink(b"f\0".as_ptr(), S.as_ptr());
+    sys_mkdir(D, 0o755);
+    sys_close(sys_open(X, O_CREAT | O_WRONLY, 0o644) as u64);
+    sys_symlink(c"f", S);
     report_r(b"FHANDLE_ENCODE", encode());
     report_r(b"FHANDLE_OVERFLOW", overflow());
     report_r(b"FHANDLE_FLAGS", flags());
@@ -143,17 +145,17 @@ pub fn run_tests() {
         report_r(b"FHANDLE_MNT_ID_UNIQUE", mnt_id_unique());
     }
     report_r(b"FHANDLE_PERM", perm());
-    sys_umount2(MP.as_ptr(), 0);
-    sys_rmdir(MP.as_ptr());
+    sys_umount2(MP, 0);
+    sys_rmdir(MP);
 }
 
 /// name_to_handle_at into `fh`, the int mount id into `id`
-fn n2h(dfd: i32, p: &[u8], fh: &mut Fh, id: &mut i64, flag: i32) -> i64 {
-    sys_name_to_handle_at(dfd, p.as_ptr(), fh.ptr(), (id as *mut i64).cast(), flag)
+fn n2h(dfd: i32, p: &CStr, fh: &mut Fh, id: &mut i64, flag: i32) -> i64 {
+    sys_name_to_handle_at(dfd, p, fh.ptr(), (id as *mut i64).cast(), flag)
 }
 
 /// The handle of `p` (0 flags), or the error
-fn handle(p: &[u8], flag: i32) -> Result<Fh, (&'static [u8], i64)> {
+fn handle(p: &CStr, flag: i32) -> Result<Fh, (&'static [u8], i64)> {
     let mut fh = Fh::new(MAX_HANDLE_SZ);
     let mut id = 0;
     let r = n2h(AT_FDCWD, p, &mut fh, &mut id, flag);
@@ -177,35 +179,22 @@ fn obh_ret(mfd: i32, fh: &Fh, flags: u32) -> i64 {
 }
 
 /// An O_RDONLY descriptor of `p` (O_DIRECTORY if `dir`)
-fn open_fd(p: &[u8], dir: bool) -> Result<i32, (&'static [u8], i64)> {
-    let fd = sys_open(p.as_ptr(), O_RDONLY | if dir { O_DIRECTORY } else { 0 }, 0);
+fn open_fd(p: &CStr, dir: bool) -> Result<i32, (&'static [u8], i64)> {
+    let fd = sys_open(p, O_RDONLY | if dir { O_DIRECTORY } else { 0 }, 0);
     check(b"open", fd >= 0, fd)?;
     Ok(fd as i32)
 }
 
-fn statx(p: &[u8], mask: u32) -> Statx {
+fn statx(p: &CStr, mask: u32) -> Statx {
     let mut st = Statx::default();
-    sys_statx(AT_FDCWD, p.as_ptr(), 0, mask, &mut st);
+    sys_statx(AT_FDCWD, p, 0, mask, &mut st);
     st
 }
 
 /// The path /proc/self/fd/<fd> links to, in `b`
 fn fd_link(fd: i32, b: &mut [u8; 64]) -> usize {
-    let mut p = *b"/proc/self/fd/\0\0\0\0\0";
-    let mut d = [0u8; 4];
-    let (mut v, mut k) = (fd as u32, 0);
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 || k == d.len() {
-            break;
-        }
-    }
-    for i in 0..k {
-        p[14 + i] = d[k - 1 - i];
-    }
-    sys_readlink(p.as_ptr(), b.as_mut_ptr(), 64).max(0) as usize
+    let p: Path = Path::new().add(b"/proc/self/fd/").add(fd);
+    sys_readlink(&p, b.as_mut_ptr(), 64).max(0) as usize
 }
 
 /// open_by_handle_at opens a descriptor linking to `want`
@@ -274,7 +263,7 @@ fn flags() -> R {
     let fd = open_fd(F, false)?;
     let r = n2h(
         fd,
-        b"\0",
+        c"",
         &mut fh,
         &mut id,
         AT_HANDLE_CONNECTABLE | AT_EMPTY_PATH,
@@ -301,8 +290,8 @@ fn paths() -> R {
     let fd = open_fd(F, false)?;
     let mut e = Fh::new(MAX_HANDLE_SZ);
     let mut id = 0;
-    let r1 = n2h(fd, b"\0", &mut e, &mut id, AT_EMPTY_PATH);
-    let r2 = n2h(fd, b"\0", &mut e, &mut id, 0);
+    let r1 = n2h(fd, c"", &mut e, &mut id, AT_EMPTY_PATH);
+    let r2 = n2h(fd, c"", &mut e, &mut id, 0);
     sys_close(fd as u64);
     check(b"empty path", r1 == 0 && e.same(&f), r1)?;
     check(b"empty without flag", r2 == ENOENT, r2)
@@ -338,9 +327,9 @@ fn open() -> R {
         sys_close(ffd as u64);
         r?;
         // And the cwd
-        sys_chdir(D.as_ptr());
+        sys_chdir(D);
         let r = opens_at(AT_FDCWD, &f, O_RDWR, b"/tmp/fh/f");
-        sys_chdir(b"/\0".as_ptr());
+        sys_chdir(c"/");
         r
     })();
     sys_close(mfd as u64);
@@ -379,10 +368,10 @@ fn open_flags() -> R {
 
 /// The path is the mount fd's mount's: a bind mount of d
 fn bind() -> R {
-    sys_mkdir(BIND.as_ptr(), 0o755);
-    let m = sys_mount(D.as_ptr(), BIND.as_ptr(), core::ptr::null(), MS_BIND, 0);
+    sys_mkdir(BIND, 0o755);
+    let m = sys_mount(Some(D), BIND, None, MS_BIND, 0);
     if m != 0 {
-        sys_rmdir(BIND.as_ptr());
+        sys_rmdir(BIND);
         return check(b"bind mount", false, m);
     }
     let r = (|| {
@@ -392,14 +381,14 @@ fn bind() -> R {
         sys_close(bfd as u64);
         r
     })();
-    sys_umount2(BIND.as_ptr(), 0);
-    sys_rmdir(BIND.as_ptr());
+    sys_umount2(BIND, 0);
+    sys_rmdir(BIND);
     r
 }
 
 /// Write "2" to /proc/sys/vm/drop_caches (dentries and inodes)
 fn drop_caches() {
-    let fd = sys_open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_WRONLY, 0);
+    let fd = sys_open(c"/proc/sys/vm/drop_caches", O_WRONLY, 0);
     if fd >= 0 {
         sys_write(fd as u64, b"2".as_ptr(), 1);
         sys_close(fd as u64);
@@ -414,10 +403,10 @@ fn stale() -> R {
         drop_caches();
         check(b"after drop_caches", obh_ret(mfd, &f, O_RDONLY) == 0, 0)?;
         // Unlinked while open: still there, then gone
-        sys_close(sys_open(G.as_ptr(), O_CREAT | O_WRONLY, 0o644) as u64);
+        sys_close(sys_open(G, O_CREAT | O_WRONLY, 0o644) as u64);
         let g = handle(G, 0)?;
         let keep = open_fd(G, false)?;
-        sys_unlink(G.as_ptr());
+        sys_unlink(G);
         let r = opens_at(mfd, &g, O_RDONLY, b"/tmp/fh/g (deleted)");
         sys_close(keep as u64);
         r?;
@@ -460,11 +449,11 @@ fn mount_fd() -> R {
         check(b"bad fd", r == EBADF, r)?;
     }
     const O_PATH: u32 = 0o10000000;
-    let opath = sys_open(b"/tmp\0".as_ptr(), O_PATH, 0);
+    let opath = sys_open(c"/tmp", O_PATH, 0);
     let r = obh_ret(opath as i32, &f, O_RDONLY);
     sys_close(opath as u64);
     check(b"O_PATH fd", r == EBADF, r)?;
-    let pfd = open_fd(b"/proc\0", true)?;
+    let pfd = open_fd(c"/proc", true)?;
     let r = obh_ret(pfd, &f, O_RDONLY);
     sys_close(pfd as u64);
     check(b"procfs", r == ESTALE, r)
@@ -472,13 +461,13 @@ fn mount_fd() -> R {
 
 /// No export operations: only a file id, which does not open
 fn fid() -> R {
-    sys_mkdir(RAM.as_ptr(), 0o755);
-    let m = sys_mount(b"none\0".as_ptr(), RAM.as_ptr(), b"ramfs\0".as_ptr(), 0, 0);
+    sys_mkdir(RAM, 0o755);
+    let m = sys_mount(Some(c"none"), RAM, Some(c"ramfs"), 0, 0);
     if m != 0 {
-        sys_rmdir(RAM.as_ptr());
+        sys_rmdir(RAM);
         return check(b"ramfs mount", false, m);
     }
-    sys_close(sys_open(RAMF.as_ptr(), O_CREAT | O_WRONLY, 0o644) as u64);
+    sys_close(sys_open(RAMF, O_CREAT | O_WRONLY, 0o644) as u64);
     let r = (|| {
         let mut fh = Fh::new(MAX_HANDLE_SZ);
         let mut id = 0;
@@ -497,16 +486,16 @@ fn fid() -> R {
         let mut p = [0i32; 2];
         check(b"pipe", sys_pipe2(p.as_mut_ptr(), 0) == 0, 0)?;
         let mut ph = Fh::new(MAX_HANDLE_SZ);
-        let r1 = n2h(p[0], b"\0", &mut ph, &mut id, AT_EMPTY_PATH);
-        let r2 = n2h(p[0], b"\0", &mut ph, &mut id, AT_EMPTY_PATH | AT_HANDLE_FID);
+        let r1 = n2h(p[0], c"", &mut ph, &mut id, AT_EMPTY_PATH);
+        let r2 = n2h(p[0], c"", &mut ph, &mut id, AT_EMPTY_PATH | AT_HANDLE_FID);
         sys_close(p[0] as u64);
         sys_close(p[1] as u64);
         check(b"pipe handle", r1 == EOPNOTSUPP, r1)?;
         check(b"pipe fid", r2 == 0 && ph.ty == 0x81, r2)
     })();
-    sys_unlink(RAMF.as_ptr());
-    sys_umount2(RAM.as_ptr(), 0);
-    sys_rmdir(RAM.as_ptr());
+    sys_unlink(RAMF);
+    sys_umount2(RAM, 0);
+    sys_rmdir(RAM);
     r
 }
 
@@ -546,7 +535,7 @@ fn perm() -> R {
             if !drop_dac_read_search() {
                 return 1;
             }
-            let mfd = sys_open(MP.as_ptr(), O_RDONLY | O_DIRECTORY, 0) as i32;
+            let mfd = sys_open(MP, O_RDONLY | O_DIRECTORY, 0) as i32;
             let mut h = Fh::new(MAX_HANDLE_SZ);
             let mut id = 0;
             if n2h(AT_FDCWD, F, &mut h, &mut id, 0) != 0 || !h.same(&f) {

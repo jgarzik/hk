@@ -2,6 +2,7 @@
 
 use crate::arch::*;
 use crate::types::*;
+use core::ffi::CStr;
 
 /// membarrier command constants
 pub const MEMBARRIER_CMD_QUERY: i32 = 0;
@@ -21,7 +22,7 @@ pub fn sys_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: 
 }
 
 #[inline(always)]
-pub fn sys_memfd_create(name: *const u8, flags: u32) -> i64 {
+pub fn sys_memfd_create(name: &CStr, flags: u32) -> i64 {
     unsafe { syscall!(SYS_MEMFD_CREATE, name, flags) }
 }
 

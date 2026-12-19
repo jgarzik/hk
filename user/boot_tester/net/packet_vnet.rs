@@ -6,6 +6,7 @@
 //! frame layout), GSO frames both ways, one whose payload is not in its
 //! head, PACKET_QDISC_BYPASS.
 
+use core::ffi::CStr;
 use hk_syscall::{SOCK_DGRAM, SOCK_RAW, sys_sendto, sys_setsockopt, sys_write};
 
 use crate::harness::T;
@@ -431,9 +432,9 @@ fn gso_frame(out: &mut [u8], port: u16, n: usize) -> usize {
 /// has no route yet, so 127/8 from ourselves needs two sysctls (Linux
 /// tools/testing/selftests/net/psock_snd.sh).
 fn test_gso(lo: i32) {
-    const CONF: [&[u8]; 2] = [
-        b"/proc/sys/net/ipv4/conf/lo/route_localnet\0",
-        b"/proc/sys/net/ipv4/conf/lo/accept_local\0",
+    const CONF: [&CStr; 2] = [
+        c"/proc/sys/net/ipv4/conf/lo/route_localnet",
+        c"/proc/sys/net/ipv4/conf/lo/accept_local",
     ];
     let mut t = T::new(b"PACKET_VNET_GSO");
     for c in CONF {

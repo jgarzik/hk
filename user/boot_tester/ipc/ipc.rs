@@ -845,8 +845,8 @@ fn test_splice_pipe_to_pipe() {
 /// then written after into the same pipe, must not land in the file's
 /// page cache (a page from a file is never merged into)
 fn test_splice_provenance() {
-    let path = b"/tmp/splice_prov\0";
-    let f = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let path = c"/tmp/splice_prov";
+    let f = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     sys_write(f as u64, [b'A'; 64].as_ptr(), 64);
     let mut p = [0i32; 2];
     sys_pipe(p.as_mut_ptr());
@@ -860,7 +860,7 @@ fn test_splice_provenance() {
     for fd in [f, p[0], p[1]] {
         sys_close(fd as u64);
     }
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     let ok = s == 8
         && w == 8
         && r == 64
@@ -1059,7 +1059,7 @@ fn test_vmsplice_from_pipe() {
     sys_close(p[1] as u64);
     t.eq(b"eof", sys_vmsplice(p[0], &iov, 1, 0), 0);
     sys_close(p[0] as u64);
-    let f = sys_open(b"/test.txt\0".as_ptr(), hk_syscall::O_RDONLY, 0);
+    let f = sys_open(c"/test.txt", hk_syscall::O_RDONLY, 0);
     t.eq(b"not a pipe", sys_vmsplice(f as i32, &iov, 1, 0), EBADF);
     sys_close(f as u64);
     t.done();
@@ -1068,7 +1068,7 @@ fn test_vmsplice_from_pipe() {
 /// Test sendfile from file to pipe
 fn test_sendfile_to_pipe() {
     // Open a test file (ramfs test.txt exists with "Hello from ramfs!")
-    let fd = sys_open(b"/test.txt\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/test.txt", O_RDONLY, 0);
     if fd < 0 {
         print(b"sendfile: open returned ");
         print_num(fd);

@@ -2,6 +2,8 @@
 
 use crate::arch::*;
 use crate::types::*;
+use core::ffi::{CStr, c_char};
+use core::ptr;
 
 #[inline(always)]
 pub fn sys_getpid() -> i64 {
@@ -38,9 +40,23 @@ pub fn sys_setsid() -> i64 {
     unsafe { syscall!(SYS_SETSID) }
 }
 
+/// The most strings `sys_execve` takes in `argv` or `envp`
+pub const EXEC_STRINGS: usize = 95;
+
+/// The NULL-terminated array of pointers execve reads `strings` from
+fn vector(strings: &[&CStr]) -> [*const c_char; EXEC_STRINGS + 1] {
+    assert!(strings.len() <= EXEC_STRINGS);
+    let mut v = [ptr::null(); EXEC_STRINGS + 1];
+    for (p, s) in v.iter_mut().zip(strings) {
+        *p = s.as_ptr();
+    }
+    v
+}
+
 #[inline(always)]
-pub fn sys_execve(pathname: *const u8, argv: *const *const u8, envp: *const *const u8) -> i64 {
-    unsafe { syscall!(SYS_EXECVE, pathname, argv, envp) }
+pub fn sys_execve(pathname: &CStr, argv: &[&CStr], envp: &[&CStr]) -> i64 {
+    let (argv, envp) = (vector(argv), vector(envp));
+    unsafe { syscall!(SYS_EXECVE, pathname, argv.as_ptr(), envp.as_ptr()) }
 }
 
 /// getgroups(size, list)
@@ -59,12 +75,22 @@ pub fn sys_setgroups(size: i32, list: *const u32) -> i64 {
 #[inline(always)]
 pub fn sys_execveat(
     dirfd: i32,
-    pathname: *const u8,
-    argv: *const *const u8,
-    envp: *const *const u8,
+    pathname: &CStr,
+    argv: &[&CStr],
+    envp: &[&CStr],
     flags: i32,
 ) -> i64 {
-    unsafe { syscall!(SYS_EXECVEAT, dirfd, pathname, argv, envp, flags) }
+    let (argv, envp) = (vector(argv), vector(envp));
+    unsafe {
+        syscall!(
+            SYS_EXECVEAT,
+            dirfd,
+            pathname,
+            argv.as_ptr(),
+            envp.as_ptr(),
+            flags
+        )
+    }
 }
 
 #[inline(always)]

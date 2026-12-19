@@ -1246,7 +1246,7 @@ static mut PROC_ROUTE: [u8; PROC_ROUTE_LEN] = [0; PROC_ROUTE_LEN];
 fn proc_routes() -> (i64, u32) {
     // SAFETY: single-threaded test program; no other user of the buffer
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(PROC_ROUTE) };
-    let n = crate::helpers::read_file(b"/proc/net/route\0", buf);
+    let n = crate::helpers::read_file(c"/proc/net/route", buf);
     if n <= 0 {
         return (n, 0);
     }

@@ -10,6 +10,7 @@
 //! with the errno instead
 
 use crate::harness::verdict_detail;
+use core::ffi::CStr;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
     RLimit, sys_capget, sys_capset, sys_chmod, sys_chown, sys_clone, sys_close, sys_execve,
@@ -40,20 +41,20 @@ const RLIMIT_STACK: u32 = 3;
 const ADDR_NO_RANDOMIZE: u32 = 0x0004_0000;
 const READ_IMPLIES_EXEC: u32 = 0x0040_0000;
 
-const DIR: &[u8] = b"/tmp/bt2_exec\0";
-const SUID: &[u8] = b"/tmp/bt2_exec/suid\0";
-const SGID_BIN: &[u8] = b"/tmp/bt2_exec/sgid\0";
-const BOTH: &[u8] = b"/tmp/bt2_exec/both\0";
-const MANDLOCK: &[u8] = b"/tmp/bt2_exec/mandlock\0";
-const NONROOT: &[u8] = b"/tmp/bt2_exec/nonroot\0";
-const PLAIN: &[u8] = b"/tmp/bt2_exec/plain\0";
-const SCRIPT: &[u8] = b"/tmp/bt2_exec/script\0";
-const NO_DIR: &[u8] = b"/tmp/bt2_nosuid\0";
-const NO_PROG: &[u8] = b"/tmp/bt2_nosuid/prog\0";
+const DIR: &CStr = c"/tmp/bt2_exec";
+const SUID: &CStr = c"/tmp/bt2_exec/suid";
+const SGID_BIN: &CStr = c"/tmp/bt2_exec/sgid";
+const BOTH: &CStr = c"/tmp/bt2_exec/both";
+const MANDLOCK: &CStr = c"/tmp/bt2_exec/mandlock";
+const NONROOT: &CStr = c"/tmp/bt2_exec/nonroot";
+const PLAIN: &CStr = c"/tmp/bt2_exec/plain";
+const SCRIPT: &CStr = c"/tmp/bt2_exec/script";
+const NO_DIR: &CStr = c"/tmp/bt2_nosuid";
+const NO_PROG: &CStr = c"/tmp/bt2_nosuid/prog";
 
 pub fn run_tests() {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    let setup = sys_mkdir(DIR.as_ptr(), 0o755) == 0
+    sys_mkdir(c"/tmp", 0o1777);
+    let setup = sys_mkdir(DIR, 0o755) == 0
         && mount(DIR, 0) == 0
         && copy_exe(SUID, 0o4755, 0, 0)
         && copy_exe(SGID_BIN, 0o2755, 0, SGID)
@@ -62,26 +63,26 @@ pub fn run_tests() {
         && copy_exe(NONROOT, 0o4755, NONROOT_UID, 0)
         && copy_exe(PLAIN, 0o755, 0, 0)
         && write_script()
-        && sys_chown(SCRIPT.as_ptr(), 0, 0) == 0
-        && sys_chmod(SCRIPT.as_ptr(), 0o4755) == 0;
+        && sys_chown(SCRIPT, 0, 0) == 0
+        && sys_chmod(SCRIPT, 0o4755) == 0;
     if !setup {
         verdict_detail(b"EXEC_SETID_SETUP", false, 1);
         cleanup();
         return;
     }
-    let root = run(SUID, b"idroot\0", false);
+    let root = run(SUID, c"idroot", false);
     verdict_detail(b"EXEC_SETID_ROOT", root == 0, root as i64);
-    let group = run(SGID_BIN, b"idgroup\0", false);
+    let group = run(SGID_BIN, c"idgroup", false);
     verdict_detail(b"EXEC_SETID_GROUP", group == 0, group as i64);
-    let both = run(BOTH, b"idboth\0", false);
+    let both = run(BOTH, c"idboth", false);
     verdict_detail(b"EXEC_SETID_BOTH", both == 0, both as i64);
-    let mandlock = run(MANDLOCK, b"idplain\0", false);
+    let mandlock = run(MANDLOCK, c"idplain", false);
     verdict_detail(b"EXEC_SETID_MANDLOCK", mandlock == 0, mandlock as i64);
-    let nonroot = run(NONROOT, b"idnonroot\0", false);
+    let nonroot = run(NONROOT, c"idnonroot", false);
     verdict_detail(b"EXEC_SETID_NONROOT", nonroot == 0, nonroot as i64);
-    let nnp = run(SUID, b"idplain\0", true);
+    let nnp = run(SUID, c"idplain", true);
     verdict_detail(b"EXEC_SETID_NO_NEW_PRIVS", nnp == 0, nnp as i64);
-    let script = run(SCRIPT, b"idplain\0", false);
+    let script = run(SCRIPT, c"idplain", false);
     verdict_detail(b"EXEC_SETID_SCRIPT", script == 0, script as i64);
     let nosuid = nosuid_code();
     verdict_detail(b"EXEC_SETID_NOSUID", nosuid == 0, nosuid as i64);
@@ -116,28 +117,28 @@ pub fn run_tests() {
 
 /// `nosuid` mount: the setuid copy keeps the caller's ids
 fn nosuid_code() -> i32 {
-    if sys_mkdir(NO_DIR.as_ptr(), 0o755) != 0 {
+    if sys_mkdir(NO_DIR, 0o755) != 0 {
         return 90;
     }
     if mount(NO_DIR, MS_NOSUID) != 0 {
-        sys_rmdir(NO_DIR.as_ptr());
+        sys_rmdir(NO_DIR);
         return 91;
     }
     if !copy_exe(NO_PROG, 0o4755, 0, 0) {
-        sys_umount2(NO_DIR.as_ptr(), 0);
-        sys_rmdir(NO_DIR.as_ptr());
+        sys_umount2(NO_DIR, 0);
+        sys_rmdir(NO_DIR);
         return 92;
     }
-    let code = run(NO_PROG, b"idplain\0", false);
-    sys_unlink(NO_PROG.as_ptr());
-    sys_umount2(NO_DIR.as_ptr(), 0);
-    sys_rmdir(NO_DIR.as_ptr());
+    let code = run(NO_PROG, c"idplain", false);
+    sys_unlink(NO_PROG);
+    sys_umount2(NO_DIR, 0);
+    sys_rmdir(NO_DIR);
     code
 }
 
 /// Exit code of running `path` as uid/gid 1000 (the exec errno, +0x80,
 /// if the exec itself fails; 90/91 if the id change or the prctl fails)
-fn run(path: &[u8], mode: &[u8], no_new_privs: bool) -> i32 {
+fn run(path: &CStr, mode: &CStr, no_new_privs: bool) -> i32 {
     let pid = sys_fork();
     if pid == 0 {
         if sys_setresgid(GID, GID, GID) != 0 || sys_setresuid(UID, UID, UID) != 0 {
@@ -146,9 +147,8 @@ fn run(path: &[u8], mode: &[u8], no_new_privs: bool) -> i32 {
         if no_new_privs && sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             sys_exit(91);
         }
-        let argv: [*const u8; 3] = [b"boot_tester2\0".as_ptr(), mode.as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        let r = sys_execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let argv = [c"boot_tester2", mode];
+        let r = sys_execve(path, &argv, &[]);
         sys_exit(0x80 | (-r) as u64 & 0x7f);
     }
     let mut st = 0i32;
@@ -176,10 +176,9 @@ fn wait_exit(pid: i64) -> i32 {
 }
 
 /// Exec `path` with `boot_tester2 <mode>`
-fn exec_mode(path: &[u8], mode: &[u8]) -> ! {
-    let argv: [*const u8; 3] = [b"boot_tester2\0".as_ptr(), mode.as_ptr(), core::ptr::null()];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    let r = sys_execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+fn exec_mode(path: &CStr, mode: &CStr) -> ! {
+    let argv = [c"boot_tester2", mode];
+    let r = sys_execve(path, &argv, &[]);
     sys_exit(0x80 | (-r) as u64 & 0x7f);
 }
 
@@ -191,7 +190,7 @@ fn plain_resets_saved_uid() -> i32 {
         if sys_setresgid(GID, GID, 0) != 0 || sys_setresuid(UID, UID, 0) != 0 {
             sys_exit(90);
         }
-        exec_mode(PLAIN, b"idplain\0");
+        exec_mode(PLAIN, c"idplain");
     }
     wait_exit(pid)
 }
@@ -220,7 +219,7 @@ fn plain_drops_caps_and_keepcaps() -> i32 {
         if sys_capset(&hdr, data.as_ptr()) != 0 {
             sys_exit(92);
         }
-        exec_mode(PLAIN, b"idkeepcaps\0");
+        exec_mode(PLAIN, c"idkeepcaps");
     }
     wait_exit(pid)
 }
@@ -247,7 +246,7 @@ fn root_nnp_no_regain_caps() -> i32 {
         if sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             sys_exit(92);
         }
-        exec_mode(PLAIN, b"idrootnnp\0");
+        exec_mode(PLAIN, c"idrootnnp");
     }
     wait_exit(pid)
 }
@@ -265,7 +264,7 @@ fn clone_fs_suppresses_setid() -> i32 {
             sys_exit(91);
         }
         if child == 0 {
-            exec_mode(SUID, b"iddowngraded\0");
+            exec_mode(SUID, c"iddowngraded");
         }
         // Parent stays alive sharing FsStruct until child finishes
         sys_exit(wait_exit(child) as u64);
@@ -278,7 +277,7 @@ fn clone_fs_suppresses_setid() -> i32 {
 fn foreign_mnt_suppresses_setid() -> i32 {
     let pid = sys_fork();
     if pid == 0 {
-        let fd = sys_open(SUID.as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(SUID, O_RDONLY, 0);
         if fd < 0 {
             sys_exit(90);
         }
@@ -288,19 +287,8 @@ fn foreign_mnt_suppresses_setid() -> i32 {
         if sys_setresgid(GID, GID, GID) != 0 || sys_setresuid(UID, UID, UID) != 0 {
             sys_exit(92);
         }
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            b"idplain\0".as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        let r = sys_execveat(
-            fd as i32,
-            b"\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-            AT_EMPTY_PATH,
-        );
+        let argv = [c"boot_tester2", c"idplain"];
+        let r = sys_execveat(fd as i32, c"", &argv, &[], AT_EMPTY_PATH);
         sys_exit(0x80 | (-r) as u64 & 0x7f);
     }
     wait_exit(pid)
@@ -330,7 +318,7 @@ fn hardened_setid_exec() -> i32 {
         if sys_prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0 {
             sys_exit(94);
         }
-        exec_mode(SUID, b"idhardened\0");
+        exec_mode(SUID, c"idhardened");
     }
     wait_exit(pid)
 }
@@ -347,7 +335,7 @@ fn ptrace_unpriv_downgrades() -> i32 {
         if sys_ptrace(PTRACE_TRACEME, 0, 0, 0) != 0 {
             sys_exit(91);
         }
-        exec_mode(SUID, b"iddowngraded\0");
+        exec_mode(SUID, c"iddowngraded");
     }
     if pid < 0 {
         return -1;
@@ -389,7 +377,7 @@ fn ptrace_priv_preserves() -> i32 {
         let mut b = [0u8; 1];
         let _ = sys_read(p[0] as u64, b.as_mut_ptr(), 1);
         sys_close(p[0] as u64);
-        exec_mode(SUID, b"idroot\0");
+        exec_mode(SUID, c"idroot");
     }
     sys_close(p[0] as u64);
     if pid < 0 {
@@ -446,15 +434,10 @@ fn vfork_preserves_parent_dumpable() -> i32 {
         if sys_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) != 0 {
             sys_exit(91);
         }
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            b"idroot\0".as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
+        let argv = [c"boot_tester2", c"idroot"];
         let v = sys_vfork();
         if v == 0 {
-            let r = sys_execve(SUID.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            let r = sys_execve(SUID, &argv, &[]);
             sys_exit(0x80 | (-r) as u64 & 0x7f);
         }
         let d = sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
@@ -469,12 +452,12 @@ fn vfork_preserves_parent_dumpable() -> i32 {
 
 /// Copy /bin/boot_tester2 to `path` owned by `uid:gid` with `mode`
 /// (the chown precedes the chmod so no set-id bit is cleared after)
-fn copy_exe(path: &[u8], mode: u32, uid: u32, gid: u32) -> bool {
-    let src = sys_open(b"/bin/boot_tester2\0".as_ptr(), O_RDONLY, 0);
+fn copy_exe(path: &CStr, mode: u32, uid: u32, gid: u32) -> bool {
+    let src = sys_open(c"/bin/boot_tester2", O_RDONLY, 0);
     if src < 0 {
         return false;
     }
-    let dst = sys_open(path.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    let dst = sys_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
     if dst < 0 {
         sys_close(src as u64);
         return false;
@@ -491,12 +474,12 @@ fn copy_exe(path: &[u8], mode: u32, uid: u32, gid: u32) -> bool {
     }
     sys_close(src as u64);
     sys_close(dst as u64);
-    ok && sys_chown(path.as_ptr(), uid, gid) == 0 && sys_chmod(path.as_ptr(), mode) == 0
+    ok && sys_chown(path, uid, gid) == 0 && sys_chmod(path, mode) == 0
 }
 
 /// A setuid script whose interpreter is boot_tester2 in idplain mode
 fn write_script() -> bool {
-    let fd = sys_open(SCRIPT.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o755);
+    let fd = sys_open(SCRIPT, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
     if fd < 0 {
         return false;
     }
@@ -506,20 +489,14 @@ fn write_script() -> bool {
     ok
 }
 
-fn mount(target: &[u8], flags: u64) -> i64 {
-    sys_mount(
-        b"none\0".as_ptr(),
-        target.as_ptr(),
-        b"ramfs\0".as_ptr(),
-        flags,
-        0,
-    )
+fn mount(target: &CStr, flags: u64) -> i64 {
+    sys_mount(Some(c"none"), target, Some(c"ramfs"), flags, 0)
 }
 
 fn cleanup() {
     for p in [SUID, SGID_BIN, BOTH, MANDLOCK, NONROOT, PLAIN, SCRIPT] {
-        sys_unlink(p.as_ptr());
+        sys_unlink(p);
     }
-    sys_umount2(DIR.as_ptr(), 0);
-    sys_rmdir(DIR.as_ptr());
+    sys_umount2(DIR, 0);
+    sys_rmdir(DIR);
 }

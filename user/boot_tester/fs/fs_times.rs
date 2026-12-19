@@ -16,6 +16,7 @@
 //!   flag keeps the old ones; statfs and /proc/self/mounts show them
 
 use crate::helpers::{print, print_num, println};
+use core::ffi::CStr;
 use hk_syscall::{
     AT_FDCWD, CLOCK_REALTIME, LinuxStatFs, MAP_PRIVATE, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR,
     O_TRUNC, O_WRONLY, PROT_READ, Stat, Timespec, sys_clock_gettime, sys_close, sys_ftruncate,
@@ -24,7 +25,7 @@ use hk_syscall::{
     sys_symlink, sys_truncate, sys_umount2, sys_unlink, sys_utimensat, sys_write,
 };
 
-const MP: &[u8] = b"/tmp/fst\0";
+const MP: &CStr = c"/tmp/fst";
 /// The time every case starts from: 1 s after the epoch (a guest
 /// without an RTC starts its clock at the epoch, so "now" may be only
 /// seconds past it)
@@ -55,27 +56,27 @@ fn wait_past_old() {
 
 pub fn run_tests() {
     wait_past_old();
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(MP.as_ptr(), 0o755);
-    if sys_mount(b"none\0".as_ptr(), MP.as_ptr(), b"ramfs\0".as_ptr(), 0, 0) != 0 {
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(MP, 0o755);
+    if sys_mount(Some(c"none"), MP, Some(c"ramfs"), 0, 0) != 0 {
         println(b"FS_TIMES_MOUNT:FAIL");
         return;
     }
     data();
     dir();
-    sys_umount2(MP.as_ptr(), 0);
+    sys_umount2(MP, 0);
     atime();
-    sys_rmdir(MP.as_ptr());
+    sys_rmdir(MP);
 }
 
-fn lstat(p: &[u8]) -> Stat {
+fn lstat(p: &CStr) -> Stat {
     let mut st = Stat::default();
-    sys_lstat(p.as_ptr(), &mut st);
+    sys_lstat(p, &mut st);
     st
 }
 
 /// atime and mtime of `p` become `a` and `m` seconds (nofollow)
-fn set_times(p: &[u8], a: i64, m: i64) {
+fn set_times(p: &CStr, a: i64, m: i64) {
     let t = [
         Timespec {
             tv_sec: a,
@@ -86,11 +87,11 @@ fn set_times(p: &[u8], a: i64, m: i64) {
             tv_nsec: 0,
         },
     ];
-    sys_utimensat(AT_FDCWD, p.as_ptr(), t.as_ptr(), 0x100);
+    sys_utimensat(AT_FDCWD, Some(p), t.as_ptr(), 0x100);
 }
 
 /// mtime moved off OLD and equals ctime (both from one clock read)
-fn touched(p: &[u8]) -> bool {
+fn touched(p: &CStr) -> bool {
     let st = lstat(p);
     st.st_mtime > OLD && st.st_mtime == st.st_ctime && st.st_mtime_nsec == st.st_ctime_nsec
 }
@@ -115,8 +116,8 @@ fn report(name: &[u8], cases: &[(&[u8], bool)]) {
 }
 
 fn data() {
-    let f = b"/tmp/fst/f\0";
-    let fd = sys_open(f.as_ptr(), O_CREAT | O_RDWR, 0o644) as i32;
+    let f = c"/tmp/fst/f";
+    let fd = sys_open(f, O_CREAT | O_RDWR, 0o644) as i32;
     set_times(f, OLD, OLD);
     sys_write(fd as u64, b"abcd".as_ptr(), 4);
     let write = touched(f);
@@ -124,18 +125,18 @@ fn data() {
     sys_ftruncate(fd, 2);
     let ftrunc = touched(f);
     set_times(f, OLD, OLD);
-    sys_truncate(f.as_ptr(), 2);
+    sys_truncate(f, 2);
     let trunc_same = !touched(f) && lstat(f).st_mtime == OLD;
     sys_close(fd as u64);
     set_times(f, OLD, OLD);
-    let fd = sys_open(f.as_ptr(), O_WRONLY | O_TRUNC, 0);
+    let fd = sys_open(f, O_WRONLY | O_TRUNC, 0);
     sys_close(fd as u64);
     let otrunc = touched(f);
     set_times(f, OLD, OLD);
-    let fd = sys_open(f.as_ptr(), O_WRONLY | O_TRUNC, 0);
+    let fd = sys_open(f, O_WRONLY | O_TRUNC, 0);
     sys_close(fd as u64);
     let otrunc_empty = touched(f);
-    sys_unlink(f.as_ptr());
+    sys_unlink(f);
     report(
         b"FS_TIMES_DATA",
         &[
@@ -149,7 +150,7 @@ fn data() {
 }
 
 /// ctime of `p` as (seconds, nanoseconds)
-fn ctime(p: &[u8]) -> (i64, i64) {
+fn ctime(p: &CStr) -> (i64, i64) {
     let st = lstat(p);
     (st.st_ctime, st.st_ctime_nsec as i64)
 }
@@ -164,14 +165,14 @@ fn tick() {
 }
 
 /// `op` on directory `d` (reset to OLD first) touched it
-fn dir_op(d: &[u8], op: impl FnOnce()) -> bool {
+fn dir_op(d: &CStr, op: impl FnOnce()) -> bool {
     set_times(d, OLD, OLD);
     op();
     touched(d)
 }
 
 /// `op` set `p`'s ctime anew (`at`: where `p` is after it)
-fn inode_op(p: &[u8], at: &[u8], op: impl FnOnce()) -> bool {
+fn inode_op(p: &CStr, at: &CStr, op: impl FnOnce()) -> bool {
     let before = ctime(p);
     tick();
     op();
@@ -179,53 +180,53 @@ fn inode_op(p: &[u8], at: &[u8], op: impl FnOnce()) -> bool {
 }
 
 fn dir() {
-    let a = b"/tmp/fst/a\0";
-    let b = b"/tmp/fst/b\0";
-    let f = b"/tmp/fst/a/f\0";
-    let g = b"/tmp/fst/a/g\0";
-    let moved = b"/tmp/fst/b/f\0";
-    sys_mkdir(a.as_ptr(), 0o755);
-    sys_mkdir(b.as_ptr(), 0o755);
+    let a = c"/tmp/fst/a";
+    let b = c"/tmp/fst/b";
+    let f = c"/tmp/fst/a/f";
+    let g = c"/tmp/fst/a/g";
+    let moved = c"/tmp/fst/b/f";
+    sys_mkdir(a, 0o755);
+    sys_mkdir(b, 0o755);
     let create = dir_op(a, || {
-        let fd = sys_open(f.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+        let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
         sys_close(fd as u64);
     });
     let mkdir = dir_op(a, || {
-        sys_mkdir(b"/tmp/fst/a/d\0".as_ptr(), 0o755);
+        sys_mkdir(c"/tmp/fst/a/d", 0o755);
     });
     let rmdir = dir_op(a, || {
-        sys_rmdir(b"/tmp/fst/a/d\0".as_ptr());
+        sys_rmdir(c"/tmp/fst/a/d");
     });
     let mknod = dir_op(a, || {
-        sys_mknod(b"/tmp/fst/a/p\0".as_ptr(), 0o010644, 0);
+        sys_mknod(c"/tmp/fst/a/p", 0o010644, 0);
     });
     let symlink = dir_op(a, || {
-        sys_symlink(b"f\0".as_ptr(), b"/tmp/fst/a/s\0".as_ptr());
+        sys_symlink(c"f", c"/tmp/fst/a/s");
     });
     let link = dir_op(a, || {
-        sys_link(f.as_ptr(), g.as_ptr());
+        sys_link(f, g);
     });
     let link_c = inode_op(f, f, || {
-        sys_link(f.as_ptr(), b"/tmp/fst/a/h\0".as_ptr());
+        sys_link(f, c"/tmp/fst/a/h");
     });
     let unlink = dir_op(a, || {
-        sys_unlink(b"/tmp/fst/a/h\0".as_ptr());
+        sys_unlink(c"/tmp/fst/a/h");
     });
     let unlink_c = inode_op(f, f, || {
-        sys_unlink(g.as_ptr());
+        sys_unlink(g);
     });
     set_times(b, OLD, OLD);
     let rename = dir_op(a, || {
-        sys_rename(f.as_ptr(), moved.as_ptr());
+        sys_rename(f, moved);
     }) && touched(b);
     let rename_c = inode_op(moved, f, || {
-        sys_rename(moved.as_ptr(), f.as_ptr());
+        sys_rename(moved, f);
     });
-    for p in [&f[..], b"/tmp/fst/a/p\0", b"/tmp/fst/a/s\0"] {
-        sys_unlink(p.as_ptr());
+    for p in [f, c"/tmp/fst/a/p", c"/tmp/fst/a/s"] {
+        sys_unlink(p);
     }
-    sys_rmdir(a.as_ptr());
-    sys_rmdir(b.as_ptr());
+    sys_rmdir(a);
+    sys_rmdir(b);
     report(
         b"FS_TIMES_DIR",
         &[
@@ -255,23 +256,17 @@ const ST_NODIRATIME: i64 = 0x800;
 const ST_RELATIME: i64 = 0x1000;
 
 fn mount(flags: u64) -> bool {
-    sys_mount(
-        b"none\0".as_ptr(),
-        MP.as_ptr(),
-        b"ramfs\0".as_ptr(),
-        flags,
-        0,
-    ) == 0
+    sys_mount(Some(c"none"), MP, Some(c"ramfs"), flags, 0) == 0
 }
 
-fn atime_of(p: &[u8]) -> i64 {
+fn atime_of(p: &CStr) -> i64 {
     lstat(p).st_atime
 }
 
 /// statfs f_flags of MP, atime bits only
 fn st_atime_flags() -> i64 {
     let mut st = LinuxStatFs::default();
-    sys_statfs(MP.as_ptr(), &mut st);
+    sys_statfs(MP, &mut st);
     st.f_flags & (ST_NOATIME | ST_NODIRATIME | ST_RELATIME)
 }
 
@@ -279,11 +274,11 @@ fn st_atime_flags() -> i64 {
 /// 1 noatime, 2 nodiratime, 4 relatime
 fn mounts_atime() -> i64 {
     let mut b = [0u8; 8192];
-    let len = crate::helpers::read_file(b"/proc/self/mounts\0", &mut b);
+    let len = crate::helpers::read_file(c"/proc/self/mounts", &mut b);
     let mut r = -1;
     for line in b[..len.max(0) as usize].split(|&c| c == b'\n') {
         let mut fields = line.split(|&c| c == b' ');
-        if fields.nth(1) != Some(&MP[..MP.len() - 1]) {
+        if fields.nth(1) != Some(MP.to_bytes()) {
             continue;
         }
         r = 0;
@@ -301,9 +296,9 @@ fn mounts_atime() -> i64 {
 
 /// Read 1 byte of `p` (opened with `extra` flags) after setting its
 /// atime to `a` and mtime to `m`; the atime after
-fn read_atime(p: &[u8], extra: u32, a: i64, m: i64) -> i64 {
+fn read_atime(p: &CStr, extra: u32, a: i64, m: i64) -> i64 {
     set_times(p, a, m);
-    let fd = sys_open(p.as_ptr(), O_RDONLY | extra, 0);
+    let fd = sys_open(p, O_RDONLY | extra, 0);
     let mut c = [0u8; 1];
     sys_read(fd as u64, c.as_mut_ptr(), 1);
     sys_close(fd as u64);
@@ -311,24 +306,24 @@ fn read_atime(p: &[u8], extra: u32, a: i64, m: i64) -> i64 {
 }
 
 /// getdents of directory `d` after setting its atime to OLD; the atime
-fn readdir_atime(d: &[u8]) -> i64 {
+fn readdir_atime(d: &CStr) -> i64 {
     set_times(d, OLD, 2 * OLD);
-    let fd = sys_open(d.as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(d, O_RDONLY | O_DIRECTORY, 0);
     let mut b = [0u8; 256];
     sys_getdents64(fd as u64, b.as_mut_ptr(), b.len() as u64);
     sys_close(fd as u64);
     atime_of(d)
 }
 
-fn make_file(p: &[u8]) {
-    let fd = sys_open(p.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+fn make_file(p: &CStr) {
+    let fd = sys_open(p, O_CREAT | O_WRONLY, 0o644);
     sys_write(fd as u64, b"x".as_ptr(), 1);
     sys_close(fd as u64);
 }
 
 fn atime() {
-    let f = b"/tmp/fst/f\0";
-    let l = b"/tmp/fst/l\0";
+    let f = c"/tmp/fst/f";
+    let l = c"/tmp/fst/l";
     let future = 4_000_000_000;
     // relatime (the default)
     let mut c = [(&b"mount"[..], mount(0)); 24];
@@ -338,7 +333,7 @@ fn atime() {
         n += 1;
     };
     make_file(f);
-    sys_symlink(b"f\0".as_ptr(), l.as_ptr());
+    sys_symlink(c"f", l);
     add(b"relatime statfs", st_atime_flags() == ST_RELATIME);
     add(b"relatime mounts", mounts_atime() == 4);
     add(b"relatime old", read_atime(f, 0, OLD, 2 * OLD) > 2 * OLD);
@@ -350,64 +345,46 @@ fn atime() {
     add(b"readdir", readdir_atime(MP) > 2 * OLD);
     set_times(l, OLD, 2 * OLD);
     let mut b = [0u8; 8];
-    sys_readlink(l.as_ptr(), b.as_mut_ptr(), 8);
+    sys_readlink(l, b.as_mut_ptr(), 8);
     add(b"readlink", atime_of(l) > 2 * OLD);
     set_times(f, OLD, 2 * OLD);
-    let fd = sys_open(f.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(f, O_RDONLY, 0);
     let m = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
     sys_close(fd as u64);
     sys_munmap(m as u64, 4096);
     add(b"mmap", atime_of(f) > 2 * OLD);
     // A read-only mount: never (times set before: utimensat is EROFS)
     set_times(f, OLD, 2 * OLD);
-    sys_mount(
-        core::ptr::null(),
-        MP.as_ptr(),
-        core::ptr::null(),
-        MS_REMOUNT | MS_RDONLY,
-        0,
-    );
-    let fd = sys_open(f.as_ptr(), O_RDONLY, 0);
+    sys_mount(None, MP, None, MS_REMOUNT | MS_RDONLY, 0);
+    let fd = sys_open(f, O_RDONLY, 0);
     sys_read(fd as u64, b.as_mut_ptr(), 1);
     sys_close(fd as u64);
     add(b"read-only", atime_of(f) == OLD);
-    sys_mount(
-        core::ptr::null(),
-        MP.as_ptr(),
-        core::ptr::null(),
-        MS_REMOUNT,
-        0,
-    );
-    sys_unlink(l.as_ptr());
-    sys_unlink(f.as_ptr());
-    sys_umount2(MP.as_ptr(), 0);
+    sys_mount(None, MP, None, MS_REMOUNT, 0);
+    sys_unlink(l);
+    sys_unlink(f);
+    sys_umount2(MP, 0);
     // strictatime: always
     add(b"strict mount", mount(MS_STRICTATIME));
     make_file(f);
     add(b"strict statfs", st_atime_flags() == 0);
     add(b"strict mounts", mounts_atime() == 0);
     add(b"strict newer", read_atime(f, 0, future, OLD) < future);
-    sys_unlink(f.as_ptr());
-    sys_umount2(MP.as_ptr(), 0);
+    sys_unlink(f);
+    sys_umount2(MP, 0);
     // noatime: never, also after a remount without atime flags
     add(b"noatime mount", mount(MS_NOATIME));
     make_file(f);
     add(b"noatime statfs", st_atime_flags() == ST_NOATIME);
     add(b"noatime mounts", mounts_atime() == 1);
     add(b"noatime", read_atime(f, 0, OLD, 2 * OLD) == OLD);
-    sys_mount(
-        core::ptr::null(),
-        MP.as_ptr(),
-        core::ptr::null(),
-        MS_REMOUNT,
-        0,
-    );
+    sys_mount(None, MP, None, MS_REMOUNT, 0);
     add(
         b"remount keeps noatime",
         read_atime(f, 0, OLD, 2 * OLD) == OLD,
     );
-    sys_unlink(f.as_ptr());
-    sys_umount2(MP.as_ptr(), 0);
+    sys_unlink(f);
+    sys_umount2(MP, 0);
     // nodiratime: files yes, directories no
     add(b"nodiratime mount", mount(MS_NODIRATIME));
     make_file(f);
@@ -417,7 +394,7 @@ fn atime() {
     );
     add(b"nodiratime file", read_atime(f, 0, OLD, 2 * OLD) > 2 * OLD);
     add(b"nodiratime dir", readdir_atime(MP) == OLD);
-    sys_unlink(f.as_ptr());
-    sys_umount2(MP.as_ptr(), 0);
+    sys_unlink(f);
+    sys_umount2(MP, 0);
     report(b"FS_TIMES_ATIME", &c[..n]);
 }

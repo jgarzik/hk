@@ -17,6 +17,7 @@
 
 use crate::harness::pass;
 use crate::helpers::{print, print_num};
+use core::ffi::CStr;
 use hk_syscall::{
     KEY_SPEC_PROCESS_KEYRING, KEY_SPEC_SESSION_KEYRING, KEY_SPEC_THREAD_KEYRING,
     KEY_SPEC_USER_KEYRING, KEYCTL_CLEAR, KEYCTL_DESCRIBE, KEYCTL_GET_KEYRING_ID, KEYCTL_INVALIDATE,
@@ -48,17 +49,9 @@ pub fn run_tests() {
 
 /// Two keys made back to back get unrelated serials
 fn test_key_serial_random() {
-    let mk = |d: &[u8]| {
-        sys_add_key(
-            b"user\0".as_ptr(),
-            d.as_ptr(),
-            b"x".as_ptr(),
-            1,
-            KEY_SPEC_PROCESS_KEYRING,
-        )
-    };
-    let a = mk(b"serial_a\0");
-    let b = mk(b"serial_b\0");
+    let mk = |d: &CStr| sys_add_key(c"user", d, b"x".as_ptr(), 1, KEY_SPEC_PROCESS_KEYRING);
+    let a = mk(c"serial_a");
+    let b = mk(c"serial_b");
     // A chance of 2^-29 that random serials are neighbours
     crate::harness::verdict(
         b"KEY_SERIAL_RANDOM",
@@ -74,13 +67,13 @@ fn test_key_serial_random() {
 
 /// Test add_key creates a user key
 fn test_add_key_user() {
-    let type_name = b"user\0";
-    let description = b"test_key_1\0";
+    let type_name = c"user";
+    let description = c"test_key_1";
     let payload = b"secret data 123";
 
     let serial = sys_add_key(
-        type_name.as_ptr(),
-        description.as_ptr(),
+        type_name,
+        description,
         payload.as_ptr(),
         payload.len(),
         KEY_SPEC_PROCESS_KEYRING,
@@ -96,14 +89,14 @@ fn test_add_key_user() {
 
 /// Test keyctl READ reads back payload
 fn test_keyctl_read() {
-    let type_name = b"user\0";
-    let description = b"test_key_read\0";
+    let type_name = c"user";
+    let description = c"test_key_read";
     let payload = b"read test payload";
 
     // Create key
     let serial = sys_add_key(
-        type_name.as_ptr(),
-        description.as_ptr(),
+        type_name,
+        description,
         payload.as_ptr(),
         payload.len(),
         KEY_SPEC_PROCESS_KEYRING,
@@ -142,14 +135,14 @@ fn test_keyctl_read() {
 
 /// Test keyctl DESCRIBE returns description string
 fn test_keyctl_describe() {
-    let type_name = b"user\0";
-    let description = b"test_key_desc\0";
+    let type_name = c"user";
+    let description = c"test_key_desc";
     let payload = b"desc test";
 
     // Create key
     let serial = sys_add_key(
-        type_name.as_ptr(),
-        description.as_ptr(),
+        type_name,
+        description,
         payload.as_ptr(),
         payload.len(),
         KEY_SPEC_PROCESS_KEYRING,
@@ -208,15 +201,15 @@ fn test_get_keyring_id() {
 
 /// Test keyctl UPDATE updates key payload
 fn test_keyctl_update() {
-    let type_name = b"user\0";
-    let description = b"test_key_update\0";
+    let type_name = c"user";
+    let description = c"test_key_update";
     let payload1 = b"original payload";
     let payload2 = b"updated payload!";
 
     // Create key
     let serial = sys_add_key(
-        type_name.as_ptr(),
-        description.as_ptr(),
+        type_name,
+        description,
         payload1.as_ptr(),
         payload1.len(),
         KEY_SPEC_PROCESS_KEYRING,
@@ -263,14 +256,14 @@ fn test_keyctl_update() {
 
 /// Test keyctl LINK/UNLINK link/unlink keys
 fn test_keyctl_link_unlink() {
-    let type_name = b"user\0";
-    let description = b"test_key_linkunlink\0";
+    let type_name = c"user";
+    let description = c"test_key_linkunlink";
     let payload = b"link test";
 
     // Create key in process keyring
     let serial = sys_add_key(
-        type_name.as_ptr(),
-        description.as_ptr(),
+        type_name,
+        description,
         payload.as_ptr(),
         payload.len(),
         KEY_SPEC_PROCESS_KEYRING,
@@ -319,14 +312,14 @@ fn test_keyctl_link_unlink() {
 
 /// Test keyctl REVOKE revokes key
 fn test_keyctl_revoke() {
-    let type_name = b"user\0";
-    let description = b"test_key_revoke\0";
+    let type_name = c"user";
+    let description = c"test_key_revoke";
     let payload = b"revoke test";
 
     // Create key
     let serial = sys_add_key(
-        type_name.as_ptr(),
-        description.as_ptr(),
+        type_name,
+        description,
         payload.as_ptr(),
         payload.len(),
         KEY_SPEC_PROCESS_KEYRING,
@@ -367,14 +360,14 @@ fn test_keyctl_revoke() {
 
 /// Test request_key finds existing key
 fn test_request_key() {
-    let type_name = b"user\0";
-    let description = b"test_key_request\0";
+    let type_name = c"user";
+    let description = c"test_key_request";
     let payload = b"request test";
 
     // Create key
     let serial = sys_add_key(
-        type_name.as_ptr(),
-        description.as_ptr(),
+        type_name,
+        description,
         payload.as_ptr(),
         payload.len(),
         KEY_SPEC_PROCESS_KEYRING,
@@ -388,9 +381,9 @@ fn test_request_key() {
 
     // Request the key we just created
     let found = sys_request_key(
-        type_name.as_ptr(),
-        description.as_ptr(),
-        core::ptr::null(),
+        type_name,
+        description,
+        None,
         0, // no destination keyring
     );
 
@@ -423,13 +416,13 @@ fn test_keyctl_clear() {
     }
 
     // Add a key to thread keyring
-    let type_name = b"user\0";
-    let description = b"test_key_clear\0";
+    let type_name = c"user";
+    let description = c"test_key_clear";
     let payload = b"clear test";
 
     let serial = sys_add_key(
-        type_name.as_ptr(),
-        description.as_ptr(),
+        type_name,
+        description,
         payload.as_ptr(),
         payload.len(),
         KEY_SPEC_THREAD_KEYRING,
@@ -454,14 +447,14 @@ fn test_keyctl_clear() {
 
 /// Test keyctl INVALIDATE removes key
 fn test_keyctl_invalidate() {
-    let type_name = b"user\0";
-    let description = b"test_key_invalidate\0";
+    let type_name = c"user";
+    let description = c"test_key_invalidate";
     let payload = b"invalidate test";
 
     // Create key
     let serial = sys_add_key(
-        type_name.as_ptr(),
-        description.as_ptr(),
+        type_name,
+        description,
         payload.as_ptr(),
         payload.len(),
         KEY_SPEC_PROCESS_KEYRING,
@@ -541,8 +534,8 @@ fn test_join_session_keyring() {
     }
     let inv_id = [0x42u8; 16];
     let k = sys_add_key(
-        b"user\0".as_ptr(),
-        b"invocation_id\0".as_ptr(),
+        c"user",
+        c"invocation_id",
         inv_id.as_ptr(),
         inv_id.len(),
         KEY_SPEC_SESSION_KEYRING,

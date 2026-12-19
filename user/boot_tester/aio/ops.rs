@@ -16,6 +16,7 @@
 //!   after), an empty one lets it end the wait (EINTR); a bad sigset
 //!   size is EINVAL
 
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
@@ -43,7 +44,7 @@ pub fn run_tests() {
     report_r(b"AIO_PGETEVENTS", pgetevents());
 }
 
-const BUFFILE: &[u8] = b"/tmp/aio_buffered\0";
+const BUFFILE: &CStr = c"/tmp/aio_buffered";
 
 /// One event, which must be in the ring already
 fn ready_event(c: &Ctx) -> Result<IoEvent, (&'static [u8], i64)> {
@@ -127,7 +128,7 @@ fn buffered() -> R {
         check(b"no stray events", c.ready() == 0, i64::from(c.ready()))
     })();
     sys_close(fd as u64);
-    sys_unlink(BUFFILE.as_ptr());
+    sys_unlink(BUFFILE);
     r
 }
 
@@ -147,7 +148,7 @@ fn fsync() -> R {
         check(b"fsync with length", n == EINVAL, n)
     })();
     sys_close(fd as u64);
-    sys_unlink(BUFFILE.as_ptr());
+    sys_unlink(BUFFILE);
     r
 }
 

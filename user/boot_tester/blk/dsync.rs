@@ -68,14 +68,13 @@ fn dsync_range() -> R {
 }
 
 fn open_dev(d: &BlkDev, flags: u32) -> i64 {
-    let mut p = [0u8; 48];
-    sys_open(d.path(&mut p).as_ptr(), flags, 0)
+    sys_open(&d.path(), flags, 0)
 }
 
 /// vda3's first sector on vda (sysfs)
 pub fn p3_start() -> Option<i64> {
     let mut b = [0u8; 32];
-    let n = read_file(b"/sys/class/block/vda3/start\0", &mut b);
+    let n = read_file(c"/sys/class/block/vda3/start", &mut b);
     let s = b.get(..usize::try_from(n).ok()?)?;
     let mut v = 0i64;
     for &c in s.iter().take_while(|c| c.is_ascii_digit()) {

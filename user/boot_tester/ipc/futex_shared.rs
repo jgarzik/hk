@@ -125,15 +125,15 @@ fn spawn(f: extern "C" fn(u64) -> !, arg: u64) -> bool {
 
 fn shared_alias() {
     const NAME: &[u8] = b"FUTEX_SHARED_ALIAS";
-    let path = b"/tmp/futex_alias\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR, 0o600);
+    let path = c"/tmp/futex_alias";
+    let fd = sys_open(path, O_CREAT | O_RDWR, 0o600);
     if fd < 0 || sys_ftruncate(fd as i32, PAGE as i64) != 0 {
         return report(NAME, false, fd);
     }
     let a = map(PAGE, MAP_SHARED, fd as i32);
     let b = map(PAGE, MAP_SHARED, fd as i32);
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     if a < 0 || b < 0 || a == b {
         return report(NAME, false, if a < 0 { a } else { b });
     }

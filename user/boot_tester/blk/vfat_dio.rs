@@ -14,6 +14,8 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, proc_kb, swap_off, swap_on};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     MADV_COLD, MADV_PAGEOUT, MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDWR, O_TRUNC, PROT_READ,
     PROT_WRITE, Stat, sys_close, sys_fallocate, sys_fstat, sys_fsync, sys_ftruncate, sys_madvise,
@@ -24,7 +26,7 @@ use hk_syscall::{
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
 const EINVAL: i64 = -22;
 const EBUSY: i64 = -16;
-const MNT: &[u8] = b"/tmp/vfat_dio\0";
+const MNT: &CStr = c"/tmp/vfat_dio";
 const UNIT: usize = 512;
 const MIB: usize = 1 << 20;
 /// vda1's size
@@ -35,7 +37,7 @@ pub fn run_tests() {
         report_r(b"VFAT_DIO", check(b"no vda1", false, 0));
         return;
     };
-    sys_mkdir(MNT.as_ptr(), 0o755);
+    sys_mkdir(MNT, 0o755);
     let m = mount(&p1);
     if m != 0 {
         report_r(b"VFAT_DIO", check(b"mount", false, m));
@@ -52,17 +54,16 @@ pub fn run_tests() {
     report_r(b"VFAT_SWAPFILE_IO", swapfile_io());
     report_r(b"VFAT_SWAPON_FULL", swapon_full());
     report_r(b"VFAT_DIO_HOLE", hole(&p1));
-    sys_umount2(MNT.as_ptr(), 0);
-    sys_rmdir(MNT.as_ptr());
+    sys_umount2(MNT, 0);
+    sys_rmdir(MNT);
 }
 
 /// Mount vda1 at MNT
 fn mount(p1: &BlkDev) -> i64 {
-    let mut p = [0u8; 48];
     sys_mount(
-        p1.path(&mut p).as_ptr(),
-        MNT.as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&p1.path()),
+        MNT,
+        Some(c"vfat"),
         0,
         b"iocharset=cp437\0".as_ptr() as u64,
     )
@@ -105,18 +106,12 @@ impl Drop for Buf {
 }
 
 /// /tmp/vfat_dio/<name>
-fn path(name: &[u8], out: &mut [u8; 64]) -> *const u8 {
-    let n = MNT.len() - 1;
-    out[..n].copy_from_slice(&MNT[..n]);
-    out[n] = b'/';
-    out[n + 1..n + 1 + name.len()].copy_from_slice(name);
-    out[n + 1 + name.len()] = 0;
-    out.as_ptr()
+fn path(name: &[u8]) -> Path {
+    Path::new().add(MNT).add(b"/").add(name)
 }
 
 fn open(name: &[u8], flags: u32) -> i32 {
-    let mut p = [0u8; 64];
-    sys_open(path(name, &mut p), flags, 0o644) as i32
+    sys_open(&path(name), flags, 0o644) as i32
 }
 
 /// Fill one unit with its tag and contents of its own
@@ -166,8 +161,7 @@ fn size_of(fd: i32) -> i64 {
 /// `buf` (1 MiB): out[i] = the byte offset of unit i, -1 if not found
 fn scan(p1: &BlkDev, buf: &Buf, kind: u8, out: &mut [i64]) -> R {
     out.fill(-1);
-    let mut p = [0u8; 48];
-    let fd = sys_open(p1.path(&mut p).as_ptr(), O_RDWR | O_DIRECT, 0) as i32;
+    let fd = sys_open(&p1.path(), O_RDWR | O_DIRECT, 0) as i32;
     check(b"open vda1", fd >= 0, fd as i64)?;
     let mut off = 0;
     while off < PART {
@@ -194,8 +188,7 @@ fn scan(p1: &BlkDev, buf: &Buf, kind: u8, out: &mut [i64]) -> R {
 /// straight to the disk
 fn poke(p1: &BlkDev, buf: &Buf, off: i64, kind: u8, idx: u32) -> R {
     tag(buf.bytes(0, UNIT), kind, idx);
-    let mut p = [0u8; 48];
-    let fd = sys_open(p1.path(&mut p).as_ptr(), O_RDWR | O_DIRECT, 0) as i32;
+    let fd = sys_open(&p1.path(), O_RDWR | O_DIRECT, 0) as i32;
     check(b"open vda1", fd >= 0, fd as i64)?;
     let w = sys_pwrite64(fd, buf.ptr(0), UNIT as u64, off);
     sys_close(fd as u64);
@@ -213,7 +206,7 @@ fn align() -> R {
     check(b"open", fd >= 0, fd as i64)?;
     let r = align_fd(fd, &b);
     sys_close(fd as u64);
-    sys_unlink(path(b"ALIGN.BIN", &mut [0; 64]));
+    sys_unlink(&path(b"ALIGN.BIN"));
     r
 }
 
@@ -290,7 +283,7 @@ fn eof() -> R {
         check(b"misaligned across", n == EINVAL, n)
     })();
     sys_close(fd as u64);
-    sys_unlink(path(b"EOF.BIN", &mut [0; 64]));
+    sys_unlink(&path(b"EOF.BIN"));
     r
 }
 
@@ -321,7 +314,7 @@ fn write_disk(p1: &BlkDev) -> R {
     })();
     sys_close(bf as u64);
     sys_close(df as u64);
-    sys_unlink(path(b"WDISK.BIN", &mut [0; 64]));
+    sys_unlink(&path(b"WDISK.BIN"));
     r
 }
 
@@ -369,7 +362,7 @@ fn read_disk(p1: &BlkDev) -> R {
     })();
     sys_close(bf as u64);
     sys_close(df as u64);
-    sys_unlink(path(b"RDISK.BIN", &mut [0; 64]));
+    sys_unlink(&path(b"RDISK.BIN"));
     r
 }
 
@@ -393,7 +386,7 @@ fn frag(p1: &BlkDev) -> R {
     ok &= sys_fsync(fa) == 0 && sys_fsync(fb) == 0;
     sys_close(fa as u64);
     sys_close(fb as u64);
-    sys_unlink(path(b"FRAGB.BIN", &mut [0; 64]));
+    sys_unlink(&path(b"FRAGB.BIN"));
     let r = (|| {
         check(b"grow", ok, 0)?;
         let mut at = [0i64; N];
@@ -429,7 +422,7 @@ fn frag(p1: &BlkDev) -> R {
         check(b"middle 9", tagged(&mid[1024..1536], b'Z', 9), 9)?;
         check(b"middle 10", tagged(&mid[1536..], b'F', 10), 10)
     })();
-    sys_unlink(path(b"FRAGA.BIN", &mut [0; 64]));
+    sys_unlink(&path(b"FRAGA.BIN"));
     r
 }
 
@@ -467,7 +460,7 @@ fn eof_tail() -> R {
             bad.map_or(0, |i| i as i64 + 1100),
         )
     })();
-    sys_unlink(path(b"TAIL.BIN", &mut [0; 64]));
+    sys_unlink(&path(b"TAIL.BIN"));
     r
 }
 
@@ -493,7 +486,7 @@ fn write_short() -> R {
     let w = sys_pwrite64(fd, b.ptr(0), 8192, 0);
     let after = blocks(fd);
     sys_close(fd as u64);
-    sys_unlink(path(b"SHORT.BIN", &mut [0; 64]));
+    sys_unlink(&path(b"SHORT.BIN"));
     check(b"fallocate", f == 0, f)?;
     check(b"blocks before", before == (128, 8192), before.0)?;
     check(b"short write", w == 4096, w)?;
@@ -518,11 +511,9 @@ fn swapfile_io() -> R {
     hdr[1028..1032].copy_from_slice(&(PAGES as u32 - 1).to_ne_bytes());
     hdr[4086..].copy_from_slice(b"SWAPSPACE2");
     put(b"SWAP.BIN", b.bytes(0, PAGES * 4096))?;
-    let mut p = [0u8; 64];
-    path(b"SWAP.BIN", &mut p);
+    let p = path(b"SWAP.BIN");
     // The same file through "//"
-    let mut q = [0u8; 64];
-    path(b"/SWAP.BIN", &mut q);
+    let q = path(b"/SWAP.BIN");
     let on = swap_on(&p);
     let mut again = -1;
     let r = (|| {
@@ -541,7 +532,7 @@ fn swapfile_io() -> R {
         sys_madvise(a.at, (ANON * 4096) as u64, MADV_COLD);
         let m = sys_madvise(a.at, (ANON * 4096) as u64, MADV_PAGEOUT);
         check(b"pageout", m == 0, m)?;
-        let vs = proc_kb(b"/proc/self/status ", b"VmSwap:");
+        let vs = proc_kb(c"/proc/self/status", b"VmSwap:");
         check(b"swapped", vs > 0, vs)?;
         let bad = words(&a)
             .iter()
@@ -567,7 +558,7 @@ fn swapfile_io() -> R {
     if again == 0 {
         swap_off(&p);
     }
-    sys_unlink(p.as_ptr());
+    sys_unlink(&p);
     r
 }
 
@@ -585,12 +576,12 @@ fn swapon_full() -> R {
     hdr[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
     hdr[1028..1032].copy_from_slice(&(PAGES as u32 - 1).to_ne_bytes());
     hdr[4086..].copy_from_slice(b"SWAPSPACE2");
-    let mut paths = [[0u8; 64]; N];
+    let mut paths = [Path::new(); N];
     let (mut made, mut on, mut refused) = (0, 0, 0);
     let mut r = Ok(());
     for (i, p) in paths.iter_mut().enumerate() {
         let name = [b'S', b'W', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
-        path(&name, p);
+        *p = path(&name);
         r = put(&name, b.bytes(0, PAGES * 4096));
         if r.is_err() {
             break;
@@ -607,7 +598,7 @@ fn swapon_full() -> R {
         swap_off(p);
     }
     for p in &paths[..made] {
-        sys_unlink(p.as_ptr());
+        sys_unlink(p);
     }
     r?;
     check(b"none on", on > 0, on as i64)?;
@@ -634,14 +625,14 @@ fn hole(p1: &BlkDev) -> R {
     });
     // Empty again before it goes
     let back = entry_size(p1, NAME, 0);
-    sys_unlink(path(b"HOLE.BIN", &mut [0; 64]));
+    sys_unlink(&path(b"HOLE.BIN"));
     r.and(back)
 }
 
 /// Set the size in the directory entry `name` (8.3, padded) on the
 /// disk to `size`, vda1 unmounted meanwhile
 fn entry_size(p1: &BlkDev, name: &[u8; 11], size: u32) -> R {
-    let u = sys_umount2(MNT.as_ptr(), 0);
+    let u = sys_umount2(MNT, 0);
     check(b"umount", u == 0, u)?;
     let r = poke_entry(p1, name, size);
     let m = mount(p1);
@@ -653,8 +644,7 @@ fn entry_size(p1: &BlkDev, name: &[u8; 11], size: u32) -> R {
 /// name piece) gets `size`, written straight to the disk
 fn poke_entry(p1: &BlkDev, name: &[u8; 11], size: u32) -> R {
     let buf = Buf::new(MIB)?;
-    let mut p = [0u8; 48];
-    let fd = sys_open(p1.path(&mut p).as_ptr(), O_RDWR | O_DIRECT, 0) as i32;
+    let fd = sys_open(&p1.path(), O_RDWR | O_DIRECT, 0) as i32;
     check(b"open vda1", fd >= 0, fd as i64)?;
     let r = (|| {
         let mut off = 0;
@@ -709,6 +699,6 @@ fn partial_wb(p1: &BlkDev) -> R {
         check(b"neighbour kept", got[1] == at[1], got[1])
     })();
     sys_close(fd as u64);
-    sys_unlink(path(b"PARTWB.BIN", &mut [0; 64]));
+    sys_unlink(&path(b"PARTWB.BIN"));
     r
 }

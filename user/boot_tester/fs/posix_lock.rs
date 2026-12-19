@@ -15,6 +15,7 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
+use core::ffi::CStr;
 use hk_syscall::{O_CREAT, O_RDWR, O_TRUNC, sys_close, sys_fcntl, sys_mkdir, sys_open, sys_write};
 
 // fcntl commands for POSIX locks
@@ -48,7 +49,7 @@ struct Flock {
 /// Run all POSIX lock tests
 pub fn run_tests() {
     // Create /tmp directory for test files (ignore error if exists)
-    let _ = sys_mkdir(b"/tmp\0".as_ptr(), 0o755);
+    let _ = sys_mkdir(c"/tmp", 0o755);
 
     test_setlk_wrlck();
     test_setlk_range_limits();
@@ -68,10 +69,10 @@ pub fn run_tests() {
 
 /// Test F_SETLK with F_WRLCK (write lock) and F_UNLCK
 fn test_setlk_wrlck() {
-    let path = b"/tmp/posix_lock_test\0";
+    let path = c"/tmp/posix_lock_test";
 
     // Create test file
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"POSIX_SETLK_WRLCK:FAIL: open returned ", fd);
         return;
@@ -111,9 +112,9 @@ fn test_setlk_wrlck() {
 
 /// Test F_SETLK with F_RDLCK (read lock)
 fn test_setlk_rdlck() {
-    let path = b"/tmp/posix_rdlock_test\0";
+    let path = c"/tmp/posix_rdlock_test";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"POSIX_SETLK_RDLCK:FAIL: open returned ", fd);
         return;
@@ -145,9 +146,9 @@ fn test_setlk_rdlck() {
 
 /// Test F_GETLK returns F_UNLCK when no conflict
 fn test_getlk_no_conflict() {
-    let path = b"/tmp/posix_getlk_test\0";
+    let path = c"/tmp/posix_getlk_test";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"POSIX_GETLK:FAIL: open returned ", fd);
         return;
@@ -185,9 +186,9 @@ fn test_getlk_no_conflict() {
 
 /// Test partial unlock (range splitting)
 fn test_setlk_unlock() {
-    let path = b"/tmp/posix_unlock_test\0";
+    let path = c"/tmp/posix_unlock_test";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"POSIX_UNLOCK:FAIL: open returned ", fd);
         return;
@@ -237,8 +238,8 @@ fn test_setlk_ebadf() {
 }
 
 /// F_GETLK of a write lock over the whole file: (l_type, l_pid)
-fn getlk(path: &[u8]) -> (i16, i32) {
-    let fd = sys_open(path.as_ptr(), O_RDWR, 0);
+fn getlk(path: &CStr) -> (i16, i32) {
+    let fd = sys_open(path, O_RDWR, 0);
     let mut fl = Flock {
         l_type: F_WRLCK,
         l_whence: SEEK_SET,
@@ -272,21 +273,20 @@ fn wrlock(fd: i64) -> i64 {
 fn test_lock_exec() {
     use hk_syscall::{sys_execve, sys_exit, sys_fork, sys_kill, sys_pipe2, sys_read, sys_wait4};
     const O_CLOEXEC: u32 = 0o2000000;
-    let path = b"/tmp/posix_exec_test\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/tmp/posix_exec_test";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     sys_close(fd as u64);
     let mut p = [0i32; 2];
     sys_pipe2(p.as_mut_ptr(), O_CLOEXEC);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(p[0] as u64);
-        let fd = sys_open(path.as_ptr(), O_RDWR, 0);
+        let fd = sys_open(path, O_RDWR, 0);
         if wrlock(fd) != 0 {
             sys_exit(1);
         }
-        let argv: [*const u8; 3] = [b"sleep\0".as_ptr(), b"10\0".as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        sys_execve(b"/bin/busybox\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let argv = [c"sleep", c"10"];
+        sys_execve(c"/bin/busybox", &argv, &[]);
         sys_exit(127);
     }
     sys_close(p[1] as u64);
@@ -308,8 +308,8 @@ fn test_lock_exec() {
 /// process's locks on it, though the locking one is still open
 fn test_lock_close_any() {
     use hk_syscall::{sys_exit, sys_fork, sys_pipe2, sys_read, sys_wait4, sys_write};
-    let path = b"/tmp/posix_close_test\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/tmp/posix_close_test";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     sys_close(fd as u64);
     let mut ready = [0i32; 2];
     let mut done = [0i32; 2];
@@ -317,9 +317,9 @@ fn test_lock_close_any() {
     sys_pipe2(done.as_mut_ptr(), 0);
     let pid = sys_fork();
     if pid == 0 {
-        let fd1 = sys_open(path.as_ptr(), O_RDWR, 0);
+        let fd1 = sys_open(path, O_RDWR, 0);
         let locked = wrlock(fd1) == 0;
-        let fd2 = sys_open(path.as_ptr(), O_RDWR, 0);
+        let fd2 = sys_open(path, O_RDWR, 0);
         sys_close(fd2 as u64);
         sys_write(ready[1] as u64, b"x".as_ptr(), 1);
         let mut c = [0u8; 1];
@@ -391,14 +391,14 @@ fn test_blocking() {
     use hk_syscall::{sys_exit, sys_flock, sys_fork, sys_wait4};
     const LOCK_EX: i32 = 2;
     const LOCK_UN: i32 = 8;
-    let path = b"/tmp/posix_block_test\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let path = c"/tmp/posix_block_test";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     sys_write(fd as u64, b"0123456789".as_ptr(), 10);
 
     // flock: child takes LOCK_EX on its own open, holds 200 ms
     let pid = sys_fork();
     if pid == 0 {
-        let c = sys_open(path.as_ptr(), O_RDWR, 0) as i32;
+        let c = sys_open(path, O_RDWR, 0) as i32;
         sys_flock(c, LOCK_EX);
         sleep_ms(200);
         sys_flock(c, LOCK_UN);
@@ -458,7 +458,7 @@ fn test_blocking() {
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     sys_close(fd as u64);
-    hk_syscall::sys_unlink(path.as_ptr());
+    hk_syscall::sys_unlink(path);
     let child = (st >> 8) & 0xff;
     let ok = (dl == -35 && child == 0) || (dl == 0 && child == 35);
     verdict(b"SETLKW_EDEADLK", ok, dl, child as i64);
@@ -469,8 +469,8 @@ fn test_blocking() {
 /// the holder keeps the lock 300 ms stays far below that.
 fn test_contended_waiters() {
     use hk_syscall::{sys_exit, sys_fork, sys_getrusage, sys_wait4};
-    let path = b"/tmp/posix_contend_test\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let path = c"/tmp/posix_contend_test";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     // struct rusage: ru_utime, ru_stime (timeval) first; children's
     // totals so far, subtracted below
     let cpu = || {
@@ -502,7 +502,7 @@ fn test_contended_waiters() {
     }
     let cpu_ms = cpu() - before;
     sys_close(fd as u64);
-    hk_syscall::sys_unlink(path.as_ptr());
+    hk_syscall::sys_unlink(path);
     verdict(b"SETLKW_NO_SPIN", bad == 0 && cpu_ms < 150, bad, cpu_ms);
 }
 
@@ -517,14 +517,14 @@ fn test_flock_upgrade() {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
     const LOCK_UN: i32 = 8;
-    let path = b"/tmp/flock_upgrade_test\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let path = c"/tmp/flock_upgrade_test";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     sys_flock(fd, LOCK_SH);
     let mut p = [0i32; 2];
     sys_pipe2(p.as_mut_ptr(), 0);
     let pid = sys_fork();
     if pid == 0 {
-        let c = sys_open(path.as_ptr(), O_RDWR, 0) as i32;
+        let c = sys_open(path, O_RDWR, 0) as i32;
         sys_flock(c, LOCK_SH);
         sys_write(p[1] as u64, b"s".as_ptr(), 1);
         let r = sys_flock(c, LOCK_EX);
@@ -546,7 +546,7 @@ fn test_flock_upgrade() {
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     sys_close(fd as u64);
-    hk_syscall::sys_unlink(path.as_ptr());
+    hk_syscall::sys_unlink(path);
     verdict(b"FLOCK_UPGRADE", got == 0 && st == 0, got, st as i64);
 }
 
@@ -555,8 +555,8 @@ fn test_flock_upgrade() {
 fn test_setlk_range_limits() {
     const EINVAL: i64 = -22;
     const EOVERFLOW: i64 = -75;
-    let path = b"/tmp/posix_lock_range\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644) as i32;
+    let path = c"/tmp/posix_lock_range";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644) as i32;
     let try_lock = |l_start: i64, l_len: i64| {
         let mut fl = Flock {
             l_type: F_WRLCK,
@@ -597,8 +597,8 @@ fn test_lock_clone_files() {
     use hk_syscall::{sys_clone, sys_exit, sys_fork, sys_getpid, sys_wait4};
     const CLONE_FILES: u64 = 0x400;
     const SIGCHLD: u64 = 17;
-    let path = b"/tmp/posix_clone_files\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let path = c"/tmp/posix_clone_files";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     let mut ok = wrlock(fd) == 0;
     let pid = sys_clone(CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
     if pid == 0 {
@@ -621,7 +621,7 @@ fn test_lock_clone_files() {
     sys_wait4(other, &mut st2, 0, 0);
     ok &= st2 == 0;
     sys_close(fd as u64);
-    hk_syscall::sys_unlink(path.as_ptr());
+    hk_syscall::sys_unlink(path);
     if ok {
         pass(b"POSIX_LOCK_CLONE_FILES");
     } else {
@@ -639,8 +639,8 @@ fn test_lock_clone_files() {
 fn test_lock_unshare() {
     use hk_syscall::{sys_close_range, sys_exit, sys_fork, sys_wait4};
     const CLOSE_RANGE_UNSHARE: u32 = 2;
-    let path = b"/tmp/posix_unshare\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let path = c"/tmp/posix_unshare";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     let child = |unlock: bool| {
         let pid = sys_fork();
         if pid == 0 {
@@ -675,7 +675,7 @@ fn test_lock_unshare() {
     let b = child(false);
     let after_exit = wrlock(fd);
     sys_close(fd as u64);
-    hk_syscall::sys_unlink(path.as_ptr());
+    hk_syscall::sys_unlink(path);
     if a == 0 && b == 0 && after_unlock == 0 && after_exit == 0 {
         pass(b"POSIX_LOCK_UNSHARE");
     } else {
@@ -703,9 +703,9 @@ fn test_ofd_locks() {
     const EINVAL: i64 = -22;
     const N: &[u8] = b"OFD_LOCKS";
 
-    let path = b"/tmp/ofd_lock_test\0";
-    let fd1 = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
-    let fd2 = sys_open(path.as_ptr(), O_RDWR, 0) as i32;
+    let path = c"/tmp/ofd_lock_test";
+    let fd1 = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let fd2 = sys_open(path, O_RDWR, 0) as i32;
     if fd1 < 0 || fd2 < 0 {
         return crate::harness::fail_why(N, b"open", fd1 as i64);
     }
@@ -722,7 +722,7 @@ fn test_ofd_locks() {
     if r != EINVAL {
         sys_close(fd1 as u64);
         sys_close(fd2 as u64);
-        sys_unlink(path.as_ptr());
+        sys_unlink(path);
         return crate::harness::fail_why(N, b"nonzero_pid", r);
     }
 
@@ -738,14 +738,14 @@ fn test_ofd_locks() {
     if r != 0 {
         sys_close(fd1 as u64);
         sys_close(fd2 as u64);
-        sys_unlink(path.as_ptr());
+        sys_unlink(path);
         return crate::harness::fail_why(N, b"setlk_fd1", r);
     }
     let r2 = sys_fcntl(fd2, F_OFD_SETLK, &mut lk as *mut Flock as u64);
     if r2 != EAGAIN {
         sys_close(fd1 as u64);
         sys_close(fd2 as u64);
-        sys_unlink(path.as_ptr());
+        sys_unlink(path);
         return crate::harness::fail_why(N, b"conflict_fd2", r2);
     }
 
@@ -755,7 +755,7 @@ fn test_ofd_locks() {
     if rg != 0 || probe.l_type != F_WRLCK || probe.l_pid != -1 {
         sys_close(fd1 as u64);
         sys_close(fd2 as u64);
-        sys_unlink(path.as_ptr());
+        sys_unlink(path);
         return crate::harness::fail_why(N, b"getlk_pid", probe.l_pid as i64);
     }
 
@@ -766,7 +766,7 @@ fn test_ofd_locks() {
     if r_still != EAGAIN {
         sys_close(fd1_dup as u64);
         sys_close(fd2 as u64);
-        sys_unlink(path.as_ptr());
+        sys_unlink(path);
         return crate::harness::fail_why(N, b"dup_kept", r_still);
     }
 
@@ -783,7 +783,7 @@ fn test_ofd_locks() {
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
     sys_close(fd2 as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     if st != 0 {
         return crate::harness::fail_why(N, b"setlkw_child", st as i64);
     }

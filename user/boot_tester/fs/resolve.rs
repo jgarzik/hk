@@ -29,6 +29,8 @@
 //! ```
 
 use crate::harness::{R, check, report_r};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, O_WRONLY, Stat, sys_close, sys_dup,
     sys_fstat, sys_getpid, sys_mkdir, sys_mount, sys_open, sys_openat, sys_openat2, sys_pipe2,
@@ -46,9 +48,9 @@ const BENEATH: u64 = 0x08;
 const IN_ROOT: u64 = 0x10;
 const CACHED: u64 = 0x20;
 
-const TOP: &[u8] = b"/tmp/rs\0";
-const ROOT: &[u8] = b"/tmp/rs/root\0";
-const MNT: &[u8] = b"/tmp/rs/root/mnt\0";
+const TOP: &CStr = c"/tmp/rs";
+const ROOT: &CStr = c"/tmp/rs/root";
+const MNT: &CStr = c"/tmp/rs/root/mnt";
 
 /// Where a case must end, or its errno
 #[derive(Clone, Copy)]
@@ -56,34 +58,34 @@ enum Want {
     /// The root (dirfd) itself
     Root,
     /// This path under the root
-    At(&'static [u8]),
+    At(&'static CStr),
     /// This absolute path
-    Abs(&'static [u8]),
+    Abs(&'static CStr),
     No(i64),
 }
 use Want::*;
 
 /// One resolve_test case: the dirfd (None: the root), the path, extra
 /// open flags, the resolve flags and the result
-type Case = (Option<&'static [u8]>, &'static [u8], u32, u64, Want);
+type Case = (Option<&'static CStr>, &'static CStr, u32, u64, Want);
 
 pub fn run_tests() {
-    sys_mkdir(TOP.as_ptr(), 0o755);
-    if sys_mount(b"none\0".as_ptr(), TOP.as_ptr(), b"ramfs\0".as_ptr(), 0, 0) != 0 {
+    sys_mkdir(TOP, 0o755);
+    if sys_mount(Some(c"none"), TOP, Some(c"ramfs"), 0, 0) != 0 {
         report_r(b"RESOLVE_SETUP", Err((b"mount", -1)));
         return;
     }
     let r = setup();
-    let rootfd = sys_open(ROOT.as_ptr(), O_PATH | O_DIRECTORY, 0) as i32;
+    let rootfd = sys_open(ROOT, O_PATH | O_DIRECTORY, 0) as i32;
     if r.is_err() || rootfd < 0 {
         report_r(b"RESOLVE_SETUP", r.and(Err((b"rootfd", i64::from(rootfd)))));
     } else {
         run(rootfd);
     }
     sys_close(rootfd as u64);
-    sys_umount2(MNT.as_ptr(), 0);
-    sys_umount2(TOP.as_ptr(), 0);
-    sys_rmdir(TOP.as_ptr());
+    sys_umount2(MNT, 0);
+    sys_umount2(TOP, 0);
+    sys_rmdir(TOP);
 }
 
 fn run(rootfd: i32) {
@@ -98,78 +100,67 @@ fn run(rootfd: i32) {
     report_r(b"RESOLVE_CACHED_KERNFS", cached_kernfs(rootfd));
 }
 
-/// "/tmp/rs/root/<p>\0" in `b`
-fn at<'a>(b: &'a mut [u8; 128], p: &[u8]) -> &'a [u8] {
-    let base = &ROOT[..ROOT.len() - 1];
-    b[..base.len()].copy_from_slice(base);
-    b[base.len()] = b'/';
-    let n = base.len() + 1;
-    b[n..n + p.len()].copy_from_slice(p);
-    b[n + p.len()] = 0;
-    &b[..=n + p.len()]
+/// /tmp/rs/root/<p>
+fn at(p: &[u8]) -> Path {
+    Path::new().add(ROOT).add(b"/").add(p)
 }
 
 fn setup() -> R {
-    let r = sys_mkdir(ROOT.as_ptr(), 0o755);
+    let r = sys_mkdir(ROOT, 0o755);
     check(b"mkdir root", r == 0, r)?;
-    let mut b = [0u8; 128];
     for d in [&b"root"[..], b"mnt", b"etc", b"cheeky"] {
-        let r = sys_mkdir(at(&mut b, d).as_ptr(), 0o755);
+        let r = sys_mkdir(&at(d), 0o755);
         check(b"mkdir", r == 0, r)?;
     }
-    let r = sys_mount(b"tmpfs\0".as_ptr(), MNT.as_ptr(), b"tmpfs\0".as_ptr(), 0, 0);
+    let r = sys_mount(Some(c"tmpfs"), MNT, Some(c"tmpfs"), 0, 0);
     check(b"mount tmpfs", r == 0, r)?;
-    let fd = sys_open(
-        at(&mut b, b"etc/passwd").as_ptr(),
-        O_CREAT | O_WRONLY,
-        0o644,
-    );
+    let fd = sys_open(&at(b"etc/passwd"), O_CREAT | O_WRONLY, 0o644);
     check(b"passwd", fd >= 0, fd)?;
     sys_close(fd as u64);
-    let links: [(&[u8], &[u8]); 17] = [
-        (b"/proc/self/exe\0", b"procexe"),
-        (b"/proc/self/root\0", b"procroot"),
-        (b"../mnt/\0", b"mnt/self"),
-        (b"/mnt/\0", b"mnt/absself"),
-        (b"/newfile3\0", b"creatlink"),
-        (b"etc/\0", b"reletc"),
-        (b"etc/passwd\0", b"relsym"),
-        (b"/etc/\0", b"absetc"),
-        (b"/etc/passwd\0", b"abssym"),
-        (b"/cheeky\0", b"abscheeky"),
-        (b"/\0", b"cheeky/absself"),
-        (b"../../root/\0", b"cheeky/self"),
-        (b"/../../root/\0", b"cheeky/garbageself"),
-        (b"../cheeky/../etc/../etc/passwd\0", b"cheeky/passwd"),
-        (b"/../cheeky/../etc/../etc/passwd\0", b"cheeky/abspasswd"),
+    let links: [(&CStr, &[u8]); 17] = [
+        (c"/proc/self/exe", b"procexe"),
+        (c"/proc/self/root", b"procroot"),
+        (c"../mnt/", b"mnt/self"),
+        (c"/mnt/", b"mnt/absself"),
+        (c"/newfile3", b"creatlink"),
+        (c"etc/", b"reletc"),
+        (c"etc/passwd", b"relsym"),
+        (c"/etc/", b"absetc"),
+        (c"/etc/passwd", b"abssym"),
+        (c"/cheeky", b"abscheeky"),
+        (c"/", b"cheeky/absself"),
+        (c"../../root/", b"cheeky/self"),
+        (c"/../../root/", b"cheeky/garbageself"),
+        (c"../cheeky/../etc/../etc/passwd", b"cheeky/passwd"),
+        (c"/../cheeky/../etc/../etc/passwd", b"cheeky/abspasswd"),
         (
-            b"../../../../../../../../../../../../../../etc/passwd\0",
+            c"../../../../../../../../../../../../../../etc/passwd",
             b"cheeky/dotdotlink",
         ),
         (
-            b"/../../../../../../../../../../../../../../etc/passwd\0",
+            c"/../../../../../../../../../../../../../../etc/passwd",
             b"cheeky/garbagelink",
         ),
     ];
     for (target, name) in links {
-        let r = sys_symlink(target.as_ptr(), at(&mut b, name).as_ptr());
+        let r = sys_symlink(target, &at(name));
         check(b"symlink", r == 0, r)?;
     }
     Ok(())
 }
 
 /// openat2 from `dfd` with `flags`, `mode` and `resolve`
-fn open2(dfd: i32, p: &[u8], flags: u64, mode: u64, resolve: u64) -> i64 {
+fn open2(dfd: i32, p: &CStr, flags: u64, mode: u64, resolve: u64) -> i64 {
     let mut b = [0u8; 24];
     b[..8].copy_from_slice(&flags.to_ne_bytes());
     b[8..16].copy_from_slice(&mode.to_ne_bytes());
     b[16..].copy_from_slice(&resolve.to_ne_bytes());
-    sys_openat2(dfd, p.as_ptr(), b.as_ptr(), 24)
+    sys_openat2(dfd, p, b.as_ptr(), 24)
 }
 
 /// open2 with RESOLVE_CACHED for O_PATH: the errno, or a descriptor
 /// (closed)
-fn cached_err(dfd: i32, p: &[u8]) -> i64 {
+fn cached_err(dfd: i32, p: &CStr) -> i64 {
     let r = open2(dfd, p, u64::from(O_PATH), 0, CACHED);
     if r >= 0 {
         sys_close(r as u64);
@@ -189,8 +180,8 @@ fn id(fd: i64) -> (u64, u64) {
 fn want_id(rootfd: i32, w: Want) -> (u64, u64) {
     let fd = match w {
         Root => sys_dup(rootfd),
-        At(p) => sys_openat(rootfd, p.as_ptr(), O_PATH | O_NOFOLLOW, 0),
-        Abs(p) => sys_open(p.as_ptr(), O_PATH, 0),
+        At(p) => sys_openat(rootfd, p, O_PATH | O_NOFOLLOW, 0),
+        Abs(p) => sys_open(p, O_PATH, 0),
         No(_) => return (0, 0),
     };
     if fd < 0 { (0, fd as u64) } else { id(fd) }
@@ -201,7 +192,7 @@ fn want_id(rootfd: i32, w: Want) -> (u64, u64) {
 fn one(rootfd: i32, c: &Case) -> Result<(), i64> {
     let (dir, path, extra, resolve, want) = *c;
     let dfd = match dir {
-        Some(d) => sys_openat(rootfd, d.as_ptr(), O_PATH | O_DIRECTORY, 0) as i32,
+        Some(d) => sys_openat(rootfd, d, O_PATH | O_DIRECTORY, 0) as i32,
         None => sys_dup(rootfd) as i32,
     };
     if dfd < 0 {
@@ -244,130 +235,106 @@ fn cases(rootfd: i32, list: &[Case]) -> R {
 }
 
 const BENEATH_CASES: [Case; 24] = [
-    (None, b"/\0", 0, BENEATH, No(EXDEV)),
-    (None, b"cheeky/absself\0", 0, BENEATH, No(EXDEV)),
-    (None, b"abscheeky/absself\0", 0, BENEATH, No(EXDEV)),
-    (None, b"..\0", 0, BENEATH, No(EXDEV)),
-    (None, b"../root/\0", 0, BENEATH, No(EXDEV)),
-    (None, b"cheeky/self\0", 0, BENEATH, No(EXDEV)),
-    (None, b"abscheeky/self\0", 0, BENEATH, No(EXDEV)),
-    (None, b"cheeky/garbageself\0", 0, BENEATH, No(EXDEV)),
-    (None, b"abscheeky/garbageself\0", 0, BENEATH, No(EXDEV)),
-    (None, b"root\0", 0, BENEATH, At(b"root\0")),
-    (None, b"etc\0", 0, BENEATH, At(b"etc\0")),
-    (None, b"etc/passwd\0", 0, BENEATH, At(b"etc/passwd\0")),
-    (None, b"relsym\0", 0, BENEATH, At(b"etc/passwd\0")),
-    (None, b"cheeky/passwd\0", 0, BENEATH, At(b"etc/passwd\0")),
-    (None, b"abscheeky/passwd\0", 0, BENEATH, No(EXDEV)),
-    (None, b"abssym\0", 0, BENEATH, No(EXDEV)),
-    (None, b"/etc/passwd\0", 0, BENEATH, No(EXDEV)),
-    (None, b"cheeky/abspasswd\0", 0, BENEATH, No(EXDEV)),
-    (None, b"abscheeky/abspasswd\0", 0, BENEATH, No(EXDEV)),
-    (None, b"cheeky/dotdotlink\0", 0, BENEATH, No(EXDEV)),
-    (None, b"abscheeky/dotdotlink\0", 0, BENEATH, No(EXDEV)),
-    (None, b"cheeky/garbagelink\0", 0, BENEATH, No(EXDEV)),
-    (None, b"abscheeky/garbagelink\0", 0, BENEATH, No(EXDEV)),
-    (Some(b"/proc\0"), b"self/cwd\0", 0, BENEATH, No(EXDEV)),
+    (None, c"/", 0, BENEATH, No(EXDEV)),
+    (None, c"cheeky/absself", 0, BENEATH, No(EXDEV)),
+    (None, c"abscheeky/absself", 0, BENEATH, No(EXDEV)),
+    (None, c"..", 0, BENEATH, No(EXDEV)),
+    (None, c"../root/", 0, BENEATH, No(EXDEV)),
+    (None, c"cheeky/self", 0, BENEATH, No(EXDEV)),
+    (None, c"abscheeky/self", 0, BENEATH, No(EXDEV)),
+    (None, c"cheeky/garbageself", 0, BENEATH, No(EXDEV)),
+    (None, c"abscheeky/garbageself", 0, BENEATH, No(EXDEV)),
+    (None, c"root", 0, BENEATH, At(c"root")),
+    (None, c"etc", 0, BENEATH, At(c"etc")),
+    (None, c"etc/passwd", 0, BENEATH, At(c"etc/passwd")),
+    (None, c"relsym", 0, BENEATH, At(c"etc/passwd")),
+    (None, c"cheeky/passwd", 0, BENEATH, At(c"etc/passwd")),
+    (None, c"abscheeky/passwd", 0, BENEATH, No(EXDEV)),
+    (None, c"abssym", 0, BENEATH, No(EXDEV)),
+    (None, c"/etc/passwd", 0, BENEATH, No(EXDEV)),
+    (None, c"cheeky/abspasswd", 0, BENEATH, No(EXDEV)),
+    (None, c"abscheeky/abspasswd", 0, BENEATH, No(EXDEV)),
+    (None, c"cheeky/dotdotlink", 0, BENEATH, No(EXDEV)),
+    (None, c"abscheeky/dotdotlink", 0, BENEATH, No(EXDEV)),
+    (None, c"cheeky/garbagelink", 0, BENEATH, No(EXDEV)),
+    (None, c"abscheeky/garbagelink", 0, BENEATH, No(EXDEV)),
+    (Some(c"/proc"), c"self/cwd", 0, BENEATH, No(EXDEV)),
 ];
 
 const IN_ROOT_CASES: [Case; 25] = [
-    (None, b"/\0", 0, IN_ROOT, Root),
-    (None, b"cheeky/absself\0", 0, IN_ROOT, Root),
-    (None, b"abscheeky/absself\0", 0, IN_ROOT, Root),
-    (None, b"..\0", 0, IN_ROOT, Root),
-    (None, b"../root/\0", 0, IN_ROOT, At(b"root\0")),
-    (None, b"cheeky/self\0", 0, IN_ROOT, At(b"root\0")),
-    (None, b"cheeky/garbageself\0", 0, IN_ROOT, At(b"root\0")),
-    (None, b"abscheeky/garbageself\0", 0, IN_ROOT, At(b"root\0")),
-    (None, b"root\0", 0, IN_ROOT, At(b"root\0")),
-    (None, b"etc\0", 0, IN_ROOT, At(b"etc\0")),
-    (None, b"etc/passwd\0", 0, IN_ROOT, At(b"etc/passwd\0")),
-    (None, b"relsym\0", 0, IN_ROOT, At(b"etc/passwd\0")),
-    (None, b"cheeky/passwd\0", 0, IN_ROOT, At(b"etc/passwd\0")),
-    (None, b"abscheeky/passwd\0", 0, IN_ROOT, At(b"etc/passwd\0")),
-    (None, b"abssym\0", 0, IN_ROOT, At(b"etc/passwd\0")),
-    (None, b"/etc/passwd\0", 0, IN_ROOT, At(b"etc/passwd\0")),
-    (None, b"cheeky/abspasswd\0", 0, IN_ROOT, At(b"etc/passwd\0")),
+    (None, c"/", 0, IN_ROOT, Root),
+    (None, c"cheeky/absself", 0, IN_ROOT, Root),
+    (None, c"abscheeky/absself", 0, IN_ROOT, Root),
+    (None, c"..", 0, IN_ROOT, Root),
+    (None, c"../root/", 0, IN_ROOT, At(c"root")),
+    (None, c"cheeky/self", 0, IN_ROOT, At(c"root")),
+    (None, c"cheeky/garbageself", 0, IN_ROOT, At(c"root")),
+    (None, c"abscheeky/garbageself", 0, IN_ROOT, At(c"root")),
+    (None, c"root", 0, IN_ROOT, At(c"root")),
+    (None, c"etc", 0, IN_ROOT, At(c"etc")),
+    (None, c"etc/passwd", 0, IN_ROOT, At(c"etc/passwd")),
+    (None, c"relsym", 0, IN_ROOT, At(c"etc/passwd")),
+    (None, c"cheeky/passwd", 0, IN_ROOT, At(c"etc/passwd")),
+    (None, c"abscheeky/passwd", 0, IN_ROOT, At(c"etc/passwd")),
+    (None, c"abssym", 0, IN_ROOT, At(c"etc/passwd")),
+    (None, c"/etc/passwd", 0, IN_ROOT, At(c"etc/passwd")),
+    (None, c"cheeky/abspasswd", 0, IN_ROOT, At(c"etc/passwd")),
+    (None, c"abscheeky/abspasswd", 0, IN_ROOT, At(c"etc/passwd")),
+    (None, c"cheeky/dotdotlink", 0, IN_ROOT, At(c"etc/passwd")),
+    (None, c"abscheeky/dotdotlink", 0, IN_ROOT, At(c"etc/passwd")),
     (
         None,
-        b"abscheeky/abspasswd\0",
+        c"/../../../../abscheeky/dotdotlink",
         0,
         IN_ROOT,
-        At(b"etc/passwd\0"),
+        At(c"etc/passwd"),
+    ),
+    (None, c"cheeky/garbagelink", 0, IN_ROOT, At(c"etc/passwd")),
+    (
+        None,
+        c"abscheeky/garbagelink",
+        0,
+        IN_ROOT,
+        At(c"etc/passwd"),
     ),
     (
         None,
-        b"cheeky/dotdotlink\0",
+        c"/../../../../abscheeky/garbagelink",
         0,
         IN_ROOT,
-        At(b"etc/passwd\0"),
-    ),
-    (
-        None,
-        b"abscheeky/dotdotlink\0",
-        0,
-        IN_ROOT,
-        At(b"etc/passwd\0"),
-    ),
-    (
-        None,
-        b"/../../../../abscheeky/dotdotlink\0",
-        0,
-        IN_ROOT,
-        At(b"etc/passwd\0"),
-    ),
-    (
-        None,
-        b"cheeky/garbagelink\0",
-        0,
-        IN_ROOT,
-        At(b"etc/passwd\0"),
-    ),
-    (
-        None,
-        b"abscheeky/garbagelink\0",
-        0,
-        IN_ROOT,
-        At(b"etc/passwd\0"),
-    ),
-    (
-        None,
-        b"/../../../../abscheeky/garbagelink\0",
-        0,
-        IN_ROOT,
-        At(b"etc/passwd\0"),
+        At(c"etc/passwd"),
     ),
     // A magic link is no way out either
-    (Some(b"/proc\0"), b"self/root\0", 0, IN_ROOT, No(EXDEV)),
+    (Some(c"/proc"), c"self/root", 0, IN_ROOT, No(EXDEV)),
 ];
 
 /// O_CREAT follows a trailing symlink inside the root
 const CREAT_CASES: [Case; 3] = [
-    (None, b"newfile1\0", O_CREAT, IN_ROOT, At(b"newfile1\0")),
-    (None, b"/newfile2\0", O_CREAT, IN_ROOT, At(b"newfile2\0")),
-    (None, b"/creatlink\0", O_CREAT, IN_ROOT, At(b"newfile3\0")),
+    (None, c"newfile1", O_CREAT, IN_ROOT, At(c"newfile1")),
+    (None, c"/newfile2", O_CREAT, IN_ROOT, At(c"newfile2")),
+    (None, c"/creatlink", O_CREAT, IN_ROOT, At(c"newfile3")),
 ];
 
 const NO_XDEV_CASES: [Case; 12] = [
-    (None, b"mnt\0", 0, NO_XDEV, No(EXDEV)),
-    (None, b"mnt/\0", 0, NO_XDEV, No(EXDEV)),
-    (None, b"mnt/.\0", 0, NO_XDEV, No(EXDEV)),
-    (Some(b"mnt\0"), b".\0", 0, NO_XDEV, At(b"mnt\0")),
-    (Some(b"mnt\0"), b"..\0", 0, NO_XDEV, No(EXDEV)),
-    (Some(b"mnt\0"), b"../mnt\0", 0, NO_XDEV, No(EXDEV)),
-    (Some(b"mnt\0"), b"self\0", 0, NO_XDEV, No(EXDEV)),
-    (Some(b"mnt\0"), b"absself\0", 0, NO_XDEV, No(EXDEV)),
-    (Some(b"mnt\0"), b"/\0", 0, NO_XDEV, Abs(b"/\0")),
-    (Some(b"/\0"), b"/\0", 0, NO_XDEV, Abs(b"/\0")),
-    (None, b"/proc/1\0", 0, NO_XDEV, No(EXDEV)),
-    (None, b"/tmp/rs\0", 0, NO_XDEV, No(EXDEV)),
+    (None, c"mnt", 0, NO_XDEV, No(EXDEV)),
+    (None, c"mnt/", 0, NO_XDEV, No(EXDEV)),
+    (None, c"mnt/.", 0, NO_XDEV, No(EXDEV)),
+    (Some(c"mnt"), c".", 0, NO_XDEV, At(c"mnt")),
+    (Some(c"mnt"), c"..", 0, NO_XDEV, No(EXDEV)),
+    (Some(c"mnt"), c"../mnt", 0, NO_XDEV, No(EXDEV)),
+    (Some(c"mnt"), c"self", 0, NO_XDEV, No(EXDEV)),
+    (Some(c"mnt"), c"absself", 0, NO_XDEV, No(EXDEV)),
+    (Some(c"mnt"), c"/", 0, NO_XDEV, Abs(c"/")),
+    (Some(c"/"), c"/", 0, NO_XDEV, Abs(c"/")),
+    (None, c"/proc/1", 0, NO_XDEV, No(EXDEV)),
+    (None, c"/tmp/rs", 0, NO_XDEV, No(EXDEV)),
 ];
 
 /// The table, then magic links: to another mount EXDEV, within /proc
 /// fine (an fd of /proc itself)
 fn no_xdev(rootfd: i32) -> R {
     cases(rootfd, &NO_XDEV_CASES)?;
-    let proc = sys_open(b"/proc\0".as_ptr(), O_PATH | O_DIRECTORY, 0) as i32;
+    let proc = sys_open(c"/proc", O_PATH | O_DIRECTORY, 0) as i32;
     check(b"/proc", proc >= 0, i64::from(proc))?;
     let r = magic_xdev(rootfd, proc);
     sys_close(proc as u64);
@@ -375,7 +342,7 @@ fn no_xdev(rootfd: i32) -> R {
 }
 
 fn magic_xdev(rootfd: i32, proc: i32) -> R {
-    for p in [&b"self/root\0"[..], b"self/cwd\0"] {
+    for p in [c"self/root", c"self/cwd"] {
         let r = open2(proc, p, u64::from(O_PATH), 0, NO_XDEV);
         if r >= 0 {
             sys_close(r as u64);
@@ -383,13 +350,11 @@ fn magic_xdev(rootfd: i32, proc: i32) -> R {
         check(b"magic to /", r == EXDEV, r)?;
     }
     let hard = sys_dup(proc);
-    let mut name = *b"self/fd/\0\0\0\0\0\0";
-    let k = decimal(&mut name[8..], hard);
-    name[8 + k] = 0;
+    let name: Path = Path::new().add(b"self/fd/").add(hard);
     let fd = open2(proc, &name, u64::from(O_PATH), 0, NO_XDEV);
     sys_close(hard as u64);
     check(b"magic in /proc", fd >= 0, fd)?;
-    let same = id(fd) == want_id(rootfd, Abs(b"/proc\0"));
+    let same = id(fd) == want_id(rootfd, Abs(c"/proc"));
     check(b"magic in /proc: /proc", same, 0)?;
     magic_pseudo(proc)
 }
@@ -400,11 +365,9 @@ fn magic_pseudo(proc: i32) -> R {
     let mut p = [0i32; 2];
     let r = sys_pipe2(p.as_mut_ptr(), 0);
     check(b"pipe", r == 0, r)?;
-    let mut name = *b"self/fd/\0\0\0\0\0\0";
-    let k = decimal(&mut name[8..], i64::from(p[0]));
-    name[8 + k] = 0;
+    let name: Path = Path::new().add(b"self/fd/").add(i64::from(p[0]));
     let rp = open2(proc, &name, u64::from(O_PATH), 0, NO_XDEV);
-    let rn = open2(proc, b"self/ns/net\0", u64::from(O_PATH), 0, NO_XDEV);
+    let rn = open2(proc, c"self/ns/net", u64::from(O_PATH), 0, NO_XDEV);
     for fd in [rp, rn, i64::from(p[0]), i64::from(p[1])] {
         if fd >= 0 {
             sys_close(fd as u64);
@@ -414,33 +377,15 @@ fn magic_pseudo(proc: i32) -> R {
     check(b"magic to nsfs", rn == EXDEV, rn)
 }
 
-/// Decimal `v` into `b`: its length
-fn decimal(b: &mut [u8], v: i64) -> usize {
-    let mut d = [0u8; 12];
-    let (mut v, mut k) = (v as u64, 0);
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in 0..k {
-        b[i] = d[k - 1 - i];
-    }
-    k
-}
-
 const NO_MAGICLINKS_CASES: [Case; 6] = [
-    (None, b"relsym\0", 0, NO_MAGICLINKS, At(b"etc/passwd\0")),
-    (None, b"procexe\0", 0, NO_MAGICLINKS, No(ELOOP)),
-    (None, b"/proc/self/exe\0", 0, NO_MAGICLINKS, No(ELOOP)),
-    (None, b"procroot/etc\0", 0, NO_MAGICLINKS, No(ELOOP)),
-    (None, b"/proc/self/root/etc\0", 0, NO_MAGICLINKS, No(ELOOP)),
+    (None, c"relsym", 0, NO_MAGICLINKS, At(c"etc/passwd")),
+    (None, c"procexe", 0, NO_MAGICLINKS, No(ELOOP)),
+    (None, c"/proc/self/exe", 0, NO_MAGICLINKS, No(ELOOP)),
+    (None, c"procroot/etc", 0, NO_MAGICLINKS, No(ELOOP)),
+    (None, c"/proc/self/root/etc", 0, NO_MAGICLINKS, No(ELOOP)),
     (
         None,
-        b"/proc/self/root/etc\0",
+        c"/proc/self/root/etc",
         O_NOFOLLOW,
         NO_MAGICLINKS,
         No(ELOOP),
@@ -452,17 +397,15 @@ fn no_magiclinks(rootfd: i32) -> R {
     cases(rootfd, &NO_MAGICLINKS_CASES)?;
     let fd = open2(
         rootfd,
-        b"/proc/self/exe\0",
+        c"/proc/self/exe",
         u64::from(O_PATH | O_NOFOLLOW),
         0,
         NO_MAGICLINKS,
     );
     check(b"O_NOFOLLOW", fd >= 0, fd)?;
-    let mut p = *b"/proc/\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
-    let k = decimal(&mut p[6..], sys_getpid());
-    p[6 + k..6 + k + 5].copy_from_slice(b"/exe\0");
+    let p: Path = Path::new().add(b"/proc/").add(sys_getpid()).add(b"/exe");
     let mut st = Stat::default();
-    let link = sys_open(p.as_ptr(), O_PATH | O_NOFOLLOW, 0);
+    let link = sys_open(&p, O_PATH | O_NOFOLLOW, 0);
     sys_fstat(link as i32, &mut st);
     sys_close(link as u64);
     let same = id(fd) == (st.st_dev, st.st_ino);
@@ -470,36 +413,36 @@ fn no_magiclinks(rootfd: i32) -> R {
 }
 
 const NO_SYMLINKS_CASES: [Case; 16] = [
-    (None, b".\0", 0, NO_SYMLINKS, Root),
-    (None, b"root\0", 0, NO_SYMLINKS, At(b"root\0")),
-    (None, b"etc\0", 0, NO_SYMLINKS, At(b"etc\0")),
-    (None, b"etc/passwd\0", 0, NO_SYMLINKS, At(b"etc/passwd\0")),
-    (None, b"relsym\0", 0, NO_SYMLINKS, No(ELOOP)),
-    (None, b"reletc/passwd\0", 0, NO_SYMLINKS, No(ELOOP)),
-    (None, b"abssym\0", 0, NO_SYMLINKS, No(ELOOP)),
-    (None, b"absetc/passwd\0", 0, NO_SYMLINKS, No(ELOOP)),
-    (None, b"cheeky/garbagelink\0", 0, NO_SYMLINKS, No(ELOOP)),
-    (None, b"abscheeky/garbagelink\0", 0, NO_SYMLINKS, No(ELOOP)),
-    (None, b"abscheeky/absself\0", 0, NO_SYMLINKS, No(ELOOP)),
-    (None, b"relsym\0", O_NOFOLLOW, NO_SYMLINKS, At(b"relsym\0")),
-    (None, b"abssym\0", O_NOFOLLOW, NO_SYMLINKS, At(b"abssym\0")),
+    (None, c".", 0, NO_SYMLINKS, Root),
+    (None, c"root", 0, NO_SYMLINKS, At(c"root")),
+    (None, c"etc", 0, NO_SYMLINKS, At(c"etc")),
+    (None, c"etc/passwd", 0, NO_SYMLINKS, At(c"etc/passwd")),
+    (None, c"relsym", 0, NO_SYMLINKS, No(ELOOP)),
+    (None, c"reletc/passwd", 0, NO_SYMLINKS, No(ELOOP)),
+    (None, c"abssym", 0, NO_SYMLINKS, No(ELOOP)),
+    (None, c"absetc/passwd", 0, NO_SYMLINKS, No(ELOOP)),
+    (None, c"cheeky/garbagelink", 0, NO_SYMLINKS, No(ELOOP)),
+    (None, c"abscheeky/garbagelink", 0, NO_SYMLINKS, No(ELOOP)),
+    (None, c"abscheeky/absself", 0, NO_SYMLINKS, No(ELOOP)),
+    (None, c"relsym", O_NOFOLLOW, NO_SYMLINKS, At(c"relsym")),
+    (None, c"abssym", O_NOFOLLOW, NO_SYMLINKS, At(c"abssym")),
     (
         None,
-        b"cheeky/garbagelink\0",
+        c"cheeky/garbagelink",
         O_NOFOLLOW,
         NO_SYMLINKS,
-        At(b"cheeky/garbagelink\0"),
+        At(c"cheeky/garbagelink"),
     ),
     (
         None,
-        b"abscheeky/absself\0",
+        c"abscheeky/absself",
         O_NOFOLLOW,
         NO_SYMLINKS,
         No(ELOOP),
     ),
     (
         None,
-        b"abscheeky/garbagelink\0",
+        c"abscheeky/garbagelink",
         O_NOFOLLOW,
         NO_SYMLINKS,
         No(ELOOP),
@@ -512,19 +455,18 @@ const NO_SYMLINKS_CASES: [Case; 16] = [
 /// to update leaves RCU mode, EAGAIN) a link resolves from the dcache
 /// alone, on ramfs and on tmpfs, a body ending in a slash included
 fn cached_symlink(rootfd: i32) -> R {
-    let mut b = [0u8; 128];
-    let r = sys_symlink(b"etc/passwd\0".as_ptr(), at(&mut b, b"freshlink").as_ptr());
+    let r = sys_symlink(c"etc/passwd", &at(b"freshlink"));
     check(b"symlink", r == 0, r)?;
     // A later clock tick than the links' creation, then each followed
     crate::helpers::msleep(30);
-    let cases: [(&[u8], u32, Want); 4] = [
-        (b"freshlink\0", 0, At(b"etc/passwd\0")),
-        (b"relsym\0", 0, At(b"etc/passwd\0")),
-        (b"reletc/passwd\0", 0, At(b"etc/passwd\0")),
-        (b"mnt/self\0", O_DIRECTORY, At(b"mnt\0")),
+    let cases: [(&CStr, u32, Want); 4] = [
+        (c"freshlink", 0, At(c"etc/passwd")),
+        (c"relsym", 0, At(c"etc/passwd")),
+        (c"reletc/passwd", 0, At(c"etc/passwd")),
+        (c"mnt/self", O_DIRECTORY, At(c"mnt")),
     ];
     for (p, fl, _) in cases {
-        let fd = sys_openat(rootfd, p.as_ptr(), O_PATH | fl, 0);
+        let fd = sys_openat(rootfd, p, O_PATH | fl, 0);
         check(b"warm", fd >= 0, fd)?;
         sys_close(fd as u64);
     }
@@ -544,36 +486,34 @@ fn cached_symlink(rootfd: i32) -> R {
 /// under LOOKUP_RCU): a cached file, or a name that failed, is EAGAIN;
 /// sysfs's too
 fn cached_kernfs(rootfd: i32) -> R {
-    let mut b = [0u8; 128];
-    let mp = at(&mut b, b"cg");
-    let r = sys_mkdir(mp.as_ptr(), 0o755);
+    let mp = at(b"cg");
+    let r = sys_mkdir(&mp, 0o755);
     check(b"mkdir", r == 0, r)?;
-    let r = sys_mount(b"none\0".as_ptr(), mp.as_ptr(), b"cgroup2\0".as_ptr(), 0, 0);
+    let r = sys_mount(Some(c"none"), &mp, Some(c"cgroup2"), 0, 0);
     if r != 0 {
-        sys_rmdir(at(&mut b, b"cg").as_ptr());
+        sys_rmdir(&at(b"cg"));
         return check(b"mount cgroup2", false, r);
     }
     let r = cached_kernfs_cases(rootfd);
-    sys_umount2(at(&mut b, b"cg").as_ptr(), 0);
-    sys_rmdir(at(&mut b, b"cg").as_ptr());
+    sys_umount2(&at(b"cg"), 0);
+    sys_rmdir(&at(b"cg"));
     r
 }
 
 fn cached_kernfs_cases(rootfd: i32) -> R {
-    let mut b = [0u8; 128];
-    let fd = sys_open(at(&mut b, b"cg/cgroup.procs").as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&at(b"cg/cgroup.procs"), O_RDONLY, 0);
     check(b"warm", fd >= 0, fd)?;
     sys_close(fd as u64);
-    let r = cached_err(rootfd, b"cg/cgroup.procs\0");
+    let r = cached_err(rootfd, c"cg/cgroup.procs");
     check(b"cgroup file", r == EAGAIN, r)?;
-    let r = sys_open(at(&mut b, b"cg/nosuch").as_ptr(), O_RDONLY, 0);
+    let r = sys_open(&at(b"cg/nosuch"), O_RDONLY, 0);
     check(b"lookup", r == ENOENT, r)?;
-    let r = cached_err(rootfd, b"cg/nosuch\0");
+    let r = cached_err(rootfd, c"cg/nosuch");
     check(b"cgroup negative", r == EAGAIN, r)?;
-    let fd = sys_open(b"/sys/kernel\0".as_ptr(), O_PATH, 0);
+    let fd = sys_open(c"/sys/kernel", O_PATH, 0);
     check(b"warm sysfs", fd >= 0, fd)?;
     sys_close(fd as u64);
-    let r = cached_err(rootfd, b"/sys/kernel\0");
+    let r = cached_err(rootfd, c"/sys/kernel");
     check(b"sysfs dir", r == EAGAIN, r)
 }
 
@@ -582,30 +522,29 @@ fn cached_kernfs_cases(rootfd: i32) -> R {
 /// keeps no negative entry: always_delete_dentry); a /proc fd link
 /// (revalidated, and magic) is EAGAIN
 fn cached(rootfd: i32) -> R {
-    let mut b = [0u8; 128];
-    let fd = sys_open(at(&mut b, b"etc/passwd").as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&at(b"etc/passwd"), O_RDONLY, 0);
     check(b"warm", fd >= 0, fd)?;
     sys_close(fd as u64);
-    let fd = open2(rootfd, b"etc/passwd\0", u64::from(O_PATH), 0, CACHED);
+    let fd = open2(rootfd, c"etc/passwd", u64::from(O_PATH), 0, CACHED);
     check(b"cached path", fd >= 0, fd)?;
-    let same = id(fd) == want_id(rootfd, At(b"etc/passwd\0"));
+    let same = id(fd) == want_id(rootfd, At(c"etc/passwd"));
     check(b"cached path: same file", same, 0)?;
-    let r = open2(rootfd, b"etc/nosuch\0", u64::from(O_PATH), 0, CACHED);
+    let r = open2(rootfd, c"etc/nosuch", u64::from(O_PATH), 0, CACHED);
     check(b"never looked up", r == EAGAIN, r)?;
-    let r = sys_open(at(&mut b, b"etc/nosuch").as_ptr(), O_RDONLY, 0);
+    let r = sys_open(&at(b"etc/nosuch"), O_RDONLY, 0);
     check(b"lookup", r == ENOENT, r)?;
-    let r = open2(rootfd, b"etc/nosuch\0", u64::from(O_PATH), 0, CACHED);
+    let r = open2(rootfd, c"etc/nosuch", u64::from(O_PATH), 0, CACHED);
     check(b"no negative entry", r == EAGAIN, r)?;
     // An unlinked name leaves no negative entry either (Linux d_delete
     // then the last dput: always_delete_dentry)
-    let fd = sys_open(at(&mut b, b"etc/gone").as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(&at(b"etc/gone"), O_CREAT | O_WRONLY, 0o644);
     check(b"create", fd >= 0, fd)?;
     sys_close(fd as u64);
-    let r = sys_unlink(at(&mut b, b"etc/gone").as_ptr());
+    let r = sys_unlink(&at(b"etc/gone"));
     check(b"unlink", r == 0, r)?;
-    let r = open2(rootfd, b"etc/gone\0", u64::from(O_PATH), 0, CACHED);
+    let r = open2(rootfd, c"etc/gone", u64::from(O_PATH), 0, CACHED);
     check(b"unlinked: no negative entry", r == EAGAIN, r)?;
-    let r = open2(rootfd, b"/proc/self/fd/0\0", u64::from(O_PATH), 0, CACHED);
+    let r = open2(rootfd, c"/proc/self/fd/0", u64::from(O_PATH), 0, CACHED);
     if r >= 0 {
         sys_close(r as u64);
     }

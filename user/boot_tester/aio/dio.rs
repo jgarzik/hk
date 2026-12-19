@@ -29,6 +29,7 @@ use super::*;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
 use crate::uring::dio::{Buf, is_pat, open, pat};
+use core::ffi::CStr;
 use hk_syscall::{
     IoVec, O_CREAT, O_RDONLY, O_TRUNC, sys_eventfd2, sys_mkdir, sys_mount, sys_pread64, sys_read,
     sys_rmdir, sys_umount2, sys_unlink,
@@ -302,37 +303,36 @@ fn redirty(d: &BlkDev) -> R {
     check(b"restore", w == PAGE as i64, w)
 }
 
-const MNT: &[u8] = b"/tmp/aio_vfat\0";
-const FILE: &[u8] = b"/tmp/aio_vfat/aio.dat\0";
+const MNT: &CStr = c"/tmp/aio_vfat";
+const FILE: &CStr = c"/tmp/aio_vfat/aio.dat";
 
 fn vfat(p1: &BlkDev) -> R {
-    let mut p = [0u8; 48];
-    sys_mkdir(MNT.as_ptr(), 0o755);
+    sys_mkdir(MNT, 0o755);
     let m = sys_mount(
-        p1.path(&mut p).as_ptr(),
-        MNT.as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&p1.path()),
+        MNT,
+        Some(c"vfat"),
         0,
         b"iocharset=cp437\0".as_ptr() as u64,
     );
     check(b"mount", m == 0, m)?;
     let r = vfat_io();
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
     report_r(b"AIO_VFAT_APPEND", append(false));
     report_r(b"IO_URING_VFAT_APPEND", append(true));
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
     report_r(b"AIO_VFAT_DIO_CACHE", dio_cache());
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
 
-    sys_umount2(MNT.as_ptr(), 0);
-    sys_rmdir(MNT.as_ptr());
+    sys_umount2(MNT, 0);
+    sys_rmdir(MNT);
     r
 }
 
 fn vfat_io() -> R {
     const LEN: usize = 16 * PAGE;
     let fd = sys_open(
-        FILE.as_ptr(),
+        FILE,
         hk_syscall::O_RDWR | O_CREAT | O_TRUNC | O_DIRECT,
         0o644,
     );
@@ -386,7 +386,7 @@ fn vfat_io() -> R {
             check(b"read data", ok, i as i64)?;
         }
         // A buffered reader sees the same
-        let bfd = sys_open(FILE.as_ptr(), O_RDONLY, 0);
+        let bfd = sys_open(FILE, O_RDONLY, 0);
         check(b"open buffered", bfd >= 0, bfd)?;
         back.bytes(0, LEN).fill(0);
         let n = sys_pread64(bfd as i32, back.p, LEN as u64, 0);
@@ -466,7 +466,7 @@ fn size_of(fd: i32) -> i64 {
 /// Page `i` of FILE holds `v` (a buffered read)
 fn page_is(i: usize, v: u8) -> Result<bool, (&'static [u8], i64)> {
     let b = Buf::new(PAGE)?;
-    let fd = sys_open(FILE.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(FILE, O_RDONLY, 0);
     check(b"open buffered", fd >= 0, fd)?;
     let n = sys_pread64(fd as i32, b.p, PAGE as u64, (i * PAGE) as i64);
     sys_close(fd as u64);
@@ -476,7 +476,7 @@ fn page_is(i: usize, v: u8) -> Result<bool, (&'static [u8], i64)> {
 
 fn append(uring: bool) -> R {
     let fl = hk_syscall::O_RDWR | O_CREAT | O_TRUNC | O_DIRECT;
-    let fd = sys_open(FILE.as_ptr(), fl, 0o644);
+    let fd = sys_open(FILE, fl, 0o644);
     check(b"open", fd >= 0, fd)?;
     let fd = fd as i32;
     let r = (|| {
@@ -501,11 +501,7 @@ fn append(uring: bool) -> R {
         if !crate::helpers::linux_at_least(6, 9) {
             return Ok(());
         }
-        let afd = sys_open(
-            FILE.as_ptr(),
-            fl & !(O_CREAT | O_TRUNC) | hk_syscall::O_APPEND,
-            0,
-        );
+        let afd = sys_open(FILE, fl & !(O_CREAT | O_TRUNC) | hk_syscall::O_APPEND, 0);
         check(b"open O_APPEND", afd >= 0, afd)?;
         b.bytes(0, PAGE).fill(0x33);
         let n = write_rwf(afd as i32, &b, PAGE as u64, RWF_NOAPPEND, uring);
@@ -539,7 +535,7 @@ fn cache_round(fd: i32, c: &Ctx, b: &Buf, old: u8, new: u8) -> Result<bool, (&'s
     let n = hk_syscall::sys_pwrite64(fd, b.p, len as u64, 0);
     check(b"fill", n == len as i64, n)?;
     b.bytes(0, len).fill(new);
-    let bfd = sys_open(FILE.as_ptr(), O_RDONLY, 0);
+    let bfd = sys_open(FILE, O_RDONLY, 0);
     check(b"open buffered", bfd >= 0, bfd)?;
     let one = Buf::new(PAGE)?;
     let r = (|| {
@@ -567,7 +563,7 @@ fn cache_round(fd: i32, c: &Ctx, b: &Buf, old: u8, new: u8) -> Result<bool, (&'s
 
 fn dio_cache() -> R {
     let fd = sys_open(
-        FILE.as_ptr(),
+        FILE,
         hk_syscall::O_RDWR | O_CREAT | O_TRUNC | O_DIRECT,
         0o644,
     );

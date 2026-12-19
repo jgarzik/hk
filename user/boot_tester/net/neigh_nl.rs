@@ -341,7 +341,7 @@ fn proxy(name: &'static [u8]) -> bool {
     let (_, n, _) = proxy_dump(&mut nl, 0);
     t.eq(b"plain dump", n as i64, 0);
     let mut buf = [0u8; 1024];
-    let len = crate::proc::sysctl::read_file(b"/proc/net/arp\0", &mut buf);
+    let len = crate::proc::sysctl::read_file(c"/proc/net/arp", &mut buf);
     let text = &buf[..len.max(0) as usize];
     t.ok(
         b"proc lo",

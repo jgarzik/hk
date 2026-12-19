@@ -34,8 +34,8 @@ pub fn run_tests() {
 }
 
 fn beyond_eof() {
-    let path = b"/mlock_eof\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR, 0o600);
+    let path = c"/mlock_eof";
+    let fd = sys_open(path, O_CREAT | O_RDWR, 0o600);
     if fd < 0 || sys_ftruncate(fd as i32, PAGE as i64) != 0 {
         sys_close(fd as u64);
         return verdict(b"MLOCK_BEYOND_EOF", false, -1);
@@ -52,7 +52,7 @@ fn beyond_eof() {
         sys_munmap(q as u64, len);
     }
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     verdict(
         b"MLOCK_BEYOND_EOF",
         lock == ENOMEM && q >= 0,

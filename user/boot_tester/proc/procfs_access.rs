@@ -4,6 +4,8 @@
 //! CAP_SYS_PTRACE.
 
 use crate::harness::verdict;
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, Timespec, sys_close, sys_execve, sys_exit, sys_fork,
     sys_kill, sys_nanosleep, sys_open, sys_openat, sys_pipe2, sys_prctl, sys_pread64, sys_read,
@@ -39,41 +41,13 @@ fn in_child(name: &[u8], f: fn() -> u64) {
     verdict(name, st == 0, (st >> 8) as i64);
 }
 
-/// "/proc/<pid>/<what>\0" in `buf`
-fn path<'a>(buf: &'a mut [u8; 64], pid: i64, what: &[u8]) -> &'a [u8] {
-    let mut n = 0;
-    for &c in b"/proc/" {
-        buf[n] = c;
-        n += 1;
-    }
-    let mut d = [0u8; 20];
-    let mut k = 0;
-    let mut v = pid as u64;
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    while k > 0 {
-        k -= 1;
-        buf[n] = d[k];
-        n += 1;
-    }
-    buf[n] = b'/';
-    n += 1;
-    for &c in what {
-        buf[n] = c;
-        n += 1;
-    }
-    buf[n] = 0;
-    &buf[..=n]
+/// /proc/<pid>/<what>
+fn path(pid: i64, what: &[u8]) -> Path {
+    Path::new().add(b"/proc/").add(pid).add(b"/").add(what)
 }
 
-fn open_ret(p: &[u8], flags: u32) -> i64 {
-    let fd = sys_open(p.as_ptr(), flags, 0);
+fn open_ret(p: &CStr, flags: u32) -> i64 {
+    let fd = sys_open(p, flags, 0);
     if fd >= 0 {
         sys_close(fd as u64);
     }
@@ -82,7 +56,6 @@ fn open_ret(p: &[u8], flags: u32) -> i64 {
 
 /// root (CAP_SYS_PTRACE) reads another process's maps, exe and fd/
 fn test_root_reads_all() {
-    let mut b = [0u8; 64];
     let mut l = [0u8; 64];
     let child = sys_fork();
     if child == 0 {
@@ -93,9 +66,9 @@ fn test_root_reads_all() {
         sys_nanosleep(&ts, core::ptr::null_mut());
         sys_exit(0);
     }
-    let maps = open_ret(path(&mut b, child, b"maps"), O_RDONLY);
-    let exe = sys_readlink(path(&mut b, child, b"exe").as_ptr(), l.as_mut_ptr(), 64);
-    let fd = open_ret(path(&mut b, child, b"fd"), O_RDONLY | O_DIRECTORY);
+    let maps = open_ret(&path(child, b"maps"), O_RDONLY);
+    let exe = sys_readlink(&path(child, b"exe"), l.as_mut_ptr(), 64);
+    let fd = open_ret(&path(child, b"fd"), O_RDONLY | O_DIRECTORY);
     sys_kill(child, SIGKILL);
     sys_wait4(child, core::ptr::null_mut(), 0, 0);
     let ok = maps >= 0 && exe > 0 && fd >= 0;
@@ -118,18 +91,17 @@ fn other_uid_denied() -> u64 {
     if sys_setuid(NOBODY as u32) != 0 {
         return 1;
     }
-    let mut b = [0u8; 64];
     let mut l = [0u8; 64];
-    if open_ret(path(&mut b, 1, b"maps"), O_RDONLY) != EACCES {
+    if open_ret(&path(1, b"maps"), O_RDONLY) != EACCES {
         return 2;
     }
-    if sys_readlink(path(&mut b, 1, b"exe").as_ptr(), l.as_mut_ptr(), 64) != EACCES {
+    if sys_readlink(&path(1, b"exe"), l.as_mut_ptr(), 64) != EACCES {
         return 3;
     }
-    if open_ret(path(&mut b, 1, b"fd"), O_RDONLY | O_DIRECTORY) != EACCES {
+    if open_ret(&path(1, b"fd"), O_RDONLY | O_DIRECTORY) != EACCES {
         return 4;
     }
-    if open_ret(b"/proc/self/maps\0", O_RDONLY) < 0 {
+    if open_ret(c"/proc/self/maps", O_RDONLY) < 0 {
         return 5;
     }
     0
@@ -156,8 +128,7 @@ fn test_nondumpable() {
     let b = sys_fork();
     if b == 0 {
         sys_setuid(NOBODY as u32);
-        let mut buf = [0u8; 64];
-        let r = open_ret(path(&mut buf, a, b"maps"), O_RDONLY);
+        let r = open_ret(&path(a, b"maps"), O_RDONLY);
         sys_exit(if r == EACCES { 0 } else { 1 });
     }
     let mut st = 0i32;
@@ -189,8 +160,7 @@ fn environ_check(pid: i64) -> i32 {
     let b = sys_fork();
     if b == 0 {
         sys_setuid(NOBODY as u32);
-        let mut buf = [0u8; 64];
-        let r = open_ret(path(&mut buf, pid, b"environ"), O_RDONLY);
+        let r = open_ret(&path(pid, b"environ"), O_RDONLY);
         sys_exit(match r {
             r if r >= 0 => 0,
             EACCES => 1,
@@ -271,8 +241,7 @@ fn test_suid_differs() {
     let b = sys_fork();
     if b == 0 {
         sys_setuid(UID);
-        let mut buf = [0u8; 64];
-        let r = open_ret(path(&mut buf, a, b"maps"), O_RDONLY);
+        let r = open_ret(&path(a, b"maps"), O_RDONLY);
         sys_exit(if r == EACCES { 0 } else { 1 });
     }
     let mut st = 0i32;
@@ -310,9 +279,8 @@ fn test_fd_dir_generic() {
     let b = sys_fork();
     if b == 0 {
         sys_setuid(UID);
-        let mut buf = [0u8; 64];
-        let fd = open_ret(path(&mut buf, a, b"fd"), O_RDONLY | O_DIRECTORY);
-        let info = open_ret(path(&mut buf, a, b"fdinfo"), O_RDONLY | O_DIRECTORY);
+        let fd = open_ret(&path(a, b"fd"), O_RDONLY | O_DIRECTORY);
+        let info = open_ret(&path(a, b"fdinfo"), O_RDONLY | O_DIRECTORY);
         let code = if fd < 0 {
             1
         } else if info != EACCES {
@@ -345,17 +313,12 @@ fn test_gone_esrch() {
         sys_exit(0);
     }
     sys_close(p[0] as u64);
-    let mut buf = [0u8; 64];
-    let dir = sys_open(path(&mut buf, a, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
-    let info = sys_open(
-        path(&mut buf, a, b"fdinfo").as_ptr(),
-        O_RDONLY | O_DIRECTORY,
-        0,
-    );
+    let dir = sys_open(&path(a, b""), O_RDONLY | O_DIRECTORY, 0);
+    let info = sys_open(&path(a, b"fdinfo"), O_RDONLY | O_DIRECTORY, 0);
     sys_close(p[1] as u64);
     sys_wait4(a, core::ptr::null_mut(), 0, 0);
-    let r1 = sys_openat(dir as i32, b"stat\0".as_ptr(), O_RDONLY, 0);
-    let r2 = sys_openat(info as i32, b"0\0".as_ptr(), O_RDONLY, 0);
+    let r1 = sys_openat(dir as i32, c"stat", O_RDONLY, 0);
+    let r2 = sys_openat(info as i32, c"0", O_RDONLY, 0);
     for fd in [dir, info, r1, r2] {
         if fd >= 0 {
             sys_close(fd as u64);
@@ -376,17 +339,11 @@ fn test_maps_after_exec() {
     if a == 0 {
         let mut c = [0u8; 1];
         sys_read(p[0] as u64, c.as_mut_ptr(), 1);
-        let argv: [*const u8; 2] = [b"boot_tester2\0".as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let argv = [c"boot_tester2"];
+        sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     }
-    let mut b = [0u8; 64];
-    let fd = sys_open(path(&mut b, a, b"maps").as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&path(a, b"maps"), O_RDONLY, 0);
     let mut before = [0u8; 2048];
     let n1 = sys_pread64(fd as i32, before.as_mut_ptr(), before.len() as u64, 0);
     sys_write(p[1] as u64, b"x".as_ptr(), 1);
@@ -440,20 +397,19 @@ fn fd_link_access() -> u64 {
 /// on `rd` and waits on `wr`
 fn fd_link_steps(a: i64, rd: i32, wr: i32) -> u64 {
     let mut c = [0u8; 1];
-    let mut b = [0u8; 64];
     let mut l = [0u8; 64];
     if sys_read(rd as u64, c.as_mut_ptr(), 1) != 1 {
         return 3;
     }
-    if open_ret(path(&mut b, a, b"fd"), O_RDONLY | O_DIRECTORY) < 0 {
+    if open_ret(&path(a, b"fd"), O_RDONLY | O_DIRECTORY) < 0 {
         return 4;
     }
-    if sys_readlink(path(&mut b, a, b"fd/0").as_ptr(), l.as_mut_ptr(), 64) <= 0 {
+    if sys_readlink(&path(a, b"fd/0"), l.as_mut_ptr(), 64) <= 0 {
         return 5;
     }
     // A handle on the link itself, kept past the fd/ check
-    let h = sys_open(path(&mut b, a, b"fd/0").as_ptr(), O_PATH | O_NOFOLLOW, 0) as i32;
-    if h < 0 || sys_readlinkat(h, b"\0".as_ptr(), l.as_mut_ptr(), 64) <= 0 {
+    let h = sys_open(&path(a, b"fd/0"), O_PATH | O_NOFOLLOW, 0) as i32;
+    if h < 0 || sys_readlinkat(h, c"", l.as_mut_ptr(), 64) <= 0 {
         return 9;
     }
     // The target turns non-dumpable
@@ -461,14 +417,14 @@ fn fd_link_steps(a: i64, rd: i32, wr: i32) -> u64 {
     if sys_read(rd as u64, c.as_mut_ptr(), 1) != 1 {
         return 6;
     }
-    if sys_readlink(path(&mut b, a, b"fd/0").as_ptr(), l.as_mut_ptr(), 64) != EACCES {
+    if sys_readlink(&path(a, b"fd/0"), l.as_mut_ptr(), 64) != EACCES {
         return 7;
     }
-    if open_ret(path(&mut b, a, b"fd"), O_RDONLY | O_DIRECTORY) != EACCES {
+    if open_ret(&path(a, b"fd"), O_RDONLY | O_DIRECTORY) != EACCES {
         return 8;
     }
     // Each read of the link rechecks access (Linux proc_fd_access_allowed)
-    let r = sys_readlinkat(h, b"\0".as_ptr(), l.as_mut_ptr(), 64);
+    let r = sys_readlinkat(h, c"", l.as_mut_ptr(), 64);
     sys_close(h as u64);
     if r != EACCES {
         return 10;

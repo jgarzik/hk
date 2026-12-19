@@ -186,7 +186,7 @@ fn hex(s: &[u8]) -> (u64, usize) {
 /// covering `addr`; None if unmapped there
 fn maps_perm(addr: u64) -> Option<[u8; 4]> {
     let mut buf = [0u8; 16384];
-    let fd = sys_open(b"/proc/self/maps\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/maps", O_RDONLY, 0);
     if fd < 0 {
         return None;
     }

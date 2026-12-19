@@ -4,6 +4,8 @@
 //! Paths below /sys/devices differ between the kernels; tests use only
 //! what both have.
 
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     LinuxStatFs, O_DIRECTORY, O_RDONLY, O_WRONLY, Stat, sys_bind, sys_chmod, sys_chown, sys_close,
     sys_getdents64, sys_lseek, sys_open, sys_read, sys_readlink, sys_sendto, sys_socket, sys_stat,
@@ -50,19 +52,19 @@ pub fn run_tests() {
 /// even for root)
 fn test_chmod_keep() {
     let n = b"SYSFS_CHMOD_KEEP";
-    let p = b"/sys/class/net/lo/mtu\0";
-    let c = sys_chmod(p.as_ptr(), 0o444);
-    let o = sys_chown(p.as_ptr(), 1000, 1000);
-    let w = sys_open(p.as_ptr(), O_WRONLY, 0);
+    let p = c"/sys/class/net/lo/mtu";
+    let c = sys_chmod(p, 0o444);
+    let o = sys_chown(p, 1000, 1000);
+    let w = sys_open(p, O_WRONLY, 0);
     if w >= 0 {
         sys_close(w as u64);
     }
-    let fd = sys_open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_WRONLY, 0);
+    let fd = sys_open(c"/proc/sys/vm/drop_caches", O_WRONLY, 0);
     sys_write(fd as u64, b"2\n".as_ptr(), 2);
     sys_close(fd as u64);
     let st = stat(p);
-    sys_chmod(p.as_ptr(), 0o644);
-    sys_chown(p.as_ptr(), 0, 0);
+    sys_chmod(p, 0o644);
+    sys_chown(p, 0, 0);
     match st {
         _ if c != 0 || o != 0 => fail_why(n, b"chmod/chown", c * 100 + o),
         _ if w != EACCES => fail_why(n, b"open for write", w),
@@ -75,16 +77,16 @@ fn test_chmod_keep() {
     }
 }
 
-fn stat(path: &[u8]) -> Result<Stat, i64> {
+fn stat(path: &CStr) -> Result<Stat, i64> {
     let mut st = Stat::default();
-    let r = sys_stat(path.as_ptr(), &mut st);
+    let r = sys_stat(path, &mut st);
     if r < 0 { Err(r) } else { Ok(st) }
 }
 
 /// Calls `f(name, d_type)` for each entry of directory `path`; entry
 /// count or a negative errno
-pub fn each_entry(path: &[u8], f: &mut dyn FnMut(&[u8], u8)) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+pub fn each_entry(path: &CStr, f: &mut dyn FnMut(&[u8], u8)) -> i64 {
+    let fd = sys_open(path, O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         return fd;
     }
@@ -116,35 +118,35 @@ pub fn each_entry(path: &[u8], f: &mut dyn FnMut(&[u8], u8)) -> i64 {
 fn test_basic() {
     const N: &[u8] = b"SYSFS_BASIC";
     let mut sf = LinuxStatFs::default();
-    let r = sys_statfs(b"/sys\0".as_ptr(), &mut sf);
+    let r = sys_statfs(c"/sys", &mut sf);
     if r != 0 || sf.f_type != SYSFS_MAGIC {
         return fail_why(N, b"statfs magic", if r != 0 { r } else { sf.f_type });
     }
     let mut kernel = false;
     let mut fs = false;
-    each_entry(b"/sys\0", &mut |name, ty| {
+    each_entry(c"/sys", &mut |name, ty| {
         kernel |= name == b"kernel" && ty == DT_DIR;
         fs |= name == b"fs" && ty == DT_DIR;
     });
     if !kernel || !fs {
         return fail_why(N, b"/sys lacks kernel or fs", 0);
     }
-    match stat(b"/sys/fs/cgroup\0") {
+    match stat(c"/sys/fs/cgroup") {
         Ok(st) if st.st_mode & S_IFMT == S_IFDIR => {}
         _ => return fail_why(N, b"/sys/fs/cgroup", 0),
     }
     // Directory link count: subdirectories + 2
     let mut subdirs = 0;
-    each_entry(b"/sys/kernel\0", &mut |_, ty| {
+    each_entry(c"/sys/kernel", &mut |_, ty| {
         subdirs += (ty == DT_DIR) as i64
     });
-    match stat(b"/sys/kernel\0") {
+    match stat(c"/sys/kernel") {
         Ok(st) if st.st_nlink as i64 == subdirs + 2 => {}
         Ok(st) => return fail_why(N, b"nlink", st.st_nlink as i64),
         Err(e) => return fail_why(N, b"stat /sys/kernel", e),
     }
     // Attributes: regular, mode 0444, size 4096
-    let path = b"/sys/kernel/uevent_seqnum\0";
+    let path = c"/sys/kernel/uevent_seqnum";
     match stat(path) {
         Ok(st) if st.st_mode == S_IFREG | 0o444 && st.st_size == 4096 => {}
         Ok(st) => return fail_why(N, b"attr mode", st.st_mode as i64),
@@ -154,7 +156,7 @@ fn test_basic() {
         return fail_why(N, why, v);
     }
     // A read-only attribute refuses write opens, even to root
-    let w = sys_open(path.as_ptr(), O_WRONLY, 0);
+    let w = sys_open(path, O_WRONLY, 0);
     if w >= 0 {
         sys_close(w as u64);
     }
@@ -165,8 +167,8 @@ fn test_basic() {
 }
 
 /// Split reads, re-read after lseek(0), SEEK_END from the 4096 size
-fn attr_reads(path: &[u8]) -> Result<(), (&'static [u8], i64)> {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+fn attr_reads(path: &CStr) -> Result<(), (&'static [u8], i64)> {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return Err((b"open attr", fd));
     }
@@ -200,17 +202,17 @@ fn attr_reads(path: &[u8]) -> Result<(), (&'static [u8], i64)> {
     r
 }
 
-/// `path` (NUL-terminated) holds exactly `want`
-fn file_is(path: &[u8], want: &[u8]) -> bool {
+/// `path` holds exactly `want`
+fn file_is(path: &CStr, want: &[u8]) -> bool {
     let mut b = [0u8; 256];
     let n = read_file(path, &mut b);
     n >= 0 && &b[..n as usize] == want
 }
 
 /// Symlink `path` points at `want`
-fn link_is(path: &[u8], want: &[u8]) -> bool {
+fn link_is(path: &CStr, want: &[u8]) -> bool {
     let mut b = [0u8; 256];
-    let n = sys_readlink(path.as_ptr(), b.as_mut_ptr(), b.len() as u64);
+    let n = sys_readlink(path, b.as_mut_ptr(), b.len() as u64);
     n >= 0 && &b[..n as usize] == want
 }
 
@@ -218,46 +220,46 @@ fn link_is(path: &[u8], want: &[u8]) -> bool {
 fn test_class_mem() {
     const N: &[u8] = b"SYSFS_CLASS_MEM";
     let checks: [(&[u8], bool); 8] = [
-        (b"dev", file_is(b"/sys/class/mem/null/dev\0", b"1:3\n")),
+        (b"dev", file_is(c"/sys/class/mem/null/dev", b"1:3\n")),
         (
             b"uevent",
             file_is(
-                b"/sys/class/mem/null/uevent\0",
+                c"/sys/class/mem/null/uevent",
                 b"MAJOR=1\nMINOR=3\nDEVNAME=null\nDEVMODE=0666\n",
             ),
         ),
         (
             b"class link",
-            link_is(b"/sys/class/mem/null\0", b"../../devices/virtual/mem/null"),
+            link_is(c"/sys/class/mem/null", b"../../devices/virtual/mem/null"),
         ),
         (
             b"subsystem",
             link_is(
-                b"/sys/devices/virtual/mem/null/subsystem\0",
+                c"/sys/devices/virtual/mem/null/subsystem",
                 b"../../../../class/mem",
             ),
         ),
         (
             b"/sys/dev/char",
-            link_is(b"/sys/dev/char/1:3\0", b"../../devices/virtual/mem/null"),
+            link_is(c"/sys/dev/char/1:3", b"../../devices/virtual/mem/null"),
         ),
         (
             b"tty uevent",
             file_is(
-                b"/sys/class/tty/tty/uevent\0",
+                c"/sys/class/tty/tty/uevent",
                 b"MAJOR=5\nMINOR=0\nDEVNAME=tty\nDEVMODE=0666\n",
             ),
         ),
         (
             b"console uevent",
             file_is(
-                b"/sys/class/tty/console/uevent\0",
+                c"/sys/class/tty/console/uevent",
                 b"MAJOR=5\nMINOR=1\nDEVNAME=console\n",
             ),
         ),
         (
             b"console dev",
-            file_is(b"/sys/class/tty/console/dev\0", b"5:1\n"),
+            file_is(c"/sys/class/tty/console/dev", b"5:1\n"),
         ),
     ];
     for (why, good) in checks {
@@ -288,8 +290,8 @@ fn uevent_sock() -> Option<i32> {
     Some(fd)
 }
 
-pub fn write_str(path: &[u8], data: &[u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_WRONLY, 0);
+pub fn write_str(path: &CStr, data: &[u8]) -> i64 {
+    let fd = sys_open(path, O_WRONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -425,7 +427,7 @@ fn test_uevent_synth() {
         return fail_why(N, b"socket", 0);
     };
     let r = (|| {
-        let ue = b"/sys/class/mem/null/uevent\0";
+        let ue = c"/sys/class/mem/null/uevent";
         if write_str(ue, b"add\n") != 4 {
             return Err((&b"write add"[..], 0));
         }
@@ -450,7 +452,7 @@ fn test_uevent_synth() {
             return Err((&b"creds pid"[..], cred.0 as i64));
         }
         let mut b = [0u8; 32];
-        let k = read_file(b"/sys/kernel/uevent_seqnum\0", &mut b);
+        let k = read_file(c"/sys/kernel/uevent_seqnum", &mut b);
         let cur = num(&b[..k.max(0) as usize]);
         if cur < seq {
             return Err((&b"uevent_seqnum"[..], cur as i64));
@@ -506,7 +508,7 @@ struct Names {
 }
 
 impl Names {
-    fn of(path: &[u8], want: u8) -> Self {
+    fn of(path: &CStr, want: u8) -> Self {
         let mut s = Names {
             n: 0,
             len: [0; 32],
@@ -527,18 +529,12 @@ impl Names {
     }
 }
 
-/// `parts` joined, NUL-terminated, in `buf`
-fn path<'a>(buf: &'a mut [u8; 256], parts: &[&[u8]]) -> &'a [u8] {
-    let mut n = 0;
-    for p in parts {
-        buf[n..n + p.len()].copy_from_slice(p);
-        n += p.len();
-    }
-    buf[n] = 0;
-    &buf[..=n]
+/// `parts` joined
+fn path(parts: &[&[u8]]) -> Path<256> {
+    parts.iter().fold(Path::new(), |p, part| p.add(*part))
 }
 
-fn mode_of(p: &[u8]) -> u32 {
+fn mode_of(p: &CStr) -> u32 {
     stat(p).map_or(0, |st| st.st_mode)
 }
 
@@ -549,49 +545,41 @@ const DT_LNK: u8 = 10;
 fn test_bus_platform() {
     const N: &[u8] = b"SYSFS_BUS_PLATFORM";
     let base = b"/sys/bus/platform/";
-    if !file_is(b"/sys/bus/platform/drivers_autoprobe\0", b"1\n") {
+    if !file_is(c"/sys/bus/platform/drivers_autoprobe", b"1\n") {
         return fail_why(N, b"drivers_autoprobe", 0);
     }
-    for f in [&b"drivers_probe\0"[..], b"uevent\0"] {
-        let mut b = [0u8; 256];
-        if mode_of(path(&mut b, &[base, f])) != S_IFREG | 0o200 {
+    for f in [&b"drivers_probe"[..], b"uevent"] {
+        if mode_of(&path(&[base, f])) != S_IFREG | 0o200 {
             return fail_why(N, b"bus write-only file", 0);
         }
     }
-    let drivers = Names::of(b"/sys/bus/platform/drivers\0", DT_DIR);
+    let drivers = Names::of(c"/sys/bus/platform/drivers", DT_DIR);
     let mut bound = 0;
     for i in 0..drivers.n {
         let d = drivers.get(i);
         // Both write-only, or neither (Linux suppress_bind_attrs)
         let mut m = [0u32; 2];
-        for (k, f) in [&b"/bind\0"[..], b"/unbind\0"].iter().enumerate() {
-            let mut b = [0u8; 256];
-            m[k] = mode_of(path(&mut b, &[base, b"drivers/", d, f]));
+        for (k, f) in [&b"/bind"[..], b"/unbind"].iter().enumerate() {
+            m[k] = mode_of(&path(&[base, b"drivers/", d, f]));
         }
         if m[0] != m[1] || (m[0] != 0 && m[0] != S_IFREG | 0o200) {
             return fail_why(N, b"driver bind/unbind mode", i as i64);
         }
-        let mut db = [0u8; 256];
-        let devs = Names::of(path(&mut db, &[base, b"drivers/", d, b"\0"]), DT_LNK);
+        let devs = Names::of(&path(&[base, b"drivers/", d]), DT_LNK);
         for j in 0..devs.n {
             let dev = devs.get(j);
             if dev == b"module" {
                 continue;
             }
             // The device's driver link names this driver
-            let mut lb = [0u8; 256];
             let mut t = [0u8; 256];
-            let p = path(&mut lb, &[base, b"devices/", dev, b"/driver\0"]);
-            let n = sys_readlink(p.as_ptr(), t.as_mut_ptr(), t.len() as u64);
+            let p = path(&[base, b"devices/", dev, b"/driver"]);
+            let n = sys_readlink(&p, t.as_mut_ptr(), t.len() as u64);
             if n <= 0 || !t[..n as usize].ends_with(d) {
                 return fail_why(N, b"driver link", j as i64);
             }
-            let mut ub = [0u8; 256];
             let mut u = [0u8; 1024];
-            let k = read_file(
-                path(&mut ub, &[base, b"devices/", dev, b"/uevent\0"]),
-                &mut u,
-            );
+            let k = read_file(&path(&[base, b"devices/", dev, b"/uevent"]), &mut u);
             let u = &u[..k.max(0) as usize];
             let mut has_drv = false;
             let mut has_alias = false;
@@ -637,7 +625,7 @@ fn upper_hex(v: u32, digits: usize, out: &mut [u8]) {
 /// agreeing with them, modalias, uevent PCI_ID and PCI_SLOT_NAME
 fn test_bus_pci() {
     const N: &[u8] = b"SYSFS_BUS_PCI";
-    let devs = Names::of(b"/sys/bus/pci/devices\0", DT_LNK);
+    let devs = Names::of(c"/sys/bus/pci/devices", DT_LNK);
     if devs.n == 0 {
         return fail_why(N, b"no PCI devices", 0);
     }
@@ -645,8 +633,7 @@ fn test_bus_pci() {
     for i in 0..devs.n {
         let d = devs.get(i);
         let attr = |name: &[u8], out: &mut [u8]| -> usize {
-            let mut b = [0u8; 256];
-            let n = read_file(path(&mut b, &[base, d, b"/", name, b"\0"]), out);
+            let n = read_file(&path(&[base, d, b"/", name]), out);
             n.max(0) as usize
         };
         let mut v = [0u8; 64];
@@ -666,8 +653,7 @@ fn test_bus_pci() {
         if attr(b"config", &mut cfg) != 4 || u32::from_le_bytes(cfg) != vendor | device << 16 {
             return fail_why(N, b"config id", i as i64);
         }
-        let mut b = [0u8; 256];
-        let sz = stat(path(&mut b, &[base, d, b"/config\0"])).map_or(0, |st| st.st_size);
+        let sz = stat(&path(&[base, d, b"/config"])).map_or(0, |st| st.st_size);
         if sz != 256 && sz != 4096 {
             return fail_why(N, b"config size", sz);
         }
@@ -701,14 +687,13 @@ fn test_bus_pci() {
 /// devices
 fn test_bus_virtio() {
     const N: &[u8] = b"SYSFS_BUS_VIRTIO";
-    let devs = Names::of(b"/sys/bus/virtio/devices\0", DT_LNK);
+    let devs = Names::of(c"/sys/bus/virtio/devices", DT_LNK);
     let base: &[u8] = b"/sys/bus/virtio/devices/";
     let mut bound = 0;
     for i in 0..devs.n {
         let d = devs.get(i);
         let attr = |name: &[u8], out: &mut [u8]| -> usize {
-            let mut b = [0u8; 256];
-            let n = read_file(path(&mut b, &[base, d, b"/", name, b"\0"]), out);
+            let n = read_file(&path(&[base, d, b"/", name]), out);
             n.max(0) as usize
         };
         let mut v = [0u8; 256];
@@ -742,8 +727,7 @@ fn test_bus_virtio() {
         if !has {
             return fail_why(N, b"uevent MODALIAS", i as i64);
         }
-        let mut b = [0u8; 256];
-        bound += stat(path(&mut b, &[base, d, b"/driver\0"])).is_ok() as i64;
+        bound += stat(&path(&[base, d, b"/driver"])).is_ok() as i64;
     }
     if bound == 0 && !host_mode() {
         return fail_why(N, b"no bound virtio device", 0);
@@ -765,7 +749,7 @@ fn majmin(b: &[u8]) -> Option<(u64, u64)> {
 /// /proc/partitions has (major, minor) with `blocks` 1K blocks
 fn in_partitions(ma: u64, mi: u64, blocks: u64) -> bool {
     let mut p = [0u8; 4096];
-    let n = read_file(b"/proc/partitions\0", &mut p).max(0) as usize;
+    let n = read_file(c"/proc/partitions", &mut p).max(0) as usize;
     p[..n].split(|&c| c == b'\n').skip(2).any(|l| {
         let mut f = l.split(|&c| c == b' ').filter(|w| !w.is_empty());
         let (Some(a), Some(b), Some(c)) = (f.next(), f.next(), f.next()) else {
@@ -775,15 +759,14 @@ fn in_partitions(ma: u64, mi: u64, blocks: u64) -> bool {
     })
 }
 
-/// uevent of `dir` (NUL-terminated path prefix parts) has `want` lines
+/// uevent of the directory made of `parts` has `want` lines
 fn uevent_has(parts: &[&[u8]], want: &[&[u8]]) -> bool {
-    let mut b = [0u8; 256];
     let mut u = [0u8; 1024];
     let mut v: [&[u8]; 8] = [b""; 8];
     let k = parts.len();
     v[..k].copy_from_slice(parts);
-    v[k] = b"/uevent\0";
-    let n = read_file(path(&mut b, &v[..=k]), &mut u).max(0) as usize;
+    v[k] = b"/uevent";
+    let n = read_file(&path(&v[..=k]), &mut u).max(0) as usize;
     want.iter().all(|w| {
         u[..n]
             .split(|&c| c == b'\n')
@@ -796,7 +779,7 @@ fn uevent_has(parts: &[&[u8]], want: &[&[u8]]) -> bool {
 /// and uevent PARTN
 fn test_block() {
     const N: &[u8] = b"SYSFS_BLOCK";
-    let disks = Names::of(b"/sys/block\0", DT_LNK);
+    let disks = Names::of(c"/sys/block", DT_LNK);
     if disks.n == 0 {
         return fail_why(N, b"no disks", 0);
     }
@@ -804,15 +787,14 @@ fn test_block() {
     for i in 0..disks.n {
         let d = disks.get(i);
         let rd = |parts: &[&[u8]], out: &mut [u8]| -> usize {
-            let mut b = [0u8; 256];
-            read_file(path(&mut b, parts), out).max(0) as usize
+            read_file(&path(parts), out).max(0) as usize
         };
         let mut v = [0u8; 64];
-        let n = rd(&[base, d, b"/dev\0"], &mut v);
+        let n = rd(&[base, d, b"/dev"], &mut v);
         let Some((ma, mi)) = majmin(&v[..n]) else {
             return fail_why(N, b"dev format", i as i64);
         };
-        let n = rd(&[base, d, b"/size\0"], &mut v);
+        let n = rd(&[base, d, b"/size"], &mut v);
         let size = num(&v[..n]);
         if size != 0 && !in_partitions(ma, mi, size / 2) {
             return fail_why(N, b"size vs /proc/partitions", i as i64);
@@ -820,19 +802,18 @@ fn test_block() {
         if !uevent_has(&[base, d], &[b"DEVTYPE=disk", b"DISKSEQ="]) {
             return fail_why(N, b"disk uevent", i as i64);
         }
-        let n = rd(&[base, d, b"/queue/logical_block_size\0"], &mut v);
+        let n = rd(&[base, d, b"/queue/logical_block_size"], &mut v);
         if n < 2 || num(&v[..n]) < 512 {
             return fail_why(N, b"logical_block_size", i as i64);
         }
         // Partitions: subdirectories named after the disk
-        let mut db = [0u8; 256];
-        let parts = Names::of(path(&mut db, &[base, d, b"\0"]), DT_DIR);
+        let parts = Names::of(&path(&[base, d]), DT_DIR);
         for j in 0..parts.n {
             let p = parts.get(j);
             if !p.starts_with(d) {
                 continue;
             }
-            let n = rd(&[base, d, b"/", p, b"/partition\0"], &mut v);
+            let n = rd(&[base, d, b"/", p, b"/partition"], &mut v);
             let no = &v[..n.saturating_sub(1)];
             let mut want = [0u8; 32];
             want[..6].copy_from_slice(b"PARTN=");
@@ -880,17 +861,15 @@ fn uevent_var<'a>(u: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 fn test_bus_usb() {
     const N: &[u8] = b"SYSFS_BUS_USB";
     let base: &[u8] = b"/sys/bus/usb/devices/";
-    let mut sb = [0u8; 256];
-    if stat(path(&mut sb, &[base])).is_err() {
+    if stat(&path(&[base])).is_err() {
         if host_mode() {
             return skip(N, b"no /sys/bus/usb");
         }
         return fail_why(N, b"no /sys/bus/usb", 0);
     }
-    let devs = Names::of(b"/sys/bus/usb/devices\0", DT_LNK);
+    let devs = Names::of(c"/sys/bus/usb/devices", DT_LNK);
     let attr = |d: &[u8], name: &[u8], out: &mut [u8]| -> usize {
-        let mut b = [0u8; 256];
-        read_file(path(&mut b, &[base, d, b"/", name]), out).max(0) as usize
+        read_file(&path(&[base, d, b"/", name]), out).max(0) as usize
     };
     let (mut root_hub, mut storage) = (false, false);
     for i in 0..devs.n {
@@ -957,10 +936,9 @@ fn test_bus_usb() {
                 if v[..n].strip_suffix(b"\n") != Some(m) || uevent_var(u, b"INTERFACE=").is_none() {
                     return fail_why(N, b"uevent MODALIAS/INTERFACE", i as i64);
                 }
-                let mut lb = [0u8; 256];
                 let mut t = [0u8; 256];
-                let p = path(&mut lb, &[base, d, b"/driver\0"]);
-                let n = sys_readlink(p.as_ptr(), t.as_mut_ptr(), t.len() as u64);
+                let p = path(&[base, d, b"/driver"]);
+                let n = sys_readlink(&p, t.as_mut_ptr(), t.len() as u64);
                 storage |= n > 0 && t[..n as usize].ends_with(b"/usb-storage");
             }
             _ => return fail_why(N, b"uevent DEVTYPE", i as i64),
@@ -981,15 +959,15 @@ fn test_net() {
         CLONE_NEWNET, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_rmdir, sys_umount2,
         sys_unshare, sys_wait4,
     };
-    if !link_is(b"/sys/class/net/lo\0", b"../../devices/virtual/net/lo") {
+    if !link_is(c"/sys/class/net/lo", b"../../devices/virtual/net/lo") {
         return fail_why(N, b"lo link", 0);
     }
-    let checks: [(&[u8], &[u8]); 5] = [
-        (b"/sys/class/net/lo/ifindex\0", b"1\n"),
-        (b"/sys/class/net/lo/type\0", b"772\n"),
-        (b"/sys/class/net/lo/address\0", b"00:00:00:00:00:00\n"),
-        (b"/sys/class/net/lo/addr_len\0", b"6\n"),
-        (b"/sys/class/net/lo/uevent\0", b"INTERFACE=lo\nIFINDEX=1\n"),
+    let checks: [(&CStr, &[u8]); 5] = [
+        (c"/sys/class/net/lo/ifindex", b"1\n"),
+        (c"/sys/class/net/lo/type", b"772\n"),
+        (c"/sys/class/net/lo/address", b"00:00:00:00:00:00\n"),
+        (c"/sys/class/net/lo/addr_len", b"6\n"),
+        (c"/sys/class/net/lo/uevent", b"INTERFACE=lo\nIFINDEX=1\n"),
     ];
     for (i, (p, want)) in checks.iter().enumerate() {
         if !file_is(p, want) {
@@ -997,7 +975,7 @@ fn test_net() {
         }
     }
     let mut f = [0u8; 32];
-    let n = read_file(b"/sys/class/net/lo/flags\0", &mut f).max(0) as usize;
+    let n = read_file(c"/sys/class/net/lo/flags", &mut f).max(0) as usize;
     let flags = f[..n]
         .strip_prefix(b"0x")
         .and_then(|v| v.strip_suffix(b"\n"))
@@ -1009,24 +987,24 @@ fn test_net() {
     if flags.is_none_or(|fl| fl & 0x9 != 0x9) {
         return fail_why(N, b"lo flags", n as i64);
     }
-    let before = Names::of(b"/sys/class/net\0", DT_LNK).n;
+    let before = Names::of(c"/sys/class/net", DT_LNK).n;
     let pid = sys_fork();
     if pid == 0 {
         if sys_unshare(CLONE_NEWNET) != 0 {
             sys_exit(2);
         }
-        let dir = b"/tmp/sysfs_netns\0";
-        sys_mkdir(dir.as_ptr(), 0o755);
-        let r = sys_mount(b"sysfs\0".as_ptr(), dir.as_ptr(), b"sysfs\0".as_ptr(), 0, 0);
+        let dir = c"/tmp/sysfs_netns";
+        sys_mkdir(dir, 0o755);
+        let r = sys_mount(Some(c"sysfs"), dir, Some(c"sysfs"), 0, 0);
         if r != 0 {
             sys_exit(3);
         }
-        let new = Names::of(b"/tmp/sysfs_netns/class/net\0", DT_LNK);
+        let new = Names::of(c"/tmp/sysfs_netns/class/net", DT_LNK);
         let only_lo = new.n == 1 && new.get(0) == b"lo";
-        let lo1 = file_is(b"/tmp/sysfs_netns/class/net/lo/ifindex\0", b"1\n");
-        let old = Names::of(b"/sys/class/net\0", DT_LNK).n;
-        sys_umount2(dir.as_ptr(), 0);
-        sys_rmdir(dir.as_ptr());
+        let lo1 = file_is(c"/tmp/sysfs_netns/class/net/lo/ifindex", b"1\n");
+        let old = Names::of(c"/sys/class/net", DT_LNK).n;
+        sys_umount2(dir, 0);
+        sys_rmdir(dir);
         let code = if !only_lo {
             4
         } else if !lo1 {
@@ -1072,7 +1050,7 @@ fn parse_list(b: &[u8]) -> Option<[u64; 4]> {
     Some(m)
 }
 
-fn list_of(p: &[u8]) -> Option<[u64; 4]> {
+fn list_of(p: &CStr) -> Option<[u64; 4]> {
     let mut b = [0u8; 512];
     let n = read_file(p, &mut b);
     if n < 0 {
@@ -1087,8 +1065,8 @@ fn list_of(p: &[u8]) -> Option<[u64; 4]> {
 fn test_cpu() {
     const N: &[u8] = b"SYSFS_CPU";
     let (Some(online), Some(possible)) = (
-        list_of(b"/sys/devices/system/cpu/online\0"),
-        list_of(b"/sys/devices/system/cpu/possible\0"),
+        list_of(c"/sys/devices/system/cpu/online"),
+        list_of(c"/sys/devices/system/cpu/possible"),
     ) else {
         return fail_why(N, b"online/possible format", 0);
     };
@@ -1102,26 +1080,26 @@ fn test_cpu() {
     if on_n != aff_n || (0..4).any(|i| online[i] & !possible[i] != 0) {
         return fail_why(N, b"online vs affinity/possible", on_n as i64);
     }
-    match stat(b"/sys/devices/system/cpu/cpu0\0") {
+    match stat(c"/sys/devices/system/cpu/cpu0") {
         Ok(st) if st.st_mode & S_IFMT == S_IFDIR => {}
         _ => return fail_why(N, b"cpu0", 0),
     }
     if !link_is(
-        b"/sys/bus/cpu/devices/cpu0\0",
+        c"/sys/bus/cpu/devices/cpu0",
         b"../../../devices/system/cpu/cpu0",
     ) {
         return fail_why(N, b"bus link", 0);
     }
-    let Some(nodes) = list_of(b"/sys/devices/system/node/online\0") else {
+    let Some(nodes) = list_of(c"/sys/devices/system/node/online") else {
         return fail_why(N, b"node online", 0);
     };
     if nodes[0] & 1 == 0 {
         return fail_why(N, b"node0 offline", 0);
     }
-    let Some(n0) = list_of(b"/sys/devices/system/node/node0/cpulist\0") else {
+    let Some(n0) = list_of(c"/sys/devices/system/node/node0/cpulist") else {
         return fail_why(N, b"node0 cpulist", 0);
     };
-    if n0[0] & 1 != 0 && stat(b"/sys/devices/system/node/node0/cpu0\0").is_err() {
+    if n0[0] & 1 != 0 && stat(c"/sys/devices/system/node/node0/cpu0").is_err() {
         return fail_why(N, b"node0/cpu0 link", 0);
     }
     pass(N);
@@ -1151,10 +1129,9 @@ fn event_ending(fd: i32, act: &[u8], tail: &[u8]) -> bool {
 /// back registers it again under the freed index, with the disk
 fn unbind_pci(fd: i32, d: &[u8], v: &[u8], before: &[u8; 512]) -> Result<(), (&'static [u8], i64)> {
     // The function: the directory above the virtio device
-    let mut lb = [0u8; 256];
     let mut t = [0u8; 256];
-    let p = path(&mut lb, &[b"/sys/bus/virtio/devices/", v]);
-    let n = sys_readlink(p.as_ptr(), t.as_mut_ptr(), t.len() as u64);
+    let p = path(&[b"/sys/bus/virtio/devices/", v]);
+    let n = sys_readlink(&p, t.as_mut_ptr(), t.len() as u64);
     if n <= 0 {
         return Err((b"virtio device link", n));
     }
@@ -1162,8 +1139,7 @@ fn unbind_pci(fd: i32, d: &[u8], v: &[u8], before: &[u8; 512]) -> Result<(), (&'
     let up = &t[..t.iter().rposition(|&c| c == b'/').unwrap_or(0)];
     let f = &up[up.iter().rposition(|&c| c == b'/').map_or(0, |k| k + 1)..];
     let drv: &[u8] = b"/sys/bus/pci/drivers/virtio-pci/";
-    let mut ub = [0u8; 256];
-    let w = write_str(path(&mut ub, &[drv, b"unbind"]), f);
+    let w = write_str(&path(&[drv, b"unbind"]), f);
     if w != f.len() as i64 {
         return Err((b"pci unbind", w));
     }
@@ -1173,17 +1149,14 @@ fn unbind_pci(fd: i32, d: &[u8], v: &[u8], before: &[u8; 512]) -> Result<(), (&'
     if !event_ending(fd, b"remove@", &tail[..=v.len()]) {
         return Err((b"no virtio remove event", 0));
     }
-    let mut sb = [0u8; 256];
-    if stat(path(&mut sb, &[b"/sys/bus/virtio/devices/", v])).is_ok() {
+    if stat(&path(&[b"/sys/bus/virtio/devices/", v])).is_ok() {
         return Err((b"virtio device still there", 0));
     }
-    let mut bb = [0u8; 256];
-    let w = write_str(path(&mut bb, &[drv, b"bind"]), f);
+    let w = write_str(&path(&[drv, b"bind"]), f);
     if w != f.len() as i64 {
         return Err((b"pci bind", w));
     }
-    let mut sb = [0u8; 256];
-    if stat(path(&mut sb, &[b"/sys/bus/virtio/devices/", v, b"/driver"])).is_err() {
+    if stat(&path(&[b"/sys/bus/virtio/devices/", v, b"/driver"])).is_err() {
         return Err((b"virtio device not back", 0));
     }
     let mut after = [0u8; 512];
@@ -1201,8 +1174,7 @@ fn sector0(d: &[u8], out: &mut [u8; 512]) -> i64 {
 
 /// The sector at byte `off` of /dev/<d>
 fn sector_at(d: &[u8], off: i64, out: &mut [u8; 512]) -> i64 {
-    let mut b = [0u8; 256];
-    let fd = sys_open(path(&mut b, &[b"/dev/", d]).as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&path(&[b"/dev/", d]), O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -1226,16 +1198,15 @@ fn test_unbind_blk() {
     if host_mode() {
         return skip(N, b"would remove the reference VM's disk");
     }
-    let disks = Names::of(b"/sys/block\0", DT_LNK);
+    let disks = Names::of(c"/sys/block", DT_LNK);
     let Some(i) = (0..disks.n).find(|&i| disks.get(i).starts_with(b"vd")) else {
         return fail_why(N, b"no virtio disk", 0);
     };
     let d = disks.get(i);
     // The virtio device: the last part of the disk's device link
-    let mut lb = [0u8; 256];
     let mut t = [0u8; 256];
-    let p = path(&mut lb, &[b"/sys/block/", d, b"/device"]);
-    let n = sys_readlink(p.as_ptr(), t.as_mut_ptr(), t.len() as u64);
+    let p = path(&[b"/sys/block/", d, b"/device"]);
+    let n = sys_readlink(&p, t.as_mut_ptr(), t.len() as u64);
     if n <= 0 {
         return fail_why(N, b"device link", n);
     }
@@ -1253,9 +1224,8 @@ fn test_unbind_blk() {
         return fail_why(N, b"socket", 0);
     };
     let r = (|| {
-        let mut nb = [0u8; 256];
-        let node = path(&mut nb, &[b"/dev/", d]);
-        let held = sys_open(node.as_ptr(), hk_syscall::O_RDWR, 0);
+        let node = path(&[b"/dev/", d]);
+        let held = sys_open(&node, hk_syscall::O_RDWR, 0);
         if held < 0 {
             return Err((&b"open"[..], held));
         }
@@ -1267,8 +1237,7 @@ fn test_unbind_blk() {
             return Err((&b"write"[..], wr));
         }
         let drv: &[u8] = b"/sys/bus/virtio/drivers/virtio_blk/";
-        let mut ub = [0u8; 256];
-        let w = write_str(path(&mut ub, &[drv, b"unbind"]), v);
+        let w = write_str(&path(&[drv, b"unbind"]), v);
         // Uncached data of the removed disk: EIO
         let mut x = [0u8; 512];
         let e = hk_syscall::sys_pread64(held as i32, x.as_mut_ptr(), 512, 1 << 20);
@@ -1289,20 +1258,17 @@ fn test_unbind_blk() {
         if !event_ending(fd, b"unbind@", &tail[..=v.len()]) {
             return Err((&b"no unbind event"[..], 0));
         }
-        let mut sb = [0u8; 256];
-        if stat(path(&mut sb, &[b"/sys/block/", d])).is_ok() || stat(node).is_ok() {
+        if stat(&path(&[b"/sys/block/", d])).is_ok() || stat(&node).is_ok() {
             return Err((&b"disk still there"[..], 0));
         }
-        let mut bb = [0u8; 256];
-        let w = write_str(path(&mut bb, &[drv, b"bind"]), v);
+        let w = write_str(&path(&[drv, b"bind"]), v);
         if w != v.len() as i64 {
             return Err((&b"bind"[..], w));
         }
         if !event_ending(fd, b"bind@", &tail[..=v.len()]) {
             return Err((&b"no bind event"[..], 0));
         }
-        let mut sb = [0u8; 256];
-        if stat(path(&mut sb, &[b"/sys/block/", d])).is_err() {
+        if stat(&path(&[b"/sys/block/", d])).is_err() {
             return Err((&b"disk not back"[..], 0));
         }
         let mut after = [0u8; 512];
@@ -1352,23 +1318,22 @@ fn eth0_flags(set: Option<u16>) -> i64 {
 
 fn eth0_ifindex() -> u64 {
     let mut b = [0u8; 32];
-    let n = read_file(b"/sys/class/net/eth0/ifindex\0", &mut b);
+    let n = read_file(c"/sys/class/net/eth0/ifindex", &mut b);
     num(&b[..n.max(0) as usize])
 }
 
 /// /proc/net/dev has an eth0 line
 fn proc_has_eth0() -> bool {
     let mut b = [0u8; 4096];
-    let n = read_file(b"/proc/net/dev\0", &mut b).max(0) as usize;
+    let n = read_file(c"/proc/net/dev", &mut b).max(0) as usize;
     b[..n]
         .split(|&c| c == b'\n')
         .any(|l| l.trim_ascii_start().starts_with(b"eth0:"))
 }
 
-/// "<action>@<devpath>" in `buf`
-fn head<'a>(buf: &'a mut [u8; 256], action: &[u8], devpath: &[u8]) -> &'a [u8] {
-    let n = path(buf, &[action, b"@", devpath]).len() - 1;
-    &buf[..n]
+/// "<action>@<devpath>"
+fn head(action: &[u8], devpath: &[u8]) -> Path<256> {
+    path(&[action, b"@", devpath])
 }
 
 /// The NIC behind eth0, unbound from its driver through sysfs and bound
@@ -1383,7 +1348,7 @@ fn head<'a>(buf: &'a mut [u8; 256], action: &[u8], devpath: &[u8]) -> &'a [u8] {
 fn test_unbind_net() {
     const N: &[u8] = b"SYSFS_UNBIND_NET";
     let mut lk = [0u8; 256];
-    let n = sys_readlink(b"/sys/class/net/eth0\0".as_ptr(), lk.as_mut_ptr(), 255);
+    let n = sys_readlink(c"/sys/class/net/eth0", lk.as_mut_ptr(), 255);
     if n < 0 {
         return if host_mode() {
             skip(N, b"no eth0")
@@ -1400,11 +1365,7 @@ fn test_unbind_net() {
     };
     let name = parent.rsplit(|&c| c == b'/').next().unwrap_or(b"");
     let mut dl = [0u8; 256];
-    let k = sys_readlink(
-        b"/sys/class/net/eth0/device/driver\0".as_ptr(),
-        dl.as_mut_ptr(),
-        255,
-    );
+    let k = sys_readlink(c"/sys/class/net/eth0/device/driver", dl.as_mut_ptr(), 255);
     // .../bus/<bus>/drivers/<drv>
     let drv = &dl[..k.max(0) as usize];
     let Some(at) = drv.windows(5).position(|w| w == b"/bus/") else {
@@ -1445,7 +1406,7 @@ fn test_unbind_net() {
     };
     let mut up = false;
     for _ in 0..300 {
-        up = file_is(b"/sys/class/net/eth0/operstate\0", b"up\n");
+        up = file_is(c"/sys/class/net/eth0/operstate", b"up\n");
         if up {
             break;
         }
@@ -1482,7 +1443,7 @@ fn test_bind_fail_nth() {
     if host_mode() {
         return skip(N, b"MemFree accounting is hk's");
     }
-    let fi = sys_open(b"/proc/self/fail-nth\0".as_ptr(), hk_syscall::O_RDWR, 0);
+    let fi = sys_open(c"/proc/self/fail-nth", hk_syscall::O_RDWR, 0);
     if fi < 0 {
         return skip(N, b"no /proc/self/fail-nth");
     }
@@ -1507,11 +1468,7 @@ fn test_bind_fail_nth() {
 /// The run of `test_bind_fail_nth`, with fail-nth at `fi`; MemFree lost
 fn bind_fail_nth(fi: i32) -> Result<i64, (&'static [u8], i64)> {
     let mut dl = [0u8; 256];
-    let k = sys_readlink(
-        b"/sys/class/net/eth0/device/driver\0".as_ptr(),
-        dl.as_mut_ptr(),
-        255,
-    );
+    let k = sys_readlink(c"/sys/class/net/eth0/device/driver", dl.as_mut_ptr(), 255);
     let drv = &dl[..k.max(0) as usize];
     let at = drv
         .windows(5)
@@ -1519,11 +1476,7 @@ fn bind_fail_nth(fi: i32) -> Result<i64, (&'static [u8], i64)> {
         .ok_or((&b"driver link"[..], k))?;
     let drv = &drv[at..];
     let mut nb = [0u8; 256];
-    let n = sys_readlink(
-        b"/sys/class/net/eth0/device\0".as_ptr(),
-        nb.as_mut_ptr(),
-        255,
-    );
+    let n = sys_readlink(c"/sys/class/net/eth0/device", nb.as_mut_ptr(), 255);
     let name = nb[..n.max(0) as usize]
         .rsplit(|&c| c == b'/')
         .next()
@@ -1543,12 +1496,11 @@ pub fn binds_failing_nth(
 ) -> Result<i64, (&'static [u8], i64)> {
     use crate::io::fault_inject::{get, set};
     use crate::mm::mm_life::meminfo;
-    let (mut bp, mut up, mut dp) = ([0u8; 256], [0u8; 256], [0u8; 256]);
-    let bind = path(&mut bp, &[b"/sys", drv, b"/bind\0"]);
-    let unbind = path(&mut up, &[b"/sys", drv, b"/unbind\0"]);
-    let link = path(&mut dp, &[b"/sys", drv, b"/", name, b"\0"]);
+    let bind = path(&[b"/sys", drv, b"/bind"]);
+    let unbind = path(&[b"/sys", drv, b"/unbind"]);
+    let link = path(&[b"/sys", drv, b"/", name]);
     let full = name.len() as i64;
-    if write_str(unbind, name) != full {
+    if write_str(&unbind, name) != full {
         return Err((b"unbind", 0));
     }
     let before = meminfo(b"MemFree:");
@@ -1557,7 +1509,7 @@ pub fn binds_failing_nth(
         if nth > BIND_MAX_NTH {
             return Err((b"no bind without a failure", i64::from(nth)));
         }
-        let fd = sys_open(bind.as_ptr(), O_WRONLY, 0);
+        let fd = sys_open(&bind, O_WRONLY, 0);
         if fd < 0 {
             return Err((b"open bind", fd));
         }
@@ -1572,20 +1524,20 @@ pub fn binds_failing_nth(
             if left != 0 {
                 break;
             }
-            if write_str(unbind, name) != full {
+            if write_str(&unbind, name) != full {
                 return Err((b"unbind after an injected bind", i64::from(nth)));
             }
-        } else if stat(link).is_ok() || there() {
+        } else if stat(&link).is_ok() || there() {
             return Err((b"failed bind left the device bound", i64::from(nth)));
         }
         nth += 1;
     }
     // MemFree with the device unbound again, as before the run
-    if write_str(unbind, name) != full {
+    if write_str(&unbind, name) != full {
         return Err((b"final unbind", 0));
     }
     let after = meminfo(b"MemFree:");
-    if write_str(bind, name) != full || !there() {
+    if write_str(&bind, name) != full || !there() {
         return Err((b"final bind", 0));
     }
     let lost = before - after;
@@ -1641,7 +1593,7 @@ fn released(fd: i32) -> Result<(), (&'static [u8], i64)> {
         return Err((b"packet send after unbind", r));
     }
     let mut b = [0u8; 4096];
-    let n = read_file(b"/proc/net/route\0", &mut b).max(0) as usize;
+    let n = read_file(c"/proc/net/route", &mut b).max(0) as usize;
     if b[..n]
         .split(|&c| c == b'\n')
         .any(|l| l.starts_with(b"eth0\t"))
@@ -1658,38 +1610,36 @@ fn unbind_rebind(
     name: &[u8],
     drv: &[u8],
 ) -> Result<(), (&'static [u8], i64)> {
-    let mut p = [0u8; 256];
-    let mut h = [0u8; 256];
     let mut buf = [0u8; 2048];
-    let unbind = path(&mut p, &[b"/sys", drv, b"/unbind\0"]);
-    let r = write_str(unbind, name);
+    let unbind = path(&[b"/sys", drv, b"/unbind"]);
+    let r = write_str(&unbind, name);
     if r != name.len() as i64 {
         return Err((b"unbind", r));
     }
-    if next_event(fd, head(&mut h, b"remove", devpath), &mut buf).is_none() {
+    if next_event(fd, head(b"remove", devpath).bytes(), &mut buf).is_none() {
         return Err((b"no remove event", 0));
     }
-    if next_event(fd, head(&mut h, b"unbind", parent), &mut buf).is_none() {
+    if next_event(fd, head(b"unbind", parent).bytes(), &mut buf).is_none() {
         return Err((b"no unbind event", 0));
     }
-    if stat(b"/sys/class/net/eth0\0").is_ok() {
+    if stat(c"/sys/class/net/eth0").is_ok() {
         return Err((b"eth0 still in sysfs", 0));
     }
     if proc_has_eth0() {
         return Err((b"eth0 still in /proc/net/dev", 0));
     }
-    if stat(path(&mut p, &[b"/sys", parent, b"/driver\0"])).is_ok() {
+    if stat(&path(&[b"/sys", parent, b"/driver"])).is_ok() {
         return Err((b"driver link stays", 0));
     }
-    let bind = path(&mut p, &[b"/sys", drv, b"/bind\0"]);
-    let r = write_str(bind, name);
+    let bind = path(&[b"/sys", drv, b"/bind"]);
+    let r = write_str(&bind, name);
     if r != name.len() as i64 {
         return Err((b"bind", r));
     }
-    if next_event(fd, head(&mut h, b"add", devpath), &mut buf).is_none() {
+    if next_event(fd, head(b"add", devpath).bytes(), &mut buf).is_none() {
         return Err((b"no add event", 0));
     }
-    if next_event(fd, head(&mut h, b"bind", parent), &mut buf).is_none() {
+    if next_event(fd, head(b"bind", parent).bytes(), &mut buf).is_none() {
         return Err((b"no bind event", 0));
     }
     if !proc_has_eth0() {
@@ -1700,7 +1650,7 @@ fn unbind_rebind(
 
 /// The first bound device of driver directory `drv` (a link, not
 /// `module`)
-fn bound_dev(drv: &[u8]) -> Option<([u8; 63], usize)> {
+fn bound_dev(drv: &CStr) -> Option<([u8; 63], usize)> {
     let devs = Names::of(drv, DT_LNK);
     let d = (0..devs.n).map(|i| devs.get(i)).find(|d| *d != b"module")?;
     let mut out = [0u8; 63];
@@ -1711,12 +1661,11 @@ fn bound_dev(drv: &[u8]) -> Option<([u8; 63], usize)> {
 /// The bound xHCI the usb-storage interface `intf` is below (its
 /// device path names the controller)
 fn storage_hc(intf: &[u8]) -> Option<([u8; 63], usize)> {
-    let mut lb = [0u8; 256];
     let mut t = [0u8; 256];
-    let p = path(&mut lb, &[b"/sys/bus/usb/drivers/usb-storage/", intf]);
-    let n = sys_readlink(p.as_ptr(), t.as_mut_ptr(), t.len() as u64);
+    let p = path(&[b"/sys/bus/usb/drivers/usb-storage/", intf]);
+    let n = sys_readlink(&p, t.as_mut_ptr(), t.len() as u64);
     let target = &t[..n.max(0) as usize];
-    let hcs = Names::of(b"/sys/bus/pci/drivers/xhci_hcd\0", DT_LNK);
+    let hcs = Names::of(c"/sys/bus/pci/drivers/xhci_hcd", DT_LNK);
     let hc = (0..hcs.n).map(|i| hcs.get(i)).find(|hc| {
         *hc != b"module"
             && target
@@ -1732,16 +1681,12 @@ fn storage_hc(intf: &[u8]) -> Option<([u8; 63], usize)> {
 /// `usb-storage` devices we always unbind the one backing `sda`).
 fn sda_storage_intf() -> Option<([u8; 63], usize)> {
     let mut lb = [0u8; 256];
-    let n = sys_readlink(
-        b"/sys/block/sda\0".as_ptr(),
-        lb.as_mut_ptr(),
-        lb.len() as u64,
-    );
+    let n = sys_readlink(c"/sys/block/sda", lb.as_mut_ptr(), lb.len() as u64);
     if n <= 0 {
-        return bound_dev(b"/sys/bus/usb/drivers/usb-storage\0");
+        return bound_dev(c"/sys/bus/usb/drivers/usb-storage");
     }
     let target = &lb[..n as usize];
-    let devs = Names::of(b"/sys/bus/usb/drivers/usb-storage\0", DT_LNK);
+    let devs = Names::of(c"/sys/bus/usb/drivers/usb-storage", DT_LNK);
     let d = (0..devs.n).map(|i| devs.get(i)).find(|d| {
         *d != b"module"
             && target
@@ -1771,7 +1716,7 @@ fn wait_event(fd: i32, action: &[u8], tail: &[u8]) -> bool {
 
 /// The first sector of /dev/sda
 fn sda_sector() -> Option<[u8; 512]> {
-    let fd = sys_open(b"/dev/sda\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/dev/sda", O_RDONLY, 0);
     if fd < 0 {
         return None;
     }
@@ -1797,8 +1742,7 @@ fn usb_unbind_rebind<'a>(
     sector: &[u8; 512],
 ) -> Result<(), (&'static [u8], i64)> {
     let tail = |t: &'a [u8]| if t.is_empty() { dev } else { t };
-    let mut b = [0u8; 256];
-    if write_str(path(&mut b, &[drv, b"unbind"]), dev) != dev.len() as i64 {
+    if write_str(&path(&[drv, b"unbind"]), dev) != dev.len() as i64 {
         return Err((b"unbind write", 0));
     }
     for (i, (a, t)) in down.iter().enumerate() {
@@ -1806,20 +1750,16 @@ fn usb_unbind_rebind<'a>(
             return Err((b"unbind event", i as i64));
         }
     }
-    let gone: [&[u8]; 3] = [
-        b"/sys/block/sda\0",
-        b"/sys/class/block/sda\0",
-        b"/dev/sda\0",
-    ];
+    let gone: [&CStr; 3] = [c"/sys/block/sda", c"/sys/class/block/sda", c"/dev/sda"];
     for (i, p) in gone.iter().enumerate() {
         if stat(p).is_ok() {
             return Err((b"disk still there", i as i64));
         }
     }
-    if stat(path(&mut b, &[drv, dev])).is_ok() {
+    if stat(&path(&[drv, dev])).is_ok() {
         return Err((b"driver link left", 0));
     }
-    if write_str(path(&mut b, &[drv, b"bind"]), dev) != dev.len() as i64 {
+    if write_str(&path(&[drv, b"bind"]), dev) != dev.len() as i64 {
         return Err((b"bind write", 0));
     }
     for (i, (a, t)) in up.iter().enumerate() {
@@ -1846,7 +1786,7 @@ fn dec(b: &[u8]) -> usize {
 fn test_usb_busnum() {
     const N: &[u8] = b"SYSFS_USB_BUSNUM";
     let drv: &[u8] = b"/sys/bus/pci/drivers/xhci_hcd/";
-    let hcs = Names::of(b"/sys/bus/pci/drivers/xhci_hcd\0", DT_LNK);
+    let hcs = Names::of(c"/sys/bus/pci/drivers/xhci_hcd", DT_LNK);
     let mut seen = [false; 64];
     let mut nhc = 0;
     for i in 0..hcs.n {
@@ -1855,20 +1795,15 @@ fn test_usb_busnum() {
             continue;
         }
         nhc += 1;
-        let mut pb = [0u8; 256];
-        let kids = Names::of(path(&mut pb, &[drv, hc]), DT_DIR);
+        let kids = Names::of(&path(&[drv, hc]), DT_DIR);
         let mut hubs = 0;
         for k in 0..kids.n {
             let Some(num) = kids.get(k).strip_prefix(b"usb") else {
                 continue;
             };
             let want = dec(num);
-            let mut b = [0u8; 256];
             let mut v = [0u8; 16];
-            let n = read_file(
-                path(&mut b, &[drv, hc, b"/", kids.get(k), b"/busnum"]),
-                &mut v,
-            );
+            let n = read_file(&path(&[drv, hc, b"/", kids.get(k), b"/busnum"]), &mut v);
             let got = if n > 0 { dec(&v[..n as usize]) } else { 0 };
             if want == 0 || want >= seen.len() || got != want || seen[want] {
                 return fail_why(N, b"busnum", (i * 1000 + got) as i64);
@@ -1889,8 +1824,7 @@ fn test_usb_busnum() {
 
 /// `/usbN` of the controller `hc`'s first root hub
 fn first_root_hub(hc: &[u8]) -> Option<([u8; 8], usize)> {
-    let mut pb = [0u8; 256];
-    let kids = Names::of(path(&mut pb, &[b"/sys/bus/pci/devices/", hc]), DT_DIR);
+    let kids = Names::of(&path(&[b"/sys/bus/pci/devices/", hc]), DT_DIR);
     let n = (0..kids.n)
         .filter_map(|k| kids.get(k).strip_prefix(b"usb").map(dec))
         .min()
@@ -1910,9 +1844,8 @@ fn first_root_hub(hc: &[u8]) -> Option<([u8; 8], usize)> {
 /// later
 fn usb_unbind_pending_scan(intf: &[u8]) -> Result<(), (&'static [u8], i64)> {
     let drv = b"/sys/bus/usb/drivers/usb-storage/";
-    let mut b = [0u8; 256];
     for op in [&b"unbind"[..], b"bind", b"unbind"] {
-        if write_str(path(&mut b, &[drv, op]), intf) != intf.len() as i64 {
+        if write_str(&path(&[drv, op]), intf) != intf.len() as i64 {
             return Err((b"pending scan: write", 0));
         }
     }
@@ -1922,10 +1855,10 @@ fn usb_unbind_pending_scan(intf: &[u8]) -> Result<(), (&'static [u8], i64)> {
         tv_nsec: 500_000_000,
     };
     hk_syscall::sys_nanosleep(&t, core::ptr::null_mut());
-    if stat(b"/sys/block/sda\0").is_ok() {
+    if stat(c"/sys/block/sda").is_ok() {
         return Err((b"pending scan: disk of an unbound device", 0));
     }
-    if write_str(path(&mut b, &[drv, b"bind"]), intf) != intf.len() as i64 || !wait_usb_disks() {
+    if write_str(&path(&[drv, b"bind"]), intf) != intf.len() as i64 || !wait_usb_disks() {
         return Err((b"pending scan: disk after bind", 0));
     }
     Ok(())
@@ -1984,12 +1917,9 @@ fn test_unbind_usb() {
         )
         .map_err(|(why, v)| (why, v + 100))
     })
-    .and_then(|()| {
-        let mut p = [0u8; 256];
-        match stat(path(&mut p, &[b"/sys/bus/usb/devices", hub])) {
-            Ok(_) => Ok(()),
-            Err(e) => Err((&b"root hub after bind"[..], e)),
-        }
+    .and_then(|()| match stat(&path(&[b"/sys/bus/usb/devices", hub])) {
+        Ok(_) => Ok(()),
+        Err(e) => Err((&b"root hub after bind"[..], e)),
     });
     sys_close(fd as u64);
     match r {
@@ -2004,7 +1934,7 @@ fn test_unbind_usb() {
 fn test_console() {
     const N: &[u8] = b"SYSFS_CONSOLE";
     let mut b = [0u8; 256];
-    let n = read_file(b"/sys/class/tty/console/active\0", &mut b);
+    let n = read_file(c"/sys/class/tty/console/active", &mut b);
     if n < 2 || b[n as usize - 1] != b'\n' {
         return fail_why(N, b"active format", n);
     }
@@ -2013,11 +1943,7 @@ fn test_console() {
     let mut last_dev = [0u8; 32];
     let mut last_dev_len = 0usize;
     for name in b[..n as usize - 1].split(|&c| c == b' ') {
-        let mut p = [0u8; 256];
-        let dn = read_file(
-            path(&mut p, &[b"/sys/class/tty/", name, b"/dev\0"]),
-            &mut last_dev,
-        );
+        let dn = read_file(&path(&[b"/sys/class/tty/", name, b"/dev"]), &mut last_dev);
         if name.is_empty() || dn <= 1 {
             return fail_why(N, b"console tty", count);
         }
@@ -2028,7 +1954,7 @@ fn test_console() {
 
     // Cross-check the preferred (last) active tty against /proc/consoles
     let mut pc = [0u8; 1024];
-    let pn = read_file(b"/proc/consoles\0", &mut pc);
+    let pn = read_file(c"/proc/consoles", &mut pc);
     if pn <= 0 {
         return fail_why(N, b"proc consoles read", pn);
     }
@@ -2074,17 +2000,13 @@ fn test_console() {
 fn test_new_id() {
     const N: &[u8] = b"SYSFS_NEW_ID";
     let pci = b"/sys/bus/pci/drivers/virtio-pci/";
-    let mut b = [0u8; 256];
-    if stat(path(&mut b, &[pci, b"new_id\0"])).is_err() {
+    if stat(&path(&[pci, b"new_id"])).is_err() {
         if host_mode() {
             return crate::helpers::skip(N, b"no virtio-pci driver");
         }
         return fail_why(N, b"virtio-pci new_id", 0);
     }
-    let w = |f: &[u8], d: &[u8]| {
-        let mut b = [0u8; 256];
-        write_str(path(&mut b, &[pci, f, b"\0"]), d)
-    };
+    let w = |f: &[u8], d: &[u8]| write_str(&path(&[pci, f]), d);
     let steps: [(&[u8], &[u8], i64); 7] = [
         (b"new_id", b"1af4 1000\n", -17),
         (b"new_id", b"1234 5678\n", 10),
@@ -2101,18 +2023,17 @@ fn test_new_id() {
         }
     }
     let usb = b"/sys/bus/usb/drivers/usb-storage/";
-    if stat(path(&mut b, &[usb, b"new_id\0"])).is_ok() {
-        let mut p = [0u8; 256];
-        if write_str(path(&mut p, &[usb, b"new_id\0"]), b"1234 5678\n") != 10
-            || write_str(path(&mut p, &[usb, b"remove_id\0"]), b"1234 5678\n") != 10
-            || write_str(path(&mut p, &[usb, b"remove_id\0"]), b"1234\n") != -22
+    if stat(&path(&[usb, b"new_id"])).is_ok() {
+        if write_str(&path(&[usb, b"new_id"]), b"1234 5678\n") != 10
+            || write_str(&path(&[usb, b"remove_id"]), b"1234 5678\n") != 10
+            || write_str(&path(&[usb, b"remove_id"]), b"1234\n") != -22
         {
             return fail_why(N, b"usb", 0);
         }
     } else if !host_mode() {
         return fail_why(N, b"usb-storage new_id", 0);
     }
-    if stat(b"/sys/bus/usb/drivers/usb/new_id\0").is_ok() {
+    if stat(c"/sys/bus/usb/drivers/usb/new_id").is_ok() {
         return fail_why(N, b"usb generic new_id", 0);
     }
     pass(N);

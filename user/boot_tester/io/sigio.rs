@@ -39,6 +39,8 @@
 //!   keeps the stop until kill(-pgrp, SIGKILL), which its tracer's wait
 //!   reports
 
+use crate::path::Path;
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use crate::helpers::{msleep, print, print_num, println};
@@ -316,31 +318,7 @@ static READER: AtomicI64 = AtomicI64::new(0);
 /// `sig` pending, process-wide or for its main thread, in
 /// /proc/`pid`/status (ShdPnd, SigPnd); None if unreadable
 fn proc_pending(pid: i64, sig: u32) -> Option<bool> {
-    let mut path = [0u8; 32];
-    let mut n = 0;
-    for &c in b"/proc/" {
-        path[n] = c;
-        n += 1;
-    }
-    let mut digits = [0u8; 20];
-    let (mut d, mut v) = (0, pid as u64);
-    loop {
-        digits[d] = b'0' + (v % 10) as u8;
-        d += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    while d > 0 {
-        d -= 1;
-        path[n] = digits[d];
-        n += 1;
-    }
-    for &c in b"/status\0" {
-        path[n] = c;
-        n += 1;
-    }
+    let path: Path = Path::new().add(b"/proc/").add(pid).add(b"/status");
     let mut buf = [0u8; 2048];
     let len = crate::helpers::read_file(&path, &mut buf);
     if len <= 0 {
@@ -437,11 +415,11 @@ fn test_read_eintr() {
 /// The write end armed: splicing half a buffer to a file sends no
 /// POLL_OUT, splicing the rest (the buffer freed) does
 fn test_splice_out() {
-    const PATH: &[u8] = b"/tmp/sigio_splice\0";
+    const PATH: &CStr = c"/tmp/sigio_splice";
     let null = core::ptr::null_mut();
     let old = block(bit(SIGIO));
     let p = pipe();
-    let out = sys_open(PATH.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o600) as i32;
+    let out = sys_open(PATH, O_CREAT | O_RDWR | O_TRUNC, 0o600) as i32;
     arm(p[1]);
     sys_write(p[1] as u64, b"abcdefgh".as_ptr(), 8);
     let half = sys_splice(p[0], null, out, null, 4, 0);
@@ -449,7 +427,7 @@ fn test_splice_out() {
     let rest = sys_splice(p[0], null, out, null, 4, 0);
     let got = take(SIGIO);
     sys_close(out as u64);
-    sys_unlink(PATH.as_ptr());
+    sys_unlink(PATH);
     close2(p);
     setmask(old);
     let ok = out >= 0 && half == 4 && none == EAGAIN && rest == 4 && got == SIGIO as i64;
@@ -467,16 +445,16 @@ fn test_splice_out() {
 }
 
 fn test_fifo() {
-    const PATH: &[u8] = b"/tmp/sigio_fifo\0";
-    sys_unlink(PATH.as_ptr());
-    let mk = sys_mknod(PATH.as_ptr(), S_IFIFO | 0o666, 0);
-    let fd = sys_open(PATH.as_ptr(), O_RDWR | O_NONBLOCK, 0) as i32;
+    const PATH: &CStr = c"/tmp/sigio_fifo";
+    sys_unlink(PATH);
+    let mk = sys_mknod(PATH, S_IFIFO | 0o666, 0);
+    let fd = sys_open(PATH, O_RDWR | O_NONBLOCK, 0) as i32;
     let old = block(bit(SIGIO));
     let armed = arm(fd);
     sys_write(fd as u64, b"x".as_ptr(), 1);
     let got = take(SIGIO);
     sys_close(fd as u64);
-    sys_unlink(PATH.as_ptr());
+    sys_unlink(PATH);
     setmask(old);
     let ok = mk == 0 && armed == 0 && got == SIGIO as i64;
     report(
@@ -859,11 +837,11 @@ fn test_tcp_disconnect() {
 /// The serial tty (ttyS0 on x86, ttyAMA0 on arm64)
 fn open_serial() -> i32 {
     let fl = O_RDWR | O_NOCTTY | O_NONBLOCK;
-    let fd = sys_open(b"/dev/ttyS0\0".as_ptr(), fl, 0);
+    let fd = sys_open(c"/dev/ttyS0", fl, 0);
     if fd >= 0 {
         return fd as i32;
     }
-    sys_open(b"/dev/ttyAMA0\0".as_ptr(), fl, 0) as i32
+    sys_open(c"/dev/ttyAMA0", fl, 0) as i32
 }
 
 /// In a new session (no controlling tty): exit 0 if FIOASYNC armed the
@@ -920,14 +898,14 @@ fn test_notify() {
 
 /// A regular tmpfs file has no fasync
 fn test_no_fasync() {
-    let fd = sys_open(b"/tmp/sigio_file\0".as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
+    let fd = sys_open(c"/tmp/sigio_file", O_RDWR | O_CREAT, 0o644) as i32;
     let on = 1i32;
     let ioc = sys_ioctl(fd, FIOASYNC as u64, &on as *const i32 as u64);
     let fl = sys_fcntl(fd, F_GETFL, 0) as u64;
     let set = sys_fcntl(fd, F_SETFL, fl | O_ASYNC);
     let after = sys_fcntl(fd, F_GETFL, 0) as u64 & O_ASYNC;
     sys_close(fd as u64);
-    sys_unlink(b"/tmp/sigio_file\0".as_ptr());
+    sys_unlink(c"/tmp/sigio_file");
     let ok = ioc == ENOTTY && set == 0 && after == 0;
     report(
         b"SIGIO_NO_FASYNC",

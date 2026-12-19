@@ -26,6 +26,7 @@
 
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
+use core::ffi::CStr;
 use hk_syscall::{IN_CLOEXEC, IN_CREATE, IN_DELETE, IN_MODIFY, IN_NONBLOCK};
 use hk_syscall::{sys_close, sys_inotify_add_watch, sys_inotify_init1, sys_inotify_rm_watch};
 
@@ -81,12 +82,8 @@ const IN_IGNORED: u32 = 0x8000;
 const IN_ISDIR: u32 = 0x4000_0000;
 
 /// An empty file at `path`
-fn touch(path: &[u8]) -> i64 {
-    let fd = hk_syscall::sys_open(
-        path.as_ptr(),
-        hk_syscall::O_CREAT | hk_syscall::O_WRONLY,
-        0o644,
-    );
+fn touch(path: &CStr) -> i64 {
+    let fd = hk_syscall::sys_open(path, hk_syscall::O_CREAT | hk_syscall::O_WRONLY, 0o644);
     if fd >= 0 {
         sys_close(fd as u64);
     }
@@ -94,31 +91,31 @@ fn touch(path: &[u8]) -> i64 {
 }
 
 fn test_inotify_unmount() {
-    let mp = b"/tmp/inu\0";
-    hk_syscall::sys_mkdir(mp.as_ptr(), 0o755);
+    let mp = c"/tmp/inu";
+    hk_syscall::sys_mkdir(mp, 0o755);
     let fd = sys_inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     let r = unmount(fd as i32, mp);
-    hk_syscall::sys_umount2(mp.as_ptr(), 0);
-    hk_syscall::sys_rmdir(mp.as_ptr());
+    hk_syscall::sys_umount2(mp, 0);
+    hk_syscall::sys_rmdir(mp);
     if fd >= 0 {
         sys_close(fd as u64);
     }
     crate::harness::report_r(b"INOTIFY_UNMOUNT", r);
 }
 
-fn unmount(fd: i32, mp: &[u8]) -> crate::harness::R {
+fn unmount(fd: i32, mp: &CStr) -> crate::harness::R {
     use crate::harness::check;
     check(b"init1", fd >= 0, i64::from(fd))?;
-    let m = hk_syscall::sys_mount(b"none\0".as_ptr(), mp.as_ptr(), b"ramfs\0".as_ptr(), 0, 0);
+    let m = hk_syscall::sys_mount(Some(c"none"), mp, Some(c"ramfs"), 0, 0);
     check(b"mount", m == 0, m)?;
-    check(b"create", touch(b"/tmp/inu/f\0") >= 0, -1)?;
-    let wd_dir = sys_inotify_add_watch(fd, mp.as_ptr(), IN_CREATE);
-    let wd_file = sys_inotify_add_watch(fd, b"/tmp/inu/f\0".as_ptr(), IN_MODIFY);
+    check(b"create", touch(c"/tmp/inu/f") >= 0, -1)?;
+    let wd_dir = sys_inotify_add_watch(fd, mp, IN_CREATE);
+    let wd_file = sys_inotify_add_watch(fd, c"/tmp/inu/f", IN_MODIFY);
     check(b"watch dir", wd_dir > 0, wd_dir)?;
     check(b"watch file", wd_file > 0, wd_file)?;
     let (_, before) = events(fd);
     check(b"nothing before umount", before == 0, before as i64)?;
-    let u = hk_syscall::sys_umount2(mp.as_ptr(), 0);
+    let u = hk_syscall::sys_umount2(mp, 0);
     check(b"umount", u == 0, u)?;
     let (ev, n) = events(fd);
     let ev = &ev[..n];
@@ -141,17 +138,17 @@ fn unmount(fd: i32, mp: &[u8]) -> crate::harness::R {
 
 fn test_inotify_mntns_exit() {
     let fd = sys_inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    let mp = b"/tmp/inns\0";
-    hk_syscall::sys_mkdir(mp.as_ptr(), 0o755);
+    let mp = c"/tmp/inns";
+    hk_syscall::sys_mkdir(mp, 0o755);
     let r = mntns_exit(fd as i32, mp);
-    hk_syscall::sys_rmdir(mp.as_ptr());
+    hk_syscall::sys_rmdir(mp);
     if fd >= 0 {
         sys_close(fd as u64);
     }
     crate::harness::report_r(b"INOTIFY_MNTNS_EXIT", r);
 }
 
-fn mntns_exit(fd: i32, mp: &[u8]) -> crate::harness::R {
+fn mntns_exit(fd: i32, mp: &CStr) -> crate::harness::R {
     use crate::harness::check;
     /// unshare(2) flag, mount(2) flags
     const CLONE_NEWNS: u64 = 0x2_0000;
@@ -166,22 +163,13 @@ fn mntns_exit(fd: i32, mp: &[u8]) -> crate::harness::R {
         // inotify descriptor
         let step = if hk_syscall::sys_unshare(CLONE_NEWNS) != 0 {
             1
-        } else if hk_syscall::sys_mount(
-            core::ptr::null(),
-            b"/\0".as_ptr(),
-            core::ptr::null(),
-            MS_REC | MS_PRIVATE,
-            0,
-        ) != 0
-        {
+        } else if hk_syscall::sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0 {
             2
-        } else if hk_syscall::sys_mount(b"none\0".as_ptr(), mp.as_ptr(), b"ramfs\0".as_ptr(), 0, 0)
-            != 0
-        {
+        } else if hk_syscall::sys_mount(Some(c"none"), mp, Some(c"ramfs"), 0, 0) != 0 {
             3
-        } else if touch(b"/tmp/inns/f\0") < 0 {
+        } else if touch(c"/tmp/inns/f") < 0 {
             4
-        } else if sys_inotify_add_watch(fd, b"/tmp/inns/f\0".as_ptr(), IN_MODIFY) <= 0 {
+        } else if sys_inotify_add_watch(fd, c"/tmp/inns/f", IN_MODIFY) <= 0 {
             5
         } else {
             0
@@ -201,8 +189,8 @@ fn mntns_exit(fd: i32, mp: &[u8]) -> crate::harness::R {
 fn test_inotify_delete_self() {
     let fd = sys_inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     let r = delete_self(fd as i32);
-    hk_syscall::sys_unlink(b"/tmp/inds_a\0".as_ptr());
-    hk_syscall::sys_unlink(b"/tmp/inds_b\0".as_ptr());
+    hk_syscall::sys_unlink(c"/tmp/inds_a");
+    hk_syscall::sys_unlink(c"/tmp/inds_b");
     if fd >= 0 {
         sys_close(fd as u64);
     }
@@ -212,22 +200,22 @@ fn test_inotify_delete_self() {
 fn delete_self(fd: i32) -> crate::harness::R {
     use crate::harness::check;
     check(b"init1", fd >= 0, i64::from(fd))?;
-    let (a, b) = (b"/tmp/inds_a\0", b"/tmp/inds_b\0");
+    let (a, b) = (c"/tmp/inds_a", c"/tmp/inds_b");
     check(b"create", touch(a) >= 0 && touch(b) >= 0, -1)?;
-    let wa = sys_inotify_add_watch(fd, a.as_ptr(), IN_DELETE_SELF);
-    let wb = sys_inotify_add_watch(fd, b.as_ptr(), IN_DELETE_SELF);
+    let wa = sys_inotify_add_watch(fd, a, IN_DELETE_SELF);
+    let wb = sys_inotify_add_watch(fd, b, IN_DELETE_SELF);
     check(b"watch", wa > 0 && wb > 0 && wa != wb, wb)?;
     // a: no other holder
-    check(b"unlink a", hk_syscall::sys_unlink(a.as_ptr()) == 0, -1)?;
+    check(b"unlink a", hk_syscall::sys_unlink(a) == 0, -1)?;
     let (ev, n) = events(fd);
     let (m, k) = of(&ev[..n], wa);
     check(b"a events", n == 2 && k == 2, n as i64)?;
     check(b"a IN_DELETE_SELF", m[0] == IN_DELETE_SELF, i64::from(m[0]))?;
     check(b"a IN_IGNORED", m[1] == IN_IGNORED, i64::from(m[1]))?;
     // b: open across the unlink, so only its close lets the inode go
-    let ob = hk_syscall::sys_open(b.as_ptr(), hk_syscall::O_RDONLY, 0);
+    let ob = hk_syscall::sys_open(b, hk_syscall::O_RDONLY, 0);
     check(b"open b", ob >= 0, ob)?;
-    check(b"unlink b", hk_syscall::sys_unlink(b.as_ptr()) == 0, -1)?;
+    check(b"unlink b", hk_syscall::sys_unlink(b) == 0, -1)?;
     let (_, early) = events(fd);
     check(b"b open: no event", early == 0, early as i64)?;
     sys_close(ob as u64);
@@ -251,20 +239,20 @@ fn test_inotify_cross_fs() {
 fn cross_fs(fd: i32) -> crate::harness::R {
     use crate::harness::check;
     check(b"init1", fd >= 0, i64::from(fd))?;
-    let add = |p: &[u8]| sys_inotify_add_watch(fd, p.as_ptr(), IN_CREATE);
-    let proc = add(b"/proc\0");
-    let sys = add(b"/sys\0");
-    let root = add(b"/\0");
+    let add = |p: &CStr| sys_inotify_add_watch(fd, p, IN_CREATE);
+    let proc = add(c"/proc");
+    let sys = add(c"/sys");
+    let root = add(c"/");
     check(b"add /proc", proc > 0, proc)?;
     check(b"add /sys", sys > 0, sys)?;
     check(b"add /", root > 0, root)?;
     check(b"/sys has its own wd", sys != proc, sys)?;
     check(b"/ has its own wd", root != proc && root != sys, root)?;
-    check(b"re-add /sys", add(b"/sys\0") == sys, add(b"/sys\0"))?;
+    check(b"re-add /sys", add(c"/sys") == sys, add(c"/sys"))?;
     let rm = sys_inotify_rm_watch(fd, proc as i32);
     check(b"rm /proc", rm == 0, rm)?;
-    check(b"/sys kept", add(b"/sys\0") == sys, add(b"/sys\0"))?;
-    let again = add(b"/proc\0");
+    check(b"/sys kept", add(c"/sys") == sys, add(c"/sys"))?;
+    let again = add(c"/proc");
     check(
         b"new /proc wd",
         again > 0 && again != proc && again != sys,
@@ -272,10 +260,10 @@ fn cross_fs(fd: i32) -> crate::harness::R {
     )
 }
 
-const MAX_WATCHES: &[u8] = b"/proc/sys/fs/inotify/max_user_watches\0";
+const MAX_WATCHES: &CStr = c"/proc/sys/fs/inotify/max_user_watches";
 
-fn write_str(path: &[u8], s: &[u8]) -> i64 {
-    let fd = hk_syscall::sys_open(path.as_ptr(), hk_syscall::O_WRONLY, 0);
+fn write_str(path: &CStr, s: &[u8]) -> i64 {
+    let fd = hk_syscall::sys_open(path, hk_syscall::O_WRONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -285,7 +273,7 @@ fn write_str(path: &[u8], s: &[u8]) -> i64 {
 }
 
 /// Directories to watch, one file system (distinct inodes)
-const WDIRS: [&[u8]; 4] = [b"/iw_a\0", b"/iw_b\0", b"/iw_c\0", b"/iw_d\0"];
+const WDIRS: [&CStr; 4] = [c"/iw_a", c"/iw_b", c"/iw_c", c"/iw_d"];
 
 /// As uid 4243 with a limit of 3: 3 watches, the 4th, then the 4th
 /// again after one is removed
@@ -295,7 +283,7 @@ fn max_watches_child() -> i32 {
         return 1;
     }
     let fd = sys_inotify_init1(0) as i32;
-    let w = |p: &[u8]| sys_inotify_add_watch(fd, p.as_ptr(), IN_CREATE);
+    let w = |p: &CStr| sys_inotify_add_watch(fd, p, IN_CREATE);
     let a = w(WDIRS[0]);
     if a < 0 || w(WDIRS[1]) < 0 || w(WDIRS[2]) < 0 {
         return 2;
@@ -318,7 +306,7 @@ fn test_inotify_max_user_watches() {
         return;
     }
     for d in WDIRS {
-        hk_syscall::sys_mkdir(d.as_ptr(), 0o755);
+        hk_syscall::sys_mkdir(d, 0o755);
     }
     let pid = hk_syscall::sys_fork();
     if pid == 0 {
@@ -328,7 +316,7 @@ fn test_inotify_max_user_watches() {
     hk_syscall::sys_wait4(pid, &mut st, 0, 0);
     write_str(MAX_WATCHES, &old[..n as usize]);
     for d in WDIRS {
-        hk_syscall::sys_rmdir(d.as_ptr());
+        hk_syscall::sys_rmdir(d);
     }
     crate::harness::report_step(
         b"INOTIFY_MAX_USER_WATCHES",
@@ -405,8 +393,8 @@ fn test_inotify_add_watch() {
     }
 
     // Watch /tmp directory
-    let path = b"/tmp\0";
-    let wd = sys_inotify_add_watch(fd as i32, path.as_ptr(), IN_CREATE | IN_DELETE | IN_MODIFY);
+    let path = c"/tmp";
+    let wd = sys_inotify_add_watch(fd as i32, path, IN_CREATE | IN_DELETE | IN_MODIFY);
     if wd < 0 {
         print(b"INOTIFY_ADD_WATCH:FAIL: add_watch returned ");
         print_num(wd);
@@ -436,8 +424,8 @@ fn test_inotify_rm_watch() {
     }
 
     // Add a watch first
-    let path = b"/tmp\0";
-    let wd = sys_inotify_add_watch(fd as i32, path.as_ptr(), IN_CREATE);
+    let path = c"/tmp";
+    let wd = sys_inotify_add_watch(fd as i32, path, IN_CREATE);
     if wd < 0 {
         print(b"INOTIFY_RM_WATCH:FAIL: add_watch returned ");
         print_num(wd);
@@ -472,8 +460,8 @@ fn test_inotify_rm_watch() {
 /// Test inotify operations with invalid fd
 fn test_inotify_invalid_fd() {
     // Try add_watch with invalid fd
-    let path = b"/tmp\0";
-    let ret = sys_inotify_add_watch(9999, path.as_ptr(), IN_CREATE);
+    let path = c"/tmp";
+    let ret = sys_inotify_add_watch(9999, path, IN_CREATE);
     if ret != -9 {
         // EBADF
         print(b"INOTIFY_INVALID_FD:FAIL: add_watch bad fd returned ");

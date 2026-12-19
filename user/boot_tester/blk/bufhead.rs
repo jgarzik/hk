@@ -40,8 +40,7 @@ pub fn run_tests() {
 }
 
 fn open_dev(d: &BlkDev, flags: u32) -> i64 {
-    let mut p = [0u8; 48];
-    sys_open(d.path(&mut p).as_ptr(), flags, 0)
+    sys_open(&d.path(), flags, 0)
 }
 
 fn bsz(fd: i64) -> i32 {

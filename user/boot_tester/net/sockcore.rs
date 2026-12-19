@@ -5,6 +5,7 @@
 //! ports, SO_REUSEPORT owner, unique four-tuples, ephemeral port
 //! parity), nonblocking connect with SO_ERROR.
 
+use crate::path::Path;
 use hk_syscall::{
     AF_INET, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SockAddrIn, Stat, sys_accept, sys_bind,
     sys_close, sys_connect, sys_exit, sys_fork, sys_fstat, sys_getpeername, sys_getsockname,
@@ -61,26 +62,9 @@ fn test_proc_fd() {
     let mut t = T::new(b"SOCKCORE_PROC_FD");
     let fd = udp();
     let (_, _, i) = ino(fd);
-    let mut path = *b"/proc/self/fd/\0\0\0\0\0\0";
-    let mut n = 14;
-    let mut digits = [0u8; 6];
-    let mut k = 0;
-    let mut v = fd as u32;
-    loop {
-        digits[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    while k > 0 {
-        k -= 1;
-        path[n] = digits[k];
-        n += 1;
-    }
+    let path: Path = Path::new().add(b"/proc/self/fd/").add(fd);
     let mut buf = [0u8; 64];
-    let r = sys_readlink(path.as_ptr(), buf.as_mut_ptr(), buf.len() as u64);
+    let r = sys_readlink(&path, buf.as_mut_ptr(), buf.len() as u64);
     let mut want = [0u8; 40];
     let w = fmt_socket(&mut want, i);
     t.ok(b"readlink", r == w as i64 && buf[..w] == want[..w], r);
@@ -516,10 +500,10 @@ fn refused_diag(fd: i32, dead: u16, ev: i16) {
     }
     println(b"");
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DIAG) };
-    let n = read_file(b"/proc/sys/net/ipv4/ip_local_port_range\0", buf);
+    let n = read_file(c"/proc/sys/net/ipv4/ip_local_port_range", buf);
     print(b"  range: ");
     println(&buf[..n.max(0) as usize]);
-    let n = read_file(b"/proc/net/tcp\0", buf);
+    let n = read_file(c"/proc/net/tcp", buf);
     let mut want = *b":0000 ";
     for i in 0..4 {
         let d = ((dead >> (12 - 4 * i)) & 15) as u8;

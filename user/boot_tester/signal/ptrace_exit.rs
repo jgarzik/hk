@@ -270,7 +270,7 @@ fn chld_pending(pid: i64) -> bool {
 
 /// The state letter in /proc/<pid>/stat, or 0
 pub(crate) fn stat_state(pid: i64) -> u8 {
-    let path = crate::exec::exec_identity::proc_path(pid, b"stat\0");
+    let path = crate::exec::exec_identity::proc_path(pid, b"stat");
     let mut b = [0u8; 128];
     let n = read_file(&path, &mut b);
     if n <= 0 {

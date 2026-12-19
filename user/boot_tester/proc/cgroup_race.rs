@@ -67,6 +67,7 @@
 //! Runs after cgroup.rs, which mounts cgroup2 at /sys/fs/cgroup and
 //! enables +pids at the root.
 
+use crate::path::Path;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::harness::report_step;
@@ -108,9 +109,8 @@ const CLONE_NEWCGROUP: u64 = 0x0200_0000;
 
 /// Paths seen from a cgroup namespace (in children, which unshare it)
 fn ns_path() -> i64 {
-    let mut b = [0u8; 96];
     for c in [&b"nsa"[..], b"nb", b"nb/d", b"nc"] {
-        sys_mkdir(path(&mut b, c, b"").as_ptr(), 0o755);
+        sys_mkdir(&path(c, b""), 0o755);
     }
     let rooted_at_root = in_child(|| {
         if sys_unshare(CLONE_NEWCGROUP) != 0 {
@@ -156,15 +156,14 @@ fn ns_path() -> i64 {
 /// removed; a name with a newline is EINVAL (Linux cgroup_mkdir)
 fn name_bytes() -> i64 {
     const C: &[u8] = b"nb\xff\x80";
-    let mut b = [0u8; 96];
-    if sys_mkdir(path(&mut b, b"nb\nx", b"").as_ptr(), 0o755) != EINVAL {
+    if sys_mkdir(&path(b"nb\nx", b""), 0o755) != EINVAL {
         remove_cgroup(b"nb\nx");
         return 1;
     }
-    if sys_mkdir(path(&mut b, C, b"").as_ptr(), 0o755) != 0 {
+    if sys_mkdir(&path(C, b""), 0o755) != 0 {
         return 2;
     }
-    let fd = sys_open(path(&mut b, C, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(&path(C, b""), O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         remove_cgroup(C);
         return 3;
@@ -183,7 +182,7 @@ fn name_bytes() -> i64 {
         remove_cgroup(C);
         return 3 + step;
     }
-    if sys_rmdir(path(&mut b, C, b"").as_ptr()) != 0 {
+    if sys_rmdir(&path(C, b"")) != 0 {
         return 6;
     }
     0
@@ -192,8 +191,7 @@ fn name_bytes() -> i64 {
 /// In a child's new pid namespace, its init writes "1" to cgroup.procs
 fn procs_pidns() -> i64 {
     const C: &[u8] = b"pl_ns";
-    let mut b = [0u8; 96];
-    sys_mkdir(path(&mut b, C, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(C, b""), 0o755);
     let step = in_child(|| {
         if sys_unshare(CLONE_NEWPID) != 0 {
             return 1;
@@ -227,7 +225,7 @@ fn procs_pidns() -> i64 {
 
 /// /proc/self/cgroup ends with `tail`
 fn self_in(tail: &[u8]) -> bool {
-    let fd = sys_open(b"/proc/self/cgroup\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/cgroup", O_RDONLY, 0);
     if fd < 0 {
         return false;
     }
@@ -278,8 +276,7 @@ fn read_max_event(name: &[u8], file: &[u8]) -> i64 {
 /// clone3(CLONE_INTO_CGROUP) into `name`; the child exits at once.
 /// The result (EAGAIN when refused)
 fn clone_into(name: &[u8]) -> i64 {
-    let mut b = [0u8; 96];
-    let fd = sys_open(path(&mut b, name, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(&path(name, b""), O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         return fd;
     }
@@ -304,10 +301,9 @@ fn clone_into(name: &[u8]) -> i64 {
 fn pids_events() -> i64 {
     const P: &[u8] = b"pev";
     const C: &[u8] = b"pev/c";
-    let mut b = [0u8; 96];
-    sys_mkdir(path(&mut b, P, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(P, b""), 0o755);
     write_file(P, b"cgroup.subtree_control", b"+pids");
-    sys_mkdir(path(&mut b, C, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(C, b""), 0o755);
     let step = (|| {
         let ev = |cg, f| read_max_event(cg, f);
         if write_file(C, b"pids.max", b"0") < 0 {
@@ -341,15 +337,14 @@ fn pids_events() -> i64 {
         }
         0
     })();
-    sys_rmdir(path(&mut b, C, b"").as_ptr());
-    sys_rmdir(path(&mut b, P, b"").as_ptr());
+    sys_rmdir(&path(C, b""));
+    sys_rmdir(&path(P, b""));
     step
 }
 
 /// The whole of `file` of cgroup `name` in `d`; its length or -errno
 fn read_raw(name: &[u8], file: &[u8], d: &mut [u8]) -> i64 {
-    let mut b = [0u8; 96];
-    let fd = sys_open(path(&mut b, name, file).as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&path(name, file), O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -365,8 +360,7 @@ fn cpu_max_rw() -> i64 {
     if write_file(b"", b"cgroup.subtree_control", b"+cpu") < 0 {
         return 1;
     }
-    let mut b = [0u8; 96];
-    sys_mkdir(path(&mut b, CG, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(CG, b""), 0o755);
     let mut d = [0u8; 64];
     let step = (|| {
         if write_file(CG, b"cpu.max", b"50000 100000") < 0 {
@@ -412,27 +406,23 @@ fn cpu_max_rw() -> i64 {
         bad
     })();
     write_file(CG, b"cpu.max", b"max 100000");
-    sys_rmdir(path(&mut b, CG, b"").as_ptr());
+    sys_rmdir(&path(CG, b""));
     step
 }
 
-/// "/sys/fs/cgroup/<name>/<file>\0" in `buf`
-fn path<'a>(buf: &'a mut [u8; 96], name: &[u8], file: &[u8]) -> &'a [u8] {
-    let mut n = 0;
-    for part in [&b"/sys/fs/cgroup/"[..], name, b"/", file] {
-        buf[n..n + part.len()].copy_from_slice(part);
-        n += part.len();
-    }
-    if file.is_empty() {
-        n -= 1; // no trailing slash
-    }
-    buf[n] = 0;
-    &buf[..=n]
+/// /sys/fs/cgroup/<name>/<file>
+fn path(name: &[u8], file: &[u8]) -> Path {
+    // No trailing slash
+    let sep: &[u8] = if file.is_empty() { b"" } else { b"/" };
+    Path::new()
+        .add(b"/sys/fs/cgroup/")
+        .add(name)
+        .add(sep)
+        .add(file)
 }
 
 fn write_file(name: &[u8], file: &[u8], data: &[u8]) -> i64 {
-    let mut b = [0u8; 96];
-    let fd = sys_open(path(&mut b, name, file).as_ptr(), O_WRONLY, 0);
+    let fd = sys_open(&path(name, file), O_WRONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -442,8 +432,7 @@ fn write_file(name: &[u8], file: &[u8], data: &[u8]) -> i64 {
 }
 
 fn read_num(name: &[u8], file: &[u8]) -> i64 {
-    let mut b = [0u8; 96];
-    let fd = sys_open(path(&mut b, name, file).as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&path(name, file), O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -462,14 +451,12 @@ fn read_num(name: &[u8], file: &[u8]) -> i64 {
 
 /// A cgroup `name` with pids.max = `max`
 fn make_cgroup(name: &[u8], max: &[u8]) -> bool {
-    let mut b = [0u8; 96];
-    sys_mkdir(path(&mut b, name, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(name, b""), 0o755);
     write_file(name, b"pids.max", max) > 0
 }
 
 fn remove_cgroup(name: &[u8]) {
-    let mut b = [0u8; 96];
-    sys_rmdir(path(&mut b, name, b"").as_ptr());
+    sys_rmdir(&path(name, b""));
 }
 
 /// Move the calling process into `name`
@@ -554,8 +541,7 @@ fn pids_into_cgroup() -> i64 {
     if !make_cgroup(cg, b"0") {
         return 90;
     }
-    let mut b = [0u8; 96];
-    let fd = sys_open(path(&mut b, cg, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(&path(cg, b""), O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         remove_cgroup(cg);
         return 91;
@@ -665,8 +651,7 @@ fn pids_max_race() -> i64 {
         0
     });
     sys_munmap(p as u64, 4096);
-    let mut b = [0u8; 96];
-    if sys_rmdir(path(&mut b, cg, b"").as_ptr()) != 0 && r == 0 {
+    if sys_rmdir(&path(cg, b"")) != 0 && r == 0 {
         return 3;
     }
     r
@@ -699,8 +684,7 @@ fn pids_exit_reap() -> i64 {
         0
     });
     let cur = read_num(cg, b"pids.current");
-    let mut b = [0u8; 96];
-    let rm = sys_rmdir(path(&mut b, cg, b"").as_ptr());
+    let rm = sys_rmdir(&path(cg, b""));
     if r != 0 {
         r
     } else if cur != 0 {
@@ -732,13 +716,12 @@ fn clone3_into(fd: i64) -> i64 {
 
 fn cgroup_dead_enodev() -> i64 {
     let cg = b"pl_dead";
-    let mut b = [0u8; 96];
-    if sys_mkdir(path(&mut b, cg, b"").as_ptr(), 0o755) != 0 {
+    if sys_mkdir(&path(cg, b""), 0o755) != 0 {
         return 90;
     }
-    let procs = sys_open(path(&mut b, cg, b"cgroup.procs").as_ptr(), O_WRONLY, 0);
-    let dir = sys_open(path(&mut b, cg, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
-    let rm = sys_rmdir(path(&mut b, cg, b"").as_ptr());
+    let procs = sys_open(&path(cg, b"cgroup.procs"), O_WRONLY, 0);
+    let dir = sys_open(&path(cg, b""), O_RDONLY | O_DIRECTORY, 0);
+    let rm = sys_rmdir(&path(cg, b""));
     let pid = b"1";
     let w = sys_write(procs as u64, pid.as_ptr(), 1);
     let c = clone3_into(dir);
@@ -776,8 +759,7 @@ fn cgroup_rmdir_race() -> i64 {
     let sh = unsafe { core::slice::from_raw_parts(p as *const AtomicI32, 3) };
     let mut bad = 0;
     for round in 1..=RMDIR_ROUNDS {
-        let mut b = [0u8; 96];
-        sys_mkdir(path(&mut b, cg, b"").as_ptr(), 0o755);
+        sys_mkdir(&path(cg, b""), 0o755);
         sh[1].store(0, Ordering::Relaxed);
         sh[2].store(0, Ordering::Relaxed);
         let child = sys_fork();
@@ -793,7 +775,7 @@ fn cgroup_rmdir_race() -> i64 {
             sys_exit(0);
         }
         sh[0].store(round, Ordering::Release);
-        let rm = sys_rmdir(path(&mut b, cg, b"").as_ptr());
+        let rm = sys_rmdir(&path(cg, b""));
         while sh[1].load(Ordering::Acquire) == 0 {
             sys_sched_yield();
         }
@@ -806,7 +788,7 @@ fn cgroup_rmdir_race() -> i64 {
             break;
         }
         if rm != 0 {
-            sys_rmdir(path(&mut b, cg, b"").as_ptr());
+            sys_rmdir(&path(cg, b""));
         }
     }
     sys_munmap(p as u64, 4096);
@@ -827,28 +809,11 @@ extern "C" fn idle_thread(_: u64) -> ! {
 
 /// "<file> of /proc/self/task/<tid>" names cgroup `pl_tg`
 fn in_tg_cgroup(tid: i64) -> bool {
-    let mut p = [0u8; 64];
-    let mut n = 0;
-    for part in [&b"/proc/self/task/"[..]] {
-        p[n..n + part.len()].copy_from_slice(part);
-        n += part.len();
-    }
-    let mut d = [0u8; 12];
-    let mut k = d.len();
-    let mut v = tid as u64;
-    loop {
-        k -= 1;
-        d[k] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    p[n..n + d.len() - k].copy_from_slice(&d[k..]);
-    n += d.len() - k;
-    let tail = b"/cgroup\0";
-    p[n..n + tail.len()].copy_from_slice(tail);
-    let fd = sys_open(p.as_ptr(), O_RDONLY, 0);
+    let p: Path = Path::new()
+        .add(b"/proc/self/task/")
+        .add(tid)
+        .add(b"/cgroup");
+    let fd = sys_open(&p, O_RDONLY, 0);
     if fd < 0 {
         return false;
     }
@@ -861,8 +826,7 @@ fn in_tg_cgroup(tid: i64) -> bool {
 /// In a child: a second thread, then its tid written to cgroup.procs
 fn cgroup_procs_tgid() -> i64 {
     let cg = b"pl_tg";
-    let mut b = [0u8; 96];
-    sys_mkdir(path(&mut b, cg, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(cg, b""), 0o755);
     // SAFETY: the thread runs on its own static stack until the process
     // exits, and CTID is its clear-child-tid word
     let tid = unsafe {
@@ -890,7 +854,7 @@ fn cgroup_procs_tgid() -> i64 {
         return 3;
     }
     // One line, the process
-    let fd = sys_open(path(&mut b, cg, b"cgroup.procs").as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&path(cg, b"cgroup.procs"), O_RDONLY, 0);
     let mut buf = [0u8; 64];
     let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
     sys_close(fd as u64);
@@ -935,8 +899,7 @@ extern "C" fn mover_thread(_: u64) -> ! {
 
 fn procs_exited_leader() -> i64 {
     let cg = b"pl_lead";
-    let mut b = [0u8; 96];
-    if sys_mkdir(path(&mut b, cg, b"").as_ptr(), 0o755) != 0 {
+    if sys_mkdir(&path(cg, b""), 0o755) != 0 {
         return 90;
     }
     let pid = sys_fork();
@@ -954,7 +917,7 @@ fn procs_exited_leader() -> i64 {
     let mut ws = 0;
     sys_wait4(pid, &mut ws, 0, 0);
     let current = read_num(cg, b"pids.current");
-    let rm = sys_rmdir(path(&mut b, cg, b"").as_ptr());
+    let rm = sys_rmdir(&path(cg, b""));
     if ws != 0 {
         return 1;
     }
@@ -970,8 +933,7 @@ fn procs_exited_leader() -> i64 {
 /// pl_sub has pids (the root enables it) and nothing else
 fn subtree_control() -> i64 {
     let cg = b"pl_sub";
-    let mut b = [0u8; 96];
-    if sys_mkdir(path(&mut b, cg, b"").as_ptr(), 0o755) != 0 {
+    if sys_mkdir(&path(cg, b""), 0o755) != 0 {
         return 90;
     }
     let ok = write_file(cg, b"cgroup.subtree_control", b"+pids");

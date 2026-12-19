@@ -25,6 +25,7 @@ use super::{Ring, sqe};
 use crate::harness::{R, check, report_code, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
 use crate::io::fault_inject::{get, set};
+use core::ffi::CStr;
 use hk_syscall::{
     IORING_OP_READ_FIXED, IORING_OP_WRITE_FIXED, IORING_REGISTER_BUFFERS,
     IORING_UNREGISTER_BUFFERS, IoUringParams, IoVec, MAP_ANONYMOUS, MAP_SHARED, O_CREAT, O_RDWR,
@@ -167,27 +168,26 @@ fn reg_errors() -> R {
     check(b"unregister none", n == ENXIO, n)
 }
 
-const MNT: &[u8] = b"/tmp/uring_vfat\0";
-const FILE: &[u8] = b"/tmp/uring_vfat/reg.dat\0";
+const MNT: &CStr = c"/tmp/uring_vfat";
+const FILE: &CStr = c"/tmp/uring_vfat/reg.dat";
 const MAP: usize = 8192;
 
 fn reg_file_map(p1: &BlkDev) -> R {
-    let mut p = [0u8; 48];
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(MNT.as_ptr(), 0o755);
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(MNT, 0o755);
     let m = sys_mount(
-        p1.path(&mut p).as_ptr(),
-        MNT.as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&p1.path()),
+        MNT,
+        Some(c"vfat"),
         0,
         // A charset every Linux config has (its default may be absent)
         b"iocharset=cp437\0".as_ptr() as u64,
     );
     check(b"mount", m == 0, m)?;
     let r = reg_file_map_in();
-    sys_unlink(FILE.as_ptr());
-    let u = sys_umount2(MNT.as_ptr(), 0);
-    sys_rmdir(MNT.as_ptr());
+    sys_unlink(FILE);
+    let u = sys_umount2(MNT, 0);
+    sys_rmdir(MNT);
     r?;
     check(b"umount", u == 0, u)
 }
@@ -213,7 +213,7 @@ fn register_map(fd: i32, flags: u32) -> Result<i64, (&'static [u8], i64)> {
 }
 
 fn reg_file_map_in() -> R {
-    let fd = sys_open(FILE.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(FILE, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     check(b"open", fd >= 0, fd)?;
     let fd = fd as i32;
     let data = [0x5au8; MAP];
@@ -271,7 +271,7 @@ fn child(name: &[u8], f: fn() -> i64) {
 /// until it runs past the last; `undo` releases what a success made.
 /// False if fail-nth cannot be used
 fn each_failure(call: &mut dyn FnMut() -> i64, undo: &mut dyn FnMut(i64)) -> bool {
-    let fd = sys_open(b"/proc/self/fail-nth\0".as_ptr(), O_RDWR, 0);
+    let fd = sys_open(c"/proc/self/fail-nth", O_RDWR, 0);
     if fd < 0 {
         return false;
     }

@@ -4,6 +4,7 @@
 //! after neighbour resolution fails on eth0, local EMSGSIZE errors, a
 //! learned path MTU forgotten after net.ipv4.route.flush.
 
+use core::ffi::CStr;
 use hk_syscall::POLLERR;
 
 use crate::harness::T;
@@ -302,7 +303,7 @@ fn test_pmtu_flush() {
     getint(u, SOL_SOCKET, SO_ERROR);
     t.eq(
         b"flush",
-        write_file(b"/proc/sys/net/ipv4/route/flush\0", b"1\n"),
+        write_file(c"/proc/sys/net/ipv4/route/flush", b"1\n"),
         2,
     );
     t.eq(b"send", send(u, b"x", 0), 1);
@@ -319,7 +320,7 @@ fn test_pmtu_flush() {
 use crate::proc::sysctl::write_file;
 use hk_syscall::{AF_INET, SOCK_DGRAM, sys_exit, sys_fork, sys_setresgid, sys_socket, sys_wait4};
 
-const PING_RANGE: &[u8] = b"/proc/sys/net/ipv4/ping_group_range\0";
+const PING_RANGE: &CStr = c"/proc/sys/net/ipv4/ping_group_range";
 const IPPROTO_ICMP: i32 = 1;
 
 pub fn ping_socket() -> i32 {
@@ -405,7 +406,7 @@ fn test_ping_proc() {
     let fd = ping_socket();
     t.eq(b"bind", bind(fd, LO, 0x4321), 0);
     let mut buf = [0u8; 4096];
-    let n = crate::proc::sysctl::read_file(b"/proc/net/icmp\0", &mut buf);
+    let n = crate::proc::sysctl::read_file(c"/proc/net/icmp", &mut buf);
     t.ok(b"read", n >= 256, n);
     let text = &buf[..n.max(0) as usize];
     t.ok(

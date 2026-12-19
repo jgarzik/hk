@@ -1030,13 +1030,8 @@ fn test_sigtimedwait_block() {
 /// mq_timedreceive on an empty queue: ETIMEDOUT after the absolute
 /// CLOCK_REALTIME timeout (~300 ms)
 fn test_mq_timeout() {
-    let name = b"hk_timing_mq\0";
-    let fd = sys_mq_open(
-        name.as_ptr(),
-        (O_CREAT | O_RDWR) as i32,
-        0o600,
-        core::ptr::null(),
-    ) as i32;
+    let name = c"hk_timing_mq";
+    let fd = sys_mq_open(name, (O_CREAT | O_RDWR) as i32, 0o600, core::ptr::null()) as i32;
     if fd < 0 {
         fail_num(b"TIMING_MQ_TIMEOUT:FAIL mq_open ", fd as i64);
         return;
@@ -1059,7 +1054,7 @@ fn test_mq_timeout() {
     let r = sys_mq_timedreceive(fd, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), &abs);
     check_elapsed(b"TIMING_MQ_TIMEOUT", r, -110, now_ms() - t0);
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 fn send_wake_msg() {

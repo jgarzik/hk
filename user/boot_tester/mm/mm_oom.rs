@@ -37,6 +37,7 @@
 use crate::harness::verdict_detail;
 use crate::helpers::{host_mode, print, print_num, println, skip};
 use crate::mm::mm_life::{exhaust_ok, meminfo};
+use core::ffi::CStr;
 use hk_syscall::{
     IPC_CREAT, IPC_PRIVATE, IPC_RMID, MAP_FIXED, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget,
 };
@@ -119,7 +120,7 @@ fn hex(s: &[u8]) -> (u64, usize) {
 /// Bytes mapped in user space, from /proc/self/maps
 fn mapped_bytes() -> u64 {
     let mut buf = [0u8; 16384];
-    let fd = sys_open(b"/proc/self/maps\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/maps", O_RDONLY, 0);
     if fd < 0 {
         return 0;
     }
@@ -349,7 +350,7 @@ fn pipe_hog() -> u64 {
     }
     // Fault in what the check below uses (stack, the readers) first:
     // a page fault at exhaustion would kill the child before it looks
-    let min = read_int(b"/proc/sys/vm/min_free_kbytes\0");
+    let min = read_int(c"/proc/sys/vm/min_free_kbytes");
     meminfo(b"MemFree:");
     let mut full = false;
     for _ in 0..pipes {
@@ -383,9 +384,9 @@ fn pipe_hog() -> u64 {
 }
 
 /// An integer file such as /proc/sys/vm/min_free_kbytes (-1 if none)
-fn read_int(path: &[u8]) -> i64 {
+fn read_int(path: &CStr) -> i64 {
     let mut buf = [0u8; 32];
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return -1;
     }
@@ -460,7 +461,7 @@ fn fault_kill(name: &[u8], f: fn() -> u64) {
         return;
     }
     // The kernel kept its reserve
-    let min = read_int(b"/proc/sys/vm/min_free_kbytes\0");
+    let min = read_int(c"/proc/sys/vm/min_free_kbytes");
     if min <= 0 || after < min {
         print(name);
         print(b": MemFree ");

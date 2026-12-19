@@ -68,7 +68,7 @@ fn check(text: &[u8]) -> i64 {
 
 pub fn run_tests() {
     let mut buf = [0u8; 16384];
-    let n = read_file(b"/proc/cpuinfo\0", &mut buf).max(0) as usize;
+    let n = read_file(c"/proc/cpuinfo", &mut buf).max(0) as usize;
     let bad = check(&buf[..n]);
     verdict_detail(b"PROC_CPUINFO", bad == 0, bad);
 }

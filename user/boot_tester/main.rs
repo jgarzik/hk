@@ -18,6 +18,7 @@ pub mod mm;
 pub mod mount;
 pub mod net;
 pub mod ns;
+pub mod path;
 pub mod proc;
 pub mod process;
 pub mod signal;

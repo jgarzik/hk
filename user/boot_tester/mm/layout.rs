@@ -109,7 +109,7 @@ fn hex(s: &[u8]) -> Option<u64> {
 /// half (Linux's legacy x86 [vsyscall] page is the one exception)
 fn test_maps() {
     const N: &[u8] = b"LAYOUT_PROC_MAPS";
-    let fd = sys_open(b"/proc/self/maps\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/maps", O_RDONLY, 0);
     if fd < 0 {
         verdict(N, false, fd);
         return;

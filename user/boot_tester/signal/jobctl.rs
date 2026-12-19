@@ -31,6 +31,7 @@
 
 use crate::harness::verdict;
 use crate::helpers::sleep_ms;
+use crate::path::Path;
 use crate::signal::ptrace_exit::stat_state;
 use hk_syscall::{
     P_PID, SigInfo, Zeroable, sys_close, sys_exit, sys_exit_group, sys_fork, sys_kill, sys_pipe2,
@@ -126,17 +127,12 @@ fn thread_state(pid: i64, tid: i64) -> u8 {
     if pid == tid {
         return stat_state(pid);
     }
-    let mut path = [0u8; 64];
-    let mut n = 0;
-    for part in [&b"/proc/"[..]] {
-        path[n..n + part.len()].copy_from_slice(part);
-        n += part.len();
-    }
-    n += put_num(&mut path[n..], pid);
-    path[n..n + 6].copy_from_slice(b"/task/");
-    n += 6;
-    n += put_num(&mut path[n..], tid);
-    path[n..n + 6].copy_from_slice(b"/stat\0");
+    let path: Path = Path::new()
+        .add(b"/proc/")
+        .add(pid)
+        .add(b"/task/")
+        .add(tid)
+        .add(b"/stat");
     let mut b = [0u8; 128];
     let r = crate::helpers::read_file(&path, &mut b);
     if r <= 0 {
@@ -147,24 +143,6 @@ fn thread_state(pid: i64, tid: i64) -> u8 {
         Some(i) if i + 2 < b.len() => b[i + 2],
         _ => 0,
     }
-}
-
-/// Decimal `v` into `out`; its length
-fn put_num(out: &mut [u8], v: i64) -> usize {
-    let mut d = [0u8; 20];
-    let (mut n, mut v) = (0, v as u64);
-    loop {
-        d[n] = b'0' + (v % 10) as u8;
-        n += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in 0..n {
-        out[i] = d[n - 1 - i];
-    }
-    n
 }
 
 /// Every thread of `pid` is ('T') or is not stopped, within 5 s

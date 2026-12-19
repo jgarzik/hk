@@ -24,6 +24,7 @@
 
 use crate::harness::verdict;
 use crate::mm::fork_mm::{join, spawn_thread};
+use crate::path::Path;
 use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::{Timespec, Timeval, sys_clock_gettime, sys_getrusage, sys_nanosleep};
 
@@ -51,21 +52,9 @@ pub fn run_tests() {
 
 /// Stat field 9 (flags) of /proc/<pid>/stat, or None
 fn stat_flags(pid: i64) -> Option<u64> {
-    let mut path = [0u8; 24];
-    path[..6].copy_from_slice(b"/proc/");
-    let mut d = [0u8; 10];
-    let (mut n, mut p) = (0, pid);
-    while p > 0 || n == 0 {
-        d[n] = b'0' + (p % 10) as u8;
-        p /= 10;
-        n += 1;
-    }
-    for i in 0..n {
-        path[6 + i] = d[n - 1 - i];
-    }
-    path[6 + n..6 + n + 6].copy_from_slice(b"/stat\0");
+    let path: Path = Path::new().add(b"/proc/").add(pid).add(b"/stat");
     let mut buf = [0u8; 1024];
-    let r = crate::helpers::read_file(&path[..6 + n + 6], &mut buf);
+    let r = crate::helpers::read_file(&path, &mut buf);
     if r <= 0 {
         return None;
     }
@@ -139,7 +128,7 @@ fn ms_of(t: &Timeval) -> i64 {
 /// cutime + cstime from /proc/self/stat (fields 16 and 17), in ticks
 fn stat_children_ticks() -> i64 {
     let mut buf = [0u8; 1024];
-    let n = crate::helpers::read_file(b"/proc/self/stat\0", &mut buf);
+    let n = crate::helpers::read_file(c"/proc/self/stat", &mut buf);
     if n <= 0 {
         return -1;
     }

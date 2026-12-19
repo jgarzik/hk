@@ -15,6 +15,7 @@
 //! - NL_GENL_GROUP: a generic netlink group no family owns is ENOENT to
 //!   join and left out of a bind
 
+use core::ffi::CStr;
 use core::ptr::null_mut;
 
 use hk_syscall::{
@@ -108,14 +109,14 @@ fn recv(fd: i32, buf: &mut [u8]) -> i64 {
 
 /// One SIGEV_THREAD registration whose cookie is charged to netlink
 /// socket `nl` and not queued; the queue's descriptor stays open
-fn charge_cookie(nl: i32, name: &[u8]) -> i64 {
+fn charge_cookie(nl: i32, name: &CStr) -> i64 {
     let attr = MqAttr::new(1, 8);
     const O_RDWR_CREAT: i32 = 0o102;
-    let q = sys_mq_open(name.as_ptr(), O_RDWR_CREAT, 0o600, &attr);
+    let q = sys_mq_open(name, O_RDWR_CREAT, 0o600, &attr);
     if q < 0 {
         return q;
     }
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
     let cookie = [7u8; 32];
     let sev = SigEvent {
         sigev_value: SigVal {
@@ -134,7 +135,7 @@ fn charger(nl: i32) -> i64 {
     let pid = sys_fork();
     if pid == 0 {
         for _ in 0..64 {
-            if charge_cookie(nl, b"nl_congested\0") != 0 {
+            if charge_cookie(nl, c"nl_congested") != 0 {
                 break;
             }
         }

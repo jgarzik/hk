@@ -23,6 +23,7 @@
 use super::{first_bad, in_child, pid_path};
 use crate::harness::verdict_detail;
 use crate::helpers::{linux_at_least, skip};
+use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, O_RDONLY, sys_close, sys_exit,
     sys_fork, sys_listns, sys_open, sys_pipe, sys_read, sys_setgid, sys_setuid, sys_unshare,
@@ -118,9 +119,9 @@ fn fd_id(fd: i64) -> u64 {
     id
 }
 
-/// NS_GET_ID of the namespace file `path` (NUL-terminated), 0 on error
-fn path_id(path: &[u8]) -> u64 {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+/// NS_GET_ID of the namespace file `path`, 0 on error
+fn path_id(path: &CStr) -> u64 {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return 0;
     }
@@ -133,13 +134,13 @@ fn path_id(path: &[u8]) -> u64 {
 /// cgroup (each nonzero)
 fn own() -> [u64; 7] {
     [
-        path_id(b"/proc/self/ns/mnt\0"),
-        path_id(b"/proc/self/ns/uts\0"),
-        path_id(b"/proc/self/ns/ipc\0"),
-        path_id(b"/proc/self/ns/net\0"),
-        path_id(b"/proc/self/ns/pid\0"),
-        path_id(b"/proc/self/ns/user\0"),
-        path_id(b"/proc/self/ns/cgroup\0"),
+        path_id(c"/proc/self/ns/mnt"),
+        path_id(c"/proc/self/ns/uts"),
+        path_id(c"/proc/self/ns/ipc"),
+        path_id(c"/proc/self/ns/net"),
+        path_id(c"/proc/self/ns/pid"),
+        path_id(c"/proc/self/ns/user"),
+        path_id(c"/proc/self/ns/cgroup"),
     ]
 }
 
@@ -200,7 +201,7 @@ fn all_child() -> u8 {
 /// inactive, so the walk meets no inactive one.
 fn paging() -> bool {
     let made = sys_unshare(CLONE_NEWUTS) == 0;
-    let held = sys_open(b"/proc/self/ns/uts\0".as_ptr(), O_RDONLY, 0);
+    let held = sys_open(c"/proc/self/ns/uts", O_RDONLY, 0);
     let made = made && held >= 0 && sys_unshare(CLONE_NEWUTS) == 0;
     let mut full = [0u64; MAX];
     let nf = list(&req(0, CLONE_NEWUTS, 0), &mut full).unwrap_or(0);
@@ -248,7 +249,7 @@ fn active_child() -> u8 {
         sys_close(up[0] as u64);
         sys_close(down[1] as u64);
         let id = if sys_unshare(CLONE_NEWUTS) == 0 {
-            path_id(b"/proc/self/ns/uts\0")
+            path_id(c"/proc/self/ns/uts")
         } else {
             0
         };
@@ -266,12 +267,7 @@ fn active_child() -> u8 {
         return 101;
     }
     let id = read_id(up[0]);
-    let mut b = [0u8; 64];
-    let held = sys_open(
-        pid_path(&mut b, b"/proc/", c, b"/ns/uts").as_ptr(),
-        O_RDONLY,
-        0,
-    );
+    let held = sys_open(&pid_path(b"/proc/", c, b"/ns/uts"), O_RDONLY, 0);
     let listed = uts_listed(id);
     // The child exits and is reaped: the fd alone holds it active
     sys_close(down[1] as u64);
@@ -291,7 +287,7 @@ fn unpriv_child() -> u8 {
         return 100;
     }
     // Its time namespaces count as its own too where they exist
-    let time = path_id(b"/proc/self/ns/time\0");
+    let time = path_id(c"/proc/self/ns/time");
     let ok_id = |id: &u64| mine.contains(id) || (time != 0 && *id == time);
     let mut a = [0u64; MAX];
     let Some(n) = list(&req(0, 0, 0), &mut a) else {

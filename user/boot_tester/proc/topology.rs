@@ -10,6 +10,8 @@
 //! - T3: ARM64 `/sys/bus/amba` (`uart-pl011`, `rtc-pl031`, `id`/`AMBA_ID`/
 //!   `MODALIAS`) and `/sys/class/rtc/rtc0` + `/dev/rtc0` (`RTC_RD_TIME`).
 
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     O_NONBLOCK, O_RDONLY, O_RDWR, POLLOUT, PollFd, Stat, sys_close, sys_delete_module, sys_ioctl,
     sys_lseek, sys_mkdir, sys_mount, sys_open, sys_poll, sys_pread64, sys_read, sys_readlink,
@@ -49,7 +51,7 @@ struct Names {
 }
 
 impl Names {
-    fn of(path: &[u8], want: u8) -> Self {
+    fn of(path: &CStr, want: u8) -> Self {
         let mut s = Self {
             n: 0,
             len: [0; 32],
@@ -70,19 +72,13 @@ impl Names {
     }
 }
 
-fn path<'a>(buf: &'a mut [u8; 256], parts: &[&[u8]]) -> &'a [u8] {
-    let mut n = 0;
-    for p in parts {
-        buf[n..n + p.len()].copy_from_slice(p);
-        n += p.len();
-    }
-    buf[n] = 0;
-    &buf[..=n]
+fn path(parts: &[&[u8]]) -> Path<256> {
+    parts.iter().fold(Path::new(), |p, part| p.add(*part))
 }
 
-fn stat(p: &[u8]) -> Result<Stat, i64> {
+fn stat(p: &CStr) -> Result<Stat, i64> {
     let mut st = Stat::default();
-    let r = sys_stat(p.as_ptr(), &mut st);
+    let r = sys_stat(p, &mut st);
     if r < 0 { Err(r) } else { Ok(st) }
 }
 
@@ -125,38 +121,28 @@ fn fmt_dec3(v: u32, out: &mut [u8; 3]) {
 
 fn test_bus_scsi() {
     const N: &[u8] = b"SYSFS_BUS_SCSI";
-    let hosts = Names::of(b"/sys/class/scsi_host\0", DT_LNK);
+    let hosts = Names::of(c"/sys/class/scsi_host", DT_LNK);
     if hosts.n < 2 {
         return fail_why(N, b"expected >=2 scsi hosts", hosts.n as i64);
     }
     for i in 0..hosts.n {
         let h = hosts.get(i);
-        let mut pb = [0u8; 256];
         let mut v = [0u8; 64];
-        let n = read_file(
-            path(&mut pb, &[b"/sys/class/scsi_host/", h, b"/proc_name"]),
-            &mut v,
-        );
+        let n = read_file(&path(&[b"/sys/class/scsi_host/", h, b"/proc_name"]), &mut v);
         if n <= 1 {
             return fail_why(N, b"host proc_name", i as i64);
         }
-        let n = read_file(
-            path(&mut pb, &[b"/sys/class/scsi_host/", h, b"/can_queue"]),
-            &mut v,
-        );
+        let n = read_file(&path(&[b"/sys/class/scsi_host/", h, b"/can_queue"]), &mut v);
         if n <= 1 || dec(&v[..n as usize]) == 0 {
             return fail_why(N, b"host can_queue", i as i64);
         }
-        let n = read_file(
-            path(&mut pb, &[b"/sys/class/scsi_host/", h, b"/state"]),
-            &mut v,
-        );
+        let n = read_file(&path(&[b"/sys/class/scsi_host/", h, b"/state"]), &mut v);
         if n <= 1 || &v[..n as usize] != b"running\n" {
             return fail_why(N, b"host state", i as i64);
         }
     }
 
-    let devs = Names::of(b"/sys/bus/scsi/devices\0", DT_LNK);
+    let devs = Names::of(c"/sys/bus/scsi/devices", DT_LNK);
     let mut disk_devs = 0usize;
     for i in 0..devs.n {
         let d = devs.get(i);
@@ -166,21 +152,14 @@ fn test_bus_scsi() {
         if colons != 3 {
             continue;
         }
-        let mut pb = [0u8; 256];
         let mut v = [0u8; 128];
         for attr in [&b"vendor"[..], b"model", b"rev"] {
-            let n = read_file(
-                path(&mut pb, &[b"/sys/bus/scsi/devices/", d, b"/", attr]),
-                &mut v,
-            );
+            let n = read_file(&path(&[b"/sys/bus/scsi/devices/", d, b"/", attr]), &mut v);
             if n <= 1 {
                 return fail_why(N, attr, i as i64);
             }
         }
-        let n = read_file(
-            path(&mut pb, &[b"/sys/bus/scsi/devices/", d, b"/type"]),
-            &mut v,
-        );
+        let n = read_file(&path(&[b"/sys/bus/scsi/devices/", d, b"/type"]), &mut v);
         if n <= 1 {
             return fail_why(N, b"scsi type", i as i64);
         }
@@ -189,31 +168,22 @@ fn test_bus_scsi() {
             continue;
         }
         let n = read_file(
-            path(&mut pb, &[b"/sys/bus/scsi/devices/", d, b"/scsi_level"]),
+            &path(&[b"/sys/bus/scsi/devices/", d, b"/scsi_level"]),
             &mut v,
         );
         if n <= 1 || dec(&v[..n as usize]) == 0 {
             return fail_why(N, b"scsi_level", i as i64);
         }
-        let n = read_file(
-            path(&mut pb, &[b"/sys/bus/scsi/devices/", d, b"/state"]),
-            &mut v,
-        );
+        let n = read_file(&path(&[b"/sys/bus/scsi/devices/", d, b"/state"]), &mut v);
         if n <= 1 || &v[..n as usize] != b"running\n" {
             return fail_why(N, b"scsi state", i as i64);
         }
-        let n = read_file(
-            path(&mut pb, &[b"/sys/bus/scsi/devices/", d, b"/modalias"]),
-            &mut v,
-        );
+        let n = read_file(&path(&[b"/sys/bus/scsi/devices/", d, b"/modalias"]), &mut v);
         if n <= 1 || !v[..n as usize].starts_with(b"scsi:t-0x00") {
             return fail_why(N, b"scsi modalias", i as i64);
         }
         let mut u = [0u8; 512];
-        let un = read_file(
-            path(&mut pb, &[b"/sys/bus/scsi/devices/", d, b"/uevent"]),
-            &mut u,
-        );
+        let un = read_file(&path(&[b"/sys/bus/scsi/devices/", d, b"/uevent"]), &mut u);
         let u = &u[..un.max(0) as usize];
         if uevent_var(u, b"DEVTYPE=") != Some(b"scsi_device")
             || uevent_var(u, b"MODALIAS=") != Some(b"scsi:t-0x00")
@@ -222,7 +192,7 @@ fn test_bus_scsi() {
         }
         let mut dl = [0u8; 256];
         let dn = sys_readlink(
-            path(&mut pb, &[b"/sys/bus/scsi/devices/", d, b"/driver"]).as_ptr(),
+            &path(&[b"/sys/bus/scsi/devices/", d, b"/driver"]),
             dl.as_mut_ptr(),
             dl.len() as u64,
         );
@@ -230,7 +200,7 @@ fn test_bus_scsi() {
             return fail_why(N, b"sd driver link", i as i64);
         }
         let gn = sys_readlink(
-            path(&mut pb, &[b"/sys/bus/scsi/devices/", d, b"/generic"]).as_ptr(),
+            &path(&[b"/sys/bus/scsi/devices/", d, b"/generic"]),
             dl.as_mut_ptr(),
             dl.len() as u64,
         );
@@ -243,8 +213,8 @@ fn test_bus_scsi() {
         return fail_why(N, b"expected >=2 scsi disks", disk_devs as i64);
     }
 
-    let sdisks = Names::of(b"/sys/class/scsi_disk\0", DT_LNK);
-    let sgens = Names::of(b"/sys/class/scsi_generic\0", DT_LNK);
+    let sdisks = Names::of(c"/sys/class/scsi_disk", DT_LNK);
+    let sgens = Names::of(c"/sys/class/scsi_generic", DT_LNK);
     if sdisks.n < 2 || sgens.n < 2 {
         return fail_why(
             N,
@@ -256,10 +226,9 @@ fn test_bus_scsi() {
     // Verify both sda and sdb sit under real SCSI host/target/device paths
     // (not /sys/devices/virtual) and both can be read.
     for dev in [&b"sda"[..], b"sdb"] {
-        let mut pb = [0u8; 256];
         let mut lk = [0u8; 256];
         let n = sys_readlink(
-            path(&mut pb, &[b"/sys/block/", dev]).as_ptr(),
+            &path(&[b"/sys/block/", dev]),
             lk.as_mut_ptr(),
             lk.len() as u64,
         );
@@ -270,7 +239,7 @@ fn test_bus_scsi() {
         if !contains_subslice(t, b"/host") || !contains_subslice(t, b"/target") {
             return fail_why(N, b"block not under scsi host/target", 0);
         }
-        let fd = sys_open(path(&mut pb, &[b"/dev/", dev]).as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(&path(&[b"/dev/", dev]), O_RDONLY, 0);
         if fd < 0 {
             return fail_why(N, b"open sd", fd);
         }
@@ -381,47 +350,40 @@ fn sg_inquiry(fd: i32, out: &mut [u8; 36]) -> Result<(), (&'static [u8], i64)> {
 
 /// Resolve `/dev/sgN` for block device `blk` (`sda`/`sdb`) via
 /// `/sys/block/<blk>/device/generic`.
-fn sg_path_for_blk<'a>(blk: &[u8], out: &'a mut [u8; 64]) -> Option<&'a [u8]> {
-    let mut pb = [0u8; 256];
+fn sg_path_for_blk(blk: &[u8]) -> Option<Path> {
     let mut lk = [0u8; 256];
     let n = sys_readlink(
-        path(&mut pb, &[b"/sys/block/", blk, b"/device/generic"]).as_ptr(),
+        &path(&[b"/sys/block/", blk, b"/device/generic"]),
         lk.as_mut_ptr(),
         lk.len() as u64,
     );
     if n <= 0 {
         return None;
     }
-    let t = &lk[..n as usize];
-    let base = t.rsplit(|&c| c == b'/').next()?;
+    let base = lk[..n as usize].rsplit(|&c| c == b'/').next()?;
     if !base.starts_with(b"sg") || base.len() > 16 {
         return None;
     }
-    out[..5].copy_from_slice(b"/dev/");
-    out[5..5 + base.len()].copy_from_slice(base);
-    out[5 + base.len()] = 0;
-    Some(&out[..=5 + base.len()])
+    Some(Path::new().add(b"/dev/").add(base))
 }
 
 fn test_scsi_sg_io() {
     const N: &[u8] = b"SCSI_SG_IO";
-    let mut sg0_buf = [0u8; 64];
-    let Some(sg0_path) = sg_path_for_blk(b"sda", &mut sg0_buf) else {
+    let Some(sg0_path) = sg_path_for_blk(b"sda") else {
         return fail_why(N, b"resolve sg for sda", 0);
     };
-    let mut sg1_buf = [0u8; 64];
-    let Some(sg1_path) = sg_path_for_blk(b"sdb", &mut sg1_buf) else {
+    let Some(sg1_path) = sg_path_for_blk(b"sdb") else {
         return fail_why(N, b"resolve sg for sdb", 0);
     };
 
     // sda's sg node must be char major 21
-    match stat(sg0_path) {
+    match stat(&sg0_path) {
         Ok(st) if (st.st_mode & S_IFMT) == S_IFCHR && dev_major(st.st_rdev) == 21 => {}
         Ok(st) => return fail_why(N, b"sg mode/major", i64::from(dev_major(st.st_rdev))),
         Err(e) => return fail_why(N, b"stat sg", e),
     }
 
-    let fd = sys_open(sg0_path.as_ptr(), O_RDWR, 0);
+    let fd = sys_open(&sg0_path, O_RDWR, 0);
     if fd < 0 {
         return fail_why(N, b"open sg for sda", fd);
     }
@@ -537,7 +499,7 @@ fn test_scsi_sg_io() {
         }
 
         // 5. SG_IO INQUIRY on sdb's sg node (disk behind external USB hub)
-        let fd1 = sys_open(sg1_path.as_ptr(), O_RDWR, 0);
+        let fd1 = sys_open(&sg1_path, O_RDWR, 0);
         if fd1 < 0 {
             return Err((b"open sg for sdb", fd1));
         }
@@ -547,7 +509,7 @@ fn test_scsi_sg_io() {
         r1?;
 
         // 6. SG_IO INQUIRY on /dev/sda (block device passthrough)
-        let fda = sys_open(b"/dev/sda\0".as_ptr(), O_RDONLY, 0);
+        let fda = sys_open(c"/dev/sda", O_RDONLY, 0);
         if fda < 0 {
             return Err((b"open /dev/sda", fda));
         }
@@ -570,7 +532,7 @@ fn test_scsi_sg_io() {
 fn test_usb_topology() {
     const N: &[u8] = b"USB_TOPOLOGY";
     let base: &[u8] = b"/sys/bus/usb/devices/";
-    let devs = Names::of(b"/sys/bus/usb/devices\0", DT_LNK);
+    let devs = Names::of(c"/sys/bus/usb/devices", DT_LNK);
     if devs.n == 0 {
         return fail_why(N, b"no usb devices", 0);
     }
@@ -584,25 +546,22 @@ fn test_usb_topology() {
 
     for i in 0..devs.n {
         let d = devs.get(i);
-        let mut pb = [0u8; 256];
         let mut u = [0u8; 1024];
-        let un = read_file(path(&mut pb, &[base, d, b"/uevent"]), &mut u).max(0) as usize;
+        let un = read_file(&path(&[base, d, b"/uevent"]), &mut u).max(0) as usize;
         let u = &u[..un];
 
         match uevent_var(u, b"DEVTYPE=") {
             Some(b"usb_device") => {
                 let mut v = [0u8; 32];
-                let vn = read_file(path(&mut pb, &[base, d, b"/idVendor"]), &mut v).max(0) as usize;
+                let vn = read_file(&path(&[base, d, b"/idVendor"]), &mut v).max(0) as usize;
                 let vendor = hex4(&v[..vn]).unwrap_or(0);
-                let pn =
-                    read_file(path(&mut pb, &[base, d, b"/idProduct"]), &mut v).max(0) as usize;
+                let pn = read_file(&path(&[base, d, b"/idProduct"]), &mut v).max(0) as usize;
                 let product = hex4(&v[..pn]).unwrap_or(0);
-                let mn = read_file(path(&mut pb, &[base, d, b"/maxchild"]), &mut v).max(0) as usize;
+                let mn = read_file(&path(&[base, d, b"/maxchild"]), &mut v).max(0) as usize;
                 let maxchild = dec(&v[..mn]);
-                let cn =
-                    read_file(path(&mut pb, &[base, d, b"/bDeviceClass"]), &mut v).max(0) as usize;
+                let cn = read_file(&path(&[base, d, b"/bDeviceClass"]), &mut v).max(0) as usize;
                 let is_hub_class = &v[..cn] == b"09\n";
-                let dn = read_file(path(&mut pb, &[base, d, b"/devpath"]), &mut v).max(0) as usize;
+                let dn = read_file(&path(&[base, d, b"/devpath"]), &mut v).max(0) as usize;
                 let devpath = v[..dn].strip_suffix(b"\n").unwrap_or(&v[..dn]);
 
                 if d.starts_with(b"usb") {
@@ -629,18 +588,17 @@ fn test_usb_topology() {
             Some(b"usb_interface") => {
                 let mut lk = [0u8; 256];
                 let ln = sys_readlink(
-                    path(&mut pb, &[base, d, b"/driver"]).as_ptr(),
+                    &path(&[base, d, b"/driver"]),
                     lk.as_mut_ptr(),
                     lk.len() as u64,
                 );
                 if ln > 0 && lk[..ln as usize].ends_with(b"/hub") {
                     hub_ifaces += 1;
                     // Check for `<hub>-port1` under this hub interface.
-                    let mut pbuf = [0u8; 256];
                     if d.ends_with(b"-0:1.0") {
                         let bus_bytes = &d[..d.len() - 6];
-                        let p = path(&mut pbuf, &[base, d, b"/usb", bus_bytes, b"-port1"]);
-                        if stat(p).is_ok() {
+                        let p = path(&[base, d, b"/usb", bus_bytes, b"-port1"]);
+                        if stat(&p).is_ok() {
                             port_dev_seen = true;
                         }
                     }
@@ -722,7 +680,7 @@ struct UsbdevfsUrb {
 }
 
 fn exercise_usbfs_node(
-    dev_path: &[u8],
+    dev_path: &CStr,
     want_bus: u32,
     want_dev: u32,
     want_vid: u16,
@@ -737,7 +695,7 @@ fn exercise_usbfs_node(
         return Err((b"usbfs major/minor", i64::from(dev_minor(st.st_rdev))));
     }
 
-    let fd = sys_open(dev_path.as_ptr(), O_RDWR, 0);
+    let fd = sys_open(dev_path, O_RDWR, 0);
     if fd < 0 {
         return Err((b"open usbfs", fd));
     }
@@ -863,16 +821,15 @@ fn exercise_usbfs_node(
 fn test_usbfs_devio() {
     const N: &[u8] = b"USBFS_DEVIO";
     let base: &[u8] = b"/sys/bus/usb/devices/";
-    let devs = Names::of(b"/sys/bus/usb/devices\0", DT_LNK);
+    let devs = Names::of(c"/sys/bus/usb/devices", DT_LNK);
 
     let mut tested_root = false;
     let mut tested_real = false;
 
     for i in 0..devs.n {
         let d = devs.get(i);
-        let mut pb = [0u8; 256];
         let mut u = [0u8; 1024];
-        let un = read_file(path(&mut pb, &[base, d, b"/uevent"]), &mut u).max(0) as usize;
+        let un = read_file(&path(&[base, d, b"/uevent"]), &mut u).max(0) as usize;
         let u = &u[..un];
         if uevent_var(u, b"DEVTYPE=") != Some(b"usb_device") {
             continue;
@@ -895,15 +852,15 @@ fn test_usbfs_devio() {
         }
 
         let mut v = [0u8; 32];
-        let bn = read_file(path(&mut pb, &[base, d, b"/busnum"]), &mut v).max(0) as usize;
+        let bn = read_file(&path(&[base, d, b"/busnum"]), &mut v).max(0) as usize;
         let busnum = dec(&v[..bn]) as u32;
-        let dn = read_file(path(&mut pb, &[base, d, b"/devnum"]), &mut v).max(0) as usize;
+        let dn = read_file(&path(&[base, d, b"/devnum"]), &mut v).max(0) as usize;
         let devnum = dec(&v[..dn]) as u32;
-        let vn = read_file(path(&mut pb, &[base, d, b"/idVendor"]), &mut v).max(0) as usize;
+        let vn = read_file(&path(&[base, d, b"/idVendor"]), &mut v).max(0) as usize;
         let Some(vid) = hex4(&v[..vn]) else {
             return fail_why(N, b"idVendor", i as i64);
         };
-        let pn = read_file(path(&mut pb, &[base, d, b"/idProduct"]), &mut v).max(0) as usize;
+        let pn = read_file(&path(&[base, d, b"/idProduct"]), &mut v).max(0) as usize;
         let Some(pid) = hex4(&v[..pn]) else {
             return fail_why(N, b"idProduct", i as i64);
         };
@@ -912,10 +869,9 @@ fn test_usbfs_devio() {
         let mut d3 = [0u8; 3];
         fmt_dec3(busnum, &mut b3);
         fmt_dec3(devnum, &mut d3);
-        let mut devp = [0u8; 256];
-        let node = path(&mut devp, &[b"/dev/bus/usb/", &b3, b"/", &d3]);
+        let node = path(&[b"/dev/bus/usb/", &b3, b"/", &d3]);
 
-        if let Err((why, val)) = exercise_usbfs_node(node, busnum, devnum, vid, pid) {
+        if let Err((why, val)) = exercise_usbfs_node(&node, busnum, devnum, vid, pid) {
             return fail_why(N, why, val);
         }
         if is_root {
@@ -948,7 +904,7 @@ fn test_bus_amba() {
     #[cfg(target_arch = "aarch64")]
     {
         let base: &[u8] = b"/sys/bus/amba/devices/";
-        let devs = Names::of(b"/sys/bus/amba/devices\0", DT_LNK);
+        let devs = Names::of(c"/sys/bus/amba/devices", DT_LNK);
         if devs.n == 0 {
             return fail_why(N, b"no AMBA devices", 0);
         }
@@ -957,9 +913,8 @@ fn test_bus_amba() {
 
         for i in 0..devs.n {
             let d = devs.get(i);
-            let mut pb = [0u8; 256];
             let mut v = [0u8; 64];
-            let n = read_file(path(&mut pb, &[base, d, b"/id"]), &mut v);
+            let n = read_file(&path(&[base, d, b"/id"]), &mut v);
             // Linux amba id format: "%08x\n" (8 lowercase hex digits + newline)
             if n != 9
                 || v[8] != b'\n'
@@ -976,7 +931,7 @@ fn test_bus_amba() {
             }
 
             let mut u = [0u8; 512];
-            let un = read_file(path(&mut pb, &[base, d, b"/uevent"]), &mut u).max(0) as usize;
+            let un = read_file(&path(&[base, d, b"/uevent"]), &mut u).max(0) as usize;
             let u = &u[..un];
             if uevent_var(u, b"AMBA_ID=") != Some(id_lo) {
                 return fail_why(N, b"uevent AMBA_ID", i as i64);
@@ -989,7 +944,7 @@ fn test_bus_amba() {
 
             let mut lk = [0u8; 256];
             let ln = sys_readlink(
-                path(&mut pb, &[base, d, b"/driver"]).as_ptr(),
+                &path(&[base, d, b"/driver"]),
                 lk.as_mut_ptr(),
                 lk.len() as u64,
             );
@@ -1045,42 +1000,42 @@ struct RtcTime {
 
 fn test_rtc_class() {
     const N: &[u8] = b"RTC_CLASS";
-    if host_mode() && stat(b"/sys/class/rtc/rtc0\0").is_err() {
+    if host_mode() && stat(c"/sys/class/rtc/rtc0").is_err() {
         return crate::helpers::skip(N, b"no rtc0 driver built into reference kernel");
     }
     let mut v = [0u8; 128];
 
-    let n = read_file(b"/sys/class/rtc/rtc0/name\0", &mut v);
+    let n = read_file(c"/sys/class/rtc/rtc0/name", &mut v);
     if n <= 1 {
         return fail_why(N, b"rtc0/name", n);
     }
-    let n = read_file(b"/sys/class/rtc/rtc0/date\0", &mut v);
+    let n = read_file(c"/sys/class/rtc/rtc0/date", &mut v);
     // "YYYY-MM-DD\n"
     if n != 11 || v[4] != b'-' || v[7] != b'-' || v[10] != b'\n' {
         return fail_why(N, b"rtc0/date", n);
     }
-    let n = read_file(b"/sys/class/rtc/rtc0/time\0", &mut v);
+    let n = read_file(c"/sys/class/rtc/rtc0/time", &mut v);
     // "HH:MM:SS\n"
     if n != 9 || v[2] != b':' || v[5] != b':' || v[8] != b'\n' {
         return fail_why(N, b"rtc0/time", n);
     }
-    let n = read_file(b"/sys/class/rtc/rtc0/since_epoch\0", &mut v);
+    let n = read_file(c"/sys/class/rtc/rtc0/since_epoch", &mut v);
     let epoch = dec(&v[..n.max(0) as usize]);
     if n <= 1 || epoch < 1_577_836_800 {
         return fail_why(N, b"rtc0/since_epoch", epoch as i64);
     }
-    let n = read_file(b"/sys/class/rtc/rtc0/hctosys\0", &mut v);
+    let n = read_file(c"/sys/class/rtc/rtc0/hctosys", &mut v);
     if n != 2 || (v[0] != b'0' && v[0] != b'1') || v[1] != b'\n' {
         return fail_why(N, b"rtc0/hctosys", n);
     }
-    let n = read_file(b"/sys/class/rtc/rtc0/dev\0", &mut v);
+    let n = read_file(c"/sys/class/rtc/rtc0/dev", &mut v);
     let Some(colon) = v[..n.max(0) as usize].iter().position(|&c| c == b':') else {
         return fail_why(N, b"rtc0/dev", n);
     };
     let want_maj = dec(&v[..colon]) as u32;
     let want_min = dec(&v[colon + 1..n as usize]) as u32;
 
-    match stat(b"/dev/rtc0\0") {
+    match stat(c"/dev/rtc0") {
         Ok(st)
             if (st.st_mode & S_IFMT) == S_IFCHR
                 && dev_major(st.st_rdev) == want_maj
@@ -1095,7 +1050,7 @@ fn test_rtc_class() {
         Err(e) => return fail_why(N, b"stat /dev/rtc0", e),
     }
 
-    let fd = sys_open(b"/dev/rtc0\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/dev/rtc0", O_RDONLY, 0);
     if fd < 0 {
         return fail_why(N, b"open /dev/rtc0", fd);
     }
@@ -1141,7 +1096,7 @@ fn test_module_usb_scsi_lifecycle() {
     }
 
     let mut mods = [0u8; 4096];
-    let n = read_file(b"/proc/modules\0", &mut mods);
+    let n = read_file(c"/proc/modules", &mut mods);
     if n <= 0 {
         return fail_why(N, b"read /proc/modules", n);
     }
@@ -1156,16 +1111,12 @@ fn test_module_usb_scsi_lifecycle() {
             return fail_why(N, b"missing module", req.len() as i64);
         }
     }
-    if stat(b"/sys/module/scsi/drivers/scsi:sd\0").is_err() {
+    if stat(c"/sys/module/scsi/drivers/scsi:sd").is_err() {
         return fail_why(N, b"sd driver not scsi's", 0);
     }
-    for old in [
-        b"scsi_mod\0".as_slice(),
-        b"sd_mod\0".as_slice(),
-        b"sg\0".as_slice(),
-    ] {
+    for old in [c"scsi_mod", c"sd_mod", c"sg"] {
         if run_modprobe(old) {
-            return fail_why(N, b"old module name loads", old.len() as i64);
+            return fail_why(N, b"old module name loads", old.count_bytes() as i64 + 1);
         }
     }
     let has_ftdi = contains_bytes(mtxt, b"ftdi_sio ");
@@ -1177,36 +1128,30 @@ fn test_module_usb_scsi_lifecycle() {
 
     // Mount a private tracefs instance to verify dynamic `xhci-hcd` tracepoint
     // system registration/unregistration without disturbing `/sys/kernel/tracing`.
-    const TRACE_MP: &[u8] = b"/tmp/trace_modtest\0";
-    const TRACE_XHCI: &[u8] = b"/tmp/trace_modtest/events/xhci-hcd\0";
-    let _ = sys_mkdir(TRACE_MP.as_ptr(), 0o755);
-    let tr_mounted = sys_mount(
-        b"tracefs\0".as_ptr(),
-        TRACE_MP.as_ptr(),
-        b"tracefs\0".as_ptr(),
-        0,
-        0,
-    ) == 0;
+    const TRACE_MP: &CStr = c"/tmp/trace_modtest";
+    const TRACE_XHCI: &CStr = c"/tmp/trace_modtest/events/xhci-hcd";
+    let _ = sys_mkdir(TRACE_MP, 0o755);
+    let tr_mounted = sys_mount(Some(c"tracefs"), TRACE_MP, Some(c"tracefs"), 0, 0) == 0;
     if !tr_mounted || stat(TRACE_XHCI).is_err() {
         if tr_mounted {
-            let _ = sys_umount2(TRACE_MP.as_ptr(), 0);
+            let _ = sys_umount2(TRACE_MP, 0);
         }
-        let _ = sys_rmdir(TRACE_MP.as_ptr());
+        let _ = sys_rmdir(TRACE_MP);
         return fail_why(N, b"tracefs xhci-hcd before unload", 0);
     }
 
     let cleanup_trace = || {
-        let _ = sys_umount2(TRACE_MP.as_ptr(), 0);
-        let _ = sys_rmdir(TRACE_MP.as_ptr());
+        let _ = sys_umount2(TRACE_MP, 0);
+        let _ = sys_rmdir(TRACE_MP);
     };
 
     // 1. Dependents block unload of `usbcore` and `scsi` with `-EAGAIN`.
-    let r = sys_delete_module(b"usbcore\0".as_ptr(), 0);
+    let r = sys_delete_module(c"usbcore", 0);
     if r != -EAGAIN {
         cleanup_trace();
         return fail_why(N, b"usbcore dep refcnt", r);
     }
-    let r = sys_delete_module(b"scsi\0".as_ptr(), 0);
+    let r = sys_delete_module(c"scsi", 0);
     if r != -EAGAIN {
         cleanup_trace();
         return fail_why(N, b"scsi dep refcnt", r);
@@ -1214,24 +1159,24 @@ fn test_module_usb_scsi_lifecycle() {
 
     // 2. Open device nodes pin their owning modules (`-EAGAIN` on delete_module),
     //    a SCSI device its host's driver (Linux scsi_device_get).
-    let sg_fd = sys_open(b"/dev/sg0\0".as_ptr(), O_RDONLY, 0);
+    let sg_fd = sys_open(c"/dev/sg0", O_RDONLY, 0);
     if sg_fd < 0 {
         cleanup_trace();
         return fail_why(N, b"open /dev/sg0", sg_fd);
     }
-    let r = sys_delete_module(b"usb_storage\0".as_ptr(), 0);
+    let r = sys_delete_module(c"usb_storage", 0);
     let _ = sys_close(sg_fd as u64);
     if r != -EAGAIN {
         cleanup_trace();
         return fail_why(N, b"sg open refcnt", r);
     }
 
-    let sd_fd = sys_open(b"/dev/sda\0".as_ptr(), O_RDONLY, 0);
+    let sd_fd = sys_open(c"/dev/sda", O_RDONLY, 0);
     if sd_fd < 0 {
         cleanup_trace();
         return fail_why(N, b"open /dev/sda", sd_fd);
     }
-    let r = sys_delete_module(b"usb_storage\0".as_ptr(), 0);
+    let r = sys_delete_module(c"usb_storage", 0);
     let _ = sys_close(sd_fd as u64);
     if r != -EAGAIN {
         cleanup_trace();
@@ -1239,12 +1184,12 @@ fn test_module_usb_scsi_lifecycle() {
     }
 
     if has_ftdi {
-        let tty_fd = sys_open(b"/dev/ttyUSB0\0".as_ptr(), O_RDONLY | O_NONBLOCK, 0);
+        let tty_fd = sys_open(c"/dev/ttyUSB0", O_RDONLY | O_NONBLOCK, 0);
         if tty_fd < 0 {
             cleanup_trace();
             return fail_why(N, b"open /dev/ttyUSB0", tty_fd);
         }
-        let r = sys_delete_module(b"ftdi_sio\0".as_ptr(), 0);
+        let r = sys_delete_module(c"ftdi_sio", 0);
         let _ = sys_close(tty_fd as u64);
         if r != -EAGAIN {
             cleanup_trace();
@@ -1255,60 +1200,60 @@ fn test_module_usb_scsi_lifecycle() {
     // 3. Unload the modules in reverse dependency order, also verifying an open
     //    `/dev/bus/usb/001/001` fd survives `xhci_hcd` teardown and still pins
     //    `usbcore` until closed.
-    let r = sys_delete_module(b"usb_storage\0".as_ptr(), 0);
+    let r = sys_delete_module(c"usb_storage", 0);
     if r != 0 {
         cleanup_trace();
         return fail_why(N, b"rmmod usb_storage", r);
     }
     if has_ftdi {
-        let r = sys_delete_module(b"ftdi_sio\0".as_ptr(), 0);
+        let r = sys_delete_module(c"ftdi_sio", 0);
         if r != 0 {
             cleanup_trace();
             return fail_why(N, b"rmmod ftdi_sio", r);
         }
     }
     if has_usbhid {
-        let r = sys_delete_module(b"usbhid\0".as_ptr(), 0);
+        let r = sys_delete_module(c"usbhid", 0);
         if r != 0 {
             cleanup_trace();
             return fail_why(N, b"rmmod usbhid", r);
         }
     }
 
-    let usbfs_fd = sys_open(b"/dev/bus/usb/001/001\0".as_ptr(), O_RDONLY, 0);
+    let usbfs_fd = sys_open(c"/dev/bus/usb/001/001", O_RDONLY, 0);
     if usbfs_fd < 0 {
         cleanup_trace();
         return fail_why(N, b"open /dev/bus/usb/001/001", usbfs_fd);
     }
-    let r = sys_delete_module(b"xhci_hcd\0".as_ptr(), 0);
+    let r = sys_delete_module(c"xhci_hcd", 0);
     if r != 0 {
         let _ = sys_close(usbfs_fd as u64);
         cleanup_trace();
         return fail_why(N, b"rmmod xhci_hcd", r);
     }
-    let r = sys_delete_module(b"usbcore\0".as_ptr(), 0);
+    let r = sys_delete_module(c"usbcore", 0);
     let _ = sys_close(usbfs_fd as u64);
     if r != -EAGAIN {
         cleanup_trace();
         return fail_why(N, b"usbcore usbfs refcnt", r);
     }
-    let r = sys_delete_module(b"usbcore\0".as_ptr(), 0);
+    let r = sys_delete_module(c"usbcore", 0);
     if r != 0 {
         cleanup_trace();
         return fail_why(N, b"rmmod usbcore", r);
     }
-    let r = sys_delete_module(b"scsi\0".as_ptr(), 0);
+    let r = sys_delete_module(c"scsi", 0);
     if r != 0 {
         cleanup_trace();
         return fail_why(N, b"rmmod scsi", r);
     }
 
     // 4. Verify complete sysfs, tracefs, and /proc/modules teardown.
-    if stat(b"/sys/bus/usb\0").is_ok() {
+    if stat(c"/sys/bus/usb").is_ok() {
         cleanup_trace();
         return fail_why(N, b"/sys/bus/usb remained", 0);
     }
-    if stat(b"/sys/bus/scsi\0").is_ok() {
+    if stat(c"/sys/bus/scsi").is_ok() {
         cleanup_trace();
         return fail_why(N, b"/sys/bus/scsi remained", 0);
     }
@@ -1316,7 +1261,7 @@ fn test_module_usb_scsi_lifecycle() {
         cleanup_trace();
         return fail_why(N, b"tracefs xhci-hcd remained", 0);
     }
-    let n = read_file(b"/proc/modules\0", &mut mods);
+    let n = read_file(c"/proc/modules", &mut mods);
     if n < 0 {
         cleanup_trace();
         return fail_why(N, b"read /proc/modules after unload", n);
@@ -1350,19 +1295,19 @@ fn test_module_usb_scsi_lifecycle() {
     cleanup_trace();
 
     for p in [
-        b"/sys/bus/usb/devices/usb1\0".as_slice(),
-        b"/sys/bus/scsi/devices\0".as_slice(),
-        b"/dev/sda\0".as_slice(),
-        b"/dev/sdb\0".as_slice(),
-        b"/dev/sg0\0".as_slice(),
-        b"/dev/bus/usb/001/001\0".as_slice(),
+        c"/sys/bus/usb/devices/usb1",
+        c"/sys/bus/scsi/devices",
+        c"/dev/sda",
+        c"/dev/sdb",
+        c"/dev/sg0",
+        c"/dev/bus/usb/001/001",
     ] {
         if stat(p).is_err() {
-            return fail_why(N, b"path missing after reload", p.len() as i64);
+            return fail_why(N, b"path missing after reload", p.count_bytes() as i64 + 1);
         }
     }
 
-    let fd = sys_open(b"/dev/sda\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/dev/sda", O_RDONLY, 0);
     if fd < 0 {
         return fail_why(N, b"reopen /dev/sda", fd);
     }
@@ -1373,7 +1318,7 @@ fn test_module_usb_scsi_lifecycle() {
         return fail_why(N, b"pread /dev/sda after reload", n);
     }
 
-    let sg_fd = sys_open(b"/dev/sg0\0".as_ptr(), O_RDONLY, 0);
+    let sg_fd = sys_open(c"/dev/sg0", O_RDONLY, 0);
     if sg_fd < 0 {
         return fail_why(N, b"reopen /dev/sg0", sg_fd);
     }
@@ -1391,11 +1336,8 @@ fn test_removable_disk() {
     }
     let mut removable = 0;
     for (attr, dev) in [
-        (
-            b"/sys/block/sda/removable\0".as_slice(),
-            b"/dev/sda\0".as_slice(),
-        ),
-        (b"/sys/block/sdb/removable\0", b"/dev/sdb\0"),
+        (c"/sys/block/sda/removable", c"/dev/sda"),
+        (c"/sys/block/sdb/removable", c"/dev/sdb"),
     ] {
         let mut b = [0u8; 8];
         let n = read_file(attr, &mut b);
@@ -1405,7 +1347,7 @@ fn test_removable_disk() {
         removable += i64::from(b[0] == b'1');
         // Twice: the second open finds the same medium
         for _ in 0..2 {
-            let fd = sys_open(dev.as_ptr(), O_RDONLY, 0);
+            let fd = sys_open(dev, O_RDONLY, 0);
             if fd < 0 {
                 return fail_why(N, b"open", fd);
             }

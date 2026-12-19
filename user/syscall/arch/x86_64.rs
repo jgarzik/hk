@@ -2,6 +2,7 @@
 //! the calls only this architecture has or makes by a legacy number
 
 use crate::types::*;
+use core::ffi::CStr;
 
 /// The syscall instruction: number in RAX, arguments in RDI, RSI, RDX, R10,
 /// R8 and R9, result in RAX. The kernel clobbers RCX and R11.
@@ -429,7 +430,7 @@ pub struct Semid64Ds {
 }
 
 #[inline(always)]
-pub fn sys_open(path: *const u8, flags: u32, mode: u32) -> i64 {
+pub fn sys_open(path: &CStr, flags: u32, mode: u32) -> i64 {
     unsafe { syscall!(SYS_OPEN, path, flags, mode) }
 }
 
@@ -445,67 +446,67 @@ pub fn sys_getdents(fd: u64, dirp: *mut u8, count: u64) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_mkdir(pathname: *const u8, mode: u32) -> i64 {
+pub fn sys_mkdir(pathname: &CStr, mode: u32) -> i64 {
     unsafe { syscall!(SYS_MKDIR, pathname, mode) }
 }
 
 #[inline(always)]
-pub fn sys_rmdir(pathname: *const u8) -> i64 {
+pub fn sys_rmdir(pathname: &CStr) -> i64 {
     unsafe { syscall!(SYS_RMDIR, pathname) }
 }
 
 #[inline(always)]
-pub fn sys_mknod(pathname: *const u8, mode: u32, dev: u64) -> i64 {
+pub fn sys_mknod(pathname: &CStr, mode: u32, dev: u64) -> i64 {
     unsafe { syscall!(SYS_MKNOD, pathname, mode, dev) }
 }
 
 #[inline(always)]
-pub fn sys_symlink(target: *const u8, linkpath: *const u8) -> i64 {
+pub fn sys_symlink(target: &CStr, linkpath: &CStr) -> i64 {
     unsafe { syscall!(SYS_SYMLINK, target, linkpath) }
 }
 
 #[inline(always)]
-pub fn sys_readlink(pathname: *const u8, buf: *mut u8, bufsiz: u64) -> i64 {
+pub fn sys_readlink(pathname: &CStr, buf: *mut u8, bufsiz: u64) -> i64 {
     unsafe { syscall!(SYS_READLINK, pathname, buf, bufsiz) }
 }
 
 #[inline(always)]
-pub fn sys_link(oldpath: *const u8, newpath: *const u8) -> i64 {
+pub fn sys_link(oldpath: &CStr, newpath: &CStr) -> i64 {
     unsafe { syscall!(SYS_LINK, oldpath, newpath) }
 }
 
 #[inline(always)]
-pub fn sys_unlink(pathname: *const u8) -> i64 {
+pub fn sys_unlink(pathname: &CStr) -> i64 {
     unsafe { syscall!(SYS_UNLINK, pathname) }
 }
 
 #[inline(always)]
-pub fn sys_rename(oldpath: *const u8, newpath: *const u8) -> i64 {
+pub fn sys_rename(oldpath: &CStr, newpath: &CStr) -> i64 {
     unsafe { syscall!(SYS_RENAME, oldpath, newpath) }
 }
 
 #[inline(always)]
-pub fn sys_chmod(pathname: *const u8, mode: u32) -> i64 {
+pub fn sys_chmod(pathname: &CStr, mode: u32) -> i64 {
     unsafe { syscall!(SYS_CHMOD, pathname, mode) }
 }
 
 #[inline(always)]
-pub fn sys_chown(pathname: *const u8, owner: u32, group: u32) -> i64 {
+pub fn sys_chown(pathname: &CStr, owner: u32, group: u32) -> i64 {
     unsafe { syscall!(SYS_CHOWN, pathname, owner, group) }
 }
 
 #[inline(always)]
-pub fn sys_lchown(pathname: *const u8, owner: u32, group: u32) -> i64 {
+pub fn sys_lchown(pathname: &CStr, owner: u32, group: u32) -> i64 {
     unsafe { syscall!(SYS_LCHOWN, pathname, owner, group) }
 }
 
 #[inline(always)]
-pub fn sys_stat(pathname: *const u8, statbuf: *mut Stat) -> i64 {
+pub fn sys_stat(pathname: &CStr, statbuf: *mut Stat) -> i64 {
     unsafe { syscall!(SYS_STAT, pathname, statbuf) }
 }
 
 #[inline(always)]
-pub fn sys_lstat(pathname: *const u8, statbuf: *mut Stat) -> i64 {
+pub fn sys_lstat(pathname: &CStr, statbuf: *mut Stat) -> i64 {
     unsafe { syscall!(SYS_LSTAT, pathname, statbuf) }
 }
 

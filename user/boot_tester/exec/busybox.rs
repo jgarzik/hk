@@ -15,6 +15,7 @@ use crate::net::nl::{
     RTM_NEWADDR, RTM_NEWROUTE, Req, addr as nl_addr, ifaddr, net_setup_eth0, rtmsg,
 };
 use crate::net::packet::{ETH_P_IP, bound};
+use core::ffi::CStr;
 use hk_syscall::{
     O_CLOEXEC, POLLIN, PollFd, SIGKILL, SOCK_DGRAM, SOCK_NONBLOCK, sys_close, sys_dup3, sys_execve,
     sys_exit, sys_fork, sys_kill, sys_pipe2, sys_poll, sys_read, sys_wait4, sys_write,
@@ -60,43 +61,35 @@ fn now_ms() -> i64 {
     ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000
 }
 
-const ENVP_PATH: &[u8] = b"PATH=/bin\0";
-const ENVP_HOME: &[u8] = b"HOME=/\0";
+const ENVP_PATH: &CStr = c"PATH=/bin";
+const ENVP_HOME: &CStr = c"HOME=/";
 /// Printed by the child when execve fails (followed by the errno)
 const EXEC_FAILED: &[u8] = b"execve failed: ";
 
-/// What to run: the program, its argv[0] and its PATH (all
-/// NUL-terminated)
+/// What to run: the program, its argv[0] and its PATH
 #[derive(Clone, Copy)]
 pub struct Prog {
-    pub path: &'static [u8],
-    pub argv0: &'static [u8],
-    pub env_path: &'static [u8],
+    pub path: &'static CStr,
+    pub argv0: &'static CStr,
+    pub env_path: &'static CStr,
 }
 
 /// busybox, its applets found in /bin
 pub const BUSYBOX: Prog = Prog {
-    path: b"/bin/busybox\0",
-    argv0: b"busybox\0",
+    path: c"/bin/busybox",
+    argv0: c"busybox",
     env_path: ENVP_PATH,
 };
 
 /// Child side: stdin from `inp`, stdout/stderr to `outw`, exec
-fn child(prog: Prog, args: &[&[u8]], inp: i32, outw: i32) -> ! {
+fn child(prog: Prog, args: &[&CStr], inp: i32, outw: i32) -> ! {
     sys_dup3(inp, 0, 0);
     sys_dup3(outw, 1, 0);
     sys_dup3(outw, 2, 0);
-    let mut argv: [*const u8; 16] = [core::ptr::null(); 16];
-    argv[0] = prog.argv0.as_ptr();
-    for (i, a) in args.iter().take(14).enumerate() {
-        argv[i + 1] = a.as_ptr();
-    }
-    let envp: [*const u8; 3] = [
-        prog.env_path.as_ptr(),
-        ENVP_HOME.as_ptr(),
-        core::ptr::null(),
-    ];
-    let e = sys_execve(prog.path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+    let n = args.len().min(14);
+    let mut argv = [prog.argv0; 15];
+    argv[1..=n].copy_from_slice(&args[..n]);
+    let e = sys_execve(prog.path, &argv[..=n], &[prog.env_path, ENVP_HOME]);
     print(EXEC_FAILED);
     print_num(e);
     sys_exit(127)
@@ -108,14 +101,14 @@ pub struct Child {
     fd: i32,
 }
 
-/// Start `busybox args...` (each arg NUL-terminated) with `stdin` as
+/// Start `busybox args...` with `stdin` as
 /// its input
-pub fn spawn(args: &[&[u8]], stdin: &[u8]) -> Option<Child> {
+pub fn spawn(args: &[&CStr], stdin: &[u8]) -> Option<Child> {
     spawn_prog(BUSYBOX, args, stdin)
 }
 
 /// Start `prog args...` with `stdin` as its input
-pub fn spawn_prog(prog: Prog, args: &[&[u8]], stdin: &[u8]) -> Option<Child> {
+pub fn spawn_prog(prog: Prog, args: &[&CStr], stdin: &[u8]) -> Option<Child> {
     let mut outp = [0i32; 2];
     let mut inp = [0i32; 2];
     if sys_pipe2(outp.as_mut_ptr(), O_CLOEXEC) < 0 {
@@ -164,12 +157,12 @@ pub fn finish(c: Child, timeout_ms: i64) -> Run {
 }
 
 /// Run `busybox args...` with `stdin` as input
-pub fn bb_input(args: &[&[u8]], stdin: &[u8], timeout_ms: i64) -> Run {
+pub fn bb_input(args: &[&CStr], stdin: &[u8], timeout_ms: i64) -> Run {
     run_prog(BUSYBOX, args, stdin, timeout_ms)
 }
 
 /// Run `prog args...` with `stdin` as input, collecting its output
-pub fn run_prog(prog: Prog, args: &[&[u8]], stdin: &[u8], timeout_ms: i64) -> Run {
+pub fn run_prog(prog: Prog, args: &[&CStr], stdin: &[u8], timeout_ms: i64) -> Run {
     match spawn_prog(prog, args, stdin) {
         Some(c) => finish(c, timeout_ms),
         None => Run {
@@ -181,7 +174,7 @@ pub fn run_prog(prog: Prog, args: &[&[u8]], stdin: &[u8], timeout_ms: i64) -> Ru
 }
 
 /// Run `busybox args...` with empty stdin
-pub fn bb(args: &[&[u8]], timeout_ms: i64) -> Run {
+pub fn bb(args: &[&CStr], timeout_ms: i64) -> Run {
     bb_input(args, b"", timeout_ms)
 }
 
@@ -232,7 +225,7 @@ fn report(name: &[u8], pass: bool, r: &Run) {
 
 /// busybox can be executed at all
 fn available() -> bool {
-    let r = bb(&[b"true\0"], 10_000);
+    let r = bb(&[c"true"], 10_000);
     if !r.ok() {
         report(b"BUSYBOX_EXEC", false, &r);
     }
@@ -272,18 +265,18 @@ pub fn run_tests() {
 // ============================================================================
 
 fn test_true() {
-    let r = bb(&[b"true\0"], 10_000);
+    let r = bb(&[c"true"], 10_000);
     report(b"BUSYBOX_TRUE", r.ok() && r.len == 0, &r);
 }
 
 fn test_false() {
-    let r = bb(&[b"false\0"], 10_000);
+    let r = bb(&[c"false"], 10_000);
     // WEXITSTATUS 1
     report(b"BUSYBOX_FALSE", r.status == 1 << 8, &r);
 }
 
 fn test_echo() {
-    let r = bb(&[b"echo\0", b"hello\0", b"world\0"], 10_000);
+    let r = bb(&[c"echo", c"hello", c"world"], 10_000);
     report(
         b"BUSYBOX_ECHO",
         r.ok() && r.output() == b"hello world\n",
@@ -292,7 +285,7 @@ fn test_echo() {
 }
 
 fn test_sh_c() {
-    let r = bb(&[b"sh\0", b"-c\0", b"echo hi; exit 3\0"], 10_000);
+    let r = bb(&[c"sh", c"-c", c"echo hi; exit 3"], 10_000);
     report(
         b"BUSYBOX_SH_C",
         r.status == 3 << 8 && r.output() == b"hi\n",
@@ -301,15 +294,12 @@ fn test_sh_c() {
 }
 
 fn test_sh_pipe() {
-    let r = bb(
-        &[b"sh\0", b"-c\0", b"echo a | cat; ls / | grep -c etc\0"],
-        10_000,
-    );
+    let r = bb(&[c"sh", c"-c", c"echo a | cat; ls / | grep -c etc"], 10_000);
     report(b"BUSYBOX_SH_PIPE", r.ok() && r.output() == b"a\n1\n", &r);
 }
 
 fn test_stdin() {
-    let r = bb_input(&[b"cat\0"], b"from stdin\n", 10_000);
+    let r = bb_input(&[c"cat"], b"from stdin\n", 10_000);
     report(
         b"BUSYBOX_STDIN",
         r.ok() && r.output() == b"from stdin\n",
@@ -323,22 +313,19 @@ fn test_stdin() {
 
 /// `ip link/addr/route` show eth0, 10.0.2.15/24 and the default route
 fn test_ip() {
-    let r = bb(&[b"ip\0", b"link\0"], 10_000);
+    let r = bb(&[c"ip", c"link"], 10_000);
     report(
         b"BUSYBOX_IP_LINK",
         r.ok() && r.has(b"lo:") && r.has(b"eth0:") && r.has(b"UP"),
         &r,
     );
-    let r = bb(
-        &[b"ip\0", b"addr\0", b"show\0", b"dev\0", b"eth0\0"],
-        10_000,
-    );
+    let r = bb(&[c"ip", c"addr", c"show", c"dev", c"eth0"], 10_000);
     report(
         b"BUSYBOX_IP_ADDR",
         r.ok() && r.has(b"inet 10.0.2.15/24"),
         &r,
     );
-    let r = bb(&[b"ip\0", b"route\0"], 10_000);
+    let r = bb(&[c"ip", c"route"], 10_000);
     report(
         b"BUSYBOX_IP_ROUTE",
         r.ok() && r.has(b"default via 10.0.2.2 dev eth0"),
@@ -375,14 +362,14 @@ fn default_gw(nl: &mut Nl, index: u32) -> Option<[u8; 4]> {
 fn udhcpc() -> Run {
     bb(
         &[
-            b"udhcpc\0",
-            b"-f\0",
-            b"-n\0",
-            b"-q\0",
-            b"-i\0",
-            b"eth0\0",
-            b"-s\0",
-            b"/etc/udhcpc.sh\0",
+            c"udhcpc",
+            c"-f",
+            c"-n",
+            c"-q",
+            c"-i",
+            c"eth0",
+            c"-s",
+            c"/etc/udhcpc.sh",
         ],
         30_000,
     )
@@ -478,7 +465,7 @@ fn test_udhcpc(eth: u32) {
         print_num(got.seen);
         println(b"");
     }
-    let r = bb(&[b"cat\0", b"/etc/resolv.conf\0"], 10_000);
+    let r = bb(&[c"cat", c"/etc/resolv.conf"], 10_000);
     report(b"BUSYBOX_RESOLV_CONF", r.has(b"nameserver 10.0.2.3"), &r);
 }
 
@@ -486,7 +473,7 @@ fn test_udhcpc(eth: u32) {
 /// passes; no reply at all needs the host's network: skipped
 fn test_nslookup() {
     const N: &[u8] = b"BUSYBOX_NSLOOKUP";
-    let r = bb(&[b"nslookup\0", b"localhost\0", b"10.0.2.3\0"], 30_000);
+    let r = bb(&[c"nslookup", c"localhost", c"10.0.2.3"], 30_000);
     let answered = r.has(b"Name:") || r.has(b"NXDOMAIN") || r.has(b"can't find");
     if !answered && (r.has(b"timed out") || r.has(b"no servers")) {
         skip(N, b"no reply from slirp DNS (host resolver unreachable)");
@@ -498,7 +485,7 @@ fn test_nslookup() {
 /// HTTP GET from the slirp HTTP peer (tools/netpeer/http.py)
 fn test_wget() {
     let r = bb(
-        &[b"wget\0", b"-q\0", b"-O\0", b"-\0", b"http://10.0.2.100/\0"],
+        &[c"wget", c"-q", c"-O", c"-", c"http://10.0.2.100/"],
         30_000,
     );
     report(
@@ -512,10 +499,7 @@ fn test_wget() {
 /// ping permission) is a skip
 fn test_ping() {
     const N: &[u8] = b"BUSYBOX_PING";
-    let r = bb(
-        &[b"ping\0", b"-c\0", b"1\0", b"-W\0", b"3\0", b"10.0.2.2\0"],
-        20_000,
-    );
+    let r = bb(&[c"ping", c"-c", c"1", c"-W", c"3", c"10.0.2.2"], 20_000);
     if r.has(b"0 packets received") {
         skip(N, b"no echo reply from slirp (host ICMP unavailable)");
         return;
@@ -525,27 +509,27 @@ fn test_ping() {
 
 /// `echo hi | nc 10.0.2.100 7` through the slirp echo peer
 fn test_nc_echo() {
-    let r = bb_input(&[b"nc\0", b"10.0.2.100\0", b"7\0"], b"hi\n", 20_000);
+    let r = bb_input(&[c"nc", c"10.0.2.100", c"7"], b"hi\n", 20_000);
     report(b"BUSYBOX_NC_ECHO", r.ok() && r.output() == b"hi\n", &r);
 }
 
 /// `nc -l` on lo and an `nc` client: the server prints what it got
 fn test_nc_lo() {
     const N: &[u8] = b"BUSYBOX_NC_LO";
-    let Some(server) = spawn(&[b"nc\0", b"-l\0", b"-p\0", b"5577\0"], b"") else {
+    let Some(server) = spawn(&[c"nc", c"-l", c"-p", c"5577"], b"") else {
         print(N);
         println(b":FAIL spawn");
         return;
     };
     // Start the client once the server listens (then retry a little)
     let listening = wait_listen(5577);
-    let mut client = bb_input(&[b"nc\0", b"127.0.0.1\0", b"5577\0"], b"over lo\n", 10_000);
+    let mut client = bb_input(&[c"nc", c"127.0.0.1", c"5577"], b"over lo\n", 10_000);
     for _ in 0..20 {
         if client.ok() {
             break;
         }
         crate::net::nl::msleep(100);
-        client = bb_input(&[b"nc\0", b"127.0.0.1\0", b"5577\0"], b"over lo\n", 10_000);
+        client = bb_input(&[c"nc", c"127.0.0.1", c"5577"], b"over lo\n", 10_000);
     }
     let s = finish(server, 10_000);
     report(
@@ -567,7 +551,7 @@ fn wait_listen(port: u16) -> bool {
         local.is_some_and(|a| a.ends_with(&want)) && st == Some(b"0A")
     };
     for _ in 0..50 {
-        for path in [&b"/proc/net/tcp\0"[..], b"/proc/net/tcp6\0"] {
+        for path in [c"/proc/net/tcp", c"/proc/net/tcp6"] {
             let mut b = [0u8; 4096];
             let n = crate::helpers::read_file(path, &mut b);
             if b[..n.max(0) as usize].split(|&c| c == b'\n').any(listens) {

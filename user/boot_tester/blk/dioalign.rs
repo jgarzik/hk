@@ -6,6 +6,7 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{find_blkdev, linux_at_least};
+use core::ffi::CStr;
 use hk_syscall::{
     AT_FDCWD, O_CREAT, O_RDWR, Stat, Statx, sys_close, sys_open, sys_stat, sys_statx, sys_unlink,
 };
@@ -16,8 +17,8 @@ pub fn run_tests() {
     report_r(b"STATX_DIOALIGN", dioalign());
 }
 
-fn statx(path: &[u8], st: &mut Statx) -> i64 {
-    sys_statx(AT_FDCWD, path.as_ptr(), 0, STATX_DIOALIGN, st)
+fn statx(path: &CStr, st: &mut Statx) -> i64 {
+    sys_statx(AT_FDCWD, path, 0, STATX_DIOALIGN, st)
 }
 
 fn dioalign() -> R {
@@ -26,10 +27,9 @@ fn dioalign() -> R {
         let Some(d) = find_blkdev(b"vd", blocks) else {
             return check(b"no vda", false, 0);
         };
-        let mut p = [0u8; 48];
-        let path = d.path(&mut p);
+        let path = d.path();
         let mut st = Statx::default();
-        let r = statx(path, &mut st);
+        let r = statx(&path, &mut st);
         check(b"statx", r == 0, r)?;
         let m = st.stx_mask & STATX_DIOALIGN;
         check(b"mask", m != 0, i64::from(st.stx_mask))?;
@@ -43,19 +43,19 @@ fn dioalign() -> R {
         let bs = i64::from(st.stx_blksize);
         check(b"stx_blksize", bs == blksize, bs)?;
         let mut s = Stat::default();
-        let r = sys_stat(path.as_ptr(), &mut s);
+        let r = sys_stat(&path, &mut s);
         check(
             b"st_blksize",
             r == 0 && s.st_blksize as i64 == blksize,
             s.st_blksize as i64,
         )?;
     }
-    let f = b"/tmp/dioalign\0";
-    let fd = sys_open(f.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let f = c"/tmp/dioalign";
+    let fd = sys_open(f, O_RDWR | O_CREAT, 0o644);
     sys_close(fd as u64);
     let mut st = Statx::default();
     let r = statx(f, &mut st);
-    sys_unlink(f.as_ptr());
+    sys_unlink(f);
     check(b"file statx", r == 0, r)?;
     let m = st.stx_mask & STATX_DIOALIGN;
     check(b"file mask", m == 0, i64::from(st.stx_mask))

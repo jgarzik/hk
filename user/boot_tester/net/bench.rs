@@ -67,7 +67,7 @@ fn buf() -> &'static mut [u8] {
 /// line: user nice system idle iowait irq softirq steal)
 fn ticks() -> (i64, i64) {
     let mut b = [0u8; 512];
-    let n = read_file(b"/proc/stat\0", &mut b).max(0) as usize;
+    let n = read_file(c"/proc/stat", &mut b).max(0) as usize;
     let line = b[..n].split(|&c| c == b'\n').next().unwrap_or(&[]);
     let (mut busy, mut total) = (0, 0);
     let words = line.split(|&c| c == b' ').filter(|w| !w.is_empty());

@@ -9,6 +9,7 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
+use core::ffi::CStr;
 use hk_syscall::{
     MADV_COLD, MADV_DONTNEED, MADV_KEEPONFORK, MADV_NORMAL, MADV_PAGEOUT, MADV_RANDOM,
     MADV_WILLNEED, MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_DENYWRITE, MAP_EXECUTABLE, MAP_FIXED,
@@ -2137,7 +2138,7 @@ fn test_uaccess_demand_fault() {
         return;
     }
     // read() into the middle of untouched memory, spanning a page boundary
-    let fd = sys_open(b"/test.txt\0".as_ptr(), 0, 0);
+    let fd = sys_open(c"/test.txt", 0, 0);
     if fd < 0 {
         println(b"UACCESS_DEMAND_FAULT:FAIL open");
         return;
@@ -2174,7 +2175,7 @@ fn test_uaccess_efault() {
         return;
     }
     sys_munmap(base, 4096);
-    let fd = sys_open(b"/test.txt\0".as_ptr(), 0, 0);
+    let fd = sys_open(c"/test.txt", 0, 0);
     if fd < 0 {
         println(b"UACCESS_EFAULT:FAIL open");
         return;
@@ -2205,7 +2206,7 @@ fn test_uaccess_cow_child() {
     unsafe { core::ptr::write_bytes(p, b'A', 32) };
     let pid = sys_fork();
     if pid == 0 {
-        let fd = sys_open(b"/test.txt\0".as_ptr(), 0, 0);
+        let fd = sys_open(c"/test.txt", 0, 0);
         let n = sys_read(fd as u64, p, 17);
         let ok = n == 17 && unsafe { *p } == b'H';
         sys_exit(if ok { 0 } else { 1 });
@@ -2229,20 +2230,20 @@ fn test_uaccess_cow_child() {
 /// proc_dir_entry files: pde_mmap, EIO). A procfs mapping would fault
 /// in through readers that take the mmap_lock the fault holds.
 fn test_mmap_nodev() {
-    let files: [(&[u8], u32, i64); 4] = [
-        (b"/proc/self/maps\0", 0, -19),
-        (b"/proc/sys/vm/min_free_kbytes\0", 0, -19),
-        (b"/proc/version\0", 0, -5),
-        (b"/tmp\0", O_DIRECTORY, -19),
+    let files: [(&CStr, u32, i64); 4] = [
+        (c"/proc/self/maps", 0, -19),
+        (c"/proc/sys/vm/min_free_kbytes", 0, -19),
+        (c"/proc/version", 0, -5),
+        (c"/tmp", O_DIRECTORY, -19),
     ];
     let mut bad = 0;
     for (path, flags, want) in files {
-        let fd = sys_open(path.as_ptr(), flags, 0);
+        let fd = sys_open(path, flags, 0);
         let r = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
         sys_close(fd as u64);
         if r != want {
             print(b"MMAP_NODEV: ");
-            print(&path[..path.len() - 1]);
+            print(path.to_bytes());
             print(b" got ");
             print_num(r);
             println(b"");
@@ -2271,7 +2272,7 @@ fn test_mmap_nodev() {
 /// file_mmap_ok; do_mmap checks the page offset does not wrap)
 fn test_mmap_offset_overflow() {
     const EOVERFLOW: i64 = -75;
-    let fd = sys_open(b"/tmp_mmap_ovf\0".as_ptr(), 0o100 | 2, 0o600) as i32; // O_CREAT|O_RDWR
+    let fd = sys_open(c"/tmp_mmap_ovf", 0o100 | 2, 0o600) as i32; // O_CREAT|O_RDWR
     let mut step = 0;
     if fd < 0 {
         step = 1;
@@ -2290,7 +2291,7 @@ fn test_mmap_offset_overflow() {
             }
         }
         sys_close(fd as u64);
-        hk_syscall::sys_unlink(b"/tmp_mmap_ovf\0".as_ptr());
+        hk_syscall::sys_unlink(c"/tmp_mmap_ovf");
     }
     print(b"MMAP_OFFSET_EOVERFLOW");
     if step == 0 {

@@ -16,6 +16,7 @@
 //!   holding the second archive's body (Linux maybe_link)
 
 use crate::helpers::{print, println};
+use core::ffi::CStr;
 use hk_syscall::{O_RDONLY, O_WRONLY, Stat, sys_close, sys_open, sys_read, sys_stat, sys_write};
 
 const S_IFMT: u32 = 0o170000;
@@ -24,7 +25,7 @@ const S_IFIFO: u32 = 0o010000;
 const S_IFCHR: u32 = 0o020000;
 
 pub fn run_tests() {
-    let why: &[u8] = match stat(b"/cpio_test/tmp\0") {
+    let why: &[u8] = match stat(c"/cpio_test/tmp") {
         Some(st) if st.st_mode & 0o7777 == 0o1777 && st.st_uid == 0 && st.st_gid == 0 => b"",
         Some(_) => b"metadata",
         None => b"missing",
@@ -39,21 +40,21 @@ pub fn run_tests() {
 }
 
 fn overlay_link() {
-    let (Some(a), Some(b)) = (stat(b"/cpio_test/hl_a\0"), stat(b"/cpio_test/hl_b\0")) else {
+    let (Some(a), Some(b)) = (stat(c"/cpio_test/hl_a"), stat(c"/cpio_test/hl_b")) else {
         return report(b"CPIO_OVERLAY_LINK", b"missing");
     };
     if a.st_ino != b.st_ino {
         return report(b"CPIO_OVERLAY_LINK", b"not one inode");
     }
     let mut x = [0u8; 16];
-    let n = read_all(b"/cpio_test/hl_a\0", &mut x);
+    let n = read_all(c"/cpio_test/hl_a", &mut x);
     let ok = n == 8 && &x[..8] == b"linked2\n";
     report(b"CPIO_OVERLAY_LINK", if ok { b"" } else { b"body" });
 }
 
 fn overlay() {
     let mut b = [0u8; 32];
-    let n = read_all(b"/cpio_test/overlay\0", &mut b);
+    let n = read_all(c"/cpio_test/overlay", &mut b);
     report(
         b"CPIO_OVERLAY",
         if n == 8 && &b[..8] == b"overlay\n" {
@@ -74,13 +75,13 @@ fn report(name: &[u8], why: &[u8]) {
     }
 }
 
-fn stat(path: &[u8]) -> Option<Stat> {
+fn stat(path: &CStr) -> Option<Stat> {
     let mut st = Stat::default();
-    (sys_stat(path.as_ptr(), &mut st) == 0).then_some(st)
+    (sys_stat(path, &mut st) == 0).then_some(st)
 }
 
-fn read_all(path: &[u8], buf: &mut [u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+fn read_all(path: &CStr, buf: &mut [u8]) -> i64 {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -90,7 +91,7 @@ fn read_all(path: &[u8], buf: &mut [u8]) -> i64 {
 }
 
 fn empty() {
-    let why: &[u8] = match stat(b"/cpio_test/empty\0") {
+    let why: &[u8] = match stat(c"/cpio_test/empty") {
         None => b"missing",
         Some(st) if st.st_mode & S_IFMT != S_IFREG || st.st_size != 0 => b"not an empty file",
         Some(_) => b"",
@@ -99,7 +100,7 @@ fn empty() {
 }
 
 fn hardlink() {
-    let (Some(a), Some(b)) = (stat(b"/cpio_test/link1\0"), stat(b"/cpio_test/link2\0")) else {
+    let (Some(a), Some(b)) = (stat(c"/cpio_test/link1"), stat(c"/cpio_test/link2")) else {
         return report(b"CPIO_HARDLINK", b"missing");
     };
     if a.st_ino != b.st_ino || a.st_nlink != 2 {
@@ -107,14 +108,14 @@ fn hardlink() {
     }
     let mut x = [0u8; 16];
     let mut y = [0u8; 16];
-    let nx = read_all(b"/cpio_test/link1\0", &mut x);
-    let ny = read_all(b"/cpio_test/link2\0", &mut y);
+    let nx = read_all(c"/cpio_test/link1", &mut x);
+    let ny = read_all(c"/cpio_test/link2", &mut y);
     let ok = nx == 7 && ny == 7 && &x[..7] == b"linked\n" && x == y;
     report(b"CPIO_HARDLINK", if ok { b"" } else { b"body" });
 }
 
 fn fifo() {
-    let why: &[u8] = match stat(b"/cpio_test/fifo\0") {
+    let why: &[u8] = match stat(c"/cpio_test/fifo") {
         Some(st) if st.st_mode & S_IFMT == S_IFIFO => b"",
         Some(_) => b"not a fifo",
         None => b"missing",
@@ -123,7 +124,7 @@ fn fifo() {
 }
 
 fn concat() {
-    let Some(st) = stat(b"/cpio_test/null\0") else {
+    let Some(st) = stat(c"/cpio_test/null") else {
         return report(b"CPIO_CONCAT", b"missing");
     };
     let major = (st.st_rdev >> 8) & 0xfff;
@@ -131,7 +132,7 @@ fn concat() {
     if st.st_mode & S_IFMT != S_IFCHR || (major, minor) != (1, 3) {
         return report(b"CPIO_CONCAT", b"not char 1:3");
     }
-    let fd = sys_open(b"/cpio_test/null\0".as_ptr(), O_WRONLY, 0);
+    let fd = sys_open(c"/cpio_test/null", O_WRONLY, 0);
     let w = sys_write(fd as u64, b"x".as_ptr(), 1);
     sys_close(fd as u64);
     report(

@@ -41,7 +41,7 @@ const EACCES: i64 = -13;
 const TEXT: &[u8] = b"hk kmsg test record 4711";
 
 pub fn run_tests() {
-    let fd = sys_open(b"/dev/kmsg\0".as_ptr(), O_RDWR | O_NONBLOCK, 0) as i32;
+    let fd = sys_open(c"/dev/kmsg", O_RDWR | O_NONBLOCK, 0) as i32;
     if fd < 0 {
         report(b"KMSG_WRITE_READ", b"open", fd as i64);
         return;
@@ -68,7 +68,7 @@ fn syslog_partial() {
         }
     }
     let line = b"<6>hk kmsg partial record 0815\n";
-    let fd = sys_open(b"/dev/kmsg\0".as_ptr(), O_WRONLY, 0);
+    let fd = sys_open(c"/dev/kmsg", O_WRONLY, 0);
     let w = sys_write(fd as u64, line.as_ptr(), line.len() as u64);
     sys_close(fd as u64);
     if w != line.len() as i64 {
@@ -93,12 +93,12 @@ fn restrict() {
         if sys_setresuid(65534, 65534, 65534) != 0 {
             sys_exit(1);
         }
-        let r = sys_open(b"/dev/kmsg\0".as_ptr(), O_RDONLY, 0);
+        let r = sys_open(c"/dev/kmsg", O_RDONLY, 0);
         if r != EPERM {
             sys_exit(2);
         }
         // Write-only is not restricted, but the node is 0644 root
-        let w = sys_open(b"/dev/kmsg\0".as_ptr(), O_WRONLY, 0);
+        let w = sys_open(c"/dev/kmsg", O_WRONLY, 0);
         if w != EACCES {
             sys_exit(3);
         }
@@ -252,7 +252,7 @@ fn numa_cpus() {
     } else {
         -1
     };
-    let fd = sys_open(b"/dev/kmsg\0".as_ptr(), O_RDONLY | O_NONBLOCK, 0) as i32;
+    let fd = sys_open(c"/dev/kmsg", O_RDONLY | O_NONBLOCK, 0) as i32;
     let mut cpus = 0;
     let mut nodes = 0;
     let mut rec = [0u8; 1024];

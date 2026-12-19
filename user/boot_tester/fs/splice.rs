@@ -34,6 +34,7 @@
 //!   buffer's pipe-to-pipe move merges into it (splice_pipe_to_pipe)
 
 use crate::harness::T;
+use core::ffi::CStr;
 use hk_syscall::{
     IoVec, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIG_DFL, SIG_IGN, SIGPIPE, Timespec,
     sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork, sys_lseek, sys_nanosleep,
@@ -41,8 +42,8 @@ use hk_syscall::{
     sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice, sys_wait4, sys_write,
 };
 
-const SRC: &[u8] = b"/splice_src\0";
-const DST: &[u8] = b"/splice_dst\0";
+const SRC: &CStr = c"/splice_src";
+const DST: &CStr = c"/splice_dst";
 const EBADF: i64 = -9;
 const EINVAL: i64 = -22;
 const ESPIPE: i64 = -29;
@@ -61,14 +62,14 @@ pub fn run_tests() {
     splice_wait();
     vmsplice_wait();
     splice_merge();
-    sys_unlink(SRC.as_ptr());
-    sys_unlink(DST.as_ptr());
+    sys_unlink(SRC);
+    sys_unlink(DST);
 }
 
 /// A fresh file at `path` holding `data`, open read-write (plus `extra`
 /// flags)
-fn file(path: &[u8], data: &[u8], extra: u32) -> i32 {
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC | extra, 0o600) as i32;
+fn file(path: &CStr, data: &[u8], extra: u32) -> i32 {
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC | extra, 0o600) as i32;
     if fd >= 0 && !data.is_empty() {
         sys_pwrite64(fd, data.as_ptr(), data.len() as u64, 0);
     }

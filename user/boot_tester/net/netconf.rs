@@ -9,6 +9,7 @@
 //!   mc_forwarding EINVAL, and a change is told (a 6.8 kernel neither
 //!   checks nor tells).
 
+use core::ffi::CStr;
 use hk_syscall::{O_WRONLY, sys_close, sys_open, sys_setsockopt, sys_write};
 
 use crate::harness::T;
@@ -116,8 +117,8 @@ fn event(nl: &Nl, attr: u16) -> Option<(u16, u32, Option<u32>, usize)> {
     out
 }
 
-fn write(path: &[u8], v: &[u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_WRONLY, 0);
+fn write(path: &CStr, v: &[u8]) -> i64 {
+    let fd = sys_open(path, O_WRONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -145,7 +146,7 @@ fn af_spec(nl: &mut Nl, conf: u16, v: u32) -> i64 {
 }
 
 fn events(name: &'static [u8]) -> bool {
-    const RP: &[u8] = b"/proc/sys/net/ipv4/conf/lo/rp_filter\0";
+    const RP: &CStr = c"/proc/sys/net/ipv4/conf/lo/rp_filter";
     let mut t = T::new(name);
     let (Some(mut nl), Some(ev)) = (Nl::open(), Nl::open()) else {
         t.ok(b"open", false, 0);

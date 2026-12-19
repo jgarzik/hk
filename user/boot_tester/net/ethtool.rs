@@ -308,7 +308,7 @@ pub fn run_tests() {
 
     // 4. /proc/net/fib_trie & /proc/net/fib_triestat
     let mut buf = [0u8; 4096];
-    let n = read_file(b"/proc/net/fib_trie\0", &mut buf);
+    let n = read_file(c"/proc/net/fib_trie", &mut buf);
     t.ok(
         b"proc_net_fib_trie",
         n > 0
@@ -316,7 +316,7 @@ pub fn run_tests() {
             && contains(&buf[..n as usize], b"127.0.0.1"),
         n,
     );
-    let n = read_file(b"/proc/net/fib_triestat\0", &mut buf);
+    let n = read_file(c"/proc/net/fib_triestat", &mut buf);
     t.ok(
         b"proc_net_fib_triestat",
         n > 0 && contains(&buf[..n as usize], b"Main:"),

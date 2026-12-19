@@ -14,6 +14,7 @@ use crate::net::nl::{
     net_setup_eth0, route, rxbuf,
 };
 use crate::net::sk::*;
+use crate::path::Path;
 use crate::proc::sysctl::read_file;
 
 const RTM_DELNEIGH: u16 = 29;
@@ -128,7 +129,7 @@ fn test_gateway(idx: u32) {
     t.ok(b"resolved", s & NUD_RESOLVED != 0, s as i64);
     t.ok(b"lladdr", ll.is_some(), 0);
     let mut buf = [0u8; 2048];
-    let n = read_file(b"/proc/net/arp\0", &mut buf);
+    let n = read_file(c"/proc/net/arp", &mut buf);
     t.ok(b"read", n > 0, n);
     let text = &buf[..n.max(0) as usize];
     t.ok(
@@ -223,7 +224,7 @@ fn test_admin(idx: u32) {
     }
     t.eq(b"get", got as i64, NUD_PERMANENT as i64);
     let mut abuf = [0u8; 2048];
-    let n = read_file(b"/proc/net/arp\0", &mut abuf);
+    let n = read_file(c"/proc/net/arp", &mut abuf);
     let line = arp_line(&abuf[..n.max(0) as usize], b"10.0.2.99");
     t.ok(
         b"proc perm",
@@ -488,13 +489,12 @@ fn proxied(eth: u32, ip: [u8; 4]) -> bool {
 }
 
 fn conf_put(dev: &[u8], name: &[u8], v: &[u8]) -> i64 {
-    let mut p = [0u8; 96];
-    let mut n = 0;
-    for part in [b"/proc/sys/net/ipv4/conf/" as &[u8], dev, b"/", name, b"\0"] {
-        p[n..n + part.len()].copy_from_slice(part);
-        n += part.len();
-    }
-    crate::proc::sysctl::write_file(&p[..n], v)
+    let p: Path = Path::new()
+        .add(b"/proc/sys/net/ipv4/conf/")
+        .add(dev)
+        .add(b"/")
+        .add(name);
+    crate::proc::sysctl::write_file(&p, v)
 }
 
 /// Proxy ARP (Linux arp_process's IN_DEV_FORWARD branch): with
@@ -565,7 +565,7 @@ static mut ARP: [u8; ARP_LEN] = [0; ARP_LEN];
 fn proc_many() -> (i64, u32) {
     // SAFETY: single-threaded test program; no other user of the buffer
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(ARP) };
-    let n = read_file(b"/proc/net/arp\0", buf);
+    let n = read_file(c"/proc/net/arp", buf);
     if n <= 0 {
         return (n, 0);
     }

@@ -1,5 +1,7 @@
 //! Shared test utilities for boot_tester modules
 
+use crate::path::Path;
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use hk_syscall::{
@@ -28,36 +30,18 @@ fn cstr_ends_with(buf: &[u8], suffix: &[u8]) -> bool {
 
 /// Pseudo-filesystems are init's to mount, on both kernels
 pub fn fs_setup() {
-    sys_mkdir(b"/proc\0".as_ptr(), 0o555);
-    sys_mount(
-        b"proc\0".as_ptr(),
-        b"/proc\0".as_ptr(),
-        b"proc\0".as_ptr(),
-        0,
-        0,
-    );
-    sys_mkdir(b"/sys\0".as_ptr(), 0o555);
-    sys_mount(
-        b"sysfs\0".as_ptr(),
-        b"/sys\0".as_ptr(),
-        b"sysfs\0".as_ptr(),
-        0,
-        0,
-    );
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
+    sys_mkdir(c"/proc", 0o555);
+    sys_mount(Some(c"proc"), c"/proc", Some(c"proc"), 0, 0);
+    sys_mkdir(c"/sys", 0o555);
+    sys_mount(Some(c"sysfs"), c"/sys", Some(c"sysfs"), 0, 0);
+    sys_mkdir(c"/tmp", 0o1777);
 }
 
 /// devtmpfs on /dev, as init does on both kernels (device nodes of
 /// every registered device, block devices included)
 pub fn dev_setup() {
-    sys_mkdir(b"/dev\0".as_ptr(), 0o755);
-    let r = sys_mount(
-        b"devtmpfs\0".as_ptr(),
-        b"/dev\0".as_ptr(),
-        b"devtmpfs\0".as_ptr(),
-        0,
-        0,
-    );
+    sys_mkdir(c"/dev", 0o755);
+    let r = sys_mount(Some(c"devtmpfs"), c"/dev", Some(c"devtmpfs"), 0, 0);
     if r != 0 {
         print(b"DEVTMPFS_MOUNT:FAIL ");
         print_num(r);
@@ -67,19 +51,13 @@ pub fn dev_setup() {
     // so USB/SCSI/SG/usbfs tests run on Linux too.
     if host_mode() {
         for (path, params) in [
-            (
-                b"/lib/modules/xhci-pci-renesas.ko\0".as_slice(),
-                b"\0".as_slice(),
-            ),
-            (b"/lib/modules/xhci-pci.ko\0".as_slice(), b"\0".as_slice()),
-            (
-                b"/lib/modules/usb-storage.ko\0".as_slice(),
-                b"delay_use=0\0".as_slice(),
-            ),
+            (c"/lib/modules/xhci-pci-renesas.ko", c""),
+            (c"/lib/modules/xhci-pci.ko", c""),
+            (c"/lib/modules/usb-storage.ko", c"delay_use=0"),
         ] {
-            let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+            let fd = sys_open(path, O_RDONLY, 0);
             if fd >= 0 {
-                let _ = sys_finit_module(fd as i32, params.as_ptr(), 0);
+                let _ = sys_finit_module(fd as i32, params, 0);
                 let _ = sys_close(fd as u64);
             }
         }
@@ -89,25 +67,15 @@ pub fn dev_setup() {
     wait_usb_disks();
 }
 
-/// Invoke `/sbin/modprobe -q -- <arg>` (NUL-terminated `arg`); returns true on exit 0.
-pub fn run_modprobe(arg: &[u8]) -> bool {
+/// Invoke `/sbin/modprobe -q -- <arg>`; returns true on exit 0.
+pub fn run_modprobe(arg: &CStr) -> bool {
     let pid = sys_fork();
     if pid < 0 {
         return false;
     }
     if pid == 0 {
-        let prog = b"/sbin/modprobe\0";
-        let q = b"-q\0";
-        let sep = b"--\0";
-        let argv = [
-            prog.as_ptr(),
-            q.as_ptr(),
-            sep.as_ptr(),
-            arg.as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp = [b"PATH=/sbin:/bin\0".as_ptr(), core::ptr::null()];
-        let _ = sys_execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let prog = c"/sbin/modprobe";
+        let _ = sys_execve(prog, &[prog, c"-q", c"--", arg], &[c"PATH=/sbin:/bin"]);
         sys_exit(127);
     }
     let mut st: i32 = 0;
@@ -117,7 +85,7 @@ pub fn run_modprobe(arg: &[u8]) -> bool {
 
 fn proc_modules_lines() -> usize {
     let mut buf = [0u8; 4096];
-    let n = read_file(b"/proc/modules\0", &mut buf);
+    let n = read_file(c"/proc/modules", &mut buf);
     if n <= 0 {
         return 0;
     }
@@ -143,10 +111,8 @@ pub fn coldplug_modules() {
     for _pass in 0..5 {
         let before = proc_modules_lines();
         for dir in BUS_DIRS {
-            let mut dpath = [0u8; 64];
-            dpath[..dir.len()].copy_from_slice(dir);
-            dpath[dir.len()] = 0;
-            let fd = sys_open(dpath.as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+            let dpath: Path = Path::new().add(dir);
+            let fd = sys_open(&dpath, O_RDONLY | O_DIRECTORY, 0);
             if fd < 0 {
                 continue;
             }
@@ -169,23 +135,13 @@ pub fn coldplug_modules() {
                     if name == b"." || name == b".." || name.is_empty() {
                         continue;
                     }
-                    let tail = b"/modalias\0";
-                    let total = dir.len() + 1 + name.len() + tail.len();
-                    if total > 192 {
+                    let tail = b"/modalias";
+                    if dir.len() + 1 + name.len() + tail.len() >= 192 {
                         continue;
                     }
-                    let mut mpath = [0u8; 192];
-                    let mut pos = 0;
-                    mpath[pos..pos + dir.len()].copy_from_slice(dir);
-                    pos += dir.len();
-                    mpath[pos] = b'/';
-                    pos += 1;
-                    mpath[pos..pos + name.len()].copy_from_slice(name);
-                    pos += name.len();
-                    mpath[pos..pos + tail.len()].copy_from_slice(tail);
-
+                    let mpath = Path::<192>::new().add(dir).add(b"/").add(name).add(tail);
                     let mut alias = [0u8; 128];
-                    let n = read_file(&mpath[..total], &mut alias[..127]);
+                    let n = read_file(&mpath, &mut alias[..127]);
                     if n <= 0 {
                         continue;
                     }
@@ -222,8 +178,7 @@ pub fn coldplug_modules() {
                     if alias[..alen].ends_with(b"bc01sc06i01") {
                         continue;
                     }
-                    alias[alen] = 0;
-                    let _ = run_modprobe(&alias[..=alen]);
+                    let _ = run_modprobe(&Path::<128>::new().add(&alias[..alen]));
                 }
             }
             let _ = sys_close(fd as u64);
@@ -234,20 +189,16 @@ pub fn coldplug_modules() {
         }
     }
 
-    let scsi_fd = sys_open(
-        b"/sys/bus/scsi/devices\0".as_ptr(),
-        O_RDONLY | O_DIRECTORY,
-        0,
-    );
+    let scsi_fd = sys_open(c"/sys/bus/scsi/devices", O_RDONLY | O_DIRECTORY, 0);
     if scsi_fd >= 0 {
         let _ = sys_close(scsi_fd as u64);
         // Disks may show up later than this pass (usb-storage's delayed
         // scan), with no udevd here to load their driver then
-        let drivers: &[&[u8]] = if host_mode() {
-            &[b"sd_mod\0", b"sg\0"]
+        let drivers: &[&CStr] = if host_mode() {
+            &[c"sd_mod", c"sg"]
         } else {
             // One module with the midlayer
-            &[b"scsi\0"]
+            &[c"scsi"]
         };
         for m in drivers {
             let _ = run_modprobe(m);
@@ -257,8 +208,8 @@ pub fn coldplug_modules() {
     // Legacy x86 ISA input modules (no PCI/VirtIO/USB bus modalias).
     #[cfg(target_arch = "x86_64")]
     {
-        let _ = run_modprobe(b"atkbd\0");
-        let _ = run_modprobe(b"pcspkr\0");
+        let _ = run_modprobe(c"atkbd");
+        let _ = run_modprobe(c"pcspkr");
     }
 }
 
@@ -267,8 +218,8 @@ pub fn coldplug_modules() {
 /// their sg nodes, 5 seconds at most; false if they did not come or there
 /// is no usb-storage
 pub fn wait_usb_disks() -> bool {
-    let there = |p: &[u8]| hk_syscall::sys_stat(p.as_ptr(), &mut hk_syscall::Stat::default()) == 0;
-    if !there(b"/sys/bus/usb/drivers/usb-storage\0") {
+    let there = |p: &CStr| hk_syscall::sys_stat(p, &mut hk_syscall::Stat::default()) == 0;
+    if !there(c"/sys/bus/usb/drivers/usb-storage") {
         return false;
     }
     let tick = hk_syscall::Timespec {
@@ -276,7 +227,7 @@ pub fn wait_usb_disks() -> bool {
         tv_nsec: 20_000_000,
     };
     for _ in 0..250 {
-        if there(b"/dev/sda\0") && there(b"/dev/sdb\0") && there(b"/dev/sg1\0") {
+        if there(c"/dev/sda") && there(c"/dev/sdb") && there(c"/dev/sg1") {
             return true;
         }
         hk_syscall::sys_nanosleep(&tick, core::ptr::null_mut());
@@ -284,10 +235,10 @@ pub fn wait_usb_disks() -> bool {
     false
 }
 
-/// Read all of `path` into `buf` (NUL-terminated path); bytes read or
+/// Read all of `path` into `buf`; bytes read or
 /// a negative errno
-pub fn read_file(path: &[u8], buf: &mut [u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+pub fn read_file(path: &CStr, buf: &mut [u8]) -> i64 {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -319,12 +270,9 @@ impl BlkDev {
         &self.name[..self.len]
     }
 
-    /// "/dev/<name>\0" in `buf`
-    pub fn path<'a>(&self, buf: &'a mut [u8; 48]) -> &'a [u8] {
-        buf[..5].copy_from_slice(b"/dev/");
-        buf[5..5 + self.len].copy_from_slice(self.name());
-        buf[5 + self.len] = 0;
-        &buf[..6 + self.len]
+    /// "/dev/<name>"
+    pub fn path(&self) -> Path {
+        Path::new().add(b"/dev/").add(self.name())
     }
 }
 
@@ -356,7 +304,7 @@ fn parse_part_line(line: &[u8]) -> Option<BlkDev> {
 /// starts with `prefix` and whose size is `blocks` KiB (0: any size)
 pub fn find_blkdev(prefix: &[u8], blocks: u64) -> Option<BlkDev> {
     let mut buf = [0u8; 4096];
-    let n = read_file(b"/proc/partitions\0", &mut buf);
+    let n = read_file(c"/proc/partitions", &mut buf);
     if n <= 0 {
         return None;
     }
@@ -495,7 +443,7 @@ pub fn starts_with(slice: &[u8], prefix: &[u8]) -> bool {
 
 /// A kB field of a /proc file (e.g. b"SwapFree:" of /proc/meminfo,
 /// b"VmSwap:" of /proc/self/status), -1 if missing
-pub fn proc_kb(path: &[u8], key: &[u8]) -> i64 {
+pub fn proc_kb(path: &CStr, key: &[u8]) -> i64 {
     let mut buf = [0u8; 4096];
     let n = read_file(path, &mut buf);
     if n <= 0 {
@@ -515,14 +463,14 @@ pub fn proc_kb(path: &[u8], key: &[u8]) -> i64 {
     v
 }
 
-/// swapon(2) of a NUL-terminated path, no flags
-pub fn swap_on(path: &[u8]) -> i64 {
-    hk_syscall::sys_swapon(path.as_ptr(), 0)
+/// swapon(2) of `path`, no flags
+pub fn swap_on(path: &CStr) -> i64 {
+    hk_syscall::sys_swapon(path, 0)
 }
 
-/// swapoff(2) of a NUL-terminated path
-pub fn swap_off(path: &[u8]) -> i64 {
-    hk_syscall::sys_swapoff(path.as_ptr())
+/// swapoff(2) of `path`
+pub fn swap_off(path: &CStr) -> i64 {
+    hk_syscall::sys_swapoff(path)
 }
 
 /// SwapFree comes within `tol` kB of `want` kB, waiting up to 2 s for
@@ -534,7 +482,7 @@ pub fn freeswap_within(want: i64, tol: i64) -> Result<i64, i64> {
     };
     let mut got = -1;
     for _ in 0..200 {
-        got = proc_kb(b"/proc/meminfo\0", b"SwapFree:");
+        got = proc_kb(c"/proc/meminfo", b"SwapFree:");
         if (got - want).abs() <= tol {
             return Ok(got);
         }

@@ -167,7 +167,7 @@ fn speeds_ok(t2: &[u8]) -> bool {
 }
 
 fn open_console() -> i32 {
-    sys_open(b"/dev/console\0".as_ptr(), O_RDWR | O_NOCTTY, 0) as i32
+    sys_open(c"/dev/console", O_RDWR | O_NOCTTY, 0) as i32
 }
 
 fn get<const N: usize>(fd: i32, cmd: u64, b: &mut [u8; N]) -> i64 {
@@ -402,10 +402,10 @@ fn excl_ctty_child() -> i32 {
 
 fn open_uart() -> i32 {
     #[cfg(target_arch = "aarch64")]
-    let path = b"/dev/ttyAMA0\0";
+    let path = c"/dev/ttyAMA0";
     #[cfg(not(target_arch = "aarch64"))]
-    let path = b"/dev/ttyS1\0";
-    sys_open(path.as_ptr(), O_RDWR | O_NOCTTY, 0) as i32
+    let path = c"/dev/ttyS1";
+    sys_open(path, O_RDWR | O_NOCTTY, 0) as i32
 }
 
 /// Drop CAP_SYS_ADMIN and CAP_CHECKPOINT_RESTORE from effective set
@@ -812,14 +812,14 @@ fn vhangup_steps() -> R {
     //    and a fresh reopen succeeds
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let fd = sys_open(b"/dev/ttyS1\0".as_ptr(), O_RDWR | O_NOCTTY, 0) as i32;
+        let fd = sys_open(c"/dev/ttyS1", O_RDWR | O_NOCTTY, 0) as i32;
         check(b"open ttyS1", fd >= 0, i64::from(fd))?;
         let r = sys_ioctl(fd, TIOCVHANGUP, 0);
         let h = check(b"ttyS1 vhangup", r == 0, r).and_then(|()| check_hung(fd));
         sys_close(fd as u64);
         h?;
 
-        let fd2 = sys_open(b"/dev/ttyS1\0".as_ptr(), O_RDWR | O_NOCTTY, 0) as i32;
+        let fd2 = sys_open(c"/dev/ttyS1", O_RDWR | O_NOCTTY, 0) as i32;
         check(b"reopen ttyS1", fd2 >= 0, i64::from(fd2))?;
         let mut t = [0u8; T_SIZE];
         let g = get(fd2, TCGETS, &mut t);

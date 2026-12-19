@@ -34,8 +34,7 @@ pub fn run_tests() {
         report_r(b"DIO_PIN_FORK", check(b"no vda3", false, 0));
         return;
     };
-    let mut p = [0u8; 48];
-    let fd = sys_open(p3.path(&mut p).as_ptr(), O_RDONLY | O_DIRECT, 0);
+    let fd = sys_open(&p3.path(), O_RDONLY | O_DIRECT, 0);
     report_r(b"DIO_PIN_FORK", with_fd(fd, fork_race));
     report_r(b"DIO_PIN_RECLAIM", with_fd(fd, reclaim_race));
     report_r(b"DIO_PIN_MUNMAP", with_fd(fd, munmap_race));
@@ -200,7 +199,7 @@ fn fork_race(fd: i32) -> R {
 /// Page the buffer out (MADV_PAGEOUT, swap on vda2) while the reader
 /// reads into it
 fn reclaim_race(fd: i32) -> R {
-    let on = swap_on(b"/dev/vda2\0");
+    let on = swap_on(c"/dev/vda2");
     check(b"swapon", on == 0, on)?;
     let buf = anon(LEN);
     let r = if buf == 0 {
@@ -215,7 +214,7 @@ fn reclaim_race(fd: i32) -> R {
     if buf != 0 {
         sys_munmap(buf, LEN as u64);
     }
-    let off = swap_off(b"/dev/vda2\0");
+    let off = swap_off(c"/dev/vda2");
     r?;
     check(b"swapoff", off == 0, off)
 }

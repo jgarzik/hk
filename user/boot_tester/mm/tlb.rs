@@ -7,6 +7,7 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
+use core::ffi::CStr;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDWR, O_TRUNC, PROT_EXEC, PROT_READ, PROT_WRITE,
     sys_close, sys_exit, sys_fork, sys_madvise, sys_mmap, sys_mprotect, sys_munmap, sys_open,
@@ -184,7 +185,7 @@ fn exec_mprotect() -> i64 {
     call(a)
 }
 
-const FILE: &[u8] = b"/tlb_code\0";
+const FILE: &CStr = c"/tlb_code";
 
 /// Code in a file, mapped private and executable: the fault copies it
 /// into the page and must sync the instruction caches
@@ -194,7 +195,7 @@ fn exec_file() -> i64 {
     };
     let p = sys_mmap(0, PAGE, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd as i32, 0);
     sys_close(fd);
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
     if p < 0 {
         return 105;
     }
@@ -203,7 +204,7 @@ fn exec_file() -> i64 {
 
 /// The code file (one page)
 fn code_file() -> Option<u64> {
-    let fd = sys_open(FILE.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o755);
+    let fd = sys_open(FILE, O_RDWR | O_CREAT | O_TRUNC, 0o755);
     if fd < 0 {
         return None;
     }
@@ -220,7 +221,7 @@ fn exec_cow() -> i64 {
     };
     let p = sys_mmap(0, PAGE, RW | PROT_EXEC, MAP_PRIVATE, fd as i32, 0);
     sys_close(fd);
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
     if p < 0 {
         return 107;
     }

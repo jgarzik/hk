@@ -14,6 +14,7 @@
 //!   - `rtm_tos` (DSCP) and `RTA_MARK` match policy routing rules on both
 //!     output and input `RTM_GETROUTE`
 
+use core::ffi::CStr;
 use hk_syscall::{O_WRONLY, sys_close, sys_open, sys_write};
 
 use crate::harness::T;
@@ -94,8 +95,8 @@ fn create_dummy_up(nl: &mut Nl, name_nul: &[u8]) -> Option<u32> {
     Some(idx)
 }
 
-fn write_sysctl(path_nul: &[u8], val: &[u8]) -> bool {
-    let fd = sys_open(path_nul.as_ptr(), O_WRONLY, 0);
+fn write_sysctl(path_nul: &CStr, val: &[u8]) -> bool {
+    let fd = sys_open(path_nul, O_WRONLY, 0);
     if fd < 0 {
         return false;
     }
@@ -392,7 +393,7 @@ fn test_getroute_iif(name: &'static [u8]) -> bool {
     // Enable forwarding on rin0 -> unicast forwarding route via rout0 + gw.
     t.ok(
         b"enable fwd",
-        write_sysctl(b"/proc/sys/net/ipv4/conf/rin0/forwarding\0", b"1\n"),
+        write_sysctl(c"/proc/sys/net/ipv4/conf/rin0/forwarding", b"1\n"),
         0,
     );
     match getroute_req(

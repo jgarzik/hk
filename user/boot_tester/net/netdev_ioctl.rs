@@ -5,6 +5,7 @@
 //! with struct rtentry, the /proc/net/route format, EFAULT and EPERM.
 //! Leaves the Ethernet link down without addresses.
 
+use core::ffi::CStr;
 use hk_syscall::{
     AF_INET, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, PROT_READ, SOCK_DGRAM, SOCK_RAW,
     sys_close, sys_exit, sys_fork, sys_ioctl, sys_mmap, sys_munmap, sys_open, sys_read, sys_socket,
@@ -329,8 +330,8 @@ fn rtentry(dst: [u8; 4], mask: [u8; 4], gw: [u8; 4], flags: u16, dev: *const u8)
     r
 }
 
-fn read_file(path: &[u8], buf: &mut [u8]) -> usize {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+fn read_file(path: &CStr, buf: &mut [u8]) -> usize {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return 0;
     }
@@ -374,7 +375,7 @@ fn test_rt(fd: i32, eth: &Ifr) {
     let add = sys_ioctl(fd, SIOCADDRT, p);
     let dup = sys_ioctl(fd, SIOCADDRT, p);
     let mut text = [0u8; 4096];
-    let n = read_file(b"/proc/net/route\0", &mut text);
+    let n = read_file(c"/proc/net/route", &mut text);
     // 198.51.100.0 and 192.0.2.1 as raw network-order words (both test
     // arches are little-endian), flags RTF_UP|RTF_GATEWAY
     let line = contains(&text[..n], b"\t006433C6\t010200C0\t0003\t");
@@ -410,12 +411,12 @@ fn test_rt(fd: i32, eth: &Ifr) {
 /// page fault runs with RTNL held (a sleeping lock)
 fn test_rt_dev_fault(fd: i32) {
     const N: &[u8] = b"IOC_ROUTE_DEV_FAULT";
-    const PATH: &[u8] = b"/tmp/rt_dev_name\0";
-    let f = sys_open(PATH.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o600);
+    const PATH: &CStr = c"/tmp/rt_dev_name";
+    let f = sys_open(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o600);
     sys_write(f as u64, b"lo\0".as_ptr(), 3);
     let m = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, f as i32, 0);
     sys_close(f as u64);
-    sys_unlink(PATH.as_ptr());
+    sys_unlink(PATH);
     if m < 0 {
         return fail_why(N, b"mmap", m);
     }
@@ -439,7 +440,7 @@ fn test_rt_dev_fault(fd: i32) {
 fn test_proc_route() {
     const N: &[u8] = b"PROC_NET_ROUTE";
     let mut text = [0u8; 4096];
-    let n = read_file(b"/proc/net/route\0", &mut text);
+    let n = read_file(c"/proc/net/route", &mut text);
     let hdr =
         b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT";
     if n < hdr.len() || &text[..hdr.len()] != hdr {

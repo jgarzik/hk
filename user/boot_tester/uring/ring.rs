@@ -118,7 +118,7 @@ fn nop() -> R {
 
 /// A memfd holding bytes 0, 1, 2, ... (mod 251) for 8 KiB
 fn data_file() -> Result<i32, (&'static [u8], i64)> {
-    let fd = sys_memfd_create(b"uring\0".as_ptr(), 0);
+    let fd = sys_memfd_create(c"uring", 0);
     check(b"memfd", fd >= 0, fd)?;
     let mut buf = [0u8; 8192];
     for (i, b) in buf.iter_mut().enumerate() {
@@ -281,7 +281,7 @@ fn badop() -> R {
 }
 
 fn not_ring() -> R {
-    let fd = sys_memfd_create(b"x\0".as_ptr(), 0);
+    let fd = sys_memfd_create(c"x", 0);
     check(b"memfd", fd >= 0, fd)?;
     let n = sys_io_uring_enter(fd as u32, 0, 0, 0, 0, 0);
     sys_close(fd as u64);

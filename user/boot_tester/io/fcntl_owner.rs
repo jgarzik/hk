@@ -25,7 +25,7 @@ const ESRCH: i64 = -3;
 /// Run all fcntl owner tests
 pub fn run_tests() {
     // Create /tmp directory for test files (ignore error if exists)
-    let _ = sys_mkdir(b"/tmp\0".as_ptr(), 0o755);
+    let _ = sys_mkdir(c"/tmp", 0o755);
 
     test_setown_getown();
     test_setown_negative();
@@ -37,9 +37,9 @@ pub fn run_tests() {
 
 /// Test F_SETOWN and F_GETOWN with positive PID
 fn test_setown_getown() {
-    let path = b"/tmp/fcntl_owner_test\0";
+    let path = c"/tmp/fcntl_owner_test";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     if fd < 0 {
         fail_num(b"FCNTL_OWNER_SETOWN:FAIL: open returned ", fd);
         return;
@@ -77,9 +77,9 @@ fn test_setown_getown() {
 
 /// Test F_SETOWN with negative value (PGID)
 fn test_setown_negative() {
-    let path = b"/tmp/fcntl_owner_pgid\0";
+    let path = c"/tmp/fcntl_owner_pgid";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     if fd < 0 {
         fail_num(b"FCNTL_OWNER_PGID:FAIL: open returned ", fd);
         return;
@@ -117,9 +117,9 @@ fn test_setown_negative() {
 
 /// Test F_SETSIG and F_GETSIG
 fn test_setsig_getsig() {
-    let path = b"/tmp/fcntl_sig_test\0";
+    let path = c"/tmp/fcntl_sig_test";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     if fd < 0 {
         fail_num(b"FCNTL_OWNER_SIG:FAIL: open returned ", fd);
         return;
@@ -149,9 +149,9 @@ fn test_setsig_getsig() {
 
 /// Test F_GETOWN returns 0 for unset owner
 fn test_getown_unset() {
-    let path = b"/tmp/fcntl_owner_unset\0";
+    let path = c"/tmp/fcntl_owner_unset";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     if fd < 0 {
         fail_num(b"FCNTL_OWNER_UNSET:FAIL: open returned ", fd);
         return;
@@ -216,7 +216,7 @@ fn test_setown_session_pid() {
         fail_num(b"FCNTL_OWNER_SESSION_PID:FAIL: child pid read ", got);
         return;
     }
-    let fd = sys_open(b"/tmp/fcntl_owner_sess\0".as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let fd = sys_open(c"/tmp/fcntl_owner_sess", O_RDWR | O_CREAT, 0o644);
     let r = if fd < 0 {
         Err(fd)
     } else {

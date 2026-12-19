@@ -118,7 +118,7 @@ fn carrier_arp(name: &'static [u8]) -> bool {
     t.ok(b"dynamic gone", get(&mut nl, a, 0, dynamic).is_err(), 0);
     t.ok(b"permanent kept", get(&mut nl, a, 0, fixed).is_ok(), 0);
 
-    let path = b"/proc/sys/net/ipv4/conf/ca0/arp_evict_nocarrier\0";
+    let path = c"/proc/sys/net/ipv4/conf/ca0/arp_evict_nocarrier";
     t.ok(b"evict off", write_file(path, b"0") > 0, 0);
     let r = add(&mut nl, a, new, (NUD_REACHABLE, 0), dynamic, ll, 0);
     t.eq(b"add again", r, 0);

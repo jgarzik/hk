@@ -31,7 +31,7 @@ const CLOCK_MONOTONIC: i32 = 1;
 /// (Linux cmdline_proc_show)
 fn test_cmdline() {
     let mut b = [0u8; 2048];
-    let n = crate::helpers::read_file(b"/proc/cmdline\0", &mut b);
+    let n = crate::helpers::read_file(c"/proc/cmdline", &mut b);
     let line = &b[..n.max(0) as usize];
     let ok = n >= 1 && line.last() == Some(&b'\n') && !line[..line.len() - 1].contains(&b'\n');
     crate::harness::verdict(b"PROC_CMDLINE", ok, n);
@@ -304,7 +304,7 @@ fn test_uptime() {
     const CLOCK_BOOTTIME: i32 = 7;
     fn read() -> Option<(u64, u64)> {
         let mut b = [0u8; 64];
-        let n = crate::helpers::read_file(b"/proc/uptime\0", &mut b);
+        let n = crate::helpers::read_file(c"/proc/uptime", &mut b);
         let b = &b[..n.max(0) as usize];
         let mut i = 0;
         let mut v = [0u64; 2];
@@ -347,7 +347,7 @@ fn test_uptime() {
 fn test_loadavg() {
     use hk_syscall::{O_RDONLY, sys_close, sys_open, sys_read, sys_sysinfo};
     let mut t = T::new(b"LOADAVG");
-    let fd = sys_open(b"/proc/loadavg\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/loadavg", O_RDONLY, 0);
     if !t.ok(b"open", fd >= 0, fd) {
         t.done();
         return;

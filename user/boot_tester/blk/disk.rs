@@ -12,6 +12,7 @@ use crate::harness::verdict;
 use crate::helpers::{
     BlkDev, dev_major, dev_minor, find_blkdev, linux_at_least, print, print_num, println, read_file,
 };
+use core::ffi::CStr;
 use hk_syscall::{
     O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Stat, sys_close, sys_fstat, sys_fsync, sys_ioctl,
     sys_lseek, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_pwrite64, sys_read, sys_rename,
@@ -57,8 +58,7 @@ fn pat_mismatch(buf: &[u8], off: u64) -> Option<usize> {
 
 /// Open a /proc/partitions device
 fn open_dev(d: &BlkDev, flags: u32) -> i32 {
-    let mut p = [0u8; 48];
-    sys_open(d.path(&mut p).as_ptr(), flags, 0) as i32
+    sys_open(&d.path(), flags, 0) as i32
 }
 
 /// The disk and its partitions, by size (vda on both kernels)
@@ -81,7 +81,7 @@ fn find_disk() -> Option<Disk> {
 pub fn run_tests() {
     let Some(d) = find_disk() else {
         let mut b = [0u8; 1024];
-        let n = read_file(b"/proc/partitions\0", &mut b);
+        let n = read_file(c"/proc/partitions", &mut b);
         println(b"BLK_FIND:FAIL no virtio disk in /proc/partitions:");
         if n > 0 {
             print(&b[..n as usize]);
@@ -155,9 +155,8 @@ fn names(d: &Disk) {
 /// /proc/partitions
 fn nodes(d: &Disk) {
     for b in [d.whole, d.p1, d.p2, d.p3] {
-        let mut p = [0u8; 48];
         let mut st = Stat::default();
-        let r = sys_stat(b.path(&mut p).as_ptr(), &mut st);
+        let r = sys_stat(&b.path(), &mut st);
         let ok = r == 0
             && st.st_mode & S_IFMT == S_IFBLK
             && dev_major(st.st_rdev) == b.major
@@ -250,7 +249,7 @@ fn mmap_clean(p3: &BlkDev) {
     const LEN: u64 = 4 * MIB;
     let fd = open_dev(p3, O_RDWR);
     let p = sys_mmap(0, LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    let before = proc_kb(b"/proc/meminfo\0", b"Dirty:");
+    let before = proc_kb(c"/proc/meminfo", b"Dirty:");
     let mut sum = 0u32;
     if p > 0 {
         for off in (0..LEN).step_by(4096) {
@@ -258,7 +257,7 @@ fn mmap_clean(p3: &BlkDev) {
             sum += u32::from(unsafe { core::ptr::read_volatile((p as u64 + off) as *const u8) });
         }
     }
-    let after = proc_kb(b"/proc/meminfo\0", b"Dirty:");
+    let after = proc_kb(c"/proc/meminfo", b"Dirty:");
     if p > 0 {
         sys_munmap(p as u64, LEN);
     }
@@ -366,9 +365,8 @@ fn rrpart(d: &Disk) {
     let r = sys_ioctl(disk, BLKRRPART, 0);
     sys_close(disk as u64);
     let again = find_disk().is_some_and(|n| n.p3.minor == d.p3.minor);
-    let mut p = [0u8; 48];
     let mut st = Stat::default();
-    let node = sys_stat(d.p3.path(&mut p).as_ptr(), &mut st) == 0;
+    let node = sys_stat(&d.p3.path(), &mut st) == 0;
     let ok = busy == EBUSY && r == 0 && again && node;
     verdict(b"BLK_RRPART", ok, busy * 1000 + r);
 }
@@ -376,15 +374,14 @@ fn rrpart(d: &Disk) {
 /// Mount vda1 (vfat) and read the file mkdisk.sh put there; write one
 fn vfat(d: &Disk) {
     let p1 = &d.p1;
-    let mut p = [0u8; 48];
-    sys_mkdir(b"/mnt\0".as_ptr(), 0o755);
-    sys_mkdir(b"/mnt/vd1\0".as_ptr(), 0o755);
+    sys_mkdir(c"/mnt", 0o755);
+    sys_mkdir(c"/mnt/vd1", 0o755);
     // Ubuntu's kernel has only cp437 built in (iocharset defaults to
     // iso8859-1, a module)
     let r = sys_mount(
-        p1.path(&mut p).as_ptr(),
-        b"/mnt/vd1\0".as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&p1.path()),
+        c"/mnt/vd1",
+        Some(c"vfat"),
         0,
         b"iocharset=cp437\0".as_ptr() as u64,
     );
@@ -396,27 +393,27 @@ fn vfat(d: &Disk) {
     // set_bdev_super: s_dev = bd_dev)
     let mut node = Stat::default();
     let mut root = Stat::default();
-    let a = sys_stat(p1.path(&mut p).as_ptr(), &mut node);
-    let b = sys_stat(b"/mnt/vd1\0".as_ptr(), &mut root);
+    let a = sys_stat(&p1.path(), &mut node);
+    let b = sys_stat(c"/mnt/vd1", &mut root);
     verdict(
         b"VFAT_ST_DEV",
         a == 0 && b == 0 && root.st_dev == node.st_rdev,
         root.st_dev as i64,
     );
     let mut b = [0u8; 64];
-    let n = read_file(b"/mnt/vd1/HKDISK.TXT\0", &mut b);
+    let n = read_file(c"/mnt/vd1/HKDISK.TXT", &mut b);
     verdict(
         b"BLK_VFAT_READ",
         n == 15 && &b[..15] == b"hk virtio disk\n",
         n,
     );
-    let fd = sys_open(b"/mnt/vd1/NEW.TXT\0".as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
+    let fd = sys_open(c"/mnt/vd1/NEW.TXT", O_RDWR | O_CREAT, 0o644) as i32;
     let w = sys_pwrite64(fd, b"written".as_ptr(), 7, 0);
     let f = sys_fsync(fd);
     let mut st = Stat::default();
     let s = sys_fstat(fd, &mut st);
     sys_close(fd as u64);
-    let n = read_file(b"/mnt/vd1/NEW.TXT\0", &mut b);
+    let n = read_file(c"/mnt/vd1/NEW.TXT", &mut b);
     let ok = fd >= 0 && w == 7 && f == 0 && s == 0 && st.st_size == 7 && &b[..7] == b"written";
     verdict(
         b"BLK_VFAT_WRITE",
@@ -439,7 +436,7 @@ fn vfat(d: &Disk) {
     vfat_unlink_reuse();
     vfat_statfs();
     vfat_evict_writeback();
-    let u = sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+    let u = sys_umount2(c"/mnt/vd1", 0);
     verdict(b"BLK_VFAT_UMOUNT", u == 0, u);
     vfat_remount(p1);
     vfat_lazy_umount(p1);
@@ -458,11 +455,11 @@ fn vfat_blksize() {
     use hk_syscall::{AT_FDCWD, Statx, sys_statx};
     let mut ok = true;
     let mut got = 0;
-    for path in [&b"/mnt/vd1/HKDISK.TXT\0"[..], b"/mnt/vd1\0"] {
+    for path in [c"/mnt/vd1/HKDISK.TXT", c"/mnt/vd1"] {
         let mut st = Stat::default();
-        let r = sys_stat(path.as_ptr(), &mut st);
+        let r = sys_stat(path, &mut st);
         let mut stx = Statx::default();
-        let x = sys_statx(AT_FDCWD, path.as_ptr(), 0, 0x7ff, &mut stx);
+        let x = sys_statx(AT_FDCWD, path, 0, 0x7ff, &mut stx);
         ok &= r == 0 && x == 0 && st.st_blksize == 512 && stx.stx_blksize == 512;
         got = if r != 0 { r } else { st.st_blksize as i64 };
     }
@@ -475,8 +472,8 @@ fn vfat_blksize() {
 fn vfat_blocks() {
     use hk_syscall::sys_fallocate;
     const KEEP_SIZE: i32 = 1;
-    let path = b"/mnt/vd1/BLOCKS.BIN\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644) as i32;
+    let path = c"/mnt/vd1/BLOCKS.BIN";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644) as i32;
     let blocks = |fd| {
         let mut st = Stat::default();
         sys_fstat(fd, &mut st);
@@ -490,7 +487,7 @@ fn vfat_blocks() {
     let t = hk_syscall::sys_ftruncate(fd, 600);
     let b3 = blocks(fd);
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     let ok = fd >= 0 && w == 1000 && f == 0 && t == 0 && b1 == 2 && b2 == 16 && b3 == 2;
     verdict(b"VFAT_STAT_BLOCKS", ok, b1 * 10000 + b2 * 100 + b3);
 }
@@ -498,16 +495,15 @@ fn vfat_blocks() {
 /// What was written through the page cache (write() and a shared
 /// mapping) reached the disk at umount: a new mount reads it
 fn vfat_remount(p1: &BlkDev) {
-    let mut p = [0u8; 48];
     let r = sys_mount(
-        p1.path(&mut p).as_ptr(),
-        b"/mnt/vd1\0".as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&p1.path()),
+        c"/mnt/vd1",
+        Some(c"vfat"),
         0,
         b"iocharset=cp437\0".as_ptr() as u64,
     );
     let mut b = [0u8; 9000];
-    let n = read_file(b"/mnt/vd1/M.TXT\0", &mut b);
+    let n = read_file(c"/mnt/vd1/M.TXT", &mut b);
     let ok = r == 0
         && n == 8192
         && b[..4096].iter().all(|&c| c == b'w')
@@ -515,8 +511,8 @@ fn vfat_remount(p1: &BlkDev) {
         && &b[4196..4200] == b"MPRO"
         && b[4100..4196].iter().all(|&c| c == 0)
         && b[4200..8192].iter().all(|&c| c == 0);
-    sys_unlink(b"/mnt/vd1/M.TXT\0".as_ptr());
-    let u = sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+    sys_unlink(c"/mnt/vd1/M.TXT");
+    let u = sys_umount2(c"/mnt/vd1", 0);
     if !ok {
         // Where the data differs: first bad offset and its byte
         let bad = (0..n.max(0) as usize).find(|&i| {
@@ -546,17 +542,17 @@ fn vfat_remount(p1: &BlkDev) {
 fn vfat_lazy_umount(p1: &BlkDev) {
     const MNT_DETACH: u64 = 2;
     let opts = b"iocharset=cp437\0";
-    let path = b"/mnt/vd1/LAZY.TXT\0";
+    let path = c"/mnt/vd1/LAZY.TXT";
     let r = mount_vd1(p1, opts);
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
-    let u = sys_umount2(b"/mnt/vd1\0".as_ptr(), MNT_DETACH);
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let u = sys_umount2(c"/mnt/vd1", MNT_DETACH);
     let w = sys_pwrite64(fd, b"after detach".as_ptr(), 12, 0);
     sys_close(fd as u64);
     let m = mount_vd1(p1, opts);
     let mut b = [0u8; 32];
     let n = read_file(path, &mut b);
-    sys_unlink(path.as_ptr());
-    sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+    sys_unlink(path);
+    sys_umount2(c"/mnt/vd1", 0);
     let ok = r == 0 && fd >= 0 && u == 0 && w == 12 && m == 0;
     verdict(
         b"VFAT_LAZY_UMOUNT_SYNC",
@@ -567,12 +563,10 @@ fn vfat_lazy_umount(p1: &BlkDev) {
 
 /// Mount vda1 on /mnt/vd1 with mount data `opts` (NUL-terminated)
 fn mount_vd1(p1: &BlkDev, opts: &[u8]) -> i64 {
-    let mut p = [0u8; 48];
-    let path = p1.path(&mut p).as_ptr();
     sys_mount(
-        path,
-        b"/mnt/vd1\0".as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&p1.path()),
+        c"/mnt/vd1",
+        Some(c"vfat"),
         0,
         opts.as_ptr() as u64,
     )
@@ -580,7 +574,7 @@ fn mount_vd1(p1: &BlkDev, opts: &[u8]) -> i64 {
 
 /// `name` is an entry of /mnt/vd1, byte for byte
 fn vd1_lists(name: &[u8]) -> bool {
-    let fd = sys_open(b"/mnt/vd1\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/mnt/vd1", O_RDONLY, 0);
     let mut buf = [0u8; 2048];
     let mut found = false;
     loop {
@@ -611,23 +605,23 @@ fn vfat_names(p1: &BlkDev) {
     if r != 0 {
         return verdict(n, false, r);
     }
-    let utf: &[u8] = b"/mnt/vd1/\xc3\xa9t\xc3\xa9.txt\0";
-    let fd = sys_open(utf.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let utf: &CStr = c"/mnt/vd1/\xc3\xa9t\xc3\xa9.txt";
+    let fd = sys_open(utf, O_CREAT | O_WRONLY, 0o644);
     sys_close(fd as u64);
     let listed = vd1_lists(b"\xc3\xa9t\xc3\xa9.txt");
-    let bad = sys_open(b"/mnt/vd1/a:b\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
-    let undec = sys_open(b"/mnt/vd1/q\xff\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
-    let dot = sys_open(b"/mnt/vd1/dot.\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let bad = sys_open(c"/mnt/vd1/a:b", O_CREAT | O_WRONLY, 0o644);
+    let undec = sys_open(c"/mnt/vd1/q\xff", O_CREAT | O_WRONLY, 0o644);
+    let dot = sys_open(c"/mnt/vd1/dot.", O_CREAT | O_WRONLY, 0o644);
     sys_close(dot as u64);
     let mut st = Stat::default();
-    let undotted = sys_stat(b"/mnt/vd1/dot\0".as_ptr(), &mut st);
-    sys_unlink(b"/mnt/vd1/dot\0".as_ptr());
-    sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+    let undotted = sys_stat(c"/mnt/vd1/dot", &mut st);
+    sys_unlink(c"/mnt/vd1/dot");
+    sys_umount2(c"/mnt/vd1", 0);
     // The same name through cp437: \x82 is e-acute there
     let r2 = mount_vd1(p1, b"iocharset=cp437\0");
     let cp = vd1_lists(b"\x82t\x82.txt");
-    sys_unlink(b"/mnt/vd1/\x82t\x82.txt\0".as_ptr());
-    sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+    sys_unlink(c"/mnt/vd1/\x82t\x82.txt");
+    sys_umount2(c"/mnt/vd1", 0);
     let ok = fd >= 0 && listed && bad == -22 && undec == -22 && dot >= 0 && undotted == 0;
     if !ok || r2 != 0 || !cp {
         print(b"VFAT_UTF8_NAME: fd/listed/bad/undec/dot/undotted/cp ");
@@ -650,9 +644,9 @@ fn vfat_opts(p1: &BlkDev) {
     );
     let mut f = Stat::default();
     let mut d = Stat::default();
-    let rf = sys_stat(b"/mnt/vd1/HKDISK.TXT\0".as_ptr(), &mut f);
-    let rd = sys_stat(b"/mnt/vd1\0".as_ptr(), &mut d);
-    sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+    let rf = sys_stat(c"/mnt/vd1/HKDISK.TXT", &mut f);
+    let rd = sys_stat(c"/mnt/vd1", &mut d);
+    sys_umount2(c"/mnt/vd1", 0);
     let ok = r == 0
         && rf == 0
         && rd == 0
@@ -676,7 +670,7 @@ fn vfat_opts(p1: &BlkDev) {
     let bogus = mount_vd1(p1, b"iocharset=cp437,bogus\0");
     let badval = mount_vd1(p1, b"iocharset=cp437,uid=abc\0");
     if bogus == 0 || badval == 0 {
-        sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+        sys_umount2(c"/mnt/vd1", 0);
     }
     verdict(
         b"MOUNT_BAD_OPT",
@@ -687,7 +681,7 @@ fn vfat_opts(p1: &BlkDev) {
 
 /// Write `v` to /proc/sys/vm/drop_caches
 fn drop_caches_write(v: &[u8]) -> i64 {
-    let fd = sys_open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_WRONLY, 0) as i32;
+    let fd = sys_open(c"/proc/sys/vm/drop_caches", O_WRONLY, 0) as i32;
     let r = hk_syscall::sys_write(fd as u64, v.as_ptr(), v.len() as u64);
     sys_close(fd as u64);
     r
@@ -699,31 +693,31 @@ fn drop_caches_write(v: &[u8]) -> i64 {
 /// (only in the cache) survives it
 fn drop_caches() {
     use crate::helpers::proc_kb;
-    let fd = sys_open(b"/mnt/vd1/DC.BIN\0".as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
+    let fd = sys_open(c"/mnt/vd1/DC.BIN", O_RDWR | O_CREAT, 0o644) as i32;
     let buf = [b'd'; 4096];
     for i in 0..256 {
         sys_pwrite64(fd, buf.as_ptr(), 4096, i * 4096);
     }
     sys_fsync(fd);
-    let before = proc_kb(b"/proc/meminfo\0", b"Cached:");
+    let before = proc_kb(c"/proc/meminfo", b"Cached:");
     let w = drop_caches_write(b"1\n");
-    let after = proc_kb(b"/proc/meminfo\0", b"Cached:");
+    let after = proc_kb(c"/proc/meminfo", b"Cached:");
     let mut back = [0u8; 4096];
     let n = sys_pread64(fd, back.as_mut_ptr(), 4096, 255 * 4096);
     sys_close(fd as u64);
-    sys_unlink(b"/mnt/vd1/DC.BIN\0".as_ptr());
+    sys_unlink(c"/mnt/vd1/DC.BIN");
     verdict(
         b"DROP_CACHES",
         w == 2 && before - after >= 512 && n == 4096 && back == buf,
         before - after,
     );
-    let t = sys_open(b"/tmp/dc_ramfs\0".as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
+    let t = sys_open(c"/tmp/dc_ramfs", O_RDWR | O_CREAT, 0o644) as i32;
     sys_pwrite64(t, b"ramfs keeps it".as_ptr(), 14, 0);
     let w = drop_caches_write(b"3\n");
     let mut r = [0u8; 14];
     let n = sys_pread64(t, r.as_mut_ptr(), 14, 0);
     sys_close(t as u64);
-    sys_unlink(b"/tmp/dc_ramfs\0".as_ptr());
+    sys_unlink(c"/tmp/dc_ramfs");
     verdict(
         b"DROP_CACHES_RAMFS",
         w == 2 && n == 14 && &r == b"ramfs keeps it",
@@ -736,13 +730,13 @@ fn drop_caches() {
 /// 0 and an area past the file are EINVAL); one that fits works
 fn vfat_swapfile() {
     use hk_syscall::sys_ftruncate;
-    let path = b"/mnt/vd1/SWAP.BIN\0";
+    let path = c"/mnt/vd1/SWAP.BIN";
     let mut got = [0i64; 3];
     let mut busy = [0i64; 4];
     let mut map = [0i64; 5];
     let mut umount = -1000;
     for (i, last) in [0u32, 0x7fff_ffff, 255].into_iter().enumerate() {
-        let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o600) as i32;
+        let fd = sys_open(path, O_RDWR | O_CREAT, 0o600) as i32;
         let mut hdr = [0u8; 4096];
         hdr[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
         hdr[1028..1032].copy_from_slice(&last.to_ne_bytes());
@@ -752,7 +746,7 @@ fn vfat_swapfile() {
         sys_fsync(fd);
         sys_close(fd as u64);
         // A shared writable mapping made before swapon
-        let rw = sys_open(path.as_ptr(), O_RDWR, 0) as i32;
+        let rw = sys_open(path, O_RDWR, 0) as i32;
         let early = hk_syscall::sys_mmap(
             0,
             4096,
@@ -769,11 +763,7 @@ fn vfat_swapfile() {
             rw,
             0,
         );
-        got[i] = if ok {
-            sys_swapon(path.as_ptr(), 0)
-        } else {
-            -1000
-        };
+        got[i] = if ok { sys_swapon(path, 0) } else { -1000 };
         if got[i] == 0 {
             map = swapfile_map(rw, early, early_ro);
         }
@@ -786,19 +776,19 @@ fn vfat_swapfile() {
         if got[i] == 0 {
             // Active: no write, truncate (also by O_TRUNC) or unlink
             // (Linux IS_SWAPFILE: ETXTBSY, EPERM for unlink)
-            let fd = sys_open(path.as_ptr(), O_WRONLY, 0) as i32;
+            let fd = sys_open(path, O_WRONLY, 0) as i32;
             let w = sys_pwrite64(fd, b"x".as_ptr(), 1, 8192);
             let t = sys_ftruncate(fd, 4096);
             sys_close(fd as u64);
-            let ot = sys_open(path.as_ptr(), O_WRONLY | O_TRUNC, 0);
-            let un = hk_syscall::sys_unlink(path.as_ptr());
+            let ot = sys_open(path, O_WRONLY | O_TRUNC, 0);
+            let un = hk_syscall::sys_unlink(path);
             busy = [w, t, ot, un];
             // Its mount is busy (Linux: si->swap_file holds it)
-            umount = sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
-            got[i] = sys_swapoff(path.as_ptr()) * 100;
+            umount = sys_umount2(c"/mnt/vd1", 0);
+            got[i] = sys_swapoff(path) * 100;
         }
     }
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     verdict(
         b"VFAT_SWAPFILE",
         got[0] == EINVAL && got[1] == EINVAL && got[2] == 0,
@@ -854,12 +844,12 @@ fn swapfile_map(rw: i32, early: i64, early_ro: i64) -> [i64; 5] {
     if m > 0 {
         hk_syscall::sys_munmap(m as u64, 4096);
     }
-    let src = sys_open(b"/mnt/vd1/CFR.SRC\0".as_ptr(), O_RDWR | O_CREAT, 0o600) as i32;
+    let src = sys_open(c"/mnt/vd1/CFR.SRC", O_RDWR | O_CREAT, 0o600) as i32;
     sys_pwrite64(src, b"y".as_ptr(), 1, 0);
     let mut off: u64 = 8192;
     let c = hk_syscall::sys_copy_file_range(src, core::ptr::null_mut(), rw, &mut off, 1, 0);
     sys_close(src as u64);
-    sys_unlink(b"/mnt/vd1/CFR.SRC\0".as_ptr());
+    sys_unlink(c"/mnt/vd1/CFR.SRC");
     let mut child = -1;
     if early > 0 {
         // A plain write, then a write after a read (the read maps the
@@ -877,7 +867,7 @@ fn swapfile_map(rw: i32, early: i64, early_ro: i64) -> [i64; 5] {
     } else {
         -1000
     };
-    let wo = sys_open(b"/mnt/vd1/SWAP.BIN\0".as_ptr(), O_WRONLY, 0) as i32;
+    let wo = sys_open(c"/mnt/vd1/SWAP.BIN", O_WRONLY, 0) as i32;
     let mw = hk_syscall::sys_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, wo, 0);
     if mw > 0 {
         hk_syscall::sys_munmap(mw as u64, 4096);
@@ -896,7 +886,7 @@ fn swapfile_map(rw: i32, early: i64, early_ro: i64) -> [i64; 5] {
 /// fat_file_mmap): read() sees a write through it, and it sees write()
 fn vfat_mmap_write() {
     use hk_syscall::{MAP_SHARED, PROT_READ, PROT_WRITE, sys_ftruncate, sys_mmap, sys_munmap};
-    let fd = sys_open(b"/mnt/vd1/M.TXT\0".as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
+    let fd = sys_open(c"/mnt/vd1/M.TXT", O_RDWR | O_CREAT, 0o644) as i32;
     let page = [b'w'; 4096];
     let w = sys_pwrite64(fd, page.as_ptr(), 4096, 0);
     let t = sys_ftruncate(fd, 8192);
@@ -939,14 +929,14 @@ fn vfat_mmap_write() {
 /// An open file renamed is still the same inode under its new name
 /// (one inode per FAT entry, moved with it: Linux fat_iget/fat_attach)
 fn vfat_rename_ino() {
-    let fd = sys_open(b"/mnt/vd1/A.TXT\0".as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
-    let r = sys_rename(b"/mnt/vd1/A.TXT\0".as_ptr(), b"/mnt/vd1/B.TXT\0".as_ptr());
+    let fd = sys_open(c"/mnt/vd1/A.TXT", O_RDWR | O_CREAT, 0o644) as i32;
+    let r = sys_rename(c"/mnt/vd1/A.TXT", c"/mnt/vd1/B.TXT");
     let mut a = Stat::default();
     let mut b = Stat::default();
     sys_fstat(fd, &mut a);
-    let s = sys_stat(b"/mnt/vd1/B.TXT\0".as_ptr(), &mut b);
+    let s = sys_stat(c"/mnt/vd1/B.TXT", &mut b);
     sys_close(fd as u64);
-    sys_unlink(b"/mnt/vd1/B.TXT\0".as_ptr());
+    sys_unlink(c"/mnt/vd1/B.TXT");
     verdict(
         b"VFAT_RENAME_INO",
         fd >= 0 && r == 0 && s == 0 && a.st_ino == b.st_ino,
@@ -957,10 +947,10 @@ fn vfat_rename_ino() {
 /// Growing an unlinked, still open file never touches the directory
 /// entry of a new file that took its name (Linux fat_detach)
 fn vfat_unlink_reuse() {
-    let p = b"/mnt/vd1/R.TXT\0";
-    let old = sys_open(p.as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
-    let un = sys_unlink(p.as_ptr());
-    let new = sys_open(p.as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
+    let p = c"/mnt/vd1/R.TXT";
+    let old = sys_open(p, O_RDWR | O_CREAT, 0o644) as i32;
+    let un = sys_unlink(p);
+    let new = sys_open(p, O_RDWR | O_CREAT, 0o644) as i32;
     let wn = sys_pwrite64(new, b"new".as_ptr(), 3, 0);
     sys_close(new as u64);
     let big = [b'o'; 8192];
@@ -969,7 +959,7 @@ fn vfat_unlink_reuse() {
     let mut b = [0u8; 16];
     let n = read_file(p, &mut b);
     sys_close(old as u64);
-    sys_unlink(p.as_ptr());
+    sys_unlink(p);
     verdict(
         b"VFAT_UNLINK_REUSE",
         un == 0 && wn == 3 && wo == 8192 && n == 3 && &b[..3] == b"new",
@@ -982,12 +972,12 @@ fn vfat_unlink_reuse() {
 fn vfat_unlink_open() {
     let mut buf = [0u8; 16384];
     buf.fill(b'u');
-    let fd = sys_open(b"/mnt/vd1/U.TXT\0".as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
+    let fd = sys_open(c"/mnt/vd1/U.TXT", O_RDWR | O_CREAT, 0o644) as i32;
     let w = sys_pwrite64(fd, buf.as_ptr(), buf.len() as u64, 0);
     sys_fsync(fd);
-    let un = sys_unlink(b"/mnt/vd1/U.TXT\0".as_ptr());
+    let un = sys_unlink(c"/mnt/vd1/U.TXT");
     buf.fill(b'v');
-    let v = sys_open(b"/mnt/vd1/V.TXT\0".as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
+    let v = sys_open(c"/mnt/vd1/V.TXT", O_RDWR | O_CREAT, 0o644) as i32;
     let wv = sys_pwrite64(v, buf.as_ptr(), buf.len() as u64, 0);
     sys_fsync(v);
     sys_close(v as u64);
@@ -996,7 +986,7 @@ fn vfat_unlink_open() {
     let mut st = Stat::default();
     sys_fstat(fd, &mut st);
     sys_close(fd as u64);
-    sys_unlink(b"/mnt/vd1/V.TXT\0".as_ptr());
+    sys_unlink(c"/mnt/vd1/V.TXT");
     let kept = buf.iter().all(|&c| c == b'u');
     verdict(
         b"VFAT_UNLINK_OPEN",
@@ -1007,16 +997,15 @@ fn vfat_unlink_open() {
 
 /// swapon reads vda2's swap header through the block layer
 fn swap(p2: &BlkDev) {
-    let mut p = [0u8; 48];
-    let path = p2.path(&mut p);
-    let on = sys_swapon(path.as_ptr(), 0);
-    let again = sys_swapon(path.as_ptr(), 0);
+    let path = p2.path();
+    let on = sys_swapon(&path, 0);
+    let again = sys_swapon(&path, 0);
     // An active swap partition cannot be written (Linux
     // blkdev_write_iter: IS_SWAPFILE -> ETXTBSY)
-    let fd = sys_open(path.as_ptr(), O_WRONLY, 0) as i32;
+    let fd = sys_open(&path, O_WRONLY, 0) as i32;
     let w = sys_pwrite64(fd, b"x".as_ptr(), 1, 8192);
     sys_close(fd as u64);
-    let off = sys_swapoff(path.as_ptr());
+    let off = sys_swapoff(&path);
     let ok = on == 0 && again == EBUSY && off == 0;
     verdict(b"BLK_SWAPON", ok, on * 1000 + again);
     verdict(b"SWAP_ETXTBSY", on == 0 && fd >= 0 && w == -26, w);
@@ -1028,21 +1017,17 @@ fn swap(p2: &BlkDev) {
 fn vfat_neg_case(p1: &BlkDev) {
     let r = mount_vd1(p1, b"iocharset=cp437\0");
     let mut st = Stat::default();
-    let miss = sys_stat(b"/mnt/vd1/NEGCASE.TXT\0".as_ptr(), &mut st);
-    let miss2 = sys_stat(b"/mnt/vd1/td.\0".as_ptr(), &mut st);
-    let fd = sys_open(
-        b"/mnt/vd1/negcase.txt\0".as_ptr(),
-        O_CREAT | O_WRONLY,
-        0o644,
-    );
+    let miss = sys_stat(c"/mnt/vd1/NEGCASE.TXT", &mut st);
+    let miss2 = sys_stat(c"/mnt/vd1/td.", &mut st);
+    let fd = sys_open(c"/mnt/vd1/negcase.txt", O_CREAT | O_WRONLY, 0o644);
     sys_close(fd as u64);
-    let fd2 = sys_open(b"/mnt/vd1/td\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd2 = sys_open(c"/mnt/vd1/td", O_CREAT | O_WRONLY, 0o644);
     sys_close(fd2 as u64);
-    let hit = sys_stat(b"/mnt/vd1/NEGCASE.TXT\0".as_ptr(), &mut st);
-    let hit2 = sys_stat(b"/mnt/vd1/td.\0".as_ptr(), &mut st);
-    sys_unlink(b"/mnt/vd1/negcase.txt\0".as_ptr());
-    sys_unlink(b"/mnt/vd1/td\0".as_ptr());
-    sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+    let hit = sys_stat(c"/mnt/vd1/NEGCASE.TXT", &mut st);
+    let hit2 = sys_stat(c"/mnt/vd1/td.", &mut st);
+    sys_unlink(c"/mnt/vd1/negcase.txt");
+    sys_unlink(c"/mnt/vd1/td");
+    sys_umount2(c"/mnt/vd1", 0);
     let ok = r == 0 && miss == -2 && miss2 == -2 && fd >= 0 && fd2 >= 0 && hit == 0 && hit2 == 0;
     verdict(b"VFAT_NEG_CASE", ok, hit * 100 + hit2);
 }
@@ -1052,23 +1037,17 @@ fn vfat_neg_case(p1: &BlkDev) {
 /// (Linux: one dentry through vfat's d_hash/d_compare)
 fn vfat_mount_alias(p1: &BlkDev) {
     let r = mount_vd1(p1, b"iocharset=cp437\0");
-    sys_mkdir(b"/mnt/vd1/al\0".as_ptr(), 0o755);
-    let fd = sys_open(b"/mnt/vd1/al/under\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    sys_mkdir(c"/mnt/vd1/al", 0o755);
+    let fd = sys_open(c"/mnt/vd1/al/under", O_CREAT | O_WRONLY, 0o644);
     sys_close(fd as u64);
-    let m = sys_mount(
-        b"none\0".as_ptr(),
-        b"/mnt/vd1/al\0".as_ptr(),
-        b"ramfs\0".as_ptr(),
-        0,
-        0,
-    );
+    let m = sys_mount(Some(c"none"), c"/mnt/vd1/al", Some(c"ramfs"), 0, 0);
     let mut st = Stat::default();
-    let lower = sys_stat(b"/mnt/vd1/al/under\0".as_ptr(), &mut st);
-    let upper = sys_stat(b"/mnt/vd1/AL/under\0".as_ptr(), &mut st);
-    sys_umount2(b"/mnt/vd1/al\0".as_ptr(), 0);
-    sys_unlink(b"/mnt/vd1/al/under\0".as_ptr());
-    hk_syscall::sys_rmdir(b"/mnt/vd1/al\0".as_ptr());
-    sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+    let lower = sys_stat(c"/mnt/vd1/al/under", &mut st);
+    let upper = sys_stat(c"/mnt/vd1/AL/under", &mut st);
+    sys_umount2(c"/mnt/vd1/al", 0);
+    sys_unlink(c"/mnt/vd1/al/under");
+    hk_syscall::sys_rmdir(c"/mnt/vd1/al");
+    sys_umount2(c"/mnt/vd1", 0);
     let ok = r == 0 && fd >= 0 && m == 0 && lower == -2 && upper == -2;
     verdict(b"VFAT_MOUNT_ALIAS", ok, lower * 100 + upper);
 }
@@ -1080,15 +1059,15 @@ fn vfat_mount_alias(p1: &BlkDev) {
 fn vfat_statfs() {
     const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
     const SIZE: usize = 64 * 1024;
-    let mnt = b"/mnt/vd1\0";
-    let f = b"/mnt/vd1/STATFS.BIN\0";
+    let mnt = c"/mnt/vd1";
+    let f = c"/mnt/vd1/STATFS.BIN";
     let free = || {
         let mut st = hk_syscall::LinuxStatFs::default();
-        let r = hk_syscall::sys_statfs(mnt.as_ptr(), &mut st);
+        let r = hk_syscall::sys_statfs(mnt, &mut st);
         (r, st)
     };
     let (r0, st0) = free();
-    let fd = sys_open(f.as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
+    let fd = sys_open(f, O_RDWR | O_CREAT, 0o644) as i32;
     let buf = [b'q'; 4096];
     let mut w = 0;
     for i in 0..SIZE / 4096 {
@@ -1096,7 +1075,7 @@ fn vfat_statfs() {
     }
     sys_fsync(fd);
     let (_, st1) = free();
-    sys_unlink(f.as_ptr());
+    sys_unlink(f);
     let (_, st2) = free();
     sys_close(fd as u64);
     let (_, st3) = free();
@@ -1129,8 +1108,8 @@ fn vfat_statfs() {
 /// (Linux iput_final -> write_inode_now for an inode not kept), and the
 /// next inode reads it from the disk
 fn vfat_evict_writeback() {
-    let f = b"/mnt/vd1/EVICT.BIN\0";
-    let fd = sys_open(f.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644) as i32;
+    let f = c"/mnt/vd1/EVICT.BIN";
+    let fd = sys_open(f, O_RDWR | O_CREAT | O_TRUNC, 0o644) as i32;
     let mut pat = [0u8; 8192];
     for (i, b) in pat.iter_mut().enumerate() {
         *b = (i % 251) as u8;
@@ -1140,7 +1119,7 @@ fn vfat_evict_writeback() {
     drop_caches();
     let mut back = [0u8; 8192];
     let n = read_file(f, &mut back);
-    sys_unlink(f.as_ptr());
+    sys_unlink(f);
     let ok = w == pat.len() as i64 && n == pat.len() as i64 && back == pat;
     verdict(b"VFAT_EVICT_WRITEBACK", ok, if w != 8192 { w } else { n });
 }
@@ -1151,29 +1130,28 @@ fn vfat_evict_writeback() {
 /// read-write is EBUSY (Linux: "would change RO state")
 fn vfat_shared_sb(p1: &BlkDev) {
     const MS_RDONLY: u64 = 1;
-    let mut p = [0u8; 48];
-    let dev = p1.path(&mut p).as_ptr();
-    sys_mkdir(b"/mnt/vd1b ".as_ptr(), 0o755);
-    sys_mkdir(b"/mnt/vd1c ".as_ptr(), 0o755);
+    let dev = p1.path();
+    sys_mkdir(c"/mnt/vd1b", 0o755);
+    sys_mkdir(c"/mnt/vd1c", 0o755);
     let opts = b"iocharset=cp437\0".as_ptr() as u64;
-    let fs = b"vfat\0".as_ptr();
-    let a = sys_mount(dev, b"/mnt/vd1\0".as_ptr(), fs, 0, opts);
-    let b = sys_mount(dev, b"/mnt/vd1b\0".as_ptr(), fs, 0, opts);
-    let fd = sys_open(b"/mnt/vd1/SHARED.TXT\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fs = Some(c"vfat");
+    let a = sys_mount(Some(&dev), c"/mnt/vd1", fs, 0, opts);
+    let b = sys_mount(Some(&dev), c"/mnt/vd1b", fs, 0, opts);
+    let fd = sys_open(c"/mnt/vd1/SHARED.TXT", O_CREAT | O_WRONLY, 0o644);
     sys_close(fd as u64);
     let mut st = Stat::default();
-    let seen = sys_stat(b"/mnt/vd1b/SHARED.TXT\0".as_ptr(), &mut st);
+    let seen = sys_stat(c"/mnt/vd1b/SHARED.TXT", &mut st);
     let (mut ra, mut rb) = (Stat::default(), Stat::default());
-    sys_stat(b"/mnt/vd1\0".as_ptr(), &mut ra);
-    sys_stat(b"/mnt/vd1b\0".as_ptr(), &mut rb);
+    sys_stat(c"/mnt/vd1", &mut ra);
+    sys_stat(c"/mnt/vd1b", &mut rb);
     let same = ra.st_ino == rb.st_ino && ra.st_dev == rb.st_dev;
-    let ro = sys_mount(dev, b"/mnt/vd1c\0".as_ptr(), fs, MS_RDONLY, opts);
+    let ro = sys_mount(Some(&dev), c"/mnt/vd1c", fs, MS_RDONLY, opts);
     if ro == 0 {
-        sys_umount2(b"/mnt/vd1c\0".as_ptr(), 0);
+        sys_umount2(c"/mnt/vd1c", 0);
     }
-    sys_unlink(b"/mnt/vd1/SHARED.TXT\0".as_ptr());
-    sys_umount2(b"/mnt/vd1b\0".as_ptr(), 0);
-    sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+    sys_unlink(c"/mnt/vd1/SHARED.TXT");
+    sys_umount2(c"/mnt/vd1b", 0);
+    sys_umount2(c"/mnt/vd1", 0);
     let ok = a == 0 && b == 0 && fd >= 0 && seen == 0 && same && ro == EBUSY;
     verdict(b"VFAT_SHARED_SB", ok, if seen != 0 { seen } else { ro });
 }
@@ -1182,28 +1160,27 @@ fn vfat_shared_sb(p1: &BlkDev) {
 /// `flags`, opened with `oflags` (Linux generic_write_sync)
 fn dirty_after_write(p1: &BlkDev, flags: u64, oflags: u32) -> i64 {
     use crate::helpers::proc_kb;
-    let mut p = [0u8; 48];
     let r = sys_mount(
-        p1.path(&mut p).as_ptr(),
-        b"/mnt/vd1\0".as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&p1.path()),
+        c"/mnt/vd1",
+        Some(c"vfat"),
         flags,
         b"iocharset=cp437\0".as_ptr() as u64,
     );
     if r != 0 {
         return r * 1_000_000;
     }
-    let f = b"/mnt/vd1/SYNC.BIN\0";
-    let fd = sys_open(f.as_ptr(), O_CREAT | O_WRONLY | oflags, 0o644) as i32;
+    let f = c"/mnt/vd1/SYNC.BIN";
+    let fd = sys_open(f, O_CREAT | O_WRONLY | oflags, 0o644) as i32;
     let buf = [b's'; 4096];
-    let before = proc_kb(b"/proc/meminfo\0", b"Dirty:");
+    let before = proc_kb(c"/proc/meminfo", b"Dirty:");
     for i in 0..512 {
         sys_pwrite64(fd, buf.as_ptr(), 4096, i * 4096);
     }
-    let after = proc_kb(b"/proc/meminfo\0", b"Dirty:");
+    let after = proc_kb(c"/proc/meminfo", b"Dirty:");
     sys_close(fd as u64);
-    sys_unlink(f.as_ptr());
-    sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+    sys_unlink(f);
+    sys_umount2(c"/mnt/vd1", 0);
     after - before
 }
 
@@ -1243,15 +1220,15 @@ fn vfat_corrupt_chain(p1: &BlkDev) {
     };
     let free = put(&[0; 4]);
     if free == 0 {
-        sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+        sys_umount2(c"/mnt/vd1", 0);
     }
     let lp = put(&root.to_le_bytes());
     if lp == 0 {
-        sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+        sys_umount2(c"/mnt/vd1", 0);
     }
     let back = put(&old);
     if back == 0 {
-        sys_umount2(b"/mnt/vd1\0".as_ptr(), 0);
+        sys_umount2(c"/mnt/vd1", 0);
     }
     sys_close(fd as u64);
     verdict(

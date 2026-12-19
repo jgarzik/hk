@@ -7,6 +7,7 @@
 //! across syscalls, signals and context switches. Each passes on Linux
 //! too.
 
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::harness::verdict;
@@ -96,7 +97,7 @@ fn wait_thread(i: usize) -> bool {
 fn test_ticks_long_syscall() {
     const LEN: u64 = 32 << 20;
     let buf = map(LEN, RW);
-    let fd = sys_open(b"/dev/zero\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/dev/zero", O_RDONLY, 0);
     if buf == 0 || fd < 0 {
         verdict(b"IRQ_TICKS_LONG_SYSCALL", false, fd);
         return;
@@ -340,7 +341,7 @@ fn test_kill_mmap_storm() {
 // Remote writes racing MADV_DONTNEED on a private file mapping
 // ---------------------------------------------------------------------
 
-const COW_FILE: &[u8] = b"/tmp/mmlock_cow\0";
+const COW_FILE: &CStr = c"/tmp/mmlock_cow";
 static COW_ADDR: AtomicU64 = AtomicU64::new(0);
 static COW_STOP: AtomicU64 = AtomicU64::new(0);
 
@@ -360,7 +361,7 @@ extern "C" fn cow_dropper(_: u64) -> ! {
 /// /proc/self/mem) racing MADV_DONTNEED of the page must only ever
 /// reach a private copy (CVE-2016-5195): the file stays unchanged
 fn test_remote_cow_race() {
-    let fd = sys_open(COW_FILE.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let fd = sys_open(COW_FILE, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if fd < 0 {
         verdict(b"MM_REMOTE_COW_RACE", false, fd);
         return;
@@ -375,16 +376,16 @@ fn test_remote_cow_race() {
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
     let mut back = [0u8; PAGE as usize];
-    let fd = sys_open(COW_FILE.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(COW_FILE, O_RDONLY, 0);
     let n = sys_pread64(fd as i32, back.as_mut_ptr(), PAGE, 0);
     sys_close(fd as u64);
-    sys_unlink(COW_FILE.as_ptr());
+    sys_unlink(COW_FILE);
     let same = n == PAGE as i64 && back.iter().all(|&c| c == b'A');
     verdict(b"MM_REMOTE_COW_RACE", st == 0 && same, (st >> 8) as i64);
 }
 
 fn cow_race_child() -> u64 {
-    let fd = sys_open(COW_FILE.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(COW_FILE, O_RDONLY, 0);
     if fd < 0 {
         return 1;
     }
@@ -399,7 +400,7 @@ fn cow_race_child() -> u64 {
         return 3;
     }
     let me = sys_getpid() as i32;
-    let mem = sys_open(b"/proc/self/mem\0".as_ptr(), O_RDWR, 0);
+    let mem = sys_open(c"/proc/self/mem", O_RDWR, 0);
     let b = [b'B'; 8];
     for i in 0..2000u64 {
         let off = (i * 8) % PAGE;

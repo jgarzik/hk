@@ -200,13 +200,8 @@ fn setuid_exec() -> u64 {
     } else if sys_setuid(U) != 0 {
         step = 2;
     } else {
-        let argv: [*const u8; 2] = [b"boot_tester2\0".as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        let r = sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let argv = [c"boot_tester2"];
+        let r = sys_execve(c"/bin/boot_tester2", &argv, &[]);
         if r != EAGAIN {
             step = 3;
         }

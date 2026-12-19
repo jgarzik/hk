@@ -29,6 +29,7 @@ use crate::mm::mm_life::{SI_TOTALRAM, meminfo, sysinfo_ram};
 use crate::net::sk::{bind, close, connect, now_ms, port, tcp};
 use crate::net::tcp_xfer::accept;
 use crate::proc::sysctl::{read_file, write_file};
+use core::ffi::CStr;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, sys_bind, sys_close, sys_exit,
     sys_fork, sys_listen, sys_mmap, sys_open, sys_read, sys_wait4,
@@ -36,7 +37,7 @@ use hk_syscall::{
 
 const MB: i64 = 1024;
 const TOUCH: u64 = 300 << 20;
-const MAX_TW: &[u8] = b"/proc/sys/net/ipv4/tcp_max_tw_buckets\0";
+const MAX_TW: &CStr = c"/proc/sys/net/ipv4/tcp_max_tw_buckets";
 
 pub fn run_tests() {
     mem_total();
@@ -148,7 +149,7 @@ fn touch_free() {
 /// TIME_WAIT lines (state 06) of /proc/net/tcp whose local port is in
 /// `ports`: only this test's entries (older tests' expire meanwhile)
 fn time_wait_count(ports: core::ops::Range<u16>) -> i64 {
-    let fd = sys_open(b"/proc/net/tcp\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/net/tcp", O_RDONLY, 0);
     if fd < 0 {
         return -1;
     }
@@ -224,7 +225,7 @@ const TW_MS: u64 = 60_000;
 /// Tcp OutRsts of /proc/net/snmp (resets sent), 0 without the file
 fn out_rsts() -> i64 {
     let mut buf = [0u8; 4096];
-    let n = read_file(b"/proc/net/snmp\0", &mut buf);
+    let n = read_file(c"/proc/net/snmp", &mut buf);
     if n <= 0 {
         return 0;
     }

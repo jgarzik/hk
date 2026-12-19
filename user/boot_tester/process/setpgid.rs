@@ -104,14 +104,8 @@ fn child_exec() {
     let pid = sys_fork();
     if pid == 0 {
         sys_close(p[0] as u64);
-        let argv: [*const u8; 4] = [
-            b"sleep\0".as_ptr(),
-            b"10\0".as_ptr(),
-            core::ptr::null(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        sys_execve(b"/bin/busybox\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let argv = [c"sleep", c"10"];
+        sys_execve(c"/bin/busybox", &argv, &[]);
         sys_exit(127);
     }
     sys_close(p[1] as u64);

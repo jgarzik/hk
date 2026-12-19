@@ -13,6 +13,7 @@
 
 use crate::harness::verdict;
 use crate::mm::fork_mm::{join, spawn_thread, spawn_thread_ptid};
+use crate::path::Path;
 use hk_syscall::{
     sys_close, sys_dup3, sys_execve, sys_exit, sys_exit_group, sys_faccessat, sys_fork, sys_getpid,
     sys_getppid, sys_gettid, sys_pipe2, sys_prctl, sys_read, sys_wait4, sys_write,
@@ -78,25 +79,8 @@ extern "C" fn record(_: u64) -> ! {
 }
 
 /// /proc/self/task/<tid>
-fn task_path(tid: i64, buf: &mut [u8; 48]) -> *const u8 {
-    let pre = b"/proc/self/task/";
-    buf[..pre.len()].copy_from_slice(pre);
-    let mut digits = [0u8; 20];
-    let mut n = 0;
-    let mut v = tid as u64;
-    loop {
-        digits[n] = b'0' + (v % 10) as u8;
-        n += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in 0..n {
-        buf[pre.len() + i] = digits[n - 1 - i];
-    }
-    buf[pre.len() + n] = 0;
-    buf.as_ptr()
+fn task_path(tid: i64) -> Path {
+    Path::new().add(b"/proc/self/task/").add(tid)
 }
 
 /// clone's return, CLONE_PARENT_SETTID's word and the thread's gettid
@@ -114,8 +98,7 @@ fn thread_ids() {
     // tid first (the thread waits for GO)
     unsafe { core::ptr::write_volatile(&raw mut CTID, tid as u32) };
     // The task entry exists while the thread does: check before join
-    let mut buf = [0u8; 48];
-    let listed = tid > 0 && sys_faccessat(AT_FDCWD, task_path(tid, &mut buf), 0) == 0;
+    let listed = tid > 0 && sys_faccessat(AT_FDCWD, &task_path(tid), 0) == 0;
     if tid > 0 {
         while unsafe { core::ptr::read_volatile(&raw const SEEN) } == 0 {
             hk_syscall::sys_sched_yield();
@@ -130,17 +113,10 @@ fn thread_ids() {
     verdict(b"PID_TID_THREAD", ok, tid);
 }
 
-/// /proc/self/task/<tid>/`file` (NUL-terminated) of thread `tid` into
+/// /proc/self/task/<tid>/`file` of thread `tid` into
 /// `out`: bytes read or a negative errno
 fn read_task(tid: i64, file: &[u8], out: &mut [u8]) -> i64 {
-    let mut buf = [0u8; 48];
-    task_path(tid, &mut buf);
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    let mut path = [0u8; 64];
-    path[..end].copy_from_slice(&buf[..end]);
-    path[end] = b'/';
-    path[end + 1..end + 1 + file.len()].copy_from_slice(file);
-    crate::helpers::read_file(&path[..end + 1 + file.len()], out)
+    crate::helpers::read_file(&task_path(tid).add(b"/").add(file), out)
 }
 
 /// Thread `tid`'s task/<tid> files describe that thread, not the
@@ -148,7 +124,7 @@ fn read_task(tid: i64, file: &[u8], out: &mut [u8]) -> i64 {
 /// with its tid, status names it as it named itself
 fn task_files(tid: i64) {
     let mut b = [0u8; 512];
-    let n = read_task(tid, b"stat\0", &mut b);
+    let n = read_task(tid, b"stat", &mut b);
     let mut nr = 0i64;
     for &c in b[..n.max(0) as usize]
         .iter()
@@ -157,23 +133,14 @@ fn task_files(tid: i64) {
         nr = nr * 10 + i64::from(c - b'0');
     }
     verdict(b"PID_TID_TASK_STAT", nr == tid, nr);
-    let n = read_task(tid, b"status\0", &mut b);
+    let n = read_task(tid, b"status", &mut b);
     let ok = n > 0 && b[..n as usize].starts_with(b"Name:\tbt-thread\n");
     verdict(b"PID_TID_TASK_STATUS", ok, n);
 }
 
 extern "C" fn exec_ids(_: u64) -> ! {
-    let argv: [*const u8; 3] = [
-        b"boot_tester2\0".as_ptr(),
-        b"ids\0".as_ptr(),
-        core::ptr::null(),
-    ];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    sys_execve(
-        b"/bin/boot_tester2\0".as_ptr(),
-        argv.as_ptr(),
-        envp.as_ptr(),
-    );
+    let argv = [c"boot_tester2", c"ids"];
+    sys_execve(c"/bin/boot_tester2", &argv, &[]);
     sys_exit(127)
 }
 

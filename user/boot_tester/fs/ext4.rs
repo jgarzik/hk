@@ -27,6 +27,7 @@
 //!   `/dev/vda4` overwriting a known file block, mount RW, verify replay applied & cleared
 //! - `EXT4_RO_UMOUNT`: clean umount + `jbd2.ko` pinning check + clean unload on hk
 
+use core::ffi::CStr;
 use hk_syscall::{
     AT_FDCWD, LinuxDirent64, LinuxStatFs, MAP_PRIVATE, O_CREAT, O_DIRECT, O_DIRECTORY, O_RDONLY,
     O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, Stat, sys_close, sys_delete_module, sys_fallocate,
@@ -39,8 +40,8 @@ use hk_syscall::{
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, skip};
 
-const DEV: &[u8] = b"/dev/vda4\0";
-const MNT: &[u8] = b"/tmp/ext4_ro\0";
+const DEV: &CStr = c"/dev/vda4";
+const MNT: &CStr = c"/tmp/ext4_ro";
 const MS_RDONLY: u64 = 1;
 const MS_REMOUNT: u64 = 32;
 const EXT4_SUPER_MAGIC: i64 = 0xef53;
@@ -63,8 +64,8 @@ const S_IFIFO: u32 = 0o010000;
 #[repr(C, align(4096))]
 struct AlignedPage([u8; 4096]);
 
-fn read_all(path: &[u8], buf: &mut [u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+fn read_all(path: &CStr, buf: &mut [u8]) -> i64 {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -81,8 +82,8 @@ fn read_all(path: &[u8], buf: &mut [u8]) -> i64 {
     off as i64
 }
 
-fn write_file(path: &[u8], data: &[u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+fn write_file(path: &CStr, data: &[u8]) -> i64 {
+    let fd = sys_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
     if fd < 0 {
         return fd;
     }
@@ -122,32 +123,28 @@ fn crc32c_raw(mut crc: u32, data: &[u8]) -> u32 {
 // ============================================================================
 
 fn test_mount() -> R {
-    let _ = sys_mkdir(MNT.as_ptr(), 0o755);
-    let r = sys_mount(DEV.as_ptr(), MNT.as_ptr(), b"ext4\0".as_ptr(), MS_RDONLY, 0);
+    let _ = sys_mkdir(MNT, 0o755);
+    let r = sys_mount(Some(DEV), MNT, Some(c"ext4"), MS_RDONLY, 0);
     check(b"mount_ro", r == 0, r)?;
 
     let mut sfs = LinuxStatFs::default();
-    let r = sys_statfs(MNT.as_ptr(), &mut sfs);
+    let r = sys_statfs(MNT, &mut sfs);
     check(b"statfs", r == 0, r)?;
     check(b"magic", sfs.f_type == EXT4_SUPER_MAGIC, sfs.f_type)?;
     check(b"bsize", sfs.f_bsize == 4096, sfs.f_bsize)?;
 
-    let w = sys_open(
-        b"/tmp/ext4_ro/ro_fail\0".as_ptr(),
-        O_CREAT | O_WRONLY,
-        0o644,
-    );
+    let w = sys_open(c"/tmp/ext4_ro/ro_fail", O_CREAT | O_WRONLY, 0o644);
     check(b"ro_create_erofs", w == EROFS, w)?;
     Ok(())
 }
 
 fn test_inline() -> R {
     let mut buf = [0u8; 64];
-    let n = read_all(b"/tmp/ext4_ro/hello.txt\0", &mut buf);
+    let n = read_all(c"/tmp/ext4_ro/hello.txt", &mut buf);
     check(b"read_len", n == 11, n)?;
     check(b"read_data", &buf[..11] == b"hello ext4\n", 0)?;
 
-    let fd = sys_open(b"/tmp/ext4_ro/hello.txt\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/tmp/ext4_ro/hello.txt", O_RDONLY, 0);
     check(b"open_mmap", fd >= 0, fd)?;
     let addr = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
     sys_close(fd as u64);
@@ -161,7 +158,7 @@ fn test_inline() -> R {
 }
 
 fn test_extents() -> R {
-    let fd = sys_open(b"/tmp/ext4_ro/big.bin\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/tmp/ext4_ro/big.bin", O_RDONLY, 0);
     check(b"open_big", fd >= 0, fd)?;
     let mut buf = [0u8; 4096];
     let mut off = 0usize;
@@ -185,7 +182,7 @@ fn test_extents() -> R {
     sys_close(fd as u64);
     check(b"big_total", off == 65536, off as i64)?;
 
-    let dfd = sys_open(b"/tmp/ext4_ro/big.bin\0".as_ptr(), O_RDONLY | O_DIRECT, 0);
+    let dfd = sys_open(c"/tmp/ext4_ro/big.bin", O_RDONLY | O_DIRECT, 0);
     check(b"open_dio", dfd >= 0, dfd)?;
     let mut page = AlignedPage([0u8; 4096]);
     let n = sys_pread64(dfd as i32, page.0.as_mut_ptr(), 4096, 0);
@@ -202,11 +199,11 @@ fn test_extents() -> R {
 
 fn test_sparse() -> R {
     let mut st = Stat::default();
-    let r = sys_stat(b"/tmp/ext4_ro/sparse.bin\0".as_ptr(), &mut st);
+    let r = sys_stat(c"/tmp/ext4_ro/sparse.bin", &mut st);
     check(b"stat", r == 0, r)?;
     check(b"size", st.st_size == 65552, st.st_size)?;
 
-    let fd = sys_open(b"/tmp/ext4_ro/sparse.bin\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/tmp/ext4_ro/sparse.bin", O_RDONLY, 0);
     check(b"open", fd >= 0, fd)?;
     let mut buf = [0u8; 4096];
     let n = sys_pread64(fd as i32, buf.as_mut_ptr(), 16, 0);
@@ -229,7 +226,7 @@ fn test_links() -> R {
     let mut target = [0u8; 128];
     let n = sys_readlinkat(
         AT_FDCWD,
-        b"/tmp/ext4_ro/fast_link\0".as_ptr(),
+        c"/tmp/ext4_ro/fast_link",
         target.as_mut_ptr(),
         target.len() as u64,
     );
@@ -237,35 +234,27 @@ fn test_links() -> R {
     check(b"fast_target", &target[..9] == b"hello.txt", 0)?;
 
     let mut buf = [0u8; 32];
-    let n = read_all(b"/tmp/ext4_ro/fast_link\0", &mut buf);
+    let n = read_all(c"/tmp/ext4_ro/fast_link", &mut buf);
     check(b"fast_follow", n == 11 && &buf[..11] == b"hello ext4\n", n)?;
 
     let want_slow =
         b"sub/nested/../../../../sub/nested/../../../../sub/nested/../../../../sub/nested/deep.txt";
     let n = sys_readlinkat(
         AT_FDCWD,
-        b"/tmp/ext4_ro/slow_link\0".as_ptr(),
+        c"/tmp/ext4_ro/slow_link",
         target.as_mut_ptr(),
         target.len() as u64,
     );
     check(b"slow_len", n == want_slow.len() as i64, n)?;
     check(b"slow_target", &target[..want_slow.len()] == want_slow, 0)?;
 
-    let n = read_all(b"/tmp/ext4_ro/sub/nested/deep.txt\0", &mut buf);
+    let n = read_all(c"/tmp/ext4_ro/sub/nested/deep.txt", &mut buf);
     check(b"deep_read", n == 12 && &buf[..12] == b"nested ext4\n", n)?;
 
     let mut sa = Stat::default();
     let mut sb = Stat::default();
-    check(
-        b"stat_a",
-        sys_stat(b"/tmp/ext4_ro/hard_a\0".as_ptr(), &mut sa) == 0,
-        0,
-    )?;
-    check(
-        b"stat_b",
-        sys_stat(b"/tmp/ext4_ro/hard_b\0".as_ptr(), &mut sb) == 0,
-        0,
-    )?;
+    check(b"stat_a", sys_stat(c"/tmp/ext4_ro/hard_a", &mut sa) == 0, 0)?;
+    check(b"stat_b", sys_stat(c"/tmp/ext4_ro/hard_b", &mut sb) == 0, 0)?;
     check(b"hard_ino", sa.st_ino == sb.st_ino, sa.st_ino as i64)?;
     check(b"hard_nlink", sa.st_nlink == 2, sa.st_nlink as i64)?;
     Ok(())
@@ -274,21 +263,18 @@ fn test_links() -> R {
 fn test_htree() -> R {
     let mut buf = [0u8; 16];
     for (path, want) in [
-        (&b"/tmp/ext4_ro/htree/entry_000\0"[..], &b"v000"[..]),
-        (&b"/tmp/ext4_ro/htree/entry_175\0"[..], &b"v175"[..]),
-        (&b"/tmp/ext4_ro/htree/entry_349\0"[..], &b"v349"[..]),
+        (c"/tmp/ext4_ro/htree/entry_000", &b"v000"[..]),
+        (c"/tmp/ext4_ro/htree/entry_175", &b"v175"[..]),
+        (c"/tmp/ext4_ro/htree/entry_349", &b"v349"[..]),
     ] {
         let n = read_all(path, &mut buf);
         check(b"htree_read", n == 4 && &buf[..4] == want, n)?;
     }
 
-    let r = sys_stat(
-        b"/tmp/ext4_ro/htree/entry_999\0".as_ptr(),
-        &mut Stat::default(),
-    );
+    let r = sys_stat(c"/tmp/ext4_ro/htree/entry_999", &mut Stat::default());
     check(b"htree_enoent", r == ENOENT, r)?;
 
-    let fd = sys_open(b"/tmp/ext4_ro/htree\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(c"/tmp/ext4_ro/htree", O_RDONLY | O_DIRECTORY, 0);
     check(b"open_htree", fd >= 0, fd)?;
     let mut dbuf = [0u8; 4096];
     let mut count = 0usize;
@@ -315,27 +301,17 @@ fn test_htree() -> R {
 }
 
 fn test_xattr() -> R {
-    let path = b"/tmp/ext4_ro/hello.txt\0";
+    let path = c"/tmp/ext4_ro/hello.txt";
     let mut val = [0u8; 64];
-    let n = sys_getxattr(
-        path.as_ptr(),
-        b"user.hk\0".as_ptr(),
-        val.as_mut_ptr(),
-        val.len(),
-    );
+    let n = sys_getxattr(path, c"user.hk", val.as_mut_ptr(), val.len());
     check(b"getxattr_len", n == 10, n)?;
     check(b"getxattr_val", &val[..10] == b"ext4-xattr", 0)?;
 
-    let n = sys_getxattr(
-        path.as_ptr(),
-        b"system.data\0".as_ptr(),
-        val.as_mut_ptr(),
-        val.len(),
-    );
+    let n = sys_getxattr(path, c"system.data", val.as_mut_ptr(), val.len());
     check(b"hide_system_data", n == EOPNOTSUPP, n)?;
 
     let mut list = [0u8; 128];
-    let n = sys_listxattr(path.as_ptr(), list.as_mut_ptr(), list.len());
+    let n = sys_listxattr(path, list.as_mut_ptr(), list.len());
     check(b"listxattr_ok", n > 0, n)?;
     let sl = &list[..n as usize];
     check(b"list_has_user_hk", find_subslice(sl, b"user.hk\0"), n)?;
@@ -353,50 +329,28 @@ fn test_xattr() -> R {
 
 fn test_rw_remount() -> R {
     // Remount ro -> rw
-    let r = sys_mount(
-        core::ptr::null(),
-        MNT.as_ptr(),
-        core::ptr::null(),
-        MS_REMOUNT,
-        0,
-    );
+    let r = sys_mount(None, MNT, None, MS_REMOUNT, 0);
     check(b"remount_rw", r == 0, r)?;
 
-    let n = write_file(b"/tmp/ext4_ro/remount_ok.txt\0", b"rw-remount-works\n");
+    let n = write_file(c"/tmp/ext4_ro/remount_ok.txt", b"rw-remount-works\n");
     check(b"write_after_rw", n == 17, n)?;
 
     // Remount rw -> ro and verify EROFS returns
-    let r = sys_mount(
-        core::ptr::null(),
-        MNT.as_ptr(),
-        core::ptr::null(),
-        MS_REMOUNT | MS_RDONLY,
-        0,
-    );
+    let r = sys_mount(None, MNT, None, MS_REMOUNT | MS_RDONLY, 0);
     check(b"remount_ro", r == 0, r)?;
 
-    let w = sys_open(
-        b"/tmp/ext4_ro/ro_again\0".as_ptr(),
-        O_CREAT | O_WRONLY,
-        0o644,
-    );
+    let w = sys_open(c"/tmp/ext4_ro/ro_again", O_CREAT | O_WRONLY, 0o644);
     check(b"erofs_after_ro", w == EROFS, w)?;
 
     // Back to rw for remaining write tests
-    let r = sys_mount(
-        core::ptr::null(),
-        MNT.as_ptr(),
-        core::ptr::null(),
-        MS_REMOUNT,
-        0,
-    );
+    let r = sys_mount(None, MNT, None, MS_REMOUNT, 0);
     check(b"remount_rw2", r == 0, r)?;
     Ok(())
 }
 
 fn test_rw_files() -> R {
     // 1. Inline-to-extent promotion on `hello.txt` (grow past inline threshold > 4 KiB).
-    let fd = sys_open(b"/tmp/ext4_ro/hello.txt\0".as_ptr(), O_RDWR, 0);
+    let fd = sys_open(c"/tmp/ext4_ro/hello.txt", O_RDWR, 0);
     check(b"open_inline_rw", fd >= 0, fd)?;
     let tail = [b'X'; 4100];
     let n = sys_pwrite64(fd as i32, tail.as_ptr(), tail.len() as u64, 11);
@@ -405,7 +359,7 @@ fn test_rw_files() -> R {
     sys_close(fd as u64);
 
     let mut check_buf = [0u8; 4120];
-    let n = read_all(b"/tmp/ext4_ro/hello.txt\0", &mut check_buf);
+    let n = read_all(c"/tmp/ext4_ro/hello.txt", &mut check_buf);
     check(b"promote_len", n == 4111, n)?;
     check(b"promote_head", &check_buf[..11] == b"hello ext4\n", 0)?;
     check(
@@ -416,12 +370,12 @@ fn test_rw_files() -> R {
 
     // 2. Interleaved writes to two files to force >4 non-contiguous extents (depth-1 extent tree).
     let fa = sys_open(
-        b"/tmp/ext4_ro/frag_a.bin\0".as_ptr(),
+        c"/tmp/ext4_ro/frag_a.bin",
         O_CREAT | O_RDWR | O_TRUNC,
         0o644,
     );
     let fb = sys_open(
-        b"/tmp/ext4_ro/frag_b.bin\0".as_ptr(),
+        c"/tmp/ext4_ro/frag_b.bin",
         O_CREAT | O_RDWR | O_TRUNC,
         0o644,
     );
@@ -451,7 +405,7 @@ fn test_rw_files() -> R {
     let mut st = Stat::default();
     check(
         b"stat_shrink",
-        sys_stat(b"/tmp/ext4_ro/frag_a.bin\0".as_ptr(), &mut st) == 0 && st.st_size == 5000,
+        sys_stat(c"/tmp/ext4_ro/frag_a.bin", &mut st) == 0 && st.st_size == 5000,
         st.st_size,
     )?;
     check(b"trunc_extend", sys_ftruncate(fa as i32, 12288) == 0, 0)?;
@@ -469,7 +423,7 @@ fn test_rw_files() -> R {
 
     // 4. O_DIRECT write + readback.
     let dfd = sys_open(
-        b"/tmp/ext4_ro/dio_rw.bin\0".as_ptr(),
+        c"/tmp/ext4_ro/dio_rw.bin",
         O_CREAT | O_RDWR | O_TRUNC | O_DIRECT,
         0o644,
     );
@@ -488,7 +442,7 @@ fn test_rw_files() -> R {
 
     // 5. fallocate (mode 0 and KEEP_SIZE).
     let ffd = sys_open(
-        b"/tmp/ext4_ro/falloc.bin\0".as_ptr(),
+        c"/tmp/ext4_ro/falloc.bin",
         O_CREAT | O_RDWR | O_TRUNC,
         0o644,
     );
@@ -497,14 +451,14 @@ fn test_rw_files() -> R {
     check(b"falloc_0", r == 0, r)?;
     check(
         b"falloc_sz",
-        sys_stat(b"/tmp/ext4_ro/falloc.bin\0".as_ptr(), &mut st) == 0 && st.st_size == 8192,
+        sys_stat(c"/tmp/ext4_ro/falloc.bin", &mut st) == 0 && st.st_size == 8192,
         st.st_size,
     )?;
     let r = sys_fallocate(ffd as i32, FALLOC_FL_KEEP_SIZE, 8192, 4096);
     check(b"falloc_keep", r == 0, r)?;
     check(
         b"falloc_keep_sz",
-        sys_stat(b"/tmp/ext4_ro/falloc.bin\0".as_ptr(), &mut st) == 0 && st.st_size == 8192,
+        sys_stat(c"/tmp/ext4_ro/falloc.bin", &mut st) == 0 && st.st_size == 8192,
         st.st_size,
     )?;
     sys_close(ffd as u64);
@@ -513,69 +467,62 @@ fn test_rw_files() -> R {
 
 fn test_rw_dirs() -> R {
     // mkdir + rmdir (ENOTEMPTY then empty)
-    check(
-        b"mkdir_a",
-        sys_mkdir(b"/tmp/ext4_ro/rwdir\0".as_ptr(), 0o755) == 0,
-        0,
-    )?;
+    check(b"mkdir_a", sys_mkdir(c"/tmp/ext4_ro/rwdir", 0o755) == 0, 0)?;
     check(
         b"mkdir_sub",
-        sys_mkdir(b"/tmp/ext4_ro/rwdir/child\0".as_ptr(), 0o755) == 0,
+        sys_mkdir(c"/tmp/ext4_ro/rwdir/child", 0o755) == 0,
         0,
     )?;
-    let r = sys_rmdir(b"/tmp/ext4_ro/rwdir\0".as_ptr());
+    let r = sys_rmdir(c"/tmp/ext4_ro/rwdir");
     check(b"rmdir_nonempty", r == ENOTEMPTY, r)?;
     check(
         b"rmdir_child",
-        sys_rmdir(b"/tmp/ext4_ro/rwdir/child\0".as_ptr()) == 0,
+        sys_rmdir(c"/tmp/ext4_ro/rwdir/child") == 0,
         0,
     )?;
 
     // Hardlink + unlink
     check(
         b"write_orig",
-        write_file(b"/tmp/ext4_ro/rwdir/orig\0", b"hardlink-data") == 13,
+        write_file(c"/tmp/ext4_ro/rwdir/orig", b"hardlink-data") == 13,
         0,
     )?;
     check(
         b"link",
-        sys_link(
-            b"/tmp/ext4_ro/rwdir/orig\0".as_ptr(),
-            b"/tmp/ext4_ro/rwdir/hlink\0".as_ptr(),
-        ) == 0,
+        sys_link(c"/tmp/ext4_ro/rwdir/orig", c"/tmp/ext4_ro/rwdir/hlink") == 0,
         0,
     )?;
     let mut st = Stat::default();
     check(
         b"nlink2",
-        sys_stat(b"/tmp/ext4_ro/rwdir/hlink\0".as_ptr(), &mut st) == 0 && st.st_nlink == 2,
+        sys_stat(c"/tmp/ext4_ro/rwdir/hlink", &mut st) == 0 && st.st_nlink == 2,
         st.st_nlink as i64,
     )?;
     check(
         b"unlink_orig",
-        sys_unlink(b"/tmp/ext4_ro/rwdir/orig\0".as_ptr()) == 0,
+        sys_unlink(c"/tmp/ext4_ro/rwdir/orig") == 0,
         0,
     )?;
     check(
         b"nlink1",
-        sys_stat(b"/tmp/ext4_ro/rwdir/hlink\0".as_ptr(), &mut st) == 0 && st.st_nlink == 1,
+        sys_stat(c"/tmp/ext4_ro/rwdir/hlink", &mut st) == 0 && st.st_nlink == 1,
         st.st_nlink as i64,
     )?;
 
     // Fast + slow symlinks + FIFO mknod
     check(
         b"sym_fast",
-        sys_symlink(b"hlink\0".as_ptr(), b"/tmp/ext4_ro/rwdir/s_fast\0".as_ptr()) == 0,
+        sys_symlink(c"hlink", c"/tmp/ext4_ro/rwdir/s_fast") == 0,
         0,
     )?;
-    let slow_t = b"../rwdir/../rwdir/../rwdir/../rwdir/../rwdir/../rwdir/../rwdir/hlink\0";
+    let slow_t = c"../rwdir/../rwdir/../rwdir/../rwdir/../rwdir/../rwdir/../rwdir/hlink";
     check(
         b"sym_slow",
-        sys_symlink(slow_t.as_ptr(), b"/tmp/ext4_ro/rwdir/s_slow\0".as_ptr()) == 0,
+        sys_symlink(slow_t, c"/tmp/ext4_ro/rwdir/s_slow") == 0,
         0,
     )?;
     let mut rbuf = [0u8; 32];
-    let n = read_all(b"/tmp/ext4_ro/rwdir/s_slow\0", &mut rbuf);
+    let n = read_all(c"/tmp/ext4_ro/rwdir/s_slow", &mut rbuf);
     check(
         b"sym_slow_read",
         n == 13 && &rbuf[..13] == b"hardlink-data",
@@ -583,59 +530,56 @@ fn test_rw_dirs() -> R {
     )?;
     check(
         b"mknod_fifo",
-        sys_mknod(b"/tmp/ext4_ro/rwdir/pipe0\0".as_ptr(), S_IFIFO | 0o644, 0) == 0,
+        sys_mknod(c"/tmp/ext4_ro/rwdir/pipe0", S_IFIFO | 0o644, 0) == 0,
         0,
     )?;
 
     // Rename: same-dir, RENAME_NOREPLACE, RENAME_EXCHANGE, cross-dir dir move
     check(
         b"w_r1",
-        write_file(b"/tmp/ext4_ro/rwdir/r1\0", b"one") == 3,
+        write_file(c"/tmp/ext4_ro/rwdir/r1", b"one") == 3,
         0,
     )?;
     check(
         b"w_r2",
-        write_file(b"/tmp/ext4_ro/rwdir/r2\0", b"two") == 3,
+        write_file(c"/tmp/ext4_ro/rwdir/r2", b"two") == 3,
         0,
     )?;
     let r = sys_renameat2(
         AT_FDCWD,
-        b"/tmp/ext4_ro/rwdir/r1\0".as_ptr(),
+        c"/tmp/ext4_ro/rwdir/r1",
         AT_FDCWD,
-        b"/tmp/ext4_ro/rwdir/r2\0".as_ptr(),
+        c"/tmp/ext4_ro/rwdir/r2",
         RENAME_NOREPLACE,
     );
     check(b"rename_noreplace", r == EEXIST, r)?;
 
     let r = sys_renameat2(
         AT_FDCWD,
-        b"/tmp/ext4_ro/rwdir/r1\0".as_ptr(),
+        c"/tmp/ext4_ro/rwdir/r1",
         AT_FDCWD,
-        b"/tmp/ext4_ro/rwdir/r2\0".as_ptr(),
+        c"/tmp/ext4_ro/rwdir/r2",
         RENAME_EXCHANGE,
     );
     check(b"rename_exchange", r == 0, r)?;
-    let n1 = read_all(b"/tmp/ext4_ro/rwdir/r1\0", &mut rbuf);
+    let n1 = read_all(c"/tmp/ext4_ro/rwdir/r1", &mut rbuf);
     check(b"exch_r1", n1 == 3 && &rbuf[..3] == b"two", n1)?;
-    let n2 = read_all(b"/tmp/ext4_ro/rwdir/r2\0", &mut rbuf);
+    let n2 = read_all(c"/tmp/ext4_ro/rwdir/r2", &mut rbuf);
     check(b"exch_r2", n2 == 3 && &rbuf[..3] == b"one", n2)?;
 
     check(
         b"mkdir_d1",
-        sys_mkdir(b"/tmp/ext4_ro/rwdir/d1\0".as_ptr(), 0o755) == 0,
+        sys_mkdir(c"/tmp/ext4_ro/rwdir/d1", 0o755) == 0,
         0,
     )?;
     check(
         b"mkdir_d2",
-        sys_mkdir(b"/tmp/ext4_ro/rwdir/d2\0".as_ptr(), 0o755) == 0,
+        sys_mkdir(c"/tmp/ext4_ro/rwdir/d2", 0o755) == 0,
         0,
     )?;
     check(
         b"rename_cross_dir",
-        sys_rename(
-            b"/tmp/ext4_ro/rwdir/d1\0".as_ptr(),
-            b"/tmp/ext4_ro/rwdir/d2/d1_moved\0".as_ptr(),
-        ) == 0,
+        sys_rename(c"/tmp/ext4_ro/rwdir/d1", c"/tmp/ext4_ro/rwdir/d2/d1_moved") == 0,
         0,
     )?;
     // Verify `..` inside moved dir resolves to `d2` (so `d2/d1_moved/..` == `d2`).
@@ -643,12 +587,12 @@ fn test_rw_dirs() -> R {
     let mut s_dd = Stat::default();
     check(
         b"stat_d2",
-        sys_stat(b"/tmp/ext4_ro/rwdir/d2\0".as_ptr(), &mut s_d2) == 0,
+        sys_stat(c"/tmp/ext4_ro/rwdir/d2", &mut s_d2) == 0,
         0,
     )?;
     check(
         b"stat_dotdot",
-        sys_stat(b"/tmp/ext4_ro/rwdir/d2/d1_moved/..\0".as_ptr(), &mut s_dd) == 0,
+        sys_stat(c"/tmp/ext4_ro/rwdir/d2/d1_moved/..", &mut s_dd) == 0,
         0,
     )?;
     check(
@@ -660,29 +604,26 @@ fn test_rw_dirs() -> R {
     // Mutate HTree directory (`htree/`): add `entry_999` and remove `entry_000`.
     check(
         b"htree_add",
-        write_file(b"/tmp/ext4_ro/htree/entry_999\0", b"v999") == 4,
+        write_file(c"/tmp/ext4_ro/htree/entry_999", b"v999") == 4,
         0,
     )?;
     check(
         b"htree_del",
-        sys_unlink(b"/tmp/ext4_ro/htree/entry_000\0".as_ptr()) == 0,
+        sys_unlink(c"/tmp/ext4_ro/htree/entry_000") == 0,
         0,
     )?;
-    let n = read_all(b"/tmp/ext4_ro/htree/entry_999\0", &mut rbuf);
+    let n = read_all(c"/tmp/ext4_ro/htree/entry_999", &mut rbuf);
     check(b"htree_new_r", n == 4 && &rbuf[..4] == b"v999", n)?;
-    let n = read_all(b"/tmp/ext4_ro/htree/entry_175\0", &mut rbuf);
+    let n = read_all(c"/tmp/ext4_ro/htree/entry_175", &mut rbuf);
     check(b"htree_keep_r", n == 4 && &rbuf[..4] == b"v175", n)?;
-    let r = sys_stat(
-        b"/tmp/ext4_ro/htree/entry_000\0".as_ptr(),
-        &mut Stat::default(),
-    );
+    let r = sys_stat(c"/tmp/ext4_ro/htree/entry_000", &mut Stat::default());
     check(b"htree_del_gone", r == ENOENT, r)?;
     Ok(())
 }
 
 fn test_rw_orphan() -> R {
-    let path = b"/tmp/ext4_ro/orphan_open.bin\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let path = c"/tmp/ext4_ro/orphan_open.bin";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     check(b"open_orphan", fd >= 0, fd)?;
     let data = [0x42u8; 16384];
     let n = sys_pwrite64(fd as i32, data.as_ptr(), data.len() as u64, 0);
@@ -690,14 +631,10 @@ fn test_rw_orphan() -> R {
     check(b"fsync_orphan", sys_fsync(fd as i32) == 0, 0)?;
 
     let mut s_before = LinuxStatFs::default();
-    check(
-        b"sfs_before",
-        sys_statfs(MNT.as_ptr(), &mut s_before) == 0,
-        0,
-    )?;
+    check(b"sfs_before", sys_statfs(MNT, &mut s_before) == 0, 0)?;
 
     // Unlink while open: file stays readable/writable via open fd, not freed yet.
-    check(b"unlink_orphan", sys_unlink(path.as_ptr()) == 0, 0)?;
+    check(b"unlink_orphan", sys_unlink(path) == 0, 0)?;
     let mut rbuf = [0u8; 64];
     let nr = sys_pread64(fd as i32, rbuf.as_mut_ptr(), 64, 8192);
     check(
@@ -709,7 +646,7 @@ fn test_rw_orphan() -> R {
     // Close triggers eviction: orphan removed, 4 blocks + 1 inode freed.
     sys_close(fd as u64);
     let mut s_after = LinuxStatFs::default();
-    check(b"sfs_after", sys_statfs(MNT.as_ptr(), &mut s_after) == 0, 0)?;
+    check(b"sfs_after", sys_statfs(MNT, &mut s_after) == 0, 0)?;
     check(
         b"orphan_ino_freed",
         s_after.f_ffree > s_before.f_ffree,
@@ -724,58 +661,24 @@ fn test_rw_orphan() -> R {
 }
 
 fn test_rw_xattr() -> R {
-    let path = b"/tmp/ext4_ro/rwdir/hlink\0";
+    let path = c"/tmp/ext4_ro/rwdir/hlink";
     // 1. Small ibody xattr + XATTR_CREATE + XATTR_REPLACE
-    let r = sys_setxattr(
-        path.as_ptr(),
-        b"user.small\0".as_ptr(),
-        b"v1".as_ptr(),
-        2,
-        XATTR_CREATE,
-    );
+    let r = sys_setxattr(path, c"user.small", b"v1".as_ptr(), 2, XATTR_CREATE);
     check(b"set_small", r == 0, r)?;
-    let r = sys_setxattr(
-        path.as_ptr(),
-        b"user.small\0".as_ptr(),
-        b"v2".as_ptr(),
-        2,
-        XATTR_CREATE,
-    );
+    let r = sys_setxattr(path, c"user.small", b"v2".as_ptr(), 2, XATTR_CREATE);
     check(b"create_eexist", r == EEXIST, r)?;
-    let r = sys_setxattr(
-        path.as_ptr(),
-        b"user.small\0".as_ptr(),
-        b"v2-rep".as_ptr(),
-        6,
-        XATTR_REPLACE,
-    );
+    let r = sys_setxattr(path, c"user.small", b"v2-rep".as_ptr(), 6, XATTR_REPLACE);
     check(b"replace_ok", r == 0, r)?;
 
     // 2. Large external-block xattr (512 bytes overflows 256B inode ibody -> i_file_acl)
     let big = [b'Z'; 512];
-    let r = sys_setxattr(
-        path.as_ptr(),
-        b"user.big\0".as_ptr(),
-        big.as_ptr(),
-        big.len(),
-        0,
-    );
+    let r = sys_setxattr(path, c"user.big", big.as_ptr(), big.len(), 0);
     check(b"set_big", r == 0, r)?;
 
     let mut out = [0u8; 600];
-    let n = sys_getxattr(
-        path.as_ptr(),
-        b"user.small\0".as_ptr(),
-        out.as_mut_ptr(),
-        out.len(),
-    );
+    let n = sys_getxattr(path, c"user.small", out.as_mut_ptr(), out.len());
     check(b"get_small", n == 6 && &out[..6] == b"v2-rep", n)?;
-    let n = sys_getxattr(
-        path.as_ptr(),
-        b"user.big\0".as_ptr(),
-        out.as_mut_ptr(),
-        out.len(),
-    );
+    let n = sys_getxattr(path, c"user.big", out.as_mut_ptr(), out.len());
     check(
         b"get_big",
         n == 512 && out[..512].iter().all(|&b| b == b'Z'),
@@ -783,7 +686,7 @@ fn test_rw_xattr() -> R {
     )?;
 
     let mut list = [0u8; 128];
-    let n = sys_listxattr(path.as_ptr(), list.as_mut_ptr(), list.len());
+    let n = sys_listxattr(path, list.as_mut_ptr(), list.len());
     check(
         b"list_both",
         n > 0
@@ -793,14 +696,9 @@ fn test_rw_xattr() -> R {
     )?;
 
     // 3. Remove big xattr (frees external block) while keeping user.small for persist test.
-    let r = sys_removexattr(path.as_ptr(), b"user.big\0".as_ptr());
+    let r = sys_removexattr(path, c"user.big");
     check(b"rm_big", r == 0, r)?;
-    let n = sys_getxattr(
-        path.as_ptr(),
-        b"user.big\0".as_ptr(),
-        out.as_mut_ptr(),
-        out.len(),
-    );
+    let n = sys_getxattr(path, c"user.big", out.as_mut_ptr(), out.len());
     check(b"rm_big_gone", n == ENODATA, n)?;
     Ok(())
 }
@@ -811,33 +709,33 @@ fn test_rw_persist() -> R {
     before[..18].copy_from_slice(b"BEFORE-JBD2-REPLAY");
     check(
         b"create_jbd2_tgt",
-        write_file(b"/tmp/ext4_ro/jbd2_tgt.bin\0", &before) == 4096,
+        write_file(c"/tmp/ext4_ro/jbd2_tgt.bin", &before) == 4096,
         0,
     )?;
 
     // Clean unmount + remount RW to prove all data & metadata persisted on disk.
-    let r = sys_umount2(MNT.as_ptr(), 0);
+    let r = sys_umount2(MNT, 0);
     check(b"umount_1", r == 0, r)?;
-    let r = sys_mount(DEV.as_ptr(), MNT.as_ptr(), b"ext4\0".as_ptr(), 0, 0);
+    let r = sys_mount(Some(DEV), MNT, Some(c"ext4"), 0, 0);
     check(b"remount_fresh", r == 0, r)?;
 
     let mut buf = [0u8; 64];
-    let n = read_all(b"/tmp/ext4_ro/remount_ok.txt\0", &mut buf);
+    let n = read_all(c"/tmp/ext4_ro/remount_ok.txt", &mut buf);
     check(
         b"persist_file",
         n == 17 && &buf[..17] == b"rw-remount-works\n",
         n,
     )?;
 
-    let n = read_all(b"/tmp/ext4_ro/rwdir/r1\0", &mut buf);
+    let n = read_all(c"/tmp/ext4_ro/rwdir/r1", &mut buf);
     check(b"persist_rename", n == 3 && &buf[..3] == b"two", n)?;
 
-    let n = read_all(b"/tmp/ext4_ro/htree/entry_999\0", &mut buf);
+    let n = read_all(c"/tmp/ext4_ro/htree/entry_999", &mut buf);
     check(b"persist_htree", n == 4 && &buf[..4] == b"v999", n)?;
 
     let n = sys_getxattr(
-        b"/tmp/ext4_ro/rwdir/hlink\0".as_ptr(),
-        b"user.small\0".as_ptr(),
+        c"/tmp/ext4_ro/rwdir/hlink",
+        c"user.small",
         buf.as_mut_ptr(),
         buf.len(),
     );
@@ -852,15 +750,15 @@ fn test_jbd2_replay() -> R {
     let mut st = Stat::default();
     check(
         b"stat_tgt",
-        sys_stat(b"/tmp/ext4_ro/jbd2_tgt.bin\0".as_ptr(), &mut st) == 0,
+        sys_stat(c"/tmp/ext4_ro/jbd2_tgt.bin", &mut st) == 0,
         0,
     )?;
     let tgt_ino = st.st_ino as u32;
 
     // Unmount so raw block writes don't race a live mount.
-    check(b"umount_pre_jbd2", sys_umount2(MNT.as_ptr(), 0) == 0, 0)?;
+    check(b"umount_pre_jbd2", sys_umount2(MNT, 0) == 0, 0)?;
 
-    let bfd = sys_open(DEV.as_ptr(), O_RDWR, 0);
+    let bfd = sys_open(DEV, O_RDWR, 0);
     check(b"open_raw_vda4", bfd >= 0, bfd)?;
 
     let r = (|| -> R {
@@ -1032,28 +930,28 @@ fn test_jbd2_replay() -> R {
     r?;
 
     // Mount RW: triggers JBD2 journal recovery!
-    let mr = sys_mount(DEV.as_ptr(), MNT.as_ptr(), b"ext4\0".as_ptr(), 0, 0);
+    let mr = sys_mount(Some(DEV), MNT, Some(c"ext4"), 0, 0);
     check(b"mount_replay", mr == 0, mr)?;
 
     let mut verify = [0u8; 32];
-    let n = read_all(b"/tmp/ext4_ro/jbd2_tgt.bin\0", &mut verify);
+    let n = read_all(c"/tmp/ext4_ro/jbd2_tgt.bin", &mut verify);
     check(b"replay_len", n == 32, n)?;
     check(b"replay_data", &verify[..18] == b"AFTER-JBD2-REPLAY!", 0)?;
     Ok(())
 }
 
 fn test_umount() -> R {
-    let r = sys_umount2(MNT.as_ptr(), 0);
+    let r = sys_umount2(MNT, 0);
     check(b"umount", r == 0, r)?;
-    let _ = sys_rmdir(MNT.as_ptr());
+    let _ = sys_rmdir(MNT);
     if !host_mode() {
         // While `ext4.ko` is loaded, `jbd2.ko` must be pinned (`-EAGAIN`).
-        let r = sys_delete_module(b"jbd2\0".as_ptr(), 0);
+        let r = sys_delete_module(c"jbd2", 0);
         check(b"jbd2_pinned", r == EAGAIN, r)?;
         // Unload `ext4.ko` first, then `jbd2.ko` unloads cleanly.
-        let r = sys_delete_module(b"ext4\0".as_ptr(), 0);
+        let r = sys_delete_module(c"ext4", 0);
         check(b"ext4_unload", r == 0, r)?;
-        let r = sys_delete_module(b"jbd2\0".as_ptr(), 0);
+        let r = sys_delete_module(c"jbd2", 0);
         check(b"jbd2_unload", r == 0, r)?;
     }
     Ok(())
@@ -1061,7 +959,7 @@ fn test_umount() -> R {
 
 pub fn run_tests() {
     let mut st = Stat::default();
-    if sys_stat(DEV.as_ptr(), &mut st) != 0 {
+    if sys_stat(DEV, &mut st) != 0 {
         skip(b"EXT4_RO_MOUNT", b"no /dev/vda4");
         return;
     }

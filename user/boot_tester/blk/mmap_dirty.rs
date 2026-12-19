@@ -47,8 +47,7 @@ pub fn run_tests() {
 }
 
 fn open(d: &BlkDev, flags: u32) -> i32 {
-    let mut p = [0u8; 48];
-    sys_open(d.path(&mut p).as_ptr(), flags, 0) as i32
+    sys_open(&d.path(), flags, 0) as i32
 }
 
 /// Pattern byte of vda3 at `off`

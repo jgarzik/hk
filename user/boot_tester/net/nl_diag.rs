@@ -12,6 +12,7 @@
 //! - DIAG_NETLINK: groups and flags, a member without a port id too
 //! - DIAG_MANY: a dump of several parts shows every socket once
 
+use core::ffi::CStr;
 use hk_syscall::{
     AF_UNIX, O_RDONLY, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Stat, sys_bind, sys_close, sys_connect,
     sys_finit_module, sys_fstat, sys_listen, sys_open, sys_setsockopt, sys_socket, sys_stat,
@@ -53,17 +54,17 @@ const BYTECODE: u16 = 1;
 /// Load the handlers the reference kernel has as modules
 fn load_handlers() {
     for m in [
-        b"/lib/modules/inet_diag.ko\0".as_slice(),
-        b"/lib/modules/tcp_diag.ko\0",
-        b"/lib/modules/udp_diag.ko\0",
-        b"/lib/modules/raw_diag.ko\0",
-        b"/lib/modules/unix_diag.ko\0",
-        b"/lib/modules/af_packet_diag.ko\0",
-        b"/lib/modules/netlink_diag.ko\0",
+        c"/lib/modules/inet_diag.ko",
+        c"/lib/modules/tcp_diag.ko",
+        c"/lib/modules/udp_diag.ko",
+        c"/lib/modules/raw_diag.ko",
+        c"/lib/modules/unix_diag.ko",
+        c"/lib/modules/af_packet_diag.ko",
+        c"/lib/modules/netlink_diag.ko",
     ] {
-        let fd = sys_open(m.as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(m, O_RDONLY, 0);
         if fd >= 0 {
-            sys_finit_module(fd as i32, b"\0".as_ptr(), 0);
+            sys_finit_module(fd as i32, c"", 0);
             sys_close(fd as u64);
         }
     }
@@ -380,7 +381,7 @@ fn unix_one(name: &'static [u8]) -> bool {
     const PEER: u16 = 2;
     const ICONS: u16 = 3;
     const RQLEN: u16 = 4;
-    const PATH: &[u8] = b"/tmp/hk-diag-sock\0";
+    const PATH: &CStr = c"/tmp/hk-diag-sock";
     let mut t = T::new(name);
     let Some(mut nl) = setup() else {
         return false;
@@ -411,17 +412,18 @@ fn unix_one(name: &'static [u8]) -> bool {
     let e = one(&mut nl, &mut unix_req(u32::MAX, 0, ANY_COOKIE), &mut |_| {});
     t.eq(b"none", e.into(), ENOENT.into());
 
-    sys_unlink(PATH.as_ptr());
-    let mut sa = [0u8; 2 + PATH.len()];
+    sys_unlink(PATH);
+    const NAME_NUL: &[u8] = PATH.to_bytes_with_nul();
+    let mut sa = [0u8; 2 + NAME_NUL.len()];
     sa[..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
-    sa[2..].copy_from_slice(PATH);
+    sa[2..].copy_from_slice(NAME_NUL);
     let l = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
     let c = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
     t.eq(b"bind", sys_bind(l, sa.as_ptr(), sa.len() as u32), 0);
     sys_listen(l, 5);
     t.eq(b"connect", sys_connect(c, sa.as_ptr(), sa.len() as u32), 0);
     let mut st = Stat::default();
-    sys_stat(PATH.as_ptr(), &mut st);
+    sys_stat(PATH, &mut st);
     let e = one(&mut nl, &mut unix_req(ino(l), show, ANY_COOKIE), &mut |m| {
         t.eq(b"listens", m.body[2].into(), LISTEN.into());
         let vfs = m.attr(HDR, VFS);
@@ -432,12 +434,12 @@ fn unix_one(name: &'static [u8]) -> bool {
         t.ok(
             b"name",
             m.attr(HDR, NAME)
-                .is_some_and(|n| n.starts_with(&PATH[..PATH.len() - 1])),
+                .is_some_and(|n| n.starts_with(PATH.to_bytes())),
             0,
         );
     });
     t.eq(b"listener", e.into(), 0);
-    sys_unlink(PATH.as_ptr());
+    sys_unlink(PATH);
     for fd in [a, b, c, l] {
         sk::close(fd);
     }

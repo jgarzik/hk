@@ -1,47 +1,23 @@
 //! Namespace file (nsfs) tests
 
+use crate::path::Path;
+use core::ffi::CStr;
 pub mod listns;
 pub mod mntns;
 pub mod nsfs;
 
 use hk_syscall::{Stat, sys_exit, sys_fork, sys_wait4};
 
-/// "<pre><pid><post>" NUL-terminated in `b`
-pub fn pid_path<'a>(b: &'a mut [u8; 64], pre: &[u8], pid: i64, post: &[u8]) -> &'a [u8] {
-    let mut n = 0;
-    for &c in pre {
-        b[n] = c;
-        n += 1;
-    }
-    let mut d = [0u8; 20];
-    let mut k = 0;
-    let mut v = pid.unsigned_abs();
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    while k > 0 {
-        k -= 1;
-        b[n] = d[k];
-        n += 1;
-    }
-    for &c in post {
-        b[n] = c;
-        n += 1;
-    }
-    b[n] = 0;
-    &b[..=n]
+/// <pre><pid><post>
+pub fn pid_path(pre: &[u8], pid: i64, post: &[u8]) -> Path {
+    Path::new().add(pre).add(pid).add(post)
 }
 
-/// The number in "<ty>:[<n>]", what readlink of `path` (NUL-terminated)
+/// The number in "<ty>:[<n>]", what readlink of `path`
 /// gives for a namespace link of type `ty`; 0 if it is not that
-pub fn ns_link(path: &[u8], ty: &[u8]) -> u64 {
+pub fn ns_link(path: &CStr, ty: &[u8]) -> u64 {
     let mut b = [0u8; 64];
-    let n = hk_syscall::sys_readlink(path.as_ptr(), b.as_mut_ptr(), b.len() as u64);
+    let n = hk_syscall::sys_readlink(path, b.as_mut_ptr(), b.len() as u64);
     if n <= 0 {
         return 0;
     }
@@ -64,9 +40,9 @@ pub fn ns_link(path: &[u8], ty: &[u8]) -> u64 {
 }
 
 /// stat(2) of `path`, None on error
-pub fn stat(path: &[u8]) -> Option<Stat> {
+pub fn stat(path: &CStr) -> Option<Stat> {
     let mut st = Stat::default();
-    (hk_syscall::sys_stat(path.as_ptr(), &mut st) == 0).then_some(st)
+    (hk_syscall::sys_stat(path, &mut st) == 0).then_some(st)
 }
 
 /// fstat(2) of `fd`, None on error

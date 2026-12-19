@@ -75,7 +75,7 @@ fn scale() -> i64 {
     if sys_setrlimit(RLIMIT_NOFILE, &lim) != 0 {
         return 1;
     }
-    let fd = sys_open(b"/\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/", O_RDONLY, 0);
     if fd < 0 || !fill(fd, LOW) {
         return 2;
     }

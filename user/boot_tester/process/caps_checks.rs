@@ -41,6 +41,8 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
+use crate::path::{Padded, Path};
+use core::ffi::CStr;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, PR_SET_KEEPCAPS, sys_capget,
     sys_capset, sys_exit, sys_fork, sys_getuid, sys_prctl, sys_setgid, sys_setresuid, sys_setreuid,
@@ -177,7 +179,7 @@ fn ns_dropped() -> u64 {
     if hk_syscall::sys_unshare(CLONE_NEWUTS) != EPERM {
         return 4;
     }
-    let fd = hk_syscall::sys_open(b"/proc/self/ns/uts\0".as_ptr(), hk_syscall::O_RDONLY, 0);
+    let fd = hk_syscall::sys_open(c"/proc/self/ns/uts", hk_syscall::O_RDONLY, 0);
     if fd < 0 {
         return 5;
     }
@@ -330,7 +332,7 @@ const GETVAL: i32 = 12;
 const CAP_DAC_OVERRIDE: u32 = 1;
 const CAP_DAC_READ_SEARCH: u32 = 2;
 const CAP_IPC_OWNER: u32 = 15;
-const MQ_NAME: &[u8] = b"caps_checks_q\0";
+const MQ_NAME: &CStr = c"caps_checks_q";
 
 /// uid/gid 1000 in supplementary group 500, keeping capabilities, with
 /// effective set `caps`
@@ -361,16 +363,11 @@ fn ipc_user(own: i32, grp: i32) -> u64 {
         if hk_syscall::sys_semctl(own, 0, IPC_RMID, 0) != EPERM {
             return 4;
         }
-        let q = hk_syscall::sys_mq_open(
-            MQ_NAME.as_ptr(),
-            hk_syscall::O_RDWR as i32,
-            0,
-            core::ptr::null(),
-        );
+        let q = hk_syscall::sys_mq_open(MQ_NAME, hk_syscall::O_RDWR as i32, 0, core::ptr::null());
         if q != EACCES {
             return 5;
         }
-        if hk_syscall::sys_mq_unlink(MQ_NAME.as_ptr()) != EPERM {
+        if hk_syscall::sys_mq_unlink(MQ_NAME) != EPERM {
             return 6;
         }
         0
@@ -388,12 +385,7 @@ fn ipc_user(own: i32, grp: i32) -> u64 {
         if getval(own) != 0 {
             return 12;
         }
-        let q = hk_syscall::sys_mq_open(
-            MQ_NAME.as_ptr(),
-            hk_syscall::O_RDWR as i32,
-            0,
-            core::ptr::null(),
-        );
+        let q = hk_syscall::sys_mq_open(MQ_NAME, hk_syscall::O_RDWR as i32, 0, core::ptr::null());
         if q < 0 {
             return 13;
         }
@@ -434,9 +426,9 @@ fn ipc_caps() -> u64 {
     if hk_syscall::sys_semctl(grp, 0, 1, ds.as_ptr() as u64) != 0 {
         return 91;
     }
-    hk_syscall::sys_mq_unlink(MQ_NAME.as_ptr());
+    hk_syscall::sys_mq_unlink(MQ_NAME);
     let q = hk_syscall::sys_mq_open(
-        MQ_NAME.as_ptr(),
+        MQ_NAME,
         hk_syscall::O_RDWR as i32 | hk_syscall::O_CREAT as i32,
         0o600,
         core::ptr::null(),
@@ -448,7 +440,7 @@ fn ipc_caps() -> u64 {
     let r = ipc_user(own, grp);
     hk_syscall::sys_semctl(own, 0, IPC_RMID, 0);
     hk_syscall::sys_semctl(grp, 0, IPC_RMID, 0);
-    hk_syscall::sys_mq_unlink(MQ_NAME.as_ptr());
+    hk_syscall::sys_mq_unlink(MQ_NAME);
     r
 }
 
@@ -459,11 +451,11 @@ const KEYCTL_READ: i32 = 11;
 const KEY_SPEC_PROCESS_KEYRING: i32 = -2;
 const KEY_USR_ALL: u64 = 0x003f_0000;
 
-fn add_key(desc: &[u8]) -> i64 {
+fn add_key(desc: &CStr) -> i64 {
     let payload = b"secret";
     hk_syscall::sys_add_key(
-        b"user\0".as_ptr(),
-        desc.as_ptr(),
+        c"user",
+        desc,
         payload.as_ptr(),
         payload.len(),
         KEY_SPEC_PROCESS_KEYRING,
@@ -485,7 +477,7 @@ fn key_depth() -> u64 {
     const ELOOP: i64 = -40;
     let mut k = [0i64; 9];
     for (i, r) in k.iter_mut().enumerate() {
-        let desc = [b'd', b'e', b'p', b'0' + i as u8, 0];
+        let desc = Path::<8>::new().add(b"dep").add(i);
         *r = add_keyring(&desc);
         if *r <= 0 {
             return 1;
@@ -515,21 +507,10 @@ fn key_search_nested() -> u64 {
     const EACCES: i64 = -13;
     const ALL: u64 = 0x3f3f_0000;
     const NO_SEARCH: u64 = 0x3737_0000;
-    let outer = add_keyring(b"ns_outer\0");
-    let inner = hk_syscall::sys_add_key(
-        b"keyring\0".as_ptr(),
-        b"ns_inner\0".as_ptr(),
-        core::ptr::null(),
-        0,
-        outer as i32,
-    );
-    let key = hk_syscall::sys_add_key(
-        b"user\0".as_ptr(),
-        b"ns_key\0".as_ptr(),
-        b"x".as_ptr(),
-        1,
-        inner as i32,
-    );
+    let outer = add_keyring(c"ns_outer");
+    let inner =
+        hk_syscall::sys_add_key(c"keyring", c"ns_inner", core::ptr::null(), 0, outer as i32);
+    let key = hk_syscall::sys_add_key(c"user", c"ns_key", b"x".as_ptr(), 1, inner as i32);
     if outer <= 0 || inner <= 0 || key <= 0 {
         return 1;
     }
@@ -591,10 +572,10 @@ fn key_fork_keyrings() -> u64 {
     ((st >> 8) & 0xff) as u64
 }
 
-fn add_keyring(desc: &[u8]) -> i64 {
+fn add_keyring(desc: &CStr) -> i64 {
     hk_syscall::sys_add_key(
-        b"keyring\0".as_ptr(),
-        desc.as_ptr(),
+        c"keyring",
+        desc,
         core::ptr::null(),
         0,
         KEY_SPEC_PROCESS_KEYRING,
@@ -606,6 +587,11 @@ static mut VICTIM_KEY: i64 = 0;
 
 const EDQUOT: i64 = -122;
 
+/// "<pre>NNN0": three decimal digits of `i`, then a '0'
+fn key_desc(pre: &[u8], i: i32) -> Path<8> {
+    Path::new().add(pre).add(Padded(i as u32, 3)).add(b"0")
+}
+
 /// An unprivileged user cannot pin unbounded keys: past the per-user
 /// limit (Linux key_user maxkeys 200), add_key is EDQUOT.
 fn key_quota() -> u64 {
@@ -616,18 +602,10 @@ fn key_quota() -> u64 {
         }
         let mut made = 0i32;
         // Unique descriptions; well past the 200-key cap
-        let mut desc = *b"kq0000\0";
         for i in 0..260i32 {
-            desc[2] = b'0' + (i / 100 % 10) as u8;
-            desc[3] = b'0' + (i / 10 % 10) as u8;
-            desc[4] = b'0' + (i % 10) as u8;
-            let r = hk_syscall::sys_add_key(
-                b"user\0".as_ptr(),
-                desc.as_ptr(),
-                b"x".as_ptr(),
-                1,
-                KEY_SPEC_PROCESS_KEYRING,
-            );
+            let desc = key_desc(b"kq", i);
+            let r =
+                hk_syscall::sys_add_key(c"user", &desc, b"x".as_ptr(), 1, KEY_SPEC_PROCESS_KEYRING);
             if r == EDQUOT {
                 // The cap is 200/user; keyrings this uid owns count too
                 // on Linux, so allow some slack
@@ -668,11 +646,11 @@ fn key_update_quota() -> u64 {
             tv_nsec: 10_000_000,
         };
         for (i, k) in keys.iter_mut().enumerate() {
-            let desc = [b'k', b'u', b'q', b'0' + i as u8, 0];
+            let desc = Path::<8>::new().add(b"kuq").add(i);
             for _ in 0..200 {
                 *k = hk_syscall::sys_add_key(
-                    b"user\0".as_ptr(),
-                    desc.as_ptr(),
+                    c"user",
+                    &desc,
                     b"x".as_ptr(),
                     1,
                     KEY_SPEC_PROCESS_KEYRING,
@@ -719,18 +697,9 @@ fn key_gc() -> u64 {
         if sys_setresuid(1000, 1000, 1000) != 0 {
             sys_exit(2);
         }
-        let mut desc = *b"kg0000\0";
-        let mut add = |i: i32| {
-            desc[2] = b'0' + (i / 100 % 10) as u8;
-            desc[3] = b'0' + (i / 10 % 10) as u8;
-            desc[4] = b'0' + (i % 10) as u8;
-            hk_syscall::sys_add_key(
-                b"user\0".as_ptr(),
-                desc.as_ptr(),
-                b"x".as_ptr(),
-                1,
-                KEY_SPEC_PROCESS_KEYRING,
-            )
+        let add = |i: i32| {
+            let desc = key_desc(b"kg", i);
+            hk_syscall::sys_add_key(c"user", &desc, b"x".as_ptr(), 1, KEY_SPEC_PROCESS_KEYRING)
         };
         // The add that fails must fail for quota. Its error is the one
         // checked: keys of an earlier test of this uid may still be
@@ -779,8 +748,8 @@ fn key_gc() -> u64 {
 /// EDEADLK (Linux keyring_detect_cycle), so a search cannot recurse
 /// forever
 fn key_cycle() -> u64 {
-    let a = add_keyring(b"cyc_a\0");
-    let b = add_keyring(b"cyc_b\0");
+    let a = add_keyring(c"cyc_a");
+    let b = add_keyring(c"cyc_b");
     if a <= 0 || b <= 0 {
         return 1;
     }
@@ -800,7 +769,7 @@ fn key_cycle() -> u64 {
 /// LINK permission is checked (Linux lookup_user_key KEY_NEED_LINK)
 fn key_link_perm() -> u64 {
     // Parent (root) makes a key with default (owner-only) permissions
-    let victim = add_key(b"linkperm\0");
+    let victim = add_key(c"linkperm");
     if victim <= 0 {
         return 1;
     }
@@ -813,7 +782,7 @@ fn key_link_perm() -> u64 {
         if !set_effective(1 << CAP_SETUID) || sys_setresuid(1000, 1000, 1000) != 0 {
             sys_exit(2);
         }
-        let ring = add_keyring(b"lp_ring\0");
+        let ring = add_keyring(c"lp_ring");
         if ring <= 0 {
             sys_exit(3);
         }
@@ -832,7 +801,7 @@ fn key_link_perm() -> u64 {
 
 /// In a child (its own process keyring)
 fn keys_no_root_bypass() -> u64 {
-    let k = add_key(b"nobypass\0");
+    let k = add_key(c"nobypass");
     if k <= 0 {
         return 1;
     }
@@ -855,7 +824,7 @@ fn keys_no_root_bypass() -> u64 {
         return 4;
     }
     // A key the user may set attributes on, given to uid 1000
-    let k2 = add_key(b"chown\0");
+    let k2 = add_key(c"chown");
     if keyctl(KEYCTL_SETPERM, k2 as u64, KEY_USR_ALL | 0x3f, 0) != 0 {
         return 5;
     }
@@ -888,7 +857,7 @@ fn clone3_error_no_leak() -> u64 {
     const CLONE_NEWUSER: u64 = 0x1000_0000;
     const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
     const SIGCHLD: u64 = 17;
-    let fd = hk_syscall::sys_open(b"/proc/self/status\0".as_ptr(), hk_syscall::O_RDONLY, 0);
+    let fd = hk_syscall::sys_open(c"/proc/self/status", hk_syscall::O_RDONLY, 0);
     if fd < 0 {
         return 1;
     }
@@ -1030,7 +999,7 @@ extern "C" fn updater(_: u64) -> ! {
 
 /// In a child (its own process keyring)
 fn key_revoke_update() -> u64 {
-    let k = add_key(b"revoke1\0");
+    let k = add_key(c"revoke1");
     if k <= 0 {
         return 1;
     }
@@ -1044,7 +1013,7 @@ fn key_revoke_update() -> u64 {
         return 3;
     }
     // A revoke racing a stream of updates
-    let k2 = add_key(b"revoke2\0");
+    let k2 = add_key(c"revoke2");
     if k2 <= 0 {
         return 4;
     }
@@ -1072,7 +1041,7 @@ fn key_revoke_update() -> u64 {
 
 const BPF_MAP_CREATE: i32 = 0;
 const BPF_PROG_LOAD: i32 = 5;
-const UNPRIV_BPF: &[u8] = b"/proc/sys/kernel/unprivileged_bpf_disabled\0";
+const UNPRIV_BPF: &CStr = c"/proc/sys/kernel/unprivileged_bpf_disabled";
 
 /// An array map of one 4-byte value
 fn bpf_map() -> i64 {
@@ -1129,7 +1098,7 @@ fn bpf_unpriv() -> u64 {
 /// kernel.unprivileged_bpf_disabled takes 0..2 (EINVAL past it)
 fn bpf_sysctl() -> u64 {
     let write = |v: &[u8]| {
-        let fd = hk_syscall::sys_open(UNPRIV_BPF.as_ptr(), 1, 0);
+        let fd = hk_syscall::sys_open(UNPRIV_BPF, 1, 0);
         if fd < 0 {
             return fd;
         }

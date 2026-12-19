@@ -8,6 +8,7 @@
 
 use crate::harness::{R, check, fail_num, pass, report_r};
 use crate::helpers::{print, print_num, println};
+use crate::path::Path;
 use hk_syscall::Zeroable;
 #[cfg(target_arch = "x86_64")]
 use hk_syscall::sys_time;
@@ -599,12 +600,11 @@ fn test_execve() {
         // Child process - exec boot_tester2
         println(b"EXECVE_CHILD: About to exec /bin/boot_tester2");
 
-        let pathname = b"/bin/boot_tester2\0";
-        let arg0 = b"boot_tester2\0";
-        let argv: [*const u8; 2] = [arg0.as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
+        let pathname = c"/bin/boot_tester2";
+        let arg0 = c"boot_tester2";
+        let argv = [arg0];
 
-        let exec_ret = sys_execve(pathname.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let exec_ret = sys_execve(pathname, &argv, &[]);
 
         // If we get here, execve failed
         print(b"EXECVE_CHILD: execve failed with ");
@@ -763,27 +763,12 @@ fn test_getcpu() {
 
 /// `cpu` is in /sys/devices/system/node/node<node>/cpulist ("0-1,4")
 fn cpu_in_node(cpu: u32, node: u32) -> bool {
-    let mut path = *b"/sys/devices/system/node/node\0\0\0\0";
-    let base = 29;
-    let mut digits = [0u8; 3];
-    let mut n = node;
-    let mut len = 0;
-    loop {
-        digits[len] = b'0' + (n % 10) as u8;
-        len += 1;
-        n /= 10;
-        if n == 0 || len == 3 {
-            break;
-        }
-    }
-    for i in 0..len {
-        path[base + i] = digits[len - 1 - i];
-    }
-    let mut p = [0u8; 48];
-    p[..base + len].copy_from_slice(&path[..base + len]);
-    p[base + len..base + len + 9].copy_from_slice(b"/cpulist\0");
+    let path: Path = Path::new()
+        .add(b"/sys/devices/system/node/node")
+        .add(node)
+        .add(b"/cpulist");
     let mut buf = [0u8; 256];
-    let r = crate::helpers::read_file(&p, &mut buf);
+    let r = crate::helpers::read_file(&path, &mut buf);
     if r <= 0 {
         return false;
     }

@@ -262,7 +262,7 @@ fn test_fair_share(name: &'static [u8], a: (i32, i32), b: (i32, i32), range: (u6
 fn stat_sched() -> [i64; 4] {
     use hk_syscall::{O_RDONLY, sys_close, sys_open, sys_read};
     let mut b = [0u8; 1024];
-    let fd = sys_open(b"/proc/self/stat\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/stat", O_RDONLY, 0);
     if fd < 0 {
         return [i64::MIN; 4];
     }

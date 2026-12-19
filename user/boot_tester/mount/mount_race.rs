@@ -10,6 +10,7 @@
 //!   remount fail, a process opening files for writing never sees EROFS
 //!   (no window where the file system looks read-only).
 
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::harness::{fail_num, report_step};
@@ -25,54 +26,48 @@ const MS_BIND: u64 = 4096;
 const ST_RDONLY: i64 = 1;
 const EBUSY: i64 = -16;
 const EROFS: i64 = -30;
-const A: &[u8] = b"/tmp/rmro\0";
-const B: &[u8] = b"/tmp/rmro_b\0";
+const A: &CStr = c"/tmp/rmro";
+const B: &CStr = c"/tmp/rmro_b";
 
 pub fn run_tests() {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(A.as_ptr(), 0o755);
-    sys_mkdir(B.as_ptr(), 0o755);
-    let m = sys_mount(b"none\0".as_ptr(), A.as_ptr(), b"tmpfs\0".as_ptr(), 0, 0);
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(A, 0o755);
+    sys_mkdir(B, 0o755);
+    let m = sys_mount(Some(c"none"), A, Some(c"tmpfs"), 0, 0);
     let m = if m == 0 {
         m
     } else {
-        sys_mount(b"none\0".as_ptr(), A.as_ptr(), b"ramfs\0".as_ptr(), 0, 0)
+        sys_mount(Some(c"none"), A, Some(c"ramfs"), 0, 0)
     };
-    let b = sys_mount(A.as_ptr(), B.as_ptr(), core::ptr::null(), MS_BIND, 0);
+    let b = sys_mount(Some(A), B, None, MS_BIND, 0);
     if m == 0 && b == 0 {
         report_step(b"REMOUNT_RO_BUSY", remount_ro_busy());
         report_step(b"REMOUNT_RO_RACE", remount_ro_race());
     } else {
         fail_num(b"REMOUNT_RO_BUSY:FAIL mount got ", m.min(b));
     }
-    sys_umount2(B.as_ptr(), 0);
-    sys_umount2(A.as_ptr(), 0);
-    sys_rmdir(B.as_ptr());
-    sys_rmdir(A.as_ptr());
+    sys_umount2(B, 0);
+    sys_umount2(A, 0);
+    sys_rmdir(B);
+    sys_rmdir(A);
 }
 
-fn remount(target: &[u8], flags: u64) -> i64 {
-    sys_mount(
-        core::ptr::null(),
-        target.as_ptr(),
-        core::ptr::null(),
-        MS_REMOUNT | flags,
-        0,
-    )
+fn remount(target: &CStr, flags: u64) -> i64 {
+    sys_mount(None, target, None, MS_REMOUNT | flags, 0)
 }
 
-fn rdonly(target: &[u8]) -> bool {
+fn rdonly(target: &CStr) -> bool {
     let mut st = LinuxStatFs::default();
-    sys_statfs(target.as_ptr(), &mut st) == 0 && st.f_flags & ST_RDONLY != 0
+    sys_statfs(target, &mut st) == 0 && st.f_flags & ST_RDONLY != 0
 }
 
-fn open_w(path: &[u8]) -> i64 {
-    sys_open(path.as_ptr(), O_CREAT | O_WRONLY, 0o644)
+fn open_w(path: &CStr) -> i64 {
+    sys_open(path, O_CREAT | O_WRONLY, 0o644)
 }
 
 fn remount_ro_busy() -> i64 {
-    let fa = b"/tmp/rmro/f\0";
-    let fb = b"/tmp/rmro_b/f\0";
+    let fa = c"/tmp/rmro/f";
+    let fb = c"/tmp/rmro_b/f";
     // A writer through the bind mount
     let w = open_w(fb);
     if w < 0 {
@@ -102,14 +97,14 @@ fn remount_ro_busy() -> i64 {
     if remount(A, 0) != 0 {
         return 8;
     }
-    sys_unlink(fa.as_ptr());
+    sys_unlink(fa);
     0
 }
 
 const RACE_OPENS: i32 = 2000;
 
 fn remount_ro_race() -> i64 {
-    let keep = open_w(b"/tmp/rmro/keep\0");
+    let keep = open_w(c"/tmp/rmro/keep");
     let p = sys_mmap(
         0,
         4096,
@@ -127,7 +122,7 @@ fn remount_ro_race() -> i64 {
     let pid = sys_fork();
     if pid == 0 {
         for _ in 0..RACE_OPENS {
-            let fd = open_w(b"/tmp/rmro_b/race\0");
+            let fd = open_w(c"/tmp/rmro_b/race");
             if fd < 0 {
                 sh[1].store(fd as i32, Ordering::Relaxed);
                 break;
@@ -150,8 +145,8 @@ fn remount_ro_race() -> i64 {
     let bad = sh[1].load(Ordering::Relaxed) as i64;
     sys_munmap(p as u64, 4096);
     sys_close(keep as u64);
-    sys_unlink(b"/tmp/rmro/keep\0".as_ptr());
-    sys_unlink(b"/tmp/rmro/race\0".as_ptr());
+    sys_unlink(c"/tmp/rmro/keep");
+    sys_unlink(c"/tmp/rmro/race");
     if remount_ok != 0 {
         return 1;
     }

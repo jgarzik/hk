@@ -9,6 +9,7 @@
 use crate::blk::dsync::{p3_start, pat};
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, msleep, read_file};
+use core::ffi::CStr;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, O_RDWR, O_WRONLY, PROT_READ, PROT_WRITE, Timespec,
     sys_clock_gettime, sys_close, sys_mmap, sys_munmap, sys_open, sys_pread64, sys_pwrite64,
@@ -20,8 +21,8 @@ const O_DSYNC: u32 = 0o10000;
 /// A page of vda3 (16 MiB) no other test touches
 const OFF: i64 = (12 << 20) + 458752;
 const MSG: &[u8; 8] = b"FLUSHER!";
-const WB: &[u8] = b"/proc/sys/vm/dirty_writeback_centisecs\0";
-const EXP: &[u8] = b"/proc/sys/vm/dirty_expire_centisecs\0";
+const WB: &CStr = c"/proc/sys/vm/dirty_writeback_centisecs";
+const EXP: &CStr = c"/proc/sys/vm/dirty_expire_centisecs";
 /// How long the write may take to land (the interval is 0.5 s)
 const WAIT_MS: u64 = 15000;
 
@@ -116,13 +117,12 @@ fn now_ms() -> u64 {
     (t.tv_sec * 1000 + t.tv_nsec / 1_000_000) as u64
 }
 
-fn set(path: &[u8], v: &[u8]) {
-    let fd = sys_open(path.as_ptr(), O_WRONLY, 0);
+fn set(path: &CStr, v: &[u8]) {
+    let fd = sys_open(path, O_WRONLY, 0);
     sys_write(fd as u64, v.as_ptr(), v.len() as u64);
     sys_close(fd as u64);
 }
 
 fn open_dev(d: &BlkDev, flags: u32) -> i64 {
-    let mut p = [0u8; 48];
-    sys_open(d.path(&mut p).as_ptr(), flags, 0)
+    sys_open(&d.path(), flags, 0)
 }

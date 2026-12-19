@@ -15,6 +15,7 @@
 //!   SIGWINCH, slave close drain -> EIO + POLLHUP on master, and master
 //!   close hangup -> EOF + POLLHUP on slave.
 
+use crate::path::Path;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::harness::{R, check, report_r};
@@ -75,29 +76,9 @@ fn set_u32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
 }
 
-/// Format `<prefix><n>\0` into `buf` and return the slice including NUL.
-fn fmt_pts_path<'a>(buf: &'a mut [u8; 64], prefix: &[u8], n: u32) -> &'a [u8] {
-    let mut len = prefix.len();
-    buf[..len].copy_from_slice(prefix);
-    let mut digits = [0u8; 16];
-    let mut dlen = 0;
-    let mut v = n;
-    if v == 0 {
-        digits[0] = b'0';
-        dlen = 1;
-    } else {
-        while v > 0 {
-            digits[dlen] = b'0' + (v % 10) as u8;
-            v /= 10;
-            dlen += 1;
-        }
-    }
-    for i in (0..dlen).rev() {
-        buf[len] = digits[i];
-        len += 1;
-    }
-    buf[len] = 0;
-    &buf[..len + 1]
+/// `<prefix><n>`
+fn fmt_pts_path(prefix: &[u8], n: u32) -> Path {
+    Path::new().add(prefix).add(n)
 }
 
 /// Read up to `buf.len()` bytes with a poll timeout per read (ms).
@@ -130,14 +111,14 @@ fn read_exact_timed(fd: u64, buf: &mut [u8], timeout_ms: i32) -> i64 {
 
 /// Ensure `/dev/pts` is mounted with `devpts` so `/dev/ptmx` works.
 pub(super) fn ensure_devpts() -> Result<(), i64> {
-    let r = sys_mkdir(b"/dev/pts\0".as_ptr(), 0o755);
+    let r = sys_mkdir(c"/dev/pts", 0o755);
     if r < 0 && r != EEXIST {
         return Err(r);
     }
     let m = sys_mount(
-        b"devpts\0".as_ptr(),
-        b"/dev/pts\0".as_ptr(),
-        b"devpts\0".as_ptr(),
+        Some(c"devpts"),
+        c"/dev/pts",
+        Some(c"devpts"),
         0,
         b"mode=0620,ptmxmode=0666\0".as_ptr() as u64,
     );
@@ -149,7 +130,7 @@ pub(super) fn ensure_devpts() -> Result<(), i64> {
 
 /// Allocate an unlocked `(master_fd, slave_fd, pty_num)` pair via `/dev/ptmx`.
 pub(super) fn open_pty_pair() -> Result<(u64, u64, u32), i64> {
-    let m = sys_open(b"/dev/ptmx\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let m = sys_open(c"/dev/ptmx", O_RDWR | O_NOCTTY, 0);
     if m < 0 {
         return Err(m);
     }
@@ -165,9 +146,8 @@ pub(super) fn open_pty_pair() -> Result<(u64, u64, u32), i64> {
         sys_close(m as u64);
         return Err(r);
     }
-    let mut pbuf = [0u8; 64];
-    let path = fmt_pts_path(&mut pbuf, b"/dev/pts/", idx);
-    let s = sys_open(path.as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let path = fmt_pts_path(b"/dev/pts/", idx);
+    let s = sys_open(&path, O_RDWR | O_NOCTTY, 0);
     if s < 0 {
         sys_close(m as u64);
         return Err(s);
@@ -219,14 +199,14 @@ pub fn run_tests() {
 }
 
 fn test_devpts() -> R {
-    let mp = b"/tmp/ptytest\0";
-    let r = sys_mkdir(mp.as_ptr(), 0o755);
+    let mp = c"/tmp/ptytest";
+    let r = sys_mkdir(mp, 0o755);
     check(b"mkdir", r == 0 || r == EEXIST, r)?;
 
     let m = sys_mount(
-        b"devpts\0".as_ptr(),
-        mp.as_ptr(),
-        b"devpts\0".as_ptr(),
+        Some(c"devpts"),
+        mp,
+        Some(c"devpts"),
         0,
         b"newinstance,mode=0620,ptmxmode=0666\0".as_ptr() as u64,
     );
@@ -234,11 +214,11 @@ fn test_devpts() -> R {
 
     let res = (|| -> R {
         let mut st = LinuxStatFs::default();
-        let sr = sys_statfs(mp.as_ptr(), &mut st);
+        let sr = sys_statfs(mp, &mut st);
         check(b"statfs", sr == 0, sr)?;
         check(b"statfs magic", st.f_type == DEVPTS_SUPER_MAGIC, st.f_type)?;
 
-        let master = sys_open(b"/tmp/ptytest/ptmx\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        let master = sys_open(c"/tmp/ptytest/ptmx", O_RDWR | O_NOCTTY, 0);
         check(b"open ptmx", master >= 0, master)?;
 
         let mut idx: u32 = 99;
@@ -250,7 +230,7 @@ fn test_devpts() -> R {
         check(b"TIOCGPTLCK initial", r == 0 && locked == 1, locked as i64)?;
 
         // Slave open and TIOCGPTPEER must fail with EIO while locked
-        let bad = sys_open(b"/tmp/ptytest/0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        let bad = sys_open(c"/tmp/ptytest/0", O_RDWR | O_NOCTTY, 0);
         check(b"locked slave open EIO", bad == EIO, bad)?;
         let bad_peer = sys_ioctl(master as i32, TIOCGPTPEER, u64::from(O_RDWR | O_NOCTTY));
         check(b"locked TIOCGPTPEER EIO", bad_peer == EIO, bad_peer)?;
@@ -263,7 +243,7 @@ fn test_devpts() -> R {
         check(b"TIOCGPTLCK unlocked", r == 0 && locked == 0, locked as i64)?;
 
         // Directory listing contains "ptmx" and "0"
-        let dfd = sys_open(mp.as_ptr(), O_RDONLY, 0);
+        let dfd = sys_open(mp, O_RDONLY, 0);
         check(b"open devpts dir", dfd >= 0, dfd)?;
         let listed = dir_has_names(dfd as u64, b"ptmx", b"0");
         sys_close(dfd as u64);
@@ -275,7 +255,7 @@ fn test_devpts() -> R {
         sys_close(peer as u64);
 
         // Open slave by path and test slave -> master OPOST/ONLCR write
-        let slave = sys_open(b"/tmp/ptytest/0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        let slave = sys_open(c"/tmp/ptytest/0", O_RDWR | O_NOCTTY, 0);
         check(b"open slave 0", slave >= 0, slave)?;
         let w = sys_write(slave as u64, b"ok\n".as_ptr(), 3);
         check(b"slave write", w == 3, w)?;
@@ -287,13 +267,13 @@ fn test_devpts() -> R {
         sys_close(master as u64);
 
         // Node /tmp/ptytest/0 must disappear after last master close
-        let gone = sys_open(b"/tmp/ptytest/0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        let gone = sys_open(c"/tmp/ptytest/0", O_RDWR | O_NOCTTY, 0);
         check(b"slave node removed", gone == ENOENT, gone)?;
         Ok(())
     })();
 
-    let u = sys_umount2(mp.as_ptr(), 0);
-    let _ = sys_rmdir(mp.as_ptr());
+    let u = sys_umount2(mp, 0);
+    let _ = sys_rmdir(mp);
     res?;
     check(b"umount devpts", u == 0, u)?;
 
@@ -438,7 +418,7 @@ fn test_ntty_raw() -> R {
 
 fn test_ntty_isig() -> R {
     ensure_devpts().map_err(|e| (b"mount /dev/pts" as &[u8], e))?;
-    let m = sys_open(b"/dev/ptmx\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let m = sys_open(c"/dev/ptmx", O_RDWR | O_NOCTTY, 0);
     check(b"open ptmx", m >= 0, m)?;
     let mut idx: u32 = 0;
     let r = sys_ioctl(m as i32, TIOCGPTN, (&raw mut idx) as u64);
@@ -459,10 +439,9 @@ fn test_ntty_isig() -> R {
         if sys_setsid() < 0 {
             sys_exit(10);
         }
-        let mut pathbuf = [0u8; 64];
-        let spath = fmt_pts_path(&mut pathbuf, b"/dev/pts/", idx);
+        let spath = fmt_pts_path(b"/dev/pts/", idx);
         // Open WITHOUT O_NOCTTY so this slave becomes the session's controlling tty
-        let s = sys_open(spath.as_ptr(), O_RDWR, 0);
+        let s = sys_open(&spath, O_RDWR, 0);
         if s < 0 {
             sys_exit(11);
         }
@@ -513,7 +492,7 @@ fn test_winsz_close() -> R {
 
     // 1. TIOCSWINSZ on master propagates to slave and sends SIGWINCH
     {
-        let m = sys_open(b"/dev/ptmx\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        let m = sys_open(c"/dev/ptmx", O_RDWR | O_NOCTTY, 0);
         check(b"open ptmx winsz", m >= 0, m)?;
         let mut idx: u32 = 0;
         let r = sys_ioctl(m as i32, TIOCGPTN, (&raw mut idx) as u64);
@@ -534,9 +513,8 @@ fn test_winsz_close() -> R {
             if sys_setsid() < 0 {
                 sys_exit(20);
             }
-            let mut pathbuf = [0u8; 64];
-            let spath = fmt_pts_path(&mut pathbuf, b"/dev/pts/", idx);
-            let s = sys_open(spath.as_ptr(), O_RDWR, 0);
+            let spath = fmt_pts_path(b"/dev/pts/", idx);
+            let s = sys_open(&spath, O_RDWR, 0);
             if s < 0 {
                 sys_exit(21);
             }
@@ -633,7 +611,7 @@ fn test_winsz_close() -> R {
         let r = sys_read(s, b.as_mut_ptr(), b.len() as u64);
 
         // Allocate another pty while hung-up slave `s` is still open: must not reuse `idx1`
-        let m2 = sys_open(b"/dev/ptmx\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        let m2 = sys_open(c"/dev/ptmx", O_RDWR | O_NOCTTY, 0);
         let mut idx2: u32 = u32::MAX;
         if m2 >= 0 {
             let _ = sys_ioctl(m2 as i32, TIOCGPTN, (&raw mut idx2) as u64);
@@ -656,7 +634,7 @@ fn test_winsz_close() -> R {
 
     // 4. Hung-up pty slave (session-leader exit) still notifies master with EIO + POLLHUP
     {
-        let m = sys_open(b"/dev/ptmx\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+        let m = sys_open(c"/dev/ptmx", O_RDWR | O_NOCTTY, 0);
         check(b"open ptmx leader-exit", m >= 0, m)?;
         let mut idx: u32 = 0;
         let r = sys_ioctl(m as i32, TIOCGPTN, (&raw mut idx) as u64);
@@ -672,9 +650,8 @@ fn test_winsz_close() -> R {
             if sys_setsid() < 0 {
                 sys_exit(30);
             }
-            let mut pathbuf = [0u8; 64];
-            let spath = fmt_pts_path(&mut pathbuf, b"/dev/pts/", idx);
-            let s = sys_open(spath.as_ptr(), O_RDWR, 0);
+            let spath = fmt_pts_path(b"/dev/pts/", idx);
+            let s = sys_open(&spath, O_RDWR, 0);
             if s < 0 {
                 sys_exit(31);
             }

@@ -46,6 +46,7 @@
 //!   DEFER_CONNECT in tcp_rcv_state_process; CVE-2026-143199: 6.8 takes
 //!   the SYN, so it may)
 
+use core::ffi::CStr;
 use hk_syscall::{
     AF_INET, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, sys_accept, sys_getsockopt, sys_listen,
     sys_setsockopt, sys_socket,
@@ -58,7 +59,7 @@ use crate::net::snmp::Mib;
 use crate::net::tcp_synrecv::{ACK, FIN, PEER_PORT, Peer, RST, SYN, VOID, got};
 use crate::proc::sysctl::{read_file, reads, write_file};
 
-const NETSTAT: &[u8] = b"/proc/net/netstat\0";
+const NETSTAT: &CStr = c"/proc/net/netstat";
 const TCP_MAXSEG: i32 = 2;
 const TCP_DEFER_ACCEPT: i32 = 9;
 const TCP_FASTOPEN: i32 = 23;
@@ -212,14 +213,14 @@ fn test_syncookie() {
     const P2: u16 = 7792;
     const P3: u16 = 7793;
     const P4: u16 = 7794;
-    const SACK: &[u8] = b"/proc/sys/net/ipv4/tcp_sack\0";
+    const SACK: &CStr = c"/proc/sys/net/ipv4/tcp_sack";
     if host_mode() {
         // Ubuntu's 6.8: a stale per-CPU tcp_tw_isn makes a SYN look
         // like a TIME_WAIT takeover, never a cookie (BUGS.md)
         return skip(b"TCP_SYNCOOKIE", b"reference tcp_tw_isn leak");
     }
     let mut t = T::new(b"TCP_SYNCOOKIE");
-    let on = reads(b"/proc/sys/net/ipv4/tcp_syncookies\0", b"1\n");
+    let on = reads(c"/proc/sys/net/ipv4/tcp_syncookies", b"1\n");
     if !t.ok(b"tcp_syncookies 1", on, 0) {
         return t.done();
     }
@@ -304,8 +305,8 @@ fn test_syncookie() {
 
 fn test_max_syn_backlog() {
     const Y: u32 = 0x7000_0000;
-    const MAXSYN: &[u8] = b"/proc/sys/net/ipv4/tcp_max_syn_backlog\0";
-    const COOKIES: &[u8] = b"/proc/sys/net/ipv4/tcp_syncookies\0";
+    const MAXSYN: &CStr = c"/proc/sys/net/ipv4/tcp_max_syn_backlog";
+    const COOKIES: &CStr = c"/proc/sys/net/ipv4/tcp_syncookies";
     let mut t = T::new(b"TCP_MAX_SYN_BACKLOG");
     // A peer address no earlier test used (no tcp_metrics: unproven)
     let Some(peer) = Peer::at(&mut t, [192, 0, 2, 79]) else {
@@ -399,7 +400,7 @@ fn test_fastopen_server() {
     const P1: u16 = 7821;
     const P2: u16 = 7822;
     const P3: u16 = 7823;
-    const TFO: &[u8] = b"/proc/sys/net/ipv4/tcp_fastopen\0";
+    const TFO: &CStr = c"/proc/sys/net/ipv4/tcp_fastopen";
     let mut t = T::new(b"TCP_FASTOPEN_SERVER");
     let Some(peer) = Peer::new(&mut t) else {
         return t.done();
@@ -494,7 +495,7 @@ fn test_fastopen_server() {
 }
 
 fn test_fastopen_keys() {
-    const KEY: &[u8] = b"/proc/sys/net/ipv4/tcp_fastopen_key\0";
+    const KEY: &CStr = c"/proc/sys/net/ipv4/tcp_fastopen_key";
     const TCP_FASTOPEN_KEY: i32 = 33;
     let mut t = T::new(b"TCP_FASTOPEN_KEYS");
     let s = tcp();
@@ -535,14 +536,14 @@ fn test_fastopen_keys() {
 }
 
 fn test_fastopen_client() {
-    const TFO: &[u8] = b"/proc/sys/net/ipv4/tcp_fastopen\0";
+    const TFO: &CStr = c"/proc/sys/net/ipv4/tcp_fastopen";
     const MSG_FASTOPEN: i32 = 0x2000_0000;
     const TCP_FASTOPEN_CONNECT: i32 = 30;
     let mut t = T::new(b"TCP_FASTOPEN_CLIENT");
     t.ok(
         b"blackhole default",
         reads(
-            b"/proc/sys/net/ipv4/tcp_fastopen_blackhole_timeout_sec\0",
+            c"/proc/sys/net/ipv4/tcp_fastopen_blackhole_timeout_sec",
             b"0\n",
         ),
         0,
@@ -638,7 +639,7 @@ fn answers(r: i32, port: u16) -> i64 {
 }
 
 fn test_fastopen_deferred() {
-    const TFO: &[u8] = b"/proc/sys/net/ipv4/tcp_fastopen\0";
+    const TFO: &CStr = c"/proc/sys/net/ipv4/tcp_fastopen";
     const TCP_FASTOPEN_CONNECT: i32 = 30;
     const TCP_INFO: i32 = 11;
     const SYN_SENT: i64 = 2;
