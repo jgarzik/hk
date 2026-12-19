@@ -1290,6 +1290,16 @@ Tag = roadmap phase (doc/ROADMAP.md).
     mostly system time. To tell: print the raw tick counts, or spin in
     a fresh child.
 
+16. **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
+    seen once, on the reference Linux 6.8 under TCG, with other VMs on
+    the host): `apt-get update` in `tools/debian-guest-test.sh` failed
+    with "Could not resolve '10.0.2.100'", the proxy's literal address,
+    seconds after dhclient had bound 10.0.2.15. No name is looked up for
+    a literal, so neither DNS nor the mirror is to blame; one guess is
+    getaddrinfo's AI_ADDRCONFIG check finding no IPv4 address. Cause
+    unknown. The test prints the addresses, the routes and getent's
+    answer to the serial log when it happens.
+
 ## Namespace file gaps
 
 **Location**: `fs/pseudo/nsfs.rs`, `ns/setns.rs`
