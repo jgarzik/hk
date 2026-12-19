@@ -111,7 +111,7 @@ unsafe impl Pod for SgIoHdr {}
 unsafe impl Pod for SgScsiId {}
 
 #[cfg(not(test))]
-pub(crate) fn scsi_ioctl(sdev: &crate::runtime::ScsiDevice, cmd: u32, arg: u64) -> ModResult<i64> {
+pub(crate) fn scsi_ioctl(sdev: &crate::device::ScsiDevice, cmd: u32, arg: u64) -> ModResult<i64> {
     match cmd {
         ioc::SG_IO => do_sg_io(sdev, arg),
         ioc::SG_GET_VERSION_NUM => ioctl_read(arg, || Ok(SG_VERSION_NUM)),
@@ -126,7 +126,7 @@ pub(crate) fn scsi_ioctl(sdev: &crate::runtime::ScsiDevice, cmd: u32, arg: u64) 
 }
 
 #[cfg(not(test))]
-fn fill_scsi_id(sdev: &crate::runtime::ScsiDevice) -> SgScsiId {
+fn fill_scsi_id(sdev: &crate::device::ScsiDevice) -> SgScsiId {
     SgScsiId {
         host_no: sdev.host_no() as i32,
         channel: sdev.channel as i32,
@@ -140,7 +140,7 @@ fn fill_scsi_id(sdev: &crate::runtime::ScsiDevice) -> SgScsiId {
 }
 
 #[cfg(not(test))]
-fn do_sg_io(sdev: &crate::runtime::ScsiDevice, arg: u64) -> ModResult<i64> {
+fn do_sg_io(sdev: &crate::device::ScsiDevice, arg: u64) -> ModResult<i64> {
     let mut hdr: SgIoHdr = copy_val_from_user(arg)?;
 
     if hdr.interface_id != SG_INTERFACE_ID_ORIG {
