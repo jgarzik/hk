@@ -90,6 +90,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-r8169"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-scsi-mod"
 version = "0.3.0"
 dependencies = [

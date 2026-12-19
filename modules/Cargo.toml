@@ -10,6 +10,7 @@ members = [
     "block/brd",
     "block/virtio_blk",
     "net/e1000",
+    "net/r8169",
     "net/virtio_net",
     "virtio/virtio_abi",
     "virtio/virtio",
