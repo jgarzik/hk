@@ -165,7 +165,8 @@ fn getroute_req(
     out.ok_or(err)
 }
 
-fn add_route_tbl(
+/// A route `dst/plen` in `table`
+pub fn add_route_tbl(
     nl: &mut Nl,
     dst: [u8; 4],
     plen: u8,

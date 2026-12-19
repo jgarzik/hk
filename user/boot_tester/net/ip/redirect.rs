@@ -2,9 +2,7 @@
 
 use super::forward::{Router, conf, next_icmp};
 use super::*;
-use crate::net::packet::find;
 use crate::net::rtnl_ack::in_netns;
-use crate::net::sk::{self, bind, close};
 
 const REDIRECT: u8 = 5;
 /// Two more routers on the first network, and who is behind them

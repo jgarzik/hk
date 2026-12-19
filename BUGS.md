@@ -43,6 +43,13 @@ infallible, so each one is investigated, not written off.
   included) as an echo reply: Icmp OutEchoReps and IcmpMsg OutType0,
   never OutTimestampReps. hk's icmp_reply matches it (the
   `IpParams::icmp_type` override); `net/icmp_ts` tests the Linux count.
+- **A forwarded packet may confirm the router's own neighbour** (found
+  by reading, not reproduced): `SkBuff::dst_pending_confirm` (MSG_CONFIRM,
+  TCP's forward progress) stays set when a packet crosses a veth into
+  another namespace and is forwarded there, so the router takes its next
+  hop's link address as confirmed on the sender's word. Linux has the
+  same: skb_scrub_packet, ip_forward and sock_confirm_neigh all leave
+  the bit. hk follows it.
 
 - **busybox 1.36 udhcpc refuses some good DHCP offers**
   (`user/boot_tester/exec/busybox.rs`): a UDP checksum that computes to

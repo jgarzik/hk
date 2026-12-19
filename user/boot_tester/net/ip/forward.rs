@@ -1,7 +1,10 @@
 //! The host as a router: ip0 is one network (10.66.0.0/24), ip2 the
 //! other (10.67.0.0/24), each with its wire
 
+use hk_syscall::sys_setsockopt;
+
 use super::*;
+use crate::net::fib_rules::{FRA_IIFNAME, frh, rule_req};
 use crate::net::packet::{SOL_PACKET, psock};
 use crate::net::packet_vnet::{PACKET_VNET_HDR, vh};
 use crate::net::rtnl_ack::in_netns;
@@ -26,6 +29,7 @@ pub fn run_tests() {
     in_netns(b"IP_FWD_L2", link_types);
     in_netns(b"IP_FWD_MARTIANS", martians);
     in_netns(b"IP_RP_FILTER", rp_filter);
+    in_netns(b"IP_RP_FILTER_RULE", rp_filter_rule);
     in_netns(b"IP_ACCEPT_LOCAL", accept_local);
     in_netns(b"IP_CUSTOM_LOCAL", custom_local);
     in_netns(b"IP_SRC_VMARK", src_vmark);
@@ -444,6 +448,50 @@ fn rp_filter(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
+/// The way back of a packet passing through is looked up as if it came
+/// in by the device it leaves by (Linux __fib_validate_source's
+/// flowi4_iif), that of one for us as if from here: a rule for the far
+/// network's device decides for the first alone
+fn rp_filter_rule(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut r) = Router::new(&mut t) else {
+        return false;
+    };
+    conf(b"all", b"rp_filter", b"1\n");
+    let wrong = [10, 67, 0, 77];
+    // Table 200 has the two sources' networks the other way around
+    for (dst, oif) in [(PEER, r.b.host), (wrong, r.a.host)] {
+        let e = crate::net::route_iif::add_route_tbl(&mut r.a.nl, dst, 32, None, oif, 200);
+        t.eq(b"route", e, 0);
+    }
+    let flags = NLM_F_CREATE | NLM_F_EXCL;
+    let mut q = rule_req(RTM_NEWRULE, flags, frh(0, 0, 200, 1), 100, &|q| {
+        q.attr(FRA_IIFNAME, b"ip2\0");
+    });
+    let rx = sk::udp();
+    bind(rx, ME, 6700);
+    let (mut p, mut d) = ([0u8; 100], [0u8; 100]);
+    for rule in [false, true] {
+        if rule {
+            t.eq(b"rule", i64::from(r.a.nl.ack(&mut q)), 0);
+        }
+        for (src, main) in [(PEER, true), (wrong, false)] {
+            let pass = main != rule;
+            let n = udp(src, FAR, 8, 0, &mut p);
+            r.a.put_ip(&p[..n]);
+            let got = next_udp(&r.b, if pass { 1000 } else { 50 }, &mut d);
+            t.eq(b"through", got as i64, if pass { n as i64 } else { 0 });
+            let n = udp(src, ME, 8, 0, &mut p);
+            r.a.put_ip(&p[..n]);
+            sk::poll1(rx, 1, if main { 1000 } else { 50 });
+            let got = sk::recv(rx, &mut d, sk::MSG_DONTWAIT);
+            t.eq(b"to us", got, if main { 8 } else { sk::EAGAIN });
+        }
+    }
+    close(rx);
+    !t.failed()
+}
+
 /// One of our own addresses as a source from outside: only with
 /// accept_local
 fn accept_local(name: &'static [u8]) -> bool {
@@ -634,14 +682,31 @@ fn strict_route(name: &'static [u8]) -> bool {
 }
 
 /// Directed broadcasts go on with bc_forwarding on "all" and the
-/// receiving device
+/// receiving device, and then only there; without it the router itself
+/// receives them, as it does one it sends
 fn bc_forwarding(name: &'static [u8]) -> bool {
     let mut t = T::new(name);
     let Some(r) = Router::new(&mut t) else {
         return false;
     };
-    let (mut p, mut f) = ([0u8; 100], [0u8; 200]);
-    let n = udp(PEER, [10, 67, 0, 255], 8, 0, &mut p);
+    let (mut p, mut f, mut d) = ([0u8; 100], [0u8; 200], [0u8; 16]);
+    let far_all = [10, 67, 0, 255];
+    let n = udp(PEER, far_all, 8, 0, &mut p);
+    // A socket for each of the router's devices: the far wire's end is in
+    // this namespace as well and takes the broadcast for itself
+    let on = |t: &mut T, dev: &[u8]| {
+        let fd = sk::udp();
+        let r = sys_setsockopt(fd, sk::SOL_SOCKET, sk::SO_BINDTODEVICE, dev.as_ptr(), 4);
+        t.eq(b"device", r, 0);
+        t.eq(
+            b"reuse",
+            sk::setint(fd, sk::SOL_SOCKET, sk::SO_REUSEADDR, 1),
+            0,
+        );
+        t.eq(b"bind", bind(fd, sk::ANY, 6700), 0);
+        fd
+    };
+    let (near, far) = (on(&mut t, b"ip0\0"), on(&mut t, b"ip2\0"));
     let is_udp = |d: &[u8], _: &Sll| d[12..14] == ETH_P_IP.to_be_bytes() && d[23] == IPPROTO_UDP;
     for (all, dev, want) in [
         (b"0\n", b"1\n", false),
@@ -653,9 +718,24 @@ fn bc_forwarding(name: &'static [u8]) -> bool {
         r.a.put_ip(&p[..n]);
         let got = find(r.b.fd, &mut f, if want { 1000 } else { 50 }, &is_udp);
         t.eq(b"forwarded", i64::from(got.is_some()), i64::from(want));
+        // Either for the router or for the far network
+        sk::poll1(near, 1, if want { 50 } else { 1000 });
+        let got = sk::recv(near, &mut d, sk::MSG_DONTWAIT);
+        t.eq(b"received", got, if want { sk::EAGAIN } else { 8 });
+        // It did not send it (Linux ip_mc_output is not called)
+        sk::poll1(far, 1, 50);
+        let got = sk::recv(far, &mut d, sk::MSG_DONTWAIT);
+        t.eq(b"not looped back", got, sk::EAGAIN);
     }
     t.ok(b"to all", f[..6] == [0xff; 6], i64::from(f[0]));
     t.eq(b"TTL", i64::from(f[14 + 8]), 63);
+    let r = sk::setint(far, sk::SOL_SOCKET, sk::SO_BROADCAST, 1);
+    t.eq(b"SO_BROADCAST", r, 0);
+    t.eq(b"send", sk::send_to(far, b"all", far_all, 6700, 0), 3);
+    sk::poll1(far, 1, 1000);
+    t.eq(b"own", sk::recv(far, &mut d, sk::MSG_DONTWAIT), 3);
+    close(near);
+    close(far);
     !t.failed()
 }
 

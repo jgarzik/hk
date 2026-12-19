@@ -831,7 +831,11 @@ pub fn ip_output(
     skb.dev = Some(Arc::clone(&rt.dev));
     skb.saddr = Some(saddr);
     skb.daddr = Some(rt.daddr);
-    if rt.rtype == crate::net::inet::fib::RouteType::Broadcast && !rt.dev.is_loopback() {
+    // Only an output route of ours has ip_mc_output (Linux
+    // __mkroute_output); a broadcast passing through is not for us
+    // (__mkroute_input: ip_output)
+    let bcast = rt.rtype == crate::net::inet::fib::RouteType::Broadcast;
+    if bcast && !rt.dev.is_loopback() && !skb.ip_forwarded {
         bcast_loopback(&skb);
     }
     if skb.gso.is_gso() {

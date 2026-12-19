@@ -144,7 +144,7 @@ const RTM_DELRULE: u16 = 33;
 const RTNLGRP_IPV4_RULE: i32 = 8;
 const FRA_DST: u16 = 1;
 const FRA_SRC: u16 = 2;
-const FRA_IIFNAME: u16 = 3;
+pub const FRA_IIFNAME: u16 = 3;
 const FRA_GOTO: u16 = 4;
 const FRA_OIFNAME: u16 = 17;
 const FRA_FWMARK: u16 = 10;
@@ -170,14 +170,14 @@ fn run_engine_tests() {
 }
 
 /// struct fib_rule_hdr
-fn frh(src_len: u8, dst_len: u8, table: u8, action: u8) -> [u8; 12] {
+pub fn frh(src_len: u8, dst_len: u8, table: u8, action: u8) -> [u8; 12] {
     [
         AF_INET, dst_len, src_len, 0, table, 0, 0, action, 0, 0, 0, 0,
     ]
 }
 
 /// RTM_NEWRULE / RTM_DELRULE: (header, priority, extra attributes)
-fn rule_req(ty: u16, flags: u16, h: [u8; 12], pref: u32, f: &dyn Fn(&mut Req)) -> Req {
+pub fn rule_req(ty: u16, flags: u16, h: [u8; 12], pref: u32, f: &dyn Fn(&mut Req)) -> Req {
     let mut r = Req::new(ty, flags, &h);
     r.u32(FRA_PRIORITY, pref);
     f(&mut r);

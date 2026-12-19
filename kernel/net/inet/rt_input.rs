@@ -229,17 +229,24 @@ fn validate_source(
             };
         }
     }
-    full_check(net, p, dst, rpf)
+    full_check(net, p, dst, oif, rpf)
 }
 
-/// Look the way back to the source up (Linux __fib_validate_source)
-fn full_check(net: &NetNamespace, p: &InKey<'_>, dst: Ipv4Addr, rpf: i32) -> Result<bool, Reason> {
+/// Look the way back to the source up (Linux __fib_validate_source), as
+/// for an answer that comes in by `oif`, or from here if 0
+fn full_check(
+    net: &NetNamespace,
+    p: &InKey<'_>,
+    dst: Ipv4Addr,
+    oif: u32,
+    rpf: i32,
+) -> Result<bool, Reason> {
     let in_dev = p.dev.in_dev();
     let vmark = devconf::orconf(net, &in_dev.cnf, ci::SRC_VMARK);
     let mut key = FlowKey {
         daddr: p.saddr,
         saddr: dst,
-        iif: LOOPBACK_IFINDEX,
+        iif: if oif != 0 { oif } else { LOOPBACK_IFINDEX },
         tos: p.k.tos,
         mark: if vmark { p.k.mark } else { 0 },
         proto: p.k.proto,
