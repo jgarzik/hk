@@ -138,6 +138,7 @@ impl PingSock {
     fn disconnect(&self) {
         let _g = self.op.lock();
         self.connected.store(false, Ordering::Release);
+        self.sk.set_bound_dev_if(0);
         let unhash = {
             let mut a = self.inet.addr.lock();
             a.daddr = Ipv4Addr::default();
@@ -161,12 +162,13 @@ impl PingSock {
         saddr: Ipv4Addr,
         oif: u32,
         tos: u8,
+        mark: u32,
     ) -> Result<route::Rtable, KernelError> {
         // Linux ping_v4_sendmsg's flowi4_init_output: the socket's
         // protocol, no ports
         let proto = u8::try_from(self.sk.protocol).unwrap_or(0);
         let mut k = self.sk.out_key(proto, 0, 0);
-        k.tos = tos & 0xfc;
+        (k.tos, k.mark) = (tos & 0xfc, mark);
         k.anysrc = self.inet.anysrc();
         let rt = route::output_key(&self.sk.net, daddr, saddr, oif, &k)
             .inspect_err(|e| self.sk.net.mib.route_err(e))?;
@@ -284,6 +286,7 @@ impl ProtoOps for PingSock {
             self.inet.get().saddr,
             self.sk.bound_dev_if(),
             self.inet.tos(),
+            self.sk.mark.load(Ordering::Relaxed),
         )?;
         let mut s = self.inet.addr.lock();
         if s.saddr.is_unspecified() {
@@ -302,7 +305,8 @@ impl ProtoOps for PingSock {
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
         let a = self.inet.get();
         if peer {
-            if !self.connected.load(Ordering::Acquire) {
+            // Linux inet_getname: a peer without a port is none
+            if a.dport == 0 || !self.connected.load(Ordering::Acquire) {
                 return Err(KernelError::NotConnected);
             }
             return Ok(af_inet::sin_bytes(a.daddr, a.dport));
@@ -361,7 +365,7 @@ impl ProtoOps for PingSock {
             return Err(KernelError::InvalidArgument);
         }
         let daddr = self.dest(m)?;
-        let c = udp::tx_cmsgs(&self.sk.net, &m.control)?;
+        let c = udp::tx_cmsgs(&self.sk, &m.control)?;
         let a = self.inet.get();
         let oif = if c.oif != 0 {
             c.oif
@@ -376,7 +380,8 @@ impl ProtoOps for PingSock {
         // Linux ping_v4_sendmsg: a source route goes to its first hop
         let opt = c.opt(&self.inet, daddr);
         let hop = ipv4::TxOpt::first_hop(&opt, daddr);
-        let rt = self.route(hop, saddr, oif, c.tos.unwrap_or_else(|| self.inet.tos()))?;
+        let tos = c.tos.unwrap_or_else(|| self.inet.tos());
+        let rt = self.route(hop, saddr, oif, tos, c.sockc.mark)?;
         // Linux ping_v4_sendmsg's do_confirm (len is never 0); then
         // ip_append_data sends nothing for a probe
         if flags & MSG_PROBE != 0 {
@@ -394,6 +399,7 @@ impl ProtoOps for PingSock {
             .inspect_err(|_| self.sk.net.mib.out_discard())?;
         skb.saddr = Some(rt.saddr);
         skb.daddr = Some(rt.daddr);
+        (skb.mark, skb.priority) = (c.sockc.mark, c.sockc.priority);
         let mut p = self.inet.params();
         p.tos = c.tos.unwrap_or(p.tos);
         p.ttl = c.ttl.unwrap_or(p.ttl);

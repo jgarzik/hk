@@ -286,17 +286,10 @@ Sockets and poll:
   the file, drops the connection (`syscall.rs sys_accept4`: Linux
   do_accept allocates the file before it takes a connection; hk's
   `sock_alloc_file` wants the socket).
-- connect(AF_UNSPEC): a raw socket keeps the connect's source address
-  and device and goes on receiving; a ping socket keeps its device
-  (Linux __udp_disconnect).
-- getpeername succeeds after a connect to port 0 (raw, ping, udp).
-- Raw sends report ENOBUFS without IP_RECVERR and ignore MSG_MORE.
 - AF_PACKET: PACKET_STATISTICS can miss a frame already received;
   memberships stop at 256; 802.1AD frames get the VLAN's 4 extra bytes;
   sends are not charged to SO_SNDBUF; a ring send's timeout starts over
   at each wait.
-- Unproven: UDP takes SO_MARK and SO_PRIORITY control messages and
-  ignores them.
 
 TCP (`net/tcp/`):
 - A segment or window probe that the device queue drops is not noticed:

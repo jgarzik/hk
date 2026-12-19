@@ -138,6 +138,12 @@ impl Default for Inet {
     }
 }
 
+/// The packet priority of a TOS (Linux rt_tos2priority, ip_tos2prio):
+/// best effort, bulk, interactive or interactive bulk
+pub fn rt_tos2priority(tos: u8) -> u32 {
+    [0, 2, 6, 4][usize::from(tos >> 3 & 3)]
+}
+
 impl Inet {
     pub fn get(&self) -> InetAddr {
         *self.addr.lock()
@@ -283,7 +289,10 @@ impl Inet {
                     // ECN bits belong to TCP
                     t = (t & !3) | (self.tos() & 3);
                 }
-                self.tos.store(t, Ordering::Release);
+                // Linux __ip_sock_set_tos
+                if self.tos.swap(t, Ordering::AcqRel) != t {
+                    sk.priority.store(rt_tos2priority(t), Ordering::Release);
+                }
             }
             IP_TTL => {
                 let t = v.int_or_byte()?;

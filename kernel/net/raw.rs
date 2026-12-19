@@ -12,6 +12,8 @@
 //!
 //! ## Locking (thread context only)
 //!
+//! `RawSock.op` (socket lock, sleeping `sync::Mutex` as Linux
+//! lock_sock: bind, connect, disconnect and the packet being corked) ->
 //! `RAW_TABLE.lock` (spin, Linux raw_v4_hashinfo.lock, one for every
 //! namespace: chain writes) -> `Inet.addr`. Delivery and ICMP-error
 //! fan-out walk a chain under RCU (Linux raw_v4_input, raw_icmp_error),
@@ -41,7 +43,7 @@ use crate::net::inet::fib::RouteType;
 use crate::net::inet::route;
 use crate::net::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::mib::IPSTATS_MIB_OUTDISCARDS;
-use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_OOB, MSG_PROBE, RecvMsg, SendMsg};
+use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PROBE, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
 use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::{
@@ -57,10 +59,29 @@ const IPPROTO_RAW: i32 = 255;
 /// Linux IPPROTO_MAX
 const IPPROTO_MAX: i32 = 263;
 
+/// A packet under construction (Linux inet->cork and the
+/// sk_write_queue it fills): the first send's route and parameters, the
+/// payload of every send until one comes without MSG_MORE
+struct Cork {
+    rt: route::Rtable,
+    tos: u8,
+    ttl: Option<u8>,
+    mark: u32,
+    priority: u32,
+    /// Linux cork->fragsize: the MTU when corked
+    fragsize: usize,
+    confirm: bool,
+    opt: Option<ipv4::TxOpt>,
+    data: Vec<u8>,
+}
+
 /// A raw socket
 pub struct RawSock {
     sk: Sock,
     pub inet: Inet,
+    /// Socket lock (Linux lock_sock, which sleeps), holding the corked
+    /// packet (Linux inet->cork and sk_write_queue)
+    op: crate::sync::Mutex<Option<Cork>>,
     /// Protocol (Linux inet_num)
     num: u16,
     connected: AtomicBool,
@@ -94,6 +115,7 @@ pub fn create(protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
     let s = try_arc_with(|| RawSock {
         sk,
         inet: Inet::default(),
+        op: crate::sync::Mutex::new(None),
         num: protocol as u16,
         connected: AtomicBool::new(false),
         filter: AtomicU32::new(0),
@@ -149,12 +171,13 @@ impl RawSock {
         saddr: Ipv4Addr,
         oif: u32,
         tos: u8,
+        mark: u32,
     ) -> Result<route::Rtable, KernelError> {
         // Linux raw_sendmsg's flowi4_init_output: the socket's
         // protocol, no ports
         let proto = u8::try_from(self.sk.protocol).unwrap_or(0);
         let mut k = self.sk.out_key(proto, 0, 0);
-        k.tos = tos & 0xfc;
+        (k.tos, k.mark) = (tos & 0xfc, mark);
         k.anysrc = self.inet.anysrc();
         let rt = route::output_key(&self.sk.net, daddr, saddr, oif, &k)?;
         if rt.rtype == RouteType::Broadcast && !self.sk.flag(sf::BROADCAST) {
@@ -171,11 +194,107 @@ impl RawSock {
         rt: &route::Rtable,
         data: &[u8],
         confirm: bool,
+        c: &udp::TxCmsg,
     ) -> Result<(), KernelError> {
         let mtu = self.hdrinc_size(rt, data.len())?;
         // Linux raw_send_hdrinc's error path past the size checks
-        self.xmit_hdrinc(rt, data, mtu, confirm)
-            .inspect_err(|_| self.sk.net.mib.ip.inc(IPSTATS_MIB_OUTDISCARDS))
+        self.xmit_hdrinc(rt, data, mtu, confirm, c).or_else(|e| {
+            self.sk.net.mib.ip.inc(IPSTATS_MIB_OUTDISCARDS);
+            self.send_err(e)
+        })
+    }
+
+    /// A send that failed on the way out: ENOBUFS only with IP_RECVERR
+    fn send_err(&self, e: KernelError) -> Result<(), KernelError> {
+        udp::send_err(e, self.inet.flag(ipf::RECVERR)).map_or(Ok(()), Err)
+    }
+
+    /// Append `data` to the packet being corked, `new` if there is none,
+    /// and send it unless `more` (Linux raw_sendmsg with ip_append_data
+    /// and ip_push_pending_frames): past the largest packet the socket
+    /// may send, all of it is dropped
+    fn append(
+        &self,
+        new: impl FnOnce() -> Cork,
+        data: &[u8],
+        more: bool,
+    ) -> Result<(), KernelError> {
+        let mut g = self.op.lock();
+        let c = g.get_or_insert_with(new);
+        let now = ipv4::IpParams {
+            pmtudisc: self.inet.pmtudisc(),
+            ..Default::default()
+        };
+        let max = if now.may_frag() { 0xffff } else { c.fragsize };
+        let hlen = IP_HLEN_MIN + c.opt.map_or(0, |o| usize::from(o.opt.m.optlen));
+        if c.data.len() + data.len() > max - hlen {
+            let (daddr, mtu) = (c.rt.daddr, c.fragsize as u32);
+            *g = None;
+            let e = KernelError::MessageTooLong;
+            let dport = self.inet.get().dport;
+            af_inet::ip_local_error(&self.sk, &self.inet, e, daddr, dport, mtu);
+            return Err(e);
+        }
+        if c.data.try_reserve(data.len()).is_err() {
+            self.sk.net.mib.out_discard();
+            *g = None;
+            return Err(KernelError::NoBufferSpace);
+        }
+        c.data.extend_from_slice(data);
+        if more {
+            return Ok(());
+        }
+        g.take().map_or(Ok(()), |c| self.push(c))
+    }
+
+    /// Send a corked packet (Linux ip_push_pending_frames)
+    fn push(&self, c: Cork) -> Result<(), KernelError> {
+        // Linux ip_append_data's error path, then ip_send_skb's
+        let mib = &self.sk.net.mib;
+        let nobufs = || {
+            mib.out_discard();
+            KernelError::NoBufferSpace
+        };
+        let mut skb = SkBuff::alloc_tx(c.data.len(), Gfp::KERNEL).ok_or_else(nobufs)?;
+        skb.put_slice(&c.data).ok_or_else(nobufs)?;
+        skb.saddr = Some(c.rt.saddr);
+        skb.daddr = Some(c.rt.daddr);
+        (skb.mark, skb.priority) = (c.mark, c.priority);
+        let mut p = self.inet.params();
+        p.tos = c.tos;
+        p.ttl = c.ttl.unwrap_or(p.ttl);
+        p.confirm = c.confirm;
+        p.opt = c.opt;
+        match ipv4::ip_send_rt(&self.sk.net, &c.rt, skb, self.num as u8, p) {
+            Err(KernelError::MessageTooLong) => {
+                let e = KernelError::MessageTooLong;
+                let dport = self.inet.get().dport;
+                af_inet::ip_local_error(&self.sk, &self.inet, e, c.rt.daddr, dport, c.rt.mtu);
+                Err(e)
+            }
+            r => r.or_else(|e| {
+                mib.out_discard();
+                self.send_err(e)
+            }),
+        }
+    }
+
+    /// Linux __udp_disconnect, as raw_prot's disconnect: a raw socket's
+    /// address and protocol are not locked by bind(), so it leaves the
+    /// table and hears nothing more
+    fn disconnect(&self) {
+        let _g = self.op.lock();
+        self.connected.store(false, Ordering::Release);
+        self.sk.set_bound_dev_if(0);
+        {
+            let mut a = self.inet.addr.lock();
+            a.daddr = Ipv4Addr::default();
+            a.dport = 0;
+            a.rcv_saddr = Ipv4Addr::default();
+            a.saddr = Ipv4Addr::default();
+            a.sport = 0;
+        }
+        raw_unhash_sk(self);
     }
 
     /// raw_send_hdrinc's size checks of a `len`-byte packet (a probe
@@ -208,6 +327,7 @@ impl RawSock {
         data: &[u8],
         mtu: usize,
         confirm: bool,
+        c: &udp::TxCmsg,
     ) -> Result<(), KernelError> {
         let ihl = ((data[0] & 0x0f) as usize) * 4;
         if ihl > data.len() || ihl < IP_HLEN_MIN {
@@ -217,6 +337,7 @@ impl RawSock {
             SkBuff::alloc_tx(data.len(), Gfp::KERNEL).ok_or(KernelError::NoBufferSpace)?;
         skb.put_slice(data).ok_or(KernelError::NoBufferSpace)?;
         skb.dst_pending_confirm = confirm;
+        (skb.mark, skb.priority) = (c.sockc.mark, c.sockc.priority);
         let h = skb.data_mut();
         if h[12..16] == [0; 4] {
             h[12..16].copy_from_slice(&rt.saddr.to_be_bytes());
@@ -262,6 +383,7 @@ impl ProtoOps for RawSock {
 
     /// Linux raw_bind: an address only (local, multicast or broadcast)
     fn bind(&self, a: &[u8]) -> Result<(), KernelError> {
+        let _g = self.op.lock();
         if a.len() < af_inet::SIN_LEN || self.connected.load(Ordering::Acquire) {
             return Err(KernelError::InvalidArgument);
         }
@@ -289,18 +411,17 @@ impl ProtoOps for RawSock {
     /// Linux ip4_datagram_connect (no port)
     fn connect(&self, a: &[u8], _nonblock: bool) -> Result<(), KernelError> {
         if af_inet::sa_family(a)? == AF_UNSPEC {
-            self.connected.store(false, Ordering::Release);
-            let mut s = self.inet.addr.lock();
-            s.daddr = Ipv4Addr::default();
-            s.dport = 0;
+            self.disconnect();
             return Ok(());
         }
         let (daddr, dport) = af_inet::sin_parse(a, false)?;
+        let _g = self.op.lock();
         let rt = self.route(
             daddr,
             self.inet.get().saddr,
             self.sk.bound_dev_if(),
             self.inet.tos(),
+            self.sk.mark.load(Ordering::Relaxed),
         )?;
         let mut s = self.inet.addr.lock();
         if s.saddr.is_unspecified() {
@@ -319,7 +440,8 @@ impl ProtoOps for RawSock {
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
         let a = self.inet.get();
         if peer {
-            if !self.connected.load(Ordering::Acquire) {
+            // Linux inet_getname: a peer without a port is none
+            if a.dport == 0 || !self.connected.load(Ordering::Acquire) {
                 return Err(KernelError::NotConnected);
             }
             return Ok(af_inet::sin_bytes(a.daddr, a.dport));
@@ -401,7 +523,7 @@ impl ProtoOps for RawSock {
             return Err(KernelError::OperationNotSupported);
         }
         let daddr = self.dest(m)?;
-        let c = udp::tx_cmsgs(&self.sk.net, &m.control)?;
+        let c = udp::tx_cmsgs(&self.sk, &m.control)?;
         let a = self.inet.get();
         let oif = if c.oif != 0 {
             c.oif
@@ -423,7 +545,8 @@ impl ProtoOps for RawSock {
         }
         let opt = c.opt(&self.inet, daddr);
         let hop = ipv4::TxOpt::first_hop(&opt, daddr);
-        let rt = self.route(hop, saddr, oif, c.tos.unwrap_or_else(|| self.inet.tos()))?;
+        let tos = c.tos.unwrap_or_else(|| self.inet.tos());
+        let rt = self.route(hop, saddr, oif, tos, c.sockc.mark)?;
         // Linux raw_sendmsg's do_confirm: fl4.daddr, the first hop
         if flags & MSG_CONFIRM != 0 && flags & MSG_PROBE != 0 {
             route::confirm_neigh(&rt, hop);
@@ -442,42 +565,36 @@ impl ProtoOps for RawSock {
                 return Err(e);
             }
             let confirm = flags & MSG_CONFIRM != 0;
-            return self.send_hdrinc(&rt, &data, confirm).map(|()| len);
+            return self.send_hdrinc(&rt, &data, confirm, &c).map(|()| len);
         }
-        // Linux ip_append_data: a probe sends nothing
+        let more = flags & MSG_MORE != 0;
+        // Linux ip_append_data: a probe adds nothing, and sends what is
+        // corked unless more is to come
         if flags & MSG_PROBE != 0 {
-            return Ok(len);
+            let corked = if more { None } else { self.op.lock().take() };
+            return corked.map_or(Ok(()), |c| self.push(c)).map(|()| len);
         }
-        let data = m.data.take(len)?;
-        if let Some(e) = self.sk.take_err() {
-            return Err(e);
-        }
-        // Linux ip_append_data's error path, then ip_send_skb's
-        let discard = |e| {
-            self.sk.net.mib.out_discard();
-            e
+        // Linux: a fault copying drops what is corked too
+        let data = m
+            .data
+            .take(len)
+            .inspect_err(|_| drop(self.op.lock().take()))?;
+        let now = ipv4::IpParams {
+            pmtudisc: self.inet.pmtudisc(),
+            ..Default::default()
         };
-        let mut skb = SkBuff::alloc_tx(len, Gfp::KERNEL)
-            .ok_or(KernelError::NoBufferSpace)
-            .map_err(discard)?;
-        skb.put_slice(&data)
-            .ok_or(KernelError::NoBufferSpace)
-            .map_err(discard)?;
-        skb.saddr = Some(rt.saddr);
-        skb.daddr = Some(rt.daddr);
-        let mut p = self.inet.params();
-        p.tos = c.tos.unwrap_or(p.tos);
-        p.ttl = c.ttl.unwrap_or(p.ttl);
-        p.confirm = flags & MSG_CONFIRM != 0;
-        p.opt = opt;
-        match ipv4::ip_send_rt(&self.sk.net, &rt, skb, self.num as u8, p) {
-            Err(KernelError::MessageTooLong) => {
-                let e = KernelError::MessageTooLong;
-                af_inet::ip_local_error(&self.sk, &self.inet, e, rt.daddr, a.dport, rt.mtu);
-                Err(e)
-            }
-            r => r.map_err(discard).map(|()| len),
-        }
+        let new = || Cork {
+            fragsize: now.mtu(&rt),
+            rt,
+            tos,
+            ttl: c.ttl,
+            mark: c.sockc.mark,
+            priority: c.sockc.priority,
+            confirm: flags & MSG_CONFIRM != 0,
+            opt,
+            data: Vec::new(),
+        };
+        self.append(new, &data, more).map(|()| len)
     }
 
     /// Linux raw_recvmsg: the packet from its IP header, source address

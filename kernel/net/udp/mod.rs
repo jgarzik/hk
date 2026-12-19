@@ -48,7 +48,7 @@ use crate::sync::rcu::RcuPuts;
 use crate::util::hlist_nulls::NullsLink;
 
 use crate::net::af_inet::{
-    self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, InetAddr, RxInfo, SOL_IP,
+    self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, InetAddr, RxInfo, SOL_IP, rt_tos2priority,
 };
 use crate::net::dgram;
 use crate::net::inet::fib::RouteType;
@@ -61,6 +61,7 @@ use crate::net::msg::{
 };
 use crate::net::skb::SkBuff;
 use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
+use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOL_SOCKET,
     shut_bits,
@@ -94,6 +95,17 @@ mod uf {
     pub const GRO_ENABLED: u32 = 1 << 3;
 }
 
+/// What a datagram's bytes and IP parameters leave open
+#[derive(Clone, Copy)]
+struct Dgram {
+    sport: u16,
+    dport: u16,
+    /// UDP_SEGMENT (0: one datagram)
+    gso: u16,
+    mark: u32,
+    priority: u32,
+}
+
 /// A corked datagram (Linux up->pending, up->len, inet->cork and the
 /// sk_write_queue it fills): where it goes (the route and destination
 /// port of inet->cork.fl), what the cork fixed, and its payload. The
@@ -107,6 +119,9 @@ struct Cork {
     tos: u8,
     /// Linux cork->ttl (an IP_TTL cmsg's; None: the socket's at send)
     ttl: Option<u8>,
+    /// Linux cork->mark and cork->priority
+    mark: u32,
+    priority: u32,
     /// Linux cork->fragsize: the MTU when corked
     fragsize: usize,
     gso: u16,
@@ -290,12 +305,13 @@ impl UdpSock {
         oif: u32,
         dport: u16,
         tos: u8,
+        mark: u32,
     ) -> Result<route::Rtable, KernelError> {
         // Linux ip_route_connect / udp_sendmsg's flowi4_init_output
         let mut k = self
             .sk
             .out_key(IPPROTO_UDP as u8, self.inet.get().sport, dport);
-        k.tos = tos & 0xfc;
+        (k.tos, k.mark) = (tos & 0xfc, mark);
         k.anysrc = self.inet.anysrc();
         let rt = route::output_key(&self.sk.net, daddr, saddr, oif, &k)
             .inspect_err(|e| self.sk.net.mib.route_err(e))?;
@@ -374,13 +390,11 @@ impl UdpSock {
     fn send_out(
         &self,
         rt: &route::Rtable,
-        sport: u16,
-        dport: u16,
+        d: Dgram,
         data: &[u8],
         p: IpParams,
-        gso: u16,
     ) -> Result<(), KernelError> {
-        let gso = usize::from(gso);
+        let gso = usize::from(d.gso);
         if gso != 0 {
             let hlen = ipv4::IP_HLEN_MIN + UDP_HLEN;
             if hlen + data.len().min(gso) > p.mtu(rt) {
@@ -399,7 +413,7 @@ impl UdpSock {
             let mut sent = true;
             let mut r = Ok(true);
             for chunk in data.chunks(gso) {
-                match self.xmit(rt, sport, dport, chunk, p) {
+                match self.xmit(rt, d, chunk, p) {
                     Ok(s) => sent &= s,
                     Err(e) => {
                         r = Err(e);
@@ -409,7 +423,7 @@ impl UdpSock {
             }
             r.map(|_| sent)
         } else {
-            self.xmit(rt, sport, dport, data, p)
+            self.xmit(rt, d, data, p)
         };
         match r {
             // Linux udp_send_skb
@@ -495,8 +509,14 @@ impl UdpSock {
         p.ttl = c.ttl.unwrap_or(p.ttl);
         p.confirm = c.confirm;
         p.opt = c.opt;
-        let sport = self.inet.get().sport;
-        self.send_out(&c.rt, sport, c.dport, &c.data, p, c.gso)
+        let d = Dgram {
+            sport: self.inet.get().sport,
+            dport: c.dport,
+            gso: c.gso,
+            mark: c.mark,
+            priority: c.priority,
+        };
+        self.send_out(&c.rt, d, &c.data, p)
     }
 
     /// Drop the corked datagram (Linux udp_flush_pending_frames)
@@ -571,8 +591,7 @@ impl UdpSock {
     fn xmit(
         &self,
         rt: &route::Rtable,
-        sport: u16,
-        dport: u16,
+        d: Dgram,
         data: &[u8],
         p: IpParams,
     ) -> Result<bool, KernelError> {
@@ -584,8 +603,8 @@ impl UdpSock {
         let mut skb = SkBuff::alloc_tx(UDP_HLEN + data.len(), Gfp::KERNEL).ok_or_else(nobufs)?;
         skb.put_slice(data).ok_or_else(nobufs)?;
         let h = skb.push(UDP_HLEN).ok_or_else(nobufs)?;
-        h[0..2].copy_from_slice(&sport.to_be_bytes());
-        h[2..4].copy_from_slice(&dport.to_be_bytes());
+        h[0..2].copy_from_slice(&d.sport.to_be_bytes());
+        h[2..4].copy_from_slice(&d.dport.to_be_bytes());
         h[4..6].copy_from_slice(&((UDP_HLEN + data.len()) as u16).to_be_bytes());
         h[6..8].copy_from_slice(&[0, 0]);
         let saddr = rt.saddr;
@@ -598,8 +617,7 @@ impl UdpSock {
         skb.csum_partial = rt.dev.is_loopback() && !self.sk.flag(sf::NO_CHECK);
         skb.saddr = Some(saddr);
         skb.daddr = Some(rt.daddr);
-        skb.mark = self.sk.mark.load(Ordering::Relaxed);
-        skb.priority = self.sk.priority.load(Ordering::Relaxed);
+        (skb.mark, skb.priority) = (d.mark, d.priority);
         // Linux udp_send_skb: what ip_send_skb failed with
         match ipv4::ip_send_rt(&self.sk.net, rt, skb, IPPROTO_UDP as u8, p) {
             Ok(()) => Ok(true),
@@ -622,20 +640,23 @@ impl UdpSock {
 }
 
 /// What the sender sees of a send that failed past building the
-/// datagram (Linux udp_send_skb): ENOBUFS (a full device queue) is
+/// datagram (Linux udp_send_skb, raw_sendmsg): ENOBUFS (a full device queue) is
 /// swallowed, None, unless IP_RECVERR asks for errors
-fn send_err(e: KernelError, recverr: bool) -> Option<KernelError> {
+pub fn send_err(e: KernelError, recverr: bool) -> Option<KernelError> {
     (e != KernelError::NoBufferSpace || recverr).then_some(e)
 }
 
-/// Per-message IP parameters from sendmsg control data (Linux
-/// ip_cmsg_send: IP_RETOPTS, IP_PKTINFO, IP_TTL, IP_TOS)
+/// Per-message parameters from sendmsg control data (Linux
+/// ip_cmsg_send: IP_RETOPTS, IP_PKTINFO, IP_TTL, IP_TOS, and
+/// __sock_cmsg_send's SO_MARK and SO_PRIORITY)
 #[derive(Default)]
 pub struct TxCmsg {
     pub oif: u32,
     pub saddr: Ipv4Addr,
     pub ttl: Option<u8>,
     pub tos: Option<u8>,
+    /// SO_MARK and SO_PRIORITY (Linux ipc->sockc)
+    pub sockc: SockCm,
     /// IP_RETOPTS: options for this datagram (Linux ipc->opt)
     pub opt: Option<crate::net::inet::options::IpOptions>,
 }
@@ -649,17 +670,16 @@ impl TxCmsg {
     }
 }
 
-pub fn tx_cmsgs(net: &crate::net::NetNamespace, c: &[u8]) -> Result<TxCmsg, KernelError> {
-    let mut t = TxCmsg::default();
+/// The parameters of a send on `sk` with control data `c`
+pub fn tx_cmsgs(sk: &Sock, c: &[u8]) -> Result<TxCmsg, KernelError> {
+    let mut t = TxCmsg {
+        sockc: SockCm::new(sk),
+        ..Default::default()
+    };
     for r in cmsgs(c) {
         let (level, ty, d) = r?;
         if level == SOL_SOCKET {
-            // Linux __sock_cmsg_send: SCM_RIGHTS/SCM_CREDENTIALS are
-            // ignored on non-unix sockets, SO_MARK/SO_PRIORITY/
-            // SO_TIMESTAMPING/SCM_TXTIME accepted, anything else EINVAL
-            if !matches!(ty, 1 | 2 | 12 | 36 | 37 | 61) {
-                return Err(KernelError::InvalidArgument);
-            }
+            t.sockc.set(ty, d)?;
             continue;
         }
         if level != SOL_IP {
@@ -676,7 +696,7 @@ pub fn tx_cmsgs(net: &crate::net::NetNamespace, c: &[u8]) -> Result<TxCmsg, Kern
             // Linux ip_cmsg_send: at most 40 bytes of it
             af_inet::IP_RETOPTS => {
                 let n = d.len().min(crate::net::inet::options::MAX_OPTLEN);
-                t.opt = Some(af_inet::options_get(net, &d[..n])?);
+                t.opt = Some(af_inet::options_get(&sk.net, &d[..n])?);
             }
             IP_PKTINFO => {
                 if d.len() != 12 {
@@ -698,6 +718,7 @@ pub fn tx_cmsgs(net: &crate::net::NetNamespace, c: &[u8]) -> Result<TxCmsg, Kern
                     return Err(KernelError::InvalidArgument);
                 }
                 t.tos = Some(v as u8);
+                t.sockc.priority = rt_tos2priority(v as u8);
             }
             _ => return Err(KernelError::InvalidArgument),
         }
@@ -779,6 +800,7 @@ impl ProtoOps for UdpSock {
             self.sk.bound_dev_if(),
             dport,
             self.inet.tos(),
+            self.sk.mark.load(Ordering::Relaxed),
         )?;
         // Linux __ip4_datagram_connect: addresses before the rehash
         let mut s = self.inet.addr.lock();
@@ -806,7 +828,8 @@ impl ProtoOps for UdpSock {
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
         let a = self.inet.get();
         if peer {
-            if !self.connected.load(Ordering::Acquire) {
+            // Linux inet_getname: a peer without a port is none
+            if a.dport == 0 || !self.connected.load(Ordering::Acquire) {
                 return Err(KernelError::NotConnected);
             }
             return Ok(af_inet::sin_bytes(a.daddr, a.dport));
@@ -914,7 +937,7 @@ impl ProtoOps for UdpSock {
         }
         let (daddr, dport, _connected) = self.dest(m)?;
         let gso = self.cmsg_gso(&m.control)?;
-        let c = tx_cmsgs(&self.sk.net, &m.control)?;
+        let c = tx_cmsgs(&self.sk, &m.control)?;
         let data = m.data.take(len)?;
         let a: InetAddr = self.inet.get();
         let oif = if c.oif != 0 {
@@ -936,6 +959,7 @@ impl ProtoOps for UdpSock {
             oif,
             dport,
             c.tos.unwrap_or_else(|| self.inet.tos()),
+            c.sockc.mark,
         )?;
         // Linux udp_sendmsg's do_confirm; then ip_make_skb or
         // ip_append_data send nothing for a probe
@@ -957,7 +981,14 @@ impl ProtoOps for UdpSock {
             p.ttl = c.ttl.unwrap_or(p.ttl);
             p.confirm = flags & MSG_CONFIRM != 0;
             p.opt = opt;
-            self.send_out(&rt, a.sport, dport, &data, p, gso)?;
+            let d = Dgram {
+                sport: a.sport,
+                dport,
+                gso,
+                mark: c.sockc.mark,
+                priority: c.sockc.priority,
+            };
+            self.send_out(&rt, d, &data, p)?;
             return Ok(len);
         }
         let now = IpParams {
@@ -975,6 +1006,8 @@ impl ProtoOps for UdpSock {
             dport,
             tos: c.tos.unwrap_or(self.inet.tos()),
             ttl: c.ttl,
+            mark: c.sockc.mark,
+            priority: c.sockc.priority,
             gso,
             len: 0,
             data: Vec::new(),

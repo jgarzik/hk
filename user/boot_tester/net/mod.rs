@@ -1,6 +1,7 @@
 //! Networking tests
 
 pub mod bpf;
+pub mod disconnect;
 pub mod ethtool;
 pub mod fasync_tap;
 pub mod fib_flush;
@@ -34,6 +35,7 @@ pub mod sk;
 pub mod snmp;
 pub mod sock_diag;
 pub mod sock_filter;
+pub mod sockcm;
 pub mod sockcore;
 pub mod sockets;
 pub mod sockopts;

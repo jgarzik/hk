@@ -27,6 +27,7 @@ pub fn run_tests() {
     test_hdrincl();
     test_proto_unreach();
     test_peek();
+    test_cork();
     test_frag_overlap();
     test_frag_dist();
     test_frag_expire();
@@ -66,6 +67,24 @@ fn test_proc() {
     close(fd);
     let n = crate::proc::sysctl::read_file(b"/proc/net/raw\0", &mut buf);
     t.ok(b"gone", !has(&buf[..n.max(0) as usize], b":00FD "), 0);
+    t.done();
+}
+
+/// MSG_MORE gathers one datagram (Linux ip_append_data); a send to
+/// another address meanwhile goes to the first one's
+fn test_cork() {
+    const MSG_MORE: i32 = 0x8000;
+    let mut t = T::new(b"RAW_MSG_MORE");
+    let (a, b) = (raw(253), raw(253));
+    t.eq(b"more", send_to(a, b"ab", LO, 0, MSG_MORE), 2);
+    t.eq(b"held", poll1(b, 1, 50).0, 0);
+    t.eq(b"last", send_to(a, b"cde", LO, 0, 0), 3);
+    let mut buf = [0u8; 64];
+    t.eq(b"one packet", recv_wait(b, &mut buf, 2000).0, 25);
+    t.ok(b"data", &buf[20..25] == b"abcde", buf[20] as i64);
+    t.eq(b"alone", poll1(b, 1, 50).0, 0);
+    close(a);
+    close(b);
     t.done();
 }
 

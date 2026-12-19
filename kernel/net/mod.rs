@@ -89,6 +89,7 @@ pub mod sock;
 pub mod sock_lock;
 #[path = "core/sock_reuseport.rs"]
 pub mod sock_reuseport;
+pub mod sockcm;
 pub mod socket;
 pub mod syscall;
 pub mod sysctl;

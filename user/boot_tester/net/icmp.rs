@@ -532,12 +532,9 @@ fn test_ping_rebind() {
     t.eq(b"send", send_to(fd, &req[..n], LO, 0, 0), n as i64);
     t.eq(b"reply", recv_wait(fd, &mut buf, 2000).0, n as i64);
     t.eq(b"connect", connect(fd, LO, 0), 0);
-    let unspec = hk_syscall::SockAddrIn::new(0, 0, 0);
-    t.eq(
-        b"disconnect",
-        hk_syscall::sys_connect(fd, sa(&unspec), 16),
-        0,
-    );
+    t.eq(b"device", super::disconnect::bind_lo_dev(fd), 0);
+    t.eq(b"disconnect", super::disconnect::disconnect(fd), 0);
+    t.eq(b"no device", super::disconnect::dev_len(fd), 0);
     t.eq(b"unhashed", port(fd) as i64, 0);
     for round in 0..3 {
         t.eq(b"send again", send_to(fd, &req[..n], LO, 0, 0), n as i64);
@@ -548,7 +545,7 @@ fn test_ping_rebind() {
             round,
         );
         t.ok(b"rebound", port(fd) != 0, 0);
-        hk_syscall::sys_connect(fd, sa(&unspec), 16);
+        super::disconnect::disconnect(fd);
     }
     close(fd);
     t.done();
