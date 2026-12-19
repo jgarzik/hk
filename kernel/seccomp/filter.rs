@@ -175,7 +175,7 @@ impl SeccompFilter {
     ) -> Result<Arc<Self>, KernelError> {
         classic::check(&insns)?;
         check_filter(&mut insns)?;
-        let prog = convert::convert(&insns, &convert::SECCOMP)?;
+        let prog = convert::convert(&insns)?;
         let mut total = prog.len();
         let mut f = prev.as_ref();
         while let Some(cur) = f {

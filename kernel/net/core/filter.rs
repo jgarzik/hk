@@ -177,7 +177,7 @@ impl Filter {
     /// for `SO_GET_FILTER`.
     pub fn new(insns: Vec<Insn>) -> Result<Self, KernelError> {
         classic::check(&insns)?;
-        let prog = convert::convert(&insns, &convert::SOCKET)?;
+        let prog = convert::convert(&insns)?;
         Ok(Self {
             inner: FilterProg::Classic { prog, orig: insns },
         })

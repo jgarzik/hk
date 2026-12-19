@@ -15,14 +15,13 @@
 //! loads; packet bytes, the packet length and ancillary values are calls
 //! to internal helpers (`helper::*`, not callable from bpf(2)) that
 //! return -1 when a load is out of range, which ends the program with 0.
-//! The result is checked by the verifier (`SECCOMP`, `SOCKET` kinds).
+//! The unit tests check the results with the verifier.
 //!
 //! No locks: pure functions over the caller's data.
 
 use super::classic::{self, Insn, ad};
 use super::insn::*;
 use super::interp;
-use super::verifier::{self, CtxAccess, HelperProto, Kind};
 use crate::util::error::KernelError;
 use crate::util::kmem::KVec;
 
@@ -44,26 +43,6 @@ pub mod helper {
     /// Packet length
     pub const LEN: i32 = -5;
 }
-
-/// seccomp: the context is seccomp_data, no helpers
-pub const SECCOMP: Kind = Kind {
-    ctx: CtxAccess::Flat(64),
-    helpers: &[],
-    unreachable_ok: true,
-};
-
-/// Socket filters: everything through helpers, no context
-pub const SOCKET: Kind = Kind {
-    ctx: CtxAccess::Flat(0),
-    helpers: &[
-        HelperProto::scalar(helper::LD_B, 1),
-        HelperProto::scalar(helper::LD_H, 1),
-        HelperProto::scalar(helper::LD_W, 1),
-        HelperProto::scalar(helper::ANC, 1),
-        HelperProto::scalar(helper::LEN, 0),
-    ],
-    unreachable_ok: true,
-};
 
 /// Longest conversion of one classic instruction
 const MAX_EXPAND: usize = 12;
@@ -320,9 +299,12 @@ fn pass(
     Ok(len)
 }
 
-/// Convert a checked classic program (Linux bpf_convert_filter), then
-/// verify the result as a program of `kind`
-pub fn convert(prog: &[Insn], kind: &Kind) -> Result<alloc::vec::Vec<BpfInsn>, KernelError> {
+/// Convert a checked classic program (Linux bpf_convert_filter). The
+/// result is not verified, as in Linux: anyone may attach a filter, and
+/// one made for it keeps the verifier busy to its complexity limit. It
+/// is safe to run without (the interpreter checks every access, and
+/// jumps only go forward)
+pub fn convert(prog: &[Insn]) -> Result<alloc::vec::Vec<BpfInsn>, KernelError> {
     let mut starts = KVec::try_with_capacity(prog.len())?;
     let len = pass(prog, None, &mut starts, None)?;
     let mut out = KVec::try_with_capacity(len)?;
@@ -332,13 +314,6 @@ pub fn convert(prog: &[Insn], kind: &Kind) -> Result<alloc::vec::Vec<BpfInsn>, K
         &mut KVec::new(),
         Some(&mut out),
     )?;
-    // Defense in depth: a converter bug is refused here, not run. A
-    // program too complex to verify is still safe to run (the
-    // interpreter checks every access, and jumps only go forward)
-    match verifier::verify(out.as_slice(), kind, usize::MAX) {
-        Ok(_) | Err(KernelError::ArgListTooLong) | Err(KernelError::OutOfMemory) => {}
-        Err(_) => return Err(KernelError::InvalidArgument),
-    }
     Ok(out.into_vec())
 }
 

@@ -541,11 +541,15 @@ impl BpfMapOps for BpfHashMap {
 
     /// Linux htab_map_get_next_key: the element after `key` in its
     /// bucket, else the first of the next non-empty bucket; a key not in
-    /// the map (or none) starts from the first bucket
+    /// the map (or none) starts from the first bucket. The buckets are
+    /// walked `SCAN` at a time under the lock (Linux: under RCU), so a
+    /// nearly empty map of many does not keep interrupts off
     fn get_next_key(&self, key: Option<&[u8]>, out: &mut [u8]) -> bool {
         if out.len() != self.key_size as usize {
             return false;
         }
+        /// Buckets looked at with interrupts off
+        const SCAN: usize = 4096;
         let t = self.data.lock();
         let found = key
             .filter(|k| k.len() == self.key_size as usize)
@@ -553,16 +557,29 @@ impl BpfMapOps for BpfHashMap {
                 let h = t.key_hash(k);
                 Some((self.find(&t, k, h)?, t.bucket(h)))
             });
-        let next = match found {
-            Some((e, _)) if t.next[e as usize] != NIL => Some(t.next[e as usize]),
-            Some((_, b)) => t.buckets[b + 1..].iter().copied().find(|&e| e != NIL),
-            None => t.buckets.iter().copied().find(|&e| e != NIL),
+        let mut b = match found {
+            Some((e, _)) if t.next[e as usize] != NIL => {
+                out.copy_from_slice(self.key_of(&t, t.next[e as usize]));
+                return true;
+            }
+            Some((_, b)) => b + 1,
+            None => 0,
         };
-        let Some(e) = next else {
-            return false;
-        };
-        out.copy_from_slice(self.key_of(&t, e));
-        true
+        drop(t);
+        loop {
+            let t = self.data.lock();
+            let end = (b + SCAN).min(t.buckets.len());
+            if let Some(&e) = t.buckets[b..end].iter().find(|&&e| e != NIL) {
+                out.copy_from_slice(self.key_of(&t, e));
+                return true;
+            }
+            if end == t.buckets.len() {
+                return false;
+            }
+            drop(t);
+            b = end;
+            crate::task::percpu::cond_resched();
+        }
     }
 
     fn map_type(&self) -> u32 {

@@ -721,14 +721,40 @@ fn seccomp_rewrite(p: &mut [CInsn]) {
     }
 }
 
+/// seccomp: the context is seccomp_data, no helpers
+const SECCOMP: Kind = Kind {
+    ctx: CtxAccess::Flat(64),
+    helpers: &[],
+    unreachable_ok: true,
+};
+
+/// Socket filters: everything through helpers, no context
+const SOCKET: Kind = Kind {
+    ctx: CtxAccess::Flat(0),
+    helpers: &[
+        HelperProto::scalar(convert::helper::LD_B, 1),
+        HelperProto::scalar(convert::helper::LD_H, 1),
+        HelperProto::scalar(convert::helper::LD_W, 1),
+        HelperProto::scalar(convert::helper::ANC, 1),
+        HelperProto::scalar(convert::helper::LEN, 0),
+    ],
+    unreachable_ok: true,
+};
+
+/// `p` converted, the result verified as a program of `kind`
+fn conv(p: &[CInsn], kind: &Kind) -> Result<Vec<BpfInsn>, KernelError> {
+    let e = convert::convert(p)?;
+    verify(&e, kind, usize::MAX)?;
+    Ok(e)
+}
+
 #[test]
 fn differential_socket() {
     let mut r = Rng(0x1234_5678_9abc_def1);
     for _ in 0..3000 {
         let p = gen_prog(&mut r, false);
         cl::check(&p).unwrap();
-        let e = convert::convert(&p, &convert::SOCKET).unwrap();
-        assert!(super::verifier::verify(&e, &convert::SOCKET, usize::MAX).is_ok());
+        let e = conv(&p, &SOCKET).unwrap();
         for _ in 0..4 {
             let n = r.below(48) as usize;
             let data = (0..n).map(|_| r.next() as u8).collect();
@@ -748,8 +774,7 @@ fn differential_seccomp() {
         let mut p = gen_prog(&mut r, true);
         cl::check(&p).unwrap();
         seccomp_rewrite(&mut p);
-        let e = convert::convert(&p, &convert::SECCOMP).unwrap();
-        assert!(super::verifier::verify(&e, &convert::SECCOMP, usize::MAX).is_ok());
+        let e = conv(&p, &SECCOMP).unwrap();
         for _ in 0..4 {
             let mut w = [0u8; 64];
             for b in &mut w {
@@ -765,7 +790,7 @@ fn differential_seccomp() {
 #[test]
 fn convert_lengths() {
     use cl::*;
-    let len = |p: &[CInsn]| convert::convert(p, &convert::SECCOMP).unwrap().len();
+    let len = |p: &[CInsn]| conv(p, &SECCOMP).unwrap().len();
     // Prologue 3; RET K is two instructions; RET A one
     assert_eq!(len(&[c(RET | K, 0, 0, 0)]), 5);
     assert_eq!(len(&[c(RET | A, 0, 0, 0)]), 4);
@@ -799,7 +824,7 @@ fn convert_unreachable() {
         c(RET | A, 0, 0, 0),
     ];
     cl::check(&p).unwrap();
-    let e = convert::convert(&p, &convert::SECCOMP).unwrap();
+    let e = conv(&p, &SECCOMP).unwrap();
     assert_eq!(convert::run(&e, &[0; 64], &Words([0; 64])), 1);
 }
 
@@ -818,7 +843,7 @@ fn convert_udhcpc() {
         c(RET | K, 0, 0, 0x7fff_ffff),
         c(RET | K, 0, 0, 0),
     ];
-    let e = convert::convert(&p, &convert::SOCKET).unwrap();
+    let e = conv(&p, &SOCKET).unwrap();
     let pkt = |dport: u16, frag: u16, n: usize| {
         let mut d = alloc::vec![0u8; 28];
         d[0] = 0x45;
