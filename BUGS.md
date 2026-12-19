@@ -211,6 +211,11 @@ always computes it.
 A device MTU below 68 does not take IPv4 off the device (Linux
 inetdev_event NETDEV_CHANGEMTU: inetdev_destroy unless inetdev_valid_mtu).
 
+The wait for an unregistered device (`rtnl.rs take_free`, OWNER_REFS)
+allows one reference more than the todo list's, its owner's; a dummy or
+veth made over netlink has no owner, so one reference leaked to such a
+device goes unnoticed (Linux netdev_refcnt_read counts every one).
+
 ## netns_cleanup selftest fails on many CPUs
 
 **Location**: `selftest.rs` (`netns_cleanup`)
@@ -230,11 +235,6 @@ Devices and interrupts:
   drops them (Linux virtnet_set_rx_mode).
 
 IPv4, ARP and routing:
-- **Deleting a device that is one hop of a multipath route hangs**
-  (`inet/fib.rs fib_sync_down_dev`): only that hop dies and keeps its
-  device reference, so `netdev_run_todo` waits forever. Linux drops the
-  whole route on NETDEV_UNREGISTER. Also after the device moved to
-  another namespace.
 - Routes are not ordered by TOS: a TOS-0 route hides one with a TOS for
   the same prefix (Linux fib_find_alias).
 - A gateway is not looked up in the route's own table first (Linux

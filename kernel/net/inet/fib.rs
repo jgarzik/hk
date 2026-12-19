@@ -1361,9 +1361,16 @@ fn fib_sync_down_addr(_rtnl: &RtnlGuard, net: &NetNamespace, local: Ipv4Addr) ->
 /// NETDEV_DOWN / NETDEV_UNREGISTER): all of them when `force`, else all
 /// but host-scope ones (local addresses stay reachable on a down
 /// device); for multipath routes, marks only matching hops dead and kills
-/// the route only when all hops are dead. Returns how many routes went dead.
-fn fib_sync_down_dev(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, force: bool) -> usize {
-    let idx = dev.ifindex();
+/// the route only when all hops are dead, or when the device leaves
+/// (`unregister`: a hop kept would hold it for ever). Returns how many
+/// routes went dead.
+fn fib_sync_down_dev(
+    _rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &NetDevice,
+    force: bool,
+    unregister: bool,
+) -> usize {
     net.fib.mark_dead(None, false, |e| {
         if e.nh_obj.is_some() || e.nexthops.is_empty() {
             return false;
@@ -1371,13 +1378,18 @@ fn fib_sync_down_dev(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, for
         if !force && e.scope == RT_SCOPE_HOST {
             return false;
         }
-        let mut any_marked = false;
-        for nh in &e.nexthops {
-            if nh.oif() == idx && nh.mark_dead() {
-                any_marked = true;
-            }
+        let mine = |nh: &&FibNh| core::ptr::eq(Arc::as_ptr(&nh.dev), dev);
+        // Every hop of it is marked
+        if e.nexthops
+            .iter()
+            .filter(mine)
+            .filter(|nh| nh.mark_dead())
+            .count()
+            == 0
+        {
+            return unregister && e.nexthops.iter().any(|nh| mine(&nh));
         }
-        any_marked && e.nexthops.iter().all(FibNh::is_dead)
+        unregister || e.nexthops.iter().all(FibNh::is_dead)
     })
 }
 
@@ -1439,10 +1451,18 @@ fn fib_flush(_rtnl: &RtnlGuard, net: &NetNamespace, announce: usize) {
 }
 
 /// Drop the routes through `dev` (Linux fib_disable_ip): all of them
-/// when `force`, else all but host-scope ones; like Linux, no
-/// RTM_DELROUTE is sent for these. Its ARP entries go too (arp_ifdown).
-pub fn fib_disable_ip(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, force: bool) {
-    if fib_sync_down_dev(rtnl, net, dev, force) > 0 {
+/// when `force`, else all but host-scope ones; with `unregister` also
+/// the multipath routes with other hops (Linux event ==
+/// NETDEV_UNREGISTER). Like Linux, no RTM_DELROUTE is sent for these.
+/// Its ARP entries go too (arp_ifdown).
+pub fn fib_disable_ip(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &NetDevice,
+    force: bool,
+    unregister: bool,
+) {
+    if fib_sync_down_dev(rtnl, net, dev, force, unregister) > 0 {
         fib_flush(rtnl, net, 0);
     }
     crate::net::arp::arp_tbl().flush_dev(dev);
@@ -1453,7 +1473,7 @@ pub fn fib_disable_ip(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, for
 pub fn fib_inetaddr_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, ifa: &InIfaddr) {
     fib_del_ifaddr(rtnl, net, dev, ifa, None);
     if !dev.in_dev().has_addrs() {
-        fib_disable_ip(rtnl, net, dev, true);
+        fib_disable_ip(rtnl, net, dev, true, false);
     }
 }
 

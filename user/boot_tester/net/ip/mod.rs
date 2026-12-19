@@ -11,6 +11,7 @@ use crate::net::packet::{ETH_P_ALL, PACKET_OUTGOING, Sll, bound, find, sendto_ll
 use crate::net::raw::csum;
 use crate::net::vdev::create_veth_req;
 
+mod fib;
 mod input;
 mod pmtu;
 
@@ -29,6 +30,7 @@ pub fn run_tests() {
     crate::helpers::println(b"=== IPv4 Input, Output and Route Tests ===");
     input::run_tests();
     pmtu::run_tests();
+    fib::run_tests();
 }
 
 /// The pair, set up

@@ -766,7 +766,7 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 /// it go, except host-scope (local) ones, and its ARP entries
 pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, false);
-    fib::fib_disable_ip(rtnl, net, dev, false);
+    fib::fib_disable_ip(rtnl, net, dev, false, false);
 }
 
 /// Device unregistered (Linux inetdev_event NETDEV_UNREGISTER ->
@@ -779,7 +779,7 @@ pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice
         inet_del_ifa_inner(rtnl, net, dev, &ifa, NlInfo::default(), true);
     }
     crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, true);
-    fib::fib_disable_ip(rtnl, net, dev, true);
+    fib::fib_disable_ip(rtnl, net, dev, true, true);
 }
 
 /// `dev` was renamed (Linux inetdev_event NETDEV_CHANGENAME, RTNL
