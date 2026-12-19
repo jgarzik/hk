@@ -946,6 +946,19 @@ takes only the latter.
   `ttyUSB0`, but has no usb-serial bus, no baud rate or modem control
   requests, and the bulk IN endpoint is never read.
 
+## /proc/<pid>/smaps gaps
+
+**Location**: `kernel/fs/proc/task_mmu.rs`
+
+- File pages have no map count (Linux folio_add_file_rmap): how many
+  PTEs map one is taken from its reference count, so a page under I/O or
+  otherwise held counts as shared meanwhile.
+- A tmpfs page swapped out and no longer in the page table is not in
+  `Swap` (Linux smaps_pte_hole_lookup, shmem_swap_usage).
+- `LazyFree` is 0: MADV_FREE frees at once.
+- `smaps_rollup` of a task without an address space reads as empty, not
+  ESRCH. There is no `numa_maps` or `pagemap`.
+
 ## /proc/interrupts and /proc/cpuinfo
 
 **Location**: `kernel/irq.rs` (`proc_interrupts`),

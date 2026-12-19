@@ -32,6 +32,7 @@ mod opts;
 mod proc_net;
 mod proc_sysctl;
 pub mod seq;
+mod task_mmu;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -1636,7 +1637,14 @@ fn pid_content(file: Option<&File>, t: &TaskRef, g: PidGen) -> Result<Vec<u8>, K
 /// fs/proc/base.c tgid_base_stuff), generator
 const PID_FILES: &[(&str, u64, u16, PidGen)] = &[
     ("cgroup", 102, 0o444, PidGen::Pub(gen_cgroup_content)),
-    ("maps", 103, 0o444, PidGen::Mm(gen_maps)),
+    ("maps", 103, 0o444, PidGen::Mm(task_mmu::gen_maps)),
+    ("smaps", 122, 0o444, PidGen::Mm(task_mmu::gen_smaps)),
+    (
+        "smaps_rollup",
+        123,
+        0o444,
+        PidGen::Mm(task_mmu::gen_smaps_rollup),
+    ),
     ("status", 105, 0o444, PidGen::Ns(array::gen_status)),
     ("stat", 106, 0o444, PidGen::Ns(array::gen_stat)),
     ("cmdline", 107, 0o444, PidGen::Pub(array::gen_cmdline)),
@@ -1953,72 +1961,6 @@ fn pid_link_path(t: &TaskRef, k: PidLinkKind) -> Result<crate::fs::Path, KernelE
             exe.ok_or(KernelError::NotFound)
         }
     }
-}
-
-/// /proc/<pid>/maps: one line per VMA (Linux show_map_vma)
-fn gen_maps(m: &crate::mm::Mm) -> Result<Vec<u8>, KernelError> {
-    let g = m.mmap_read_killable()?;
-    maps_of(&g)
-}
-
-/// /proc/<pid>/maps of `mm`, its mmap_lock held: each line is bounded
-/// (a name is at most PATH_MAX), the whole grows with the VMA count
-/// through a fallible buffer (ENOMEM)
-fn maps_of(mm: &crate::mm::MmStruct) -> Result<Vec<u8>, KernelError> {
-    use crate::mm::{PROT_EXEC, PROT_READ, PROT_WRITE, VM_GROWSDOWN, VM_SHARED};
-    use alloc::fmt::Write;
-    let mut out = crate::util::kmem::KVec::new();
-    let (start_brk, brk) = (mm.get_start_brk(), mm.get_brk());
-    for v in mm.iter() {
-        let bit = |b: bool, c: char| if b { c } else { '-' };
-        let (ino, dev, name) = match &v.file {
-            Some(f) => {
-                let ino = f.get_inode().map(|i| i.ino).unwrap_or(0);
-                // seq_file_path(m, file, "\n"): a newline in a name
-                // cannot start a forged line
-                let mut p = Vec::new();
-                let name = f
-                    .f_path()
-                    .and_then(|fp| super::dentry::d_path_link(&fp).ok());
-                super::name::mangle(&mut p, &name.unwrap_or_default(), b"\n");
-                (ino, "00:00", p)
-            }
-            None if v.flags & VM_GROWSDOWN != 0 => (0, "00:00", b"[stack]".to_vec()),
-            None if v.flags & crate::mm::VM_SIGPAGE != 0 => (0, "00:00", b"[sigpage]".to_vec()),
-            None if v.start >= start_brk
-                && v.end <= brk.next_multiple_of(4096)
-                && brk > start_brk =>
-            {
-                (0, "00:00", b"[heap]".to_vec())
-            }
-            None => (0, "00:00", Vec::new()),
-        };
-        let mut line = String::new();
-        let _ = write!(
-            line,
-            "{:08x}-{:08x} {}{}{}{} {:08x} {} {} ",
-            v.start,
-            v.end,
-            bit(v.prot & PROT_READ != 0, 'r'),
-            bit(v.prot & PROT_WRITE != 0, 'w'),
-            bit(v.prot & PROT_EXEC != 0, 'x'),
-            if v.flags & VM_SHARED != 0 { 's' } else { 'p' },
-            if v.file.is_some() { v.offset } else { 0 },
-            dev,
-            ino
-        );
-        let mut line = line.into_bytes();
-        if !name.is_empty() {
-            line.resize(line.len().max(73), b' ');
-            line.extend_from_slice(&name);
-        }
-        while line.last() == Some(&b' ') {
-            line.pop();
-        }
-        line.push(b'\n');
-        out.try_extend_from_slice(&line)?;
-    }
-    Ok(out.into_vec())
 }
 
 /// The cgroup path of task `t`, seen from the reader's cgroup namespace

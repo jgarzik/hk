@@ -14,6 +14,7 @@ pub mod proc_hidepid;
 pub mod proc_pid;
 pub mod proc_seq;
 pub mod procfs_access;
+pub mod smaps;
 pub mod sysctl;
 pub mod sysfs;
 pub mod sysinfo;
