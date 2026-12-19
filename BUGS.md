@@ -266,8 +266,9 @@ Netlink (`net/netlink/`):
 - Strict dumps: the route filter ignores protocol, type and RTA_OIF, a
   missing table is empty and not ENOENT, and IFLA_TARGET_NETNSID is
   ignored for links.
-- RTM_NEWLINK that fails to configure leaves the new dummy or veth
-  registered; a new link is announced before and after its flags.
+- A new link is announced before and after its flags. A veth whose peer
+  is asked to be up is created (Linux: ENOTCONN, the peer being opened
+  before the pair is tied, `create_veth`).
 - Low: a dump part is lost silently when its `Arc` cannot be allocated;
   dump parts pass the socket filter by.
 

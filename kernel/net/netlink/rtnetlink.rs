@@ -1127,6 +1127,7 @@ fn create_dummy(
     tnet.passive()
         .register_device_at(Arc::clone(&dev), ifm.index)?;
     configure_created_link(r, tnet, &dev, ifm, nl)
+        .inspect_err(|_| rtnl::unregister_netdevice(r, &dev))
 }
 
 /// Create and register a `veth` pair (Linux `veth_newlink`).
@@ -1256,8 +1257,11 @@ fn create_veth(
     peer.linkwatch_init();
     dev.linkwatch_init();
 
-    configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default())?;
-    configure_created_link(r, tnet, &dev, ifm, nl)
+    // A failure takes both ends down (Linux err_configure_peer,
+    // rtnl_newlink_create's out_unregister)
+    configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default())
+        .and_then(|()| configure_created_link(r, tnet, &dev, ifm, nl))
+        .inspect_err(|_| rtnl::unregister_netdevice(r, &dev))
 }
 
 /// Linux validate_linkmsg: hardware addresses at least the device's
