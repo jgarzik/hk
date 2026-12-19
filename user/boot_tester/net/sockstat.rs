@@ -27,13 +27,13 @@ use crate::net::tcp_xfer::{accept, listener, wait_child};
 const IPPROTO_ICMP: i32 = 1;
 
 /// The file's text
-struct Stat {
+pub(super) struct Stat {
     buf: [u8; 1024],
     len: usize,
 }
 
 impl Stat {
-    fn read() -> Option<Stat> {
+    pub(super) fn read() -> Option<Stat> {
         let mut s = Stat {
             buf: [0; 1024],
             len: 0,
@@ -48,7 +48,7 @@ impl Stat {
 
     /// Field `name` of the line tagged `tag` ("TCP:"): the number after
     /// the name
-    fn get(&self, tag: &[u8], name: &[u8]) -> Option<i64> {
+    pub(super) fn get(&self, tag: &[u8], name: &[u8]) -> Option<i64> {
         let line = self.buf[..self.len]
             .split(|&b| b == b'\n')
             .find(|l| l.starts_with(tag))?;

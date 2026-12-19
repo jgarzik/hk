@@ -2182,15 +2182,20 @@ impl TcpSock {
         }
     }
 
-    /// Wait for the close handshake up to SO_LINGER seconds (Linux
-    /// sk_stream_wait_close); an exiting task does not wait (Linux
-    /// inet_release: no linger time under PF_EXITING)
-    fn linger_wait(&self) {
-        let secs = match self.sk.linger() {
-            Some(s) if s != 0 && !crate::task::exit::current_exiting() => s,
-            _ => return,
-        };
-        let ns = u64::from(secs) * 1_000_000_000;
+    /// SO_LINGER's time in ns, if close() waits; an exiting task does
+    /// not (Linux inet_release: no linger time under PF_EXITING)
+    fn linger_time(&self) -> Option<u64> {
+        match self.sk.linger() {
+            Some(s) if s != 0 && !crate::task::exit::current_exiting() => {
+                Some(u64::from(s) * 1_000_000_000)
+            }
+            _ => None,
+        }
+    }
+
+    /// Wait for the close handshake up to `ns` (Linux
+    /// sk_stream_wait_close), the socket not an orphan yet
+    fn linger_wait(&self, ns: u64) {
         let _ = self.sk.wait(ns, || {
             !matches!(
                 self.state(),
@@ -2911,13 +2916,21 @@ impl ProtoOps for TcpSock {
     /// Last close (Linux tcp_close)
     fn release(&self) {
         let linger0 = self.sk.linger() == Some(0);
+        let linger = self.linger_time();
+        // The linger time over (Linux adjudge_to_death)
+        let adjudge = |g: &mut Inner, out: &mut Out| {
+            orphan(g);
+            g.cb.adjudge(now_ms(), out);
+            if g.cb.state == TcpState::Closed {
+                out.done = true;
+            }
+        };
         self.step(|g, out| {
             // As the owner, as every write of the shutdown bits (Linux
             // __tcp_close under lock_sock)
             self.sk.set_shutdown(SHUTDOWN_MASK);
-            g.cb.orphan = true;
-            g.orphan.get_or_insert_with(mem::Orphan::new);
             if g.cb.state == TcpState::Listen {
+                orphan(g);
                 self.sk.set_flag(sf::ACCEPTCONN, false);
                 self.sk
                     .net
@@ -2932,13 +2945,17 @@ impl ProtoOps for TcpSock {
                 }
                 return;
             }
-            g.cb.close(linger0, now_ms(), out);
-            if g.cb.state == TcpState::Closed {
-                out.done = true;
+            g.cb.close_start(linger0, now_ms(), out);
+            if linger.is_none() {
+                adjudge(g, out);
             }
         });
         dev::netif_rx_flush_local();
-        self.linger_wait();
+        if let Some(ns) = linger {
+            self.linger_wait(ns);
+            self.step(adjudge);
+            dev::netif_rx_flush_local();
+        }
     }
 
     /// Linux inet_bind for TCP

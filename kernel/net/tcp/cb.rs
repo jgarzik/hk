@@ -2059,13 +2059,18 @@ impl TcpCb {
         true
     }
 
-    /// The user closed the socket (Linux tcp_close): unread data resets
-    /// in any state, then `linger0` (SO_LINGER {1, 0}) aborts as
-    /// tcp_disconnect, else the sending side closes (SYN_RECEIVED of a
-    /// simultaneous open included: FIN_WAIT_1 and a FIN). The
-    /// connection lives on as an orphan.
+    /// The user closed the socket, without an SO_LINGER wait
+    #[cfg(test)]
     pub fn close(&mut self, linger0: bool, now: u64, out: &mut Out) {
-        self.orphan = true;
+        self.close_start(linger0, now, out);
+        self.adjudge(now, out);
+    }
+
+    /// Linux __tcp_close up to its wait for the linger time: unread data
+    /// resets in any state, then `linger0` (SO_LINGER {1, 0}) aborts as
+    /// tcp_disconnect, else the sending side closes (SYN_RECEIVED of a
+    /// simultaneous open included: FIN_WAIT_1 and a FIN)
+    pub fn close_start(&mut self, linger0: bool, now: u64, out: &mut Out) {
         self.rcv_shut = true;
         let unread = self.rcv_bytes != 0;
         match self.state {
@@ -2084,8 +2089,14 @@ impl TcpCb {
                 self.shutdown_wr(now, out);
             }
         }
-        // Linux __tcp_close's adjudge_to_death: an orphan's FIN_WAIT_2
-        // ends at once with TCP_LINGER2 negative
+    }
+
+    /// Linux __tcp_close's adjudge_to_death, the linger time over: the
+    /// connection lives on as an orphan, in FIN_WAIT_2 for tcp_fin_time
+    /// (it ends at once with TCP_LINGER2 negative)
+    pub fn adjudge(&mut self, now: u64, out: &mut Out) {
+        self.tick(now);
+        self.orphan = true;
         if self.state == TcpState::FinWait2 && self.opts.linger2 < 0 {
             self.send_reset(out);
             self.set_closed(out);

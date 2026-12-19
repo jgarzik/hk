@@ -25,6 +25,7 @@ pub fn run_tests() {
     test_close_linger();
     test_dup2_linger();
     test_exit_linger();
+    test_linger_not_orphan();
     test_reset_poll_err();
 }
 
@@ -248,6 +249,43 @@ fn test_exit_linger() {
     close(p[0]);
     close(p[1]);
     close(l);
+    t.done();
+}
+
+/// A close that lingers is no orphan until the linger time is over
+/// (Linux __tcp_close: tcp_orphan_count_inc after sk_stream_wait_close)
+fn test_linger_not_orphan() {
+    let orphans = || {
+        crate::net::sockstat::Stat::read()
+            .and_then(|s| s.get(b"TCP:", b"orphan"))
+            .unwrap_or(-1)
+    };
+    let mut t = T::new(b"TCP_LINGER_NOT_ORPHAN");
+    let mut p = [-1i32; 2];
+    sys_pipe(p.as_mut_ptr());
+    let pid = sys_fork();
+    if pid == 0 {
+        let (_l, c, _s) = stuck_conn();
+        sys_write(p[1] as u64, b"x".as_ptr(), 1);
+        let t0 = now_ms();
+        close(c);
+        sys_exit(u64::from(now_ms() - t0 < 3000));
+    }
+    let mut b = [0u8; 1];
+    sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+    let before = orphans();
+    msleep(500);
+    // Others may end meanwhile
+    let during = orphans();
+    t.ok(b"sockstat", before >= 0, before);
+    t.ok(
+        b"orphans while lingering",
+        during <= before,
+        during - before,
+    );
+    t.eq(b"lingered", wait_child(pid) as i64, 0);
+    close(p[0]);
+    close(p[1]);
     t.done();
 }
 

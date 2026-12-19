@@ -310,8 +310,11 @@ Sockets and poll:
   ignores them.
 
 TCP (`net/tcp/`):
-- A lingering close counts as an orphan; a retransmit that finds no
-  memory backs off.
+- A segment or window probe that the device queue drops is not noticed:
+  Linux tcp_transmit_skb reduces cwnd (tcp_enter_cwr), and the
+  retransmit and probe timers try again after 500 ms without backing off
+  (TCP_RESOURCE_PROBE_INTERVAL). hk's control block hands its segments
+  over (`Out`) before their fate is known.
 - The ACK of a FIN in ESTABLISHED is sent at once (Linux tcp_fin enters
   pingpong mode, so it may be delayed and ride on the reply).
 

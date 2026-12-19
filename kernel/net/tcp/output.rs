@@ -782,6 +782,9 @@ impl TcpCb {
             clone_data(s, gfp).map(|c| (c, fl, s.tcp().pcount()))
         }) else {
             self.net_stat(LINUX_MIB_TCPRETRANSFAIL);
+            // "To avoid taking spuriously low RTT samples based on a
+            // timestamp for a transmit that never happened"
+            self.rtx_with(seq, |s| s.tcp_mut().sacked |= tag::EVER_RETRANS);
             return None;
         };
         let n = clone.len();
