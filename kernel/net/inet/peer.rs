@@ -20,7 +20,7 @@
 //! seqlock without the lock first; hk always takes it.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::ipv4::Ipv4Addr;
@@ -56,19 +56,29 @@ pub struct InetPeer {
     /// rate_tokens, rate_last: as there, two CPUs at once may both
     /// spend the same credit)
     rate_tokens: AtomicU64,
-    rate_last: AtomicU64,
+    rate_last: AtomicI64,
     /// Last looked up, ms (Linux dtime)
     dtime: AtomicU64,
 }
 
+/// The clock as a signed count: a peer's times may be before the boot
+fn ms(now: u64) -> i64 {
+    now.cast_signed()
+}
+
+/// ms from `last` to `now`, 0 if another CPU was there later
+fn since(last: i64, now: u64) -> u64 {
+    u64::try_from(ms(now) - last).unwrap_or(0)
+}
+
 impl InetPeer {
     /// New at `now`, with a full burst (Linux inet_getpeer: rate_last
-    /// 60 s back)
+    /// 60 s back, which in the first minute is before the boot)
     fn new(now: u64) -> Self {
         Self {
             rid: AtomicU32::new(0),
             rate_tokens: AtomicU64::new(0),
-            rate_last: AtomicU64::new(now.saturating_sub(60_000)),
+            rate_last: AtomicI64::new(ms(now) - 60_000),
             dtime: AtomicU64::new(now),
         }
     }
@@ -78,9 +88,9 @@ impl InetPeer {
     pub fn xrlim_allow(&self, now: u64, timeout: u64) -> bool {
         let old = self.rate_tokens.load(Relaxed);
         let mut tokens = old;
-        let delta = now.saturating_sub(self.rate_last.load(Relaxed));
+        let delta = since(self.rate_last.load(Relaxed), now);
         if delta != 0 {
-            self.rate_last.store(now, Relaxed);
+            self.rate_last.store(ms(now), Relaxed);
             tokens = (tokens + delta).min(XRLIM_BURST * timeout);
         }
         let ok = tokens >= timeout;
@@ -269,5 +279,15 @@ mod tests {
         assert_eq!(ttl(0, 4096), 600_000);
         assert_eq!(ttl(2048, 4096), 360_000);
         assert_eq!(ttl(4096, 4096), 0);
+    }
+
+    /// A peer met just after boot has its full burst too
+    #[test]
+    fn first_minute() {
+        for boot in [0, 1, 3000, 59_999, 60_000, 1 << 40] {
+            let p = InetPeer::new(boot);
+            let n = (0..10).filter(|_| p.xrlim_allow(boot, 1000)).count();
+            assert_eq!(n as u64, XRLIM_BURST, "{boot}");
+        }
     }
 }
