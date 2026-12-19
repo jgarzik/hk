@@ -14,6 +14,7 @@ use crate::net::vdev::create_veth_req;
 mod input;
 
 const SOCK_RAW: i32 = 3;
+const ETH_P_ARP: u16 = 0x0806;
 const ETH_P_IP: u16 = 0x0800;
 const IPPROTO_ICMP: u8 = 1;
 const IPPROTO_UDP: u8 = 17;
@@ -30,6 +31,7 @@ pub fn run_tests() {
 
 /// The pair, set up
 struct Wire {
+    nl: Nl,
     /// Link indices: the host's end, the wire's
     host: u32,
     wire: u32,
@@ -59,6 +61,7 @@ impl Wire {
         let mac = mac_of(&mut nl, host)?;
         let fd = bound(SOCK_RAW, ETH_P_ALL, wire as i32);
         (!t.failed()).then_some(Self {
+            nl,
             host,
             wire,
             fd,

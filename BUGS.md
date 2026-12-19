@@ -240,9 +240,6 @@ IPv4, ARP and routing:
   the same prefix (Linux fib_find_alias).
 - A gateway is not looked up in the route's own table first (Linux
   fib_check_nh_v4_gw).
-- ARP from a multicast sender MAC is dropped (Linux arp_process takes
-  it: Microsoft NLB), as are gratuitous replies within locktime and
-  ar_hrd 6 (arp_is_garp).
 - Path MTUs below min_pmtu keep DF, so nothing gets through (Linux
   locks the metric and drops DF).
 - base_reachable_time 0 makes the neighbour GC work requeue itself

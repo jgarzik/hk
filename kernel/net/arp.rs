@@ -30,6 +30,8 @@ use crate::net::skb::SkBuff;
 
 /// ARP hardware type: Ethernet
 pub const ARPHRD_ETHER: u16 = 1;
+/// ARP hardware type: IEEE 802.2, taken as Ethernet
+const ARPHRD_IEEE802: u16 = 6;
 
 /// ARP operation: Request
 pub const ARPOP_REQUEST: u16 = 1;
@@ -138,9 +140,6 @@ pub fn classify(
     }
     if tip.is_multicast() || tip.is_loopback() {
         return ArpAction::Drop("bad target");
-    }
-    if sha[0] & 1 != 0 || sha.iter().all(|&b| b == 0) {
-        return ArpAction::Drop("multicast or zero sender MAC");
     }
     let tip_local = addr_type(tip) == RouteType::Local;
     if sip.is_unspecified() {
@@ -275,7 +274,9 @@ fn arp_process(skb: Box<SkBuff>) {
     let Some(hdr) = <ArpHdr as crate::util::pod::FromBytes>::read_from(skb.data()) else {
         return;
     };
-    if hdr.hardware_type() != ARPHRD_ETHER || hdr.protocol_type() != 0x0800 {
+    if !matches!(hdr.hardware_type(), ARPHRD_ETHER | ARPHRD_IEEE802)
+        || hdr.protocol_type() != 0x0800
+    {
         return;
     }
     if hdr.ar_hln != 6 || hdr.ar_pln != 4 {
@@ -330,7 +331,7 @@ fn arp_process(skb: Box<SkBuff>) {
             } else {
                 nud::STALE
             };
-            let garp = op == ARPOP_REQUEST && tip == sip;
+            let garp = is_garp(&hdr);
             let flags = if garp || tbl.may_override(&n) {
                 upd::OVERRIDE
             } else {
@@ -339,6 +340,14 @@ fn arp_process(skb: Box<SkBuff>) {
             let _ = tbl.update(&n, Some(sha), state, flags, 0);
         }
     }
+}
+
+/// Gratuitous ARP: a sender announcing its own address, which replaces
+/// the known one even within locktime; a reply must also name the
+/// sender as its target (Linux arp_is_garp; the caller found the
+/// address unicast)
+fn is_garp(h: &ArpHdr) -> bool {
+    h.ar_sip == h.ar_tip && (h.operation() != ARPOP_REPLY || h.ar_tha == h.ar_sha)
 }
 
 /// The requester's entry, STALE with its address (Linux
@@ -629,14 +638,11 @@ mod tests {
             c(ARPOP_REQUEST, ip(10, 0, 2, 2), PEER, ip(127, 0, 0, 1)),
             ArpAction::Drop(_)
         ));
-        assert!(matches!(
-            c(ARPOP_REQUEST, ip(10, 0, 2, 2), [0xff; 6], me),
-            ArpAction::Drop(_)
-        ));
-        assert!(matches!(
-            c(ARPOP_REQUEST, ip(10, 0, 2, 2), [0; 6], me),
-            ArpAction::Drop(_)
-        ));
+        // A group address as the sender's MAC is fine (Microsoft NLB)
+        assert_eq!(
+            c(ARPOP_REQUEST, ip(10, 0, 2, 2), [3, 0xbf, 1, 2, 3, 4], me),
+            ArpAction::Reply
+        );
         assert!(matches!(
             c(3, ip(10, 0, 2, 2), PEER, me),
             ArpAction::Drop(_)

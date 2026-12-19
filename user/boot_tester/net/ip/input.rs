@@ -1,6 +1,7 @@
 //! What the host takes from the wire and how it answers
 
 use super::*;
+use crate::net::neigh_nl;
 use crate::net::packet::recv_ll;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::{self, ANY, SOL_IP, SOL_SOCKET, bind, close, cmsg_find, setint};
@@ -11,6 +12,8 @@ pub fn run_tests() {
     in_netns(b"ICMP_REPLY_DF", reply_df);
     in_netns(b"ICMP_EE_INFO", ee_info);
     in_netns(b"IP_FRAG_ECN", frag_ecn);
+    in_netns(b"ARP_SENDERS", arp_senders);
+    in_netns(b"ARP_GARP_REPLY", garp_reply);
 }
 
 /// A UDP socket on `port` of any address
@@ -200,5 +203,80 @@ fn frag_ecn(name: &'static [u8]) -> bool {
         t.eq(b"TOS", if r == 24 { tos } else { -1 }, want);
     }
     close(rx);
+    !t.failed()
+}
+
+/// An ARP packet's variable parts: operation, hardware type
+fn arp(op: u8, hrd: u8, sha: [u8; 6], sip: [u8; 4], tha: [u8; 6], tip: [u8; 4]) -> [u8; 28] {
+    let mut p = [0u8; 28];
+    p[..8].copy_from_slice(&[0, hrd, 8, 0, 6, 4, 0, op]);
+    p[8..14].copy_from_slice(&sha);
+    p[14..18].copy_from_slice(&sip);
+    p[18..24].copy_from_slice(&tha);
+    p[24..28].copy_from_slice(&tip);
+    p
+}
+
+/// Wait until the entry for `ip` has the address `ll`
+fn has_ll(w: &mut Wire, ip: [u8; 4], ll: [u8; 6]) -> bool {
+    for _ in 0..50 {
+        if neigh_nl::get(&mut w.nl, w.host, 0, ip).is_ok_and(|n| n.ll == Some(ll)) {
+            return true;
+        }
+        msleep(10);
+    }
+    false
+}
+
+/// Requests from a group address (Microsoft NLB) and of IEEE 802.2
+/// hardware type are answered (Linux arp_process)
+fn arp_senders(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut w) = Wire::new(&mut t) else {
+        return false;
+    };
+    let nlb = [0x03, 0xbf, 10, 66, 0, 9];
+    for (hrd, sha, sip) in [
+        (1u8, nlb, [10, 66, 0, 9]),
+        (6, [2, 0x66, 0, 0, 0, 8], [10, 66, 0, 8]),
+    ] {
+        let q = arp(1, hrd, sha, sip, [0; 6], ME);
+        w.put([0xff; 6], PEER_MAC, ETH_P_ARP, &q);
+        let mut r = [0u8; 28];
+        let n = w.next(ETH_P_ARP, 1000, &mut r, &|d| d[7] == 2);
+        t.eq(b"reply", n as i64, 28);
+        t.ok(b"to it", r[18..24] == sha, i64::from(r[18]));
+        t.ok(b"learnt", has_ll(&mut w, sip, sha), i64::from(hrd));
+    }
+    !t.failed()
+}
+
+/// A gratuitous reply replaces an address learnt less than locktime ago
+/// (Linux arp_is_garp); one that names another target does not
+fn garp_reply(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut w) = Wire::new(&mut t) else {
+        return false;
+    };
+    let ip = [10, 66, 0, 7];
+    let (a, b, c) = (
+        [2, 0x66, 0, 0, 0, 0xa],
+        [2, 0x66, 0, 0, 0, 0xb],
+        [2, 0x66, 0, 0, 0, 0xc],
+    );
+    // 10 s: the test must not outlast it
+    let lock = b"/proc/sys/net/ipv4/neigh/ip0/locktime\0";
+    t.ok(
+        b"locktime",
+        crate::proc::sysctl::write_file(lock, b"1000\n") > 0,
+        0,
+    );
+    w.put([0xff; 6], a, ETH_P_ARP, &arp(1, 1, a, ip, [0; 6], ME));
+    t.ok(b"learnt", has_ll(&mut w, ip, a), 0);
+    w.put([0xff; 6], b, ETH_P_ARP, &arp(2, 1, b, ip, [0; 6], ip));
+    msleep(100);
+    t.ok(b"no target: kept", has_ll(&mut w, ip, a), 0);
+    w.put([0xff; 6], c, ETH_P_ARP, &arp(2, 1, c, ip, c, ip));
+    t.ok(b"gratuitous: replaced", has_ll(&mut w, ip, c), 0);
     !t.failed()
 }
