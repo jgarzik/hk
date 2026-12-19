@@ -13,8 +13,8 @@ pub fn soft_retry(count: &mut u32, off: bool) -> bool {
     c <= MAX_SOFT_RETRY
 }
 
-pub fn spurious_success(quirks: u32, old_cc: u8) -> bool {
-    old_cc == Cc::SHORT_PACKET && quirks & crate::xhci::quirk::SPURIOUS_SUCCESS != 0
+pub fn spurious_success(quirks: crate::xhci::XhciQuirks, old_cc: u8) -> bool {
+    old_cc == Cc::SHORT_PACKET && quirks.contains(crate::xhci::XhciQuirks::SPURIOUS_SUCCESS)
 }
 
 #[cfg(not(test))]
@@ -34,11 +34,11 @@ pub mod imp {
     use super::{soft_retry, spurious_success};
     use crate::context::{endpoint_to_dci, ep_ctx_state};
     use crate::transfer::{CompletionCode as Cc, Trb, TrbType, bulk_trbs, td_remainder};
+    use crate::xhci::XhciQuirks;
     use crate::xhci::imp::{
         CmdRingState, Td, TdCancel, VirtEp, Xhci, XhciCommand, XhciState, ep_state, ir, op,
         poll_until, slot_trb, trb_type, usbsts, xhc_state, xhci_trace,
     };
-    use crate::xhci::quirk;
 
     const XHCI_CMD_DEFAULT_TIMEOUT_MS: u64 = 5000;
     const CMD_RING_ABORT: u64 = 1 << 2;
@@ -153,13 +153,15 @@ pub mod imp {
                 self.handle_event_trb(st, &ev);
                 n += 1;
                 if n > 32 {
-                    self.regs.rt.write64(ir::ERDP, st.event_ring.dequeue_phys());
+                    self.regs
+                        .rt
+                        .write64(ir::ERDP, st.event_ring.dequeue_dma().raw());
                     n = 0;
                 }
             }
             self.regs
                 .rt
-                .write64(ir::ERDP, st.event_ring.dequeue_phys() | ir::ERDP_EHB);
+                .write64(ir::ERDP, st.event_ring.dequeue_dma().raw() | ir::ERDP_EHB);
         }
 
         fn handle_event_trb(&self, st: &mut XhciState, ev: &Trb) {
@@ -748,7 +750,7 @@ pub mod imp {
                 ctx_state,
             };
             if ep.tds[ti].ep_type != EndpointType::Control {
-                let off = self.quirks & quirk::NO_SOFT_RETRY != 0;
+                let off = self.quirks.contains(XhciQuirks::NO_SOFT_RETRY);
                 match cc {
                     Cc::SUCCESS | Cc::SHORT_PACKET => ep.err_count = 0,
                     Cc::USB_TRANSACTION_ERROR if soft_retry(&mut ep.err_count, off) => {
@@ -1073,7 +1075,7 @@ pub mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::xhci::quirk;
+    use crate::xhci::XhciQuirks;
 
     #[test]
     fn soft_retry_and_spurious_success() {
@@ -1084,9 +1086,9 @@ mod tests {
         assert!(!soft_retry(&mut q, true));
         assert_eq!(q, 0);
 
-        let sp = quirk::SPURIOUS_SUCCESS;
+        let sp = XhciQuirks::SPURIOUS_SUCCESS;
         assert!(spurious_success(sp, Cc::SHORT_PACKET));
-        assert!(!spurious_success(0, Cc::SHORT_PACKET));
+        assert!(!spurious_success(XhciQuirks::EMPTY, Cc::SHORT_PACKET));
         assert!(!spurious_success(sp, Cc::SUCCESS));
     }
 }

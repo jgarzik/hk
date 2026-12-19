@@ -123,6 +123,21 @@ pub struct HkMsixHandler {
 }
 
 #[repr(C)]
+pub struct HkPciIrqVectors {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct HkPciIrqHandler {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct HkFirmware {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub struct HkIovDest {
     _opaque: [u8; 0],
 }
@@ -243,6 +258,15 @@ pub const HK_CON_PRINTBUFFER: u16 = 1 << 2;
 pub const HK_CON_CONSDEV: u16 = 1 << 3;
 
 pub const HK_PCI_ANY_ID: u32 = !0;
+
+pub const HK_PCI_IRQ_LEGACY: u32 = 1 << 0;
+pub const HK_PCI_IRQ_MSI: u32 = 1 << 1;
+pub const HK_PCI_IRQ_MSIX: u32 = 1 << 2;
+pub const HK_PCI_IRQ_ALL_TYPES: u32 = HK_PCI_IRQ_LEGACY | HK_PCI_IRQ_MSI | HK_PCI_IRQ_MSIX;
+
+pub const HK_PCI_IRQ_MODE_LEGACY: u32 = 0;
+pub const HK_PCI_IRQ_MODE_MSI: u32 = 1;
+pub const HK_PCI_IRQ_MODE_MSIX: u32 = 2;
 
 pub const HK_INPUT_BIT_EV: u32 = 0;
 pub const HK_INPUT_BIT_KEY: u32 = 1;
@@ -629,6 +653,17 @@ pub struct HkInputDevOps {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkBootFbInfo {
+    pub phys_addr: u64,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub format: u32,
+}
+
+#[repr(C)]
 pub struct HkDrmDev {
     _opaque: [u8; 0],
 }
@@ -920,6 +955,7 @@ unsafe extern "C" {
 
     // MMIO / DMA / IRQ
     pub fn hk_ioremap(phys: u64, len: usize) -> *mut u8;
+    pub fn hk_ioremap_wc(phys: u64, len: usize) -> *mut u8;
     pub fn hk_iounmap(virt: *mut u8, len: usize);
     pub fn hk_dma_alloc_coherent(
         dma_mask: u64,
@@ -1091,6 +1127,26 @@ unsafe extern "C" {
     ) -> *mut HkMsixHandler;
     pub fn hk_pci_msix_free_handler(handle: *mut HkMsixHandler);
     pub fn hk_pci_msix_free_vectors(vecs: *mut HkMsixVectors);
+    pub fn hk_pci_alloc_irq_vectors(
+        dev: *const HkDevice,
+        min_vecs: u32,
+        max_vecs: u32,
+        flags: u32,
+        err_out: *mut i32,
+    ) -> *mut HkPciIrqVectors;
+    pub fn hk_pci_irq_vectors_len(vecs: *const HkPciIrqVectors) -> usize;
+    pub fn hk_pci_irq_vectors_mode(vecs: *const HkPciIrqVectors) -> u32;
+    pub fn hk_pci_irq_vector(vecs: *const HkPciIrqVectors, index: usize) -> i32;
+    pub fn hk_pci_irq_vectors_request(
+        vecs: *const HkPciIrqVectors,
+        index: usize,
+        handler: unsafe extern "C" fn(u32, *mut c_void) -> i32,
+        ctx: *mut c_void,
+        drop_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
+        err_out: *mut i32,
+    ) -> *mut HkPciIrqHandler;
+    pub fn hk_pci_irq_vectors_free_handler(handle: *mut HkPciIrqHandler);
+    pub fn hk_pci_free_irq_vectors(vecs: *mut HkPciIrqVectors);
     pub fn hk_dma_map_single(dma_mask: u64, cpu_addr: *const u8, size: usize, dir: u32) -> u64;
     pub fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32);
 
@@ -1217,6 +1273,7 @@ unsafe extern "C" {
     pub fn hk_input_lookup_keycode(dev: *const HkInputDev, index: usize) -> u16;
 
     // 2D DRM / fbcon scanout devices
+    pub fn hk_boot_fb_info(out: *mut HkBootFbInfo) -> i32;
     pub fn hk_drm_register(
         cfg: *const HkDrmConfig,
         ops: *const HkDrmOps,
@@ -1225,6 +1282,21 @@ unsafe extern "C" {
     ) -> *mut HkDrmDev;
     pub fn hk_drm_unregister(dev: *const HkDrmDev);
     pub fn hk_drm_put(dev: *mut HkDrmDev);
+
+    // Firmware loader (`firmware_class`)
+    pub fn hk_request_firmware(
+        name: *const u8,
+        name_len: usize,
+        err_out: *mut i32,
+    ) -> *mut HkFirmware;
+    pub fn hk_firmware_request_nowarn(
+        name: *const u8,
+        name_len: usize,
+        err_out: *mut i32,
+    ) -> *mut HkFirmware;
+    pub fn hk_firmware_data(fw: *const HkFirmware) -> *const u8;
+    pub fn hk_firmware_size(fw: *const HkFirmware) -> usize;
+    pub fn hk_release_firmware(fw: *mut HkFirmware);
 }
 
 #[cfg(test)]
@@ -1267,6 +1339,8 @@ mod tests {
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);
         assert_eq!(size_of::<HkInputDevOps>(), 40);
+        assert_eq!(size_of::<HkBootFbInfo>(), 32);
+        assert_eq!(offset_of!(HkBootFbInfo, format), 28);
         assert_eq!(size_of::<HkDrmSgEntry>(), 16);
         assert_eq!(size_of::<HkDrmConfig>(), 56);
         assert_eq!(offset_of!(HkDrmConfig, attach_fbcon), 48);

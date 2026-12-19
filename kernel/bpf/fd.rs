@@ -98,14 +98,16 @@ pub fn create_bpf_prog_fd(prog: Arc<BpfProg>, prog_type: u32) -> Result<i32, Ker
 // File Descriptor Extraction
 // =============================================================================
 
-/// Get a BPF map from a file descriptor
+/// Get a BPF map from a file descriptor (Linux `__bpf_map_get`:
+/// `EBADF` if `fd` is not open, `EINVAL` if it is not a BPF map fd).
 pub fn get_bpf_map_from_fd(fd: i32) -> Result<Arc<BpfMap>, KernelError> {
     let fd_table = current_fd_table();
     let table = fd_table.lock();
 
     let file = table.get(fd).ok_or(KernelError::BadFd)?;
 
-    file.private_arc::<BpfMap>().ok_or(KernelError::BadFd)
+    file.private_arc::<BpfMap>()
+        .ok_or(KernelError::InvalidArgument)
 }
 
 /// Get a BPF program from a file descriptor

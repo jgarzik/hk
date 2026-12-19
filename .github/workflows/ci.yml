@@ -82,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        nic: [virtio, e1000]
+        nic: [virtio, e1000, e1000e]
     steps:
       - uses: actions/checkout@v7
 
@@ -139,7 +139,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        nic: [virtio, e1000]
+        nic: [virtio, e1000, e1000e]
     steps:
       - uses: actions/checkout@v7
 

@@ -598,6 +598,8 @@ impl UdpSock {
         skb.csum_partial = rt.dev.is_loopback() && !self.sk.flag(sf::NO_CHECK);
         skb.saddr = Some(saddr);
         skb.daddr = Some(rt.daddr);
+        skb.mark = self.sk.mark.load(Ordering::Relaxed);
+        skb.priority = self.sk.priority.load(Ordering::Relaxed);
         // Linux udp_send_skb: what ip_send_skb failed with
         match ipv4::ip_send_rt(&self.sk.net, rt, skb, IPPROTO_UDP as u8, p) {
             Ok(()) => Ok(true),

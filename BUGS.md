@@ -51,11 +51,6 @@ Most of their blocks belong in a missing wrapper:
   block_read_full_folio, block_write_full_folio,
   folio_zero_new_buffers; `fs/pageio/mpage.rs`). `mm/filemap.rs`
   `zero_page` is still a safe fn zeroing any frame.
-- **DMA:** an owned `DmaBox<T: Pod>` with volatile field access, never
-  `&T` into device-written memory: xhci rings and contexts, virtio
-  rings and blk, e1000 descriptors, virtio-net buffers.
-- **MMIO:** the remaining raw MMIO users move to `mmio::IoMem`: rtc,
-  pci_quirks, aarch64 serial, x86 power.
 - **Lists:** an intrusive `CursorMut` for the walk-and-remove loops
   (futex, waitqueue, sched, percpu).
 - **Callbacks:** smp calls with a plain `usize` (`smp_call_function_many`
@@ -848,15 +843,6 @@ with no interpreter (hk relocates it in the kernel, so its pages are
 private copies; Linux applies no relocations at all) and the partial
 last page and bss of each segment (copied).
 
-## BPF map memory is not charged
-
-**Location**: `bpf/map.rs`
-
-An array or hash map refuses a size over half of free memory at
-creation, but nothing adds maps up: no RLIMIT_MEMLOCK or memcg charge (Linux
-bpf_map_charge_memlock / memcg accounting), so many maps can still use
-up memory.
-
 ## Deferred file release gaps
 
 **Location**: `fs/file.rs` (`FileRef`, `fput`), `task/task_work.rs`,
@@ -1171,15 +1157,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
     deferred frees. Find what else each entry allocates
     (`net/tcp/timewait.rs` `TimeWait::new`, its timer, bhash owner and
     ehash entries) before touching the bound.
-
-## DRM dumb buffers are the boot framebuffer only
-
-**Location**: `hw/gfx/simplegfx.rs` (`create_dumb`)
-
-DRM_IOCTL_MODE_CREATE_DUMB returns the firmware framebuffer when the
-size and depth match it, else ENOMEM; Linux simpledrm allocates any
-dumb buffer from shmem and blits it on page flip
-(drm_gem_shmem_dumb_create).
 
 ## Namespace file gaps
 

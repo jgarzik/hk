@@ -5,17 +5,35 @@ use alloc::string::String;
 use core::ffi::c_void;
 
 use crate::drv_abi::{
-    HK_IRQ_HANDLED, HK_IRQ_NONE, HK_PCI_ANY_ID, HkDevice, HkDriver, HkDriverOps, HkMsixHandler,
-    HkMsixVectors, HkPciId, hk_pci_bar_addr, hk_pci_bar_is_mmio, hk_pci_bar_size, hk_pci_bus_id,
+    HK_IRQ_HANDLED, HK_IRQ_NONE, HK_PCI_ANY_ID, HK_PCI_IRQ_ALL_TYPES, HK_PCI_IRQ_LEGACY,
+    HK_PCI_IRQ_MODE_MSI, HK_PCI_IRQ_MODE_MSIX, HK_PCI_IRQ_MSI, HK_PCI_IRQ_MSIX, HkDevice, HkDriver,
+    HkDriverOps, HkMsixHandler, HkMsixVectors, HkPciId, HkPciIrqHandler, HkPciIrqVectors,
+    hk_pci_alloc_irq_vectors, hk_pci_bar_addr, hk_pci_bar_is_mmio, hk_pci_bar_size, hk_pci_bus_id,
     hk_pci_cap_next, hk_pci_cfg_read8, hk_pci_cfg_read16, hk_pci_cfg_read32, hk_pci_cfg_write16,
     hk_pci_cfg_write32, hk_pci_device_id, hk_pci_disable_device, hk_pci_disable_intel_ports,
     hk_pci_driver_register, hk_pci_driver_unregister, hk_pci_enable_bus_master, hk_pci_enable_mem,
+    hk_pci_free_irq_vectors, hk_pci_irq_vector, hk_pci_irq_vectors_free_handler,
+    hk_pci_irq_vectors_len, hk_pci_irq_vectors_mode, hk_pci_irq_vectors_request,
     hk_pci_msix_enable, hk_pci_msix_free_handler, hk_pci_msix_free_vectors, hk_pci_msix_len,
     hk_pci_msix_request, hk_pci_set_power_d3hot, hk_pci_vendor_id,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::irq::{IrqRegistration, IrqReturn};
 use crate::try_box;
+
+/// Flags for [`PciDev::alloc_irq_vectors`] (matching Linux `PCI_IRQ_*`).
+pub const PCI_IRQ_LEGACY: u32 = HK_PCI_IRQ_LEGACY;
+pub const PCI_IRQ_MSI: u32 = HK_PCI_IRQ_MSI;
+pub const PCI_IRQ_MSIX: u32 = HK_PCI_IRQ_MSIX;
+pub const PCI_IRQ_ALL_TYPES: u32 = HK_PCI_IRQ_ALL_TYPES;
+
+/// Active interrupt delivery mode selected by [`PciDev::alloc_irq_vectors`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PciIrqMode {
+    Legacy,
+    Msi,
+    Msix,
+}
 
 /// PCI device match ID (matches Linux `struct pci_device_id`).
 pub type PciId = HkPciId;
@@ -233,6 +251,24 @@ impl PciDev {
         Ok(MsixVectors { raw })
     }
 
+    /// Allocate `min_vecs..=max_vecs` interrupt vectors with automatic MSI-X ->
+    /// MSI -> INTx fallback (Linux `pci_alloc_irq_vectors`).
+    pub fn alloc_irq_vectors(
+        &self,
+        min_vecs: u32,
+        max_vecs: u32,
+        flags: u32,
+    ) -> ModResult<PciIrqVectors> {
+        let mut err = ENOMEM;
+        // SAFETY: `self.raw` is live; `err` is writable.
+        let raw =
+            unsafe { hk_pci_alloc_irq_vectors(self.raw, min_vecs, max_vecs, flags, &raw mut err) };
+        if raw.is_null() {
+            return Err(err);
+        }
+        Ok(PciIrqVectors { raw })
+    }
+
     pub fn request_irq<F: Fn(u32) -> IrqReturn + Send + Sync + 'static>(
         &self,
         handler: F,
@@ -360,6 +396,120 @@ impl Drop for MsixHandler {
         if !self.raw.is_null() {
             // SAFETY: `self.raw` came from `hk_pci_msix_request`.
             unsafe { hk_pci_msix_free_handler(self.raw) };
+        }
+    }
+}
+
+/// Allocated PCI interrupt vectors (MSI-X, classic MSI, or legacy INTx);
+/// dropping releases the vectors once all handlers drop.
+pub struct PciIrqVectors {
+    raw: *mut HkPciIrqVectors,
+}
+
+// SAFETY: `HkPciIrqVectors` wraps an `Arc<PciIrqVectors>` in the kernel.
+unsafe impl Send for PciIrqVectors {}
+// SAFETY: same as Send.
+unsafe impl Sync for PciIrqVectors {}
+
+impl PciIrqVectors {
+    pub fn len(&self) -> usize {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_pci_irq_vectors_len(self.raw) }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Selected delivery mode (`Msix`, `Msi`, or `Legacy`).
+    pub fn mode(&self) -> PciIrqMode {
+        // SAFETY: `self.raw` is live.
+        match unsafe { hk_pci_irq_vectors_mode(self.raw) } {
+            HK_PCI_IRQ_MODE_MSIX => PciIrqMode::Msix,
+            HK_PCI_IRQ_MODE_MSI => PciIrqMode::Msi,
+            _ => PciIrqMode::Legacy,
+        }
+    }
+
+    /// OS IRQ number of vector `index` (Linux `pci_irq_vector`).
+    pub fn irq_vector(&self, index: usize) -> Option<u32> {
+        // SAFETY: `self.raw` is live.
+        let v = unsafe { hk_pci_irq_vector(self.raw, index) };
+        (v >= 0).then_some(v as u32)
+    }
+
+    /// Register `handler` on vector `index` and unmask it.
+    pub fn request<F: Fn(u32) -> IrqReturn + Send + Sync + 'static>(
+        &self,
+        index: usize,
+        handler: F,
+    ) -> ModResult<PciIrqHandler> {
+        /// # Safety
+        /// Invoked in IRQ context with `ctx` from `Box::into_raw`.
+        unsafe extern "C" fn tramp<F: Fn(u32) -> IrqReturn + Send + Sync + 'static>(
+            irq: u32,
+            ctx: *mut c_void,
+        ) -> i32 {
+            // SAFETY: `ctx` points to live `Box<F>` owned by the kernel IRQ action.
+            match unsafe { (&*ctx.cast::<F>())(irq) } {
+                IrqReturn::Handled => HK_IRQ_HANDLED,
+                IrqReturn::None => HK_IRQ_NONE,
+            }
+        }
+        /// # Safety
+        /// Invoked once on handler teardown with `ctx` from `Box::into_raw`.
+        unsafe extern "C" fn drop_fn<F: Fn(u32) -> IrqReturn + Send + Sync + 'static>(
+            ctx: *mut c_void,
+        ) {
+            // SAFETY: `ctx` came from `Box::into_raw` below.
+            unsafe { drop(Box::from_raw(ctx.cast::<F>())) };
+        }
+        let boxed = try_box(handler)?;
+        let ctx = Box::into_raw(boxed).cast::<c_void>();
+        let mut err = ENOMEM;
+        // SAFETY: `self.raw` is live; `tramp` and `drop_fn` match `ctx`.
+        let raw = unsafe {
+            hk_pci_irq_vectors_request(
+                self.raw,
+                index,
+                tramp::<F>,
+                ctx,
+                Some(drop_fn::<F>),
+                &raw mut err,
+            )
+        };
+        if raw.is_null() {
+            return Err(err);
+        }
+        Ok(PciIrqHandler { raw })
+    }
+}
+
+impl Drop for PciIrqVectors {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` came from `hk_pci_alloc_irq_vectors`.
+            unsafe { hk_pci_free_irq_vectors(self.raw) };
+        }
+    }
+}
+
+/// Active handler on one vector from [`PciIrqVectors`]; dropping masks and
+/// frees the IRQ handler synchronously.
+pub struct PciIrqHandler {
+    raw: *mut HkPciIrqHandler,
+}
+
+// SAFETY: `HkPciIrqHandler` owns a kernel `PciIrqHandler`.
+unsafe impl Send for PciIrqHandler {}
+// SAFETY: same as Send.
+unsafe impl Sync for PciIrqHandler {}
+
+impl Drop for PciIrqHandler {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` came from `hk_pci_irq_vectors_request`.
+            unsafe { hk_pci_irq_vectors_free_handler(self.raw) };
         }
     }
 }

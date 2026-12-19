@@ -26,6 +26,7 @@
 //! programs needs CAP_BPF or CAP_SYS_ADMIN (EPERM). The sysctl takes
 //! 0..2 from CAP_SYS_ADMIN only, and 1 is permanent.
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -34,13 +35,17 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use super::fd::{
     create_bpf_map_fd, create_bpf_prog_fd, get_bpf_map_from_fd, get_bpf_prog_info_from_fd,
 };
-use super::insn::BpfInsn;
+use super::insn::{
+    BPF_DW, BPF_FUNC_GET_PRANDOM_U32, BPF_FUNC_GET_SMP_PROCESSOR_ID, BPF_FUNC_KTIME_GET_NS,
+    BPF_FUNC_MAP_DELETE_ELEM, BPF_FUNC_MAP_LOOKUP_ELEM, BPF_FUNC_MAP_UPDATE_ELEM,
+    BPF_FUNC_SKB_LOAD_BYTES, BPF_IMM, BPF_LD, BPF_PSEUDO_MAP_FD, BPF_PSEUDO_MAP_VALUE, BpfInsn,
+};
 use super::map::{
-    BPF_F_ALL_CPUS, BPF_F_CPU, BPF_F_LOCK, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BpfMapOps,
-    create_map,
+    BPF_F_ALL_CPUS, BPF_F_CPU, BPF_F_LOCK, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BpfMap,
+    BpfMapOps, create_map,
 };
 use super::prog::BpfProg;
-use super::verifier::{Kind, verify};
+use super::verifier::{ArgType, CtxAccess, HelperProto, Kind, MapMeta, RetType, verify_with_maps};
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, put_user};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::pod::FromBytes;
@@ -454,6 +459,134 @@ fn bpf_map_get_next_key(attr_buf: &[u8]) -> KernelResult<()> {
     Ok(())
 }
 
+/// Maximum distinct maps one program may reference
+const MAX_USED_MAPS: usize = 256;
+
+/// Helpers available to `BPF_PROG_TYPE_SOCKET_FILTER` (Linux `sk_filter_func_proto`)
+const SOCKET_FILTER_HELPERS: &[HelperProto] = &[
+    HelperProto {
+        id: BPF_FUNC_MAP_LOOKUP_ELEM,
+        args: [
+            ArgType::ConstMapPtr,
+            ArgType::PtrToMapKey,
+            ArgType::DontCare,
+            ArgType::DontCare,
+            ArgType::DontCare,
+        ],
+        ret: RetType::PtrToMapValueOrNull,
+    },
+    HelperProto {
+        id: BPF_FUNC_MAP_UPDATE_ELEM,
+        args: [
+            ArgType::ConstMapPtr,
+            ArgType::PtrToMapKey,
+            ArgType::PtrToMapValue,
+            ArgType::Scalar,
+            ArgType::DontCare,
+        ],
+        ret: RetType::Integer,
+    },
+    HelperProto {
+        id: BPF_FUNC_MAP_DELETE_ELEM,
+        args: [
+            ArgType::ConstMapPtr,
+            ArgType::PtrToMapKey,
+            ArgType::DontCare,
+            ArgType::DontCare,
+            ArgType::DontCare,
+        ],
+        ret: RetType::Integer,
+    },
+    HelperProto::scalar(BPF_FUNC_KTIME_GET_NS, 0),
+    HelperProto::scalar(BPF_FUNC_GET_PRANDOM_U32, 0),
+    HelperProto::scalar(BPF_FUNC_GET_SMP_PROCESSOR_ID, 0),
+    HelperProto {
+        id: BPF_FUNC_SKB_LOAD_BYTES,
+        args: [
+            ArgType::PtrToCtx,
+            ArgType::Scalar,
+            ArgType::PtrToUninitMem,
+            ArgType::MemSize,
+            ArgType::DontCare,
+        ],
+        ret: RetType::Integer,
+    },
+];
+
+/// Resolve `BPF_PSEUDO_MAP_FD` and `BPF_PSEUDO_MAP_VALUE` instructions into
+/// deduplicated `used_maps` indices (Linux `resolve_pseudo_ldimm64`).
+fn resolve_map_fds(insns: &mut [BpfInsn]) -> KernelResult<(Vec<Arc<BpfMap>>, Vec<MapMeta>)> {
+    let mut used_maps: Vec<Arc<BpfMap>> = Vec::new();
+    let mut metas: Vec<MapMeta> = Vec::new();
+    let mut pc = 0;
+    while pc < insns.len() {
+        if insns[pc].code != BPF_LD | BPF_IMM | BPF_DW {
+            pc += 1;
+            continue;
+        }
+        if pc + 1 >= insns.len() {
+            return Err(KernelError::InvalidArgument);
+        }
+        let src = insns[pc].src_reg();
+        if src == 0 {
+            pc += 2;
+            continue;
+        }
+        if insns[pc].off != 0
+            || insns[pc + 1].code != 0
+            || insns[pc + 1].regs != 0
+            || insns[pc + 1].off != 0
+        {
+            return Err(KernelError::InvalidArgument);
+        }
+        let map = match src {
+            BPF_PSEUDO_MAP_FD => {
+                if insns[pc + 1].imm != 0 {
+                    return Err(KernelError::InvalidArgument);
+                }
+                get_bpf_map_from_fd(insns[pc].imm)?
+            }
+            BPF_PSEUDO_MAP_VALUE => {
+                let m = get_bpf_map_from_fd(insns[pc].imm)?;
+                if m.map_type() != BPF_MAP_TYPE_ARRAY {
+                    return Err(KernelError::InvalidArgument);
+                }
+                if m.max_entries() != 1 {
+                    return Err(KernelError::OperationNotSupported);
+                }
+                let off = insns[pc + 1].imm as u32;
+                if off >= m.value_size() {
+                    return Err(KernelError::InvalidArgument);
+                }
+                m
+            }
+            _ => return Err(KernelError::InvalidArgument),
+        };
+        let idx = if let Some(pos) = used_maps.iter().position(|m| Arc::ptr_eq(m, &map)) {
+            pos
+        } else {
+            if used_maps.len() >= MAX_USED_MAPS {
+                return Err(KernelError::ArgListTooLong);
+            }
+            used_maps
+                .try_reserve(1)
+                .map_err(|_| KernelError::OutOfMemory)?;
+            metas.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+            metas.push(MapMeta {
+                map_type: map.map_type(),
+                key_size: map.key_size(),
+                value_size: map.value_size(),
+                max_entries: map.max_entries(),
+            });
+            used_maps.push(map);
+            used_maps.len() - 1
+        };
+        insns[pc].imm = idx as i32;
+        pc += 2;
+    }
+    Ok((used_maps, metas))
+}
+
 /// Load a BPF program: its descriptor
 fn bpf_prog_load(attr_buf: &[u8]) -> KernelResult<i32> {
     let attr = ProgLoadAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
@@ -471,17 +604,16 @@ fn bpf_prog_load(attr_buf: &[u8]) -> KernelResult<i32> {
         BPF_PROG_TYPE_SOCKET_FILTER => {}
         _ => return Err(KernelError::InvalidArgument),
     }
-    let insns = copy_insns(attr.insns, n)?;
+    let mut insns = copy_insns(attr.insns, n)?;
+    let (used_maps, map_metas) = resolve_map_fds(&mut insns)?;
 
-    // Nothing attaches a loaded program yet: no helpers, and the
-    // context is a 64-byte placeholder for struct __sk_buff
     const SOCKET_FILTER: Kind = Kind {
-        ctx_size: 64,
-        helpers: &[],
+        ctx: CtxAccess::SkBuff,
+        helpers: SOCKET_FILTER_HELPERS,
         unreachable_ok: false,
     };
-    verify(&insns, &SOCKET_FILTER, max)?;
-    let prog = BpfProg::new(insns)?;
+    verify_with_maps(&insns, &SOCKET_FILTER, &map_metas, max)?;
+    let prog = BpfProg::new_with_maps(insns, used_maps)?;
     create_bpf_prog_fd(prog, attr.prog_type)
 }
 
@@ -561,10 +693,20 @@ fn prog_info(
 ) -> Result<(), KernelError> {
     let (mut info, len) = info_in::<BpfProgInfo>(attr.info, attr.info_len)?;
     info.prog_type = prog_type;
-    info.id = 0;
+    info.id = prog.id();
     info.tag = [0; 8];
     info.name = [0; 16];
-    info.nr_map_ids = 0;
+    let maps = prog.maps();
+    let req_maps = info.nr_map_ids as usize;
+    info.nr_map_ids = maps.len() as u32;
+    let copy_maps = req_maps.min(maps.len());
+    for (i, m) in maps.iter().take(copy_maps).enumerate() {
+        let dst = info
+            .map_ids
+            .checked_add((i * size_of::<u32>()) as u64)
+            .ok_or(KernelError::BadAddress)?;
+        put_user::<u32>(dst, m.id).map_err(|_| KernelError::BadAddress)?;
+    }
     info.jited_prog_len = 0;
     info.nr_jited_ksyms = 0;
     info.nr_jited_func_lens = 0;
@@ -589,14 +731,16 @@ fn prog_info(
     info_out(&info, len, attr.info, uattr)
 }
 
-/// Get object info by fd
+/// Get object info by fd (Linux `bpf_obj_get_info_by_fd`: `EBADF` if closed,
+/// `EINVAL` if open fd is neither a BPF map nor a BPF program).
 fn bpf_obj_get_info_by_fd(attr_buf: &[u8], uattr: u64) -> KernelResult<()> {
     let attr = ObjGetInfoAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
-    if let Ok(map) = get_bpf_map_from_fd(attr.bpf_fd as i32) {
-        map_info(&map, &attr, uattr)
-    } else if let Ok((prog, prog_type)) = get_bpf_prog_info_from_fd(attr.bpf_fd as i32) {
-        prog_info(&prog, prog_type, &attr, uattr)
-    } else {
-        Err(KernelError::BadFd)
+    match get_bpf_map_from_fd(attr.bpf_fd as i32) {
+        Ok(map) => map_info(&map, &attr, uattr),
+        Err(KernelError::BadFd) => Err(KernelError::BadFd),
+        Err(_) => {
+            let (prog, prog_type) = get_bpf_prog_info_from_fd(attr.bpf_fd as i32)?;
+            prog_info(&prog, prog_type, &attr, uattr)
+        }
     }
 }

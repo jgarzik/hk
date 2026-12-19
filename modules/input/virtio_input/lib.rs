@@ -55,6 +55,8 @@ impl VirtioInputEvent {
     }
 }
 
+hk_mod::pod!(VirtioInputEvent { type_, code, value });
+
 #[cfg(not(test))]
 mod driver {
     use alloc::boxed::Box;
@@ -63,10 +65,9 @@ mod driver {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::ffi::c_void;
-    use core::ptr::{read_volatile, write_volatile};
     use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-    use hk_mod::dma::{DmaBox, dma_rmb, dma_wmb};
+    use hk_mod::dma::{DmaAddr, DmaRing};
     use hk_mod::drv_abi::{HkDevice, HkInputAbsInfo, HkInputId};
     use hk_mod::err::{ENODEV, ENOMEM, ModResult};
     use hk_mod::input::codes::{
@@ -99,35 +100,51 @@ mod driver {
     static DRV_REG: AtomicPtr<VirtioDriverReg> = AtomicPtr::new(core::ptr::null_mut());
 
     struct EventPool {
-        mem: DmaBox,
-        count: usize,
+        ring: DmaRing<VirtioInputEvent>,
     }
 
     impl EventPool {
         fn new(dma_mask: u64, count: usize) -> ModResult<Self> {
-            let bytes = count * core::mem::size_of::<VirtioInputEvent>();
-            let mem = DmaBox::alloc(dma_mask, bytes, false).ok_or(ENOMEM)?;
-            Ok(Self { mem, count })
+            let ring = DmaRing::alloc(dma_mask, count, false).ok_or(ENOMEM)?;
+            Ok(Self { ring })
         }
 
-        fn dma(&self, idx: usize) -> u64 {
-            self.mem.dma_addr().0 + (idx * core::mem::size_of::<VirtioInputEvent>()) as u64
+        fn len(&self) -> usize {
+            self.ring.len()
+        }
+
+        fn dma(&self, idx: usize) -> DmaAddr {
+            self.ring
+                .dma_addr_of(idx)
+                .expect("virtio-input event slot in bounds")
         }
 
         fn read_event(&self, idx: usize) -> VirtioInputEvent {
-            debug_assert!(idx < self.count);
-            // SAFETY: `idx < self.count` within coherent `mem`.
-            let ptr = unsafe { self.mem.cpu_addr().cast::<[u8; 8]>().add(idx) };
-            // SAFETY: 8-byte volatile read from coherent DMA memory after `dma_rmb`.
-            VirtioInputEvent::from_le_bytes(unsafe { read_volatile(ptr) })
+            let raw = self.ring.read(idx);
+            VirtioInputEvent {
+                type_: u16::from_le(raw.type_),
+                code: u16::from_le(raw.code),
+                value: i32::from_le(raw.value),
+            }
         }
 
         fn write_event(&self, idx: usize, ev: VirtioInputEvent) {
-            debug_assert!(idx < self.count);
-            // SAFETY: `idx < self.count` within coherent `mem`.
-            let ptr = unsafe { self.mem.cpu_addr().cast::<[u8; 8]>().add(idx) };
-            // SAFETY: 8-byte volatile write to coherent DMA memory before `dma_wmb`.
-            unsafe { write_volatile(ptr, ev.to_le_bytes()) };
+            self.ring.write(
+                idx,
+                VirtioInputEvent {
+                    type_: ev.type_.to_le(),
+                    code: ev.code.to_le(),
+                    value: ev.value.to_le(),
+                },
+            );
+        }
+
+        fn sync_for_device(&self) {
+            self.ring.sync_for_device();
+        }
+
+        fn sync_for_cpu(&self) {
+            self.ring.sync_for_cpu();
         }
     }
 
@@ -138,10 +155,10 @@ mod driver {
 
     impl EventQueue {
         fn post(&mut self, idx: usize) {
-            let sg = Sg {
-                addr: self.pool.dma(idx),
-                len: core::mem::size_of::<VirtioInputEvent>() as u32,
-            };
+            let sg = Sg::new(
+                self.pool.dma(idx),
+                core::mem::size_of::<VirtioInputEvent>() as u32,
+            );
             let _ = self.vq.add(&[], &[sg], idx);
         }
     }
@@ -172,11 +189,11 @@ mod driver {
             let idx = usize::from(self.free[self.free_len]);
             self.pool
                 .write_event(idx, VirtioInputEvent { type_, code, value });
-            dma_wmb();
-            let sg = Sg {
-                addr: self.pool.dma(idx),
-                len: core::mem::size_of::<VirtioInputEvent>() as u32,
-            };
+            self.pool.sync_for_device();
+            let sg = Sg::new(
+                self.pool.dma(idx),
+                core::mem::size_of::<VirtioInputEvent>() as u32,
+            );
             if self.vq.add(&[sg], &[], idx).is_ok() {
                 self.vq.kick();
             } else {
@@ -239,11 +256,11 @@ mod driver {
                         let Some(eq) = g.as_mut() else {
                             break;
                         };
-                        dma_rmb();
+                        eq.pool.sync_for_cpu();
                         while count < batch.len()
                             && let Some((idx, len)) = eq.vq.get()
                         {
-                            if idx < eq.pool.count {
+                            if idx < eq.pool.len() {
                                 if len as usize >= core::mem::size_of::<VirtioInputEvent>() {
                                     batch[count] = eq.pool.read_event(idx);
                                     count += 1;
@@ -347,7 +364,7 @@ mod driver {
             vq: evt_vq,
             pool: evt_pool,
         };
-        for i in 0..eq.pool.count {
+        for i in 0..eq.pool.len() {
             eq.post(i);
         }
         let mut free = [0u16; MAX_STS_SLOTS];

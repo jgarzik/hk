@@ -109,6 +109,13 @@ pub fn disable_irq(irq: u8) {
     }
 }
 
+/// Mask all legacy 8259 PIC IRQs (used when switching to I/O APIC mode)
+pub fn disable_all() {
+    let _imr = I8259A_LOCK.lock();
+    outb(PIC1_DATA, 0xFF);
+    outb(PIC2_DATA, 0xFF);
+}
+
 /// Send End of Interrupt (EOI) signal
 pub fn send_eoi(irq: u8) {
     if irq >= 8 {

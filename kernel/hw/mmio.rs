@@ -12,6 +12,7 @@
 
 use core::ptr::{NonNull, read_volatile, write_volatile};
 
+use crate::arch::barrier::{dma_rmb, dma_wmb};
 use crate::mm::ioremap::{ioremap, ioremap_wc, iounmap};
 
 /// A mapped register window
@@ -344,33 +345,82 @@ impl IoMem {
 }
 
 macro_rules! access {
-    ($($t:ty: $read:ident, $write:ident, $try_read:ident, $try_write:ident);* $(;)?) => {
+    ($(
+        $t:ty:
+            $read:ident, $write:ident,
+            $try_read:ident, $try_write:ident,
+            $read_relaxed:ident, $write_relaxed:ident,
+            $try_read_relaxed:ident, $try_write_relaxed:ident
+    );* $(;)?) => {
         impl IoMem {$(
-            /// Volatile read of the register at `off` (panics outside)
+            /// Ordered volatile read of the register at `off` (Linux `readb`/`readw`/`readl`/`readq`;
+            /// panics outside). Issues a DMA read barrier after the load.
             #[inline]
             pub fn $read(&self, off: usize) -> $t {
                 // SAFETY: an aligned register inside the mapped window
-                unsafe { read_volatile(self.reg::<$t>(off)) }
+                let v = unsafe { read_volatile(self.reg::<$t>(off)) };
+                dma_rmb();
+                v
             }
 
-            /// Volatile write of the register at `off` (panics outside)
+            /// Ordered volatile write of the register at `off` (Linux `writeb`/`writew`/`writel`/`writeq`;
+            /// panics outside). Issues a DMA write barrier before the store.
             #[inline]
             pub fn $write(&self, off: usize, v: $t) {
+                dma_wmb();
                 // SAFETY: as above
                 unsafe { write_volatile(self.reg::<$t>(off), v) }
             }
 
-            /// The register at `off`, or None outside the window
+            /// Ordered register read at `off`, or `None` outside the window
             #[inline]
             pub fn $try_read(&self, off: usize) -> Option<$t> {
+                // SAFETY: as above (checked by try_reg)
+                let v = self.try_reg::<$t>(off).map(|p| unsafe { read_volatile(p) })?;
+                dma_rmb();
+                Some(v)
+            }
+
+            /// Ordered register write at `off`; `false` (nothing written) outside the window
+            #[inline]
+            pub fn $try_write(&self, off: usize, v: $t) -> bool {
+                match self.try_reg::<$t>(off) {
+                    Some(p) => {
+                        dma_wmb();
+                        // SAFETY: as above (checked by try_reg)
+                        unsafe { write_volatile(p, v) };
+                        true
+                    }
+                    None => false,
+                }
+            }
+
+            /// Relaxed volatile read of the register at `off` (Linux `read*_relaxed`;
+            /// no DMA memory barrier, panics outside)
+            #[inline]
+            pub fn $read_relaxed(&self, off: usize) -> $t {
+                // SAFETY: an aligned register inside the mapped window
+                unsafe { read_volatile(self.reg::<$t>(off)) }
+            }
+
+            /// Relaxed volatile write of the register at `off` (Linux `write*_relaxed`;
+            /// no DMA memory barrier, panics outside)
+            #[inline]
+            pub fn $write_relaxed(&self, off: usize, v: $t) {
+                // SAFETY: as above
+                unsafe { write_volatile(self.reg::<$t>(off), v) }
+            }
+
+            /// Relaxed register read at `off`, or `None` outside the window
+            #[inline]
+            pub fn $try_read_relaxed(&self, off: usize) -> Option<$t> {
                 // SAFETY: as above (checked by try_reg)
                 self.try_reg::<$t>(off).map(|p| unsafe { read_volatile(p) })
             }
 
-            /// Write the register at `off`; false (nothing written)
-            /// outside the window
+            /// Relaxed register write at `off`; `false` (nothing written) outside the window
             #[inline]
-            pub fn $try_write(&self, off: usize, v: $t) -> bool {
+            pub fn $try_write_relaxed(&self, off: usize, v: $t) -> bool {
                 match self.try_reg::<$t>(off) {
                     Some(p) => {
                         // SAFETY: as above (checked by try_reg)
@@ -385,10 +435,10 @@ macro_rules! access {
 }
 
 access! {
-    u8: read8, write8, try_read8, try_write8;
-    u16: read16, write16, try_read16, try_write16;
-    u32: read32, write32, try_read32, try_write32;
-    u64: read64, write64, try_read64, try_write64;
+    u8:  read8,  write8,  try_read8,  try_write8,  read8_relaxed,  write8_relaxed,  try_read8_relaxed,  try_write8_relaxed;
+    u16: read16, write16, try_read16, try_write16, read16_relaxed, write16_relaxed, try_read16_relaxed, try_write16_relaxed;
+    u32: read32, write32, try_read32, try_write32, read32_relaxed, write32_relaxed, try_read32_relaxed, try_write32_relaxed;
+    u64: read64, write64, try_read64, try_write64, read64_relaxed, write64_relaxed, try_read64_relaxed, try_write64_relaxed;
 }
 
 /// A register window that owns its ioremap and unmaps it when dropped
@@ -430,16 +480,76 @@ impl IoRemap {
         Some(Self { io })
     }
 
-    /// Volatile read of the 32-bit register at `off` (panics outside)
+    /// Bytes in the mapped window
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.io.len()
+    }
+
+    /// Whether the mapped window is empty
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.io.is_empty()
+    }
+
+    /// Ordered volatile read of the 8-bit register at `off` (panics outside)
+    #[inline]
+    pub fn read8(&self, off: usize) -> u8 {
+        self.io.read8(off)
+    }
+
+    /// Ordered volatile write of the 8-bit register at `off` (panics outside)
+    #[inline]
+    pub fn write8(&self, off: usize, v: u8) {
+        self.io.write8(off, v)
+    }
+
+    /// Ordered volatile read of the 16-bit register at `off` (panics outside)
+    #[inline]
+    pub fn read16(&self, off: usize) -> u16 {
+        self.io.read16(off)
+    }
+
+    /// Ordered volatile write of the 16-bit register at `off` (panics outside)
+    #[inline]
+    pub fn write16(&self, off: usize, v: u16) {
+        self.io.write16(off, v)
+    }
+
+    /// Ordered volatile read of the 32-bit register at `off` (panics outside)
     #[inline]
     pub fn read32(&self, off: usize) -> u32 {
         self.io.read32(off)
     }
 
-    /// Volatile write of the 32-bit register at `off` (panics outside)
+    /// Ordered volatile write of the 32-bit register at `off` (panics outside)
     #[inline]
     pub fn write32(&self, off: usize, v: u32) {
         self.io.write32(off, v)
+    }
+
+    /// Ordered volatile read of the 64-bit register at `off` (panics outside)
+    #[inline]
+    pub fn read64(&self, off: usize) -> u64 {
+        self.io.read64(off)
+    }
+
+    /// Ordered volatile write of the 64-bit register at `off` (panics outside)
+    #[inline]
+    pub fn write64(&self, off: usize, v: u64) {
+        self.io.write64(off, v)
+    }
+
+    /// Relaxed volatile read of the 32-bit register at `off` (panics outside)
+    #[inline]
+    pub fn read32_relaxed(&self, off: usize) -> u32 {
+        self.io.read32_relaxed(off)
+    }
+
+    /// Relaxed volatile write of the 32-bit register at `off` (panics outside)
+    #[inline]
+    pub fn write32_relaxed(&self, off: usize, v: u32) {
+        self.io.write32_relaxed(off, v)
     }
 }
 
@@ -509,5 +619,40 @@ mod tests {
         io.copy_within(5, 10, 29);
         let expected_bwd: [u8; 29] = core::array::from_fn(|i| (5 + i) as u8);
         assert_eq!(&backing[10..39], &expected_bwd);
+    }
+
+    #[test]
+    fn ordered_and_relaxed_accessors() {
+        let mut backing = [0u64; 4];
+        let ptr = backing.as_mut_ptr().cast::<u8>();
+        let len = core::mem::size_of_val(&backing);
+        // SAFETY: `backing` is 8-byte aligned and lives for the duration of this test.
+        let io = unsafe { IoMem::new(NonNull::new(ptr).unwrap(), len) };
+
+        io.write8(1, 0xAB);
+        assert_eq!(io.read8(1), 0xAB);
+        assert_eq!(io.read8_relaxed(1), 0xAB);
+        io.write8_relaxed(2, 0xCD);
+        assert_eq!(io.try_read8(2), Some(0xCD));
+        assert_eq!(io.try_read8_relaxed(len), None);
+        assert!(!io.try_write8_relaxed(len, 1));
+
+        io.write16(4, 0x1234);
+        assert_eq!(io.read16(4), 0x1234);
+        io.write16_relaxed(6, 0x5678);
+        assert_eq!(io.read16_relaxed(6), 0x5678);
+        assert_eq!(io.try_read16_relaxed(5), None);
+
+        io.write32(8, 0xDEAD_BEEF);
+        assert_eq!(io.read32(8), 0xDEAD_BEEF);
+        io.write32_relaxed(12, 0xCAFE_BABE);
+        assert_eq!(io.read32_relaxed(12), 0xCAFE_BABE);
+        assert!(!io.try_write32(10, 0));
+
+        io.write64(16, 0x0123_4567_89AB_CDEF);
+        assert_eq!(io.read64(16), 0x0123_4567_89AB_CDEF);
+        io.write64_relaxed(24, 0xFEDC_BA98_7654_3210);
+        assert_eq!(io.read64_relaxed(24), 0xFEDC_BA98_7654_3210);
+        assert_eq!(io.try_read64(28), None);
     }
 }

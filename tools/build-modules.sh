@@ -86,9 +86,12 @@ MODULES=(
     "hk-mod-ext4:hk_mod_ext4:ext4:fs/ext4"
     "hk-mod-brd:hk_mod_brd:brd:drivers/block"
     "hk-mod-e1000:hk_mod_e1000:e1000:drivers/net/ethernet/intel/e1000"
+    "hk-mod-e1000e:hk_mod_e1000e:e1000e:drivers/net/ethernet/intel/e1000e"
+    "hk-mod-r8169:hk_mod_r8169:r8169:drivers/net/ethernet/realtek"
     "hk-mod-virtio:hk_mod_virtio:virtio:drivers/virtio"
     "hk-mod-virtio-pci:hk_mod_virtio_pci:virtio_pci:drivers/virtio"
     "hk-mod-virtio-blk:hk_mod_virtio_blk:virtio_blk:drivers/block"
+    "hk-mod-nvme:hk_mod_nvme:nvme:drivers/nvme/host"
     "hk-mod-virtio-net:hk_mod_virtio_net:virtio_net:drivers/net"
     "hk-mod-scsi-mod:hk_mod_scsi_mod:scsi_mod:drivers/scsi"
     "hk-mod-sd-mod:hk_mod_sd_mod:sd_mod:drivers/scsi"
@@ -102,6 +105,7 @@ MODULES=(
     "hk-mod-ftdi-sio:hk_mod_ftdi_sio:ftdi_sio:drivers/usb/serial"
     "hk-mod-usbhid:hk_mod_usbhid:usbhid:drivers/hid"
     "hk-mod-virtio-input:hk_mod_virtio_input:virtio_input:drivers/virtio"
+    "hk-mod-simpledrm:hk_mod_simpledrm:simpledrm:drivers/gpu/drm/tiny"
     "hk-mod-virtio-gpu:hk_mod_virtio_gpu:virtio_gpu:drivers/gpu/drm/virtio"
 )
 
@@ -156,6 +160,10 @@ done
 : > "$ROOTFS/lib/modules/$RELEASE/modules.builtin.modinfo"
 DEPMOD=$(command -v depmod || echo /usr/sbin/depmod)
 "$DEPMOD" -b "$ROOTFS" -a "$RELEASE"
+
+if [[ -n "${FIRMWARE_DIR:-}" ]]; then
+    tools/stage-firmware.sh "$FIRMWARE_DIR" "$ROOTFS" "$RELEASE"
+fi
 
 # Package /lib/modules/<release>/... into a concatenatable newc cpio archive atomically.
 (cd "$ROOTFS" && find lib | sort | cpio -o -H newc --owner=0:0 --quiet > "$OUT_BASE/modules.cpio.tmp")

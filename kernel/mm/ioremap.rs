@@ -199,10 +199,17 @@ pub unsafe fn ioremap_wc(phys_addr: u64, size: u64) -> Result<*mut u8, KernelErr
 /// # Safety
 /// `[phys_addr, phys_addr + size)` is device or firmware memory, not kernel RAM.
 unsafe fn ioremap_prot(phys_addr: u64, size: u64, prot: u64) -> Result<*mut u8, KernelError> {
+    phys_addr
+        .checked_add(size)
+        .ok_or(KernelError::InvalidArgument)?;
     let offset = phys_addr & (PAGE_SIZE - 1);
     let aligned_phys = phys_addr & !(PAGE_SIZE - 1);
-    let aligned_size = (size + offset).next_multiple_of(PAGE_SIZE);
-    let num_pages = (aligned_size / PAGE_SIZE) as usize;
+    let aligned_size = size
+        .checked_add(offset)
+        .and_then(|n| n.checked_next_multiple_of(PAGE_SIZE))
+        .ok_or(KernelError::InvalidArgument)?;
+    let num_pages =
+        usize::try_from(aligned_size / PAGE_SIZE).map_err(|_| KernelError::OutOfMemory)?;
     let p = IOREMAP
         .lock()
         .alloc(num_pages)

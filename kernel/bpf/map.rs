@@ -12,7 +12,7 @@
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;
@@ -43,10 +43,10 @@ pub const BPF_F_LOCK: u64 = 4;
 pub const BPF_F_CPU: u64 = 8;
 pub const BPF_F_ALL_CPUS: u64 = 16;
 
-/// Flags no map op knows (Linux htab/array_map_update_elem: anything
-/// but BPF_F_LOCK above BPF_EXIST) are EINVAL
+/// Flags no map op knows (Linux htab/array_map_update_elem: no BTF spinlock
+/// maps exist here, so anything above BPF_EXIST including BPF_F_LOCK is EINVAL)
 fn update_flags_ok(flags: u64) -> Result<(), KernelError> {
-    if flags & !BPF_F_LOCK > BPF_EXIST {
+    if flags > BPF_EXIST {
         return Err(KernelError::InvalidArgument);
     }
     Ok(())
@@ -67,6 +67,48 @@ pub const BPF_MAX_ENTRIES: u32 = 1 << 20; // 1M entries
 // Map Operations Trait
 // =============================================================================
 
+/// Atomic read-modify-write operation on a 4- or 8-byte aligned map value field.
+#[derive(Clone, Copy, Debug)]
+pub enum SlotAtomic {
+    Add(u64),
+    Or(u64),
+    And(u64),
+    Xor(u64),
+    Xchg(u64),
+    Cmpxchg { expected: u64, desired: u64 },
+}
+
+/// Apply `op` to a 4- or 8-byte little/native-endian slice; returns the previous value.
+fn apply_slot_atomic(slot: &mut [u8], op: SlotAtomic) -> u64 {
+    let old = match slot.len() {
+        4 => u64::from(u32::from_ne_bytes([slot[0], slot[1], slot[2], slot[3]])),
+        _ => u64::from_ne_bytes([
+            slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
+        ]),
+    };
+    let new = match op {
+        SlotAtomic::Add(v) => old.wrapping_add(v),
+        SlotAtomic::Or(v) => old | v,
+        SlotAtomic::And(v) => old & v,
+        SlotAtomic::Xor(v) => old ^ v,
+        SlotAtomic::Xchg(v) => v,
+        SlotAtomic::Cmpxchg { expected, desired } => {
+            let exp = if slot.len() == 4 {
+                u64::from(expected as u32)
+            } else {
+                expected
+            };
+            if old == exp { desired } else { old }
+        }
+    };
+    if slot.len() == 4 {
+        slot.copy_from_slice(&(new as u32).to_ne_bytes());
+    } else {
+        slot.copy_from_slice(&new.to_ne_bytes());
+    }
+    old
+}
+
 /// Trait for BPF map operations
 ///
 /// Each map type implements this trait to provide its specific behavior.
@@ -75,6 +117,20 @@ pub trait BpfMapOps: Send + Sync {
     /// value size, allocated by the caller before the map is locked:
     /// Linux bpf_map_copy_value); false if absent
     fn lookup(&self, key: &[u8], out: &mut [u8]) -> bool;
+
+    /// Look up an element by key, returning its preallocated slot index for
+    /// in-kernel `PTR_TO_MAP_VALUE` access (`None` if absent).
+    fn lookup_slot(&self, key: &[u8]) -> Option<u32>;
+
+    /// Copy `out.len()` bytes starting at byte offset `off` from `slot`'s value.
+    fn read_slot(&self, slot: u32, off: usize, out: &mut [u8]) -> bool;
+
+    /// Write `data` starting at byte offset `off` into `slot`'s value.
+    fn write_slot(&self, slot: u32, off: usize, data: &[u8]) -> bool;
+
+    /// Perform an aligned 4- or 8-byte atomic RMW at `off` in `slot`'s value;
+    /// returns the previous value (zero-extended for 4-byte ops).
+    fn atomic_slot(&self, slot: u32, off: usize, size: usize, op: SlotAtomic) -> Option<u64>;
 
     /// Update or insert an element
     ///
@@ -109,6 +165,103 @@ pub trait BpfMapOps: Send + Sync {
     /// Check if map is empty
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+// =============================================================================
+// Map Memory Charging (Linux bpf_map_charge_memlock / cumulative budget)
+// =============================================================================
+
+/// Total preallocated bytes currently charged across all live BPF maps.
+static BPF_MAP_MEM_USED: AtomicU64 = AtomicU64::new(0);
+
+/// RAII memory charge owned by a `BpfMap`.
+///
+/// Tracks cumulative preallocated BPF map bytes against half of available RAM
+/// and charges unprivileged callers (without `CAP_IPC_LOCK`) against
+/// `RLIMIT_MEMLOCK` via `Ucount::LockedVm`. Dropping the guard (on allocation
+/// failure or map destruction) atomically releases both charges without locks
+/// or sleeping.
+pub struct MapCharge {
+    #[cfg(test)]
+    counter: &'static AtomicU64,
+    bytes: u64,
+    #[cfg(not(test))]
+    user: Option<(crate::task::UcountsRef, u64)>,
+}
+
+impl MapCharge {
+    /// Charge `bytes` against the cumulative BPF map memory budget and, for
+    /// callers without `CAP_IPC_LOCK`, against `RLIMIT_MEMLOCK`.
+    fn try_new(bytes: u64) -> Result<Self, KernelError> {
+        #[cfg(not(test))]
+        {
+            let free = crate::FRAME_ALLOCATOR.stats().free_bytes;
+            let charge = Self::try_charge(bytes, free, &BPF_MAP_MEM_USED)?;
+            let user = if !crate::task::capable(crate::task::CAP_IPC_LOCK) {
+                let u = crate::task::percpu::current_cred().ucounts;
+                let pages = bytes.div_ceil(4096);
+                let lim = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_MEMLOCK) / 4096;
+                if !u.inc_max(crate::task::Ucount::LockedVm, pages, lim) {
+                    drop(charge);
+                    return Err(KernelError::OutOfMemory);
+                }
+                Some((u, pages))
+            } else {
+                None
+            };
+            Ok(Self {
+                bytes: charge.into_bytes(),
+                user,
+            })
+        }
+        #[cfg(test)]
+        {
+            Self::try_charge(bytes, u64::MAX / 2, &BPF_MAP_MEM_USED)
+        }
+    }
+
+    /// Reserve `bytes` in `BPF_MAP_MEM_USED` if `bytes <= free / 2` and
+    /// `used + bytes <= (free + used) / 2`.
+    fn try_charge(bytes: u64, free: u64, counter: &'static AtomicU64) -> Result<Self, KernelError> {
+        if bytes > free / 2 {
+            return Err(KernelError::OutOfMemory);
+        }
+        counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let next = cur.checked_add(bytes)?;
+                let cap = free.saturating_add(cur) / 2;
+                (next <= cap).then_some(next)
+            })
+            .map_err(|_| KernelError::OutOfMemory)?;
+        Ok(Self {
+            bytes,
+            #[cfg(test)]
+            counter,
+            #[cfg(not(test))]
+            user: None,
+        })
+    }
+
+    #[cfg(not(test))]
+    fn into_bytes(self) -> u64 {
+        let bytes = self.bytes;
+        core::mem::forget(self);
+        bytes
+    }
+}
+
+impl Drop for MapCharge {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        let counter = self.counter;
+        #[cfg(not(test))]
+        let counter = &BPF_MAP_MEM_USED;
+        counter.fetch_sub(self.bytes, Ordering::Relaxed);
+        #[cfg(not(test))]
+        if let Some((ref u, pages)) = self.user {
+            u.dec(crate::task::Ucount::LockedVm, pages);
+        }
     }
 }
 
@@ -200,6 +353,16 @@ impl Htab {
 }
 
 impl BpfHashMap {
+    /// Preallocated byte footprint of a hash map with these dimensions.
+    fn charge_bytes(key_size: u32, value_size: u32, max_entries: u32) -> u64 {
+        let n = u64::from(max_entries);
+        let nbuckets = n.next_power_of_two();
+        let entry = u64::from(key_size) + u64::from(value_size) + 8; // kv + next + hash
+        nbuckets
+            .saturating_mul(4)
+            .saturating_add(n.saturating_mul(entry))
+    }
+
     /// Create a new hash map
     pub fn new(key_size: u32, value_size: u32, max_entries: u32) -> Result<Arc<Self>, KernelError> {
         if key_size == 0 || key_size > BPF_MAX_KEY_SIZE {
@@ -210,14 +373,6 @@ impl BpfHashMap {
         }
         if max_entries == 0 || max_entries > BPF_MAX_ENTRIES {
             return Err(KernelError::InvalidArgument);
-        }
-        // Every element is allocated now (Linux htab_map_alloc with
-        // prealloc): ENOMEM at create, within the budget the array map
-        // preallocates against. Each element: its key and value, its
-        // chain, hash and bucket words
-        let entry = u64::from(key_size) + u64::from(value_size) + 4 * 4;
-        if u64::from(max_entries) * entry > prealloc_budget() {
-            return Err(KernelError::OutOfMemory);
         }
         let kv = (key_size + value_size) as usize;
         try_arc(Self {
@@ -268,6 +423,54 @@ impl BpfMapOps for BpfHashMap {
         };
         out.copy_from_slice(self.value_of(&mut t, e));
         true
+    }
+
+    fn lookup_slot(&self, key: &[u8]) -> Option<u32> {
+        if key.len() != self.key_size as usize {
+            return None;
+        }
+        let t = self.data.lock();
+        let h = t.key_hash(key);
+        self.find(&t, key, h)
+    }
+
+    fn read_slot(&self, slot: u32, off: usize, out: &mut [u8]) -> bool {
+        let Some(end) = off.checked_add(out.len()) else {
+            return false;
+        };
+        if slot >= self.max_entries || end > self.value_size as usize {
+            return false;
+        }
+        let mut t = self.data.lock();
+        out.copy_from_slice(&self.value_of(&mut t, slot)[off..end]);
+        true
+    }
+
+    fn write_slot(&self, slot: u32, off: usize, data: &[u8]) -> bool {
+        let Some(end) = off.checked_add(data.len()) else {
+            return false;
+        };
+        if slot >= self.max_entries || end > self.value_size as usize {
+            return false;
+        }
+        let mut t = self.data.lock();
+        self.value_of(&mut t, slot)[off..end].copy_from_slice(data);
+        true
+    }
+
+    fn atomic_slot(&self, slot: u32, off: usize, size: usize, op: SlotAtomic) -> Option<u64> {
+        if (size != 4 && size != 8) || !off.is_multiple_of(size) || slot >= self.max_entries {
+            return None;
+        }
+        let end = off.checked_add(size)?;
+        if end > self.value_size as usize {
+            return None;
+        }
+        let mut t = self.data.lock();
+        Some(apply_slot_atomic(
+            &mut self.value_of(&mut t, slot)[off..end],
+            op,
+        ))
     }
 
     fn update(&self, key: &[u8], value: &[u8], flags: u64) -> Result<(), KernelError> {
@@ -387,17 +590,6 @@ impl BpfMapOps for BpfHashMap {
 // BPF Array Map
 // =============================================================================
 
-/// Most bytes a map may preallocate: half of free memory (host tests:
-/// no limit)
-fn prealloc_budget() -> u64 {
-    #[cfg(not(test))]
-    {
-        crate::FRAME_ALLOCATOR.stats().free_bytes / 2
-    }
-    #[cfg(test)]
-    u64::MAX
-}
-
 /// Array map implementation
 ///
 /// Entries are accessed by u32 index (stored in key). The array is
@@ -412,6 +604,13 @@ pub struct BpfArrayMap {
 }
 
 impl BpfArrayMap {
+    /// Preallocated byte footprint of an array map with these dimensions.
+    fn charge_bytes(value_size: u32, max_entries: u32) -> u64 {
+        let entry = core::mem::size_of::<IrqSpinlock<Vec<u8>>>() as u64
+            + u64::from(value_size).next_power_of_two().max(16);
+        u64::from(max_entries).saturating_mul(entry)
+    }
+
     /// Create a new array map
     ///
     /// Array maps always have key_size = 4 (u32 index).
@@ -423,17 +622,6 @@ impl BpfArrayMap {
             return Err(KernelError::InvalidArgument);
         }
 
-        // Pre-allocate all entries with zero values: ENOMEM rather than
-        // exhaust memory (Linux bpf_map_area_alloc fails; no memcg here,
-        // so at most half of free memory)
-        // Each entry: its lock and Vec header, and the value's kmalloc
-        // class (powers of two from 16 bytes)
-        let entry = core::mem::size_of::<IrqSpinlock<Vec<u8>>>() as u64
-            + u64::from(value_size).next_power_of_two().max(16);
-        let bytes = u64::from(max_entries) * entry;
-        if bytes > prealloc_budget() {
-            return Err(KernelError::OutOfMemory);
-        }
         let mut data = Vec::new();
         data.try_reserve_exact(max_entries as usize)
             .map_err(|_| KernelError::OutOfMemory)?;
@@ -474,6 +662,46 @@ impl BpfMapOps for BpfArrayMap {
         true
     }
 
+    fn lookup_slot(&self, key: &[u8]) -> Option<u32> {
+        self.key_to_index(key)
+    }
+
+    fn read_slot(&self, slot: u32, off: usize, out: &mut [u8]) -> bool {
+        let Some(end) = off.checked_add(out.len()) else {
+            return false;
+        };
+        if slot >= self.max_entries || end > self.value_size as usize {
+            return false;
+        }
+        let v = self.data[slot as usize].lock();
+        out.copy_from_slice(&v[off..end]);
+        true
+    }
+
+    fn write_slot(&self, slot: u32, off: usize, data: &[u8]) -> bool {
+        let Some(end) = off.checked_add(data.len()) else {
+            return false;
+        };
+        if slot >= self.max_entries || end > self.value_size as usize {
+            return false;
+        }
+        let mut v = self.data[slot as usize].lock();
+        v[off..end].copy_from_slice(data);
+        true
+    }
+
+    fn atomic_slot(&self, slot: u32, off: usize, size: usize, op: SlotAtomic) -> Option<u64> {
+        if (size != 4 && size != 8) || !off.is_multiple_of(size) || slot >= self.max_entries {
+            return None;
+        }
+        let end = off.checked_add(size)?;
+        if end > self.value_size as usize {
+            return None;
+        }
+        let mut v = self.data[slot as usize].lock();
+        Some(apply_slot_atomic(&mut v[off..end], op))
+    }
+
     fn update(&self, key: &[u8], value: &[u8], flags: u64) -> Result<(), KernelError> {
         update_flags_ok(flags)?;
         if value.len() != self.value_size as usize {
@@ -492,12 +720,9 @@ impl BpfMapOps for BpfArrayMap {
         Ok(())
     }
 
-    fn delete(&self, key: &[u8]) -> Result<(), KernelError> {
-        // Array entries can't be deleted, only zeroed
-        let index = self.key_to_index(key).ok_or(KernelError::NotFound)?;
-        let mut entry = self.data[index as usize].lock();
-        entry.fill(0);
-        Ok(())
+    fn delete(&self, _key: &[u8]) -> Result<(), KernelError> {
+        // Linux array_map_delete_elem: array elements cannot be deleted
+        Err(KernelError::InvalidArgument)
     }
 
     fn get_next_key(&self, key: Option<&[u8]>, out: &mut [u8]) -> bool {
@@ -550,13 +775,36 @@ pub struct BpfMap {
     ops: Arc<dyn BpfMapOps>,
     /// Map flags from creation
     pub flags: u32,
+    /// Charged preallocated memory released when this map drops
+    _charge: MapCharge,
+}
+
+impl core::fmt::Debug for BpfMap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BpfMap")
+            .field("id", &self.id)
+            .field("type", &self.ops.map_type())
+            .field("key_size", &self.ops.key_size())
+            .field("value_size", &self.ops.value_size())
+            .field("max_entries", &self.ops.max_entries())
+            .finish()
+    }
 }
 
 impl BpfMap {
     /// Create a new map container
-    pub fn new(ops: Arc<dyn BpfMapOps>, flags: u32) -> Result<Arc<Self>, KernelError> {
+    pub fn new(
+        ops: Arc<dyn BpfMapOps>,
+        flags: u32,
+        charge: MapCharge,
+    ) -> Result<Arc<Self>, KernelError> {
         let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed);
-        try_arc(Self { id, ops, flags })
+        try_arc(Self {
+            id,
+            ops,
+            flags,
+            _charge: charge,
+        })
     }
 
     /// Get the underlying map operations
@@ -569,6 +817,22 @@ impl BpfMap {
 impl BpfMapOps for BpfMap {
     fn lookup(&self, key: &[u8], out: &mut [u8]) -> bool {
         self.ops.lookup(key, out)
+    }
+
+    fn lookup_slot(&self, key: &[u8]) -> Option<u32> {
+        self.ops.lookup_slot(key)
+    }
+
+    fn read_slot(&self, slot: u32, off: usize, out: &mut [u8]) -> bool {
+        self.ops.read_slot(slot, off, out)
+    }
+
+    fn write_slot(&self, slot: u32, off: usize, data: &[u8]) -> bool {
+        self.ops.write_slot(slot, off, data)
+    }
+
+    fn atomic_slot(&self, slot: u32, off: usize, size: usize, op: SlotAtomic) -> Option<u64> {
+        self.ops.atomic_slot(slot, off, size, op)
     }
 
     fn update(&self, key: &[u8], value: &[u8], flags: u64) -> Result<(), KernelError> {
@@ -612,19 +876,37 @@ pub fn create_map(
     max_entries: u32,
     flags: u32,
 ) -> Result<Arc<BpfMap>, KernelError> {
-    let ops: Arc<dyn BpfMapOps> = match map_type {
-        BPF_MAP_TYPE_HASH => BpfHashMap::new(key_size, value_size, max_entries)?,
-        BPF_MAP_TYPE_ARRAY => {
-            // Array maps must have key_size = 4
-            if key_size != 4 {
+    let (charge, ops): (MapCharge, Arc<dyn BpfMapOps>) = match map_type {
+        BPF_MAP_TYPE_HASH => {
+            if key_size == 0
+                || key_size > BPF_MAX_KEY_SIZE
+                || value_size == 0
+                || value_size > BPF_MAX_VALUE_SIZE
+                || max_entries == 0
+                || max_entries > BPF_MAX_ENTRIES
+            {
                 return Err(KernelError::InvalidArgument);
             }
-            BpfArrayMap::new(value_size, max_entries)?
+            let charge =
+                MapCharge::try_new(BpfHashMap::charge_bytes(key_size, value_size, max_entries))?;
+            (charge, BpfHashMap::new(key_size, value_size, max_entries)?)
+        }
+        BPF_MAP_TYPE_ARRAY => {
+            if key_size != 4
+                || value_size == 0
+                || value_size > BPF_MAX_VALUE_SIZE
+                || max_entries == 0
+                || max_entries > BPF_MAX_ENTRIES
+            {
+                return Err(KernelError::InvalidArgument);
+            }
+            let charge = MapCharge::try_new(BpfArrayMap::charge_bytes(value_size, max_entries))?;
+            (charge, BpfArrayMap::new(value_size, max_entries)?)
         }
         _ => return Err(KernelError::InvalidArgument),
     };
 
-    BpfMap::new(ops, flags)
+    BpfMap::new(ops, flags, charge)
 }
 
 #[cfg(test)]
@@ -695,5 +977,59 @@ mod tests {
         let mut out = [0u8; 8];
         assert!(map.lookup(&key, &mut out));
         assert_eq!(out, value);
+
+        // Linux array_map_delete_elem returns EINVAL
+        assert_eq!(map.delete(&key), Err(KernelError::InvalidArgument));
+    }
+
+    #[test]
+    fn test_map_slot_ops_and_atomics() {
+        let h = BpfHashMap::new(4, 16, 4).unwrap();
+        let k = 7u32.to_ne_bytes();
+        assert!(h.lookup_slot(&k).is_none());
+        h.update(&k, &[0u8; 16], BPF_ANY).unwrap();
+        let slot = h.lookup_slot(&k).unwrap();
+        assert!(h.write_slot(slot, 8, &10u64.to_ne_bytes()));
+        assert_eq!(h.atomic_slot(slot, 8, 8, SlotAtomic::Add(5)), Some(10));
+        assert_eq!(
+            h.atomic_slot(
+                slot,
+                8,
+                8,
+                SlotAtomic::Cmpxchg {
+                    expected: 15,
+                    desired: 99,
+                }
+            ),
+            Some(15)
+        );
+        let mut out = [0u8; 8];
+        assert!(h.read_slot(slot, 8, &mut out));
+        assert_eq!(u64::from_ne_bytes(out), 99);
+        // Misaligned or out-of-bounds atomic rejected
+        assert_eq!(h.atomic_slot(slot, 4, 8, SlotAtomic::Add(1)), None);
+        assert_eq!(h.atomic_slot(slot, 12, 8, SlotAtomic::Add(1)), None);
+
+        let a = BpfArrayMap::new(8, 2).unwrap();
+        let slot = a.lookup_slot(&1u32.to_ne_bytes()).unwrap();
+        assert_eq!(a.atomic_slot(slot, 0, 4, SlotAtomic::Add(3)), Some(0));
+        assert_eq!(a.atomic_slot(slot, 0, 4, SlotAtomic::Xchg(11)), Some(3));
+        let mut w = [0u8; 4];
+        assert!(a.read_slot(slot, 0, &mut w));
+        assert_eq!(u32::from_ne_bytes(w), 11);
+    }
+
+    #[test]
+    fn test_map_charge_cumulative_and_drop() {
+        // Other tests create maps concurrently and charge the global budget.
+        static USED: AtomicU64 = AtomicU64::new(0);
+        let first = MapCharge::try_charge(300, 1000, &USED).unwrap();
+        assert_eq!(USED.load(Ordering::Relaxed), 300);
+        assert!(MapCharge::try_charge(300, 700, &USED).is_err());
+        let second = MapCharge::try_charge(200, 700, &USED).unwrap();
+        assert_eq!(USED.load(Ordering::Relaxed), 500);
+        drop(first);
+        drop(second);
+        assert_eq!(USED.load(Ordering::Relaxed), 0);
     }
 }

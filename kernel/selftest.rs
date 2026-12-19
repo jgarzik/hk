@@ -251,6 +251,12 @@ fn selftest_thread(_arg: usize) {
         Err((name, detail)) => check(name, false, detail),
     }
 
+    // 11. firmware_class (request_firmware / firmware_request_nowarn)
+    match firmware_selftest() {
+        Ok(()) => {}
+        Err((name, detail)) => check(name, false, detail),
+    }
+
     if ok {
         printkln!("\nKSELFTEST:OK");
     }
@@ -568,6 +574,55 @@ fn ioremap_wc_selftest() -> Result<(), (&'static str, u64)> {
     );
     crate::FRAME_ALLOCATOR.free_pages(frame, 0);
     r
+}
+
+/// Boot self-test of `hw::firmware`: missing file returns `-ENOENT`, invalid
+/// traversal name returns `-EINVAL`, and a file under `/lib/firmware/` on the
+/// initramfs rootfs loads cleanly with exact payload bytes.
+fn firmware_selftest() -> Result<(), (&'static str, u64)> {
+    use crate::fs::InodeMode;
+    use crate::fs::inode::Timespec;
+    use crate::fs::ramfs::{ramfs_create_dir, ramfs_create_file_with_timestamp};
+    use crate::hw::firmware::{firmware_request_nowarn, release_firmware, request_firmware};
+    use crate::util::error::KernelError;
+
+    if firmware_request_nowarn("hk_nonexistent_selftest.fw").err() != Some(KernelError::NotFound) {
+        return Err(("fw_enoent", 1));
+    }
+    if firmware_request_nowarn("../etc/passwd").err() != Some(KernelError::InvalidArgument) {
+        return Err(("fw_einval", 2));
+    }
+
+    // Create /lib/firmware/hk_selftest.fw on ramfs rootfs if /lib is on ramfs.
+    if let Some(root) = crate::ns::init_mnt_ns().root_path() {
+        let lib_dir =
+            crate::fs::lookup_path(b"/lib").or_else(|_| ramfs_create_dir(&root.dentry, b"lib"));
+        if let Ok(lib) = lib_dir {
+            let fw_dir = crate::fs::lookup_path(b"/lib/firmware")
+                .or_else(|_| ramfs_create_dir(&lib, b"firmware"));
+            if let Ok(fw_dir) = fw_dir {
+                const PAYLOAD: &[u8] = b"HKFW-SELFTEST-01";
+                let created = ramfs_create_file_with_timestamp(
+                    &fw_dir,
+                    b"hk_selftest.fw",
+                    PAYLOAD,
+                    InodeMode::regular(0o644),
+                    0,
+                    0,
+                    Timespec::default(),
+                );
+                if created.is_ok() {
+                    let fw = request_firmware("hk_selftest.fw").map_err(|_| ("fw_load", 3))?;
+                    if fw.data() != PAYLOAD {
+                        release_firmware(fw);
+                        return Err(("fw_data", 4));
+                    }
+                    release_firmware(fw);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Counts loop iterations, parking and stopping on request

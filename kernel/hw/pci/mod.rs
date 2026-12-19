@@ -7,6 +7,7 @@
 
 pub mod driver;
 pub mod intx;
+pub mod msi;
 pub mod msix;
 pub mod quirks;
 pub mod usb_handoff;
@@ -139,6 +140,7 @@ mod status {
 /// PCI capability IDs (Linux PCI_CAP_ID_*)
 pub mod cap_id {
     pub const PM: u8 = 0x01;
+    pub const MSI: u8 = 0x05;
     pub const VNDR: u8 = 0x09;
     pub const MSIX: u8 = 0x11;
 }
@@ -795,6 +797,12 @@ impl PciDevice {
         u32::from(self.header.class_code) << 16
             | u32::from(self.header.subclass) << 8
             | u32::from(self.header.prog_if)
+    }
+
+    /// PCIe 16-bit Requester ID `(bus << 8) | (device << 3) | function`
+    /// (Linux `pci_dev_id`), used as the ITS DeviceID on aarch64.
+    pub fn requester_id(&self) -> u32 {
+        (u32::from(self.bus) << 8) | (u32::from(self.device) << 3) | u32::from(self.function)
     }
 
     /// Put the function in D3hot, if it has power management (Linux

@@ -1,27 +1,34 @@
-//! Device IRQ lines of the GICv3: shared peripheral interrupts
+//! Device IRQ lines of the GICv3: shared peripheral interrupts and ITS LPIs
 //! (`crate::irq` keeps the handler table)
 //!
 //! ARM GIC interrupt number ranges:
 //! - SGI (Software Generated Interrupts): 0-15 (used for IPIs)
 //! - PPI (Private Peripheral Interrupts): 16-31 (per-CPU, e.g., timer)
-//! - SPI (Shared Peripheral Interrupts): 32-1019 (shared across CPUs)
-//!
-//! Device IRQs are SPIs 32-287. Unmasking configures the SPI first
-//! (level-triggered, routed to CPU 0).
+//! - SPI (Shared Peripheral Interrupts): 32-287 (shared across CPUs)
+//! - LPI (Locality-specific Peripheral Interrupts via GICv3 ITS): kernel IRQs
+//!   288-543 mapped 1-to-1 to hardware LPI INTIDs 8192-8447
 
-use super::{Aarch64Arch, gic};
+use super::{Aarch64Arch, gic, gic_its};
 use crate::arch::IrqChipOps;
 
 impl IrqChipOps for Aarch64Arch {
     const FIRST_IRQ: u32 = 32;
-    const NR_IRQS: usize = 256;
+    const NR_IRQS: usize = 256 + gic_its::NR_LPI_IRQS;
 
     fn irq_unmask(irq: u32) {
-        gic::enable_spi(irq);
+        if irq < gic_its::FIRST_LPI_IRQ {
+            gic::enable_spi(irq);
+        } else {
+            gic_its::set_lpi_enabled(irq, true);
+        }
     }
 
     fn irq_mask(irq: u32) {
-        gic::disable_spi(irq);
+        if irq < gic_its::FIRST_LPI_IRQ {
+            gic::disable_spi(irq);
+        } else {
+            gic_its::set_lpi_enabled(irq, false);
+        }
     }
 
     /// The host bridge's DT `interrupt-map`, else the QEMU virt swizzle
@@ -29,11 +36,26 @@ impl IrqChipOps for Aarch64Arch {
         super::pci_irq::intx_to_intid(bus, device, function, pin)
     }
 
-    /// MSI needs the GICv3 ITS (or a GICv2m frame), which hk does not
-    /// drive: PCI functions stay on INTx
-    fn msi_alloc(_cpu: u32) -> Option<(u32, crate::irq::MsiMsg)> {
-        None
+    /// Allocate one GICv3 ITS LPI aimed at `cpu` (default DeviceID 0); `None`
+    /// when no ITS node is present in the DTB.
+    fn msi_alloc(cpu: u32) -> Option<(u32, crate::irq::MsiMsg)> {
+        let mut irq = [0u32; 1];
+        let msg = gic_its::alloc_msi(0, cpu, 1, &mut irq)?;
+        Some((irq[0], msg))
     }
 
-    fn msi_free(_irq: u32) {}
+    /// Allocate `count` contiguous GICv3 ITS LPIs for PCI Requester ID `dev_id`
+    /// aimed at `cpu`; `None` when no ITS is active (graceful INTx fallback).
+    fn msi_alloc_dev(
+        dev_id: u32,
+        cpu: u32,
+        count: usize,
+        irqs_out: &mut [u32],
+    ) -> Option<crate::irq::MsiMsg> {
+        gic_its::alloc_msi(dev_id, cpu, count, irqs_out)
+    }
+
+    fn msi_free(irq: u32) {
+        gic_its::free_msi(irq);
+    }
 }

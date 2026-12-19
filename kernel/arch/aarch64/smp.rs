@@ -174,6 +174,9 @@ pub fn init<FA: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, _frame_alloc: &mut 
     }
 
     let total = percpu::online_cpu_count() as usize;
+    // Initialize GICv3 ITS and per-CPU redistributor LPI tables now that every
+    // online CPU's redistributor is awake.
+    super::gic_its::init(total as u32);
     // Use direct serial for boot-critical message (printkln may be buffered)
     use core::fmt::Write;
     let mut writer = super::serial::BootWriter;

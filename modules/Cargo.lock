@@ -44,6 +44,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-e1000e"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-ext4"
 version = "0.3.0"
 dependencies = [
@@ -83,7 +90,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-nvme"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-pcspkr"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-r8169"
 version = "0.3.0"
 dependencies = [
  "hk-mod",
@@ -111,6 +132,13 @@ version = "0.3.0"
 dependencies = [
  "hk-mod",
  "hk-scsi-abi",
+]
+
+[[package]]
+name = "hk-mod-simpledrm"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
 ]
 
 [[package]]

@@ -22,7 +22,7 @@
 use super::classic::{self, Insn, ad};
 use super::insn::*;
 use super::interp;
-use super::verifier::{self, Kind};
+use super::verifier::{self, CtxAccess, HelperProto, Kind};
 use crate::util::error::KernelError;
 use crate::util::kmem::KVec;
 
@@ -47,20 +47,20 @@ pub mod helper {
 
 /// seccomp: the context is seccomp_data, no helpers
 pub const SECCOMP: Kind = Kind {
-    ctx_size: 64,
+    ctx: CtxAccess::Flat(64),
     helpers: &[],
     unreachable_ok: true,
 };
 
 /// Socket filters: everything through helpers, no context
 pub const SOCKET: Kind = Kind {
-    ctx_size: 0,
+    ctx: CtxAccess::Flat(0),
     helpers: &[
-        (helper::LD_B, 1),
-        (helper::LD_H, 1),
-        (helper::LD_W, 1),
-        (helper::ANC, 1),
-        (helper::LEN, 0),
+        HelperProto::scalar(helper::LD_B, 1),
+        HelperProto::scalar(helper::LD_H, 1),
+        HelperProto::scalar(helper::LD_W, 1),
+        HelperProto::scalar(helper::ANC, 1),
+        HelperProto::scalar(helper::LEN, 0),
     ],
     unreachable_ok: true,
 };

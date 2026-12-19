@@ -421,11 +421,9 @@ pub(crate) fn kmain() -> ! {
     // ========================================================================
     // Phase 6c: DRM Subsystem Initialization
     // ========================================================================
-    // Initialize DRM subsystem and SimpleDRM driver for Linux ABI compatibility
+    // Initialize DRM subsystem (/sys/class/drm) and publish the
+    // `simple-framebuffer` platform device for loadable `simpledrm.ko`.
     gfx::init();
-    if let Some(minor) = hw::gfx::simplegfx::init_simplegfx() {
-        printkln!("gfx: SimpleDRM device registered as card{}", minor);
-    }
 
     printkln!("KERNEL_READY");
 

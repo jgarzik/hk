@@ -285,7 +285,9 @@ fn test_hk_driver_modules() -> R {
     )?;
     check(
         b"nic_mod_loaded",
-        find_subslice(pmods, b"virtio_net ").is_some() || find_subslice(pmods, b"e1000 ").is_some(),
+        find_subslice(pmods, b"virtio_net ").is_some()
+            || find_subslice(pmods, b"e1000 ").is_some()
+            || find_subslice(pmods, b"e1000e ").is_some(),
         0,
     )?;
 

@@ -1,20 +1,19 @@
-//! Device IRQ lines: the legacy 8259 PIC and MSI vectors (`crate::irq`
-//! keeps the handler table)
+//! Device IRQ lines: I/O APIC (with legacy 8259 PIC fallback) and MSI vectors
+//! (`crate::irq` keeps the handler table)
 //!
-//! IRQs 0-15 are the PIC lines. PCI INTx: with QEMU `pc` and legacy BIOS
-//! routing the firmware writes the PIC line into the config-space
-//! Interrupt Line register, which is what `pci_intx_irq` returns. Real
-//! hardware with APIC-mode routing (e.g. the Dell OptiPlex 3020 target)
-//! needs IOAPIC + ACPI `_PRT` support instead (not implemented).
+//! IRQs `0..NR_GSI` (0-47) are I/O APIC GSI lines when MADT I/O APIC(s) are
+//! initialized (routed to BSP on vectors `0x50..0x80`), or legacy 8259 PIC
+//! lines 0-15 when falling back without MADT I/O APIC. PCI INTx routes come
+//! from ACPI `_PRT` (with BIOS Interrupt Line fallback).
 //!
-//! IRQs from 16 are MSI lines (Linux arch/x86/kernel/apic/vector.c, the
+//! IRQs from `NR_GSI` are MSI lines (Linux arch/x86/kernel/apic/vector.c, the
 //! x86 vector domain under the PCI MSI domain): each is one vector of
 //! one CPU's LAPIC, `FIRST_DEV_VECTOR..=LAST_DEV_VECTOR`, aimed there by
 //! the message's destination APIC id (physical destination mode, fixed
 //! delivery, edge; Linux __irq_msi_compose_msg). An x2APIC id above 255
 //! cannot be named without interrupt remapping: no MSI for that CPU.
-//! The line's mask is the device's (the MSI-X entry, `hw::pci::msix`),
-//! so the chip's mask and unmask leave MSI lines alone.
+//! The line's mask is the device's (the MSI-X/MSI entry), so the chip's mask
+//! and unmask leave MSI lines alone.
 //!
 //! ## Locking
 //!
@@ -28,20 +27,20 @@
 
 use core::sync::atomic::{AtomicU16, Ordering};
 
+use super::ioapic::{self, NR_GSI};
 use super::{X86_64Arch, pic};
 use crate::arch::IrqChipOps;
 use crate::irq::MsiMsg;
 use crate::sync::spin::Mutex;
 use crate::util::cpumask::NR_CPUS;
 
-/// Device vectors (Linux FIRST_EXTERNAL_VECTOR..FIRST_SYSTEM_VECTOR;
-/// below are the PIC's 0x20-0x2f and the timer's 0x40, above the IPIs
-/// and APIC error/spurious vectors)
-pub const FIRST_DEV_VECTOR: u8 = 0x50;
+/// MSI device vectors (below are PIC 0x20-0x2f, timer 0x40, and IOAPIC
+/// 0x50-0x7f; above are IPIs and APIC error/spurious vectors)
+pub const FIRST_DEV_VECTOR: u8 = ioapic::FIRST_IOAPIC_VECTOR + NR_GSI as u8;
 pub const LAST_DEV_VECTOR: u8 = 0xef;
 const NR_DEV_VECTORS: usize = (LAST_DEV_VECTOR - FIRST_DEV_VECTOR) as usize + 1;
 const WORDS: usize = NR_DEV_VECTORS.div_ceil(64);
-/// PIC lines, then MSI lines
+/// Legacy PIC line count (fallback when no IOAPIC is present)
 const NR_PIC: u32 = 16;
 const NR_MSI: usize = 240;
 /// LAPIC MSI address: 0xfee, the destination APIC id at bit 12 (Intel
@@ -82,6 +81,64 @@ impl Matrix {
         Some((line, v))
     }
 
+    /// Take `count` (power of 2, 1..=32) free lines and `count` contiguous,
+    /// `count`-aligned vectors of `cpu` (< NR_CPUS) for classic multi-vector
+    /// MSI: returns `(base_vector_index, allocated_lines)`.
+    fn alloc_contiguous(
+        &mut self,
+        cpu: usize,
+        count: usize,
+        lines_out: &mut [usize],
+    ) -> Option<usize> {
+        if count == 0 || count > 32 || !count.is_power_of_two() || lines_out.len() < count {
+            return None;
+        }
+        if count == 1 {
+            let (line, v) = self.alloc(cpu)?;
+            lines_out[0] = line;
+            return Some(v);
+        }
+        // Find `count` free line slots first (without mutating state yet).
+        let mut found = 0usize;
+        for (idx, slot) in self.lines.iter().enumerate() {
+            if slot.is_none() {
+                lines_out[found] = idx;
+                found += 1;
+                if found == count {
+                    break;
+                }
+            }
+        }
+        if found < count {
+            return None;
+        }
+        // Find a `count`-aligned run of `count` free vectors on `cpu` (aligned
+        // in actual IDT vector space `FIRST_DEV_VECTOR + v`).
+        let base_off = usize::from(FIRST_DEV_VECTOR);
+        let used = &mut self.used[cpu];
+        let mut base_v = None;
+        for v in 0..NR_DEV_VECTORS {
+            if (base_off + v) & (count - 1) != 0 {
+                continue;
+            }
+            if v + count > NR_DEV_VECTORS {
+                break;
+            }
+            let all_free = (v..v + count).all(|k| used[k / 64] & (1 << (k % 64)) == 0);
+            if all_free {
+                base_v = Some(v);
+                break;
+            }
+        }
+        let v0 = base_v?;
+        for i in 0..count {
+            let v = v0 + i;
+            used[v / 64] |= 1 << (v % 64);
+            self.lines[lines_out[i]] = Some((cpu as u16, v as u8));
+        }
+        Some(v0)
+    }
+
     /// Give line `line` and its vector back: its (CPU, vector index)
     fn free(&mut self, line: usize) -> Option<(usize, usize)> {
         let (cpu, v) = self.lines.get_mut(line)?.take()?;
@@ -102,24 +159,33 @@ pub fn vector_irq(vector: u8) -> Option<u32> {
 
 impl IrqChipOps for X86_64Arch {
     const FIRST_IRQ: u32 = 0;
-    const NR_IRQS: usize = NR_PIC as usize + NR_MSI;
+    const NR_IRQS: usize = NR_GSI as usize + NR_MSI;
 
-    // PIC lines are below 16: `as u8` keeps them
     fn irq_unmask(irq: u32) {
-        if irq < NR_PIC {
-            pic::enable_irq(irq as u8);
+        if irq < NR_GSI {
+            if ioapic::is_active() {
+                ioapic::unmask_irq(irq);
+            } else if irq < NR_PIC {
+                pic::enable_irq(irq as u8);
+            }
         }
     }
 
     fn irq_mask(irq: u32) {
-        if irq < NR_PIC {
-            pic::disable_irq(irq as u8);
+        if irq < NR_GSI {
+            if ioapic::is_active() {
+                ioapic::mask_irq(irq);
+            } else if irq < NR_PIC {
+                pic::disable_irq(irq as u8);
+            }
         }
     }
 
-    /// The firmware-assigned PIC line from config space, if the device
-    /// uses a pin and the line is valid
-    fn pci_intx_irq(_bus: u8, _device: u8, _function: u8, pin: u8, line: u8) -> Option<u32> {
+    /// PCI INTx routing: ACPI `_PRT` + IOAPIC when active, else legacy PIC line
+    fn pci_intx_irq(bus: u8, device: u8, function: u8, pin: u8, line: u8) -> Option<u32> {
+        if ioapic::is_active() {
+            return ioapic::pci_intx_irq(bus, device, function, pin, line);
+        }
         if pin == 0 || u32::from(line) >= NR_PIC {
             return None;
         }
@@ -128,7 +194,20 @@ impl IrqChipOps for X86_64Arch {
 
     /// Linux x86_vector_alloc_irqs + __irq_msi_compose_msg
     fn msi_alloc(cpu: u32) -> Option<(u32, MsiMsg)> {
-        if cpu >= crate::cpu::nr_cpu_ids() {
+        let mut irq = [0u32; 1];
+        let msg = Self::msi_alloc_dev(0, cpu, 1, &mut irq)?;
+        Some((irq[0], msg))
+    }
+
+    /// Contiguous aligned vector allocation on `cpu` (supports 1..=32 vectors
+    /// for classic PCI MSI as well as single-vector MSI-X).
+    fn msi_alloc_dev(_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) -> Option<MsiMsg> {
+        if cpu >= crate::cpu::nr_cpu_ids()
+            || count == 0
+            || count > 32
+            || !count.is_power_of_two()
+            || irqs_out.len() < count
+        {
             return None;
         }
         let apic = super::percpu::get_percpu(cpu)
@@ -137,24 +216,25 @@ impl IrqChipOps for X86_64Arch {
         if apic > 0xff {
             return None;
         }
+        let mut lines = [0usize; 32];
         let mut m = MATRIX.lock();
-        let (line, v) = m.alloc(cpu as usize)?;
-        // line < NR_MSI: the line fits u16
-        let irq = NR_PIC + line as u32;
-        VECTOR_IRQ.get(cpu)[v].store(irq as u16, Ordering::Release);
+        let v0 = m.alloc_contiguous(cpu as usize, count, &mut lines[..count])?;
+        for i in 0..count {
+            let irq = NR_GSI + lines[i] as u32;
+            VECTOR_IRQ.get(cpu)[v0 + i].store(irq as u16, Ordering::Release);
+            irqs_out[i] = irq;
+        }
         drop(m);
-        let msg = MsiMsg {
+        Some(MsiMsg {
             addr: MSI_ADDR_BASE | (u64::from(apic) << 12),
-            // v < NR_DEV_VECTORS: the vector fits u8
-            data: u32::from(FIRST_DEV_VECTOR) + v as u32,
-        };
-        Some((irq, msg))
+            data: u32::from(FIRST_DEV_VECTOR) + v0 as u32,
+        })
     }
 
     /// Linux x86_vector_free_irqs: an interrupt still on its way finds
     /// no line and is acknowledged as spurious
     fn msi_free(irq: u32) {
-        let Some(line) = irq.checked_sub(NR_PIC) else {
+        let Some(line) = irq.checked_sub(NR_GSI) else {
             return;
         };
         let mut m = MATRIX.lock();
@@ -185,5 +265,22 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, NR_DEV_VECTORS);
+    }
+
+    #[test]
+    fn matrix_contiguous_aligned_msi() {
+        let mut m = alloc::boxed::Box::new(Matrix::new());
+        // Take vector 0 on cpu 0 so the next 4-aligned run must start at vector 4
+        assert_eq!(m.alloc(0), Some((0, 0)));
+        let mut lines = [0usize; 4];
+        let v0 = m.alloc_contiguous(0, 4, &mut lines).unwrap();
+        assert_eq!((usize::from(FIRST_DEV_VECTOR) + v0) & 3, 0);
+        assert_eq!(v0, 4);
+        assert_eq!(lines, [1, 2, 3, 4]);
+        // Free them and verify they can be reallocated
+        for &l in &lines {
+            assert!(m.free(l).is_some());
+        }
+        assert_eq!(m.alloc_contiguous(0, 4, &mut lines), Some(4));
     }
 }

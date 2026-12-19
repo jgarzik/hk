@@ -16,9 +16,9 @@
 //!
 //! Locking: runs during bus enumeration (single-threaded, boot).
 
+use crate::hw::mmio::IoRemap;
 use crate::hw::pci;
 use crate::hw::pci::PciDevice;
-use crate::mm::ioremap::{ioremap, iounmap};
 use crate::printkln;
 use crate::time::delay::{Clock, Monotonic, poll_on};
 
@@ -134,10 +134,7 @@ impl Config for PciDevice {
 }
 
 /// A mapped memory BAR, unmapped on drop
-struct Bar {
-    virt: *mut u8,
-    len: u32,
-}
+struct Bar(IoRemap);
 
 impl Bar {
     /// Map BAR0 of `dev`
@@ -148,37 +145,22 @@ impl Bar {
             return None;
         }
         // SAFETY: the controller's memory BAR (checked above)
-        let virt = unsafe { ioremap(phys, len) }.ok()?;
-        Some(Self {
-            virt,
-            len: len as u32,
-        })
-    }
-}
-
-impl Drop for Bar {
-    fn drop(&mut self) {
-        // SAFETY: the mapping `map` made, owned by this `Bar` and used
-        // only through it
-        unsafe { iounmap(self.virt, u64::from(self.len)) };
+        let io = unsafe { IoRemap::new(phys, len as usize) }?;
+        Some(Self(io))
     }
 }
 
 impl Mmio for Bar {
     fn read32(&self, off: u32) -> u32 {
-        debug_assert!(off + 4 <= self.len);
-        // SAFETY: inside the mapping (callers check against len)
-        unsafe { core::ptr::read_volatile(self.virt.add(off as usize) as *const u32) }
+        self.0.read32(off as usize)
     }
 
     fn write32(&self, off: u32, val: u32) {
-        debug_assert!(off + 4 <= self.len);
-        // SAFETY: as read32
-        unsafe { core::ptr::write_volatile(self.virt.add(off as usize).cast::<u32>(), val) }
+        self.0.write32(off as usize, val);
     }
 
     fn len(&self) -> u32 {
-        self.len
+        self.0.len() as u32
     }
 }
 

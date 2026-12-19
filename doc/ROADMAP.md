@@ -23,10 +23,9 @@ are gated on both architectures against the reference Linux kernel.
 
 | # | Phase | Why here |
 |---|-------|----------|
-| 8 | M4 — DMA and MMIO | typed DMA for the real-hardware drivers |
 | 9 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
 | 10 | M3 — rest of the bus/DT cleanup | after the drivers settle |
-| 11 | K — remaining `.ko` driver ABI & graphics split | micro-macrokernel boundary (`DESIGN.md`) |
+| 11 | K — remaining `.ko` driver ABI | micro-macrokernel boundary (`DESIGN.md`) |
 | 12 | M5 — split functions over 150 lines | pure moves |
 | 13 | S1 — idioms | small, wide |
 | 14 | S2 — docs | last: describes the final code |
@@ -35,17 +34,8 @@ are gated on both architectures against the reference Linux kernel.
 Not scheduled: HADL proper (`doc/ideas/HADL-driver-architecture-research.md`:
 declarative DSL, `.hkd` data packages, and native escape modules). The
 active driver architecture targets unconditional `.ko` modules in a
-separate driver subtree (`modules/`, `DESIGN.md`); `M4` and `D`'s firmware
-loading remain as general prerequisites.
-
-## 8. M4 — DMA and MMIO
-
-The streaming DMA API kept and typed (no raw physical addresses, unmap
-on completion), `DmaAddr` with a private constructor, `DmaRing<T: Pod>`
-with volatile access (e1000, then virtio, xHCI), xHCI rings through
-the DMA API, ordered IoMem writes plus `_relaxed` variants, PL011/
-PL031 registers on IoMem, xHCI quirks as bitflags; releases the
-matching BUGS.md "unsafe not yet wrapped" items.
+separate driver subtree (`modules/`, `DESIGN.md`); `D`'s firmware
+loading remains as a general prerequisite.
 
 ## 9. D — Dell OptiPlex 3020 bring-up
 
@@ -55,22 +45,27 @@ enumeration enough for PNP devices; request_firmware (Linux
 firmware_class paths); xHCI on Lynx Point; AHCI (`libata.ko`, `libahci.ko`,
 `ahci.ko` with SAT-2/3 on `scsi_mod` implemented and QEMU ICH9-tested;
 Intel Lynx Point `8086:8c02` PCS quirk implemented, real-hardware
-verification pending on Dell OptiPlex 3020); UEFI boot; RTL8168g.
+verification pending on Dell OptiPlex 3020); UEFI boot; RTL8168g
+(`r8169.ko` implemented with GPHY OCP/ERI, `rtl_nic/*.fw` microcode
+loading, and mock-hardware unit tests; real-hardware verification pending
+on Dell OptiPlex 3020); Intel PCIe GbE (`e1000e.ko` for 82574L / 82571–82573
+/ I217–I219 with 3-vector MSI-X, MSI, and INTx fallback, QEMU `-device
+e1000e` verified on x86-64 and aarch64).
 
 ## 10. M3 — rest of the bus/DT cleanup
 
 - aarch64 DT information in its own type, not AcpiInfo; remaining
   "(stub for now)" banners.
 
-## 11. K — remaining `.ko` driver ABI & graphics split
+## 11. K — remaining `.ko` driver ABI
 
 Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
 
-- Extend the `#[repr(C)]` driver ABI for future driver classes (NVMe,
-  firmware loading).
-- Move `SimpleDRM` and future real-hardware drivers into `modules/` as they
-  are implemented, leaving only arch support, core subsystems, generic class
-  cores, early consoles, and essential virtual filesystems in `kernel/`.
+- NVMe uses the existing PCI/MSI-X, DMA and blk-mq module ABI.
+- Place new real-hardware graphics and peripheral drivers under `modules/`
+  as they are implemented, leaving only arch support, core subsystems,
+  generic class cores (`kernel/gfx/` DRM/fbcon core), early consoles, and
+  essential virtual filesystems in `kernel/`.
 
 ## 12–14. M5, S1, S2
 
@@ -91,12 +86,12 @@ Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
 
 `kernel/bpf/` runs seccomp, classic socket filters, and native
 `BPF_PROG_TYPE_SOCKET_FILTER` programs (`SO_ATTACH_BPF`/`SO_DETACH_BPF`,
-`PACKET_FANOUT_EBPF`). Remaining work, in order:
+`PACKET_FANOUT_EBPF`) with map access (`BPF_PSEUDO_MAP_FD`/
+`BPF_PSEUDO_MAP_VALUE`, `map_lookup`/`update`/`delete`, `PTR_TO_MAP_VALUE`
+with null-check refinement and atomic ops, map memory charging) and full
+`struct __sk_buff` context access (`sk_filter_is_valid_access`, writable
+`cb[0..5]`, `skb_load_bytes`). Remaining work, in order:
 
-- Maps in programs: `BPF_PSEUDO_MAP_FD` loads, `map_lookup`/`update`/`delete`
-  helpers, map-value pointers (or-null until checked) in the verifier and as
-  a third interpreter region; map memory charged (`BUGS.md`).
-- Full `struct __sk_buff` context field rewrites (`bpf_convert_ctx_access`).
 - Verifier range tracking (scalar bounds, `tnum`) for variable offsets and
   bounded loops; bpf-to-bpf calls; cgroup skb/sock attach, `BPF_LINK`, and
   the BTF `libbpf` needs.

@@ -7,6 +7,7 @@
 use core::fmt;
 
 use crate::fs::chardev::{DevId, major};
+use crate::hw::mmio::IoMem;
 use crate::irq::{IrqFn, IrqRegistration, IrqReturn};
 use crate::sync::spin::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -23,12 +24,14 @@ use crate::tty::termios::{
 use crate::tty::{Tty, TtyDriver};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::NonNull;
 
 /// PL011 UART physical address on QEMU virt machine (Linux mapbase)
 const PL011_PHYS: u64 = 0x0900_0000;
 /// ... and where the kernel maps it
 const PL011_BASE: usize = super::paging::io_va(PL011_PHYS) as usize;
+/// Standard AMBA PrimeCell register block size
+const PL011_LEN: usize = 0x1000;
 
 /// PL011 register offsets
 mod regs {
@@ -130,11 +133,8 @@ mod cr {
 }
 
 /// PL011 UART driver
-///
-/// # Invariants
-/// `base` is the PL011's register block, mapped for the kernel's life.
 struct Pl011 {
-    base: usize,
+    regs: IoMem,
     /// Its port lock and transmit buffer (Linux uart_port)
     uart: UartPort,
     /// IMSC as last written (Linux uap->im), under the port lock
@@ -145,12 +145,10 @@ struct Pl011 {
 }
 
 impl Pl011 {
-    /// The driver for the UART at `base` (only `UART`, at PL011_BASE)
-    const fn new(base: usize) -> Self {
-        // INVARIANT: PL011_BASE is mapped by the early page tables and
-        // stays mapped
+    /// The driver for the UART at `regs` (only `UART`, at `PL011_BASE`)
+    const fn new(regs: IoMem) -> Self {
         Self {
-            base,
+            regs,
             uart: UartPort::new(
                 UartDesc {
                     line: 0,
@@ -185,15 +183,13 @@ impl Pl011 {
     /// Read a register
     #[inline]
     fn read_reg(&self, offset: usize) -> u32 {
-        // SAFETY: a register of the block (type invariant)
-        unsafe { read_volatile((self.base + offset) as *const u32) }
+        self.regs.read32(offset)
     }
 
     /// Write a register
     #[inline]
     fn write_reg(&self, offset: usize, value: u32) {
-        // SAFETY: a register of the block (type invariant)
-        unsafe { write_volatile((self.base + offset) as *mut u32, value) }
+        self.regs.write32(offset, value);
     }
 
     /// Initialize the UART
@@ -271,7 +267,11 @@ impl Pl011 {
 }
 
 /// Global UART instance (its methods take `&self`: MMIO only)
-static UART: Pl011 = Pl011::new(PL011_BASE);
+static UART: Pl011 = Pl011::new(
+    // SAFETY: `PL011_BASE` is the PL011 4 KiB MMIO block, mapped by the early page
+    // tables for the kernel's lifetime.
+    unsafe { IoMem::new(NonNull::new(PL011_BASE as *mut u8).unwrap(), PL011_LEN) },
+);
 
 /// The PL011's transmitter (Linux amba_pl011_pops), under the port lock
 impl UartOps for Pl011 {

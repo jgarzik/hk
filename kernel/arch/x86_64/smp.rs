@@ -61,9 +61,14 @@ pub fn init<F: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, frame_alloc: &mut F)
         printkln!("SMP: Failed to allocate the IRQ stack for CPU 0");
     }
 
-    // Enable LAPIC on BSP; legacy PIC interrupts are delivered to it
+    // Enable LAPIC on BSP; prefer MADT I/O APIC routing when present, falling
+    // back to legacy 8259 PIC virtual-wire mode otherwise.
     lapic.enable();
-    lapic.enable_pic_virtual_wire();
+    if super::ioapic::init(bsp_apic_id) {
+        super::pic::disable_all();
+    } else {
+        lapic.enable_pic_virtual_wire();
+    }
 
     // APs enable paging on the trampoline table (low identity map +
     // kernel half), then switch to the kernel table in ap_entry

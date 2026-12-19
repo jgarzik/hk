@@ -16,7 +16,7 @@
 #                tests catch kernel accesses to user memory that bypass the
 #                uaccess helpers.
 #   NIC          Network card: virtio (default, modern virtio-net-pci) or
-#                e1000, e.g. make check NIC=e1000
+#                e1000 or e1000e, e.g. make check NIC=e1000e
 #   NO_KVM=1     Force TCG even if /dev/kvm works (KVM: x86 on x86, arm
 #                on an arm64 host)
 #   QEMU_LOG_DIR Serial log directory (default: target/qemu in this tree)
@@ -222,6 +222,14 @@ setup_x86_config() {
         )
     fi
 
+    # NVMe PCIe controller + snapshot disk (exercises nvme.ko + MSI-X)
+    if [ -f "$VFAT_IMG" ]; then
+        QEMU_ARGS+=(
+            -drive id=nvme0,if=none,format=raw,file="$VFAT_IMG",snapshot=on
+            -device nvme,drive=nvme0,serial=hknvme0
+        )
+    fi
+
     QEMU_ARGS+=("${QEMU_DISK[@]}")
 
     # Hardware input devices (P7) and VirtIO GPU 2D (P9)
@@ -338,6 +346,14 @@ setup_arm_config() {
         QEMU_ARGS+=(
             -drive id=ahcidisk,if=none,format=raw,file="$VFAT_IMG",snapshot=on
             -device ide-hd,drive=ahcidisk,bus=ahci.0
+        )
+    fi
+
+    # NVMe PCIe controller + snapshot disk (exercises nvme.ko + GICv3 ITS MSI-X)
+    if [ -f "$VFAT_IMG" ]; then
+        QEMU_ARGS+=(
+            -drive id=nvme0,if=none,format=raw,file="$VFAT_IMG",snapshot=on
+            -device nvme,drive=nvme0,serial=hknvme0
         )
     fi
 

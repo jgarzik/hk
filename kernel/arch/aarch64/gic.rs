@@ -41,7 +41,18 @@ const GICD_CTLR_ENABLE_G1NS: u32 = 1 << 1;
 const GICD_CTLR_ARE_NS: u32 = 1 << 4;
 
 // Redistributor registers (GICR) - offsets from per-CPU base
+const GICR_CTLR: u64 = 0x0000;
+const GICR_TYPER: u64 = 0x0008;
 const GICR_WAKER: u64 = 0x0014;
+const GICR_PROPBASER: u64 = 0x0070;
+const GICR_PENDBASER: u64 = 0x0078;
+
+// GICR_CTLR bits
+const GICR_CTLR_ENABLE_LPIS: u32 = 1 << 0;
+const GICR_CTLR_RWP: u32 = 1 << 3;
+
+/// Physical base of QEMU virt redistributor frames
+const GICR_PHYS_BASE: u64 = 0x080A_0000;
 
 // SGI/PPI registers - offset 0x10000 from redistributor base
 const GICR_SGI_BASE: u64 = 0x10000;
@@ -113,6 +124,47 @@ fn write8(addr: u64, val: u8) {
 fn write64(addr: u64, val: u64) {
     let (w, off) = window(addr);
     w.write64(off, val)
+}
+
+/// Read a 64-bit GIC register (as `read32`)
+fn read64(addr: u64) -> u64 {
+    let (w, off) = window(addr);
+    w.read64(off)
+}
+
+/// Number of INTID bits supported by the GIC distributor (`GICD_TYPER.IDbits + 1`).
+pub fn gicd_idbits() -> u32 {
+    ((read32(GICD_TYPER) >> 19) & 0x1f) + 1
+}
+
+/// Physical base address of CPU `cpu`'s redistributor frame (`RD_base`).
+pub const fn gicr_phys_base(cpu: u32) -> u64 {
+    GICR_PHYS_BASE + (cpu as u64) * GICR_STRIDE
+}
+
+/// Read `GICR_TYPER` for CPU `cpu`.
+pub fn gicr_typer(cpu: u32) -> u64 {
+    read64(GICR_BASE + u64::from(cpu) * GICR_STRIDE + GICR_TYPER)
+}
+
+/// Program `GICR_PROPBASER`/`GICR_PENDBASER` and enable LPIs on CPU `cpu`'s
+/// redistributor (called once during ITS bring-up). Returns `false` if
+/// firmware already locked `GICR_CTLR.EnableLPIs` (tables cannot be reprogrammed).
+pub fn gicr_enable_lpis(cpu: u32, propbaser: u64, pendbaser: u64) -> bool {
+    let base = GICR_BASE + u64::from(cpu) * GICR_STRIDE;
+    let ctlr = read32(base + GICR_CTLR);
+    if ctlr & GICR_CTLR_ENABLE_LPIS != 0 {
+        return false;
+    }
+    write64(base + GICR_PROPBASER, propbaser);
+    write64(base + GICR_PENDBASER, pendbaser);
+    write32(base + GICR_CTLR, ctlr | GICR_CTLR_ENABLE_LPIS);
+    let mut timeout = 1_000_000u32;
+    while read32(base + GICR_CTLR) & GICR_CTLR_RWP != 0 && timeout > 0 {
+        timeout -= 1;
+        core::hint::spin_loop();
+    }
+    true
 }
 
 /// Initialize the GIC for the current CPU

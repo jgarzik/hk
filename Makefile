@@ -199,7 +199,7 @@ export QEMU_SMP
 QEMU_MEM ?= 512M
 export QEMU_MEM
 
-# hk boot test NIC (see run-qemu.sh): virtio (default) or e1000
+# hk boot test NIC (see run-qemu.sh): virtio (default), e1000 or e1000e
 export NIC
 
 # NO_KVM=1: force TCG on x86 (CI's conditions); LINUX_NOCACHE=1: boot

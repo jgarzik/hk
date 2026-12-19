@@ -173,6 +173,33 @@ impl InputControlContext {
     }
 }
 
+const _: () = assert!(core::mem::size_of::<SlotContext>() == 32);
+const _: () = assert!(core::mem::size_of::<EndpointContext>() == 32);
+const _: () = assert!(core::mem::size_of::<InputControlContext>() == 32);
+
+hk_mod::pod!(
+    SlotContext {
+        dword0,
+        dword1,
+        dword2,
+        dword3,
+        _reserved,
+    };
+    EndpointContext {
+        dword0,
+        dword1,
+        tr_dequeue_lo,
+        tr_dequeue_hi,
+        dword4,
+        _reserved,
+    };
+    InputControlContext {
+        drop_flags,
+        add_flags,
+        _reserved,
+    };
+);
+
 pub fn endpoint_to_dci(endpoint_addr: u8) -> u8 {
     let ep_num = endpoint_addr & 0x0F;
     let is_in = (endpoint_addr & 0x80) != 0;
@@ -205,37 +232,38 @@ impl InputContext {
     }
 
     pub fn dma_addr(&self) -> u64 {
-        self.dma.dma_addr().as_u64()
+        self.dma.dma_addr().raw()
     }
 
-    pub fn control_mut(&mut self) -> &mut InputControlContext {
-        // SAFETY: 4 KiB page-aligned DMA buffer exclusively owned by `&mut self`.
-        unsafe { &mut *self.dma.cpu_addr().cast::<InputControlContext>() }
+    pub fn with_control(&mut self, f: impl FnOnce(&mut InputControlContext)) {
+        let mut ctx: InputControlContext = self.dma.read_volatile(0);
+        f(&mut ctx);
+        self.dma.write_volatile(0, ctx);
     }
 
-    pub fn slot_mut(&mut self) -> &mut SlotContext {
-        // SAFETY: `ctx_size` is 32 or 64, well within the 4 KiB page-aligned buffer.
-        unsafe { &mut *self.dma.cpu_addr().add(self.ctx_size).cast::<SlotContext>() }
+    pub fn with_slot(&mut self, f: impl FnOnce(&mut SlotContext)) {
+        let mut ctx: SlotContext = self.dma.read_volatile(self.ctx_size);
+        f(&mut ctx);
+        self.dma.write_volatile(self.ctx_size, ctx);
     }
 
-    pub fn endpoint_mut(&mut self, dci: u8) -> Option<&mut EndpointContext> {
+    pub fn with_endpoint(&mut self, dci: u8, f: impl FnOnce(&mut EndpointContext)) -> Option<()> {
         if dci == 0 || dci > 31 {
             return None;
         }
         let offset = input_ep_offset(self.ctx_size, dci);
-        // SAFETY: `offset + 64 <= 4096` for `ctx_size <= 64`, `dci <= 31`.
-        unsafe { Some(&mut *self.dma.cpu_addr().add(offset).cast::<EndpointContext>()) }
+        let mut ctx: EndpointContext = self.dma.read_volatile(offset);
+        f(&mut ctx);
+        self.dma.write_volatile(offset, ctx);
+        Some(())
     }
 
     pub fn clear(&mut self) {
-        // SAFETY: `self.dma` owns `Self::SIZE` writable bytes.
-        unsafe { core::ptr::write_bytes(self.dma.cpu_addr(), 0, Self::SIZE) };
+        self.dma.zero_range(0, Self::SIZE);
     }
 
     fn put_dword(&mut self, off: usize, v: u32) {
-        assert!(off + 4 <= Self::SIZE && off.is_multiple_of(4));
-        // SAFETY: bounds and alignment verified above.
-        unsafe { core::ptr::write_volatile(self.dma.cpu_addr().add(off).cast::<u32>(), v) };
+        self.dma.write_volatile(off, v);
     }
 }
 
@@ -252,7 +280,7 @@ impl OutputDeviceContext {
     }
 
     pub fn dma_addr(&self) -> u64 {
-        self.dma.dma_addr().as_u64()
+        self.dma.dma_addr().raw()
     }
 
     fn ep_dword(&self, ctx_size: usize, dci: u8, i: usize) -> u32 {
@@ -263,9 +291,8 @@ impl OutputDeviceContext {
     }
 
     fn dword(&self, off: usize) -> u32 {
-        assert!(off < 2048 && off.is_multiple_of(4));
-        // SAFETY: inside the 4 KiB output context buffer; volatile read for DMA writes.
-        unsafe { core::ptr::read_volatile(self.dma.cpu_addr().add(off).cast::<u32>()) }
+        assert!(off < 2048);
+        self.dma.read_volatile(off)
     }
 
     pub fn copy_for_reset(&self, ctx_size: usize, dci: u8, input: &mut InputContext) {
@@ -279,9 +306,11 @@ impl OutputDeviceContext {
                 self.ep_dword(ctx_size, dci, i),
             );
         }
-        input.control_mut().drop_endpoint(dci);
-        input.control_mut().add_endpoint(dci);
-        input.control_mut().add_slot();
+        input.with_control(|ctrl| {
+            ctrl.drop_endpoint(dci);
+            ctrl.add_endpoint(dci);
+            ctrl.add_slot();
+        });
     }
 
     pub fn copy_slot_to(&self, ctx_size: usize, input: &mut InputContext) {

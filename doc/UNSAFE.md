@@ -40,10 +40,10 @@ abstraction instead, and the callers stay safe. The usual wrapper shapes are:
 | socket lock `SockLock` / `SockGuard` / `BhGuard` (`net/core/sock_lock.rs`, Linux socket_lock_t) | RAII guards over owner bit + spin lock |
 | frame borrows | typed handle |
 | a task's saved user FP/SIMD state `ThreadStruct` and the per-CPU binding `PerCpu::fpsimd_last_state` (`arch/aarch64/fpsimd.rs`, Linux thread.uw.fpsimd_state, fpsimd_last_state.st; `with_current_state`, `thread_switch`, `dup_thread` unsafe: the running task's own state, the outgoing task current, a task not running) | cell accessed only by its task, flushed state checked; the binding followed only while the running task's registers are live, when it names that task's state (set by `bind_task_to_cpu`), else only compared |
-| `Pod` byte views | marker trait |
-| `IoMem` registers | checked volatile |
+| `Pod` byte views (`util/pod.rs`, `modules/hk_mod/pod.rs`) | marker trait |
+| `IoMem` registers (`hw/mmio.rs`, `modules/hk_mod/dma.rs`; ordered `read*`/`write*` plus `*_relaxed` variants) | checked volatile |
 | `IoRemap` (`hw/mmio.rs`, Linux pci_ioremap_bar / iounmap; Rust-for-Linux `io::mem::IoMem`) | owned register mapping, never copied out, unmapped on drop |
-| `DmaBox` (`hw/dma.rs`, Rust-for-Linux CoherentAllocation) | owned device memory, freed on drop |
+| `DmaAddr`, `DmaBox`, `DmaRing<T: Pod>`, `DmaRingView<T: Pod>`, `DmaMapping` (`hw/dma.rs`, `modules/hk_mod/dma.rs`; Rust-for-Linux `CoherentAllocation`) | private-constructor device addresses, owned coherent buffers and volatile descriptor rings freed on drop, RAII streaming mappings unmapped on drop |
 | page-table `PgTables` / `Pte` / `PteTable` / `Pmd` / `Dir`, `PgPrune` (`mm/pgtable.rs`) | typed handle borrowing the lock |
 | vmalloc-area range `VmArea` (`mm/vmalloc.rs`, Linux vm_struct) | ownership token |
 | user-mappable vmalloc pages `VmUser` (`mm/vmalloc.rs`, Linux vzalloc + vmalloc_to_page), the shared regions over them and over contiguous frames `SharedRegion` / `PgVec` (`mm/shared.rs`) | owned range whose frames each hold a reference, dropped with it (a user mapping keeps its own); accessed only through atomics and volatile copies |

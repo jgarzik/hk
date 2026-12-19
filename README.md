@@ -38,10 +38,14 @@ verified BPF interpreter.
 The repository separates three independent build areas with unified output
 under `target/`:
 - `kernel/` — core resident kernel image and versioned driver C-ABI.
-- `modules/` — unconditional loadable `.ko` modules (block `brd`/`virtio_blk`,
-  network `e1000`/`virtio_net`, virtio `virtio`/`virtio_pci`, SCSI
-  `scsi_mod`/`sd_mod`/`sg`, USB `usbcore`/`xhci_hcd`/`usb_storage`/`ftdi_sio`,
-  and filesystems `vfat`/`jbd2`/`ext4`) built on `modules/hk_mod/`.
+- `modules/` — unconditional loadable `.ko` modules (block `brd`/`virtio_blk`/`nvme`,
+  network `e1000`/`e1000e`/`r8169`/`virtio_net`,
+  virtio `virtio`/`virtio_pci`, SCSI
+  `scsi_mod`/`sd_mod`/`sg`, ATA `libata`/`libahci`/`ahci`, USB
+  `usbcore`/`xhci_hcd`/`usb_storage`/`ftdi_sio`, input
+  `atkbd`/`pcspkr`/`usbhid`/`virtio_input`, graphics
+  `simpledrm`/`virtio_gpu`, and filesystems `vfat`/`jbd2`/`ext4`) built on
+  `modules/hk_mod/`.
 - `user/` — `no_std` differential boot test harness (`boot_tester`).
 
 ## Quick start

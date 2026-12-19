@@ -184,13 +184,23 @@ fn irq_dispatch() {
         1020..=1023 => {
             // Spurious interrupt - ignore
         }
+        8192.. => {
+            // LPI (Locality-specific Peripheral Interrupt) from GICv3 ITS
+            if let Some(virq) = super::gic_its::lpi_to_irq(intid) {
+                if !crate::irq::handle_irq(virq) {
+                    printkln!("Unhandled LPI: {} (virq {})", intid, virq);
+                }
+            } else {
+                printkln!("Unknown LPI: {}", intid);
+            }
+        }
         _ => {
             printkln!("Invalid interrupt ID: {}", intid);
         }
     }
 
-    // Signal end of interrupt
-    if intid < 1020 {
+    // Signal end of interrupt (valid for SGIs, PPIs, SPIs < 1020 and LPIs >= 8192)
+    if !(1020..8192).contains(&intid) {
         super::gic::end_interrupt(intid);
     }
 }

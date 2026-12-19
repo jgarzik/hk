@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 
 use super::{PciDevice, cap_id, command};
 use crate::hw::mmio::IoMem;
-use crate::irq::{IrqHandler, IrqRegistration, MsiIrq, msi_alloc, request_irq};
+use crate::irq::{IrqHandler, IrqRegistration, MsiIrq, msi_alloc_for_dev, request_irq};
 use crate::util::error::KernelError;
 use crate::util::kmem::KVec;
 
@@ -78,6 +78,17 @@ fn mask(table: &IoMem, i: usize) {
 }
 
 impl MsixVectors {
+    /// Number of MSI-X table entries advertised by `pci`, or `None` if it has
+    /// no MSI-X capability (Linux `pci_msix_vec_count`).
+    pub fn table_size(pci: &PciDevice) -> Option<usize> {
+        let cap = pci
+            .caps()
+            .find(|&(_, id)| id == cap_id::MSIX)
+            .map(|(pos, _)| pos)?;
+        let ctrl = pci.cfg_read16(cap + CTRL);
+        Some(usize::from(ctrl & CTRL_QSIZE) + 1)
+    }
+
     /// One vector per CPU of `cpus`, interrupt `i` aimed at `cpus[i]`
     /// (Linux pci_alloc_irq_vectors_affinity with min = max). NoDevice
     /// without MSI-X, or with fewer vectors than asked, or no table
@@ -94,9 +105,10 @@ impl MsixVectors {
             return Err(KernelError::NoDevice);
         }
         let table = map_table(pci, cap, size)?;
+        let dev_id = pci.requester_id();
         let mut irqs = KVec::try_with_capacity(cpus.len())?;
         for &cpu in cpus {
-            irqs.try_push(msi_alloc(cpu).ok_or(KernelError::NoSpace)?)?;
+            irqs.try_push(msi_alloc_for_dev(dev_id, cpu).ok_or(KernelError::NoSpace)?)?;
         }
         let v = Self {
             pci: pci.clone(),
@@ -136,6 +148,11 @@ impl MsixVectors {
     /// Never: `enable` refuses zero vectors
     pub fn is_empty(&self) -> bool {
         self.irqs.is_empty()
+    }
+
+    /// OS IRQ number of vector `i`, or `None` if out of range (Linux `pci_irq_vector`)
+    pub fn irq_of(&self, i: usize) -> Option<u32> {
+        self.irqs.get(i).map(MsiIrq::irq)
     }
 
     /// Register `handler` on vector `i` and unmask it (Linux request_irq

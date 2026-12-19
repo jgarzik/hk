@@ -333,15 +333,19 @@ impl Sock {
             (None, Some(nh)) => (nh, 0),
             (None, None) => (data, 0),
         };
+        let ifindex = skb.dev.as_ref().map_or(0, |d| d.ifindex());
         let res = f.run(&crate::net::filter::Ctx {
             data,
             frame,
             net_off,
             protocol,
             pkt_type: skb.pkt_type.num(),
-            ifindex: skb.dev.as_ref().map_or(0, |d| d.ifindex()),
+            ifindex,
+            ingress_ifindex: ifindex,
             hatype: skb.dev.as_ref().map_or(0, |d| d.link().dev_type),
-            mark: 0,
+            mark: skb.mark,
+            priority: skb.priority,
+            ..Default::default()
         });
         if res == 0 {
             return false;

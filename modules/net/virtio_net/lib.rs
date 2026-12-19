@@ -17,7 +17,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use hk_mod::dev::DeviceRef;
-use hk_mod::dma::DmaBox;
+use hk_mod::dma::{DmaAddr, DmaBox};
 use hk_mod::drv_abi::{
     HkDevice, HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb,
 };
@@ -67,13 +67,14 @@ mod driver {
                 .ok_or(ENOMEM)
         }
 
-        fn cpu(&self, i: usize) -> *mut u8 {
-            // SAFETY: caller ensures `i < n` within coherent `mem`.
-            unsafe { self.mem.cpu_addr().add(i * BUF_SIZE) }
+        fn off(&self, i: usize) -> usize {
+            i * BUF_SIZE
         }
 
-        fn dma(&self, i: usize) -> u64 {
-            self.mem.dma_addr().0 + (i * BUF_SIZE) as u64
+        fn dma(&self, i: usize) -> DmaAddr {
+            self.mem
+                .dma_addr_at(self.off(i))
+                .expect("virtio-net pool index in bounds")
         }
     }
 
@@ -91,10 +92,7 @@ mod driver {
 
     impl RxQueue {
         fn post(&mut self, i: usize) {
-            let sg = Sg {
-                addr: self.pool.dma(i),
-                len: BUF_SIZE as u32,
-            };
+            let sg = Sg::new(self.pool.dma(i), BUF_SIZE as u32);
             let _ = self.vq.add(&[], &[sg], i);
         }
     }
@@ -190,16 +188,10 @@ mod driver {
                 return Err(ENOBUFS);
             };
             let i = i as usize;
-            let b = tx.pool.cpu(i);
-            // SAFETY: `HDR_LEN + len <= BUF_SIZE` in coherent bounce buffer `i`.
-            unsafe {
-                core::ptr::write_bytes(b, 0, HDR_LEN);
-                core::ptr::copy_nonoverlapping(data.as_ptr(), b.add(HDR_LEN), len);
-            }
-            let sg = Sg {
-                addr: tx.pool.dma(i),
-                len: (HDR_LEN + len) as u32,
-            };
+            let off = tx.pool.off(i);
+            tx.pool.mem.zero_range(off, HDR_LEN);
+            tx.pool.mem.copy_from_slice(off + HDR_LEN, data);
+            let sg = Sg::new(tx.pool.dma(i), (HDR_LEN + len) as u32);
             if tx.vq.add(&[sg], &[], i).is_err() {
                 tx.free.push(i as u16);
                 return Err(ENOBUFS);
@@ -208,9 +200,7 @@ mod driver {
             Ok(())
         }
 
-        /// # Safety
-        /// `buf` points to at least `HDR_LEN + MAX_FRAME` bytes returned by the device.
-        unsafe fn rx_skb(dev: &NetDevRef, buf: *const u8, len: usize) -> Option<Skb> {
+        fn rx_skb(dev: &NetDevRef, pool: &Pool, i: usize, len: usize) -> Option<Skb> {
             if !(HDR_LEN + 14..=HDR_LEN + MAX_FRAME).contains(&len) {
                 dev.inc_rx_errors();
                 return None;
@@ -220,11 +210,13 @@ mod driver {
                 dev.inc_rx_dropped();
                 return None;
             };
-            // SAFETY: `flen <= MAX_FRAME` inside caller's returned RX buffer.
-            let src = unsafe { core::slice::from_raw_parts(buf.add(HDR_LEN), flen) };
-            let _ = skb.put_slice(src);
+            let Some(dst) = skb.put_mut(flen) else {
+                dev.inc_rx_dropped();
+                return None;
+            };
+            pool.mem.copy_to_slice(pool.off(i) + HDR_LEN, dst);
             dev.rx_packet(flen);
-            if src[0] & 1 != 0 {
+            if dst[0] & 1 != 0 {
                 dev.inc_multicast();
             }
             Some(skb)
@@ -243,8 +235,7 @@ mod driver {
             let mut n = 0usize;
             while n < limit {
                 let Some((i, len)) = rx.vq.get() else { break };
-                // SAFETY: buffer `i` was returned by `vq.get()` and is reposted below.
-                if let Some(skb) = unsafe { Self::rx_skb(dev, rx.pool.cpu(i), len as usize) } {
+                if let Some(skb) = Self::rx_skb(dev, &rx.pool, i, len as usize) {
                     out[*out_n] = Some(skb);
                     *out_n += 1;
                 }

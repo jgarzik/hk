@@ -1,11 +1,12 @@
 //! xHCI Transfer Ring & TRB builders.
 
 use alloc::vec::Vec;
-use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{Ordering, fence};
+use core::mem::offset_of;
 
 #[cfg(not(test))]
-use hk_mod::dma::DmaBox;
+use hk_mod::dma::DmaRing;
+#[cfg(test)]
+use hk_mod::dma::DmaRingView;
 use hk_mod::dma::FRAME_SIZE;
 #[cfg(not(test))]
 use hk_mod::sync::with_gfp_atomic;
@@ -17,6 +18,14 @@ pub struct Trb {
     pub status: u32,
     pub control: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<Trb>() == 16);
+
+hk_mod::pod!(Trb {
+    parameter,
+    status,
+    control,
+});
 
 impl Trb {
     pub const fn new() -> Self {
@@ -221,18 +230,77 @@ pub struct TdSpan {
     pub n: usize,
 }
 
-enum RingMem {
+enum Segment {
     #[cfg(not(test))]
-    Dma(#[expect(dead_code, reason = "owns the DMA allocation")] DmaBox),
+    Dma(DmaRing<Trb>),
     #[cfg(test)]
-    Heap,
+    Heap {
+        ptr: core::ptr::NonNull<Trb>,
+        len: usize,
+        dma: u64,
+    },
 }
 
-struct Segment {
-    #[expect(dead_code, reason = "owns the TRBs' memory")]
-    mem: RingMem,
-    trbs: *mut Trb,
-    dma: u64,
+#[cfg(test)]
+impl Drop for Segment {
+    fn drop(&mut self) {
+        if let Self::Heap { ptr, len, .. } = *self {
+            let slice = core::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len);
+            // SAFETY: `ptr`/`len` came from `Box::into_raw` in `heap_seg` and are freed once here.
+            unsafe { drop(alloc::boxed::Box::from_raw(slice)) };
+        }
+    }
+}
+
+impl Segment {
+    #[cfg(test)]
+    #[inline]
+    fn heap_view(ptr: core::ptr::NonNull<Trb>, len: usize) -> DmaRingView<Trb> {
+        // SAFETY: `ptr` owns `len` live `Trb` slots until `Segment::drop`.
+        unsafe { DmaRingView::from_raw_parts(ptr, len) }
+    }
+
+    #[inline]
+    fn clear(&self) {
+        match self {
+            #[cfg(not(test))]
+            Self::Dma(r) => r.clear(),
+            #[cfg(test)]
+            Self::Heap { ptr, len, .. } => Self::heap_view(*ptr, *len).clear(),
+        }
+    }
+
+    #[inline]
+    fn read(&self, idx: usize) -> Trb {
+        match self {
+            #[cfg(not(test))]
+            Self::Dma(r) => r.read(idx),
+            #[cfg(test)]
+            Self::Heap { ptr, len, .. } => Self::heap_view(*ptr, *len).read(idx),
+        }
+    }
+
+    #[inline]
+    fn write_field<F: hk_mod::pod::Pod>(&self, idx: usize, byte_off: usize, val: F) {
+        match self {
+            #[cfg(not(test))]
+            Self::Dma(r) => r.write_field(idx, byte_off, val),
+            #[cfg(test)]
+            Self::Heap { ptr, len, .. } => {
+                Self::heap_view(*ptr, *len).write_field(idx, byte_off, val)
+            }
+        }
+    }
+
+    #[inline]
+    fn dma(&self) -> u64 {
+        match self {
+            #[cfg(not(test))]
+            Self::Dma(r) => r.dma_addr().raw(),
+            #[cfg(test)]
+            Self::Heap { dma, .. } => *dma,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,11 +324,6 @@ pub struct TransferRing {
     cycle: bool,
 }
 
-// SAFETY: each segment's `trbs` points into `mem` owned by `Segment`, accessed only under `Xhci.lock`.
-unsafe impl Send for TransferRing {}
-// SAFETY: same as Send.
-unsafe impl Sync for TransferRing {}
-
 impl TransferRing {
     pub const SEG_TRBS: usize = FRAME_SIZE / 16 - 1;
     #[cfg(not(test))]
@@ -278,27 +341,17 @@ impl TransferRing {
 
     #[cfg(not(test))]
     fn dma_seg(dma_mask: u64, atomic: bool, pcs: bool) -> Option<Segment> {
-        let dma = DmaBox::alloc(dma_mask, FRAME_SIZE, atomic)?;
-        let (trbs, base) = (dma.cpu_addr().cast::<Trb>(), dma.dma_addr().as_u64());
-        let s = Segment {
-            mem: RingMem::Dma(dma),
-            trbs,
-            dma: base,
-        };
-        // SAFETY: fresh 4 KiB page holds `SEG_TRBS + 1` TRBs.
-        unsafe { Self::fill_seg(&s, Self::SEG_TRBS, pcs) };
+        let ring = DmaRing::<Trb>::alloc(dma_mask, Self::SEG_TRBS + 1, atomic)?;
+        let s = Segment::Dma(ring);
+        Self::fill_seg(&s, Self::SEG_TRBS, pcs);
         Some(s)
     }
 
-    /// # Safety
-    /// `s.trbs` must point to `seg + 1` writable TRBs.
-    unsafe fn fill_seg(s: &Segment, seg: usize, pcs: bool) {
-        // SAFETY: caller contract.
-        unsafe { core::ptr::write_bytes(s.trbs, 0, seg + 1) };
+    fn fill_seg(s: &Segment, seg: usize, pcs: bool) {
+        s.clear();
         if !pcs {
             for i in 0..=seg {
-                // SAFETY: caller contract.
-                unsafe { write_volatile(&raw mut (*s.trbs.add(i)).control, 1) };
+                s.write_field(i, offset_of!(Trb, control), 1u32);
             }
         }
     }
@@ -321,29 +374,24 @@ impl TransferRing {
     fn link_seg(&self, k: usize) {
         let n = self.segs.len();
         let old = self.raw(k, self.seg);
-        let mut link = Trb::link(self.segs[(k + 1) % n].dma, k + 1 == n);
+        let mut link = Trb::link(self.segs[(k + 1) % n].dma(), k + 1 == n);
         link.control |= old.control & (1 | (1 << 4));
         self.raw_put(k, self.seg, link);
     }
 
     fn raw(&self, k: usize, off: usize) -> Trb {
         assert!(off <= self.seg);
-        // SAFETY: `off <= self.seg` inside segment `k`.
-        unsafe { read_volatile(self.segs[k].trbs.add(off)) }
+        self.segs[k].read(off)
     }
 
     fn raw_put(&self, k: usize, off: usize, trb: Trb) {
         assert!(off <= self.seg);
-        // SAFETY: `off <= self.seg` inside segment `k`.
-        let p = unsafe { self.segs[k].trbs.add(off) };
-        // SAFETY: write parameter and status before control (cycle bit).
-        unsafe {
-            write_volatile(&raw mut (*p).parameter, trb.parameter);
-            write_volatile(&raw mut (*p).status, trb.status);
-            fence(Ordering::SeqCst);
-            write_volatile(&raw mut (*p).control, trb.control);
-        }
-        fence(Ordering::SeqCst);
+        let seg = &self.segs[k];
+        seg.write_field(off, offset_of!(Trb, parameter), trb.parameter);
+        seg.write_field(off, offset_of!(Trb, status), trb.status);
+        hk_mod::dma::dma_wmb();
+        seg.write_field(off, offset_of!(Trb, control), trb.control);
+        hk_mod::dma::dma_wmb();
     }
 
     fn get(&self, i: usize) -> Trb {
@@ -359,18 +407,18 @@ impl TransferRing {
     }
 
     pub fn dma_addr(&self) -> u64 {
-        self.segs[0].dma
+        self.segs[0].dma()
     }
 
     pub fn dma_of(&self, i: usize) -> u64 {
-        self.segs[i / self.seg].dma + ((i % self.seg) * 16) as u64
+        self.segs[i / self.seg].dma() + ((i % self.seg) * 16) as u64
     }
 
     pub fn index_of(&self, dma: u64) -> Option<usize> {
         let n = self.segs.len();
         let first = self.dequeue / self.seg;
         (0..n).map(|j| (first + j) % n).find_map(|k| {
-            let off = dma.checked_sub(self.segs[k].dma)?;
+            let off = dma.checked_sub(self.segs[k].dma())?;
             let i = usize::try_from(off / 16).ok()?;
             (off % 16 == 0 && i < self.seg).then_some(k * self.seg + i)
         })
@@ -526,14 +574,15 @@ impl TransferRing {
 
     #[cfg(test)]
     fn heap_seg(seg: usize, base: u64, pcs: bool) -> Segment {
-        let mem = alloc::vec![Trb::new(); seg + 1].leak();
-        let s = Segment {
-            mem: RingMem::Heap,
-            trbs: mem.as_mut_ptr(),
+        let len = seg + 1;
+        let raw = alloc::boxed::Box::into_raw(alloc::vec![Trb::new(); len].into_boxed_slice());
+        let ptr = core::ptr::NonNull::new(raw.cast::<Trb>()).expect("non-empty test segment");
+        let s = Segment::Heap {
+            ptr,
+            len,
             dma: base,
         };
-        // SAFETY: `seg + 1` leaked TRBs.
-        unsafe { Self::fill_seg(&s, seg, pcs) };
+        Self::fill_seg(&s, seg, pcs);
         s
     }
 
@@ -558,6 +607,21 @@ impl TransferRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfers_leave_block_event_interrupt_clear() {
+        // Some Intel xHCs need XHCI_AVOID_BEI. All our transfer types
+        // already leave BEI clear, so no PCI-specific override is needed.
+        for trb in [
+            Trb::normal(0x1000, 8, true, false),
+            Trb::normal(0x1000, 8, false, true),
+            Trb::setup_stage(&[0; 8], 3),
+            Trb::data_stage(0x1000, 8, true),
+            Trb::status_stage(false),
+        ] {
+            assert_eq!(trb.control & (1 << 9), 0);
+        }
+    }
 
     fn trb_n(chain: bool) -> Trb {
         Trb::normal(0x1000, 8, !chain, chain)

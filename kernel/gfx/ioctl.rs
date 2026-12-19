@@ -931,9 +931,6 @@ mod tests {
         fn destroy_dumb(&self, _: u64, _: u32) -> Result<(), GfxError> {
             Ok(())
         }
-        fn get_fb_mmap_info(&self, _: u64) -> Option<(u64, u64)> {
-            None
-        }
     }
 
     #[test]

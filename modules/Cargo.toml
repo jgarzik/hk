@@ -9,7 +9,10 @@ members = [
     "fs/ext4",
     "block/brd",
     "block/virtio_blk",
+    "nvme",
     "net/e1000",
+    "net/e1000e",
+    "net/r8169",
     "net/virtio_net",
     "virtio/virtio_abi",
     "virtio/virtio",
@@ -31,6 +34,7 @@ members = [
     "input/virtio_input",
     "input/atkbd",
     "input/pcspkr",
+    "gfx/simpledrm",
     "gfx/virtio_gpu",
 ]
 

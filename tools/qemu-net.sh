@@ -8,14 +8,16 @@
 # QEMU_NET_EXTRA appends options.
 #
 # Usage: qemu_net_args <nic>   (virtio: modern-only virtio-net-pci, the
-# default for hk and Linux; e1000: Intel 82540EM). Sets the QEMU_NET array.
+# default for hk and Linux; e1000: Intel 82540EM; e1000e: Intel 82574L PCIe).
+# Sets the QEMU_NET array.
 QEMU_NET_PEERS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/netpeer
 
 qemu_nic_model() {
     case "$1" in
         virtio) echo "virtio-net-pci,disable-legacy=on" ;;
         e1000) echo e1000 ;;
-        *) echo "qemu-net.sh: unknown NIC '$1' (virtio or e1000)" >&2; exit 1 ;;
+        e1000e) echo e1000e ;;
+        *) echo "qemu-net.sh: unknown NIC '$1' (virtio, e1000, or e1000e)" >&2; exit 1 ;;
     esac
 }
 

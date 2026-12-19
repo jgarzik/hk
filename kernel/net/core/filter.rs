@@ -17,7 +17,11 @@ use alloc::vec::Vec;
 
 use crate::bpf::classic::{self, SKF_AD_OFF, SKF_LL_OFF, SKF_NET_OFF, ad};
 pub use crate::bpf::classic::{BPF_MAXINSNS, Insn};
-use crate::bpf::{BpfInsn, BpfProg, convert, interp};
+use crate::bpf::verifier::SK_BUFF_SIZE;
+use crate::bpf::{
+    BPF_FUNC_GET_PRANDOM_U32, BPF_FUNC_GET_SMP_PROCESSOR_ID, BPF_FUNC_KTIME_GET_NS, BpfInsn,
+    BpfMap, BpfProg, convert, interp,
+};
 use crate::util::error::KernelError;
 
 /// What a program may inspect besides the packet bytes
@@ -33,8 +37,12 @@ pub struct Ctx<'a> {
     pub protocol: u16,
     pub pkt_type: u8,
     pub ifindex: u32,
+    pub ingress_ifindex: u32,
     pub hatype: u16,
     pub mark: u32,
+    pub priority: u32,
+    pub queue_mapping: u32,
+    pub hash: u32,
 }
 
 impl classic::Env for Ctx<'_> {
@@ -79,27 +87,71 @@ impl classic::Env for Ctx<'_> {
     }
 }
 
-/// 64-byte prefix of Linux `struct __sk_buff` passed as `R1` to native
+/// Full 192-byte Linux `struct __sk_buff` mirror passed as `R1` to native
 /// `BPF_PROG_TYPE_SOCKET_FILTER` eBPF programs (`SO_ATTACH_BPF`).
-struct SkBuffEnv([u8; 64]);
+struct SkBuffEnv<'a> {
+    buf: [u8; SK_BUFF_SIZE],
+    data: &'a [u8],
+    maps: &'a [Arc<BpfMap>],
+}
 
-impl SkBuffEnv {
-    fn from_ctx(c: &Ctx<'_>) -> Self {
-        let mut b = [0u8; 64];
-        b[0..4].copy_from_slice(&(c.data.len() as u32).to_ne_bytes()); // len
-        b[4..8].copy_from_slice(&u32::from(c.pkt_type).to_ne_bytes()); // pkt_type
-        b[8..12].copy_from_slice(&c.mark.to_ne_bytes()); // mark
+impl<'a> SkBuffEnv<'a> {
+    fn from_ctx(c: &'a Ctx<'a>, maps: &'a [Arc<BpfMap>]) -> Self {
+        let mut b = [0u8; SK_BUFF_SIZE];
+        let put = |b: &mut [u8], off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        };
+        put(&mut b, 0, c.data.len() as u32); // len
+        put(&mut b, 4, u32::from(c.pkt_type)); // pkt_type
+        put(&mut b, 8, c.mark); // mark
+        put(&mut b, 12, c.queue_mapping); // queue_mapping
         // Linux __sk_buff.protocol is network-byte-order __be16 zero-extended to u32.
-        b[16..20].copy_from_slice(&u32::from(c.protocol.to_be()).to_ne_bytes());
-        b[36..40].copy_from_slice(&c.ifindex.to_ne_bytes()); // ingress_ifindex
-        b[40..44].copy_from_slice(&c.ifindex.to_ne_bytes()); // ifindex
-        Self(b)
+        put(&mut b, 16, u32::from(c.protocol.to_be())); // protocol
+        // 20..32: vlan_present, vlan_tci, vlan_proto (0)
+        put(&mut b, 32, c.priority); // priority
+        put(&mut b, 36, c.ingress_ifindex); // ingress_ifindex
+        put(&mut b, 40, c.ifindex); // ifindex
+        // 44..48: tc_index (0)
+        // 48..68: cb[5] (writable scratch, zeroed at entry)
+        put(&mut b, 68, c.hash); // hash
+        // 84..88: napi_id (0), 164..168: gso_segs (0), 176..180: gso_size (0)
+        Self {
+            buf: b,
+            data: c.data,
+            maps,
+        }
     }
 }
 
-impl interp::Env for SkBuffEnv {
+impl interp::Env for SkBuffEnv<'_> {
     fn ctx(&self) -> &[u8] {
-        &self.0
+        &self.buf
+    }
+
+    /// Only `__sk_buff.cb[0..5]` (offsets 48..68) is writable for `SOCKET_FILTER`.
+    fn ctx_write(&mut self, off: usize, src: &[u8]) -> bool {
+        if off < 48 || off.checked_add(src.len()).is_none_or(|end| end > 68) {
+            return false;
+        }
+        self.buf[off..off + src.len()].copy_from_slice(src);
+        true
+    }
+
+    fn skb_data(&self) -> Option<&[u8]> {
+        Some(self.data)
+    }
+
+    fn maps(&self) -> &[Arc<BpfMap>] {
+        self.maps
+    }
+
+    fn call(&mut self, id: i32, _args: [u64; 5]) -> Option<u64> {
+        match id {
+            BPF_FUNC_KTIME_GET_NS => Some(crate::time::monotonic_ns()),
+            BPF_FUNC_GET_PRANDOM_U32 => Some(u64::from(crate::random::get_random_u32())),
+            BPF_FUNC_GET_SMP_PROCESSOR_ID => Some(u64::from(crate::cpu::this_id())),
+            _ => None,
+        }
     }
 }
 
@@ -152,7 +204,7 @@ impl Filter {
         match &self.inner {
             FilterProg::Classic { prog, .. } => convert::run(prog, &[], c),
             FilterProg::Ebpf(prog) => {
-                let mut env = SkBuffEnv::from_ctx(c);
+                let mut env = SkBuffEnv::from_ctx(c, prog.maps());
                 interp::run(prog.insns(), &mut env).unwrap_or(0) as u32
             }
         }

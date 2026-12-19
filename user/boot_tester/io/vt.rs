@@ -2149,11 +2149,253 @@ fn test_virtio_gpu() -> R {
     Ok(())
 }
 
+/// Loadable `simpledrm.ko` lifecycle test:
+/// - Without a firmware framebuffer (headless `make check`/`check-arm`),
+///   `modprobe simpledrm` fails cleanly with `-ENODEV` and leaves no card.
+/// - With a firmware framebuffer (`simple-framebuffer` platform device, e.g.
+///   `qemu-gfx` / UEFI GOP), verifies DRM/KMS ioctls (`VERSION == "simpledrm"`,
+///   `CREATE_DUMB` + `VM_MIXEDMAP` `mmap` + `ADDFB` + `SETCRTC` + `DIRTYFB`),
+///   `fbcon` preservation, `rmmod`, and modalias reload.
+fn test_simpledrm() -> R {
+    if host_mode() {
+        return Ok(());
+    }
+
+    let mut st = Stat::default();
+    let has_fb = sys_stat(
+        b"/sys/bus/platform/devices/simple-framebuffer/modalias\0".as_ptr(),
+        &mut st,
+    ) == 0;
+    if !has_fb {
+        let loaded = run_modprobe(b"simpledrm\0");
+        check(b"simpledrm_no_fb_enodev", !loaded, 0)?;
+        let st_rc = sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st);
+        check(b"simpledrm_no_card0", st_rc == ENOENT, st_rc)?;
+        return Ok(());
+    }
+
+    if sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st) != 0 {
+        let loaded = run_modprobe(b"platform:simple-framebuffer\0");
+        check(b"simpledrm_modprobe", loaded, 0)?;
+    }
+
+    let drm_fd = sys_open(b"/dev/dri/card0\0".as_ptr(), O_RDWR, 0);
+    check(b"simpledrm_open_card0", drm_fd >= 0, drm_fd)?;
+
+    let res: R = (|| {
+        let mut name_buf = [0u8; 32];
+        let mut ver = DrmVersion {
+            name_len: name_buf.len() as u64,
+            name: name_buf.as_mut_ptr() as u64,
+            ..Default::default()
+        };
+        let r = sys_ioctl(drm_fd as i32, DRM_IOCTL_VERSION, (&raw mut ver) as u64);
+        check(
+            b"simpledrm_version",
+            r == 0 && ver.name_len == 9 && &name_buf[..9] == b"simpledrm",
+            if r != 0 { r } else { ver.name_len as i64 },
+        )?;
+
+        let mut cap = DrmGetCap {
+            capability: DRM_CAP_DUMB_BUFFER,
+            value: 0,
+        };
+        let r = sys_ioctl(drm_fd as i32, DRM_IOCTL_GET_CAP, (&raw mut cap) as u64);
+        check(
+            b"simpledrm_cap_dumb",
+            r == 0 && cap.value == 1,
+            cap.value as i64,
+        )?;
+
+        let mut conn_ids = [0u32; 4];
+        let mut enc_ids = [0u32; 4];
+        let mut crtc_ids = [0u32; 4];
+        let mut mres = DrmModeCardRes {
+            connector_id_ptr: conn_ids.as_mut_ptr() as u64,
+            encoder_id_ptr: enc_ids.as_mut_ptr() as u64,
+            crtc_id_ptr: crtc_ids.as_mut_ptr() as u64,
+            count_connectors: 4,
+            count_encoders: 4,
+            count_crtcs: 4,
+            ..Default::default()
+        };
+        let r = sys_ioctl(
+            drm_fd as i32,
+            DRM_IOCTL_MODE_GETRESOURCES,
+            (&raw mut mres) as u64,
+        );
+        check(
+            b"simpledrm_getres",
+            r == 0
+                && mres.count_connectors == 1
+                && mres.count_crtcs == 1
+                && mres.count_encoders == 1,
+            r,
+        )?;
+
+        let mut dumb = DrmModeCreateDumb::default();
+        let mut chosen_bpp = 0u32;
+        for bpp in [32u32, 24, 16] {
+            let mut try_dumb = DrmModeCreateDumb {
+                width: 256,
+                height: 256,
+                bpp,
+                ..Default::default()
+            };
+            if sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_CREATE_DUMB,
+                (&raw mut try_dumb) as u64,
+            ) == 0
+            {
+                dumb = try_dumb;
+                chosen_bpp = bpp;
+                break;
+            }
+        }
+        let expected_pitch = (256 * (chosen_bpp / 8) + 3) & !3;
+        check(
+            b"simpledrm_create_dumb",
+            chosen_bpp != 0
+                && dumb.handle != 0
+                && dumb.pitch == expected_pitch
+                && dumb.size >= u64::from(expected_pitch) * 256,
+            i64::from(chosen_bpp),
+        )?;
+
+        let mut map = DrmModeMapDumb {
+            handle: dumb.handle,
+            pad: 0,
+            offset: 0,
+        };
+        let r = sys_ioctl(
+            drm_fd as i32,
+            DRM_IOCTL_MODE_MAP_DUMB,
+            (&raw mut map) as u64,
+        );
+        check(b"simpledrm_map_dumb", r == 0 && map.offset != 0, r)?;
+
+        let addr = sys_mmap(
+            0,
+            dumb.size,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            drm_fd as i32,
+            map.offset,
+        );
+        check(b"simpledrm_mmap", addr > 0, addr)?;
+        let map_res: R = (|| {
+            let ptr = addr as *mut u32;
+            unsafe {
+                core::ptr::write_volatile(ptr, 0x0011_88FF);
+                core::ptr::write_volatile(ptr.add(63), 0x00FF_4422);
+            }
+
+            let mut fb = DrmModeFbCmd {
+                fb_id: 0,
+                width: 256,
+                height: 256,
+                pitch: dumb.pitch,
+                bpp: chosen_bpp,
+                depth: if chosen_bpp == 16 { 16 } else { 24 },
+                handle: dumb.handle,
+            };
+            let r = sys_ioctl(drm_fd as i32, DRM_IOCTL_MODE_ADDFB, (&raw mut fb) as u64);
+            check(b"simpledrm_addfb", r == 0 && fb.fb_id != 0, r)?;
+
+            let mut crtc = DrmModeCrtc {
+                set_connectors_ptr: conn_ids.as_ptr() as u64,
+                count_connectors: 1,
+                crtc_id: crtc_ids[0],
+                fb_id: fb.fb_id,
+                ..Default::default()
+            };
+            let r = sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_SETCRTC,
+                (&raw mut crtc) as u64,
+            );
+            check(b"simpledrm_setcrtc", r == 0, r)?;
+
+            let clip = DrmClipRect {
+                x1: 0,
+                y1: 0,
+                x2: 256,
+                y2: 16,
+            };
+            let mut dirty = DrmModeFbDirtyCmd {
+                fb_id: fb.fb_id,
+                flags: 0,
+                color: 0,
+                num_clips: 1,
+                clips_ptr: (&raw const clip) as u64,
+            };
+            let r = sys_ioctl(
+                drm_fd as i32,
+                DRM_IOCTL_MODE_DIRTYFB,
+                (&raw mut dirty) as u64,
+            );
+            check(b"simpledrm_dirtyfb", r == 0, r)?;
+
+            let mut rm_id = fb.fb_id;
+            let r = sys_ioctl(drm_fd as i32, DRM_IOCTL_MODE_RMFB, (&raw mut rm_id) as u64);
+            check(b"simpledrm_rmfb", r == 0, r)?;
+            Ok(())
+        })();
+
+        let _ = sys_munmap(addr as u64, dumb.size);
+        let mut destroy = DrmModeDestroyDumb {
+            handle: dumb.handle,
+        };
+        let d_rc = sys_ioctl(
+            drm_fd as i32,
+            DRM_IOCTL_MODE_DESTROY_DUMB,
+            (&raw mut destroy) as u64,
+        );
+        map_res?;
+        check(b"simpledrm_destroy_dumb", d_rc == 0, d_rc)?;
+        Ok(())
+    })();
+
+    let _ = sys_close(drm_fd as u64);
+    res?;
+
+    let rm_rc = sys_delete_module(b"simpledrm\0".as_ptr(), 0);
+    check(b"simpledrm_rmmod", rm_rc == 0, rm_rc)?;
+    let st_rc = sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st);
+    check(b"simpledrm_card0_gone", st_rc == ENOENT, st_rc)?;
+
+    // Boot fbcon remains active after unloading simpledrm.
+    let fd0 = sys_open(b"/dev/tty0\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    check(b"simpledrm_tty0_after", fd0 >= 0, fd0)?;
+    let mut dop = ConsoleFontOp {
+        op: KD_FONT_OP_SET_DEFAULT,
+        flags: 0,
+        width: 0,
+        height: 0,
+        charcount: 0,
+        data: 0,
+    };
+    let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut dop) as u64);
+    let _ = sys_close(fd0 as u64);
+    check(b"simpledrm_fbcon_stays", r == 0, r)?;
+
+    let reloaded = run_modprobe(b"platform:simple-framebuffer\0");
+    check(b"simpledrm_reload", reloaded, 0)?;
+    let st_rc = sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st);
+    check(b"simpledrm_card0_back", st_rc == 0, st_rc)?;
+    // Leave `/dev/dri/card0` clear so `test_virtio_gpu()` can bind card0 cleanly
+    // when both firmware FB and virtio-gpu are present on the same boot.
+    let _ = sys_delete_module(b"simpledrm\0".as_ptr(), 0);
+    Ok(())
+}
+
 pub fn run_tests() {
     report_r(b"VT_NODES", test_vt_nodes());
     report_r(b"VT_IOCTLS", test_vt_ioctls_p1());
     report_r(b"VT_ESC", test_vt_esc());
     report_r(b"VT_SWITCH", test_vt_switch());
     report_r(b"VT_P8", test_vt_p8());
+    report_r(b"SIMPLEDRM", test_simpledrm());
     report_r(b"VIRTIO_GPU", test_virtio_gpu());
 }

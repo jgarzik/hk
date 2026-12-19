@@ -14,6 +14,7 @@ pub mod dtb;
 pub mod exceptions;
 pub mod fpsimd;
 pub mod gic;
+pub mod gic_its;
 pub mod ioremap;
 pub mod ipi;
 pub mod irq;

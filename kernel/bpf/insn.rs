@@ -227,6 +227,34 @@ pub const BPF_STACK_SIZE: usize = 512;
 pub const BPF_MEMWORDS: usize = 16;
 
 // =============================================================================
+// Pseudo LD_IMM64 source registers (Linux include/uapi/linux/bpf.h)
+// =============================================================================
+
+/// `BPF_LD | BPF_IMM | BPF_DW` loading a map pointer (`CONST_PTR_TO_MAP`)
+pub const BPF_PSEUDO_MAP_FD: u8 = 1;
+/// `BPF_LD | BPF_IMM | BPF_DW` loading a direct map value pointer (`PTR_TO_MAP_VALUE`)
+pub const BPF_PSEUDO_MAP_VALUE: u8 = 2;
+
+// =============================================================================
+// BPF Helper Function IDs (Linux include/uapi/linux/bpf.h)
+// =============================================================================
+
+/// `void *bpf_map_lookup_elem(map, key)`
+pub const BPF_FUNC_MAP_LOOKUP_ELEM: i32 = 1;
+/// `long bpf_map_update_elem(map, key, value, flags)`
+pub const BPF_FUNC_MAP_UPDATE_ELEM: i32 = 2;
+/// `long bpf_map_delete_elem(map, key)`
+pub const BPF_FUNC_MAP_DELETE_ELEM: i32 = 3;
+/// `u64 bpf_ktime_get_ns(void)`
+pub const BPF_FUNC_KTIME_GET_NS: i32 = 5;
+/// `u32 bpf_get_prandom_u32(void)`
+pub const BPF_FUNC_GET_PRANDOM_U32: i32 = 7;
+/// `u32 bpf_get_smp_processor_id(void)`
+pub const BPF_FUNC_GET_SMP_PROCESSOR_ID: i32 = 8;
+/// `long bpf_skb_load_bytes(skb, offset, to, len)`
+pub const BPF_FUNC_SKB_LOAD_BYTES: i32 = 26;
+
+// =============================================================================
 // Helper macros for instruction construction
 // =============================================================================
 

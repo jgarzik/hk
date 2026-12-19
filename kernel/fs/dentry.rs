@@ -2546,6 +2546,7 @@ mod tests {
     /// made negative both see none
     #[test]
     fn d_inode_rcu_and_igrab() {
+        let _guard = LRU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let r = DentryRef::new(Dentry::new_root(inode(), Weak::new())).unwrap();
         let i = inode();
         let a = Dentry::alloc(&r, b"a", Some(i.clone())).unwrap();

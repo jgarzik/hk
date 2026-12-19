@@ -13,12 +13,11 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
-use core::ptr::{read_volatile, write_volatile};
+use core::mem::{MaybeUninit, offset_of};
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use hk_mod::dev::DeviceRef;
-use hk_mod::dma::{DmaBox, IoRemap, dma_rmb, dma_wmb, wmb};
+use hk_mod::dma::{DmaBox, DmaRing, IoRemap, wmb};
 use hk_mod::drv_abi::{
     HkDevice, HkDriverOps, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb,
 };
@@ -129,6 +128,26 @@ struct TxDesc {
 const _: () = assert!(core::mem::size_of::<RxDesc>() == 16);
 const _: () = assert!(core::mem::size_of::<TxDesc>() == 16);
 
+hk_mod::pod!(
+    RxDesc {
+        buffer_addr,
+        length,
+        checksum,
+        status,
+        errors,
+        special,
+    };
+    TxDesc {
+        buffer_addr,
+        length,
+        cso,
+        cmd,
+        status,
+        css,
+        special,
+    };
+);
+
 mod rxd_stat {
     pub const DD: u8 = 1 << 0;
     pub const EOP: u8 = 1 << 1;
@@ -145,40 +164,24 @@ mod txd_stat {
 }
 
 struct RxRing {
-    desc: DmaBox,
+    desc: DmaRing<RxDesc>,
     bufs: Vec<DmaBox>,
     next: usize,
     napi_off: bool,
 }
 
 struct TxRing {
-    desc: DmaBox,
+    desc: DmaRing<TxDesc>,
     bufs: Vec<DmaBox>,
     tail: usize,
     clean: usize,
 }
 
-impl RxRing {
-    fn desc(&self, i: usize) -> *mut RxDesc {
-        debug_assert!(i < RX_RING_SIZE);
-        // SAFETY: `self.desc` holds `RX_RING_SIZE` 16-byte `RxDesc` entries.
-        unsafe { self.desc.cpu_addr().cast::<RxDesc>().add(i) }
-    }
-}
-
 impl TxRing {
-    fn desc(&self, i: usize) -> *mut TxDesc {
-        debug_assert!(i < TX_RING_SIZE);
-        // SAFETY: `self.desc` holds `TX_RING_SIZE` 16-byte `TxDesc` entries.
-        unsafe { self.desc.cpu_addr().cast::<TxDesc>().add(i) }
-    }
-
     fn reclaim(&mut self) -> usize {
         let mut n = 0;
         while self.clean != self.tail {
-            let d = self.desc(self.clean);
-            // SAFETY: `d` points into coherent TX descriptor ring.
-            let st = unsafe { read_volatile(&raw const (*d).status) };
+            let st: u8 = self.desc.read_field(self.clean, offset_of!(TxDesc, status));
             if st & txd_stat::DD == 0 {
                 break;
             }
@@ -259,22 +262,19 @@ impl E1000 {
         let rx = self.rx.lock();
         let Some(rx) = rx.as_ref() else { return };
         for i in 0..RX_RING_SIZE {
-            // SAFETY: `rx.desc(i)` is a valid entry in coherent RX ring.
-            unsafe {
-                write_volatile(
-                    rx.desc(i),
-                    RxDesc {
-                        buffer_addr: rx.bufs[i].dma_addr().0,
-                        ..RxDesc::default()
-                    },
-                );
-            }
+            rx.desc.write(
+                i,
+                RxDesc {
+                    buffer_addr: rx.bufs[i].dma_addr().raw(),
+                    ..RxDesc::default()
+                },
+            );
         }
-        let phys = rx.desc.dma_addr().0;
+        let phys = rx.desc.dma_addr().raw();
         wmb();
         self.write_reg(reg::RDBAL, phys as u32);
         self.write_reg(reg::RDBAH, (phys >> 32) as u32);
-        self.write_reg(reg::RDLEN, (RX_RING_SIZE * 16) as u32);
+        self.write_reg(reg::RDLEN, rx.desc.byte_len() as u32);
         self.write_reg(reg::RDH, 0);
         self.write_reg(reg::RDT, (RX_RING_SIZE - 1) as u32);
         self.write_reg(reg::RDTR, 0);
@@ -288,22 +288,19 @@ impl E1000 {
         let tx = self.tx.lock();
         let Some(tx) = tx.as_ref() else { return };
         for i in 0..TX_RING_SIZE {
-            // SAFETY: `tx.desc(i)` is a valid entry in coherent TX ring.
-            unsafe {
-                write_volatile(
-                    tx.desc(i),
-                    TxDesc {
-                        buffer_addr: tx.bufs[i].dma_addr().0,
-                        ..TxDesc::default()
-                    },
-                );
-            }
+            tx.desc.write(
+                i,
+                TxDesc {
+                    buffer_addr: tx.bufs[i].dma_addr().raw(),
+                    ..TxDesc::default()
+                },
+            );
         }
-        let phys = tx.desc.dma_addr().0;
+        let phys = tx.desc.dma_addr().raw();
         wmb();
         self.write_reg(reg::TDBAL, phys as u32);
         self.write_reg(reg::TDBAH, (phys >> 32) as u32);
-        self.write_reg(reg::TDLEN, (TX_RING_SIZE * 16) as u32);
+        self.write_reg(reg::TDLEN, tx.desc.byte_len() as u32);
         self.write_reg(reg::TDH, 0);
         self.write_reg(reg::TDT, 0);
         self.write_reg(reg::TIPG, 0x0060_200A);
@@ -346,21 +343,19 @@ impl E1000 {
             return Err(ENOBUFS);
         }
         let i = tx.tail;
-        let d = tx.desc(i);
-        // SAFETY: `len <= BUF_SIZE` fits in `tx.bufs[i]`; `d` is valid in coherent TX ring.
-        unsafe {
-            core::ptr::copy_nonoverlapping(data.as_ptr(), tx.bufs[i].cpu_addr(), len);
-            write_volatile(&raw mut (*d).length, len as u16);
-            write_volatile(&raw mut (*d).cso, 0);
-            write_volatile(&raw mut (*d).css, 0);
-            write_volatile(&raw mut (*d).special, 0);
-            write_volatile(&raw mut (*d).status, 0);
-            dma_wmb();
-            write_volatile(
-                &raw mut (*d).cmd,
-                txd_cmd::EOP | txd_cmd::IFCS | txd_cmd::RS,
-            );
-        }
+        tx.bufs[i].copy_from_slice(0, data);
+        tx.desc
+            .write_field(i, offset_of!(TxDesc, length), len as u16);
+        tx.desc.write_field(i, offset_of!(TxDesc, cso), 0u8);
+        tx.desc.write_field(i, offset_of!(TxDesc, css), 0u8);
+        tx.desc.write_field(i, offset_of!(TxDesc, special), 0u16);
+        tx.desc.write_field(i, offset_of!(TxDesc, status), 0u8);
+        tx.desc.sync_for_device();
+        tx.desc.write_field(
+            i,
+            offset_of!(TxDesc, cmd),
+            txd_cmd::EOP | txd_cmd::IFCS | txd_cmd::RS,
+        );
         tx.tail = next;
         wmb();
         self.write_reg(reg::TDT, next as u32);
@@ -381,43 +376,37 @@ impl E1000 {
         let mut n = 0usize;
         while n < limit {
             let i = rx.next;
-            let d = rx.desc(i);
-            // SAFETY: `d` points into coherent RX descriptor ring.
-            let st = unsafe { read_volatile(&raw const (*d).status) };
+            let st: u8 = rx.desc.read_field(i, offset_of!(RxDesc, status));
             if st & rxd_stat::DD == 0 {
                 break;
             }
-            dma_rmb();
-            // SAFETY: `d` points into coherent RX descriptor ring.
-            let len = unsafe { read_volatile(&raw const (*d).length) } as usize;
-            // SAFETY: `d` points into coherent RX descriptor ring.
-            let errors = unsafe { read_volatile(&raw const (*d).errors) };
+            rx.desc.sync_for_cpu();
+            let len = usize::from(rx.desc.read_field::<u16>(i, offset_of!(RxDesc, length)));
+            let errors: u8 = rx.desc.read_field(i, offset_of!(RxDesc, errors));
             if st & rxd_stat::EOP == 0 || errors != 0 || !(14..=MAX_FRAME).contains(&len) {
                 dev.inc_rx_errors();
             } else {
                 match Skb::alloc(NET_SKB_PAD + 2, len, true) {
                     Some(mut skb) => {
-                        // SAFETY: `len <= MAX_FRAME <= BUF_SIZE` in coherent RX buffer `i`.
-                        let src =
-                            unsafe { core::slice::from_raw_parts(rx.bufs[i].cpu_addr(), len) };
-                        let _ = skb.put_slice(src);
-                        dev.rx_packet(len);
-                        if src[0] & 1 != 0 {
-                            dev.inc_multicast();
+                        if let Some(dst) = skb.put_mut(len) {
+                            rx.bufs[i].copy_to_slice(0, dst);
+                            dev.rx_packet(len);
+                            if dst[0] & 1 != 0 {
+                                dev.inc_multicast();
+                            }
+                            out[*out_n] = Some(skb);
+                            *out_n += 1;
+                            n += 1;
+                        } else {
+                            dev.inc_rx_dropped();
                         }
-                        out[*out_n] = Some(skb);
-                        *out_n += 1;
-                        n += 1;
                     }
                     None => dev.inc_rx_dropped(),
                 }
             }
-            // SAFETY: returning descriptor `i` to the hardware.
-            unsafe {
-                write_volatile(&raw mut (*d).status, 0);
-                write_volatile(&raw mut (*d).errors, 0);
-                write_volatile(&raw mut (*d).length, 0);
-            }
+            rx.desc.write_field(i, offset_of!(RxDesc, status), 0u8);
+            rx.desc.write_field(i, offset_of!(RxDesc, errors), 0u8);
+            rx.desc.write_field(i, offset_of!(RxDesc, length), 0u16);
             last = Some(i);
             rx.next = (i + 1) % RX_RING_SIZE;
         }
@@ -711,8 +700,8 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         return Err(ENODEV);
     };
 
-    let rx_desc = DmaBox::alloc(DMA_MASK_32, RX_RING_SIZE * 16, false).ok_or(ENOMEM)?;
-    let tx_desc = DmaBox::alloc(DMA_MASK_32, TX_RING_SIZE * 16, false).ok_or(ENOMEM)?;
+    let rx_desc = DmaRing::<RxDesc>::alloc(DMA_MASK_32, RX_RING_SIZE, false).ok_or(ENOMEM)?;
+    let tx_desc = DmaRing::<TxDesc>::alloc(DMA_MASK_32, TX_RING_SIZE, false).ok_or(ENOMEM)?;
     let rx_bufs = alloc_bufs(RX_RING_SIZE)?;
     let tx_bufs = alloc_bufs(TX_RING_SIZE)?;
 

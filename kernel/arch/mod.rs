@@ -530,7 +530,25 @@ pub trait IrqChipOps {
     /// irq_chip_compose_msi_msg); None when there is no room, or the
     /// controller takes no MSI. Thread context
     fn msi_alloc(cpu: u32) -> Option<(u32, crate::irq::MsiMsg)>;
-    /// Free an MSI line of `msi_alloc` (its handlers are gone)
+    /// Allocate `count` (power of 2, 1..=32) contiguous, aligned MSI lines
+    /// aimed at `cpu` for requester `dev_id` (PCI `(bus << 8) | (dev << 3) |
+    /// func`). Returns the base `MsiMsg` (devices add `0..count` to `data`)
+    /// and writes the `count` IRQ numbers into `irqs_out[..count]`.
+    fn msi_alloc_dev(
+        dev_id: u32,
+        cpu: u32,
+        count: usize,
+        irqs_out: &mut [u32],
+    ) -> Option<crate::irq::MsiMsg> {
+        let _ = dev_id;
+        if count != 1 || irqs_out.is_empty() {
+            return None;
+        }
+        let (irq, msg) = Self::msi_alloc(cpu)?;
+        irqs_out[0] = irq;
+        Some(msg)
+    }
+    /// Free an MSI line of `msi_alloc` / `msi_alloc_dev` (its handlers are gone)
     fn msi_free(irq: u32);
 }
 
