@@ -787,7 +787,10 @@ fn validate_xmit_skb(
 pub fn dev_queue_xmit(skb: Box<SkBuff>) -> Result<(), KernelError> {
     let dev: Arc<NetDevice> = skb.dev.clone().ok_or(KernelError::NoDevice)?;
     if !dev.is_up() {
-        return dev.xmit(skb);
+        // Not `dev.xmit`, which looks again: were the device up by then,
+        // its driver would get an skb that nobody validated
+        dev.stats.inc_tx_dropped();
+        return Err(KernelError::NetworkDown);
     }
     let mut q = validate_xmit_skb(skb, &dev).inspect_err(|_| dev.stats.inc_tx_dropped())?;
     let mut r = Ok(());
