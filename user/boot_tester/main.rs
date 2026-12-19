@@ -478,6 +478,7 @@ pub fn run_all_tests() {
     net::tcp_synrecv::run_tests();
     net::tcp_listen::run_tests();
     net::net_stress::run_tests();
+    net::bench::run_tests();
     ipc::keys::run_tests();
     process::kcmp::run_tests();
     process::modules::run_tests();

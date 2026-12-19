@@ -1,5 +1,6 @@
 //! Networking tests
 
+pub mod bench;
 pub mod bpf;
 pub mod disconnect;
 pub mod ethtool;

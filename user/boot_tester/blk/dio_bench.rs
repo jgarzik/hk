@@ -47,7 +47,7 @@ struct Run {
 }
 
 /// The kernel command line asks for benchmarks
-fn wanted() -> bool {
+pub fn wanted() -> bool {
     let mut b = [0u8; 2048];
     let n = read_file(b"/proc/cmdline\0", &mut b);
     let line = &b[..n.max(0) as usize];
