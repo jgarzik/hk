@@ -365,8 +365,7 @@ impl TcpCb {
     /// out-of-order one, its truesize counted already, as if not yet);
     /// while the buffer has room,
     /// raise `rcv_ssthresh` when skbs of this overhead would fit the
-    /// window it allows (hk's skbs are linear: truesize_adjust leaves
-    /// truesize as is)
+    /// window it allows
     pub(super) fn grow_window(&mut self, len: u32, truesize: u32, uncharged: bool) {
         // Linux grows an out-of-order skb's window before charging it
         // (skb_set_owner_r follows): its truesize is not counted yet

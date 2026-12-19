@@ -1652,6 +1652,39 @@ fn piece(seq: u32, len: usize, v: u8) -> Box<SkBuff> {
     .skb()
 }
 
+/// tcp_ooo_try_coalesce: an skb that continues another joins it, by
+/// copy or by reference, unless a clone shares their bytes; the queue's
+/// counts follow
+#[test]
+fn ooo_coalesces() {
+    use super::cb::{Ins, Ooo};
+    let mut o = Ooo::default();
+    assert_eq!(o.insert(piece(100, 10, 1), None).0, Ins::Queued);
+    assert_eq!(o.insert(piece(110, 1000, 2), None).0, Ins::Merged);
+    assert_eq!(o.insert(piece(1110, 2000, 3), None).0, Ins::Merged);
+    assert_eq!((o.pieces(), o.bytes()), (1, 3010));
+    let shared = piece(3110, 10, 4);
+    let held = shared
+        .clone_gfp(crate::mm::page_alloc::Gfp::KERNEL)
+        .unwrap();
+    assert_eq!(o.insert(shared, None).0, Ins::Queued);
+    // Before another: not joined
+    assert_eq!(o.insert(piece(90, 10, 0), None).0, Ins::Queued);
+    assert_eq!((o.pieces(), o.bytes()), (3, 3030));
+    let want = [(90, 10, 0), (100, 3010, 1), (3110, 10, 4)];
+    for (seq, len, first) in want {
+        let s = o.take(seq, seq, None).0.unwrap();
+        assert_eq!((s.tcp().seq, s.len()), (seq, len));
+        assert_eq!(s.view().bytes(0), Some([first]));
+        if seq == 100 {
+            assert_eq!(s.view().bytes(9), Some([1, 2]));
+            assert_eq!(s.view().bytes(1009), Some([2, 3]));
+        }
+    }
+    assert_eq!((o.bytes(), o.truesize()), (0, 0));
+    drop(held);
+}
+
 /// tcp_data_queue_ofo: a covered skb is dropped, one starting where
 /// another starts and reaching past it replaces it and the ones it
 /// covers; partial overlaps are trimmed as they reach RCV.NXT

@@ -34,6 +34,7 @@ pub(super) struct SegLen {
     pub len: u32,
     /// TCP header bytes, options included
     pub hlen: u32,
+    /// Less the head of one whose data are in fragments
     pub truesize: u32,
     /// Linux TCPHDR_* flags
     pub flags: u8,
@@ -45,7 +46,7 @@ impl SegLen {
         Self {
             len: skb.len() as u32,
             hlen: u32::from(skb.tcp().doff) * 4,
-            truesize: skb.truesize() as u32,
+            truesize: skb.paged_truesize() as u32,
             flags: skb.tcp().flags,
         }
     }

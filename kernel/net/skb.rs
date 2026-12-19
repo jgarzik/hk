@@ -448,6 +448,44 @@ impl SkBuff {
         self.truesize = n;
     }
 
+    /// Append all of `from` (Linux skb_try_coalesce): copied into the
+    /// tailroom, or its head and fragments by reference, with the
+    /// truesize they carry; returns how much ours grew by. Handed back
+    /// unchanged if a clone shares our head or its, for too many
+    /// fragments, or without memory
+    pub fn try_coalesce(&mut self, mut from: Box<Self>) -> Result<usize, Box<Self>> {
+        let linear = from.headlen() != 0;
+        let own = core::mem::size_of::<Self>() + if linear { 0 } else { from.d.capacity() };
+        match self
+            .d
+            .try_coalesce(core::mem::take(&mut from.d), Gfp::ATOMIC)
+        {
+            Ok(moved) => {
+                let delta = if moved {
+                    from.truesize.saturating_sub(own)
+                } else {
+                    0
+                };
+                self.truesize += delta;
+                Ok(delta)
+            }
+            Err(d) => {
+                from.d = d;
+                Err(from)
+            }
+        }
+    }
+
+    /// What it is charged without the head of an skb whose data are all
+    /// in fragments (Linux tcp_input.c truesize_adjust)
+    pub fn paged_truesize(&self) -> usize {
+        let own = self.d.capacity() + core::mem::size_of::<Self>();
+        match self.truesize.checked_sub(own) {
+            Some(t) if self.headlen() == 0 && t >= self.len() => t,
+            _ => self.truesize,
+        }
+    }
+
     /// An skb whose data is `v`, taken over without a copy (a netlink
     /// or AF_UNIX message built before any lock); its truesize counts
     /// the Vec's capacity

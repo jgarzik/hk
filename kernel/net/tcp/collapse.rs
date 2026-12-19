@@ -245,7 +245,8 @@ mod tests {
         cb.mib = Some(mib.clone());
         cb.rcv_nxt = 1000;
         cb.copied_seq = 990;
-        for i in 0..8 {
+        // Last first: an skb joins the one before it, not the one after
+        for i in (0..8).rev() {
             cb.ooo.insert(skb(2000 + i * 100, 100, 1500), None);
         }
         cb.ooo.insert(skb(5000, 100, 1500), None);
@@ -277,7 +278,7 @@ mod tests {
         cb.copied_seq = 1000;
         // A collapsible range, then tiny lone skbs past the budget,
         // then another collapsible range
-        for i in 0..4 {
+        for i in (0..4).rev() {
             cb.ooo.insert(skb(2000 + i * 10, 10, 1500), None);
         }
         let mut seq = 10_000;
@@ -286,7 +287,7 @@ mod tests {
             seq += 100;
         }
         let tail: alloc::vec::Vec<u32> = (0..4).map(|i| seq + 1000 + i * 10).collect();
-        for &t in &tail {
+        for &t in tail.iter().rev() {
             cb.ooo.insert(skb(t, 10, 1500), None);
         }
         let ids = |cb: &mut TcpCb| -> alloc::vec::Vec<(u32, usize)> {

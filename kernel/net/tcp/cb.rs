@@ -705,7 +705,7 @@ impl Ooo {
     /// overlap with the one before, the ones it covers); returns what
     /// became of it and how many D-SACK blocks were started (each a
     /// TCPDSACKOfoSent)
-    pub fn insert(&mut self, skb: Box<SkBuff>, mut d: Option<&mut Dsack>) -> (Ins, u64) {
+    pub fn insert(&mut self, mut skb: Box<SkBuff>, mut d: Option<&mut Dsack>) -> (Ins, u64) {
         let (seq, end) = (skb.tcp().seq, data_end(&skb));
         let mut sets = 0;
         let mut c = self.tree.cursor_floor_mut(|x| !after(x.tcp().seq, seq));
@@ -740,6 +740,24 @@ impl Ooo {
                     d.on = false;
                     sets += u64::from(d.extend(seq, pend));
                 }
+            } else {
+                // Linux tcp_ooo_try_coalesce. What it covers beyond
+                // stays, as there: `take` drops it
+                let len = skb.len();
+                let mut s = Some(skb);
+                let r = c.with_current_mut(|p| {
+                    let s = s.take().expect("insert: taken once");
+                    super::input::try_coalesce(p, s)
+                });
+                skb = match r {
+                    Some(Ok(delta)) => {
+                        self.bytes += len;
+                        self.truesize += delta;
+                        return (Ins::Merged, sets);
+                    }
+                    Some(Err(s)) => s,
+                    None => s.take().expect("insert: no current"),
+                };
             }
         }
         self.bytes += skb.len();
@@ -919,6 +937,8 @@ pub enum Ins {
     Queued,
     /// Its bytes were all held already
     Covered,
+    /// Joined to the one it continues
+    Merged,
 }
 
 /// The control block

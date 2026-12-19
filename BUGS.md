@@ -162,11 +162,7 @@ SYN queue (`TcpSock::child`), not Linux request socks (struct
 request_sock in ehash as TCP_NEW_SYN_RECV, inet_reqsk_alloc,
 reqsk_timer_handler): each costs a socket, and the request paths
 mirror tcp_check_req on the child's control block.
-TCP coalesces in-order data into the receive queue's tail only when
-it fits the tail's room (skbs are linear: Linux skb_try_coalesce also
-steals page frags, so it nearly always merges), and never into the
-out-of-order queue (tcp_data_queue_ofo's tcp_ooo_try_coalesce with
-the skb before or ooo_last_skb). Header prediction compares a
+Header prediction compares a
 segment's flags without ECE and CWR (hk's header parse drops them;
 Linux's pred_flags word includes them).
 tcp_metrics keeps only Fast Open's cookie cache (`net/tcp/metrics.rs`):

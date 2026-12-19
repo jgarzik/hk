@@ -1447,7 +1447,8 @@ impl TcpCb {
         self.pred_flags = 0;
         self.ack_now = true;
         let len = skb.len();
-        let truesize = skb.truesize() as u32;
+        let (truesize, paged) = (skb.truesize() as u32, skb.paged_truesize() as u32);
+        let mut merged = false;
         let (seq, end) = (skb.tcp().seq, skb.tcp().end_seq);
         let mut kept = fin;
         let rmem = self.rmem_alloc();
@@ -1460,6 +1461,8 @@ impl TcpCb {
             let d = self.dsack_on().then_some(&mut self.dsack);
             let (ins, sets) = self.ooo.insert(skb, d);
             kept |= ins == Ins::Queued;
+            merged = ins == Ins::Merged;
+            self.net_add(LINUX_MIB_TCPRCVCOALESCE, u64::from(merged));
             self.net_add(LINUX_MIB_TCPDSACKOFOSENT, sets);
             let m = core::mem::take(&mut self.ooo.merged);
             self.net_add(LINUX_MIB_TCPOFOMERGE, m);
@@ -1467,7 +1470,9 @@ impl TcpCb {
         if self.is_sack() {
             // The skb's block covers its FIN
             self.sack_new_ofo_skb(seq, end.wrapping_add(u32::from(fin)));
-            if kept {
+            if merged {
+                self.grow_window(len as u32, paged, false);
+            } else if kept {
                 // Linux tcp_data_queue_ofo: an skb kept grows the window,
                 // but not without SACK, where only an ACK that repeats
                 // the window counts as a duplicate
@@ -1541,20 +1546,22 @@ impl TcpCb {
 
     /// Append an in-order skb starting at RCV.NXT, received or moved from
     /// the out-of-order queue (Linux tcp_ofo_queue, which adds no
-    /// memory): into the tail's room when it fits (tcp_try_coalesce),
+    /// memory): joined to the tail when it can be (tcp_try_coalesce),
     /// else queued
-    fn rcvq_add(&mut self, skb: Box<SkBuff>) {
+    fn rcvq_add(&mut self, mut skb: Box<SkBuff>) {
         let n = skb.len();
         self.rcv_nxt = self.rcv_nxt.wrapping_add(n as u32);
         self.rcv_bytes += n;
         if let Some(mut tail) = self.rcvq.pop_back() {
-            let eaten = try_coalesce(&mut tail, &skb);
+            let r = try_coalesce(&mut tail, skb);
             self.rcvq.push_back(tail);
-            if eaten {
-                // skb_try_coalesce's tailroom case: no truesize moves
-                // (delta 0), the skb is freed uncharged
-                self.net_stat(LINUX_MIB_TCPRCVCOALESCE);
-                return;
+            match r {
+                Ok(delta) => {
+                    self.rcvq_truesize += delta;
+                    self.net_stat(LINUX_MIB_TCPRCVCOALESCE);
+                    return;
+                }
+                Err(s) => skb = s,
             }
         }
         self.rcvq_truesize += skb.truesize();
@@ -1584,25 +1591,20 @@ impl TcpCb {
     }
 }
 
-/// Linux tcp_try_coalesce: `from` continues `to` and its payload fits
-/// in `to`'s tailroom (skb_try_coalesce's linear case; hk skbs have no
-/// page frags to steal): copied there, `to` takes its end, ACK and flags
-fn try_coalesce(to: &mut SkBuff, from: &SkBuff) -> bool {
+/// Linux tcp_try_coalesce: `from` continues `to`, after which no FIN
+/// came: its data join `to` (skb_try_coalesce), which takes its end, ACK
+/// and flags. Returns what `to`'s truesize grew by, or `from` back
+pub(super) fn try_coalesce(to: &mut SkBuff, from: Box<SkBuff>) -> Result<usize, Box<SkBuff>> {
     let (t, f) = (to.tcp(), from.tcp());
-    if f.seq != t.end_seq || from.len() > to.tailroom() {
-        return false;
+    if f.seq != t.end_seq || t.has(flags::FIN) {
+        return Err(from);
     }
-    if !to
-        .put(from.len())
-        .is_some_and(|d| from.view().copy_bits(0, d))
-    {
-        return false;
-    }
+    let delta = to.try_coalesce(from)?;
     let c = to.tcp_mut();
     c.end_seq = f.end_seq;
     c.ack_seq = f.ack_seq;
     c.flags |= f.flags;
-    true
+    Ok(delta)
 }
 
 #[cfg(test)]
@@ -1664,16 +1666,30 @@ mod tests {
         cb.rcv_queue(rx_skb(110, 20, 0));
         assert_eq!(cb.rcvq.iter().count(), 1);
         assert_eq!(mib.net.fold(LINUX_MIB_TCPRCVCOALESCE), 1);
-        // No room left: queued apart
-        cb.rcv_queue(rx_skb(130, 20, 0));
+        // No room left: its head joins as a fragment, and is charged
+        let before = cb.rcvq_truesize;
+        let s = rx_skb(130, 20, 0);
+        let grows = s.truesize() - core::mem::size_of::<SkBuff>();
+        cb.rcv_queue(s);
+        assert_eq!(cb.rcvq.iter().count(), 1);
+        assert_eq!(cb.rcvq.back().unwrap().headlen(), 30);
+        assert_eq!(cb.rcvq_truesize, before + grows);
+        assert_eq!(cb.rcvq_truesize, cb.rcvq.back().unwrap().truesize());
+        assert_eq!(mib.net.fold(LINUX_MIB_TCPRCVCOALESCE), 2);
+        // One a clone shares is queued apart
+        let s = rx_skb(150, 5, 0);
+        let held = s.clone_gfp(Gfp::KERNEL).unwrap();
+        cb.rcv_queue(s);
         assert_eq!(cb.rcvq.iter().count(), 2);
-        assert_eq!(cb.rcv_nxt, 150);
-        assert_eq!(cb.rcvq.back().unwrap().tcp().seq, 130);
+        assert_eq!(cb.rcv_nxt, 155);
+        drop(held);
         let mut out = Out::default();
         let mut buf = [0u8; 64];
-        assert_eq!(cb.recv(&mut buf, 0, true, &mut out), 50);
+        assert_eq!(cb.recv(&mut buf, 0, true, &mut out), 55);
+        assert_eq!(cb.rcvq_truesize, 0);
         assert!(buf[..10].iter().all(|&b| b == 100));
         assert!(buf[10..30].iter().all(|&b| b == 110));
         assert!(buf[30..50].iter().all(|&b| b == 130));
+        assert!(buf[50..55].iter().all(|&b| b == 150));
     }
 }
