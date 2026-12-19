@@ -241,16 +241,12 @@ IPv4, ARP and routing:
   martian, so it must keep the output route.
 - Routes are not ordered by TOS: a TOS-0 route hides one with a TOS for
   the same prefix (Linux fib_find_alias).
-- Echo and timestamp replies carry DF (Linux: IP_PMTUDISC_DONT).
 - A gateway is not looked up in the route's own table first (Linux
   fib_check_nh_v4_gw).
 - ARP from a multicast sender MAC is dropped (Linux arp_process takes
   it: Microsoft NLB), as are gratuitous replies within locktime and
   ar_hrd 6 (arp_is_garp).
 - Reassembly keeps the first fragment's ECN only (ip_frag_ecn_table).
-- IP_RECVERR's ee_info is shifted wrongly for parameter problem and raw
-  for other types; "reassembly time exceeded" reaches sockets (Linux
-  icmp_unreach stops it).
 - Path MTUs below min_pmtu keep DF, so nothing gets through (Linux
   locks the metric and drops DF).
 - base_reachable_time 0 makes the neighbour GC work requeue itself

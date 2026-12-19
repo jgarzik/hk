@@ -74,11 +74,11 @@ fn link_u32(nl: &mut Nl, idx: u32, ty: u16) -> i64 {
 }
 
 /// Change flags `mask` of link `idx` to `flags`
-fn set_flags(nl: &mut Nl, idx: u32, flags: u32, mask: u32) -> i64 {
+pub fn set_flags(nl: &mut Nl, idx: u32, flags: u32, mask: u32) -> i64 {
     i64::from(nl.ack(&mut Req::new(RTM_NEWLINK, 0, &ifinfo(idx, flags, mask))))
 }
 
 /// Index of the link `name`, 0 if there is none
-fn index(nl: &mut Nl, name: &[u8]) -> u32 {
+pub fn index(nl: &mut Nl, name: &[u8]) -> u32 {
     crate::net::vdev::get_link_by_name(nl, name).map_or(0, |q| q.ifindex)
 }

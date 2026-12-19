@@ -10,6 +10,7 @@ pub mod genetlink;
 pub mod icmp;
 pub mod icmp_ts;
 pub mod ifaddr_life;
+pub mod ip;
 pub mod ipopts;
 pub mod link;
 pub mod mmsg;

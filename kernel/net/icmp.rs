@@ -529,6 +529,8 @@ fn icmp_reply(
     // as an echo reply (Icmp OutEchoReps, IcmpMsg OutType0)
     let p = IpParams {
         tos: skb.ip_tos,
+        // Linux icmp_init: the ICMP sockets do no path MTU discovery
+        pmtudisc: pmtu::DONT,
         icmp_type: Some(icmp_type::ECHO_REPLY),
         opt,
         ..Default::default()
@@ -544,7 +546,7 @@ fn icmp_reply(
 pub struct IcmpErr<'a> {
     pub ty: u8,
     pub code: u8,
-    /// Frag needed: next-hop MTU; parameter problem: pointer
+    /// Frag needed: next-hop MTU; parameter problem: pointer; else 0
     pub info: u32,
     pub inner: &'a [u8],
     /// Sender of the ICMP message (the offender)
@@ -609,15 +611,15 @@ fn icmp_unreach(net: &NetNamespace, skb: &SkBuff) {
         return;
     }
     let (ty, code) = (d[0], d[1]);
-    if ty == icmp_type::DEST_UNREACH && code > code::MAX_UNREACH {
-        return;
-    }
-    let mut info = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
-    if ty == icmp_type::DEST_UNREACH && code == code::FRAG_NEEDED {
-        info = u32::from(u16::from_be_bytes([d[6], d[7]]));
-    } else if ty == icmp_type::PARAMETERPROB {
-        info = u32::from(d[4]) << 24;
-    }
+    let info = match (ty, code) {
+        (icmp_type::DEST_UNREACH, code::FRAG_NEEDED) => u32::from(u16::from_be_bytes([d[6], d[7]])),
+        (icmp_type::DEST_UNREACH, c) if c > code::MAX_UNREACH => return,
+        // A reassembly that timed out is no path error: no socket hears
+        // of it
+        (icmp_type::TIME_EXCEEDED, code::EXC_FRAGTIME) => return,
+        (icmp_type::PARAMETERPROB, _) => u32::from(d[4]),
+        _ => 0,
+    };
     let e = IcmpErr {
         ty,
         code,
