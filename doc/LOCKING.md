@@ -6419,7 +6419,8 @@ and ICMP errors take `slock`: unowned, they run at once (Linux
 tcp_v4_do_rcv, the timer handlers, tcp_v4_err); owned, input waits in
 the backlog and timers and errors set deferred flags, which the owner's
 release runs before clearing `owned`, as Linux release_sock: the
-backlog with `slock` dropped (`backlog_rcv`, Linux __release_sock;
+backlog with `slock` dropped (`backlog_rcv`, Linux __release_sock,
+a scheduling point every 16 skbs;
 input meanwhile still sees the socket owned and backlogs, re-checked
 until empty), then `release_cb` (Linux tcp_release_cb), the owned bit
 and the locker's wakeup under `slock`. An MTU reduction, at once or
