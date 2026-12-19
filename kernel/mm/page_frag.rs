@@ -25,7 +25,9 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::page_alloc::Gfp;
 use crate::util::kalloc::{try_arc_gfp, with_gfp};
@@ -147,6 +149,13 @@ impl PageFrag {
         Some(n)
     }
 
+    /// Whether the next piece continues `f` (Linux skb_can_coalesce)
+    pub fn continues(&self, f: &Frag) -> bool {
+        self.block
+            .as_ref()
+            .is_some_and(|b| Arc::ptr_eq(b, &f.block) && f.off as usize + f.len() == self.off)
+    }
+
     /// Let `f` store up to `n` bytes (no more than the room) and return
     /// them as a frag: `f` says how many it stored. None if it stored
     /// none or there is no block
@@ -175,6 +184,56 @@ impl PageFrag {
         };
         self.off += got;
         Ok(Some(frag))
+    }
+}
+
+/// A writer's end used from one place at a time (Linux
+/// current->task_frag): the task's copies into page fragments share it,
+/// so small writes to many sockets fill one block
+///
+/// Linux forbids its use where a page fault or reclaim could come back
+/// to it (sk_use_task_frag). Here a nested user finds it busy and takes
+/// a block of its own, so no context can reach it twice.
+#[derive(Default)]
+pub struct FragCell {
+    busy: AtomicBool,
+    p: UnsafeCell<PageFrag>,
+}
+
+// SAFETY: `p` is reached only by whoever turned `busy` on (`with`), and
+// a PageFrag may move between threads
+unsafe impl Sync for FragCell {}
+
+impl FragCell {
+    pub const fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            p: UnsafeCell::new(PageFrag::new()),
+        }
+    }
+
+    /// Run `f` on the writer, or on a fresh one while it is in use
+    pub fn with<R>(&self, f: impl FnOnce(&mut PageFrag) -> R) -> R {
+        /// Ends the use, also when `f` unwinds
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        if self.busy.swap(true, Ordering::Acquire) {
+            return f(&mut PageFrag::new());
+        }
+        let _busy = Release(&self.busy);
+        // SAFETY: `busy` was off and is ours until `_busy` drops: no
+        // other reference to `p` exists
+        f(unsafe { &mut *self.p.get() })
+    }
+
+    /// Let go of its block (Linux do_exit: put_page(task_frag.page))
+    pub fn release(&self) {
+        let old = self.with(core::mem::take);
+        drop(old);
     }
 }
 
@@ -302,6 +361,22 @@ mod tests {
         drop(a2);
         p.refill(Gfp::KERNEL).unwrap();
         assert_eq!(p.off, 0);
+    }
+
+    /// A nested user of a cell gets a block of its own; the cell keeps
+    /// its block between uses until released
+    #[test]
+    fn cell_nests() {
+        let c = FragCell::new();
+        let (a, b) = c.with(|p| (put(p, b"outer"), c.with(|q| put(q, b"inner"))));
+        assert!(!a.can_join(&b) && (a.data(), b.data()) == (b"outer", b"inner"));
+        let n = c.with(|p| {
+            assert!(p.continues(&a) && !p.continues(&b));
+            put(p, b"next")
+        });
+        assert!(a.can_join(&n));
+        c.release();
+        assert!(c.with(|p| !p.continues(&n)));
     }
 
     /// What `fill` did not store is not handed out; an error leaves the

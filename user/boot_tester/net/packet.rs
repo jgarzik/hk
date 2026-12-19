@@ -17,6 +17,7 @@ use crate::harness::{T, fail_num, pass};
 use crate::helpers::{host_mode, loopback_up, println, skip};
 use crate::net::nl::{Nl, addr as nl_addr, msleep, net_setup_eth0};
 use crate::net::sk::*;
+use crate::net::tcp_xfer::{accept, listener, pat, set_timeo};
 
 pub const AF_PACKET: i32 = 17;
 pub const SOL_PACKET: i32 = 263;
@@ -59,6 +60,7 @@ pub fn run_tests() {
     test_peek(lo);
     test_rcvbuf(lo);
     test_filter(lo);
+    test_tcp_frags(lo);
     test_opts(lo);
     test_many_memberships(lo);
     test_proc();
@@ -723,6 +725,65 @@ fn test_filter(lo: i32) {
     );
     close(tx);
     close(rx);
+    t.done();
+}
+
+/// A TCP segment made of several writes (paged on both kernels: its
+/// payload lies outside the linear part): a filter reads a word deep in
+/// the payload, and the captured frame and the peer's receive have every
+/// byte
+fn test_tcp_frags(lo: i32) {
+    const TCP_CORK: i32 = 3;
+    const PIECE: usize = 3000;
+    const LEN: usize = 4 * PIECE;
+    const SEED: usize = 5;
+    /// Ethernet, IP and TCP with timestamps
+    const HDR: usize = 14 + 20 + 32;
+    const DEEP: usize = 8001;
+    let mut t = T::new(b"PACKET_TCP_FRAGS");
+    let (l, port) = listener(1);
+    let c = tcp();
+    t.eq(b"connect", connect(c, [127, 0, 0, 1], port), 0);
+    let s = accept(l);
+    let want = u32::from_be_bytes(core::array::from_fn(|i| pat(SEED, DEEP + i)));
+    let mut ins = [0u8; 128];
+    let p = fprog(
+        &[
+            // The destination port, the word at DEEP, all or nothing
+            (0x28, 0, 0, 36),
+            (0x15, 0, 3, u32::from(port)),
+            (0x20, 0, 0, (HDR + DEEP) as u32),
+            (0x15, 0, 1, want),
+            (0x06, 0, 0, 0x40000),
+            (0x06, 0, 0, 0),
+        ],
+        &mut ins,
+    );
+    let rx = psock(SOCK_RAW, 0);
+    t.eq(b"filter", attach(rx, &p), 0);
+    t.eq(b"bind", pbind(rx, ETH_P_IP, lo), 0);
+    setint(c, IPPROTO_TCP, TCP_CORK, 1);
+    let mut buf = [0u8; HDR + LEN + 1];
+    for k in 0..4 {
+        for (i, b) in buf[..PIECE].iter_mut().enumerate() {
+            *b = pat(SEED, k * PIECE + i);
+        }
+        t.eq(b"send", send(c, &buf[..PIECE], 0), PIECE as i64);
+    }
+    setint(c, IPPROTO_TCP, TCP_CORK, 0);
+    let same = |b: &[u8]| b.iter().enumerate().all(|(i, &v)| v == pat(SEED, i));
+    buf.fill(0);
+    let (n, _) = recv_ll(rx, &mut buf, 3000, 0);
+    t.eq(b"one frame", n, (HDR + LEN) as i64);
+    t.eq(b"doff", i64::from(buf[46] >> 4), 8);
+    t.ok(b"frame bytes", same(&buf[HDR..HDR + LEN]), 0);
+    buf.fill(0);
+    set_timeo(s, 3000);
+    t.eq(b"recv", recv(s, &mut buf[..LEN], MSG_WAITALL), LEN as i64);
+    t.ok(b"stream bytes", same(&buf[..LEN]), 0);
+    for fd in [rx, s, c, l] {
+        close(fd);
+    }
     t.done();
 }
 

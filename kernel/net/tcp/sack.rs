@@ -16,17 +16,15 @@
 //! D-SACK back to undo_marker), sorted, walked with the cache of the
 //! previous ACK's blocks; skbs of several segments are cut at segment
 //! boundaries (tcp_match_skb_to_sack), newly SACKed bytes join the
-//! SACKed skb before them when its buffer has room
-//! (tcp_shift_skb_data: hk's skbs are linear, so the bytes are copied
-//! where Linux moves pages), and each skb is tagged
-//! (tcp_sacktag_one), feeding RACK, reordering detection and undo.
+//! SACKed skb before them while it has room for their fragments
+//! (tcp_shift_skb_data), and each skb is tagged (tcp_sacktag_one),
+//! feeding RACK, reordering detection and undo.
 
 use super::cb::{DSACK_SEEN, TcpCb, after, before, flags, skb_mstamp_us};
 use super::output::{SACK_BASE, SACK_PERBLOCK};
 use super::recovery::{CaState, flag, seglen, tag};
-use crate::mm::page_alloc::Gfp;
 use crate::net::mib::*;
-use crate::net::skb::{NUM_SACKS, Sacks, TX_HEADROOM};
+use crate::net::skb::{NUM_SACKS, Sacks};
 
 /// Option space of a header (Linux MAX_TCP_OPTION_SPACE)
 const MAX_OPTION_SPACE: u32 = 40;
@@ -510,9 +508,7 @@ impl TcpCb {
 
     /// Move `len` bytes, `pcount` segments, from the head of the skb at
     /// `skb` to the end of the one at `prev` (Linux tcp_skb_shift:
-    /// skb_shift moves pages and their truesize; hk's skbs are linear,
-    /// so the bytes are copied into `prev`'s buffer, grown for them,
-    /// and `skb`'s is fitted to what is left), then account for them
+    /// fragments and their truesize), then account for them
     /// (tcp_shifted_skb). Returns true if `skb` was eaten whole; None if
     /// nothing moved.
     #[expect(clippy::too_many_arguments)]
@@ -530,10 +526,12 @@ impl TcpCb {
         if plen + len as usize >= 65535 * 8 || ppc + pcount > 65535 {
             return None;
         }
-        let frag = super::output::FRAG;
-        self.rtx_with(prev, |p| {
-            p.grow(len as usize, frag, usize::MAX, Gfp::ATOMIC)
-        })??;
+        let mut d = self.rtx_with(skb, |s| s.take_bytes())?;
+        let moved = self.rtx_with(prev, |p| p.shift(&mut d, len as usize));
+        self.rtx_with(skb, |s| s.set_bytes(d));
+        if moved != Some(true) {
+            return None;
+        }
         // Linux tcp_shifted_skb: tag the range first (seq advancing
         // moves tcp_highest_sack_seq along when skb is highest_sack)
         let (t, tx) = self.rtx_with(skb, |s| (s.tcp(), skb_mstamp_us(s)))?;
@@ -551,7 +549,6 @@ impl TcpCb {
         let mut s = c.remove_current()?;
         let fin = s.tcp().has(flags::FIN);
         self.rtx_with(prev, |p| {
-            let _ = p.put_slice(&s.data()[..len as usize]);
             p.set_truesize(p.truesize() + len as usize);
             let pt = p.tcp_mut();
             pt.end_seq = pt.end_seq.wrapping_add(len);
@@ -561,9 +558,7 @@ impl TcpCb {
             }
             pt.sacked |= t.sacked & tag::EVER_RETRANS;
         });
-        let _ = s.pull(len as usize);
         s.set_truesize(s.truesize().saturating_sub(len as usize));
-        s.compact(TX_HEADROOM, frag, Gfp::ATOMIC);
         let new_seq = t.seq.wrapping_add(len);
         if !s.is_empty() {
             let st_ = s.tcp_mut();

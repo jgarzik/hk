@@ -931,6 +931,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
 
         // Clean up I/O context for exiting task
         crate::task::remove_task_io_context(&current());
+        current().task_frag.release();
 
         // Clean up namespace context for exiting task
         crate::ns::exit_task_ns(&current());

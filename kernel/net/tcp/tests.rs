@@ -119,7 +119,8 @@ fn wire(out: &Out) -> Vec<Seg> {
     out.segs
         .iter()
         .map(|skb| {
-            let (h, doff) = super::output::parse(skb.data()).unwrap();
+            let all: Vec<u8> = skb.view().pieces().flatten().copied().collect();
+            let (h, doff) = super::output::parse(&all).unwrap();
             Seg {
                 seq: h.seq,
                 ack: h.ack,
@@ -130,7 +131,7 @@ fn wire(out: &Out) -> Vec<Seg> {
                 ts: h.ts,
                 sack_perm: h.sack_perm,
                 sack: h.sack,
-                data: skb.data()[doff..].to_vec(),
+                data: all[doff..].to_vec(),
             }
         })
         .collect()
@@ -462,7 +463,7 @@ fn lossy(_: &Pair, to_b: bool, s: &Seg, i: usize) -> Fate {
 
 /// The send queues' truesize (Linux sk_wmem_queued); each skb's is its
 /// head and its payload, however it was split, merged or trimmed, and
-/// it holds at most a page more
+/// it holds no head of its own
 fn queued_truesize(c: &TcpCb) -> usize {
     tight(c);
     for s in c.wq.iter().chain(c.rtx.iter()) {
@@ -472,12 +473,12 @@ fn queued_truesize(c: &TcpCb) -> usize {
         + c.rtx.iter().map(|s| s.truesize()).sum::<usize>()
 }
 
-/// Every queued send skb holds at most a page more than it is charged
-/// (Linux's page frag slack)
+/// Every queued send skb holds its payload in fragments only, its own
+/// memory within the head it is charged
 fn tight(c: &TcpCb) {
     for s in c.wq.iter().chain(c.rtx.iter()) {
-        let slack = s.mem_size() - s.truesize();
-        assert!(slack <= 4096, "{} bytes held past {}", slack, s.truesize());
+        assert_eq!(s.headlen(), 0);
+        assert!(s.mem_size() <= HEAD_TRUESIZE);
     }
 }
 

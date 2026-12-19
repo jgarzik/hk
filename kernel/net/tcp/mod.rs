@@ -110,6 +110,7 @@ use crate::net::socket::{
 };
 use crate::net::{NetNamespace, dev};
 use crate::sync::rcu::RcuPuts;
+use crate::task::percpu::current;
 use crate::time::timer::ArcTimer;
 use crate::util::hlist_nulls::NullsLink;
 use crate::util::kalloc::with_gfp;
@@ -2057,12 +2058,14 @@ impl TcpSock {
         if f.ok {
             let space = g.cb.fastopen_prep(f.mss, m.data.len());
             let mut at = 0;
-            copied =
-                g.cb.send_with(space, |b| {
-                    let k = m.data.copy_at(at, b)?;
-                    at += k;
-                    Ok(k)
-                })
+            let fill = |b: &mut [u8]| {
+                let k = m.data.copy_at(at, b)?;
+                at += k;
+                Ok(k)
+            };
+            copied = current()
+                .task_frag
+                .with(|pf| g.cb.send_with(pf, space, fill))
                 .unwrap_or(0);
         }
         out.gfp = Gfp::KERNEL;
@@ -2903,11 +2906,14 @@ fn send_some(
     }
     let total = m.data.len();
     let mut at = sent;
-    let n = g.cb.send_with(total - sent, |b| {
+    let fill = |b: &mut [u8]| {
         let k = m.data.copy_at(at, b)?;
         at += k;
         Ok(k)
-    })?;
+    };
+    let n = current()
+        .task_frag
+        .with(|pf| g.cb.send_with(pf, total - sent, fill))?;
     let mut out = Out::default();
     if n > 0 && sent + n == total && flags & MSG_MORE != 0 {
         g.cb.output_more(now_ms(), &mut out);

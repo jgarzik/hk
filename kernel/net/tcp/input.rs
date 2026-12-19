@@ -1104,7 +1104,10 @@ impl TcpCb {
                 if t.pcount() == 1 || !after(self.snd_una, t.seq) {
                     break;
                 }
-                acked_pcount = self.rtx_trim_head(t.seq, self.snd_una.wrapping_sub(t.seq) as usize);
+                // Without memory: none, as Linux tcp_tso_acked
+                acked_pcount = self
+                    .rtx_trim_head(t.seq, self.snd_una.wrapping_sub(t.seq) as usize)
+                    .unwrap_or(0);
                 if acked_pcount == 0 {
                     break;
                 }

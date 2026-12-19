@@ -38,6 +38,7 @@ use super::mem;
 use super::recovery::{CaState, Rack};
 use super::sack::Dsack;
 use crate::mm::page_alloc::Gfp;
+use crate::mm::page_frag::PageFrag;
 use crate::net::mib::*;
 use crate::net::skb::{NUM_SACKS, Sacks, SkBuff, SkbHead, SkbTree};
 use crate::sync::{SoleCell, Word};
@@ -1741,46 +1742,55 @@ impl TcpCb {
 
     // --- user calls --------------------------------------------------------
 
-    /// Queue up to `max` bytes for sending, filled in place by `fill`
-    /// (Linux tcp_sendmsg_locked; the caller calls `output`): into the
-    /// tail skb of the write queue while short of the MSS, then into new
-    /// ones of up to one MSS (tcp_stream_alloc_skb with sk_allocation: socket calls
-    /// own the socket, nothing atomic), each copy covered first
-    /// (tcp_wmem_schedule), its room grown a page at a time (as Linux
-    /// copies into page frags) and charged as it lands. `fill` gets each
-    /// skb's new tail and returns the bytes it stored there, short or
-    /// Err after a fault. Returns the bytes queued (0: no room or no
+    /// Queue up to `max` bytes for sending, stored by `fill` in page
+    /// fragments from `pf` (Linux tcp_sendmsg_locked with sk_page_frag;
+    /// the caller calls `output`): into the tail skb of the write queue
+    /// while short of the MSS and of MAX_SKB_FRAGS, then into new ones
+    /// (tcp_stream_alloc_skb with sk_allocation: socket calls own the
+    /// socket, nothing atomic), each copy covered first
+    /// (tcp_wmem_schedule) and charged as it lands. `fill` gets the room
+    /// of each copy and returns the bytes it stored there, short or Err
+    /// after a fault. Returns the bytes queued (0: no room or no
     /// memory), Err if a fault left none; what `fill` did not store is
-    /// taken back.
+    /// not queued.
     pub fn send_with(
         &mut self,
+        pf: &mut PageFrag,
         max: usize,
         mut fill: impl FnMut(&mut [u8]) -> Result<usize, KernelError>,
     ) -> Result<usize, KernelError> {
         let n = max;
         let (mut done, mut err, mut short) = (0, None, false);
         while done < n {
-            let Some(mut skb) = self.wq_tail() else {
+            let Some(room) = pf.refill(Gfp::KERNEL) else {
+                // Linux sk_page_frag_refill failed: wait_for_space
+                self.alloc_failed();
+                break;
+            };
+            let Some(mut skb) = self.wq_tail(pf) else {
                 break;
             };
             let mss = self.live.mss.get() as usize;
-            let mut k = self.wmem_schedule((n - done).min(mss - skb.len()));
-            if skb.grow(k, super::output::FRAG, mss, Gfp::KERNEL).is_none() {
-                // Linux sk_page_frag_refill failed: wait_for_space
-                self.alloc_failed();
-                k = 0;
-            }
-            let got = match skb.put(k).map(&mut fill) {
-                Some(Ok(g)) => g.min(k),
-                Some(Err(e)) => {
+            let mut k = self.wmem_schedule((n - done).min(mss - skb.len()).min(room));
+            let got = match pf.fill(k, &mut fill) {
+                Ok(None) => 0,
+                Ok(Some(f)) => {
+                    let got = f.len();
+                    if skb.add_frag(f, Gfp::KERNEL).is_ok() {
+                        got
+                    } else {
+                        // The bytes are asked for again by the next call,
+                        // as after a failed refill
+                        self.alloc_failed();
+                        k = 0;
+                        0
+                    }
+                }
+                Err(e) => {
                     err = Some(e);
                     0
                 }
-                None => 0,
             };
-            if got < k {
-                let _ = skb.trim(k - got);
-            }
             // Linux skb_copy_to_page_nocache: the copy joins the skb's
             // truesize and sk_wmem_queued
             skb.set_truesize(skb.truesize() + got);
@@ -1812,15 +1822,15 @@ impl TcpCb {
         }
     }
 
-    /// The skb new data goes into: the write queue's tail while short
-    /// of the MSS (Linux tcp_sendmsg_locked: size_goal - skb->len),
-    /// else, with the buffer not full (sk_stream_memory_free before a
+    /// The skb new data from `pf` goes into: the write queue's tail
+    /// while short of the MSS (Linux tcp_sendmsg_locked: size_goal -
+    /// skb->len) with a fragment to spare, else, with the buffer not full (sk_stream_memory_free before a
     /// new segment), a new one charged its head (tcp_stream_alloc_skb:
     /// forced into empty queues, else sk_wmem_schedule); None without
     /// room or memory
-    fn wq_tail(&mut self) -> Option<Box<SkBuff>> {
+    fn wq_tail(&mut self, pf: &PageFrag) -> Option<Box<SkBuff>> {
         if let Some(t) = self.wq.pop_back() {
-            if t.len() < self.live.mss.get() as usize {
+            if t.len() < self.live.mss.get() as usize && t.frag_room(pf) {
                 return Some(t);
             }
             self.wq.push_back(t);
@@ -1828,7 +1838,7 @@ impl TcpCb {
         if !self.memory_free() {
             return None;
         }
-        let Some(mut skb) = super::output::stream_alloc(0, Gfp::KERNEL) else {
+        let Some(mut skb) = super::output::stream_alloc(Gfp::KERNEL) else {
             self.alloc_failed();
             return None;
         };
@@ -1851,7 +1861,7 @@ impl TcpCb {
     #[cfg(test)]
     pub fn send(&mut self, data: &[u8]) -> usize {
         let mut at = 0;
-        self.send_with(data.len(), |b| {
+        self.send_with(&mut PageFrag::new(), data.len(), |b| {
             b.copy_from_slice(&data[at..at + b.len()]);
             at += b.len();
             Ok(b.len())

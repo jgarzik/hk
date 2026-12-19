@@ -969,6 +969,9 @@ pub struct Task {
     comm: [AtomicU64; 2],
     /// NUMA memory policy (set_mempolicy; inherited by fork)
     mempolicy: OwnCell<crate::mm::mempolicy::TaskMempolicy>,
+    /// Where its socket sends copy into page fragments (Linux
+    /// task_frag)
+    pub task_frag: crate::mm::page_frag::FragCell,
     /// I/O context (shared when CLONE_IO); also set by others
     /// (ioprio_set), so read only under `alloc_lock`
     io_context: OwnCell<Option<Arc<IoContext>>>,
@@ -1746,6 +1749,7 @@ impl Task {
             nsproxy: OwnCell::new(None),
             comm: Self::comm_words(alloc.comm),
             mempolicy: OwnCell::new(alloc.mempolicy),
+            task_frag: crate::mm::page_frag::FragCell::new(),
             io_context: OwnCell::new(None),
             utime: AtomicU64::new(0),
             stime: AtomicU64::new(0),
@@ -1823,6 +1827,7 @@ impl Task {
             nsproxy: OwnCell::new(None),
             comm: Self::comm_words(*b"swapper\0\0\0\0\0\0\0\0\0"),
             mempolicy: OwnCell::new(crate::mm::mempolicy::TaskMempolicy::new()),
+            task_frag: crate::mm::page_frag::FragCell::new(),
             io_context: OwnCell::new(None),
             utime: AtomicU64::new(0),
             stime: AtomicU64::new(0),

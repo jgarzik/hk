@@ -80,45 +80,29 @@ impl Push {
     }
 }
 
-/// A copy of `skb`'s payload with headroom for the headers (Linux
-/// tcp_transmit_skb shares it, skb_clone: its headers go before the
-/// payload in a head of their own)
-fn clone_data(skb: &SkBuff, gfp: Gfp) -> Option<Box<SkBuff>> {
-    let mut c = SkBuff::alloc_tx(skb.len(), gfp)?;
-    c.put_slice(skb.data())?;
-    Some(c)
-}
-
 /// Truesize of a send queue skb before its payload (Linux
 /// tcp_stream_alloc_skb: SKB_TRUESIZE of the linear header room; the
-/// payload is charged as it is copied in or moved)
+/// payload is charged as it is copied in or moved). hk's skb has no
+/// head: the charge is for the one of its transmitted copy
 pub(super) const HEAD_TRUESIZE: usize = TX_HEADROOM + core::mem::size_of::<SkBuff>();
 
-/// Step a send skb's buffer grows by, and the most it may hold beyond
-/// its charge (Linux copies into page frags: sk_page_frag_refill)
-pub(super) const FRAG: usize = crate::mm::filemap::PAGE_SIZE;
-
-/// An skb for up to `len` bytes of send queue payload, charged as its
-/// head only (Linux tcp_stream_alloc_skb, before sk_wmem_schedule)
-pub(super) fn stream_alloc(len: usize, gfp: Gfp) -> Option<Box<SkBuff>> {
-    let mut s = SkBuff::alloc_tx(len, gfp)?;
+/// An skb for the send queues, its payload to come in page fragments,
+/// charged as a head only (Linux tcp_stream_alloc_skb, before
+/// sk_wmem_schedule)
+pub(super) fn stream_alloc(gfp: Gfp) -> Option<Box<SkBuff>> {
+    let mut s = SkBuff::paged(gfp)?;
     s.set_truesize(HEAD_TRUESIZE);
     Some(s)
 }
 
 /// Cut `skb` after `at` payload bytes (Linux tcp_fragment): the rest
-/// moves to a new skb, which takes the FIN and PSH flags and the
-/// rest's truesize, on top of its own head (the caller charges that);
-/// `skb` keeps a buffer fitting what is left. None without memory
-/// (`skb` unchanged)
+/// moves to a new skb by reference (skb_split), which takes the FIN and
+/// PSH flags and the rest's truesize, on top of its own head (the
+/// caller charges that). None without memory (`skb` unchanged)
 fn fragment(skb: &mut SkBuff, at: usize, gfp: Gfp) -> Option<Box<SkBuff>> {
     let rest = skb.len().checked_sub(at)?;
-    let mut n = stream_alloc(rest, gfp)?;
-    n.put_slice(&skb.data()[at..])?;
-    skb.trim(rest)?;
-    if !skb.compact(TX_HEADROOM, FRAG, gfp) {
-        // The rest's bytes are still there
-        let _ = skb.put(rest);
+    let mut n = stream_alloc(gfp)?;
+    if !skb.split(&mut n, at, gfp) {
         return None;
     }
     n.set_truesize(HEAD_TRUESIZE + rest);
@@ -176,7 +160,7 @@ impl TcpCb {
             return false;
         };
         let len = skb.len() as u32;
-        let Some(mut c) = clone_data(&skb, out.gfp) else {
+        let Some(mut c) = skb.share_frags(out.gfp) else {
             self.wq.push_front(skb);
             return false;
         };
@@ -291,7 +275,7 @@ impl TcpCb {
     /// Send `skb`'s payload (a queued skb) at `seq` with flags `fl`
     /// (Linux tcp_transmit_skb on a clone); false without memory
     fn transmit(&mut self, skb: &SkBuff, seq: u32, fl: u8, out: &mut Out) -> bool {
-        let Some(mut c) = clone_data(skb, out.gfp) else {
+        let Some(mut c) = skb.share_frags(out.gfp) else {
             return false;
         };
         if put_seg(&mut c, &self.hdr(seq, fl, skb.len() as u32)).is_none() {
@@ -502,7 +486,7 @@ impl TcpCb {
         let (mut skb, new) = match self.wq.pop_front() {
             Some(s) => (s, false),
             None => {
-                let Some(mut s) = stream_alloc(0, out.gfp) else {
+                let Some(mut s) = stream_alloc(out.gfp) else {
                     return false;
                 };
                 s.tcp_mut().seq = self.write_seq;
@@ -555,7 +539,7 @@ impl TcpCb {
         }
     }
 
-    /// Send `c`, a copy of a queued skb's payload, at `seq` with `fl`
+    /// Send `c`, which shares a queued skb's payload, at `seq` with `fl`
     fn send_clone(&mut self, mut c: Box<SkBuff>, seq: u32, fl: u8, out: &mut Out) {
         let h = self.hdr(seq, fl, c.len() as u32);
         if put_seg(&mut c, &h).is_some() {
@@ -620,16 +604,17 @@ impl TcpCb {
 
     /// Drop the first `n` bytes of the sent skb at `seq` (Linux
     /// tcp_trim_head): its seq moves, its truesize and the queue's
-    /// shrink by them and its buffer fits what is left (without memory
-    /// it keeps the old one), the references to it follow, an skb of
-    /// several segments is segmented again; returns the packets it no
-    /// longer counts (its caller accounts for them)
-    pub(super) fn rtx_trim_head(&mut self, seq: u32, n: usize) -> u32 {
-        let Some((new, diff, k)) = self.rtx_with(seq, |s| {
+    /// shrink by them, the references to it follow, an skb of several
+    /// segments is segmented again; returns the packets it no longer
+    /// counts (its caller accounts for them), None without memory
+    /// (skb_unclone: a copy on its way shares the fragments)
+    pub(super) fn rtx_trim_head(&mut self, seq: u32, n: usize) -> Option<u32> {
+        let (new, diff, k) = self.rtx_with(seq, |s| {
             let k = n.min(s.len());
-            let _ = s.pull(k);
+            if !s.eat(k) {
+                return None;
+            }
             s.set_truesize(s.truesize().saturating_sub(k));
-            s.compact(TX_HEADROOM, FRAG, Gfp::ATOMIC);
             let old = s.tcp().pcount();
             if old > 1 {
                 let (p, g) = tso_segs(s.len(), s.tcp().gso_size());
@@ -638,10 +623,8 @@ impl TcpCb {
             }
             let t = s.tcp_mut();
             t.seq = t.seq.wrapping_add(k as u32);
-            (t.seq, old - t.pcount(), k)
-        }) else {
-            return 0;
-        };
+            Some((t.seq, old - t.pcount(), k))
+        })??;
         self.wmem_queued = self.wmem_queued.saturating_sub(k);
         if self.highest_sack == Some(seq) {
             self.highest_sack = Some(new);
@@ -649,13 +632,13 @@ impl TcpCb {
         if self.rtx_hint == Some(seq) {
             self.rtx_hint = Some(new);
         }
-        diff
+        Some(diff)
     }
 
     /// Merge the skb after the one at `seq` into it (Linux
     /// tcp_collapse_retrans): its data with their truesize (skb_shift),
     /// FIN and PSH move over and it goes, one packet less out; false if
-    /// its buffer cannot grow to take them
+    /// it cannot take its fragments
     fn collapse_retrans(&mut self, seq: u32) -> bool {
         let mut c = self.rtx.cursor_floor_mut(|s| !after(s.tcp().seq, seq));
         c.move_next();
@@ -663,18 +646,16 @@ impl TcpCb {
             return false;
         };
         let len = next.len();
-        let fits = self.rtx_with(seq, |h| {
-            h.grow(len, FRAG, usize::MAX, Gfp::ATOMIC).is_some()
-        });
-        let fits = fits == Some(true);
-        if !fits {
+        let mut d = next.take_bytes();
+        let moved = self.rtx_with(seq, |h| h.shift(&mut d, len)) == Some(true);
+        next.set_bytes(d);
+        if !moved {
             self.rtx
                 .insert_by(next, |a, b| before(a.tcp().seq, b.tcp().seq));
             return false;
         }
         let nt = next.tcp();
         self.rtx_with(seq, |h| {
-            let _ = h.put_slice(next.data());
             h.set_truesize(h.truesize() + len);
             let t = h.tcp_mut();
             t.end_seq = nt.end_seq;
@@ -738,7 +719,7 @@ impl TcpCb {
             if before(end, self.snd_una) {
                 return None;
             }
-            self.rtx_trim_head(seq, self.snd_una.wrapping_sub(start) as usize);
+            self.rtx_trim_head(seq, self.snd_una.wrapping_sub(start) as usize)?;
             seq = self.snd_una;
         }
         let cur_mss = self.cur_mss();
@@ -782,7 +763,7 @@ impl TcpCb {
         let gfp = out.gfp;
         let Some(Some((clone, fl, pc))) = self.rtx_with(seq, |s| {
             let fl = flags::ACK | (s.tcp().flags & (flags::FIN | flags::PSH));
-            clone_data(s, gfp).map(|c| (c, fl, s.tcp().pcount()))
+            s.share_frags(gfp).map(|c| (c, fl, s.tcp().pcount()))
         }) else {
             self.net_stat(LINUX_MIB_TCPRETRANSFAIL);
             // "To avoid taking spuriously low RTT samples based on a
@@ -1378,21 +1359,36 @@ mod tests {
     /// tcp_fragment: the rest takes the end, the FIN and PSH
     #[test]
     fn fragment_moves_the_tail() {
-        let mut skb = SkBuff::alloc_tx(10, Gfp::KERNEL).unwrap();
-        skb.put_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
+        let mut pf = crate::mm::page_frag::PageFrag::new();
+        pf.refill(Gfp::KERNEL).unwrap();
+        let f: Result<_, ()> = pf.fill(10, |b| {
+            b.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            Ok(10)
+        });
+        let mut skb = stream_alloc(Gfp::KERNEL).unwrap();
+        assert!(skb.add_frag(f.unwrap().unwrap(), Gfp::KERNEL).is_ok());
+        skb.set_truesize(HEAD_TRUESIZE + 10);
+        // A transmitted copy shares the bytes and keeps its own list
+        let sent = skb.share_frags(Gfp::KERNEL).unwrap();
         skb.tcp_mut().seq = 100;
         skb.tcp_mut().flags = flags::ACK | flags::PSH | flags::FIN;
         skb.tcp_mut().end_seq = 111;
         let rest = fragment(&mut skb, 4, Gfp::KERNEL).unwrap();
         assert_eq!(
-            (skb.data(), skb.tcp().seq, skb.tcp().end_seq),
-            (&[1, 2, 3, 4][..], 100, 104)
+            (skb.view().bytes(0), skb.tcp().seq, skb.tcp().end_seq),
+            (Some([1, 2, 3, 4]), 100, 104)
         );
         assert_eq!(skb.tcp().flags, flags::ACK);
         assert_eq!(
-            (rest.data().len(), rest.tcp().seq, rest.tcp().end_seq),
-            (6, 104, 111)
+            (rest.view().bytes(0), rest.tcp().seq, rest.tcp().end_seq),
+            (Some([5, 6, 7, 8, 9, 10]), 104, 111)
         );
+        assert_eq!((skb.len(), rest.len(), sent.len()), (4, 6, 10));
+        assert_eq!(
+            (skb.truesize(), rest.truesize()),
+            (HEAD_TRUESIZE + 4, HEAD_TRUESIZE + 6)
+        );
+        assert_eq!(sent.view().bytes(3), Some([4, 5]));
         assert!(rest.tcp().has(flags::FIN | flags::PSH));
     }
 }

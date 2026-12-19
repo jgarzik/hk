@@ -35,7 +35,8 @@ use crate::sync::spin::{Mutex, MutexGuard};
 use crate::util::list::{Link, ListPtr, OwnedList, Owner, PtrList};
 use crate::util::rbtree::{RbNode, RbRoot};
 
-use self::data::{SkbData, View};
+use self::data::{MAX_SKB_FRAGS, SkbData, View};
+use crate::mm::page_frag::{Frag, PageFrag};
 use crate::net::af_inet::RxInfo;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{EtherType, PktType};
@@ -223,38 +224,66 @@ impl SkBuff {
         Self::alloc(TX_HEADROOM, data_len, gfp)
     }
 
-    /// Room for `n` bytes after the data: short of it, the buffer
-    /// grows under `gfp` so the data could reach a whole number of
-    /// `step` bytes, no more than `max` (as TCP's send path takes page
-    /// frags of Linux's sk_page_frag_refill). None without memory or
-    /// past [`MAX_SKB_SIZE`] (unchanged).
-    pub fn grow(&mut self, n: usize, step: usize, max: usize, gfp: Gfp) -> Option<()> {
-        if self.tailroom() >= n {
-            return Some(());
-        }
-        let need = self.len().checked_add(n)?;
-        let room = MAX_SKB_SIZE.checked_sub(self.headroom())?;
-        if need > room {
-            return None;
-        }
-        let want = need
-            .div_ceil(step)
-            .saturating_mul(step)
-            .min(max)
-            .min(room)
-            .max(need);
-        let (headroom, more) = (self.headroom(), want - self.len());
-        self.d.expand_head(headroom, more, gfp).then_some(())
+    /// An skb without a head, for fragments only: a send queue's, whose
+    /// headers go into each transmitted copy ([`share_frags`](Self::share_frags)).
+    /// Charged nothing but itself.
+    pub fn paged(gfp: Gfp) -> Option<Box<Self>> {
+        let skb = Self {
+            truesize: core::mem::size_of::<Self>(),
+            ..Default::default()
+        };
+        try_box_gfp(skb, gfp).ok()
     }
 
-    /// Give back the buffer around the data beyond `headroom` before it
-    /// once more than `slack` bytes would go: the data move to a buffer
-    /// that fits, allocated under `gfp` (Linux frees the frags
-    /// tcp_trim_head and tcp_fragment leave unused). False without
-    /// memory (unchanged).
-    pub fn compact(&mut self, headroom: usize, slack: usize, gfp: Gfp) -> bool {
-        let waste = self.headroom().saturating_sub(headroom) + self.tailroom();
-        waste <= slack || self.d.expand_head(headroom.min(self.headroom()), 0, gfp)
+    /// An skb to transmit this one's payload with: a head of its own
+    /// with headroom for every header, the fragments shared (Linux
+    /// __pskb_copy; tcp_transmit_skb writes its headers into the head a
+    /// clone shares, as the only one to use it). None without memory
+    pub fn share_frags(&self, gfp: Gfp) -> Option<Box<Self>> {
+        let d = self.d.share_frags(TX_HEADROOM, gfp)?;
+        let skb = Self {
+            truesize: d.capacity() + d.data_len() + core::mem::size_of::<Self>(),
+            d,
+            ..Default::default()
+        };
+        try_box_gfp(skb, gfp).ok()
+    }
+
+    /// Append `f` (Linux skb_frag_fill_page_desc, or the last fragment
+    /// grown); handed back if the list is full or without memory. The
+    /// caller charges it.
+    pub fn add_frag(&mut self, f: Frag, gfp: Gfp) -> Result<(), Frag> {
+        self.d.add_frag(f, gfp)
+    }
+
+    /// Whether the next piece `p` gives out can be appended
+    pub fn frag_room(&self, p: &PageFrag) -> bool {
+        self.d.nr_frags() < MAX_SKB_FRAGS || self.d.frags().last().is_some_and(|f| p.continues(f))
+    }
+
+    /// Move what follows the first `at` bytes to `to`, an empty skb
+    /// (Linux skb_split); false without memory (unchanged)
+    #[must_use]
+    pub fn split(&mut self, to: &mut Self, at: usize, gfp: Gfp) -> bool {
+        self.d.split(&mut to.d, at, gfp)
+    }
+
+    /// Its bytes, taken out for [`shift`](Self::shift) and put back with
+    /// [`set_bytes`](Self::set_bytes)
+    pub fn take_bytes(&mut self) -> SkbData {
+        core::mem::take(&mut self.d)
+    }
+
+    pub fn set_bytes(&mut self, d: SkbData) {
+        self.d = d;
+    }
+
+    /// Move the first `n` bytes of `from`, all in fragments, to our end
+    /// by reference (Linux skb_shift, GFP_ATOMIC); false if our list
+    /// would overflow or without memory (unchanged)
+    #[must_use]
+    pub fn shift(&mut self, from: &mut SkbData, n: usize) -> bool {
+        self.d.shift(from, n, Gfp::ATOMIC)
     }
 
     /// The packet's length (Linux skb->len)
@@ -429,7 +458,8 @@ impl SkBuff {
         self.d.network_view()
     }
 
-    /// Bytes it holds: the buffer and the skb itself (host tests)
+    /// Bytes it holds but for fragments: the buffer and the skb itself
+    /// (host tests)
     #[cfg(test)]
     pub fn mem_size(&self) -> usize {
         self.d.capacity() + core::mem::size_of::<Self>()
