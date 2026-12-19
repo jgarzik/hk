@@ -1,4 +1,5 @@
 """Host-side regression tests for the Debian workload harness."""
+import hashlib
 import os
 import signal
 import subprocess
@@ -60,7 +61,8 @@ class DiffTest(unittest.TestCase):
             program.chmod(0o755)
             started = top / "started"
             env = dict(os.environ, PATH=f"{top}/bin:{os.environ['PATH']}", TMPDIR=str(top / "tmp"),
-                       DEBIAN_CACHE_DIR=str(top / "cache"), STARTED=str(started))
+                       DEBIAN_CACHE_DIR=str(top / "cache"), FETCH_CACHE_DIR=str(top / "cache"),
+                       STARTED=str(started))
             proc = subprocess.Popen(command, env=env, start_new_session=True,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             end = time.monotonic() + 20
@@ -116,6 +118,35 @@ class DiffTest(unittest.TestCase):
                          ("exit 1", None)):
             stub = f'touch "$STARTED"; {end}\n'
             self.assertEqual(self.leftovers("curl", stub, command, sig), [], (end, sig))
+
+    def test_fetch_downloads_a_file_once(self):
+        # Two trees at a time, then a third; a file with another hash is refused
+        data = b"package"
+        sha = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            top = Path(directory)
+            stub = top / "curl"
+            stub.write_text('#!/bin/sh\necho x >> "$LOG"; sleep 0.3\n'
+                            'while [ "$1" != -o ]; do shift; done; printf package > "$2"\n')
+            stub.chmod(0o755)
+            env = dict(os.environ, PATH=f"{top}:{os.environ['PATH']}", LOG=str(top / "log"),
+                       FETCH_CACHE_DIR=str(top / "cache"))
+
+            def fetch(want, out):
+                return subprocess.Popen(["bash", "-euc", '. "$1"; fetch_sha "$2" http://x/ "$3"',
+                                         "bash", TOOLS / "fetch-deb.sh", want, top / out],
+                                        env=env, stderr=subprocess.DEVNULL)
+
+            both = [fetch(sha, name) for name in ("a", "b")]
+            self.assertEqual([p.wait(timeout=20) for p in both], [0, 0])
+            self.assertEqual(fetch(sha, "c").wait(timeout=20), 0)
+            for name in ("a", "b", "c"):
+                self.assertEqual((top / name).read_bytes(), data)
+            self.assertEqual((top / "log").read_text(), "x\n")
+            self.assertNotEqual(fetch("0" * 64, "d").wait(timeout=20), 0)
+            self.assertFalse((top / "d").exists())
+            left = {p.name for p in (top / "cache").iterdir() if p.suffix != ".lock"}
+            self.assertEqual(left, {sha})
 
     def test_stopped_harness_leaves_nothing(self):
         code = ("import pathlib, sys, tempfile, time; sys.path.insert(0, sys.argv[1]);"

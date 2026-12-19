@@ -205,6 +205,10 @@ what runs (a move, a refactor) keeps the Linux logs'
 with `LINUX_NOCACHE=1`, since a cached PASS leaves the old log in place.
 hk logs can show a verdict torn by a concurrent writer.
 
+Ubuntu packages and package indexes fetched with curl are kept by hash in
+`~/.cache/hk-fetch` (`FETCH_CACHE_DIR`), shared by all worktrees; files
+unused for two weeks go.
+
 `check-linux*` results do not depend on the kernel sources, so a PASS is cached
 in `~/.cache/hk-linux-check/<arch>/<hash>` (`LINUX_CACHE_DIR`), shared by
 all worktrees; a rerun with the same hash prints `check-linux: cached

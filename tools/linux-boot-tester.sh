@@ -188,6 +188,12 @@ if [ -n "${KDIR:-}" ] && [ -n "${CONFIG:-}" ]; then
     grep -qx "CONFIG_USB_STORAGE=m" "$CONFIG" && STAGE_MODS+=("usb-storage:drivers/usb/storage/usb-storage.ko")
     grep -qx "CONFIG_SATA_AHCI=m" "$CONFIG" && STAGE_MODS+=("libahci:drivers/ata/libahci.ko" "ahci:drivers/ata/ahci.ko")
 
+    # What this kernel has built in is in no package (arm64: libahci)
+    BUILTIN=$KDIR/usr/lib/linux/$KVER/modules.builtin
+    for i in "${!STAGE_MODS[@]}"; do
+        if grep -qx "${STAGE_MODS[i]%%:*}" "$BUILTIN"; then unset "STAGE_MODS[i]"; fi
+    done
+
     MISSING_MODS=false
     for spec in "${STAGE_MODS[@]}"; do
         mname=${spec%%:*}

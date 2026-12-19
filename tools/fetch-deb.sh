@@ -34,6 +34,31 @@ deb_codename() {
     fi
 }
 
+# fetch_sha <sha256> <url> <out>: <url>, which must have that hash, from a
+# cache all trees share (FETCH_CACHE_DIR, default ~/.cache/hk-fetch), by
+# hash. Of several that want one file at a time, one downloads it. Files
+# no tree has used for two weeks go.
+fetch_sha() (
+    local sha=$1 url=$2 out=$3
+    local dir=${FETCH_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/hk-fetch}
+    mkdir -p "$dir" || return 1
+    exec 7> "$dir/$sha.lock"
+    flock 7
+    touch "$dir/$sha.lock"
+    if ! echo "$sha  $dir/$sha" | sha256sum -c --status 2> /dev/null; then
+        part=$dir/$sha.part
+        trap 'rm -f "$part"' EXIT
+        # A connection that stands still fails, rather than hang the caller
+        curl -sSf --connect-timeout 60 --speed-limit 1000 --speed-time 60 \
+            -o "$part" "$url" || return 1
+        echo "$sha  $part" | sha256sum -c --quiet >&2 || return 1
+        mv "$part" "$dir/$sha"
+    fi
+    touch "$dir/$sha"
+    find "$dir" -maxdepth 1 -type f -mtime +13 -delete
+    cp "$dir/$sha" "$out"
+)
+
 # The verified package index of <deb-arch> (main, universe) into <out>,
 # newest pocket first (-updates, -security, release), as apt prefers
 archive_index() (
@@ -56,9 +81,8 @@ archive_index() (
             sha=$(awk -v f="$idx" '/^SHA256:/{s=1;next} /^[^ ]/{s=0} s && $3==f {print $1}' "$tmp/Release")
             [ -n "$sha" ] || continue
             # By hash: immune to a mirror updating between the two fetches
-            curl -sSfo "$tmp/Packages.xz" "$base/dists/$pocket/${idx%/*}/by-hash/SHA256/$sha" ||
-                curl -sSfo "$tmp/Packages.xz" "$base/dists/$pocket/$idx" || continue
-            echo "$sha  $tmp/Packages.xz" | sha256sum -c --quiet >&2 || return 1
+            fetch_sha "$sha" "$base/dists/$pocket/${idx%/*}/by-hash/SHA256/$sha" "$tmp/Packages.xz" ||
+                fetch_sha "$sha" "$base/dists/$pocket/$idx" "$tmp/Packages.xz" || return 1
             xz -dc "$tmp/Packages.xz" >> "$out"
             echo >> "$out"
         done
@@ -111,8 +135,7 @@ fetch_archive_deb() (
         echo "fetch-deb: $pkg $ver not found in $base ($arch)" >&2
         return 1
     fi
-    curl -sSfo "$tmp/pkg.deb" "$base/$filename"
-    echo "$sha  $tmp/pkg.deb" | sha256sum -c --quiet >&2 || return 1
+    fetch_sha "$sha" "$base/$filename" "$tmp/pkg.deb" || return 1
     mv "$tmp/pkg.deb" "$out"
 )
 
