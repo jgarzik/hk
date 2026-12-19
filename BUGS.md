@@ -1115,14 +1115,6 @@ QEMU's xHCI hides all of them.
 - Only 4 KiB controller pages and up to 512 scratchpad buffers.
 - One interrupter, so one interrupt vector (Linux: up to one per CPU).
 
-## AHCI has one interrupt for all ports
-
-**Location**: `modules/ata/ahci/pci.rs` (`wire_irq`)
-
-Linux ahci_init_irq asks for one MSI or MSI-X vector per port first and
-falls back to one for the controller (also when it reports MRSM); hk
-takes only the latter.
-
 ## USB core gaps
 
 **Location**: `modules/usb/core/lib.rs`,

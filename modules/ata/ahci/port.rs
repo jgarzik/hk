@@ -83,6 +83,42 @@ impl AhciPort {
         off
     }
 
+    /// The port's interrupt: acknowledge it and wake the command it ends
+    /// (Linux ahci_port_intr)
+    pub(crate) fn intr(&self, ctrl_hflags: u32) {
+        if self.ack(ctrl_hflags) {
+            self.cmd_wq.wake_one();
+        }
+    }
+
+    /// Acknowledge the port's interrupt; whether it ends the command
+    fn ack(&self, ctrl_hflags: u32) -> bool {
+        let mut st = self.irq_lock.lock();
+        let mut px_is = self.io.read32(port_reg::IS);
+        self.io.write32(port_reg::IS, px_is);
+        if (ctrl_hflags & hflags::IGN_IRQ_IF_ERR) != 0 {
+            px_is &= !port_irq::IF_ERR;
+        }
+        let error = (px_is & port_irq::ERROR) != 0;
+        if error {
+            let serr = self.io.read32(port_reg::SERR);
+            if serr != 0 {
+                self.io.write32(port_reg::SERR, serr);
+            }
+        }
+        let Some(slot) = st.active_slot else {
+            return false;
+        };
+        if error {
+            st.err_status = px_is;
+        } else if (self.io.read32(port_reg::CI) & (1u32 << slot)) != 0 {
+            return false;
+        }
+        st.completed = true;
+        st.active_slot = None;
+        true
+    }
+
     fn rx_fis_cpu(&self) -> *mut u8 {
         // SAFETY: `RX_FIS_OFFSET + 256 <= FRAME_SIZE` inside `self.cl_fis`.
         unsafe { self.cl_fis.cpu_addr().add(RX_FIS_OFFSET) }

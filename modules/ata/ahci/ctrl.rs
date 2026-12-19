@@ -9,8 +9,8 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use crate::regs::{
-    AHCI_MAX_SG, bohc, cap, cap2, effective_port_map, ghc, hflags, host_reg, max_port_slots,
-    port_irq, port_reg, validate_bar_size,
+    AHCI_MAX_SG, bohc, cap, cap2, effective_port_map, ghc, host_reg, max_port_slots, port_reg,
+    validate_bar_size,
 };
 use hk_ata_abi::{
     HkAtaCmd, HkAtaCmdResult, HkAtaHost, HkAtaHostOps, HkAtaPortProbe, hk_ata_host_register,
@@ -310,6 +310,20 @@ impl AhciController {
         })
     }
 
+    /// Whether the controller sends one interrupt for all ports although it
+    /// was given more vectors (GHC.MRSM)
+    pub(crate) fn mrsm(&self) -> bool {
+        self.io.read32(host_reg::GHC) & ghc::MRSM != 0
+    }
+
+    /// The interrupt handler of port `p` alone (Linux
+    /// ahci_multi_irqs_intr_hard)
+    pub(crate) fn handle_port_irq(&self, p: usize) {
+        if let Some(Some(port)) = self.ports.get(p) {
+            port.intr(self.hflags);
+        }
+    }
+
     /// The interrupt handler for all ports; false: not from this controller
     pub(crate) fn handle_irq(&self) -> bool {
         let irq_stat = self.io.read32(host_reg::IS);
@@ -324,44 +338,7 @@ impl AhciController {
                 continue;
             }
             if let Some(Some(port)) = self.ports.get(p) {
-                let wake = {
-                    let mut st = port.irq_lock.lock();
-                    let px_is = port.io.read32(port_reg::IS);
-                    port.io.write32(port_reg::IS, px_is);
-                    let eff_is = if (self.hflags & hflags::IGN_IRQ_IF_ERR) != 0 {
-                        px_is & !port_irq::IF_ERR
-                    } else {
-                        px_is
-                    };
-                    if (eff_is & port_irq::ERROR) != 0 {
-                        let serr = port.io.read32(port_reg::SERR);
-                        if serr != 0 {
-                            port.io.write32(port_reg::SERR, serr);
-                        }
-                        if st.active_slot.is_some() {
-                            st.err_status = eff_is;
-                            st.completed = true;
-                            st.active_slot = None;
-                            true
-                        } else {
-                            false
-                        }
-                    } else if let Some(slot) = st.active_slot {
-                        let ci = port.io.read32(port_reg::CI);
-                        if (ci & (1u32 << slot)) == 0 {
-                            st.completed = true;
-                            st.active_slot = None;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                };
-                if wake {
-                    port.cmd_wq.wake_one();
-                }
+                port.intr(self.hflags);
                 handled = true;
             }
         }

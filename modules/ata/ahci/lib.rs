@@ -49,6 +49,11 @@ pub const fn pci_quirk_flags(vendor: u16, device: u16) -> u32 {
     }
 }
 
+/// Whether to ask for an interrupt vector per port (Linux ahci_init_irq)
+pub const fn wants_port_irqs(nr_ports: usize, ctrl_hflags: u32) -> bool {
+    nr_ports > 1 && (ctrl_hflags & hflags::NO_MSI) == 0
+}
+
 /// Map AHCI `PxIS` error bits to `hk-ata-abi` error flags, applying controller
 /// quirks (`AHCI_HFLAG_IGN_IRQ_IF_ERR`).
 pub const fn classify_port_irq_error(mut px_is: u32, ctrl_hflags: u32) -> u32 {
@@ -128,6 +133,13 @@ mod tests {
         }
         // Unplugged
         assert!(port_dma_idle(u32::MAX));
+    }
+
+    #[test]
+    fn port_irqs() {
+        assert!(wants_port_irqs(6, hflags::NONE));
+        assert!(!wants_port_irqs(1, hflags::NONE));
+        assert!(!wants_port_irqs(6, hflags::NO_MSI));
     }
 
     #[test]
