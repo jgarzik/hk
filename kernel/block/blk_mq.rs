@@ -31,6 +31,13 @@
 //!   sleep or take other locks (lock-free DMA map/unmap and MMIO only).
 //! - `end_io` runs after the hardware queue lock is released.
 //!
+//! A bio the driver has no room for goes back to the dispatch list. A
+//! completion on that hardware queue runs it again, which is enough if
+//! what it lacks is the queue's own (`Queued::Busy`). What others hold
+//! too (`Queued::Resource`: memory to map it, a controller queue shared
+//! by several disks) may come free with nothing in flight here: kblockd
+//! runs the queue again a moment later as well.
+//!
 //! ## Removal (Linux del_gendisk: blk_queue_start_drain,
 //! blk_mq_freeze_queue_wait; the driver's blk_mq_free_tag_set)
 //!
@@ -48,12 +55,14 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 
 use crate::sync::IrqSpinlock;
 use crate::sync::spin::Mutex;
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::workqueue::{Work, Workqueue, wq_flags::WQ_HIGHPRI, wq_flags::WQ_MEM_RECLAIM};
+use crate::task::workqueue::{
+    DelayedWork, Work, Workqueue, wq_flags::WQ_HIGHPRI, wq_flags::WQ_MEM_RECLAIM,
+};
 use crate::util::cpumask::NR_CPUS;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::KVec;
@@ -65,9 +74,13 @@ use crate::util::group_cpus::{first_cpu, group_of};
 /// Result of `MqOps::queue_rq` (Linux blk_status_t of queue_rq)
 pub enum Queued {
     Started,
-    /// Device queue full: retried when a request completes (Linux
-    /// BLK_STS_RESOURCE)
+    /// The hardware queue is full: retried when one of its requests
+    /// completes, so only if there is one in flight (Linux
+    /// BLK_STS_DEV_RESOURCE)
     Busy(Box<Bio>),
+    /// Something this queue does not own is used up: retried then, and
+    /// after `RESOURCE_DELAY` (Linux BLK_STS_RESOURCE)
+    Resource(Box<Bio>),
     /// Cannot be issued: ended with the error
     Failed(Box<Bio>, KernelError),
 }
@@ -100,21 +113,28 @@ struct HwState {
 }
 
 impl HwState {
-    /// Start what fits; failed bios go to `done`
-    fn dispatch(&mut self, done: &mut BioList) {
+    /// Start what fits; failed bios go to `done`. True if it stopped for
+    /// `Queued::Resource`: the queue must run again after a while.
+    fn dispatch(&mut self, done: &mut BioList) -> bool {
         let Some(ops) = self.ops.as_mut().filter(|_| !self.dying) else {
             while let Some(mut b) = self.dispatch.pop() {
                 b.status = Err(KernelError::Io);
                 done.push(b);
             }
-            return;
+            return false;
         };
         let mut n = 0;
+        let mut again = false;
         while let Some(bio) = self.dispatch.pop() {
             match ops.queue_rq(bio) {
                 Queued::Started => n += 1,
                 Queued::Busy(b) => {
                     self.dispatch.push_front(b);
+                    break;
+                }
+                Queued::Resource(b) => {
+                    self.dispatch.push_front(b);
+                    again = true;
                     break;
                 }
                 Queued::Failed(mut b, e) => {
@@ -126,6 +146,7 @@ impl HwState {
         if n > 0 {
             ops.commit();
         }
+        again
     }
 }
 
@@ -164,8 +185,10 @@ pub struct BlkMq {
     /// depth; a NOWAIT bio finding them all taken ends with EAGAIN
     rqs: Vec<AtomicUsize>,
     depth: Vec<usize>,
-    /// Per hardware queue, its kblockd run (Linux hctx->run_work)
+    /// Per hardware queue, its kblockd runs (Linux hctx->run_work)
     runs: Vec<HctxRun>,
+    /// These queues, for the delayed runs (set by `with_polls`)
+    me: Arc<spin::Once<Weak<BlkMq>>>,
     /// `start_drain` was called: the request that brings a hardware
     /// queue's count to 0 wakes `drained` (set once)
     dying: AtomicBool,
@@ -203,18 +226,25 @@ fn kblockd(cpu: u32) -> Option<&'static Workqueue> {
     wq.is_initialized().then_some(wq)
 }
 
+/// Ticks before a queue that stopped for `Queued::Resource` runs again
+/// (Linux BLK_MQ_RESOURCE_DELAY, 3 ms)
+const RESOURCE_DELAY: u64 = 3_u64.div_ceil(crate::task::percpu::TICK_MS);
+
 /// A hardware queue's kblockd run: the work item, and a hold on the
 /// queues while it is queued (the work drops it after the run)
 struct HctxRun {
-    work: Arc<crate::sync::IrqSpinlock<Work>>,
+    work: Arc<IrqSpinlock<Work>>,
     hold: Arc<Mutex<Option<Arc<BlkMq>>>>,
+    /// The run after `RESOURCE_DELAY`, queued from any context: it holds
+    /// nothing, and finds the queues gone if they are
+    delayed: Arc<IrqSpinlock<DelayedWork>>,
 }
 
 impl HctxRun {
-    fn new(h: usize) -> Result<Self, KernelError> {
+    fn new(h: usize, me: &Arc<spin::Once<Weak<BlkMq>>>) -> Result<Self, KernelError> {
         let hold: Arc<Mutex<Option<Arc<BlkMq>>>> = try_arc(Mutex::new(None))?;
         let k = hold.clone();
-        let work = try_arc(crate::sync::IrqSpinlock::new(Work::new(move || {
+        let work = try_arc(IrqSpinlock::new(Work::new(move || {
             // Taken under the lock, run and dropped unlocked: it may be
             // the queues' last hold
             let mq = k.lock().take();
@@ -222,7 +252,17 @@ impl HctxRun {
                 mq.run(h);
             }
         })))?;
-        Ok(Self { work, hold })
+        let me = me.clone();
+        let delayed = try_arc(IrqSpinlock::new(DelayedWork::new(move || {
+            if let Some(mq) = me.get().and_then(Weak::upgrade) {
+                mq.run(h);
+            }
+        })))?;
+        Ok(Self {
+            work,
+            hold,
+            delayed,
+        })
     }
 }
 
@@ -243,7 +283,7 @@ impl HctxSet {
 impl BlkMq {
     /// One hardware queue per element of `ops`; EINVAL for none (Linux
     /// blk_mq_alloc_tag_set refuses nr_hw_queues 0)
-    pub fn new(ops: Vec<Box<dyn MqOps>>) -> Result<Self, KernelError> {
+    pub fn new(ops: Vec<Box<dyn MqOps>>) -> Result<Arc<Self>, KernelError> {
         Self::with_polls(ops, Vec::new())
     }
 
@@ -252,18 +292,20 @@ impl BlkMq {
     pub fn with_polls(
         ops: Vec<Box<dyn MqOps>>,
         polls: Vec<Box<dyn MqOps>>,
-    ) -> Result<Self, KernelError> {
+    ) -> Result<Arc<Self>, KernelError> {
         if ops.is_empty() {
             return Err(KernelError::InvalidArgument);
         }
         let n = crate::cpu::nr_cpu_ids() as usize;
         let words = n.div_ceil(ops.len()).div_ceil(64);
+        let me = try_arc(spin::Once::new())?;
         let mut runs = KVec::try_with_capacity(ops.len())?;
         for h in 0..ops.len() {
-            runs.try_push(HctxRun::new(h)?)?;
+            runs.try_push(HctxRun::new(h, &me)?)?;
         }
-        Ok(Self {
+        let mq = try_arc(Self {
             runs: runs.into_vec(),
+            me,
             dying: AtomicBool::new(false),
             rqs: ops.iter().map(|_| AtomicUsize::new(0)).collect(),
             depth: ops.iter().map(|o| o.depth().max(1)).collect(),
@@ -275,7 +317,9 @@ impl BlkMq {
             drained: WaitQueue::new(),
             polls: polls.into_iter().map(hw_state).collect(),
             poll_rqs: AtomicUsize::new(0),
-        })
+        })?;
+        mq.me.call_once(|| Arc::downgrade(&mq));
+        Ok(mq)
     }
 
     pub fn nr_poll_queues(&self) -> usize {
@@ -297,6 +341,7 @@ impl BlkMq {
         {
             let mut hw = self.polls[h].lock();
             hw.dispatch.push(bio);
+            // One with no room goes when its poller reaps the queue
             hw.dispatch(&mut failed);
         }
         let n = end_all(&mut failed);
@@ -465,6 +510,16 @@ impl BlkMq {
         wq.queue_work(r.work.clone());
     }
 
+    /// Have kblockd run hardware queue `h` in a moment, unless it is to
+    /// already (Linux blk_mq_delay_run_hw_queue). Any context, no queue
+    /// lock held.
+    fn run_delayed(&self, h: usize) {
+        let (n, g) = self.groups();
+        if let Some(wq) = kblockd(first_cpu(h as u32, n, g)) {
+            wq.queue_delayed_work(self.runs[h].delayed.clone(), RESOURCE_DELAY);
+        }
+    }
+
     /// The hardware queue this CPU submits to
     pub fn this_hctx(&self) -> usize {
         self.map(crate::cpu::this_id() as usize % self.ctxs.len())
@@ -488,10 +543,13 @@ impl BlkMq {
             }
         }
         let mut failed = BioList::new();
-        {
+        let again = {
             let mut hw = self.hctxs[h].lock();
             hw.dispatch.append(&mut batch);
-            hw.dispatch(&mut failed);
+            hw.dispatch(&mut failed)
+        };
+        if again {
+            self.run_delayed(h);
         }
         let n = end_all(&mut failed);
         self.put_rqs(h, n);
@@ -501,7 +559,7 @@ impl BlkMq {
     /// end finished bios and restart dispatch into the freed room
     pub fn complete(&self, h: usize) {
         let mut done = BioList::new();
-        {
+        let again = {
             let mut hw = self.hctxs[h].lock();
             let hw = &mut *hw;
             let Some(ops) = hw.ops.as_mut() else { return };
@@ -512,10 +570,11 @@ impl BlkMq {
                 done.push(b);
                 n += 1;
             }
-            if n > 0 {
-                hw.dispatch(&mut done);
-            }
+            n > 0 && hw.dispatch(&mut done)
         };
+        if again {
+            self.run_delayed(h);
+        }
         let n = end_all(&mut done);
         self.put_rqs(h, n);
     }
@@ -637,7 +696,7 @@ mod tests {
                 EIO.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let mq = Arc::new(BlkMq::new(alloc::vec![Box::new(Full) as Box<dyn MqOps>]).unwrap());
+        let mq = BlkMq::new(alloc::vec![Box::new(Full) as Box<dyn MqOps>]).unwrap();
         let mut l = BioList::new();
         for _ in 0..2 {
             let mut b = bio(false);
@@ -689,7 +748,7 @@ mod tests {
     /// A request the driver refuses for want of room (virtio-blk: no
     /// free full-size table) waits on the dispatch list and starts when
     /// a completion makes room (Linux BLK_STS_RESOURCE, rerun on
-    /// completion)
+    /// completion); nothing else need run the queue
     #[test]
     fn refused_request_restarts_on_completion() {
         use core::sync::atomic::AtomicU32;
@@ -698,7 +757,7 @@ mod tests {
             ENDED.fetch_add(1, Ordering::Relaxed);
         }
         let ops = One { busy: None };
-        let mq = Arc::new(BlkMq::new(alloc::vec![Box::new(ops) as Box<dyn MqOps>]).unwrap());
+        let mq = BlkMq::new(alloc::vec![Box::new(ops) as Box<dyn MqOps>]).unwrap();
         for _ in 0..2 {
             let mut b = bio(false);
             b.end_io = Some(done);
@@ -715,5 +774,70 @@ mod tests {
         mq.complete(0);
         assert_eq!(ENDED.load(Ordering::Relaxed), 2);
         assert!(mq.idle());
+    }
+
+    /// A driver queue that needs something others hold: none to be had
+    /// for the first `short` tries
+    struct Short {
+        short: usize,
+    }
+
+    impl MqOps for Short {
+        fn queue_rq(&mut self, mut bio: Box<Bio>) -> Queued {
+            if self.short > 0 {
+                self.short -= 1;
+                return Queued::Resource(bio);
+            }
+            bio.status = Err(KernelError::NoSpace);
+            Queued::Failed(bio, KernelError::NoSpace)
+        }
+        fn commit(&mut self) {}
+        fn complete(&mut self, _done: &mut BioList) {}
+        fn depth(&self) -> usize {
+            4
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
+            self
+        }
+    }
+
+    /// With nothing in flight no completion runs the queue again: a
+    /// dispatch that stops for a resource others hold says so (kblockd
+    /// then does), one that stops for the queue's own room does not
+    #[test]
+    fn resource_shortage_asks_for_a_rerun() {
+        let mq = |ops| BlkMq::new(alloc::vec![ops]).unwrap();
+        let m = mq(Box::new(Short { short: 2 }) as Box<dyn MqOps>);
+        let mut b = bio(false);
+        assert!(m.get_rq(&mut b));
+        let mut done = BioList::new();
+        let mut hw = m.hctxs[0].lock();
+        hw.dispatch.push(b);
+        assert!(hw.dispatch(&mut done) && !hw.dispatch.is_empty());
+        assert!(hw.dispatch(&mut done) && done.is_empty());
+        // There now is: the next run takes it off the list
+        assert!(!hw.dispatch(&mut done) && hw.dispatch.is_empty());
+        drop(hw);
+        let n = end_all(&mut done);
+        m.put_rqs(0, n);
+        assert!(m.idle());
+        let m = mq(Box::new(Full) as Box<dyn MqOps>);
+        let mut hw = m.hctxs[0].lock();
+        hw.dispatch.push(bio(false));
+        assert!(!hw.dispatch(&mut done) && !hw.dispatch.is_empty());
+        hw.dispatch.pop();
+    }
+
+    /// A delayed run still queued does not keep the queues, and finds
+    /// them while they live
+    #[test]
+    fn delayed_run_holds_nothing() {
+        let m = BlkMq::new(alloc::vec![Box::new(Full) as Box<dyn MqOps>]).unwrap();
+        let (me, work) = (m.me.clone(), m.runs[0].delayed.clone());
+        assert!(me.get().unwrap().upgrade().is_some());
+        assert_eq!(Arc::strong_count(&m), 1);
+        drop(m);
+        assert!(me.get().unwrap().upgrade().is_none());
+        drop(work);
     }
 }

@@ -20,8 +20,8 @@ use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaAddr, DmaDirection, DmaMapping, DmaRing, phys_to_virt};
 use hk_mod::drv_abi::{
-    HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice, HkHdGeometry,
-    HkMqDiskCallbacks, HkMqOps, HkQueueLimits,
+    HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice,
+    HkHdGeometry, HkMqDiskCallbacks, HkMqOps, HkQueueLimits,
 };
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOENT, ENOMEM, ENXIO, EOPNOTSUPP, ModResult};
 use hk_mod::gendisk::{
@@ -78,6 +78,16 @@ const BIG_TABLES: usize = 8;
 #[cfg(not(test))]
 mod driver {
     use super::*;
+
+    /// Why a request was not started
+    enum Refused {
+        /// The virtqueue or its tables are full: a completion makes room
+        Busy,
+        /// No mapping to be had now (Linux: virtblk_map_data's -ENOMEM)
+        Resource,
+        /// It never can be
+        Failed(i32),
+    }
 
     struct BigTables {
         free: Vec<(Vec<Desc>, Vec<DmaMapping>)>,
@@ -294,7 +304,7 @@ mod driver {
             n: usize,
             table: &mut [Desc],
             maps: &mut Vec<DmaMapping>,
-        ) -> bool {
+        ) -> Result<(), Refused> {
             let op = bio.op();
             let d = dma_dir(op);
             let write = op == BioOp::Read;
@@ -302,7 +312,7 @@ mod driver {
             set_chain(table, 0, Sg::new(self.hdr_dma(t), 16), false);
             let got = bio.rq_fill_segs(&mut self.segs[..n]);
             if got != n {
-                return false;
+                return Err(Refused::Failed(EIO));
             }
             for k in 0..n {
                 let seg = self.segs[k];
@@ -311,14 +321,14 @@ mod driver {
                 // SAFETY: bio frames stay allocated until `complete` drops `maps`.
                 let Some(m) = (unsafe { DmaMapping::map(self.dma_mask, p, seg.len, d) }) else {
                     maps.clear();
-                    return false;
+                    return Err(Refused::Resource);
                 };
                 let addr = m.dma_addr();
                 maps.push(m);
                 set_chain(table, k + 1, Sg::new(addr, seg.len as u32), write);
             }
             set_chain(table, table.len() - 1, Sg::new(self.status_dma(t), 1), true);
-            true
+            Ok(())
         }
 
         fn put_table(&mut self, t: u16, table: Vec<Desc>, mut maps: Vec<DmaMapping>, big: bool) {
@@ -332,13 +342,13 @@ mod driver {
             }
         }
 
-        fn add(&mut self, t: u16, table: &[Desc]) -> Result<Option<DmaMapping>, ()> {
+        fn add(&mut self, t: u16, table: &[Desc]) -> Result<Option<DmaMapping>, Refused> {
             if !self.vq().indirect() {
                 return self
                     .vq_mut()
                     .add_chain(table, t as usize)
                     .map(|()| None)
-                    .map_err(|_| ());
+                    .map_err(|_| Refused::Busy);
             }
             let len = core::mem::size_of_val(table);
             // SAFETY: `table` stays allocated and untouched until `complete` drops the mapping.
@@ -350,33 +360,33 @@ mod driver {
                     DmaDirection::ToDevice,
                 )
             }
-            .ok_or(())?;
+            .ok_or(Refused::Resource)?;
             if self
                 .vq_mut()
                 .add_indirect(m.dma_addr(), table.len() as u16, t as usize)
                 .is_err()
             {
-                return Err(());
+                return Err(Refused::Busy);
             }
             Ok(Some(m))
         }
 
-        fn queue_rq(&mut self, bio: BioRef) -> Result<(), (BioRef, Option<i32>)> {
+        fn queue_rq(&mut self, bio: BioRef) -> Result<(), (BioRef, Refused)> {
             let n = bio.rq_nr_segs();
             if n > self.max_segs {
-                return Err((bio, Some(EIO)));
+                return Err((bio, Refused::Failed(EIO)));
             }
             if !self.vq().indirect() && usize::from(self.vq().num_free()) < n + 2 {
-                return Err((bio, None));
+                return Err((bio, Refused::Busy));
             }
             let Some(t) = self.free.pop() else {
-                return Err((bio, None));
+                return Err((bio, Refused::Busy));
             };
             let big = n > INLINE_SEGS;
             let (mut table, mut maps) = if big {
                 let Some(b) = self.big.take() else {
                     self.free.push(t);
-                    return Err((bio, None));
+                    return Err((bio, Refused::Busy));
                 };
                 b
             } else {
@@ -390,15 +400,16 @@ mod driver {
                 BioOp::Flush => T_FLUSH,
             };
             self.write_hdr(t, ty, bio.sector());
-            if !self.fill(t, &bio, n, &mut table[..n + 2], &mut maps) {
-                self.put_table(t, table, maps, big);
-                self.free.push(t);
-                return Err((bio, Some(EIO)));
-            }
-            let Ok(table_dma) = self.add(t, &table[..n + 2]) else {
-                self.put_table(t, table, maps, big);
-                self.free.push(t);
-                return Err((bio, None));
+            let table_dma = match self
+                .fill(t, &bio, n, &mut table[..n + 2], &mut maps)
+                .and_then(|()| self.add(t, &table[..n + 2]))
+            {
+                Ok(m) => m,
+                Err(why) => {
+                    self.put_table(t, table, maps, big);
+                    self.free.push(t);
+                    return Err((bio, why));
+                }
             };
             let s = &mut self.slots[t as usize];
             s.bio = Some(bio);
@@ -461,11 +472,15 @@ mod driver {
         let bio_ref = unsafe { BioRef::from_raw(bio) };
         match q.queue_rq(bio_ref) {
             Ok(()) => HK_MQ_STARTED,
-            Err((b, None)) => {
+            Err((b, Refused::Busy)) => {
                 let _ = b.into_raw();
                 HK_MQ_BUSY
             }
-            Err((b, Some(e))) => {
+            Err((b, Refused::Resource)) => {
+                let _ = b.into_raw();
+                HK_MQ_RESOURCE
+            }
+            Err((b, Refused::Failed(e))) => {
                 let _ = b.into_raw();
                 if !err_out.is_null() {
                     // SAFETY: caller contract.

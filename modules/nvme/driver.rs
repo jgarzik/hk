@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaBox, DmaDirection, DmaMapping, DmaRing, IoMem, IoRemap, phys_to_virt};
 use hk_mod::drv_abi::{
-    HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice, HkDriverOps,
+    HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice, HkDriverOps,
     HkMqOps, HkQueueLimits,
 };
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ETIMEDOUT, ModResult};
@@ -549,6 +549,8 @@ impl NvmeIoQueue {
         (reaped, ns_mask)
     }
 
+    /// Start `bio`, or give it back: with an errno if it can never be,
+    /// with None if something is used up for now
     fn queue_rq(
         &self,
         bio: BioRef,
@@ -725,7 +727,7 @@ impl IoQueueInner {
             let Some(m) = (unsafe { DmaMapping::map(u64::MAX, cpu_ptr, seg.len, dir) }) else {
                 maps.clear();
                 self.free_tags.push(tag);
-                return Err((bio, Some(EIO)));
+                return Err((bio, None));
             };
             self.raw_dma_scratch[k] = (m.dma_addr().raw(), seg.len);
             maps.push(m);
@@ -889,16 +891,18 @@ struct NvmeMqCtx {
 unsafe extern "C" fn nvme_mq_queue_rq(ctx: *mut c_void, bio: *mut HkBio, err_out: *mut i32) -> i32 {
     // SAFETY: `ctx` points to live `NvmeMqCtx`.
     let c = unsafe { &*ctx.cast::<NvmeMqCtx>() };
-    // SAFETY: kernel transfers `bio` ownership; on Busy/Failed we reclaim via `into_raw`.
+    // SAFETY: kernel transfers `bio` ownership; on Resource/Failed we reclaim via `into_raw`.
     let bio_ref = unsafe { BioRef::from_raw(bio) };
     match c
         .ioq
         .queue_rq(bio_ref, c.ns_idx, c.nsid, c.lbads, c.max_xfer_bytes)
     {
         Ok(()) => HK_MQ_STARTED,
+        // The controller queue serves every namespace: what it lacks may
+        // be held by requests of another disk
         Err((b, None)) => {
             let _ = b.into_raw();
-            HK_MQ_BUSY
+            HK_MQ_RESOURCE
         }
         Err((b, Some(e))) => {
             let _ = b.into_raw();

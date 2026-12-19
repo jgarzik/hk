@@ -247,6 +247,7 @@ pub const HK_BIO_FLUSH: u32 = 2;
 pub const HK_MQ_STARTED: i32 = 0;
 pub const HK_MQ_BUSY: i32 = 1;
 pub const HK_MQ_FAILED: i32 = 2;
+pub const HK_MQ_RESOURCE: i32 = 3;
 
 pub const HK_NAPI_POLL_WEIGHT: usize = 64;
 pub const HK_NET_SKB_PAD: usize = 64;

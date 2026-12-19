@@ -299,6 +299,7 @@ pub const HK_BIO_FLUSH: u32 = 2;
 pub const HK_MQ_STARTED: i32 = 0;
 pub const HK_MQ_BUSY: i32 = 1;
 pub const HK_MQ_FAILED: i32 = 2;
+pub const HK_MQ_RESOURCE: i32 = 3;
 
 /// Default NAPI poll weight (match `net::dev::NAPI_POLL_WEIGHT`).
 pub const HK_NAPI_POLL_WEIGHT: usize = 64;
