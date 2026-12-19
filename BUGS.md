@@ -319,6 +319,16 @@ process's registry (Linux posix_cpu_nsleep's timer is not hashed: the
 next timer_create id does not move). rseq is ENOSYS (glibc runs
 without it).
 
+## getrusage gaps
+
+**Location**: `kernel/task/misc.rs` (`sys_getrusage`, `put_rusage_times`)
+
+`getrusage`, `wait4` and `waitid` report CPU times only: `ru_maxrss`,
+`ru_minflt`, `ru_majflt`, `ru_inblock`, `ru_oublock`, `ru_nvcsw` and
+`ru_nivcsw` are 0. The tasks count faults already; what is missing is the
+sum over a process's ended threads and its reaped children (Linux
+signal->min_flt, signal->cmin_flt, ..).
+
 ## AF_PACKET gaps
 
 **Location**: `net/packet/`

@@ -2318,28 +2318,6 @@ pub fn current_sid_vnr() -> u32 {
         .map_or(0, |p| p.nr_ns(me.task.pid_ns()))
 }
 
-use crate::mm::vmstat::{Event, count};
-
-/// Increment minor page fault counter for current task
-///
-/// Called after successfully handling a demand-paging or COW fault
-/// (no I/O required - page was already in memory or newly allocated).
-pub fn increment_min_flt() {
-    // The task's own counter (Linux current->min_flt++)
-    crate::sync::Sole::sole_add(&current().min_flt, 1);
-    count(Event::PgFault, 1);
-}
-
-/// Increment major page fault counter for current task
-///
-/// Called after successfully handling a swap-in fault
-/// (I/O was required - page had to be read from disk).
-pub fn increment_maj_flt() {
-    crate::sync::Sole::sole_add(&current().maj_flt, 1);
-    count(Event::PgFault, 1);
-    count(Event::PgMajFault, 1);
-}
-
 /// Get all unique PIDs in the system
 ///
 /// Returns a sorted, deduplicated list of all process IDs.

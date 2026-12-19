@@ -77,7 +77,7 @@ pub enum Event {
     PswpOut,
     /// Page faults (PGFAULT)
     PgFault,
-    /// Those that waited for I/O (PGMAJFAULT)
+    /// Those that had to read their page (PGMAJFAULT)
     PgMajFault,
 }
 

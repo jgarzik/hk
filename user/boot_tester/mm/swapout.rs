@@ -10,6 +10,7 @@ use crate::harness::verdict;
 use crate::helpers::{
     find_blkdev, freeswap_within, host_mode, println, proc_kb, swap_off, swap_on,
 };
+use crate::proc::vmstat::majflt;
 use crate::process::preempt::ncpus_allowed;
 use hk_syscall::{
     MADV_COLD, MADV_PAGEOUT, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
@@ -523,7 +524,11 @@ fn swapoff_swapped(path: &[u8]) {
     }
     sys_madvise(p, len, MADV_PAGEOUT);
     let out = vmswap();
+    let major = majflt();
     let off = swap_off(path);
+    // Its reads are no faults (Linux unuse_pte)
+    let major = majflt() - major;
+    verdict(b"SWAPOFF_MAJFLT", major == 0, major);
     if q != 0 {
         protnone_after_swapoff(q);
     }

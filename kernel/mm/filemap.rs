@@ -737,13 +737,19 @@ fn shmem_swapin(
 }
 
 /// Like `find_get`, but transparently swaps in a swapped-out shmem page
-/// (returning an unlocked uptodate page with a reference, or `None` for a hole).
-fn find_get_or_swapin(m: &AddressSpace, index: u64) -> Result<Option<u64>, KernelError> {
+/// (returning an unlocked uptodate page with a reference, or `None` for a hole);
+/// `swapped` is set if it was swapped out.
+fn find_get_or_swapin(
+    m: &AddressSpace,
+    index: u64,
+    swapped: &mut bool,
+) -> Result<Option<u64>, KernelError> {
     loop {
         match lookup_entry(m, index) {
             Lookup::None => return Ok(None),
             Lookup::Page(p) => return Ok(Some(p)),
             Lookup::Swap(e) => {
+                *swapped = true;
                 let _inv = m.invalidate_lock.read();
                 if let Some(p) = shmem_swapin(m, index, e, false)? {
                     return Ok(Some(p));
@@ -882,9 +888,16 @@ fn filemap_read_folio(inode: &Inode, phys: u64, index: u64) -> Result<(), Kernel
 /// must create or fill is, under the mapping's invalidate_lock read
 /// (Linux filemap_create_folio, filemap_update_page, filemap_fault)
 pub fn read_page(inode: &Inode, index: u64) -> Result<u64, KernelError> {
+    read_page_major(inode, index, &mut false)
+}
+
+/// `read_page`, `major` as in `fault`
+fn read_page_major(inode: &Inode, index: u64, major: &mut bool) -> Result<u64, KernelError> {
     let m = inode.i_mapping();
     loop {
-        let Some(phys) = find_get_or_swapin(m, index)? else {
+        let Some(phys) = find_get_or_swapin(m, index, major)? else {
+            // A hole in a tmpfs file is a new page, nothing is read
+            *major |= !m.has_flag(AS_SHMEM);
             let _inv = m.invalidate_lock.read();
             let Some(phys) = add_new(m, index)? else {
                 continue;
@@ -1610,7 +1623,7 @@ pub fn read_iter_holes(
         inode,
         to,
         pos,
-        &|i| match find_get_or_swapin(inode.i_mapping(), i)? {
+        &|i| match find_get_or_swapin(inode.i_mapping(), i, &mut false)? {
             None => Ok(None),
             Some(p) if uptodate(p) => Ok(Some(p)),
             Some(p) => {
@@ -1860,7 +1873,7 @@ pub fn truncate_pagecache(inode: &Inode, size: u64) {
     let off = (size % PAGE_SIZE as u64) as usize;
     if off != 0
         && let Ok(Some(phys)) = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
-            find_get_or_swapin(m, size / PAGE_SIZE as u64)
+            find_get_or_swapin(m, size / PAGE_SIZE as u64, &mut false)
         })
     {
         lock_page(phys);
@@ -1895,9 +1908,9 @@ pub fn punch_range(inode: &Inode, start: u64, end: u64) {
         unmap_pages(m, first, past - 1);
     }
     let zero = |index: u64, from: u64, to: u64| {
-        if let Ok(Some(phys)) =
-            crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || find_get_or_swapin(m, index))
-        {
+        if let Ok(Some(phys)) = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
+            find_get_or_swapin(m, index, &mut false)
+        }) {
             lock_page(phys);
             if uptodate(phys) {
                 zero_bytes(phys, from as usize, to as usize);
@@ -1991,7 +2004,9 @@ fn undo_falloc(m: &AddressSpace, first: u64, last: u64) {
 /// the caller maps the page before unlocking it, so a truncate (which
 /// sets the size, then removes pages under their lock, then unmaps)
 /// never leaves a mapping of a page past EOF.
-pub fn fault(inode: &Inode, index: u64) -> Result<u64, VmFault> {
+/// `major` is set if the page has to be read: from the file, or a
+/// tmpfs page from swap (Linux VM_FAULT_MAJOR).
+pub fn fault(inode: &Inode, index: u64, major: &mut bool) -> Result<u64, VmFault> {
     let past = |i: &Inode| index >= i.get_size().div_ceil(PAGE_SIZE as u64);
     if past(inode) {
         return Err(VmFault::Bus);
@@ -2003,7 +2018,7 @@ pub fn fault(inode: &Inode, index: u64) -> Result<u64, VmFault> {
         _ => VmFault::Bus,
     };
     loop {
-        let phys = read_page(inode, index).map_err(err)?;
+        let phys = read_page_major(inode, index, major).map_err(err)?;
         lock_page(phys);
         if page(phys).mapping.load(Ordering::Acquire) != inode.i_mapping().key() {
             // Truncated meanwhile

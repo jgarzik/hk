@@ -25,7 +25,6 @@ use crate::FRAME_ALLOCATOR;
 use crate::arch::{PageFlags, paging, phys_to_virt};
 use crate::fs::{File, FileRef};
 use crate::mm::page_alloc::Gfp;
-use crate::task::percpu::{increment_maj_flt, increment_min_flt};
 use crate::util::error::KernelError;
 
 /// The access that faulted
@@ -210,9 +209,29 @@ fn add_anon(phys: u64, area: &Area, addr: u64) {
 /// cannot race fork's copy, munmap or mprotect of the range (Linux:
 /// mmap_lock for read + the page table lock).
 pub fn handle_mm_fault(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault> {
-    match fault(mm, addr, access) {
+    let mut major = false;
+    match fault(mm, addr, access, &mut major) {
         Err(VmFault::Retry) => Ok(()),
-        r => r,
+        r => {
+            account_fault(r.is_ok(), major);
+            r
+        }
+    }
+}
+
+/// Count a fault for /proc/vmstat and, if it was resolved, for the
+/// current task: major if it had to read its page (Linux
+/// mm_account_fault, VM_FAULT_MAJOR)
+fn account_fault(ok: bool, major: bool) {
+    use super::vmstat::{Event, count};
+    count(Event::PgFault, 1);
+    if major {
+        count(Event::PgMajFault, 1);
+    }
+    if ok {
+        let me = crate::task::percpu::current();
+        let n = if major { &me.maj_flt } else { &me.min_flt };
+        crate::sync::Sole::sole_add(n, 1);
     }
 }
 
@@ -245,7 +264,8 @@ fn lock_area(mm: &Mm, addr: u64, access: Access) -> Result<(MmRead<'_>, Area), V
 
 type MmRead<'a> = crate::sync::RwSemReadGuard<'a, MmStruct>;
 
-fn fault(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault> {
+/// `major` is set once the page has to be read in
+fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmFault> {
     let (map, area) = lock_area(mm, addr, access)?;
     let t = PgTables::new(mm, &map);
     if let Some(r) = huge_fault(mm, t, addr, &area, access) {
@@ -291,9 +311,9 @@ fn fault(mm: &Mm, addr: u64, access: Access) -> Result<(), VmFault> {
     // the mm lock held for reading (Linux holds it across the I/O; the
     // VMA cannot change meanwhile)
     if SwapEntry::is_swap_pte(pte) {
-        return do_swap_page(mm, ptep, pte, addr, &area, access);
+        return do_swap_page(mm, ptep, pte, addr, &area, access, major);
     }
-    let (page, locked, wp) = fault_page(addr, &area, access)?;
+    let (page, locked, wp) = fault_page(addr, &area, access, major)?;
     let r = do_fault(mm, ptep, pte, page, addr, &area, wp);
     if locked {
         // Mapped under the page lock (Linux finish_fault): see
@@ -416,7 +436,6 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     super::huge_page::deposit(&pmd, &l, pt);
     add_anon(frame, area, base);
     mm.add_rss((HUGE_PAGE_SIZE / PAGE_SIZE) as i64);
-    increment_min_flt();
     true
 }
 
@@ -429,7 +448,13 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
 /// Also whether the page comes locked (a page-cache page: unlocked
 /// once mapped) and whether it must be mapped read-only (a private
 /// mapping's page-cache page: a write copies it, Linux do_read_fault).
-fn fault_page(addr: u64, area: &Area, access: Access) -> Result<(u64, bool, bool), VmFault> {
+/// `major` as in `fault`.
+fn fault_page(
+    addr: u64,
+    area: &Area,
+    access: Access,
+    major: &mut bool,
+) -> Result<(u64, bool, bool), VmFault> {
     let exec = area.prot & PROT_EXEC != 0;
     // A driver's pages are inserted at mmap (`insert_driver_pages`):
     // nothing faults back in (Linux: no vm_ops->fault, SIGBUS)
@@ -437,7 +462,7 @@ fn fault_page(addr: u64, area: &Area, access: Access) -> Result<(u64, bool, bool
         return Err(VmFault::Bus);
     }
     if let (false, Some(f)) = (area.anon, &area.file)
-        && let Some(r) = file_page(f, area.pgoff(addr), area, access)
+        && let Some(r) = file_page(f, area.pgoff(addr), area, access, major)
     {
         return r;
     }
@@ -471,13 +496,14 @@ fn file_page(
     off: u64,
     area: &Area,
     access: Access,
+    major: &mut bool,
 ) -> Option<Result<(u64, bool, bool), VmFault>> {
     let inode = file.mapping_inode()?;
     if !inode.i_op().maps_cache() {
         return None;
     }
     let exec = area.prot & PROT_EXEC != 0;
-    let page = match super::filemap::fault(&inode, off / PAGE_SIZE) {
+    let page = match super::filemap::fault(&inode, off / PAGE_SIZE, major) {
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
     };
@@ -557,7 +583,6 @@ fn do_fault(
     flush_tlb_page(mm, addr);
     drop(l);
     mm.add_rss(1);
-    increment_min_flt();
     Ok(())
 }
 
@@ -583,9 +608,10 @@ fn do_swap_page(
     addr: u64,
     area: &Area,
     access: Access,
+    major: &mut bool,
 ) -> Result<(), VmFault> {
     let e = SwapEntry::from_pte(pte);
-    let page = match super::swap::swap_state::read_swap_page(e) {
+    let page = match super::swap::swap_state::read_swap_page(e, major) {
         Err(VmFault::Retry) => return Ok(()),
         r => r?,
     };
@@ -649,7 +675,6 @@ fn map_swap_page(
     flush_tlb_page(mm, addr);
     mm.add_rss(1);
     mm.add_swap(-1);
-    increment_maj_flt();
     Ok(())
 }
 
@@ -664,7 +689,8 @@ pub fn unuse_pte(mm: &Mm, t: PgTables<'_>, vma: &super::Vma, addr: u64) -> Resul
     if !SwapEntry::is_swap_pte(pte) {
         return Ok(());
     }
-    do_swap_page(mm, ptep, pte, addr, &area, Access::Read)
+    // Not a fault: nobody counts it
+    do_swap_page(mm, ptep, pte, addr, &area, Access::Read, &mut false)
 }
 
 /// A write to a present read-only page of a writable VMA (Linux
@@ -762,7 +788,6 @@ fn wp_locked(
                 set_exclusive(old);
             }
             flush_tlb_page(mm, addr);
-            increment_min_flt();
         }
         return Ok(());
     }
@@ -783,7 +808,6 @@ fn wp_locked(
         set_exclusive(new);
     }
     super::memory::put_page(old);
-    increment_min_flt();
     Ok(())
 }
 

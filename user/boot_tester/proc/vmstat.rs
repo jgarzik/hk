@@ -3,13 +3,15 @@
 //! - PROC_VMSTAT: pgfault rises by at least the pages just written for
 //!   the first time, pgpgin by at least the kB just read from a disk past
 //!   the page cache
+//! - MAJFLT_FILE: a fault that has to read a mapped disk is major, in
+//!   /proc/self/stat and pgmajfault; one that finds the page cached is not
 
 use crate::harness::{fail_why, pass};
 use crate::helpers::*;
 use hk_syscall::*;
 
 /// The line "`key` <n>" of /proc/vmstat
-fn counter(key: &[u8]) -> i64 {
+pub fn counter(key: &[u8]) -> i64 {
     let mut buf = [0u8; 16384];
     let n = read_file(b"/proc/vmstat\0", &mut buf).max(0) as usize;
     buf[..n]
@@ -82,10 +84,66 @@ fn counts() -> Result<(), Why> {
     Ok(())
 }
 
+/// This process's major faults (/proc/self/stat, field 12)
+pub fn majflt() -> i64 {
+    let mut buf = [0u8; 512];
+    let n = read_file(b"/proc/self/stat\0", &mut buf).max(0) as usize;
+    let comm_end = buf[..n].iter().rposition(|&c| c == b')').unwrap_or(0);
+    buf[comm_end..n]
+        .split(|&c| c == b' ')
+        .nth(12 - 2)
+        .and_then(|v| core::str::from_utf8(v).ok()?.parse().ok())
+        .unwrap_or(-1)
+}
+
+/// Major faults of a read of /dev/vda's megabyte `MB` through a new
+/// mapping: (this process's, pgmajfault's)
+fn map_disk(fd: i64) -> Result<(i64, i64), Why> {
+    const MB: u64 = 3 << 20;
+    let p = sys_mmap(0, 4096, PROT_READ, MAP_SHARED, fd as i32, MB);
+    if p < 0 {
+        return Err((b"mmap disk", p));
+    }
+    let (own, all) = (majflt(), counter(b"pgmajfault"));
+    // SAFETY: the page mapped above
+    unsafe { core::ptr::read_volatile(p as *const u8) };
+    let d = (majflt() - own, counter(b"pgmajfault") - all);
+    sys_munmap(p as u64, 4096);
+    Ok(d)
+}
+
+fn major_faults() -> Result<(), Why> {
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    let fd = sys_open(b"/dev/vda\0".as_ptr(), O_RDONLY, 0);
+    if fd < 0 {
+        return if host_mode() {
+            Ok(())
+        } else {
+            Err((b"open disk", fd))
+        };
+    }
+    sys_fadvise64(fd as i32, 0, 0, POSIX_FADV_DONTNEED);
+    let cold = map_disk(fd);
+    let warm = map_disk(fd);
+    sys_close(fd as u64);
+    let ((own, all), warm) = (cold?, warm?);
+    if own != 1 || all < 1 {
+        return Err((b"cold fault's counts", own * 100 + all));
+    }
+    if warm.0 != 0 {
+        return Err((b"major faults on a cached page", warm.0));
+    }
+    Ok(())
+}
+
 pub fn run_tests() {
-    const N: &[u8] = b"PROC_VMSTAT";
-    match counts() {
-        Ok(()) => pass(N),
-        Err((why, v)) => fail_why(N, why, v),
+    for (name, r) in [
+        (&b"PROC_VMSTAT"[..], counts()),
+        (b"MAJFLT_FILE", major_faults()),
+    ] {
+        match r {
+            Ok(()) => pass(name),
+            Err((why, v)) => fail_why(name, why, v),
+        }
     }
 }

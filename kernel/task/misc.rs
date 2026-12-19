@@ -287,9 +287,8 @@ pub fn sys_times(buf: UserPtr<Tms>) -> KernelResult<i64> {
 /// Acquires TASKLIST lock to read task CPU times.
 ///
 /// # Implementation Notes
-/// Returns utime and stime for the current task/process. Other fields
-/// like maxrss, page faults, and context switches are also populated
-/// when available.
+/// Returns utime and stime for the current task/process; the other
+/// fields are 0.
 pub fn sys_getrusage(who: i32, usage_ptr: UserPtr<Rusage>) -> KernelResult<()> {
     use crate::task::percpu;
     use crate::uaccess::put_user;
