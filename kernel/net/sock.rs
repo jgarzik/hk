@@ -72,6 +72,8 @@ pub mod sf {
     pub const SNDBUF_LOCK: u32 = 1 << 17;
     /// SO_LOCK_FILTER (Linux SOCK_FILTER_LOCKED)
     pub const FILTER_LOCKED: u32 = 1 << 18;
+    /// SO_PASSRIGHTS cleared (Linux sk_scm_rights, which starts set)
+    pub const NO_RIGHTS: u32 = 1 << 19;
 }
 
 /// sock_extended_err origins (SO_EE_ORIGIN_*)

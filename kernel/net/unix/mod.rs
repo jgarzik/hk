@@ -90,8 +90,9 @@ use crate::net::msg::{RecvMsg, SendMsg};
 use crate::net::skb::{SkBuff, SkbCb, SkbOwned, SkbOwnedQueue};
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
 use crate::net::socket::{
-    AF_UNIX, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_PEERCRED, SO_PEERGROUPS,
-    SO_PEERPIDFD, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET,
+    AF_UNIX, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_INQ, SO_PEERCRED,
+    SO_PEERGROUPS, SO_PEERPIDFD, SO_RIGHTS_NOTRUNC, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET,
+    SOCK_STREAM, SOL_SOCKET,
 };
 use crate::net::{NetNamespace, NetRef};
 use crate::sync::Mutex as SMutex;
@@ -319,6 +320,8 @@ pub struct UnixSock {
     dead: AtomicBool,
     /// Queue length limit (Linux sk_max_ack_backlog)
     backlog: AtomicU32,
+    /// SO_INQ (Linux recvmsg_inq; READ_ONCE/WRITE_ONCE, no lock)
+    inq_cmsg: AtomicBool,
     peercred: Mutex<Option<PeerCred>>,
     /// Our in-flight vertex (Linux u->vertex), the listener of an
     /// embryo not yet accepted (u->listener), files of unix sockets
@@ -618,6 +621,7 @@ impl UnixSock {
             wmem: AtomicUsize::new(0),
             dead: AtomicBool::new(false),
             backlog: AtomicU32::new(qlen),
+            inq_cmsg: AtomicBool::new(false),
             peercred: Mutex::new(None),
             vertex: gc::GcCell::new(None),
             listener: gc::GcCell::new(None),
@@ -669,6 +673,35 @@ impl UnixSock {
     /// SO_PASSCRED or SO_PASSPIDFD)
     fn may_passcred(&self) -> bool {
         self.sk.flag(sf::PASSCRED) || self.sk.flag(sf::PASSPIDFD)
+    }
+
+    /// SO_INQ, SO_RIGHTS_NOTRUNC (Linux unix_custom_sockopt): an int, 0
+    /// or 1. The second changes what a file refused by an LSM leaves in
+    /// SCM_RIGHTS; there is no LSM, so nothing is kept.
+    fn set_custom(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
+        if v.len != 4 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let val = v.int()?;
+        if opt == SO_INQ && self.sk.stype != SOCK_STREAM {
+            return Err(KernelError::NoProtocolOption);
+        }
+        if !(0..=1).contains(&val) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if opt == SO_INQ {
+            self.inq_cmsg.store(val != 0, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// A message with files may be queued here (Linux sk_scm_rights:
+    /// EPERM without); caller holds `st`
+    fn takes(&self, skb: &SkBuff) -> Result<(), KernelError> {
+        if self.sk.flag(sf::NO_RIGHTS) && ucb(skb).fp.lock().is_some() {
+            return Err(KernelError::NotPermitted);
+        }
+        Ok(())
     }
 
     /// Has a socket file (an embryo gets one when accepted)
@@ -1221,8 +1254,14 @@ impl ProtoOps for UnixSock {
     }
 
     /// Linux unix_setsockopt: only SOL_SOCKET (EOPNOTSUPP otherwise)
-    fn setsockopt(&self, level: i32, _opt: i32, _v: OptIn) -> Option<Result<(), KernelError>> {
-        (level != SOL_SOCKET).then_some(Err(KernelError::OperationNotSupported))
+    fn setsockopt(&self, level: i32, opt: i32, v: OptIn) -> Option<Result<(), KernelError>> {
+        if level != SOL_SOCKET {
+            return Some(Err(KernelError::OperationNotSupported));
+        }
+        match opt {
+            SO_INQ | SO_RIGHTS_NOTRUNC => Some(self.set_custom(opt, v)),
+            _ => None,
+        }
     }
 
     /// Linux: no proto getsockopt (EOPNOTSUPP), SO_PEERCRED and

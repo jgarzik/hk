@@ -344,6 +344,7 @@ pub fn run_all_tests() {
     net::sockcore::run_tests();
     net::unix::run_tests();
     net::unix_opt::run_tests();
+    net::unix_new::run_tests();
     net::unix_oob::run_tests();
     net::unix_gc::run_tests();
     net::udp::run_tests();

@@ -570,6 +570,9 @@ pub const SO_LOCK_FILTER: i32 = 44;
 pub const SO_COOKIE: i32 = 57;
 pub const SO_PEERGROUPS: i32 = 59;
 pub const SO_PASSPIDFD: i32 = 76;
+const SO_PASSRIGHTS: i32 = 83;
+pub const SO_INQ: i32 = 84;
+pub const SO_RIGHTS_NOTRUNC: i32 = 85;
 pub const SO_PEERPIDFD: i32 = 77;
 pub const SO_BINDTOIFINDEX: i32 = 62;
 pub const SO_RCVTIMEO_NEW: i32 = 66;
@@ -749,6 +752,10 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             unix_only(sk.family)?;
             sk.set_flag(sf::PASSPIDFD, val != 0);
         }
+        SO_PASSRIGHTS => {
+            unix_only(sk.family)?;
+            sk.set_flag(sf::NO_RIGHTS, val == 0);
+        }
         // Linux sock_setsockopt: the protocol's set_peek_off
         SO_PEEK_OFF => {
             return s
@@ -900,6 +907,10 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
         SO_PASSPIDFD => {
             unix_only(sk.family)?;
             int(i32::from(sk.flag(sf::PASSPIDFD)))
+        }
+        SO_PASSRIGHTS => {
+            unix_only(sk.family)?;
+            int(i32::from(!sk.flag(sf::NO_RIGHTS)))
         }
         // Linux sock_getsockopt: only with a set_peek_off
         SO_PEEK_OFF if s.has_set_peek_off() => int(sk.peek_off.load(Ordering::Relaxed)),

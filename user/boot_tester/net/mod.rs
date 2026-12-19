@@ -61,6 +61,7 @@ pub mod udp_hash;
 pub mod udp_mem;
 pub mod unix;
 pub mod unix_gc;
+pub mod unix_new;
 pub mod unix_oob;
 pub mod unix_opt;
 pub mod vdev;

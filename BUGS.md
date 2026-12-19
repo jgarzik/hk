@@ -505,9 +505,9 @@ or FLAG_LOG.
 
 **Location**: `net/unix/`
 
-Not implemented: SO_INQ / SCM_INQ, SO_PASSRIGHTS and SO_RIGHTS_NOTRUNC
-(newer than the v6.8 reference kernels), SO_PEERSEC (ENOPROTOOPT, as on
-Linux without an LSM).
+Not implemented: SO_PASSPIDFD_THREAD / SCM_PIDFD_THREAD (newer than the
+v6.8 reference kernels), SO_PEERSEC (ENOPROTOOPT, as on Linux without an
+LSM).
 
 ## File permission (DAC) gaps
 

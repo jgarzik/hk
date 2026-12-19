@@ -229,6 +229,9 @@ fn try_send(
         if rcv_shut(other) {
             return Err(KernelError::BrokenPipe);
         }
+        if let Some(m) = skb.as_deref() {
+            other.takes(m)?;
+        }
         if other.id() != s.id() && !is(&g, s) && other.recvq_full() {
             return Ok(Tx::Full);
         }

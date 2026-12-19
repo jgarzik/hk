@@ -26,7 +26,7 @@ use crate::io::poll::{
 };
 use crate::net::msg::{MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_WAITALL, RecvMsg, SendMsg};
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, sf};
-use crate::net::socket::{SOCK_SEQPACKET, SOCK_STREAM};
+use crate::net::socket::{SO_INQ, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET};
 use crate::util::error::KernelError;
 
 use super::scm::{Creds, FpList, Scm, too_many_fds};
@@ -161,6 +161,11 @@ fn try_connect(
         .sk
         .set_flag(sf::PASSPIDFD, other.sk.flag(sf::PASSPIDFD));
     newsk.sk.set_flag(sf::PASSSEC, other.sk.flag(sf::PASSSEC));
+    newsk
+        .sk
+        .set_flag(sf::NO_RIGHTS, other.sk.flag(sf::NO_RIGHTS));
+    let inq = other.inq_cmsg.load(Ordering::Relaxed);
+    newsk.inq_cmsg.store(inq, Ordering::Relaxed);
     *newsk.addr.write() = other.addr();
     // Linux unix_stream_connect: path_get(&otheru->path), the copy
     // made before the embryo's lock (both are `UnixSock.path`, a leaf)
@@ -303,6 +308,11 @@ fn send_skb(
             drop(skb);
             return Err(KernelError::BrokenPipe);
         }
+        if let Err(e) = other.takes(&skb) {
+            drop(_ost);
+            drop(skb);
+            return Err(e);
+        }
         if urg {
             let old = queue_oob(other, skb);
             // Under unix_state_lock, as Linux queue_oob
@@ -317,6 +327,9 @@ fn send_skb(
     other.sk.data_ready();
     Ok(())
 }
+
+/// The bytes left to read, after a read with SO_INQ
+const SCM_INQ: i32 = SO_INQ;
 
 /// What a read accumulated (Linux scm_cookie of the receive)
 #[derive(Default)]
@@ -382,7 +395,12 @@ pub fn recvmsg(s: &UnixSock, m: &mut RecvMsg<'_>, flags: i32) -> Result<usize, K
         }
     };
     let copied = g.copied;
+    let inq = s.inq_cmsg.load(Ordering::Relaxed);
     super::scm_recv(s, m, g.creds, g.fds);
+    if inq && (copied > 0 || err.is_none()) {
+        let left = s.inq_len.load(Ordering::Acquire) as i32;
+        m.cmsg.put(SOL_SOCKET, SCM_INQ, &left.to_ne_bytes());
+    }
     match err {
         Some(e) if copied == 0 => Err(e),
         _ => Ok(copied),
