@@ -532,21 +532,18 @@ fn load_ahci() -> bool {
     if !host_mode() {
         return run_modprobe(b"ahci\0");
     }
-    for m in [
-        b"/lib/modules/libahci.ko\0".as_slice(),
-        b"/lib/modules/ahci.ko\0",
-    ] {
+    let load = |m: &[u8]| {
         let fd = sys_open(m.as_ptr(), O_RDONLY, 0);
         if fd < 0 {
             return false;
         }
         let r = sys_finit_module(fd as i32, b"\0".as_ptr(), 0);
         let _ = sys_close(fd as u64);
-        if r != 0 {
-            return false;
-        }
-    }
-    true
+        r == 0
+    };
+    // Built in on arm64 (Ubuntu), for the platform drivers
+    let _ = load(b"/lib/modules/libahci.ko\0");
+    load(b"/lib/modules/ahci.ko\0")
 }
 
 fn unload_ahci() {
