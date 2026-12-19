@@ -1115,6 +1115,33 @@ QEMU's xHCI hides all of them.
 - Only 4 KiB controller pages and up to 512 scratchpad buffers.
 - One interrupter, so one interrupt vector (Linux: up to one per CPU).
 
+## Module loading and unloading gaps
+
+**Location**: `kernel/module/loader.rs`, `kernel/module/drv_exports.rs`
+
+- A module that needs a symbol of one whose init still runs fails to load
+  at once (`find_symbol` sees only live modules: ENOENT). Linux
+  resolve_symbol_wait waits up to 30 s for the init to end, so two
+  modprobes at the same time both succeed there.
+- The callbacks that free a module's data (`DropCtx`: a device's
+  `drop_data`, a chardev's or a disk's `drop_ctx`) run when the last
+  reference to the kernel's object goes. `Bus::unregister_dynamic` and
+  `Class::unregister_dynamic` do not wait for that, so a reference that
+  something else still holds after rmmod would call into freed module
+  text. Linux objects pin the module of their release function, or its
+  exit waits for them.
+
+## usb-storage writes through a shared buffer
+
+**Location**: `modules/usb/storage/lib.rs` (`msc_execute`),
+`modules/usb/core/lib.rs` (`hk_usb_bulk_msg`)
+
+`scsi` passes the data of a write as a `*mut` made from a `&[u8]`
+(`ScsiCmd::write`); both functions make a `&mut [u8]` of it, also for
+the OUT direction. Nothing is written through it, but the two references
+alias, which is undefined behaviour. An OUT transfer needs a `&[u8]` of
+its own down to the URB.
+
 ## USB core gaps
 
 **Location**: `modules/usb/core/lib.rs`,
