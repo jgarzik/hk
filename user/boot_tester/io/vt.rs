@@ -14,6 +14,7 @@ use hk_syscall::{
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, run_modprobe};
+use crate::net::sk::EINTR;
 use crate::signal::signals::restorer_addr;
 
 const O_NOCTTY: u32 = 0o400;
@@ -1022,7 +1023,12 @@ fn test_vt_switch() -> R {
         // Switch back to tty1 -> must deliver acqsig (SIGUSR2); acknowledge with VT_ACKACQ
         let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 1);
         check(b"sw_proc_act1", r == 0, r)?;
-        let r = sys_ioctl(fd0 as i32, VT_WAITACTIVE, 1);
+        // The wait can end with EINTR: the acquire signal comes to this
+        // process, and before the event that ends the wait
+        let mut r = sys_ioctl(fd0 as i32, VT_WAITACTIVE, 1);
+        if r == EINTR {
+            r = sys_ioctl(fd0 as i32, VT_WAITACTIVE, 1);
+        }
         check(b"sw_proc_wait1", r == 0, r)?;
         for _ in 0..50 {
             if VT_ACQ_HITS.load(Ordering::Relaxed) >= 1 {
