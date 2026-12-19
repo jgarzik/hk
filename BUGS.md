@@ -755,6 +755,10 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   INET_DIAG_CGROUP_ID, no TCP-MD5 or ULP information; the delayed ACK
   timer is not told, and the INET_DIAG_SKMEMINFO fields hk does not
   count are 0. `AF_INET6` returns an empty dump.
+  A dump's filter (INET_DIAG_REQ_BYTECODE, up to 64 KiB) runs on all
+  sockets of one hash chain in one RCU section, which nothing
+  preempts: many sockets on one UDP port hold a CPU for long (Linux:
+  the same under the bucket's lock).
 - `NETLINK_GENERIC`: families register at boot only: none from a module,
   none leaves, so no CTRL_CMD_NEWFAMILY, DELFAMILY or NEWMCAST_GRP
   events.

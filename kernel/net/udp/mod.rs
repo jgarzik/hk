@@ -1322,6 +1322,8 @@ pub(crate) fn walk_diag(
     emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
 ) {
     for slot in table::hash_slots().iter().skip(pos.slot) {
+        // A filter of 64 KiB may run for every socket
+        crate::task::percpu::cond_resched();
         let g = crate::sync::rcu::read_lock();
         let mine = slot.head.iter_rcu(&g).map(|e| e.get());
         let mine = mine.filter(|s| s.sk.net.id == net.id);

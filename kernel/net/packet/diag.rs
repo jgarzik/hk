@@ -225,6 +225,7 @@ pub(crate) fn walk(
     emit: &mut dyn FnMut(&Arc<PacketSock>) -> bool,
 ) {
     loop {
+        crate::task::percpu::cond_resched();
         let mut b = Batch::<Arc<PacketSock>>::default();
         let mut n = 0;
         {

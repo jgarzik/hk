@@ -7,6 +7,8 @@
 //! every operation a run reaches is whole, so `run` cannot loop or
 //! leave the program.
 
+use alloc::vec::Vec;
+
 use super::{AF_INET, AF_INET6, InetDiagEntry};
 use crate::util::error::KernelError;
 
@@ -130,26 +132,44 @@ impl<'a> Op<'a> {
     }
 }
 
-/// Offset `at` begins an operation on the path of `yes` steps (Linux
-/// valid_cc)
-fn starts_op(bc: &[u8], at: usize) -> bool {
-    let mut i = 0;
-    while i < at {
-        match Op::at(&bc[i..]) {
-            Some(o) if o.yes >= OP && o.yes & 3 == 0 => i += o.yes,
-            _ => return false,
+/// The 4-byte words of a program that begin an operation on the path of
+/// `yes` steps, up to the first that leads nowhere. Linux's valid_cc
+/// walks that path for every jump; a program has 64 KiB at most, and
+/// this walks it once.
+struct Starts(Vec<u64>);
+
+impl Starts {
+    fn of(bc: &[u8]) -> Result<Self, KernelError> {
+        let n = bc.len().div_ceil(OP * 64);
+        let mut v = Vec::new();
+        v.try_reserve_exact(n)
+            .map_err(|_| KernelError::OutOfMemory)?;
+        v.resize(n, 0);
+        let mut i = 0;
+        while i < bc.len() {
+            v[i / OP / 64] |= 1 << (i / OP % 64);
+            match Op::at(&bc[i..]) {
+                Some(o) if o.yes >= OP && o.yes & 3 == 0 => i += o.yes,
+                _ => break,
+            }
         }
+        Ok(Self(v))
     }
-    i == at
+
+    /// Offset `at`, a multiple of 4 in the program, is one
+    fn has(&self, at: usize) -> bool {
+        self.0[at / OP / 64] & 1 << (at / OP % 64) != 0
+    }
 }
 
 /// Check a program before it runs: EINVAL, and EPERM for a comparison
-/// of marks without CAP_NET_ADMIN
+/// of marks without CAP_NET_ADMIN, whichever comes first
 pub(super) fn audit(bc: &[u8], net_admin: bool) -> Result<(), KernelError> {
     let bad = Err(KernelError::InvalidArgument);
     if bc.len() < OP {
         return bad;
     }
+    let starts = Starts::of(bc)?;
     let mut i = 0;
     while i < bc.len() {
         let left = bc.len() - i;
@@ -162,7 +182,7 @@ pub(super) fn audit(bc: &[u8], net_admin: bool) -> Result<(), KernelError> {
         }
         // Past the end by one operation rejects the socket
         let ok = |to: usize| to >= min && to <= left + OP && to & 3 == 0;
-        if op.code != NOP && (!ok(op.no) || (op.no < left && !starts_op(bc, i + op.no))) {
+        if op.code != NOP && (!ok(op.no) || (op.no < left && !starts.has(i + op.no))) {
             return bad;
         }
         if !ok(op.yes) {
@@ -192,7 +212,6 @@ pub(super) fn run(bc: &[u8], e: &InetDiagEntry<'_>) -> bool {
 mod tests {
     use super::*;
     use crate::net::ipv4::Ipv4Addr;
-    use alloc::vec::Vec;
 
     fn entry() -> InetDiagEntry<'static> {
         InetDiagEntry {
@@ -288,5 +307,108 @@ mod tests {
         assert_eq!(audit(&into, true), bad);
         // A prefix longer than the address
         assert_eq!(audit(&host(33, -1, [0; 4]), true), bad);
+    }
+
+    /// Linux valid_cc: the path of `yes` steps from the start meets `at`
+    fn valid_cc(bc: &[u8], at: usize) -> bool {
+        let mut i = 0;
+        while i < at {
+            match Op::at(&bc[i..]) {
+                Some(o) if o.yes >= OP && o.yes & 3 == 0 => i += o.yes,
+                _ => return false,
+            }
+        }
+        i == at
+    }
+
+    /// `audit` as Linux has it, a walk for every jump
+    fn plain_audit(bc: &[u8], net_admin: bool) -> Result<(), KernelError> {
+        let bad = Err(KernelError::InvalidArgument);
+        if bc.len() < OP {
+            return bad;
+        }
+        let mut i = 0;
+        while i < bc.len() {
+            let left = bc.len() - i;
+            let Some(op) = Op::at(&bc[i..]) else {
+                return bad;
+            };
+            let min = op.min_len(net_admin)?;
+            let ok = |to: usize| to >= min && to <= left + OP && to & 3 == 0;
+            let lands = |to: usize| to >= left || valid_cc(bc, i + to);
+            if min > left || op.code != NOP && !(ok(op.no) && lands(op.no)) || !ok(op.yes) {
+                return bad;
+            }
+            i += op.yes;
+        }
+        if i == bc.len() { Ok(()) } else { bad }
+    }
+
+    fn same(bc: &[u8]) -> Result<(), KernelError> {
+        for admin in [false, true] {
+            assert_eq!(audit(bc, admin), plain_audit(bc, admin), "{bc:?}");
+        }
+        audit(bc, true)
+    }
+
+    /// Short programs of every kind, most of them broken somewhere
+    #[test]
+    fn audits_agree() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) % n
+        };
+        let (mut good, mut marks) = (0, 0);
+        for _ in 0..20_000 {
+            let mut bc = Vec::new();
+            for _ in 0..=rnd(8) {
+                let no = 4 * rnd(12) as u16;
+                bc.extend(match rnd(16) {
+                    0..4 => op(NOP, 4, no),
+                    4..8 => op(JMP, 4, no),
+                    8..10 => [op(S_EQ, 8, no), op(NOP, 0, 80)].concat(),
+                    10..12 => [op(DEV_COND, 8, no), op(0, 0, 3)].concat(),
+                    12 => [op(MARK_COND, 12, no), op(0, 0, 1), op(0, 0, 1)].concat(),
+                    13 => op(NOP, 4 * rnd(4) as u8, no),
+                    14 => op(JMP, rnd(16) as u8, rnd(48) as u16),
+                    _ => op(rnd(15) as u8, 4, no),
+                });
+            }
+            bc.truncate(bc.len() - rnd(16).saturating_sub(12) as usize);
+            good += u32::from(same(&bc).is_ok());
+            marks += u32::from(audit(&bc, false) == Err(KernelError::NotPermitted));
+        }
+        assert!(good > 500 && marks > 500, "{good} {marks}");
+    }
+
+    /// The longest program an attribute holds: jumps all over it, then
+    /// one into an argument at its end, then an end that is cut off
+    #[test]
+    fn audits_agree_on_64k() {
+        const WORDS: usize = 16382;
+        let jump = |i: usize| op(JMP, 4, (4 * (WORDS - 2 - i)).max(4) as u16);
+        // Few jumps, for the plain audit's sake
+        let mut bc: Vec<u8> = (0..WORDS - 2)
+            .flat_map(|i| if i % 512 == 0 { jump(i) } else { op(NOP, 4, 0) })
+            .collect();
+        bc.extend(port(S_EQ, 80));
+        bc[4 * (WORDS - 2) + 2..][..2].copy_from_slice(&8u16.to_ne_bytes());
+        assert_eq!((bc.len(), same(&bc)), (4 * WORDS, Ok(())));
+        let bad = Err(KernelError::InvalidArgument);
+        let into = 4 * (WORDS - 1 - 512) as u16;
+        bc[4 * 512 + 2..][..2].copy_from_slice(&into.to_ne_bytes());
+        assert_eq!(same(&bc), bad);
+        bc[4 * 512 + 2..][..2].copy_from_slice(&4u16.to_ne_bytes());
+        assert_eq!(same(&bc), Ok(()));
+        bc.truncate(bc.len() - 4);
+        assert_eq!(same(&bc), bad);
+
+        // Every operation a jump, to the end: what took the time
+        let all: Vec<u8> = (0..WORDS - 2).flat_map(jump).collect();
+        let all = [all, port(S_EQ, 80)].concat();
+        assert_eq!(audit(&all, true), Ok(()));
     }
 }
