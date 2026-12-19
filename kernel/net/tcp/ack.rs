@@ -207,7 +207,7 @@ impl TcpCb {
         let last = self.rcv_adv.wrapping_sub(self.rcv_wup);
         if (unacked > self.dack.rcv_mss && self.window_now() >= last)
             || self.in_quickack()
-            || !self.ooo.is_empty()
+            || !self.ooo_empty()
         {
             self.send_ack(out);
             return;

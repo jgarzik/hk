@@ -175,6 +175,7 @@ impl TcpCb {
         self.window_clamp = w.clamp;
         self.rcv_wup = 0;
         self.rcv_adv = rcv_wnd;
+        self.rcv_mwnd_seq = rcv_wnd;
         self.rcv_ssthresh = rcv_wnd;
     }
 

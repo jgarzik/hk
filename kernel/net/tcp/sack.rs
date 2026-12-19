@@ -149,7 +149,7 @@ impl TcpCb {
 
     /// Linux tcp_sack_remove: RCV.NXT advanced; blocks it covers go
     pub(super) fn sack_remove(&mut self) {
-        if self.ooo.is_empty() {
+        if self.ooo_empty() {
             self.selective_acks.n = 0;
             return;
         }

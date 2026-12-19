@@ -1519,14 +1519,20 @@ fn ooo_prune_from_the_top() {
     assert!(o.is_empty() && o.prune_after(100).is_none());
 }
 
+/// Data running past the window (Linux tcp_sequence): taken whole into
+/// an empty receive queue, dropped (BeyondWindow, an ACK at once) with
+/// data queued
 #[test]
-fn rcv_nxt_only_over_accepted_bytes() {
+fn data_past_window() {
+    use crate::net::mib::LINUX_MIB_BEYOND_WINDOW;
     // A 40000-byte buffer offers 40000 * 65 / 256 (Linux
     // TCP_DEFAULT_SCALING_RATIO before any segment is measured)
     let mut p = Pair::with_cap(60_000, 40_000);
-    // b offers 10156; a 30000-byte flood is cut at the window edge
+    let mib = crate::net::mib::NetMib::new().unwrap();
+    p.b.mib = Some(mib.clone());
+    assert_eq!(p.b.rcv_wnd(), 10_156);
     let flood = pattern(30_000);
-    let big = SegIn {
+    let seg = |p: &Pair| SegIn {
         seq: p.b.rcv_nxt,
         ack: p.b.snd_una,
         flags: flags::ACK,
@@ -1534,14 +1540,205 @@ fn rcv_nxt_only_over_accepted_bytes() {
         data: &flood,
         ..Default::default()
     };
-    let (start, edge) = (p.b.rcv_nxt, p.b.rcv_nxt.wrapping_add(p.b.rcv_wnd()));
-    assert_eq!(p.b.rcv_wnd(), 10_156);
+    let end = p.b.rcv_nxt.wrapping_add(30_000);
     let mut out = Out::default();
-    p.b.feed(&big, p.now, &mut out);
-    assert_eq!(p.b.rcv_nxt, edge);
-    assert_eq!(p.b.rcvq_len(), edge.wrapping_sub(start) as usize);
+    p.b.feed(&seg(&p), p.now, &mut out);
+    assert_eq!(p.b.rcv_nxt, end);
+    assert_eq!(p.b.rcvq_len(), 30_000);
     // Its ACK offers a zero window
     assert_eq!(wire(&out).last().unwrap().wnd, 0);
+    assert_eq!(mib.net.fold(LINUX_MIB_BEYOND_WINDOW), 0);
+    let mut out = Out::default();
+    p.b.feed(&seg(&p), p.now, &mut out);
+    assert_eq!(p.b.rcv_nxt, end);
+    assert_eq!(wire(&out).len(), 1);
+    assert_eq!(mib.net.fold(LINUX_MIB_BEYOND_WINDOW), 1);
+}
+
+/// A pure segment to b from outside the window's ordinary flow
+fn to_b<'a>(p: &Pair, seq: u32, fl: u8, data: &'a [u8]) -> SegIn<'a> {
+    SegIn {
+        seq,
+        ack: p.b.snd_una,
+        flags: fl,
+        wnd: 1000,
+        ts: Some((p.a.tsval(), p.b.tsval())),
+        data,
+        ..Default::default()
+    }
+}
+
+/// Data dropped for lack of memory is answered with a zero window that
+/// is recorded (Linux tcp_select_window, ICSK_ACK_NOMEM): the reader's
+/// progress sends a window update, and what was in flight within the
+/// window offered before stays acceptable (rcv_mwnd_seq)
+#[test]
+fn nomem_window_reopens() {
+    let mut p = Pair::new(1000);
+    let d = pattern(1000);
+    let nxt = p.b.rcv_nxt;
+    p.b.feed(&to_b(&p, nxt, flags::ACK, &d), 0, &mut Out::default());
+    // What rmem_ok leaves after a drop
+    p.b.ack_nomem = true;
+    let mut out = Out::default();
+    p.b.send_ack(&mut out);
+    assert_eq!(wire(&out)[0].wnd, 0);
+    assert_eq!(p.b.rcv_wnd(), 0);
+    assert_eq!(p.b.pred_flags, 0);
+    // The reader empties the queue: the window opens at once
+    let mut out = Out::default();
+    let mut buf = [0u8; 1000];
+    assert_eq!(p.b.recv(&mut buf, 0, true, &mut out), 1000);
+    let w = wire(&out);
+    assert_eq!(w.len(), 1, "window update");
+    assert_ne!(w[0].wnd, 0);
+    // Shut again: a segment sent into the window offered before is still
+    // in sequence space (a RST there is challenged, not ignored)
+    p.b.ack_nomem = true;
+    p.b.send_ack(&mut Out::default());
+    assert_eq!(p.b.rcv_wnd(), 0);
+    let at = p.b.rcv_nxt.wrapping_add(2000);
+    let mut out = Out::default();
+    p.b.feed(&to_b(&p, at, flags::RST | flags::ACK, &[]), 0, &mut out);
+    assert_eq!(wire(&out).len(), 1, "challenge ACK");
+}
+
+/// Linux tcp_sequence starts at Last.ACK.sent (rcv_wup): an old segment
+/// after it is processed (its ACK counts), one before it is not
+#[test]
+fn old_segment_from_last_ack_sent() {
+    let mut p = Pair::new(1000);
+    p.send_a(b"x");
+    p.run();
+    p.b.live.quick.set(0);
+    let d = pattern(100);
+    let start = p.b.rcv_nxt;
+    let mut out = Out::default();
+    p.b.feed(&to_b(&p, start, flags::ACK, &d), 0, &mut out);
+    assert!(wire(&out).is_empty(), "delayed");
+    assert_eq!(p.b.rcv_wup, start);
+    // b has data in flight; an old pure segment acknowledges it
+    p.b.send(&[1; 10]);
+    let wup = p.b.rcv_wup;
+    p.b.output(0, &mut Out::default());
+    p.b.rcv_wup = wup;
+    let mut s = to_b(&p, start, flags::ACK, &[]);
+    s.ack = p.b.snd_max;
+    p.b.feed(&s, 0, &mut Out::default());
+    assert_eq!(p.b.snd_una, p.b.snd_max);
+}
+
+/// A FIN beyond a hole that header prediction's segments fill (Linux:
+/// its skb in the out-of-order queue turns prediction off): EOF at once,
+/// and the hole's SACK block covers the FIN
+#[test]
+fn fin_beyond_hole() {
+    for len in [0, 50] {
+        let mut p = Pair::new(1000);
+        // Established header prediction
+        p.send_a(b"x");
+        p.run();
+        let nxt = p.b.rcv_nxt;
+        let (hole, tail) = (pattern(100), pattern(len));
+        let mut out = Out::default();
+        let at = nxt.wrapping_add(100);
+        let fin = to_b(&p, at, flags::ACK | flags::FIN, &tail);
+        p.b.feed(&fin, 0, &mut out);
+        assert_eq!(p.b.state, TcpState::Established);
+        let w = wire(&out);
+        assert_eq!(
+            w[0].sack.blocks(),
+            &[(at, at.wrapping_add(len as u32 + 1))],
+            "len {len}"
+        );
+        let mut out = Out::default();
+        let mut s = to_b(&p, nxt, flags::ACK, &hole);
+        s.wnd = (p.b.snd_wnd >> p.b.snd_wscale) as u16;
+        p.b.feed(&s, 0, &mut out);
+        assert_eq!(p.b.state, TcpState::CloseWait, "len {len}");
+        assert_eq!(out.shut, RCV_SHUTDOWN);
+        assert_eq!(p.b.rcvq_len(), 101 + len);
+    }
+}
+
+/// Where a reset is taken (Linux tcp_validate_incoming): RCV.NXT - 1
+/// after a FIN (macOS), also before Last.ACK.sent, and the right edge of
+/// the right-most SACK block; others are challenged
+#[test]
+fn rst_after_fin_and_at_sack_edge() {
+    let mut p = Pair::new(1000);
+    p.b.sack_ok = p.b.sack_ok.max(1);
+    let nxt = p.b.rcv_nxt;
+    let d = pattern(100);
+    for off in [400, 200] {
+        let s = to_b(&p, nxt.wrapping_add(off), flags::ACK, &d);
+        p.b.feed(&s, 0, &mut Out::default());
+    }
+    let rst = |p: &Pair, off: u32| to_b(p, nxt.wrapping_add(off), flags::RST, &[]);
+    for off in [300, 1] {
+        let s = rst(&p, off);
+        p.b.feed(&s, 0, &mut Out::default());
+        assert_eq!(p.b.state, TcpState::Established, "{off}");
+    }
+    let s = rst(&p, 500);
+    let mut out = Out::default();
+    p.b.feed(&s, 0, &mut out);
+    assert_eq!(p.b.state, TcpState::Closed);
+    assert_eq!(out.err, Some(KernelError::ConnectionReset));
+
+    let mut p = Pair::new(1000);
+    let fin = p.b.rcv_nxt;
+    let s = to_b(&p, fin, flags::ACK | flags::FIN, &[]);
+    p.b.feed(&s, 0, &mut Out::default());
+    assert_eq!(p.b.state, TcpState::CloseWait);
+    assert_eq!(p.b.rcv_wup, p.b.rcv_nxt);
+    let s = to_b(&p, fin, flags::RST, &[]);
+    let mut out = Out::default();
+    p.b.feed(&s, 0, &mut out);
+    assert_eq!(p.b.state, TcpState::Closed);
+    assert_eq!(out.err, Some(KernelError::BrokenPipe));
+}
+
+/// Header prediction leaves to the slow path a segment past the window
+/// and an ACK older than SND.UNA (Linux tcp_rcv_established: "validate",
+/// between(ack_seq, snd_una, snd_nxt))
+#[test]
+fn fast_path_checks_window_and_ack() {
+    use crate::net::mib::{LINUX_MIB_BEYOND_WINDOW, LINUX_MIB_TCPHPHITS};
+    let mut p = Pair::new(1000);
+    let mib = crate::net::mib::NetMib::new().unwrap();
+    p.send_a(b"x");
+    p.run();
+    p.b.send(&[1; 10]);
+    let mut out = Out::default();
+    p.b.output(p.now, &mut out);
+    p.take(false, out);
+    p.run();
+    p.b.mib = Some(mib.clone());
+    assert_ne!(p.b.pred_flags, 0);
+    let d = pattern(500);
+    let mut s = to_b(&p, p.b.rcv_nxt, flags::ACK, &d);
+    s.wnd = (p.b.snd_wnd >> p.b.snd_wscale) as u16;
+    // Past the window, data queued: refused
+    let adv = p.b.rcv_adv;
+    p.b.rcv_adv = p.b.rcv_nxt.wrapping_add(100);
+    p.b.rcv_mwnd_seq = p.b.rcv_adv;
+    let nxt = p.b.rcv_nxt;
+    p.b.feed(&s, p.now, &mut Out::default());
+    assert_eq!(p.b.rcv_nxt, nxt);
+    assert_eq!(mib.net.fold(LINUX_MIB_BEYOND_WINDOW), 1);
+    p.b.rcv_adv = adv;
+    p.b.rcv_mwnd_seq = adv;
+    // An old ACK: the data is taken, not as a prediction hit
+    s.ack = p.b.snd_una.wrapping_sub(5);
+    p.b.feed(&s, p.now, &mut Out::default());
+    assert_eq!(p.b.rcv_nxt, nxt.wrapping_add(500));
+    assert_eq!(mib.net.fold(LINUX_MIB_TCPHPHITS), 0);
+    // A current one is a hit
+    let mut s = to_b(&p, p.b.rcv_nxt, flags::ACK, &d);
+    s.wnd = (p.b.snd_wnd >> p.b.snd_wscale) as u16;
+    p.b.feed(&s, p.now, &mut Out::default());
+    assert_eq!(mib.net.fold(LINUX_MIB_TCPHPHITS), 1);
 }
 
 #[test]
@@ -2565,32 +2762,6 @@ fn synack_data_dropped_without_fastopen() {
     assert!(w[0].has(flags::ACK) && w[0].ack == 7001);
     // Not a zero-window drop: never looked at
     assert_eq!(mib.net.fold(LINUX_MIB_TCPZEROWINDOWDROP), 0);
-}
-
-/// The fast path takes predicted in-order data whatever the window
-/// (Linux tcp_rcv_established checks only sk_forward_alloc there)
-#[test]
-fn header_prediction_trusts_window() {
-    let mut p = Pair::new(1460);
-    let data = pattern(3000);
-    assert_eq!(transfer(&mut p, &data, 50), data);
-    assert_ne!(p.b.pred_flags, 0);
-    // A window of 10 bytes advertised, memory for more held
-    p.b.rcv_adv = p.b.rcv_nxt.wrapping_add(10);
-    assert!(p.b.mem_schedule(200, super::cb::MemKind::Recv));
-    let seg = SegIn {
-        seq: p.b.rcv_nxt,
-        ack: p.b.snd_max,
-        flags: flags::ACK,
-        wnd: p.b.pred_flags as u16,
-        ts: Some((p.b.ts_recent.wrapping_add(1), p.b.tsval())),
-        data: &[7; 100],
-        ..Default::default()
-    };
-    let nxt = p.b.rcv_nxt;
-    let mut out = Out::default();
-    p.b.feed(&seg, p.now, &mut out);
-    assert_eq!(p.b.rcv_nxt, nxt.wrapping_add(100));
 }
 
 /// A Fast Open child runs tcp_check_req's fastopen rules: a new SYN in

@@ -944,8 +944,12 @@ pub struct TcpCb {
     // --- receive sequence space -------------------------------------------
     pub irs: u32,
     pub rcv_nxt: u32,
-    /// Right edge of the window last advertised (never moves left)
+    /// Right edge of the window last advertised (it moves left only for
+    /// the zero window of `ack_nomem`)
     pub(super) rcv_adv: u32,
+    /// The furthest right edge ever advertised: the peer may have sent
+    /// that far (Linux rcv_mwnd_seq, RFC 7323 2.4)
+    pub(super) rcv_mwnd_seq: u32,
     /// RCV.NXT when that window was sent (RFC 7323 Last.ACK.sent)
     pub(super) rcv_wup: u32,
     /// In-order data not yet read (Linux sk_receive_queue): skbs from
@@ -1254,6 +1258,7 @@ impl TcpCb {
             irs: Default::default(),
             rcv_nxt: Default::default(),
             rcv_adv: Default::default(),
+            rcv_mwnd_seq: Default::default(),
             rcv_wup: Default::default(),
             rcvq: Default::default(),
             copied_seq: Default::default(),
@@ -1540,6 +1545,7 @@ impl TcpCb {
         }
         self.rcv_wup = self.rcv_nxt;
         self.rcv_adv = self.rcv_nxt.wrapping_add(wnd);
+        self.rcv_mwnd_seq = self.rcv_adv;
         self.synack_send(now, out);
     }
 
@@ -1569,6 +1575,7 @@ impl TcpCb {
         // offered rcv_wnd stays)
         self.rcv_wup = self.rcv_nxt;
         self.rcv_adv = self.rcv_nxt.wrapping_add(wnd);
+        self.rcv_mwnd_seq = self.rcv_adv;
         self.snd_wnd = u32::from(s.wnd);
         self.max_wnd = self.snd_wnd;
         self.snd_wl1 = s.seq;
@@ -2300,6 +2307,12 @@ impl TcpCb {
         }
     }
 
+    /// The window left of the furthest edge ever offered (Linux
+    /// tcp_max_receive_window)
+    pub(super) fn max_rcv_wnd(&self) -> u32 {
+        (self.rcv_mwnd_seq.wrapping_sub(self.rcv_nxt) as i32).max(0) as u32
+    }
+
     /// Window we would offer now (Linux __tcp_select_window): the free
     /// space up to `rcv_ssthresh`, within the clamp; below half the
     /// clamped space, receiver SWS avoidance (zero below an MSS
@@ -2345,12 +2358,17 @@ impl TcpCb {
     }
 
     /// Window field for a segment (Linux tcp_select_window): the offered
-    /// right edge never moves left (a scaled window rounds up to its
-    /// unit); records Last.ACK.sent
+    /// right edge moves left only when memory ran out (a scaled window
+    /// rounds up to its unit); records Last.ACK.sent
     pub(super) fn select_window(&mut self) -> u16 {
-        // Data dropped for memory: a zero window, not stored: the window
-        // offered stays (Linux ICSK_ACK_NOMEM)
+        // Data dropped for memory (Linux ICSK_ACK_NOMEM): a zero window,
+        // recorded, so the reader's progress opens it again
+        // (cleanup_rbuf); what the peer sent within the window offered
+        // before stays acceptable (`rcv_mwnd_seq`)
         if self.ack_nomem {
+            self.pred_flags = 0;
+            self.rcv_adv = self.rcv_nxt;
+            self.rcv_wup = self.rcv_nxt;
             return 0;
         }
         let unit = 1u32 << self.rcv_wscale;
@@ -2365,6 +2383,9 @@ impl TcpCb {
         let w = w.min(MAX_WINDOW << self.rcv_wscale);
         self.rcv_adv = self.rcv_nxt.wrapping_add(w);
         self.rcv_wup = self.rcv_nxt;
+        if after(self.rcv_adv, self.rcv_mwnd_seq) {
+            self.rcv_mwnd_seq = self.rcv_adv;
+        }
         let field = (w >> self.rcv_wscale) as u16;
         if field == 0 {
             // Linux: a zero window turns header prediction off

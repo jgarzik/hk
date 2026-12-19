@@ -30,6 +30,15 @@ use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 use alloc::boxed::Box;
 
+/// Why a segment is not acceptable (Linux tcp_sequence's drop reasons)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutOfWindow {
+    /// It ends before Last.ACK.sent
+    Old,
+    /// It starts or runs past the window
+    Beyond,
+}
+
 impl TcpCb {
     /// Process a segment for this connection: its header `s`, its
     /// payload the data of `skb` (queued as it is, nothing copied)
@@ -283,10 +292,20 @@ impl TcpCb {
         self.rearm_rto(now);
     }
 
-    /// Linux tcp_sequence: the segment overlaps [RCV.NXT, RCV.NXT+WND]
-    fn acceptable(&self, s: &SegIn) -> bool {
+    /// Linux tcp_sequence: the segment ends at or after Last.ACK.sent
+    /// and fits the largest window offered (a FIN may stick out); data
+    /// running past it is taken only into an empty receive queue
+    fn acceptable(&self, s: &SegIn) -> Result<(), OutOfWindow> {
         let end = s.seq.wrapping_add(s.seq_len());
-        !before(end, self.rcv_nxt) && !after(s.seq, self.rcv_nxt.wrapping_add(self.rcv_wnd()))
+        if before(end, self.rcv_wup) {
+            return Err(OutOfWindow::Old);
+        }
+        let limit = self.rcv_nxt.wrapping_add(self.max_rcv_wnd());
+        let fin = u32::from(s.has(flags::FIN));
+        if after(end.wrapping_sub(fin), limit) && (after(s.seq, limit) || !self.rcvq.is_empty()) {
+            return Err(OutOfWindow::Beyond);
+        }
+        Ok(())
     }
 
     /// Linux tcp_paws_check: TSval not older than TS.Recent by more than
@@ -363,14 +382,14 @@ impl TcpCb {
     /// open window and sk_rmem_alloc below sk_rcvbuf (hk has no urgent
     /// data)
     fn fast_path_check(&mut self) {
-        if self.ooo.is_empty() && self.rcv_wnd() != 0 && self.rmem_alloc() < self.rcvbuf as usize {
+        if self.ooo_empty() && self.rcv_wnd() != 0 && self.rmem_alloc() < self.rcvbuf as usize {
             self.fast_path_on(self.snd_wnd >> self.snd_wscale);
         }
     }
 
     /// Linux tcp_rcv_established's header prediction: in ESTABLISHED a
     /// segment with the predicted header word (`pred_flags`), at
-    /// RCV.NXT, acknowledging nothing unsent, with a timestamp not older
+    /// RCV.NXT, its ACK from SND.UNA to SND.NXT, with a timestamp not older
     /// than TS.Recent when one is expected, skips validation. A pure ACK
     /// is processed as a fast ACK (TCPHPAcks if it advances SND.UNA,
     /// else TCPPureAcks); data that fits the memory already held goes
@@ -389,7 +408,7 @@ impl TcpCb {
         if self.pred_flags == 0
             || word != self.pred_flags
             || s.seq != self.rcv_nxt
-            || after(s.ack, self.snd_max)
+            || !between(s.ack, self.snd_una, self.snd_max)
         {
             return Some(skb);
         }
@@ -405,6 +424,10 @@ impl TcpCb {
             }
         }
         let len = skb.len();
+        let end = s.seq.wrapping_add(len as u32);
+        if len != 0 && after(end, self.rcv_nxt.wrapping_add(self.rcv_wnd())) {
+            return Some(skb);
+        }
         self.rcv_tsecr = s.ts.filter(|_| self.ts_ok).map(|(_, e)| e);
         if len == 0 {
             if ts && self.rcv_nxt == self.rcv_wup {
@@ -418,8 +441,7 @@ impl TcpCb {
             return None;
         }
         // Linux: truesize past sk_forward_alloc takes the slow path's
-        // steps 5 on; the window is not checked ("Predicted packet is in
-        // window by definition")
+        // steps 5 on
         let truesize = skb.truesize();
         if !self.rmem_fits(truesize) {
             return Some(skb);
@@ -431,7 +453,7 @@ impl TcpCb {
         self.net_stat(LINUX_MIB_TCPHPHITS);
         let mut skb = skb;
         skb.dev = None;
-        skb.tcp_mut().end_seq = s.seq.wrapping_add(len as u32);
+        skb.tcp_mut().end_seq = end;
         self.stats.bytes_received += len as u64;
         let seg = SegLen::of(&skb);
         self.rcv_queue(skb);
@@ -503,24 +525,25 @@ impl TcpCb {
             }
             return;
         }
-        if !self.acceptable(s) {
+        if let Err(why) = self.acceptable(s) {
             if s.has(flags::SYN) {
                 self.syn_challenge(out);
                 return;
             }
             if s.has(flags::RST) {
+                if self.rst_after_fin(s) {
+                    self.on_reset(out);
+                }
                 return;
             }
-            // Linux tcp_sequence: starting past the window
-            let edge = self.rcv_nxt.wrapping_add(self.rcv_wnd());
-            self.net_stat_if(after(s.seq, edge), LINUX_MIB_BEYOND_WINDOW);
+            self.net_stat_if(why == OutOfWindow::Beyond, LINUX_MIB_BEYOND_WINDOW);
             if !self.oow_limited(s, LINUX_MIB_TCPACKSKIPPEDSEQ) {
                 self.dupack(s, out);
             }
             return;
         }
         if s.has(flags::RST) {
-            if s.seq != self.rcv_nxt {
+            if !self.rst_taken(s) {
                 // Linux tcp_validate_incoming: an out-of-order RST before
                 // any data on an active Fast Open connection
                 if self.syn_fastopen
@@ -674,6 +697,28 @@ impl TcpCb {
         }
         self.rcv_text(s, skb, now, out);
         self.output(now, out);
+    }
+
+    /// Linux tcp_reset_check: a RST at RCV.NXT - 1 after a FIN (macOS
+    /// aborts a connection with a FIN and a RST of the same sequence
+    /// number)
+    fn rst_after_fin(&self, s: &SegIn) -> bool {
+        s.seq == self.rcv_nxt.wrapping_sub(1)
+            && matches!(
+                self.state,
+                TcpState::CloseWait | TcpState::LastAck | TcpState::Closing
+            )
+    }
+
+    /// RFC 5961 3.2 (Linux tcp_validate_incoming): an acceptable RST
+    /// resets the connection at RCV.NXT, at RCV.NXT - 1 after a FIN, or
+    /// at the right edge of the right-most SACK block
+    fn rst_taken(&self, s: &SegIn) -> bool {
+        let mut edges = self.selective_acks.blocks().iter().map(|b| b.1);
+        let right = edges
+            .next()
+            .map(|e| edges.fold(e, |m, e| if after(e, m) { e } else { m }));
+        s.seq == self.rcv_nxt || self.rst_after_fin(s) || (self.is_sack() && right == Some(s.seq))
     }
 
     /// Linux __tcp_oow_rate_limited: true if an out-of-window or
@@ -1164,99 +1209,87 @@ impl TcpCb {
         sacked & tag::RETRANS != 0 && self.rcv_tsecr.is_some_and(|e| e != 0 && before(e, ts))
     }
 
-    /// Segment text and FIN (Linux tcp_data_queue / tcp_fin): `skb`'s
-    /// data is the payload of `s`
+    /// Segment text and FIN (Linux tcp_rcv_state_process step 7, then
+    /// tcp_data_queue / tcp_fin): `skb`'s data is the payload of `s`
     fn rcv_text(&mut self, s: &SegIn, mut skb: Box<SkBuff>, now: u64, out: &mut Out) {
         let mut seq = s.seq.wrapping_add(u32::from(s.has(flags::SYN)));
-        let mut len = skb.len();
-        let mut fin = s.has(flags::FIN);
-        if len != 0 || fin {
-            // Linux tcp_data_queue: a D-SACK is for this segment only
-            self.dsack.on = false;
+        let fin = s.has(flags::FIN);
+        let data_end = seq.wrapping_add(skb.len() as u32);
+        let end = data_end.wrapping_add(u32::from(fin));
+        if seq == end {
+            return;
         }
-        if before(seq, self.rcv_nxt) {
-            // Old bytes: acknowledge again, keep only what is new
-            let skip = self.rcv_nxt.wrapping_sub(seq) as usize;
-            if skip > len || (skip == len && !fin) {
-                if len != 0 {
-                    // Linux tcp_data_queue: a retransmit of what we have
-                    self.net_stat(LINUX_MIB_DELAYEDACKLOST);
-                    self.enter_quickack();
-                }
-                let end = seq.wrapping_add(len as u32 + u32::from(fin));
-                self.dsack_set(seq, end);
-                self.ack_now = true;
-                return;
-            }
-            // Partly old (Linux tcp_data_queue: D-SACK its head)
-            self.dsack_set(seq, self.rcv_nxt);
-            self.ack_now = true;
-            let _ = skb.pull(skip);
-            len -= skip;
-            seq = self.rcv_nxt;
-        }
-        let deliver = matches!(
+        // The peer's FIN was received: nothing new can arrive
+        let done = !matches!(
             self.state,
             TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
         );
-        if !deliver {
-            // FIN already received: nothing new can arrive
-            if len != 0 || fin {
-                self.ack_now = true;
-            }
+        if done && !before(seq, self.rcv_nxt) {
             return;
         }
-        let edge = self.rcv_nxt.wrapping_add(self.rcv_wnd());
-        if len != 0 {
-            // Linux tcp_data_queue: in order into a closed window, or
-            // starting at or past the window's end
-            if seq == self.rcv_nxt && self.rcv_wnd() == 0 {
-                self.net_stat(LINUX_MIB_TCPZEROWINDOWDROP);
-            } else if !before(seq, edge) {
-                self.net_stat(LINUX_MIB_BEYOND_WINDOW);
-            }
-        }
-        let room = if after(edge, seq) {
-            edge.wrapping_sub(seq) as usize
-        } else {
-            0
-        };
-        if len > room {
-            let _ = skb.trim(len - room);
-            len = room;
-            fin = false;
-            self.ack_now = true;
-        }
-        if len != 0 && self.rcv_shut && self.state != TcpState::Established {
-            // Data for a closed reader (Linux: abort on data in FIN_WAIT;
-            // with a FIN on a Fast Open connection, pause Fast Open)
-            out.tfo_disable |= self.syn_fastopen && s.has(flags::FIN);
+        if self.state != TcpState::Established
+            && (done || self.rcv_shut)
+            && after(data_end, self.rcv_nxt)
+        {
+            // Data for a closed reader (Linux: abort on data; with a FIN
+            // on a Fast Open connection, pause Fast Open)
+            out.tfo_disable |= self.syn_fastopen && fin;
             self.net_stat(LINUX_MIB_TCPABORTONDATA);
             self.abort(out);
             out.err = Some(KernelError::ConnectionReset);
             return;
         }
-        if len != 0 && !self.rmem_ok(seq, skb.truesize(), out) {
+        // Linux tcp_data_queue: a D-SACK is for this segment only
+        self.dsack.on = false;
+        let wnd = self.rcv_wnd();
+        if !after(end, self.rcv_nxt) {
+            // A retransmit of what we have
+            self.net_stat(LINUX_MIB_DELAYEDACKLOST);
+            self.dsack_set(seq, end);
+            self.ack_out_of_window();
+            return;
+        }
+        if seq != self.rcv_nxt && !before(seq, self.rcv_nxt.wrapping_add(wnd)) {
+            self.net_stat(LINUX_MIB_BEYOND_WINDOW);
+            self.ack_out_of_window();
+            return;
+        }
+        if before(seq, self.rcv_nxt) {
+            // Partly old: D-SACK its head
+            self.dsack_set(seq, self.rcv_nxt);
+        }
+        // A bare FIN is taken even into a closed window: it needs no
+        // memory ("some stacks are known to send bare FIN packets in a
+        // loop even if we send RWIN 0 in our ACK")
+        let bare_fin = seq == self.rcv_nxt && seq == data_end;
+        if wnd == 0 && !bare_fin {
+            self.net_stat(LINUX_MIB_TCPZEROWINDOWDROP);
+            self.ack_out_of_window();
+            return;
+        }
+        if before(seq, self.rcv_nxt) {
+            let _ = skb.pull(self.rcv_nxt.wrapping_sub(seq) as usize);
+            seq = self.rcv_nxt;
+        }
+        if !skb.is_empty() && !self.rmem_ok(seq, skb.truesize(), out) {
             // Dropped whole, FIN too; it comes again
             return;
         }
-        if len != 0 {
-            skb.tcp_mut().seq = seq;
-            skb.tcp_mut().end_seq = seq.wrapping_add(len as u32);
-            self.queue_data(skb, now, out);
+        skb.tcp_mut().seq = seq;
+        skb.tcp_mut().end_seq = data_end;
+        if seq == self.rcv_nxt {
+            self.queue_rcv(skb, fin, now, out);
+        } else {
+            self.queue_ofo(skb, fin);
         }
-        if fin {
-            let fs = seq.wrapping_add(len as u32);
-            // In sequence, or remembered beyond a hole
-            if !before(fs, self.rcv_nxt) {
-                self.ooo_fin = Some(fs);
-                self.ack_now = true;
-            }
-        }
-        if self.ooo_fin == Some(self.rcv_nxt) && self.ooo.is_empty() {
-            self.ooo_fin = None;
-            self.rcv_fin(out);
-        }
+        self.mem_settle();
+    }
+
+    /// Linux tcp_data_queue's out_of_window: the segment is dropped, an
+    /// ACK sent at once (quickack mode)
+    fn ack_out_of_window(&mut self) {
+        self.enter_quickack();
+        self.dack.pending = true;
     }
 
     /// Memory for an skb of truesize `size` at `seq` (Linux
@@ -1375,53 +1408,66 @@ impl TcpCb {
         pruned
     }
 
-    /// An accepted skb (its payload at `skb.tcp.seq`): in order to the
-    /// receive queue (owing a possibly delayed ACK), the out-of-order
-    /// skbs it reached behind it (Linux tcp_ofo_queue), else to the
-    /// out-of-order queue (ACK at once; also when a hole is filled, RFC
-    /// 5681 4.2). Linked through the skb itself: nothing allocates; the
-    /// device reference is dropped (TCP has no further use for it).
-    fn queue_data(&mut self, mut skb: Box<SkBuff>, now: u64, out: &mut Out) {
+    /// An accepted skb beyond a hole (its payload at `skb.tcp.seq`, then
+    /// a FIN if `fin`, kept as `ooo_fin`) goes to the out-of-order
+    /// queue, ACKed at once (Linux tcp_data_queue_ofo). Linked through
+    /// the skb itself: nothing allocates; the device reference is
+    /// dropped (TCP has no further use for it).
+    fn queue_ofo(&mut self, mut skb: Box<SkBuff>, fin: bool) {
+        // "Disable header prediction": the fast path would fill the
+        // hole without looking at what is beyond it
+        self.pred_flags = 0;
+        self.ack_now = true;
         let len = skb.len();
         let truesize = skb.truesize() as u32;
-        self.stats.bytes_received += len as u64;
-        skb.dev = None;
-        if skb.tcp().seq != self.rcv_nxt {
-            let (seq, end) = (skb.tcp().seq, skb.tcp().seq.wrapping_add(len as u32));
-            let first = self.ooo.is_empty();
+        let (seq, end) = (skb.tcp().seq, skb.tcp().end_seq);
+        let mut kept = fin;
+        if fin {
+            self.ooo_fin = Some(end);
+        }
+        if len != 0 {
+            self.stats.bytes_received += len as u64;
+            skb.dev = None;
             let d = self.dsack_on().then_some(&mut self.dsack);
             let (ins, sets) = self.ooo.insert(skb, d);
+            kept |= ins == Ins::Queued;
             self.net_add(LINUX_MIB_TCPDSACKOFOSENT, sets);
-            if self.is_sack() {
-                if first {
-                    // Linux tcp_data_queue_ofo: the first one, one block
-                    self.selective_acks.n = 1;
-                    self.selective_acks.b[0] = (seq, end);
-                } else {
-                    self.sack_new_ofo_skb(seq, end);
-                }
-            }
             let m = core::mem::take(&mut self.ooo.merged);
             self.net_add(LINUX_MIB_TCPOFOMERGE, m);
-            if ins == Ins::Queued && self.is_sack() {
+        }
+        if self.is_sack() {
+            // The skb's block covers its FIN
+            self.sack_new_ofo_skb(seq, end.wrapping_add(u32::from(fin)));
+            if kept {
                 // Linux tcp_data_queue_ofo: an skb kept grows the window,
                 // but not without SACK, where only an ACK that repeats
                 // the window counts as a duplicate
                 self.grow_window(len as u32, truesize, true);
             }
-            // Linux tcp_data_queue_ofo: "Disable header prediction"
-            self.pred_flags = 0;
-            self.ack_now = true;
-            self.mem_settle();
-            return;
         }
-        let had_ooo = !self.ooo.is_empty();
-        let seg = SegLen::of(&skb);
-        self.rcv_queue(skb);
+    }
+
+    /// An accepted skb at RCV.NXT goes to the receive queue, owing a
+    /// possibly delayed ACK, with the out-of-order skbs it reached
+    /// behind it (Linux tcp_data_queue's queue_and_out, tcp_ofo_queue)
+    /// and the FIN, its own (`fin`) or one that waited beyond the hole
+    fn queue_rcv(&mut self, mut skb: Box<SkBuff>, fin: bool, now: u64, out: &mut Out) {
+        let had_ooo = !self.ooo_empty();
+        if fin {
+            self.ooo_fin = Some(skb.tcp().end_seq);
+        }
+        if !skb.is_empty() {
+            self.stats.bytes_received += skb.len() as u64;
+            skb.dev = None;
+            let seg = SegLen::of(&skb);
+            self.rcv_queue(skb);
+            self.data_recv(seg, now);
+            out.wake |= wake::DATA;
+        }
         // Linux tcp_ofo_queue: bytes below RCV.NXT as it starts are
         // D-SACKed
         let high = self.rcv_nxt;
-        loop {
+        while self.ooo_fin != Some(self.rcv_nxt) {
             let d = self.dsack_on().then_some(&mut self.dsack);
             let (next, sets) = self.ooo.take(self.rcv_nxt, high, d);
             self.net_add(LINUX_MIB_TCPDSACKOLDSENT, sets);
@@ -1430,16 +1476,26 @@ impl TcpCb {
             };
             self.rcv_queue(next);
         }
-        if self.selective_acks.n != 0 {
-            self.sack_remove();
+        match self.ooo_fin {
+            Some(f) if f == self.rcv_nxt => self.rcv_fin(out),
+            // Data reached past the FIN: forget it
+            Some(f) if before(f, self.rcv_nxt) => self.ooo_fin = None,
+            _ => {}
         }
-        self.data_recv(seg, now);
+        // RFC 5681 4.2: ACK at once when a hole is filled
         if had_ooo {
             self.ack_now = true;
         }
+        if self.selective_acks.n != 0 {
+            self.sack_remove();
+        }
         self.fast_path_check();
-        out.wake |= wake::DATA;
-        self.mem_settle();
+    }
+
+    /// Nothing waits beyond a hole (Linux RB_EMPTY_ROOT of
+    /// out_of_order_queue, which holds an out-of-order FIN's skb)
+    pub(super) fn ooo_empty(&self) -> bool {
+        self.ooo.is_empty() && self.ooo_fin.is_none()
     }
 
     /// Append an in-order skb starting at RCV.NXT (Linux tcp_queue_rcv,
@@ -1467,6 +1523,8 @@ impl TcpCb {
     fn rcv_fin(&mut self, out: &mut Out) {
         self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
         // Linux tcp_fin: nothing beyond the FIN is held
+        self.ooo_fin = None;
+        self.ooo = Default::default();
         if self.is_sack() {
             self.sack_reset();
         }

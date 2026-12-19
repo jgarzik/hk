@@ -310,20 +310,13 @@ Sockets and poll:
   ignores them.
 
 TCP (`net/tcp/`):
-- A zero window sent for memory pressure is not recorded (`cb.rs
-  select_window`), so draining the socket sends no window update and the
-  peer waits for its probe.
 - recv after the peer's FIN reports a later error (Linux SOCK_DONE: 0).
 - connect: an interrupted or timed-out one is forgotten (the next call
   gives EISCONN, or starts over after a refusal); a failed one does not
   disconnect the socket (old source address, shutdown bits); a TIME_WAIT
   tuple is never reused (Linux tcp_twsk_unique).
-- A FIN beyond a hole is missed when the fast path fills the hole: EOF
-  waits for the peer to send it again.
 - Sequence checks: ACKs and resets ignore a shrunk peer window (Linux
-  tcp_acceptable_seq); `acceptable` starts at rcv_nxt and not rcv_wup; a
-  RST at rcv_nxt - 1 after the FIN, or at the right SACK edge, is not
-  taken.
+  tcp_acceptable_seq).
 - Timers: SYN_SENT with a bad ACK waits a full RTO; the delayed ACK is
   not capped at tcp_delack_max and ignores SO_RCVLOWAT; ICMP
   unreachable does not undo the RTO backoff; no
@@ -331,8 +324,8 @@ TCP (`net/tcp/`):
 - Tuning older than current Linux: receive buffer growth, the collapse
   credit, HyStart's ACK delay allowance; a lingering close counts as an
   orphan; a retransmit that finds no memory backs off.
-- Unproven: the fast path takes data past the window and ACKs older
-  than snd_una.
+- The ACK of a FIN in ESTABLISHED is sent at once (Linux tcp_fin enters
+  pingpong mode, so it may be delayed and ride on the reply).
 
 Netlink (`net/netlink/`):
 - **A netlink socket can stay congested for ever and hear nothing**
