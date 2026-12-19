@@ -228,7 +228,6 @@ fn read_mreq(v: OptIn) -> Result<Mreq, KernelError> {
 /// Linux packet_mc_add: ENODEV for an unknown device, EINVAL for an
 /// address longer than the device's; duplicates are counted
 fn mc_add(s: &PacketSock, m: Mreq) -> Result<(), KernelError> {
-    const MAX_MC_ENTRIES: usize = 256;
     let r = rtnl::lock();
     let dev = s.dev(m.ifindex).ok_or(KernelError::NoDevice)?;
     if m.alen as usize > crate::net::ethernet::ETH_ALEN {
@@ -243,10 +242,7 @@ fn mc_add(s: &PacketSock, m: Mreq) -> Result<(), KernelError> {
             e.count = e.count.checked_add(1).ok_or(KernelError::NoBufferSpace)?;
             return Ok(());
         }
-        if l.len() >= MAX_MC_ENTRIES {
-            return Err(KernelError::NoBufferSpace);
-        }
-        l.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+        l.try_reserve(1).map_err(|_| KernelError::NoBufferSpace)?;
         l.push(m);
     }
     // RTNL serializes membership changes: no list lock over the driver

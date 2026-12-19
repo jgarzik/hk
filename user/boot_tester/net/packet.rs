@@ -60,6 +60,7 @@ pub fn run_tests() {
     test_rcvbuf(lo);
     test_filter(lo);
     test_opts(lo);
+    test_many_memberships(lo);
     test_proc();
     test_netdev_down();
     match net_setup_eth0() {
@@ -789,7 +790,36 @@ fn test_eth_errors(eth: i32) {
         EMSGSIZE,
     );
     t.eq(b"mtu", send(r, test_frame(&mut f, 0, 1514), 0), 1514);
+    // The tag's 4 bytes more for 802.1Q, not for 802.1AD
+    let mut tagged = |ty: u16| {
+        test_frame(&mut f, 0, 1518);
+        f[12..14].copy_from_slice(&ty.to_be_bytes());
+        send(r, &f[..1518], 0)
+    };
+    t.eq(b"802.1Q", tagged(0x8100), 1518);
+    t.eq(b"802.1AD", tagged(0x88a8), EMSGSIZE);
     close(r);
+    t.done();
+}
+
+/// As many memberships as the caller wants (Linux packet_mc_add)
+fn test_many_memberships(lo: i32) {
+    const PACKET_MR_MULTICAST: u16 = 0;
+    let mut t = T::new(b"PACKET_MANY_MEMBERSHIPS");
+    let fd = psock(SOCK_RAW, 0);
+    for i in 0..600u16 {
+        let mut m = [0u8; 16];
+        m[0..4].copy_from_slice(&lo.to_ne_bytes());
+        m[4..6].copy_from_slice(&PACKET_MR_MULTICAST.to_ne_bytes());
+        m[6..8].copy_from_slice(&6u16.to_ne_bytes());
+        m[8] = 1;
+        m[12..14].copy_from_slice(&i.to_ne_bytes());
+        let r = sys_setsockopt(fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, m.as_ptr(), 16);
+        if !t.eq(b"add", r, 0) {
+            break;
+        }
+    }
+    close(fd);
     t.done();
 }
 

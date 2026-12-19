@@ -210,9 +210,13 @@ impl PktQueue {
         }
     }
 
-    /// Linux datagram_poll (no shutdown on packet sockets)
-    pub fn poll(&self, sk: &Sock) -> u16 {
-        let mut mask = POLLOUT | POLLWRNORM | POLLWRBAND;
+    /// Linux datagram_poll (no shutdown on packet sockets), `writable`
+    /// with room in the send buffer
+    pub fn poll(&self, sk: &Sock, writable: bool) -> u16 {
+        let mut mask = 0;
+        if writable {
+            mask |= POLLOUT | POLLWRNORM | POLLWRBAND;
+        }
         if sk.err_pending() {
             mask |= POLLERR;
         }
@@ -421,8 +425,10 @@ impl PacketSock {
             self.drops.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        // Counted before anyone can receive it (Linux: both under the
+        // queue's lock)
+        self.packets.fetch_add(1, Ordering::Release);
         self.rxq.enqueue(&self.sk, skb);
-        self.packets.fetch_add(1, Ordering::Relaxed);
     }
 }
 

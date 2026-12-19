@@ -286,10 +286,6 @@ Sockets and poll:
   the file, drops the connection (`syscall.rs sys_accept4`: Linux
   do_accept allocates the file before it takes a connection; hk's
   `sock_alloc_file` wants the socket).
-- AF_PACKET: PACKET_STATISTICS can miss a frame already received;
-  memberships stop at 256; 802.1AD frames get the VLAN's 4 extra bytes;
-  sends are not charged to SO_SNDBUF; a ring send's timeout starts over
-  at each wait.
 
 TCP (`net/tcp/`):
 - A segment or window probe that the device queue drops is not noticed:

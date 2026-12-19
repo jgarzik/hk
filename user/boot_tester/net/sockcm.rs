@@ -1,5 +1,5 @@
 //! SOL_SOCKET control messages of a send (hk and Linux
-//! __sock_cmsg_send) on UDP and raw sockets, and the
+//! __sock_cmsg_send) on UDP, raw and AF_PACKET sockets, and the
 //! priority IP_TOS gives a socket
 
 use hk_syscall::{
@@ -9,6 +9,7 @@ use hk_syscall::{
 
 use crate::harness::T;
 use crate::helpers::{host_mode, linux_at_least};
+use crate::net::packet::{ETH_P_TEST, bound, ifindex, test_frame};
 use crate::net::sk::*;
 
 const SO_PRIORITY: i32 = 12;
@@ -53,7 +54,14 @@ fn test_cmsg() {
     let one = 1u32.to_ne_bytes();
     let (u, p) = udp_lo();
     let r = sys_socket(AF_INET, SOCK_RAW, 253) as i32;
-    for (fd, data, port) in [(u, &b"x"[..], Some(p)), (r, b"x", Some(0))] {
+    let k = bound(SOCK_RAW, ETH_P_TEST, ifindex(b"lo"));
+    let mut f = [0u8; 100];
+    let frame = test_frame(&mut f, 1, 60);
+    for (fd, data, port) in [
+        (u, &b"x"[..], Some(p)),
+        (r, b"x", Some(0)),
+        (k, frame, None),
+    ] {
         let mut go = |why: &[u8], ty, d: &[u8], want| {
             t.eq(why, send_cm(fd, data, port, ty, d), want);
         };
@@ -72,6 +80,7 @@ fn test_cmsg() {
     }
     close(u);
     close(r);
+    close(k);
     t.done();
 }
 

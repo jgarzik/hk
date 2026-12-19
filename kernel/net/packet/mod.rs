@@ -48,20 +48,22 @@ mod spkt;
 mod tx;
 mod v3;
 mod vnet;
+mod wmem;
 
 use crate::mm::page_alloc::Gfp;
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use crate::net::device::NetDevice;
+use crate::net::device::{ARPHRD_ETHER, NetDevice};
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC};
 use crate::net::msg::{RecvMsg, SendMsg};
 use crate::net::skb::{NET_SKB_PAD, SkBuff};
 use crate::net::sock::Sock;
+use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_PACKET, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOCK_RAW,
 };
@@ -77,7 +79,6 @@ const ETH_P_802_3: u16 = 0x0001;
 const ETH_P_802_2: u16 = 0x0004;
 /// VLAN tag EtherTypes (a tagged frame may be 4 bytes over the MTU)
 const ETH_P_8021Q: u16 = 0x8100;
-const ETH_P_8021AD: u16 = 0x88a8;
 const VLAN_HLEN: usize = 4;
 
 /// sizeof(struct sockaddr_ll) and offsetof(sll_addr)
@@ -168,6 +169,8 @@ pub struct PacketSock {
     bind_lock: crate::sync::spin::Mutex<()>,
     flags: AtomicU32,
     rxq: rcv::PktQueue,
+    /// Bytes charged for frames not yet freed (Linux sk_wmem_alloc)
+    wmem: AtomicUsize,
     /// PACKET_STATISTICS since the last read (Linux po->stats,
     /// po->tp_drops)
     packets: AtomicU32,
@@ -237,6 +240,7 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
         bind_lock: crate::sync::spin::Mutex::new(()),
         flags: AtomicU32::new(0),
         rxq: rcv::PktQueue::default(),
+        wmem: AtomicUsize::new(0),
         packets: AtomicU32::new(0),
         drops: AtomicU32::new(0),
         freeze_q_cnt: AtomicU32::new(0),
@@ -567,33 +571,10 @@ fn eth_hard_header(
     Ok(())
 }
 
-/// A frame over the MTU may carry an 802.1Q tag (Linux
-/// packet_extra_vlan_len_allowed, Ethernet devices)
-fn extra_vlan_allowed(frame: &[u8]) -> bool {
-    frame.get(12..14) == Some(&ETH_P_8021Q.to_be_bytes()[..])
-}
-
-/// Largest send (Linux packet_snd: MTU plus the link header for
-/// SOCK_RAW, plus a VLAN tag for tagged frames)
-fn check_len(stype: i32, mtu: usize, data: &[u8]) -> Result<(), KernelError> {
-    let reserve = if stype == SOCK_RAW { ETH_HLEN } else { 0 };
-    if data.len() > mtu + reserve + VLAN_HLEN {
-        return Err(KernelError::MessageTooLong);
-    }
-    if stype == SOCK_RAW && data.len() < ETH_HLEN {
-        return Err(KernelError::InvalidArgument);
-    }
-    if data.len() > mtu + reserve {
-        let ty = if stype == SOCK_RAW {
-            u16::from_be_bytes([data[12], data[13]])
-        } else {
-            0
-        };
-        if ty != ETH_P_8021Q && ty != ETH_P_8021AD {
-            return Err(KernelError::MessageTooLong);
-        }
-    }
-    Ok(())
+/// A frame over the MTU may carry an 802.1Q tag on an Ethernet device
+/// (Linux packet_extra_vlan_len_allowed; not 802.1AD)
+fn extra_vlan_allowed(dev: &NetDevice, frame: &[u8]) -> bool {
+    dev.link().dev_type == ARPHRD_ETHER && frame.get(12..14) == Some(&ETH_P_8021Q.to_be_bytes()[..])
 }
 
 impl ProtoOps for PacketSock {
@@ -671,7 +652,7 @@ impl ProtoOps for PacketSock {
     /// has a filled frame
     fn poll(&self) -> u16 {
         fanout::try_clear_pressure(self);
-        let mut mask = self.rxq.poll(&self.sk);
+        let mut mask = self.rxq.poll(&self.sk, self.writable());
         if self.ring_readable() {
             mask |= crate::io::poll::POLLIN | crate::io::poll::POLLRDNORM;
         }
@@ -707,11 +688,12 @@ impl ProtoOps for PacketSock {
         ring::map_page(self, idx)
     }
 
-    /// SIOCINQ: length of the next frame; SIOCOUTQ: nothing is queued
+    /// SIOCINQ: length of the next frame; SIOCOUTQ: bytes of frames in
+    /// flight
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         let v = match cmd {
             SIOCINQ => self.rxq.inq(),
-            SIOCOUTQ => 0,
+            SIOCOUTQ => self.wmem.load(Ordering::Acquire),
             _ => return Err(KernelError::NotTty),
         };
         crate::uaccess::ioctl_read(arg, || Ok(v as i32))
@@ -758,6 +740,7 @@ impl ProtoOps for PacketSock {
         if !dev.is_up() {
             return Err(KernelError::NetworkDown);
         }
+        let sockc = SockCm::parse(&self.sk, &m.control)?;
         let total = m.data.len();
         // Linux packet_snd_vnet_parse: the header first
         let vnet = self.vnet_hdr_len();
@@ -783,25 +766,28 @@ impl ProtoOps for PacketSock {
         if len > max_len {
             return Err(KernelError::MessageTooLong);
         }
+        self.wmem_wait(flags & MSG_DONTWAIT != 0)?;
         let mut data = m.data.take_at(vnet, len)?;
-        if gso {
-            if self.sk.stype == SOCK_RAW && data.len() < ETH_HLEN {
-                return Err(KernelError::InvalidArgument);
-            }
-        } else {
-            check_len(self.sk.stype, mtu, &data)?;
+        // dev_validate_header: a whole Ethernet header
+        let raw = self.sk.stype == SOCK_RAW;
+        if raw && len < ETH_HLEN {
+            return Err(KernelError::InvalidArgument);
         }
         if vnet != 0 {
             vnet::to_frame(&hdr, &mut data)?;
         }
-        if gso {
-            // hk transmits frames unsegmented; enforce device MTU after vnet validation
-            check_len(self.sk.stype, mtu, &data)?;
-        }
         let mut skb = self.build(&dev, proto, addr, &data)?;
+        // hk transmits a GSO frame unsegmented: the MTU binds it too
+        let reserve = if raw { ETH_HLEN } else { 0 };
+        if len > mtu + reserve && (gso || !extra_vlan_allowed(&dev, skb.data())) {
+            return Err(KernelError::MessageTooLong);
+        }
         skb.protocol = self.tx_protocol(proto, skb.data());
         skb.dev = Some(dev);
         skb.owner = self.id();
+        skb.mark = sockc.mark;
+        skb.priority = sockc.priority;
+        self.own(&mut skb)?;
         crate::net::dev::dev_queue_xmit(skb)?;
         Ok(total)
     }

@@ -14,6 +14,7 @@ use crate::net::ethernet::ETH_HLEN;
 use crate::net::filter::Ctx;
 use crate::net::msg::SendMsg;
 use crate::net::skb::{NET_SKB_PAD, SkBuff};
+use crate::net::sockcm::SockCm;
 use crate::net::socket::AF_PACKET;
 use crate::util::error::KernelError;
 
@@ -147,20 +148,28 @@ impl PacketSock {
         if len > mtu + ETH_HLEN + VLAN_HLEN {
             return Err(KernelError::MessageTooLong);
         }
+        // Linux sock_wmalloc: no waiting
+        if !self.wmem_room() {
+            return Err(KernelError::NoBufferSpace);
+        }
         let data = m.data.take(len)?;
         // dev_validate_header: a whole Ethernet header
         if len < ETH_HLEN {
             return Err(KernelError::InvalidArgument);
         }
-        if len > mtu + ETH_HLEN && !super::extra_vlan_allowed(&data) {
+        if len > mtu + ETH_HLEN && !super::extra_vlan_allowed(&dev, &data) {
             return Err(KernelError::MessageTooLong);
         }
+        let sockc = SockCm::parse(&self.sk, &m.control)?;
         let mut skb = SkBuff::alloc(NET_SKB_PAD, len, crate::mm::page_alloc::Gfp::KERNEL)
             .ok_or(KernelError::NoBufferSpace)?;
         skb.put_slice(&data).ok_or(KernelError::NoBufferSpace)?;
         skb.protocol = crate::net::ethernet::EtherType::from_be(proto);
         skb.dev = Some(Arc::clone(&dev));
         skb.owner = self.id();
+        skb.mark = sockc.mark;
+        skb.priority = sockc.priority;
+        self.own(&mut skb)?;
         crate::net::dev::dev_queue_xmit(skb)?;
         Ok(len)
     }
