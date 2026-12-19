@@ -13,6 +13,7 @@ pub mod acpi;
 pub mod barrier;
 pub mod context;
 pub mod cpu;
+pub mod cpuinfo;
 pub mod entry;
 pub mod fpu;
 pub mod interrupts;

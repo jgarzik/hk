@@ -10,6 +10,7 @@ pub mod barrier;
 pub mod cache;
 pub mod context;
 pub mod cpu;
+pub mod cpuinfo;
 pub mod dtb;
 pub mod exceptions;
 pub mod fpsimd;

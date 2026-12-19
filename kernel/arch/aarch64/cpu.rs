@@ -36,6 +36,14 @@ pub fn current_el() -> ExceptionLevel {
 /// holds them (Linux MPIDR_HWID_BITMASK)
 pub const MPIDR_HWID_BITMASK: HwCpuId = 0xff_00ff_ffff;
 
+/// The CPU's identification, MIDR_EL1
+pub fn read_midr() -> u64 {
+    let midr: u64;
+    // SAFETY: reads an ID register
+    unsafe { core::arch::asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack)) };
+    midr
+}
+
 /// Read MPIDR_EL1 (Multiprocessor Affinity Register)
 ///
 /// Returns the CPU's affinity values used to identify it in SMP systems.

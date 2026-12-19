@@ -2805,6 +2805,14 @@ fn gen_cmdline() -> Vec<u8> {
 /// evictable cache. Writeback is 0 (writes are synchronous). Shmem is
 /// tmpfs's pages (SysV shm and shared anonymous memory included). Slab
 /// is the slab caches' pages.
+/// /proc/cpuinfo: an entry per online CPU, in the architecture's format
+fn gen_cpuinfo() -> Vec<u8> {
+    let cpus: Vec<u32> = crate::smp::active_cpus().iter().collect();
+    let mut out = String::new();
+    crate::arch::show_cpuinfo(&cpus, &mut out);
+    out.into_bytes()
+}
+
 fn gen_meminfo() -> Vec<u8> {
     use alloc::fmt::Write;
     let fa = &crate::FRAME_ALLOCATOR;
@@ -3209,6 +3217,7 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         file(crate::fs::superblock::proc_filesystems),
     )?;
     root.file(sb, "stat", ro, file(crate::task::percpu::proc_stat))?;
+    root.file(sb, "cpuinfo", ro, file(gen_cpuinfo))?;
     root.file(sb, "interrupts", ro, file(crate::irq::proc_interrupts))?;
     root.file(sb, "consoles", ro, file(crate::console::proc_consoles))?;
     root.file(sb, "modules", ro, file(crate::module::proc_modules))?;

@@ -964,13 +964,17 @@ default to a 32-bit mask, so with RAM above 4GB:
 
 ## /proc/interrupts and /proc/cpuinfo
 
-**Location**: `kernel/irq.rs` (`proc_interrupts`), `kernel/fs/proc/mod.rs`
+**Location**: `kernel/irq.rs` (`proc_interrupts`),
+`kernel/arch/x86_64/cpuinfo.rs`, `kernel/arch/aarch64/cpuinfo.rs`
 
 - `/proc/interrupts` has the device lines only: no architecture rows
   (x86 NMI, LOC, RES, CAL, TLB, ERR; arm64 IPI0.., Err), and a PCI
   interrupt is named by its function's address, not by the driver.
   `/proc/stat`'s `intr` line stays 0.
-- There is no `/proc/cpuinfo`.
+- `/proc/cpuinfo` describes the reading CPU for all of them (wrong on a
+  machine with unlike cores). x86 has no `microcode`, `bugs` and `vmx
+  flags` lines, none of Linux's own flags (constant_tsc, rep_good, ..),
+  and `cpu MHz` is the TSC's frequency.
 
 ## x86 interrupt and PCI window gaps
 

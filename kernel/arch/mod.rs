@@ -199,6 +199,12 @@ pub use aarch64::cpu::{
     ELF_PLATFORM, arch_random_seed, elf_hwcap, elf_hwcap2, min_sigstksz, random_get_entropy,
 };
 
+// `/proc/cpuinfo`
+#[cfg(target_arch = "aarch64")]
+pub use aarch64::cpuinfo::show as show_cpuinfo;
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::cpuinfo::show as show_cpuinfo;
+
 // Physical-to-virtual address conversion
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::paging::{self, phys_to_virt, virt_to_phys};
