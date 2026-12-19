@@ -177,6 +177,8 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
     // One SO_SNDTIMEO for the whole call
     let mut timeo = s.sk.snd_timeo(false);
     let mut len_sum: usize = 0;
+    // Frames that added no bytes: skipped ones, empty ones
+    let mut empty = 0;
     s.tx_done.store(0, Ordering::Release);
     loop {
         let Some(head) = s.tx_current(&ring, TP_STATUS_SEND_REQUEST) else {
@@ -248,18 +250,28 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
                 }
                 s.tx_increment_head(&ring);
                 len_sum += tp_len;
+                empty += u32::from(tp_len == 0);
             }
             // The byte count would wrap into an errno
             Ok(None) => break,
             Err(_) if s.flag(pf::TP_LOSS) => {
                 f.set_status(version, TP_STATUS_AVAILABLE);
                 s.tx_increment_head(&ring);
+                empty += 1;
             }
             Err(e) => {
                 f.set_status(version, TP_STATUS_WRONG_FORMAT);
                 return Err(e);
             }
         }
+        // The byte count bounds the frames sent. Those without bytes
+        // end the call after a ring's worth, or another thread marking
+        // them again would keep it here, pg_vec_lock held, for good
+        // (Linux has no such bound: its loop can be preempted)
+        if empty > ring.frame_max {
+            break;
+        }
+        crate::task::percpu::cond_resched();
     }
     Ok(len_sum)
 }
