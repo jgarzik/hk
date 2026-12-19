@@ -140,15 +140,7 @@ fn netdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 /// NETDEV_DOWN: the device's routes and ARP entries go, packet sockets on
 /// it get ENETDOWN
 fn netdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
-    let _ = dev.take_carrier_down_pending();
     ifaddr::inetdev_down(rtnl, net, dev);
-    if let Some(peer) = dev.peer_dev()
-        && !peer.carrier_ok()
-        && let Some(pnet) = peer.net()
-    {
-        let _ = peer.take_carrier_down_pending();
-        crate::net::inet::nexthop::nexthop_flush_dev(rtnl, &pnet, &peer, false);
-    }
     crate::net::packet::netdev_down(net, dev);
 }
 
@@ -227,6 +219,10 @@ pub static UNREGISTER_TIMEOUT_SECS: core::sync::atomic::AtomicU32 =
 /// then goes
 fn netdev_run_todo(mut list: ArcList<TodoList>) {
     crate::sync::rcu::rcu_barrier();
+    // A carrier change still queued holds a reference
+    for_each_todo(&mut list, |dev| {
+        crate::net::link_watch::clean_dev(dev);
+    });
     while !list.is_empty() {
         drop(netdev_wait_allrefs_any(&mut list));
     }

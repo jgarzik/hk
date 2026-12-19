@@ -419,6 +419,7 @@ impl NetNamespace {
             }
         };
         dev.set_net(self, idx);
+        dev.set_registered(&dev);
         // Linux inetdev_init from the NETDEV_REGISTER notifier
         dev.in_dev().init(self, &dev.name());
         self.devices.push_back(dev.clone());

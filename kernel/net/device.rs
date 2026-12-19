@@ -146,11 +146,6 @@ pub trait NetDeviceOps: Send + Sync {
         None
     }
 
-    /// Return any paired virtual peer (e.g. `veth`) without detaching it.
-    fn peer_dev(&self) -> Option<Arc<NetDevice>> {
-        None
-    }
-
     /// Detach and return any paired virtual peer (e.g. `veth`), called once
     /// during unregistration under RTNL.
     fn detach_peer(&self) -> Option<Arc<NetDevice>> {
@@ -347,8 +342,18 @@ pub struct NetDevice {
 
     /// Physical link state (Linux carrier)
     carrier: AtomicBool,
-    /// Carrier-loss nexthop flush pending (cleared by RTNL carrier-down handler)
-    carrier_down_pending: AtomicBool,
+    /// Itself, set when it is registered: `link_watch` queues it by
+    /// reference
+    this: spin::Once<Weak<NetDevice>>,
+    /// A carrier change waits to be handled (Linux
+    /// __LINK_STATE_LINKWATCH_PENDING)
+    pub linkwatch_pending: AtomicBool,
+    /// On the queue of carrier changes (Linux link_watch_list;
+    /// `net::link_watch`)
+    pub link_watch_list: crate::util::list::Link,
+    /// Transmit was activated with the carrier on (Linux: the queue's
+    /// qdisc is not noop); written under RTNL
+    tx_active: AtomicBool,
 
     /// RFC 2863 operational state (Linux dev->operstate); updated by
     /// `rfc2863_policy` and `set_operstate`.
@@ -412,6 +417,7 @@ pub struct NetDevice {
 
 crate::adapter!(pub DevList, NetDevice, dev_list);
 crate::adapter!(pub TodoList, NetDevice, todo_list);
+crate::adapter!(pub LinkWatchList, NetDevice, link_watch_list);
 
 impl NetDevice {
     /// Create a device named `name` (see `net::dev_alloc_name`)
@@ -435,7 +441,10 @@ impl NetDevice {
             ip_ptr: InDevice::default(),
             net: RwLock::new(Weak::new()),
             carrier: AtomicBool::new(true),
-            carrier_down_pending: AtomicBool::new(false),
+            this: spin::Once::new(),
+            linkwatch_pending: AtomicBool::new(false),
+            link_watch_list: crate::util::list::Link::new(),
+            tx_active: AtomicBool::new(false),
             operstate: AtomicU8::new(operstate::IF_OPER_UNKNOWN),
             link_mode: AtomicU8::new(linkmode::IF_LINK_MODE_DEFAULT),
             running: AtomicBool::new(false),
@@ -506,17 +515,26 @@ impl NetDevice {
             .store(operstate::IF_OPER_DOWN, Ordering::Release);
     }
 
-    /// Reconcile initial RFC 2863 operational state after registration
+    /// Reconcile initial RFC 2863 operational state at registration
     /// (Linux `linkwatch_init_dev`).
     pub fn linkwatch_init(&self) {
         if !self.carrier_ok() {
-            self.rfc2863_policy();
+            self.update_operstate();
         }
     }
 
-    /// Return any paired virtual peer link without detaching it.
-    pub(crate) fn peer_dev(&self) -> Option<Arc<NetDevice>> {
-        self.ops().and_then(|o| o.peer_dev())
+    /// Registered from now on: its carrier changes have effects
+    pub(crate) fn set_registered(&self, this: &Arc<Self>) {
+        self.this.call_once(|| Arc::downgrade(this));
+    }
+
+    /// Transmit is active (see `tx_active`)
+    pub fn tx_active(&self) -> bool {
+        self.tx_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_tx_active(&self, on: bool) {
+        self.tx_active.store(on, Ordering::Release);
     }
 
     /// Detach any virtual peer link before unregistering (RTNL held).
@@ -524,32 +542,30 @@ impl NetDevice {
         self.ops().and_then(|o| o.detach_peer())
     }
 
-    /// Consume a pending carrier-down notification flag.
-    pub(crate) fn take_carrier_down_pending(&self) -> bool {
-        self.carrier_down_pending.swap(false, Ordering::AcqRel)
-    }
-
-    /// Link came up (Linux netif_carrier_on); callable from any thread
+    /// Link came up (Linux netif_carrier_on); any context
     pub fn netif_carrier_on(&self) {
-        if !self.carrier.swap(true, Ordering::AcqRel) {
-            self.carrier_changes.fetch_add(1, Ordering::Relaxed);
-            self.rfc2863_policy();
-            self.link_changed();
-        } else if self.operstate.load(Ordering::Acquire) == operstate::IF_OPER_UNKNOWN {
-            // Driver explicitly signaled carrier on at probe/open: move out of
-            // UNKNOWN per RFC 2863 without bumping carrier_changes.
-            self.rfc2863_policy();
+        if !self.carrier.swap(true, Ordering::AcqRel) || self.this.get().is_none() {
+            self.carrier_changed();
         }
     }
 
-    /// Link went down (Linux netif_carrier_off)
+    /// Link went down (Linux netif_carrier_off); any context
     pub fn netif_carrier_off(&self) {
         if self.carrier.swap(false, Ordering::AcqRel) {
-            self.carrier_changes.fetch_add(1, Ordering::Relaxed);
-            self.carrier_down_pending.store(true, Ordering::Release);
-            self.rfc2863_policy();
-            self.link_changed();
-            crate::net::inet::nexthop::schedule_carrier_down_flush();
+            self.carrier_changed();
+        }
+    }
+
+    /// A registered device's change is counted and handled under RTNL
+    /// (`link_watch`); before that only its first state is being set
+    fn carrier_changed(&self) {
+        let Some(this) = self.this.get() else {
+            self.update_operstate();
+            return;
+        };
+        self.carrier_changes.fetch_add(1, Ordering::Relaxed);
+        if let Some(this) = this.upgrade() {
+            crate::net::link_watch::fire_event(&this);
         }
     }
 
@@ -572,7 +588,13 @@ impl NetDevice {
 
     /// Apply RFC 2863 policy combining carrier and `link_mode`
     /// (Linux `rfc2863_policy`).
-    pub fn rfc2863_policy(&self) {
+    pub fn rfc2863_policy(&self, _rtnl: &crate::net::rtnl::RtnlGuard) {
+        self.update_operstate();
+    }
+
+    /// `rfc2863_policy`, with RTNL held or before anybody can find the
+    /// device
+    fn update_operstate(&self) {
         let mut op = self.default_operstate();
         if op == self.operstate.load(Ordering::Acquire) {
             return;
@@ -591,7 +613,7 @@ impl NetDevice {
 
     /// Userspace RFC 2863 operstate transition (Linux `set_operstate`).
     /// Returns `true` if `dev->operstate` changed.
-    pub fn set_operstate(&self, transition: u8) -> bool {
+    pub fn set_operstate(&self, _rtnl: &crate::net::rtnl::RtnlGuard, transition: u8) -> bool {
         let cur = self.operstate.load(Ordering::Acquire);
         let oper_up = cur == operstate::IF_OPER_UP || cur == operstate::IF_OPER_UNKNOWN;
         let next = match transition {
@@ -624,15 +646,6 @@ impl NetDevice {
     /// Store RFC 2863 link mode (RTNL held); returns `true` if it changed.
     pub fn set_link_mode(&self, mode: u8) -> bool {
         self.link_mode.swap(mode, Ordering::AcqRel) != mode
-    }
-
-    /// Announce an operational change (Linux linkwatch -> RTM_NEWLINK)
-    fn link_changed(&self) {
-        if self.ifindex() != 0
-            && let Some(net) = self.net()
-        {
-            crate::net::netlink::rtnetlink::notify_link(&net, self, 0);
-        }
     }
 
     /// Physical link state
@@ -828,6 +841,8 @@ impl NetDevice {
             return Err(e);
         }
         self.flags.fetch_or(flags::IFF_UP, Ordering::AcqRel);
+        // Linux dev_activate
+        self.set_tx_active(self.carrier_ok());
         Ok(())
     }
 
@@ -836,6 +851,8 @@ impl NetDevice {
     pub(crate) fn close(&self) {
         self.flags.fetch_and(!flags::IFF_UP, Ordering::AcqRel);
         self.running.store(false, Ordering::SeqCst);
+        // Linux dev_deactivate_many
+        self.set_tx_active(false);
         if let Some(ops) = self.ops() {
             let _ = ops.stop(self);
         }
@@ -910,6 +927,11 @@ impl NetDevice {
         if changed & flags::IFF_ALLMULTI != 0 {
             self.set_allmulti(rtnl, inc(flags::IFF_ALLMULTI));
         }
+    }
+
+    /// Allmulti users (IFLA_ALLMULTI)
+    pub fn allmulti(&self) -> u32 {
+        self.allmulti.load(Ordering::Acquire)
     }
 
     /// Promiscuity users (IFLA_PROMISCUITY)

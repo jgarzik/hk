@@ -1060,7 +1060,7 @@ fn apply_create_attrs(
         dev.store_txqlen(q);
     }
     if let Some(t) = a.u8(IFLA_OPERSTATE)? {
-        dev.set_operstate(t);
+        dev.set_operstate(r, t);
     }
     if let Some(m) = a.u8(IFLA_LINKMODE)? {
         dev.set_link_mode(m);
@@ -1421,7 +1421,7 @@ fn do_setlink(
     }
     // Operational state and link mode (Linux do_setlink: set_operstate + link_mode)
     if let Some(t) = a.u8(IFLA_OPERSTATE)?
-        && dev.set_operstate(t)
+        && dev.set_operstate(r, t)
     {
         notify = true;
     }
@@ -1552,6 +1552,7 @@ pub fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, chang
         .u32(IFLA_MAX_MTU, max_mtu)
         .u32(IFLA_GROUP, dev.group())
         .u32(IFLA_PROMISCUITY, dev.promiscuity())
+        .u32(IFLA_ALLMULTI, dev.allmulti())
         .u32(IFLA_NUM_TX_QUEUES, 1)
         .u32(IFLA_GSO_MAX_SEGS, dev.gso(gso::GSO_MAX_SEGS_I))
         .u32(IFLA_GSO_MAX_SIZE, dev.gso(gso::GSO_MAX_SIZE_I))

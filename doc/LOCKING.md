@@ -6180,6 +6180,7 @@ not rely on either.
 | `Inet.addr` (`net/af_inet.rs`) | `spin::Mutex` | thread only | leaf: addresses/ports of a TCP or UDP socket; read under the UDP/TCP port tables during lookups, so bind sets the addresses before publishing the port in a table (reset on failure; Linux inet_bind) |
 | `RTNL` (`net/rtnl.rs`) | `sync::Mutex<()>` (sleeping, Linux rtnl_mutex) | thread only (syscalls, kernel config; never softnet) | OUTERMOST network lock: serializes all configuration changes (link up/down + MTU, addresses, routes, neighbour entries, device naming + registration via `alloc_netdev`/`register_netdev`) from netlink, SIOCS* ioctls and the kernel. Functions needing it take `&RtnlGuard`. Never taken while any spinlock is held (a socket's last close, which may take it for AF_PACKET memberships, runs only after the fd table lock is dropped). Holders may sleep (user copies such as SIOCADDRT's `rt_dev` name, like Linux rtentry_to_fib_config; driver open/stop waiting for NAPI) but never take a socket lock (`sk_lock`) and never wait for packets. Releasing it (`RtnlGuard` drop, Linux rtnl_unlock -> netdev_run_todo) takes the todo list under it, unlocks, then waits for the devices unregistered under that hold (sleeps, RCU barriers; Unregistration below): the guard's drop sleeps when the hold unregistered a device, so it is never dropped under a spinlock |
 | `rtnl::NET_TODO` (`net/rtnl.rs`, Linux net_todo_list) | `spin::Mutex<ArcList<TodoList>>` | thread only | leaf, taken only under RTNL: `unregister_netdevice` links the device (`NetDevice.todo_list`, a reference held), the RTNL release takes the whole list; nothing is dropped under it |
+| `link_watch::LW_EVENTS` (`net/core/link_watch.rs`, Linux lweventlist_lock) | `IrqSpinlock<ArcList<LinkWatchList>>` | any (a driver's carrier change) | leaf: `netif_carrier_on/off` links the device (`NetDevice.link_watch_list`, a reference held), the linkwatch work takes devices off one by one under RTNL and handles each after the unlock; the work is queued after the unlock too; nothing is dropped under it |
 | `NetNamespace.devices` | `RcuList` (Linux dev_base_head) | readers under RCU, any context; writers thread only | registration and unlisting run under RTNL (or before the namespace is listed) and take the list's leaf writer lock; lookups (`get_device`, `dev_get_by_index`) walk it under RCU and take a reference, no lock, no copy; `/proc/net/dev` formats under the guard into a `SeqBuf` (fs/proc/seq.rs, Linux seq_file: a fixed buffer, the walk rerun into a doubled one on overflow), allocating nothing inside; `devices()` references every device for work done per device; unlisting returns after a grace period (Linux synchronize_net), so no reader still walks over the device |
 | `NetNamespace.loopback` | `spin::RwLock` | thread only | reached only via methods returning owned values / `Arc` (no guard escapes) |
 | UDP slot locks (`net/udp/table.rs` `UDP_TABLE`: `hash` by port, `hash2` by address and port, one table for every namespace, sized at boot) | `spin::Mutex<()>` per slot (`util::hlist_nulls` buckets; Linux udp_hslot.lock; one lockdep class per table) | thread only | a `hash` slot -> one `hash2` slot (Linux hslot -> hslot2), never two of a table: a bind's conflict check, its inserts in both tables and the port it sets are one hold of its port's slot (the check walks the address's and INADDR_ANY's hash2 slots, each locked in turn, when the port slot holds more than 10, Linux udp_lib_lport_inuse2; ephemeral search locks each candidate's slot in turn), and so is an unhash with its reuseport detach and its hash2 removal; a rehash (connect or disconnect changed the bound address; socket lock held) takes the port slot, detaches from its group, then the old and the new hash2 slot in turn (Linux udp_lib_rehash). `REUSEPORT_LOCK` and `Inet.addr` nest under the port slot (order slot -> `REUSEPORT_LOCK` -> Inet.addr), never with a hash2 slot held besides `Inet.addr`. Slot counts (Linux count) change under their slot's lock and are read unlocked to choose a table. Receive, multicast, ICMP-error lookups and /proc/net/udp walk slots under `rcu::read_lock` once each, as Linux walks its hlists (__udp4_lib_lookup: hash2 by address, by INADDR_ANY, then the port slot for a socket not yet rehashed; __udp4_lib_mcast_deliver), and queue GFP_ATOMIC clones under the guard. A removed socket's table references are released a grace period later (`NullsUnlinked::defer`, Linux SOCK_RCU_FREE), possibly in `rcuc/N` |
@@ -6308,8 +6309,11 @@ the sender's `sendmsg` with no lock held on entry; mutating handlers take
 RTNL; handlers that change a device look it up under RTNL (Linux
 locked doits), so they never act on an unregistered one. Carrier
 changes (`netif_carrier_on/off`, from a driver's NAPI poll
-or `open()`) send RTM_NEWLINK without RTNL (a multicast list -> NlSock.rxq
-only). Open/close follow Linux __dev_open/__dev_close: `running` is set
+or `open()`) only queue the device (`link_watch::LW_EVENTS`); a work item
+on `SYSTEM_WQ` handles them under RTNL (Linux linkwatch_event):
+`operstate`, then, for a device that is up, the ARP table's lock, the
+nexthop objects and RTM_NEWLINK. `operstate` is written under RTNL only,
+or before the device is registered. Open/close follow Linux __dev_open/__dev_close: `running` is set
 before the driver's open (which `napi_enable`s, then unmasks) and cleared
 before its stop (which `napi_disable`s, waiting for a running poll, then
 masks under `rx`). A poll re-enables interrupts only while `running`,
@@ -6332,7 +6336,8 @@ line's `IrqDesc.lock` every dispatch of the line holds), `netif_napi_del`s and f
 memory. Before that, releasing RTNL waits for the device (Linux
 netdev_run_todo, `rtnl::NET_TODO`): with RTNL dropped and an
 `rcu_barrier` (routes and neighbours unlinked under RTNL are freed by
-RCU callbacks), until its `Arc` count shows only its owner (the
+RCU callbacks) and the device taken off `LW_EVENTS`, until its `Arc`
+count shows only its owner (the
 driver's binding, or its namespace's loopback slot) and the todo
 list's (Linux netdev_refcnt_read == 1). Holders let go on
 NETDEV_UNREGISTER (`netdev_unregister_notify`: addresses, routes,

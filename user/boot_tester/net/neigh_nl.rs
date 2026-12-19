@@ -68,13 +68,13 @@ fn ndmsg(ifindex: u32, state: u16, flags: u8) -> [u8; 12] {
 
 /// One neighbour message's facts
 #[derive(Clone, Copy, Default, PartialEq)]
-struct Nd {
-    ty: u16,
-    ifindex: u32,
-    state: u16,
-    flags: u8,
-    ll: Option<[u8; 6]>,
-    proto: Option<u8>,
+pub struct Nd {
+    pub ty: u16,
+    pub ifindex: u32,
+    pub state: u16,
+    pub flags: u8,
+    pub ll: Option<[u8; 6]>,
+    pub proto: Option<u8>,
 }
 
 fn nd_of(m: &Msg) -> Nd {
@@ -139,7 +139,7 @@ fn subscriber() -> Option<Nl> {
 }
 
 /// RTM_NEWNEIGH of `ip` on `ifindex`
-fn add(
+pub fn add(
     nl: &mut Nl,
     ifindex: u32,
     flags: u16,
@@ -173,7 +173,7 @@ fn del(nl: &mut Nl, ifindex: u32, ntf: u8, ip: [u8; 4]) -> i64 {
 }
 
 /// RTM_GETNEIGH of `ip`: the reply, or the error
-fn get(nl: &mut Nl, ifindex: u32, ntf: u8, ip: [u8; 4]) -> Result<Nd, i64> {
+pub fn get(nl: &mut Nl, ifindex: u32, ntf: u8, ip: [u8; 4]) -> Result<Nd, i64> {
     let mut r = Req::new(RTM_GETNEIGH, 0, &ndmsg(ifindex, 0, ntf));
     r.attr(NDA_DST, &ip);
     let seq = nl.send(&mut r);

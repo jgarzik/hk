@@ -1,10 +1,11 @@
 //! Network device tests: flags and promiscuity, the order and content of
-//! link announcements
+//! link announcements, carrier changes
 
 use hk_syscall::{sys_recvfrom, sys_setsockopt};
 
 use crate::net::nl::*;
 
+mod carrier;
 mod notify;
 mod promisc;
 
@@ -14,6 +15,7 @@ pub fn run_tests() {
     crate::helpers::println(b"=== Network Device Tests ===");
     promisc::run_tests();
     notify::run_tests();
+    carrier::run_tests();
 }
 
 /// A NETLINK_ROUTE socket in multicast `groups`

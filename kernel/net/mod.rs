@@ -67,6 +67,8 @@ pub mod filter;
 pub mod icmp;
 pub mod inet;
 pub mod ipv4;
+#[path = "core/link_watch.rs"]
+pub mod link_watch;
 pub mod mib;
 pub mod msg;
 #[path = "core/neigh.rs"]
@@ -119,6 +121,7 @@ pub fn start_threads() {
 pub fn init() {
     dev::net_dev_init();
     netlink::init();
+    link_watch::init();
     crate::ns::net::net_ns_init();
     tcp::mem::init();
     tcp::table::init();

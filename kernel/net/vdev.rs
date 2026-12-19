@@ -199,10 +199,6 @@ impl NetDeviceOps for VethOps {
         self.peer().map(|p| p.ifindex())
     }
 
-    fn peer_dev(&self) -> Option<Arc<NetDevice>> {
-        self.peer()
-    }
-
     fn detach_peer(&self) -> Option<Arc<NetDevice>> {
         let old = core::mem::take(&mut *self.peer.write());
         old.upgrade()

@@ -176,10 +176,10 @@ No IP forwarding: net.ipv4.conf.*.forwarding
 hosts are still dropped (no ip_forward / ip_route_input forwarding
 path). Of the net.ipv4.conf.* attributes (`net/inet/devconf.rs`) only
 forwarding, proxy_arp, proxy_arp_pvlan, medium_id, route_localnet (in
-input-route checks) and promote_secondaries act; the rest are kept and
-shown only (rp_filter, accept/send/secure_redirects, accept_source_route,
+input-route checks), arp_evict_nocarrier and promote_secondaries act;
+the rest are kept and shown only (rp_filter, accept/send/secure_redirects, accept_source_route,
 accept_local, log_martians, arp_filter / announce / ignore / accept /
-notify / evict_nocarrier, shared_media, bootp_relay, tag, src_valid_mark,
+notify, shared_media, bootp_relay, tag, src_valid_mark,
 bc_forwarding, the IGMP knobs, drop_*, disable_xfrm / disable_policy),
 and a change sends no RTM_NEWNETCONF (hk has no netconf messages). Of the
 neighbour sysctls (`net/core/neigh_sysctl.rs`) anycast_delay,
@@ -230,12 +230,8 @@ Devices and interrupts:
   skb->mark between namespaces (`vdev.rs`; Linux __dev_forward_skb).
 - e1000_stop leaves the receiver and transmitter on: frames that came
   while down are delivered after the next up (Linux e1000_down).
-- A carrier change of a down device is announced (Linux
-  linkwatch_do_dev).
 - ITS command errors are ignored: `alloc_msi` returns a vector that may
   never fire (`arch/aarch64/gic_its.rs`).
-- Unproven: operstate is computed and stored without a lock against
-  carrier changes.
 - virtio_net negotiates no control queue (VIRTIO_NET_F_CTRL_RX): the
   device passes every frame on the wire, whoever it is for, and the stack
   drops them (Linux virtnet_set_rx_mode).
@@ -269,9 +265,10 @@ IPv4, ARP and routing:
   without a delay (Linux: at least a second).
 - 0.0.0.0 to 0.0.0.0 is a martian (Linux: brd_input); a STALE neighbour
   collected in the middle of a send drops the packet.
-- Losing the carrier does not flush ARP entries (Linux
-  arp_netdev_event); a dead default gateway is not left for another of
-  the same metric (fib_select_default).
+- A dead default gateway is not left for another of the same metric
+  (fib_select_default).
+- `ignore_routes_with_linkdown` is stored and never read: a lookup takes
+  a route whose device has no carrier (Linux fib_lookup_good_nhc).
 
 Sockets and poll:
 - accept() at the system's file limit (ENFILE), or without memory for
@@ -295,9 +292,9 @@ Netlink (`net/netlink/`):
   refused without an error. Linux netlink_recvmsg runs netlink_rcv_wake
   on every exit. Setting NETLINK_NO_ENOBUFS must clear it too.
 - **Link messages can arrive out of order, so a listener keeps a stale
-  carrier state** (networkd then starts no DHCP): RTM_GETLINK and the
-  carrier's `notify_link` fill and queue without RTNL (Linux
-  linkwatch_event and, since 6bdcf4b4e99d, rtnl_getlink hold it).
+  carrier state** (networkd then starts no DHCP): RTM_GETLINK fills and
+  queues without RTNL (Linux rtnl_getlink holds it since
+  6bdcf4b4e99d).
 - Dump parts are 8 KiB whatever the reader's buffer: one of 4 KiB gets
   MSG_TRUNC and loses entries (Linux netlink_dump starts below a page
   and grows to the largest recvmsg seen). `DiagDump` leaves no room for

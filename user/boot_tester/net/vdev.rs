@@ -407,10 +407,11 @@ fn test_veth_basic(name: &'static [u8]) -> bool {
                 a.flags as i64,
             );
         }
+        // Linkwatch sets the operational state, some time after.
         t.eq(b"up1", set_link_up(&mut nl, q1.ifindex, true), 0);
-        if let (Ok(a), Ok(b)) = (
-            get_link_by_name(&mut nl, b"veth0\0"),
-            get_link_by_name(&mut nl, b"veth1\0"),
+        if let (Some(a), Some(b)) = (
+            wait_operstate(&mut nl, b"veth0\0", IF_OPER_UP),
+            wait_operstate(&mut nl, b"veth1\0", IF_OPER_UP),
         ) {
             t.ok(
                 b"veth0 carrier on",
@@ -1150,7 +1151,7 @@ fn test_move_netns(name: &'static [u8]) -> bool {
 
 fn wait_operstate(nl: &mut Nl, name_nul: &[u8], want: u8) -> Option<LinkQuery> {
     let mut last = None;
-    for _ in 0..40 {
+    for _ in 0..400 {
         if let Ok(q) = get_link_by_name(nl, name_nul) {
             if q.operstate == want {
                 return Some(q);

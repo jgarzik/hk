@@ -457,10 +457,6 @@ pub fn nexthop_add(
     };
 
     let new_kind = try_arc(build_nh_kind(net, cfg)?)?;
-    // Ensure the carrier-down work item is initialized in thread context so
-    // `netif_carrier_off` from IRQ context never allocates.
-    ensure_carrier_work();
-
     if let Some(existing) = net.nexthops.find(id) {
         if excl || !replace {
             return Err(KernelError::AlreadyExists);
@@ -642,35 +638,5 @@ pub fn nexthop_flush_dev(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, 
     }
     for nh in doomed {
         remove_nexthop(rtnl, net, &nh, NlInfo::default());
-    }
-}
-
-static CARRIER_WORK: spin::Once<Arc<crate::sync::IrqSpinlock<crate::task::workqueue::Work>>> =
-    spin::Once::new();
-
-fn ensure_carrier_work() {
-    let _ = CARRIER_WORK.call_once(|| {
-        crate::util::kalloc::arc_nofail(crate::sync::IrqSpinlock::new(
-            crate::task::workqueue::Work::new(carrier_down_work),
-        ))
-    });
-}
-
-/// Queue asynchronous RTNL nexthop flush after carrier loss (IRQ-safe, no
-/// allocation; Linux `linkwatch_fire_event` -> `nh_netdev_event NETDEV_CHANGE`).
-pub fn schedule_carrier_down_flush() {
-    if let Some(w) = CARRIER_WORK.get() {
-        crate::task::workqueue::SYSTEM_WQ.queue_work(Arc::clone(w));
-    }
-}
-
-fn carrier_down_work() {
-    let r = crate::net::rtnl::lock();
-    for net in crate::ns::net::all_net_ns() {
-        for dev in net.devices() {
-            if dev.take_carrier_down_pending() && !dev.carrier_ok() {
-                nexthop_flush_dev(&r, &net, &dev, false);
-            }
-        }
     }
 }

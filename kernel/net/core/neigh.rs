@@ -1362,8 +1362,19 @@ impl NeighTable {
     /// pneigh_ifdown_and_unlock, pneigh_queue_purge). Sleeps (the proxy
     /// entries' lock), after the table lock is dropped.
     pub fn flush_dev(&self, dev: &NetDevice) {
-        self.changeaddr(dev);
-        self.phash.ifdown(dev, false);
+        self.ifdown(dev, false);
+    }
+
+    /// `dev` lost its carrier: as `flush_dev`, but permanent entries stay
+    /// (Linux neigh_carrier_down)
+    pub fn carrier_down(&self, dev: &NetDevice) {
+        self.ifdown(dev, true);
+    }
+
+    /// Linux __neigh_ifdown
+    fn ifdown(&self, dev: &NetDevice, skip_perm: bool) {
+        self.flush_entries(dev, skip_perm);
+        self.phash.ifdown(dev, skip_perm);
         if let Some(net) = dev.net() {
             self.proxy_purge(&net);
         }
@@ -1372,11 +1383,27 @@ impl NeighTable {
     /// Forget `dev`'s entries alone: its way of resolving addresses
     /// changed (Linux neigh_changeaddr)
     pub fn changeaddr(&self, dev: &NetDevice) {
+        self.flush_entries(dev, false);
+    }
+
+    /// Flush `dev`'s entries, except permanent ones if `skip_perm`
+    /// (Linux neigh_flush_dev)
+    fn flush_entries(&self, dev: &NetDevice, skip_perm: bool) {
         let mut o = self.lock.lock();
         let g = rcu::read_lock();
         let nht = self.nht.read(&g);
-        while let Some(n) = dev.neighbours.access(&o).front() {
-            self.flush_one(&mut o, nht, &n);
+        // Each entry once: one that stays goes to the list's end
+        for _ in 0..dev.neighbours.access(&o).len() {
+            let Some(n) = dev.neighbours.access(&o).front() else {
+                break;
+            };
+            if skip_perm && n.inner.lock().st.state & nud::PERMANENT != 0 {
+                let l = dev.neighbours.access_mut(&mut o);
+                drop(l.remove(&n));
+                l.push_back(n);
+            } else {
+                self.flush_one(&mut o, nht, &n);
+            }
         }
     }
 

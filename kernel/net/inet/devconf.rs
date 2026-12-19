@@ -163,6 +163,11 @@ pub fn orconf(net: &NetNamespace, cnf: &DevConf, i: usize) -> bool {
     net.devconf_all.get(i) != 0 || cnf.get(i) != 0
 }
 
+/// Linux IN_DEV_ANDCONF: both `cnf`'s value and "all"'s
+pub fn andconf(net: &NetNamespace, cnf: &DevConf, i: usize) -> bool {
+    net.devconf_all.get(i) != 0 && cnf.get(i) != 0
+}
+
 /// Linux IN_DEV_MAXCONF: the larger of `cnf`'s and "all"'s
 pub fn maxconf(net: &NetNamespace, cnf: &DevConf, i: usize) -> i32 {
     net.devconf_all.get(i).max(cnf.get(i))
