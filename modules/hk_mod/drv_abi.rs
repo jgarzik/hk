@@ -570,6 +570,9 @@ pub struct HkEthtoolInfo {
     pub advertising: u32,
     pub ring: HkEthtoolRing,
     pub channels: HkEthtoolChannels,
+    /// The driver keeps a message mask, `msglevel`
+    pub has_msglevel: bool,
+    pub msglevel: u32,
 }
 
 #[repr(C)]
@@ -1336,7 +1339,7 @@ mod tests {
         assert_eq!(size_of::<HkMqDiskCallbacks>(), 32);
         assert_eq!(size_of::<HkEthtoolRing>(), 16);
         assert_eq!(size_of::<HkEthtoolChannels>(), 32);
-        assert_eq!(size_of::<HkEthtoolInfo>(), 100);
+        assert_eq!(size_of::<HkEthtoolInfo>(), 108);
         assert_eq!(offset_of!(HkEthtoolInfo, speed), 40);
         assert_eq!(offset_of!(HkEthtoolInfo, ring), 52);
         assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);

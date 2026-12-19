@@ -139,6 +139,14 @@ pub fn clean_dev(dev: &Arc<NetDevice>) -> bool {
     queued.is_some()
 }
 
+/// Put a carrier change of `dev` still queued into effect now, so that
+/// its state can be reported (Linux linkwatch_sync_dev)
+pub fn sync_dev(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
+    if clean_dev(dev) {
+        do_dev(rtnl, dev);
+    }
+}
+
 /// Linux linkwatch_do_dev
 fn do_dev(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
     // From here on a change is a new event; the carrier is read after

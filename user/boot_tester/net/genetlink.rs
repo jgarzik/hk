@@ -48,13 +48,13 @@ const ENOENT: i32 = -2;
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 
-struct ReqBuf {
+pub struct ReqBuf {
     buf: [u8; 256],
     len: usize,
 }
 
 impl ReqBuf {
-    fn new(ty: u16, flags: u16, seq: u32, cmd: u8, ver: u8) -> Self {
+    pub fn new(ty: u16, flags: u16, seq: u32, cmd: u8, ver: u8) -> Self {
         let mut r = Self {
             buf: [0u8; 256],
             len: 20,
@@ -67,7 +67,7 @@ impl ReqBuf {
         r
     }
 
-    fn attr(&mut self, ty: u16, data: &[u8]) {
+    pub fn attr(&mut self, ty: u16, data: &[u8]) {
         let nla_len = 4 + data.len();
         self.buf[self.len..self.len + 2].copy_from_slice(&(nla_len as u16).to_ne_bytes());
         self.buf[self.len + 2..self.len + 4].copy_from_slice(&ty.to_ne_bytes());
@@ -75,7 +75,7 @@ impl ReqBuf {
         self.len += (nla_len + 3) & !3;
     }
 
-    fn attr_cstr(&mut self, ty: u16, s: &[u8]) {
+    pub fn attr_cstr(&mut self, ty: u16, s: &[u8]) {
         let mut tmp = [0u8; 32];
         let n = s.len().min(31);
         tmp[..n].copy_from_slice(&s[..n]);
@@ -91,13 +91,13 @@ impl ReqBuf {
         self.buf[start + 2..start + 4].copy_from_slice(&(1u16 | NLA_F_NESTED).to_ne_bytes());
     }
 
-    fn finish(&mut self) -> &[u8] {
+    pub fn finish(&mut self) -> &[u8] {
         self.buf[0..4].copy_from_slice(&(self.len as u32).to_ne_bytes());
         &self.buf[..self.len]
     }
 }
 
-fn genl_open() -> i32 {
+pub fn genl_open() -> i32 {
     let fd = sys_socket(AF_NETLINK, SOCK_DGRAM, NETLINK_GENERIC) as i32;
     if fd < 0 {
         return fd;
@@ -111,7 +111,7 @@ fn genl_open() -> i32 {
     fd
 }
 
-fn genl_send(fd: i32, data: &[u8]) -> i64 {
+pub fn genl_send(fd: i32, data: &[u8]) -> i64 {
     let mut sa = [0u8; 12];
     sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
     sys_sendto(
@@ -124,7 +124,7 @@ fn genl_send(fd: i32, data: &[u8]) -> i64 {
     )
 }
 
-fn for_each_attr(b: &[u8], mut f: impl FnMut(u16, &[u8])) {
+pub fn for_each_attr(b: &[u8], mut f: impl FnMut(u16, &[u8])) {
     let mut off = 0usize;
     while off + 4 <= b.len() {
         let alen = u16::from_ne_bytes([b[off], b[off + 1]]) as usize;
@@ -138,7 +138,7 @@ fn for_each_attr(b: &[u8], mut f: impl FnMut(u16, &[u8])) {
 }
 
 /// Read single unicast reply or NLMSG_ERROR
-fn genl_recv_one(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<bool, i32> {
+pub fn genl_recv_one(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<bool, i32> {
     let buf = rxbuf();
     let n = sys_recvfrom(
         fd,
@@ -174,7 +174,7 @@ fn genl_recv_one(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<bool, i32
     Ok(true)
 }
 
-fn genl_recv_dump(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<usize, i32> {
+pub fn genl_recv_dump(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<usize, i32> {
     let mut count = 0usize;
     let buf = rxbuf();
     loop {

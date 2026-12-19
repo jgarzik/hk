@@ -22,7 +22,7 @@ use alloc::sync::{Arc, Weak};
 
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethernet::ETH_HLEN;
-use crate::net::ethtool::{DUPLEX_FULL, EthtoolInfo};
+use crate::net::ethtool::{DUPLEX_FULL, EthtoolInfo, PORT_TP};
 use crate::net::skb::SkBuff;
 use crate::sync::spin::RwLock;
 use crate::util::error::KernelError;
@@ -102,6 +102,8 @@ impl NetDeviceOps for DummyOps {
     fn ethtool_info(&self) -> EthtoolInfo {
         EthtoolInfo {
             driver: Some(crate::net::ethtool::DriverName::new("dummy")),
+            // Linux dummy_ethtool_ops
+            has_link: false,
             ..EthtoolInfo::default()
         }
     }
@@ -231,8 +233,12 @@ impl NetDeviceOps for VethOps {
     fn ethtool_info(&self) -> EthtoolInfo {
         EthtoolInfo {
             driver: Some(crate::net::ethtool::DriverName::new("veth")),
+            has_stats: true,
+            // Linux veth_get_link_ksettings
+            has_link_settings: true,
             speed: 10000,
             duplex: DUPLEX_FULL,
+            port: PORT_TP,
             ..EthtoolInfo::default()
         }
     }

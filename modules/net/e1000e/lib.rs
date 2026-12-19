@@ -458,6 +458,8 @@ mod driver {
         info.supported = modes;
         info.advertising = modes;
         info.has_ring = true;
+        info.has_msglevel = true;
+        info.msglevel = ethtool::MSG_DRV_PROBE_LINK;
         info.ring = HkEthtoolRing {
             rx_max_pending: 4096,
             tx_max_pending: 4096,

@@ -6,7 +6,7 @@ use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::ethtool::{
     ETH_GSTRING_LEN, ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_STATS, FEATURE_NAMES,
-    LINK_MODE_NAMES, STAT_NAMES, XCVR_INTERNAL, link_mode, stat_values, stats_count,
+    LINK_MODE_NAMES, STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stat_values, stats_count,
 };
 use crate::net::rtnl;
 use crate::uaccess::{UserPtr, ioctl_read};
@@ -299,7 +299,7 @@ fn copy_cstr(dst: &mut [u8], s: &str) {
 pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<i64, KernelError> {
     let ethcmd = UserPtr::<u32>::new(useraddr).read()?;
     let unpriv = is_unprivileged_cmd(ethcmd);
-    let _rtnl = (!unpriv).then(rtnl::lock);
+    let rtnl = rtnl::lock();
     let dev = net.get_device(dev_name).ok_or(KernelError::NoDevice)?;
     if !unpriv && !crate::task::capable(crate::task::CAP_NET_ADMIN) {
         return Err(KernelError::NotPermitted);
@@ -309,7 +309,9 @@ pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<
         ETHTOOL_GLINK => ioctl_read(useraddr, || {
             Ok(EthtoolValue {
                 cmd: ETHTOOL_GLINK,
-                data: u32::from(dev.carrier_ok()),
+                data: get_link(&rtnl, &dev)
+                    .ok_or(KernelError::OperationNotSupported)?
+                    .into(),
             })
         }),
         ETHTOOL_GDRVINFO => ioctl_read(useraddr, || build_drvinfo(&dev)),
@@ -322,17 +324,15 @@ pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<
         ETHTOOL_GSTRINGS => get_strings(&dev, UserPtr::new(useraddr)),
         ETHTOOL_GSTATS => get_stats(&dev, UserPtr::new(useraddr)),
         ETHTOOL_GFEATURES => get_features(&dev, UserPtr::new(useraddr)),
-        ETHTOOL_GMSGLVL => {
-            if dev.ethtool_info().driver.is_none() {
-                return Err(KernelError::OperationNotSupported);
-            }
-            ioctl_read(useraddr, || {
-                Ok(EthtoolValue {
-                    cmd: ETHTOOL_GMSGLVL,
-                    data: 0,
-                })
+        ETHTOOL_GMSGLVL => ioctl_read(useraddr, || {
+            Ok(EthtoolValue {
+                cmd: ETHTOOL_GMSGLVL,
+                data: dev
+                    .ethtool_info()
+                    .msglevel
+                    .ok_or(KernelError::OperationNotSupported)?,
             })
-        }
+        }),
         ETHTOOL_GRXCSUM | ETHTOOL_GTXCSUM | ETHTOOL_GSG | ETHTOOL_GTSO | ETHTOOL_GGSO
         | ETHTOOL_GFLAGS | ETHTOOL_GGRO => ioctl_read(useraddr, || {
             Ok(EthtoolValue {

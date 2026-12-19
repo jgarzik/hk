@@ -11,8 +11,9 @@ use alloc::vec::Vec;
 
 use crate::net::device::NetDevice;
 use crate::net::ethtool::{
-    ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_STATS, FEATURE_NAMES, LINK_MODE_NAMES, STAT_NAMES,
-    XCVR_INTERNAL, link_mode, stats_count,
+    ETH_SS_COUNT, ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_MSG_CLASSES, ETH_SS_PHY_STATS,
+    ETH_SS_PRIV_FLAGS, ETH_SS_STATS, ETH_SS_TEST, FEATURE_NAMES, LINK_MODE_NAMES, MSG_CLASS_NAMES,
+    STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stats_count,
 };
 use crate::net::netlink::attr::{Attrs, Hdr, Msg, NLA_F_NESTED, NLA_HDRLEN, NLMSG_HDRLEN, align};
 use crate::net::netlink::genetlink::{
@@ -21,6 +22,7 @@ use crate::net::netlink::genetlink::{
 };
 use crate::net::netlink::rtnetlink::DUMP_SIZE;
 use crate::net::netlink::{DumpCb, NLM_F_DUMP, NLM_F_MULTI, NlSock, kernel_skb};
+use crate::net::rtnl::{self, RtnlGuard};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
 
@@ -230,14 +232,13 @@ fn parse_req_hdr<'a>(attrs: &Attrs<'a>, hdr_attr: u16) -> Result<ReqHdr<'a>, Ker
 }
 
 /// Parse optional `ETHTOOL_A_STRSET_STRINGSETS` filter into a bitmask of
-/// requested string set IDs (`None` = return all sets).
-fn parse_strset_filter(attrs: &Attrs<'_>) -> Result<Option<u64>, KernelError> {
+/// requested string set IDs, 0 = none named (Linux strset_parse_request)
+fn parse_strset_filter(attrs: &Attrs<'_>) -> Result<u32, KernelError> {
     let Some(mut raw) = attrs.get(ETHTOOL_A_STRSET_STRINGSETS) else {
-        return Ok(None);
+        return Ok(0);
     };
     const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
-    let mut mask = 0u64;
-    let mut any = false;
+    let mut mask = 0u32;
     while raw.len() >= NLA_HDRLEN {
         let len = u16::from_ne_bytes([raw[0], raw[1]]) as usize;
         let ty = u16::from_ne_bytes([raw[2], raw[3]]) & NLA_TYPE_MASK;
@@ -246,16 +247,17 @@ fn parse_strset_filter(attrs: &Attrs<'_>) -> Result<Option<u64>, KernelError> {
         }
         if ty == ETHTOOL_A_STRINGSETS_STRINGSET {
             let ss = Attrs::parse(&raw[NLA_HDRLEN..len], 4)?;
-            if let Some(id) = ss.u32(ETHTOOL_A_STRINGSET_ID)? {
-                any = true;
-                if id < 64 {
-                    mask |= 1u64 << id;
-                }
+            let id = ss
+                .u32(ETHTOOL_A_STRINGSET_ID)?
+                .ok_or(KernelError::InvalidArgument)?;
+            if id >= ETH_SS_COUNT {
+                return Err(KernelError::OperationNotSupported);
             }
+            mask |= 1 << id;
         }
         raw = &raw[align(len).min(raw.len())..];
     }
-    Ok(any.then_some(mask))
+    Ok(mask)
 }
 
 fn resolve_dev(sk: &NlSock, rh: &ReqHdr<'_>) -> Result<Arc<NetDevice>, KernelError> {
@@ -364,8 +366,35 @@ fn put_stringset(m: &mut Msg, id: u32, names: &[&str], counts_only: bool) {
     let _ = m.nest_end(ss);
 }
 
-fn want_sset(filter: Option<u64>, id: u32) -> bool {
-    filter.is_none_or(|mask| id < 64 && (mask & (1u64 << id)) != 0)
+/// String sets a device has of its own (Linux info_template's per_dev)
+const PER_DEV_SETS: u32 =
+    1 << ETH_SS_TEST | 1 << ETH_SS_STATS | 1 << ETH_SS_PRIV_FLAGS | 1 << ETH_SS_PHY_STATS;
+
+/// The string sets every device shares
+const GLOBAL_SETS: [(u32, &[&str]); 3] = [
+    (ETH_SS_FEATURES, FEATURE_NAMES),
+    (ETH_SS_LINK_MODES, LINK_MODE_NAMES),
+    (ETH_SS_MSG_CLASSES, MSG_CLASS_NAMES),
+];
+
+/// The sets asked for; with none named a device's own for a device,
+/// else the shared ones (Linux strset_include)
+fn put_strsets(m: &mut Msg, req: &EthReq, dev: Option<&NetDevice>) {
+    let want = match (req.strset_filter, dev) {
+        (0, Some(_)) => PER_DEV_SETS,
+        (0, None) => !PER_DEV_SETS,
+        (mask, _) => mask,
+    };
+    let sets = m.nest_start(ETHTOOL_A_STRSET_STRINGSETS | NLA_F_NESTED);
+    if want & 1 << ETH_SS_STATS != 0 && dev.is_some_and(|d| stats_count(d) > 0) {
+        put_stringset(m, ETH_SS_STATS, STAT_NAMES, req.counts_only);
+    }
+    for (id, names) in GLOBAL_SETS {
+        if want & 1 << id != 0 {
+            put_stringset(m, id, names, req.counts_only);
+        }
+    }
+    let _ = m.nest_end(sets);
 }
 
 #[derive(Clone, Copy)]
@@ -373,12 +402,14 @@ struct EthReq {
     cmd: u8,
     flags: u32,
     counts_only: bool,
-    strset_filter: Option<u64>,
+    /// ETH_SS_* bits named by the request
+    strset_filter: u32,
 }
 
 fn fill_for_dev(
+    rtnl: &RtnlGuard,
     req: EthReq,
-    dev: &NetDevice,
+    dev: &Arc<NetDevice>,
     nl_flags: u16,
     seq: u32,
     pid: u32,
@@ -401,7 +432,7 @@ fn fill_for_dev(
         }
         ETHTOOL_MSG_LINKSTATE_GET => ETHTOOL_MSG_LINKSTATE_GET_REPLY,
         ETHTOOL_MSG_DEBUG_GET => {
-            if info.driver.is_none() {
+            if info.msglevel.is_none() {
                 return Err(KernelError::OperationNotSupported);
             }
             ETHTOOL_MSG_DEBUG_GET_REPLY
@@ -435,17 +466,7 @@ fn fill_for_dev(
     match req.cmd {
         ETHTOOL_MSG_STRSET_GET => {
             put_reply_hdr(&mut m, ETHTOOL_A_STRSET_HEADER, dev);
-            let sets = m.nest_start(ETHTOOL_A_STRSET_STRINGSETS | NLA_F_NESTED);
-            if want_sset(req.strset_filter, ETH_SS_FEATURES) {
-                put_stringset(&mut m, ETH_SS_FEATURES, FEATURE_NAMES, req.counts_only);
-            }
-            if want_sset(req.strset_filter, ETH_SS_LINK_MODES) {
-                put_stringset(&mut m, ETH_SS_LINK_MODES, LINK_MODE_NAMES, req.counts_only);
-            }
-            if stats_count(dev) > 0 && want_sset(req.strset_filter, ETH_SS_STATS) {
-                put_stringset(&mut m, ETH_SS_STATS, STAT_NAMES, req.counts_only);
-            }
-            let _ = m.nest_end(sets);
+            put_strsets(&mut m, &req, Some(dev));
         }
         ETHTOOL_MSG_LINKINFO_GET => {
             put_reply_hdr(&mut m, ETHTOOL_A_LINKINFO_HEADER, dev);
@@ -474,17 +495,19 @@ fn fill_for_dev(
         }
         ETHTOOL_MSG_LINKSTATE_GET => {
             put_reply_hdr(&mut m, ETHTOOL_A_LINKSTATE_HEADER, dev);
-            m.u8(ETHTOOL_A_LINKSTATE_LINK, u8::from(dev.carrier_ok()));
+            if let Some(link) = get_link(rtnl, dev) {
+                m.u8(ETHTOOL_A_LINKSTATE_LINK, link.into());
+            }
         }
         ETHTOOL_MSG_DEBUG_GET => {
             put_reply_hdr(&mut m, ETHTOOL_A_DEBUG_HEADER, dev);
             put_bitset(
                 &mut m,
                 ETHTOOL_A_DEBUG_MSGMASK,
-                &[0],
+                &[info.msglevel.unwrap_or(0)],
                 None,
-                16,
-                &[],
+                MSG_CLASS_NAMES.len() as u32,
+                MSG_CLASS_NAMES,
                 compact,
             );
         }
@@ -492,8 +515,8 @@ fn fill_for_dev(
             put_reply_hdr(&mut m, ETHTOOL_A_FEATURES_HEADER, dev);
             let nbits = FEATURE_NAMES.len() as u32;
             let nwords = FEATURE_NAMES.len().div_ceil(32).min(8);
-            let mut nochange = [0u32; 8];
-            for (blk, slot) in nochange[..nwords].iter_mut().enumerate() {
+            let mut all = [0u32; 8];
+            for (blk, slot) in all[..nwords].iter_mut().enumerate() {
                 let rem = FEATURE_NAMES.len().saturating_sub(blk * 32);
                 *slot = if rem >= 32 {
                     u32::MAX
@@ -505,7 +528,7 @@ fn fill_for_dev(
                 &mut m,
                 ETHTOOL_A_FEATURES_HW,
                 &[],
-                None,
+                Some(&all[..nwords]),
                 nbits,
                 FEATURE_NAMES,
                 compact,
@@ -531,7 +554,7 @@ fn fill_for_dev(
             put_bitset(
                 &mut m,
                 ETHTOOL_A_FEATURES_NOCHANGE,
-                &nochange[..nwords],
+                &all[..nwords],
                 None,
                 nbits,
                 FEATURE_NAMES,
@@ -576,7 +599,8 @@ impl DumpCb for EthDump {
         let limit = DUMP_SIZE.saturating_sub(NLMSG_HDRLEN + 4);
         let devs = sk.net().devices();
         for dev in devs.iter().skip(self.pos) {
-            match fill_for_dev(self.req, dev, NLM_F_MULTI, self.seq, self.pid) {
+            let r = rtnl::lock();
+            match fill_for_dev(&r, self.req, dev, NLM_F_MULTI, self.seq, self.pid) {
                 Ok(msg) => {
                     if !buf.is_empty() && buf.len() + msg.len() > limit {
                         return Ok(false);
@@ -604,7 +628,7 @@ fn dispatch(
     let strset_filter = if gh.cmd == ETHTOOL_MSG_STRSET_GET {
         parse_strset_filter(&attrs)?
     } else {
-        None
+        0
     };
     let req = EthReq {
         cmd: gh.cmd,
@@ -623,8 +647,10 @@ fn dispatch(
         | ETHTOOL_MSG_RINGS_GET
         | ETHTOOL_MSG_CHANNELS_GET => {
             if h.flags & NLM_F_DUMP == NLM_F_DUMP {
+                // Linux ethnl_default_start: the device named has to
+                // exist, and is ignored
                 if rh.dev_index.is_some() || rh.dev_name.is_some() {
-                    return Err(KernelError::InvalidArgument);
+                    resolve_dev(sk, &rh)?;
                 }
                 let cb: Box<dyn DumpCb> = try_box(EthDump {
                     req,
@@ -635,7 +661,15 @@ fn dispatch(
                 sk.dump_start(cb, h.seq)?;
                 return Ok(true);
             }
+            // Linux ethnl_default_doit: the header attribute is required
+            if !attrs.has(1) {
+                return Err(KernelError::InvalidArgument);
+            }
             if gh.cmd == ETHTOOL_MSG_STRSET_GET && rh.dev_index.is_none() && rh.dev_name.is_none() {
+                // Linux strset_prepare_data
+                if strset_filter & PER_DEV_SETS != 0 {
+                    return Err(KernelError::InvalidArgument);
+                }
                 let mut m = Msg::new(GENL_ID_ETHTOOL, 0, h.seq, sk.portid());
                 m.put(
                     &GenlHdr {
@@ -645,21 +679,14 @@ fn dispatch(
                     }
                     .to_bytes(),
                 );
-                let sets = m.nest_start(ETHTOOL_A_STRSET_STRINGSETS | NLA_F_NESTED);
-                for (id, names) in [
-                    (ETH_SS_FEATURES, FEATURE_NAMES),
-                    (ETH_SS_LINK_MODES, LINK_MODE_NAMES),
-                ] {
-                    if want_sset(strset_filter, id) {
-                        put_stringset(&mut m, id, names, counts_only);
-                    }
-                }
-                let _ = m.nest_end(sets);
+                put_strsets(&mut m, &req, None);
                 sk.queue(kernel_skb(m.finish(), 0));
                 return Ok(false);
             }
             let dev = resolve_dev(sk, &rh)?;
-            let reply = fill_for_dev(req, &dev, 0, h.seq, sk.portid())?;
+            let r = rtnl::lock();
+            let reply = fill_for_dev(&r, req, &dev, 0, h.seq, sk.portid())?;
+            drop(r);
             sk.queue(kernel_skb(reply, 0));
             Ok(false)
         }

@@ -34,6 +34,10 @@ pub mod ethtool {
     pub const AUTONEG_DISABLE: u8 = 0x00;
     pub const AUTONEG_ENABLE: u8 = 0x01;
 
+    /// NETIF_MSG_DRV | NETIF_MSG_PROBE | NETIF_MSG_LINK: the messages
+    /// Intel's drivers print unless told otherwise
+    pub const MSG_DRV_PROBE_LINK: u32 = 7;
+
     pub mod link_mode {
         pub const BIT_10BASE_T_HALF: u32 = 1 << 0;
         pub const BIT_10BASE_T_FULL: u32 = 1 << 1;
@@ -64,6 +68,8 @@ pub mod ethtool {
             advertising: 0,
             ring: HkEthtoolRing::default(),
             channels: HkEthtoolChannels::default(),
+            has_msglevel: false,
+            msglevel: 0,
         }
     }
 }

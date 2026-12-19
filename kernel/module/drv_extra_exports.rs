@@ -1338,6 +1338,8 @@ impl NetDeviceOps for ModNetDevOps {
             advertising: 0,
             ring: HkEthtoolRing::default(),
             channels: HkEthtoolChannels::default(),
+            has_msglevel: false,
+            msglevel: 0,
         };
         // SAFETY: `raw` is a valid writable `HkEthtoolInfo`.
         unsafe { f(self.ops.ctx, &raw mut raw) };
@@ -1350,7 +1352,10 @@ impl NetDeviceOps for ModNetDevOps {
             None
         };
         EthtoolInfo {
+            has_stats: driver.is_some(),
             driver,
+            has_link: true,
+            msglevel: raw.has_msglevel.then_some(raw.msglevel),
             has_link_settings: raw.has_link_settings,
             speed: raw.speed,
             duplex: raw.duplex,

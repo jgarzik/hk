@@ -285,11 +285,6 @@ Netlink (`net/netlink/`):
   control messages with NLM_F_ACK get no ACK.
 
 ethtool, proc and sysctl:
-- veth does not answer link settings (Linux: 10000, full, TP); dummy
-  answers GLINK, GMSGLVL and GSTATS (Linux: EOPNOTSUPP); the link of a
-  device that is down shows its carrier; a dump request naming a device
-  is EINVAL; STRSET without a device is an empty reply; FEATURES_GET's HW
-  bitset has no mask.
 - `net.unix.max_dgram_qlen` takes negative values, which lift the limit;
   `/proc/net/route` prints the metric signed; tcp_rmem goes down to 1.
 - icmp_msgs_per_sec and _burst, tcp_rmem[2] and tcp_wmem[2] have other

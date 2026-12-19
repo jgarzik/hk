@@ -6,6 +6,7 @@ use hk_syscall::{sys_recvfrom, sys_setsockopt};
 use crate::net::nl::*;
 
 mod carrier;
+mod ethnl;
 mod notify;
 mod promisc;
 mod veth_rx;
@@ -18,6 +19,7 @@ pub fn run_tests() {
     notify::run_tests();
     carrier::run_tests();
     veth_rx::run_tests();
+    ethnl::run_tests();
 }
 
 /// A NETLINK_ROUTE socket in multicast `groups`

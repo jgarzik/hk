@@ -6,7 +6,10 @@
 pub mod ioctl;
 pub mod netlink;
 
+use alloc::sync::Arc;
+
 use crate::net::device::{NetDevice, stat};
+use crate::net::rtnl::RtnlGuard;
 
 /// Speed unknown sentinel (Linux `SPEED_UNKNOWN = -1`)
 pub const SPEED_UNKNOWN: u32 = u32::MAX;
@@ -45,9 +48,15 @@ pub mod link_mode {
 pub const ETH_GSTRING_LEN: usize = 32;
 
 /// String set IDs (Linux `enum ethtool_stringset`)
+pub const ETH_SS_TEST: u32 = 0;
 pub const ETH_SS_STATS: u32 = 1;
+pub const ETH_SS_PRIV_FLAGS: u32 = 2;
 pub const ETH_SS_FEATURES: u32 = 4;
+pub const ETH_SS_PHY_STATS: u32 = 7;
 pub const ETH_SS_LINK_MODES: u32 = 9;
+pub const ETH_SS_MSG_CLASSES: u32 = 10;
+/// Number of string set IDs
+pub const ETH_SS_COUNT: u32 = 24;
 
 /// Ring buffer sizing reported by a NIC driver (Linux `ethtool_ringparam`)
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +118,12 @@ pub struct EthtoolInfo {
     /// Driver name (None -> `ETHTOOL_GDRVINFO` returns `EOPNOTSUPP` unless
     /// parent device exists, matching Linux `ethtool_get_drvinfo`)
     pub driver: Option<DriverName>,
+    /// The driver tells its link (Linux `->get_link`)
+    pub has_link: bool,
+    /// The driver has statistics (Linux `->get_ethtool_stats`)
+    pub has_stats: bool,
+    /// The driver's message mask (None: no `->get_msglevel`)
+    pub msglevel: Option<u32>,
     /// Whether `ETHTOOL_GSET` / `ETHTOOL_GLINKSETTINGS` are supported
     pub has_link_settings: bool,
     /// Link speed in Mbps (`SPEED_UNKNOWN` when unknown)
@@ -133,6 +148,9 @@ impl Default for EthtoolInfo {
     fn default() -> Self {
         Self {
             driver: None,
+            has_link: true,
+            has_stats: false,
+            msglevel: None,
             has_link_settings: false,
             speed: SPEED_UNKNOWN,
             duplex: DUPLEX_UNKNOWN,
@@ -169,6 +187,25 @@ pub const LINK_MODE_NAMES: &[&str] = &[
     "TP",
 ];
 
+/// Message class names (`ETH_SS_MSG_CLASSES`, Linux `netif_msg_class_names`)
+pub const MSG_CLASS_NAMES: &[&str] = &[
+    "drv",
+    "probe",
+    "link",
+    "timer",
+    "ifdown",
+    "ifup",
+    "rx_err",
+    "tx_err",
+    "tx_queued",
+    "intr",
+    "tx_done",
+    "rx_status",
+    "pktdata",
+    "hw",
+    "wol",
+];
+
 /// Standard statistics names for `ETH_SS_STATS` when a driver exposes ethtool
 pub const STAT_NAMES: &[&str] = &[
     "rx_packets",
@@ -195,9 +232,23 @@ pub fn stat_values(dev: &NetDevice) -> [u64; 8] {
     ]
 }
 
-/// Number of `ETH_SS_STATS` entries for `dev` (0 for devices without driver info)
+/// The link of `dev`: down while the device is, else its carrier with
+/// any change of it put into effect; None if the driver cannot tell
+/// (Linux `__ethtool_get_link`, `ethtool_op_get_link`)
+pub fn get_link(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) -> Option<bool> {
+    if !dev.ethtool_info().has_link {
+        return None;
+    }
+    if !dev.is_up() {
+        return Some(false);
+    }
+    crate::net::link_watch::sync_dev(rtnl, dev);
+    Some(dev.carrier_ok())
+}
+
+/// Number of `ETH_SS_STATS` entries for `dev` (0 for a driver without any)
 pub fn stats_count(dev: &NetDevice) -> usize {
-    if dev.ethtool_info().driver.is_some() {
+    if dev.ethtool_info().has_stats {
         STAT_NAMES.len()
     } else {
         0
