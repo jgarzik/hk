@@ -933,6 +933,29 @@ fn rcvbuf_grows_as_linux() {
     assert_eq!(got, hole);
 }
 
+/// tcp_rcvbuf_grow's arithmetic at the extremes of what the peer and
+/// tcp_rcvbuf_low_rtt make of it: no overflow, at most tcp_rmem[2]
+#[test]
+fn rcvbuf_grow_extremes() {
+    for low in [0, 1, 1000, i32::MAX as u32] {
+        for rtt in [0, 1, 1000, low.wrapping_sub(1), low, u32::MAX >> 3] {
+            for (old, new) in [
+                (0, u32::MAX),
+                (u32::MAX, 0),
+                (1, 1 << 31),
+                (1, i32::MAX as u32),
+            ] {
+                let mut p = Pair::with_cap(1460, 4096);
+                p.b.cfg.rcvbuf_low_rtt = low;
+                p.b.rcv_rtt.rtt_us = rtt << 3;
+                p.b.rcvq_space.space = old;
+                p.b.rcvbuf_grow(new);
+                assert!(p.b.rcvbuf <= p.b.cfg.rmem_max.max(4096) as u32);
+            }
+        }
+    }
+}
+
 /// What the reader left queued is not what it took (Linux
 /// tcp_rcv_space_adjust: copied -= inq)
 #[test]
