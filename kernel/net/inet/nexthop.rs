@@ -118,6 +118,15 @@ impl Nexthop {
     }
 
     /// Snapshot the current [`NhKind`] handle (lock-free after `Arc::clone`).
+    /// It, or a member of the group it is, goes out of device `oif`
+    /// (Linux nexthop_uses_dev)
+    pub fn uses_oif(&self, oif: u32) -> bool {
+        match self.kind().as_ref() {
+            NhKind::Single(e) => e.dev.as_ref().is_some_and(|d| d.ifindex() == oif),
+            NhKind::Group(g) => g.members.iter().any(|m| m.nh.uses_oif(oif)),
+        }
+    }
+
     pub fn kind(&self) -> Arc<NhKind> {
         Arc::clone(&self.inner.read())
     }

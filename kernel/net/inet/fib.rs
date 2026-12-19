@@ -287,6 +287,15 @@ impl FibEntry {
         self.nh_obj.as_ref().map(|n| n.id)
     }
 
+    /// A nexthop of it goes out of device `oif` (Linux
+    /// fib_info_nh_uses_dev)
+    pub fn uses_oif(&self, oif: u32) -> bool {
+        match &self.nh_obj {
+            Some(nh) => nh.uses_oif(oif),
+            None => self.nexthops.iter().any(|h| h.oif() == oif),
+        }
+    }
+
     /// Number of nexthops on this route (Linux `fib_info_num_path`).
     pub fn nh_count(&self) -> usize {
         if let Some(ref nh) = self.nh_obj {

@@ -256,9 +256,6 @@ TCP (`net/tcp/`):
 Netlink (`net/netlink/`):
 - sock_diag: inet dumps ignore sport and dport, and want both NLM_F_DUMP
   bits.
-- Strict dumps: the route filter ignores protocol, type and RTA_OIF, a
-  missing table is empty and not ENOENT, and IFLA_TARGET_NETNSID is
-  ignored for links.
 - A new link is announced before and after its flags. A veth whose peer
   is asked to be up is created (Linux: ENOTCONN, the peer being opened
   before the pair is tied, `create_veth`).

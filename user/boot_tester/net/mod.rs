@@ -25,6 +25,7 @@ pub mod netlink;
 pub mod nl;
 pub mod nl_dump;
 pub mod nl_sock;
+pub mod nl_strict;
 pub mod packet;
 pub mod packet_fanout;
 pub mod packet_ring;

@@ -427,6 +427,7 @@ pub fn run_all_tests() {
     net::netlink::run_tests();
     net::nl_sock::run_tests();
     net::nl_dump::run_tests();
+    net::nl_strict::run_tests();
     net::fib_flush::run_tests();
     net::rtnl_ack::run_tests();
     net::rtnl_link::run_tests();

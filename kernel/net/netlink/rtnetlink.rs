@@ -98,6 +98,7 @@ const IFLA_PROTO_DOWN: u16 = 39;
 const IFLA_GSO_MAX_SEGS: u16 = 40;
 const IFLA_GSO_MAX_SIZE: u16 = 41;
 const IFLA_XDP: u16 = 43;
+const IFLA_EXT_MASK: u16 = 29;
 const IFLA_TARGET_NETNSID: u16 = 46;
 const IFLA_MIN_MTU: u16 = 50;
 const IFLA_MAX_MTU: u16 = 51;
@@ -169,6 +170,7 @@ const RTA_DPORT: u16 = 29;
 const RTA_NH_ID: u16 = 30;
 const RTA_MAX: u16 = 31;
 const RTM_F_CLONED: u32 = 0x200;
+const RTM_F_PREFIX: u32 = 0x800;
 const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
 const RTM_F_FIB_MATCH: u32 = 0x2000;
 const RT_TABLE_COMPAT: u8 = 252;
@@ -442,11 +444,10 @@ fn rcv_msg(
 
 /// What a dump lists
 enum DumpKind {
-    Link,
+    Link(LinkFilter),
     /// Addresses (of one ifindex if non-zero)
     Addr(u32),
-    /// Routes (of one table if non-zero)
-    Route(u32),
+    Route(RouteFilter),
     /// Neighbours or proxy entries
     Neigh(NeighFilter),
     /// IPv4 routing rules
@@ -495,10 +496,9 @@ impl RtDump {
         let mut flags = NLM_F_MULTI;
         let inet = family != AF_INET6;
         let kind = match h.ty {
-            RTM_GETLINK if strict => link_dump_check(p),
-            RTM_GETLINK => DumpKind::Link,
+            RTM_GETLINK => link_dump_kind(p, strict, &mut flags),
             RTM_GETADDR if inet => addr_dump_kind(sk.net(), p, strict, &mut flags),
-            RTM_GETROUTE if inet => route_dump_kind(p, strict, &mut flags),
+            RTM_GETROUTE if inet => route_dump_kind(sk.net(), family, p, strict, &mut flags),
             RTM_GETNEIGH if inet => neigh_dump_kind(p, strict, &mut flags),
             RTM_GETRULE => rule_dump_kind(sk.net(), p, strict),
             RTM_GETNEXTHOP => nexthop_dump_kind(p, family, &mut flags),
@@ -547,12 +547,13 @@ impl DumpCb for RtDump {
         match self.kind {
             DumpKind::Bad(e, _) => Err(e),
             DumpKind::Empty => Ok(true),
-            DumpKind::Link => {
+            DumpKind::Link(lf) => {
                 // Linux rtnl_dump_ifinfo: each part filled under RTNL
                 let _r = rtnl::lock();
                 self.base_seq = net.dev_base_seq();
                 let devs = net.devices();
-                let devs = devs.iter().map(|d| ([d.ifindex(), 0, 0], d));
+                let devs = devs.iter().filter(|d| lf.matches(d));
+                let devs = devs.map(|d| ([d.ifindex(), 0, 0], d));
                 self.take(nb, devs, |nb, d| {
                     nb.put_raw(&fill_link(d, RTM_NEWLINK, f, seq, pid, 0))
                 })
@@ -573,15 +574,16 @@ impl DumpCb for RtDump {
                     fill_addr(nb, d, a, RTM_NEWADDR, f, seq, pid)
                 })
             }
-            DumpKind::Route(table) => {
+            DumpKind::Route(rf) => {
                 // Linux inet_dump_fib: the tables walked under RCU, each
                 // route filled into the part as it is reached
                 let g = crate::sync::rcu::read_lock();
                 let rts = net
                     .fib
                     .tables(&g)
-                    .filter(|t| table == 0 || t.id == table)
-                    .flat_map(|t| t.entries(&g).map(move |e| (route_pos(t.id, e), e)));
+                    .filter(|t| rf.table == 0 || t.id == rf.table)
+                    .flat_map(|t| t.entries(&g).map(move |e| (route_pos(t.id, e), e)))
+                    .filter(|(_, e)| rf.matches(e));
                 self.take(nb, rts, |nb, e| {
                     fill_route(nb, e, RTM_NEWROUTE, f, seq, pid)
                 })
@@ -666,20 +668,90 @@ fn rule_dump_kind(net: &NetNamespace, p: &[u8], strict: bool) -> DumpKind {
 // Links
 // ============================================================================
 
+/// What a link dump lists (Linux link_dump_filtered)
+#[derive(Clone, Copy, Default)]
+struct LinkFilter {
+    /// IFLA_MASTER: an ifindex (0: any; u32::MAX, Linux -1: no master)
+    master: u32,
+    /// IFLA_INFO_KIND, one of `LINK_KINDS`
+    kind: Option<&'static str>,
+}
+
+/// The kinds with link ops (Linux rtnl_link_ops_get)
+const LINK_KINDS: [&str; 2] = ["dummy", "veth"];
+
+impl LinkFilter {
+    /// hk devices have no master
+    fn matches(&self, d: &NetDevice) -> bool {
+        (self.master == 0 || self.master == u32::MAX)
+            && (self.kind.is_none() || d.link_kind() == self.kind)
+    }
+
+    /// IFLA_LINKINFO `b`'s kind; one nobody knows does not filter
+    /// (Linux linkinfo_to_kind_ops)
+    fn set_kind(&mut self, b: &[u8]) {
+        let Ok(li) = Attrs::parse(b, IFLA_INFO_MAX) else {
+            return;
+        };
+        let name = li.str(IFLA_INFO_KIND, 32).unwrap_or(None);
+        self.kind = LINK_KINDS.into_iter().find(|k| Some(*k) == name);
+    }
+}
+
 /// Strict link dump header (Linux rtnl_valid_dump_ifinfo_req)
-fn link_dump_check(p: &[u8]) -> DumpKind {
-    use KernelError::InvalidArgument as E;
-    let Some(h) = p.get(..IFINFOMSG_LEN) else {
-        return bad(E, "Invalid header for link dump");
-    };
+fn link_hdr_check(p: &[u8]) -> Result<(), &'static str> {
+    let h = p
+        .get(..IFINFOMSG_LEN)
+        .ok_or("Invalid header for link dump")?;
     // __ifi_pad, ifi_type, ifi_flags, ifi_change
     if h[1..4].iter().chain(&h[8..16]).any(|&b| b != 0) {
-        return bad(E, "Invalid values in header for link dump request");
+        return Err("Invalid values in header for link dump request");
     }
     if h[4..8].iter().any(|&b| b != 0) {
-        return bad(E, "Filter by device index not supported for link dumps");
+        return Err("Filter by device index not supported for link dumps");
     }
-    DumpKind::Link
+    Ok(())
+}
+
+/// Link dump request (Linux rtnl_dump_ifinfo): the filters count also
+/// when not strict, where a header shorter than ifinfomsg is the
+/// rtgenmsg of old tools and errors are no one's
+fn link_dump_kind(p: &[u8], strict: bool, flags: &mut u16) -> DumpKind {
+    use KernelError::InvalidArgument as E;
+    if strict && let Err(m) = link_hdr_check(p) {
+        return bad(E, m);
+    }
+    let hdr = if p.len() < IFINFOMSG_LEN {
+        align(1)
+    } else {
+        IFINFOMSG_LEN
+    };
+    let mut lf = LinkFilter::default();
+    let a = match Attrs::parse(p.get(hdr..).unwrap_or_default(), IFLA_MAX) {
+        Ok(a) => a,
+        Err(e) if strict => return DumpKind::Bad(e, None),
+        Err(_) => return DumpKind::Link(lf),
+    };
+    for t in 1..=IFLA_MAX {
+        let Some(b) = a.get(t) else { continue };
+        match t {
+            // No namespace ids (Linux rtnl_get_net_ns_capable failing)
+            IFLA_TARGET_NETNSID => return bad(E, "Invalid target network namespace id"),
+            IFLA_EXT_MASK => {}
+            IFLA_MASTER => match a.u32(t) {
+                Ok(m) => lf.master = m.unwrap_or(0),
+                Err(e) if strict => return DumpKind::Bad(e, None),
+                Err(_) => return DumpKind::Link(LinkFilter::default()),
+            },
+            IFLA_LINKINFO => lf.set_kind(b),
+            _ if strict => return bad(E, "Unsupported attribute in link dump request"),
+            _ => {}
+        }
+    }
+    if lf.master != 0 || lf.kind.is_some() {
+        *flags |= NLM_F_DUMP_FILTERED;
+    }
+    DumpKind::Link(lf)
 }
 
 /// struct ifinfomsg fields
@@ -2051,32 +2123,103 @@ fn delroute(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<
     Ok(Done::Ok)
 }
 
-/// Route dump filter (strict: table, RTM_F_CLONED = empty cache dump;
-/// Linux ip_valid_fib_dump_req)
-fn route_dump_kind(p: &[u8], strict: bool, flags: &mut u16) -> DumpKind {
+/// What a route dump lists (Linux struct fib_dump_filter); 0 is any
+#[derive(Clone, Copy, Default)]
+struct RouteFilter {
+    table: u32,
+    protocol: u8,
+    rtype: u8,
+    /// RTA_OIF
+    oif: u32,
+}
+
+impl RouteFilter {
+    /// Linux fn_trie_dump_leaf's tests
+    fn matches(&self, e: &FibEntry) -> bool {
+        (self.protocol == 0 || e.protocol == self.protocol)
+            && (self.rtype == 0 || e.rtype as u8 == self.rtype)
+            && (self.oif == 0 || e.uses_oif(self.oif))
+    }
+}
+
+/// Route dump request (Linux inet_dump_fib): a lenient one may only ask
+/// for prefixes, which IPv4 has none of
+fn route_dump_kind(
+    net: &NetNamespace,
+    family: u8,
+    p: &[u8],
+    strict: bool,
+    flags: &mut u16,
+) -> DumpKind {
+    let rtm_flags = rtmsg(p).map_or(0, |r| r.flags);
     if !strict {
-        return DumpKind::Route(0);
+        return if rtm_flags & RTM_F_PREFIX != 0 {
+            DumpKind::Empty
+        } else {
+            DumpKind::Route(RouteFilter::default())
+        };
     }
-    let parse = || -> Result<DumpKind, KernelError> {
-        let rtm = rtmsg(p)?;
-        let a = Attrs::parse(&p[RTMSG_LEN..], RTA_MAX)?;
-        if rtm.flags & RTM_F_CLONED != 0 {
-            return Ok(DumpKind::Empty);
-        }
-        Ok(DumpKind::Route(
-            a.u32(RTA_TABLE)?.unwrap_or(u32::from(rtm.table)),
-        ))
+    let ext = ExtAck::default();
+    let rf = match fib_dump_req(net, p, &ext) {
+        Ok(rf) => rf,
+        Err(e) => return DumpKind::Bad(e, ext.get_msg()),
     };
-    match parse() {
-        Ok(DumpKind::Route(t)) => {
-            if t != 0 {
-                *flags |= NLM_F_DUMP_FILTERED;
-            }
-            DumpKind::Route(t)
-        }
-        Ok(k) => k,
-        Err(e) => DumpKind::Bad(e, None),
+    // Exceptions, all that RTM_F_CLONED leaves, are never listed, so
+    // every strict dump is a filtered one
+    *flags |= NLM_F_DUMP_FILTERED;
+    if rtm_flags & RTM_F_PREFIX != 0 {
+        return DumpKind::Empty;
     }
+    if rf.table != 0 && !net.fib.has_table(rf.table) {
+        return if family == AF_INET {
+            bad(KernelError::NotFound, "ipv4: FIB table does not exist")
+        } else {
+            DumpKind::Empty
+        };
+    }
+    if rtm_flags & RTM_F_CLONED != 0 {
+        return DumpKind::Empty;
+    }
+    DumpKind::Route(rf)
+}
+
+/// Strict route dump request (Linux ip_valid_fib_dump_req)
+fn fib_dump_req(net: &NetNamespace, p: &[u8], ext: &ExtAck) -> Result<RouteFilter, KernelError> {
+    use KernelError::InvalidArgument as E;
+    let Ok(rtm) = rtmsg(p) else {
+        ext.msg("Invalid header for FIB dump request");
+        return Err(E);
+    };
+    // p[2]: rtm_src_len
+    if rtm.dst_len != 0 || p[2] != 0 || rtm.tos != 0 || rtm.scope != 0 {
+        ext.msg("Invalid values in header for FIB dump request");
+        return Err(E);
+    }
+    if rtm.flags & !(RTM_F_CLONED | RTM_F_PREFIX) != 0 {
+        ext.msg("Invalid flags for FIB dump request");
+        return Err(E);
+    }
+    let a = Attrs::parse(&p[RTMSG_LEN..], RTA_MAX)?.ext(ext);
+    let mut rf = RouteFilter {
+        table: u32::from(rtm.table),
+        protocol: rtm.protocol,
+        rtype: rtm.rtype,
+        oif: 0,
+    };
+    for t in (1..=RTA_MAX).filter(|&t| a.has(t)) {
+        match t {
+            RTA_TABLE => rf.table = a.u32(t)?.unwrap_or(0),
+            RTA_OIF => {
+                rf.oif = a.u32(t)?.unwrap_or(0);
+                net.dev_get_by_index(rf.oif).ok_or(KernelError::NoDevice)?;
+            }
+            _ => {
+                ext.msg("Unsupported attribute in dump request");
+                return Err(E);
+            }
+        }
+    }
+    Ok(rf)
 }
 
 /// Compute buffer size for one route message (Linux `fib_nlmsg_size`).
