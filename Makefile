@@ -221,8 +221,8 @@ export NO_KVM LINUX_NOCACHE
 # a poll queue (Linux's poll_queues module parameter; default 0), so the
 # io_uring IOPOLL tests poll on both kernels
 HK_CMDLINE ?=
-HK_CMDLINE += virtio_blk.poll_queues=1
-HK_CMDLINE += $(if $(BENCH),hk.bench)
+override HK_CMDLINE += virtio_blk.poll_queues=1
+override HK_CMDLINE += $(if $(BENCH),hk.bench)
 export HK_CMDLINE
 
 # Serial logs, per tree (so worktrees and parallel boots don't collide)
