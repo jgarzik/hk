@@ -1535,6 +1535,7 @@ impl TcpCb {
             self.sack_reset();
         }
         self.ack_now = true;
+        self.fin_rcvd = true;
         out.shut |= RCV_SHUTDOWN;
         out.wake |= wake::STATE | wake::FIN;
         match self.state {

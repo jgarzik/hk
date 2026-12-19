@@ -969,6 +969,8 @@ pub struct TcpCb {
     pub(super) ooo: Ooo,
     /// A FIN seen beyond a hole: its sequence number
     pub(super) ooo_fin: Option<u32>,
+    /// The peer's FIN was taken (Linux SOCK_DONE): nothing more comes
+    pub fin_rcvd: bool,
     /// Linux sk_rcvbuf: the receive buffer, in skb truesize (the
     /// socket's SO_RCVBUF, grown by tcp_rcv_space_adjust)
     pub rcvbuf: u32,
@@ -1272,6 +1274,7 @@ impl TcpCb {
             rcv_bytes: Default::default(),
             ooo: Default::default(),
             ooo_fin: Default::default(),
+            fin_rcvd: false,
             rcvbuf: 128 * 1024,
             userlocks: 0,
             rcvq_truesize: 0,
@@ -2113,6 +2116,7 @@ impl TcpCb {
         }
         self.abort(out);
         self.ca_disconnect();
+        self.fin_rcvd = false;
         if reset {
             out.err = Some(KernelError::ConnectionReset);
         }

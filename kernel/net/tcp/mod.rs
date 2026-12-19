@@ -2645,6 +2645,11 @@ fn recv_wait(
             return Ok(false);
         }
     } else {
+        // Linux SOCK_DONE: after the peer's FIN the end of the data comes
+        // before an error
+        if g.cb.fin_rcvd {
+            return Ok(false);
+        }
         if err && let Some(e) = s.sk.take_err() {
             return Err(e);
         }

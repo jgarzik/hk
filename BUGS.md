@@ -310,7 +310,6 @@ Sockets and poll:
   ignores them.
 
 TCP (`net/tcp/`):
-- recv after the peer's FIN reports a later error (Linux SOCK_DONE: 0).
 - connect: an interrupted or timed-out one is forgotten (the next call
   gives EISCONN, or starts over after a refusal); a failed one does not
   disconnect the socket (old source address, shutdown bits); a TIME_WAIT

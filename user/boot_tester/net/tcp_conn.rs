@@ -27,6 +27,7 @@ pub fn run_tests() {
     test_backlog();
     test_half_close();
     test_connect_race();
+    test_recv_after_fin();
     test_rst_unread();
     test_rst_unread_last_ack();
     test_linger0();
@@ -480,6 +481,34 @@ fn test_connect_race() {
         close(fd);
     }
     hk_syscall::sys_munmap(m as u64, 4096);
+    close(l);
+    t.done();
+}
+
+/// The end of the stream stays the end when the connection is reset
+/// after the peer's FIN (Linux SOCK_DONE): recv gives 0, not the error
+fn test_recv_after_fin() {
+    const POLLHUP: i16 = 0x10;
+    let mut t = T::new(b"TCP_RECV_AFTER_FIN");
+    let (l, p) = listener(1);
+    let c = tcp();
+    t.eq(b"connect", connect(c, LO, p), 0);
+    let s = accept(l);
+    sys_shutdown(s, SHUT_WR);
+    t.ok(b"FIN", poll1(c, POLLIN, 2000).1 & POLLIN != 0, 0);
+    // Unread data at the close: RST
+    send(c, b"x", 0);
+    poll1(s, POLLIN, 2000);
+    close(s);
+    t.ok(b"reset", poll1(c, 0, 2000).1 & POLLHUP != 0, 0);
+    let mut b = [0u8; 4];
+    t.eq(b"recv", recv(c, &mut b, 0), 0);
+    t.eq(
+        b"SO_ERROR",
+        getint(c, SOL_SOCKET, SO_ERROR).1 as i64,
+        -EPIPE,
+    );
+    close(c);
     close(l);
     t.done();
 }
