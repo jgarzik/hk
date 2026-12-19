@@ -220,6 +220,8 @@ pub struct Cfg {
     pub app_win: u8,
     /// tcp_moderate_rcvbuf: tune the receive buffer to the reader
     pub moderate_rcvbuf: bool,
+    /// tcp_rcvbuf_low_rtt (us): below it the buffer grows less
+    pub rcvbuf_low_rtt: u32,
     /// tcp_wmem[0]: send bytes a connection may always queue below
     /// the hard memory limit; tcp_wmem[2]: the send buffer
     /// tcp_sndbuf_expand may reach
@@ -260,6 +262,7 @@ impl Default for Cfg {
             rmem_max: 6 * 1024 * 1024,
             app_win: 31,
             moderate_rcvbuf: true,
+            rcvbuf_low_rtt: 1000,
             wmem_min: 4096,
             wmem_max: 4 * 1024 * 1024,
             keepidle: 7_200_000,
@@ -777,6 +780,11 @@ impl Ooo {
         sets
     }
 
+    /// The end of the last skb's payload (Linux ooo_last_skb)
+    pub(super) fn last_end(&self) -> Option<u32> {
+        self.tree.last().map(data_end)
+    }
+
     /// The range of contiguous or overlapping skbs that starts with the
     /// first skb after `from` (None: the first skb), read in place
     /// (Linux tcp_collapse_ofo_queue's walk)
@@ -993,6 +1001,11 @@ pub struct TcpCb {
     /// What the reader copied in the last RTT (Linux rcvq_space,
     /// `buf::RcvqSpace`)
     pub(super) rcvq_space: super::buf::RcvqSpace,
+    /// Memory queued since the last collapse (Linux
+    /// rcv_collapse_credit)
+    pub(super) collapse_credit: u32,
+    /// A listener's child not accepted yet (Linux: no sk_socket)
+    pub unaccepted: bool,
     /// No more data will be read (close or SHUT_RD): new data in
     /// FIN_WAIT_1/2 resets the connection (Linux tcp_rcv_state_process)
     pub rcv_shut: bool,
@@ -1283,6 +1296,8 @@ impl TcpCb {
             window_clamp: 0,
             rcv_rtt: Default::default(),
             rcvq_space: Default::default(),
+            collapse_credit: 0,
+            unaccepted: false,
             rcv_shut: Default::default(),
             snd_wscale: Default::default(),
             rcv_wscale: Default::default(),

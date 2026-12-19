@@ -397,6 +397,7 @@ pub(super) fn cfg(net: &NetNamespace) -> Cfg {
         rmem_max: s.tcp_rmem[2].load(Ordering::Relaxed).max(1) as u32,
         app_win: s.tcp_app_win.load(Ordering::Relaxed),
         moderate_rcvbuf: s.tcp_moderate_rcvbuf.load(Ordering::Relaxed) != 0,
+        rcvbuf_low_rtt: s.tcp_rcvbuf_low_rtt.load(Ordering::Relaxed).max(0) as u32,
         wmem_min: s.tcp_wmem[0].load(Ordering::Relaxed).max(1) as u32,
         wmem_max: s.tcp_wmem[2].load(Ordering::Relaxed).max(1) as u32,
         keepidle: secs(&s.tcp_keepalive_time),
@@ -1683,6 +1684,7 @@ impl TcpSock {
         }
         cb.net = None;
         cb.opts = opts;
+        cb.unaccepted = true;
         // Linux tcp_ca_openreq_child: the namespace's default unless the
         // listener chose one (icsk_ca_setsockopt)
         if !cb.opts.ca_set {
@@ -3092,6 +3094,7 @@ impl ProtoOps for TcpSock {
                 // Linux __inet_accept, sock_graft
                 let mut g = c.lock_sock();
                 g.ss = Ss::Connected;
+                g.cb.unaccepted = false;
                 drop(g);
                 return Ok(c);
             }

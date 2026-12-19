@@ -1356,10 +1356,14 @@ impl TcpCb {
     /// false (RcvPruned) when even pruning the out-of-order queue
     /// beyond `seq` leaves it over, after collapsing the queues into
     /// fewer skbs (tcp_collapse_ofo_queue, tcp_collapse) did not.
+    /// Nothing queued: nothing to do.
     fn prune_queue(&mut self, seq: u32) -> bool {
+        if self.rmem_alloc() == 0 {
+            return false;
+        }
         self.net_stat(LINUX_MIB_PRUNECALLED);
         let over = |c: &Self| c.rmem_alloc() > c.rcvbuf as usize;
-        if self.rmem_alloc() >= self.rcvbuf as usize {
+        if over(self) {
             self.clamp_window();
         } else if mem::under_pressure() {
             self.adjust_rcv_ssthresh();
@@ -1368,15 +1372,19 @@ impl TcpCb {
             return true;
         }
         // Linux's order: tcp_collapse_ofo_queue, then tcp_collapse of the
-        // receive queue, the memory reclaimed (sk_mem_reclaim) and checked
-        // again, before the destructive pruning below
-        self.collapse_ofo();
-        if !self.rcvq.is_empty() {
-            self.collapse_rcvq();
-        }
-        self.mem_settle();
-        if !over(self) {
-            return true;
+        // receive queue, before the destructive pruning below. Both walk
+        // the queues, so only once an eighth of the buffer was queued
+        // since the last time (rcv_collapse_credit), not for each segment
+        if self.collapse_credit >= self.rcvbuf >> 3 {
+            self.collapse_credit = 0;
+            self.collapse_ofo();
+            if !self.rcvq.is_empty() {
+                self.collapse_rcvq();
+            }
+            self.mem_settle();
+            if !over(self) {
+                return true;
+            }
         }
         self.prune_ofo_queue(seq);
         if !over(self) {
@@ -1433,6 +1441,7 @@ impl TcpCb {
         let truesize = skb.truesize() as u32;
         let (seq, end) = (skb.tcp().seq, skb.tcp().end_seq);
         let mut kept = fin;
+        let rmem = self.rmem_alloc();
         if fin {
             self.ooo_fin = Some(end);
         }
@@ -1455,6 +1464,11 @@ impl TcpCb {
                 // the window counts as a duplicate
                 self.grow_window(len as u32, truesize, true);
             }
+        }
+        self.collapse_credit_add(rmem);
+        // "do not grow rcvbuf for not-yet-accepted or orphaned sockets"
+        if !self.unaccepted && !self.orphan {
+            self.rcvbuf_grow(self.rcvq_space.space);
         }
     }
 
@@ -1485,7 +1499,7 @@ impl TcpCb {
             let Some(next) = next else {
                 break;
             };
-            self.rcv_queue(next);
+            self.rcvq_add(next);
         }
         match self.ooo_fin {
             Some(f) if f == self.rcv_nxt => self.rcv_fin(out),
@@ -1509,10 +1523,18 @@ impl TcpCb {
         self.ooo.is_empty() && self.ooo_fin.is_none()
     }
 
-    /// Append an in-order skb starting at RCV.NXT (Linux tcp_queue_rcv,
-    /// and tcp_ofo_queue's move): into the tail's room when it fits
-    /// (tcp_try_coalesce), else queued
+    /// Queue a received in-order skb (Linux tcp_queue_rcv)
     fn rcv_queue(&mut self, skb: Box<SkBuff>) {
+        let rmem = self.rmem_alloc();
+        self.rcvq_add(skb);
+        self.collapse_credit_add(rmem);
+    }
+
+    /// Append an in-order skb starting at RCV.NXT, received or moved from
+    /// the out-of-order queue (Linux tcp_ofo_queue, which adds no
+    /// memory): into the tail's room when it fits (tcp_try_coalesce),
+    /// else queued
+    fn rcvq_add(&mut self, skb: Box<SkBuff>) {
         let n = skb.len();
         self.rcv_nxt = self.rcv_nxt.wrapping_add(n as u32);
         self.rcv_bytes += n;

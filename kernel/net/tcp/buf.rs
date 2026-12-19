@@ -291,10 +291,8 @@ impl TcpCb {
     }
 
     /// Linux tcp_rcv_space_adjust (after the reader copied): once per
-    /// receive RTT, a reader that took more than last time gets a
-    /// buffer for twice that plus sixteen segments, grown with the
-    /// sender's rate (tcp_moderate_rcvbuf, no fixed SO_RCVBUF, at most
-    /// tcp_rmem[2]); the clamp follows
+    /// receive RTT, a reader that took more than last time, what it left
+    /// queued not counted, gets a buffer for it (`rcvbuf_grow`)
     pub(super) fn rcv_space_adjust(&mut self) {
         self.tick(self.clock);
         let time = self.tcp_mstamp.saturating_sub(self.rcvq_space.time);
@@ -302,12 +300,11 @@ impl TcpCb {
         if time < u64::from(rtt >> 3) || rtt == 0 {
             return;
         }
+        let inq = self.rcv_nxt.wrapping_sub(self.copied_seq);
         let copied = self.copied_seq.wrapping_sub(self.rcvq_space.seq);
-        if copied > self.rcvq_space.space {
-            if self.cfg.moderate_rcvbuf && self.userlocks & RCVBUF_LOCK == 0 {
-                self.rcvbuf_grow(copied);
-            }
-            self.rcvq_space.space = copied;
+        let copied = copied.wrapping_sub(inq) as i32;
+        if copied > self.rcvq_space.space as i32 {
+            self.rcvbuf_grow(copied as u32);
         }
         self.rcvq_space.seq = self.copied_seq;
         self.rcvq_space.time = self.tcp_mstamp;
@@ -320,19 +317,46 @@ impl TcpCb {
         self.rcvq_space.space = self.rcvq_space.space.min(self.window_clamp);
     }
 
-    /// tcp_rcv_space_adjust's growth for `copied` bytes in an RTT
-    pub(super) fn rcvbuf_grow(&mut self, copied: u32) {
-        let space = u64::from(self.rcvq_space.space.max(1));
-        let mut rcvwin = (u64::from(copied) << 1) + 16 * u64::from(self.adv_mss);
-        // Linux's u64 arithmetic, which wraps on a huge `copied`
-        let grow = rcvwin.wrapping_mul(u64::from(copied) - space) / space;
-        rcvwin = rcvwin.wrapping_add(grow << 1);
+    /// Linux tcp_rcvbuf_grow: the reader takes `newval` bytes an RTT (or
+    /// data queued out of order, `newval` as before): a window of twice
+    /// that ("DRS is always one RTT late"), more as the sender's rate
+    /// grows, or over a short RTT (tcp_rcvbuf_low_rtt) in its proportion,
+    /// and what waits beyond a hole. The buffer for it, at most
+    /// tcp_rmem[2], unless SO_RCVBUF or tcp_moderate_rcvbuf 0 fixed it;
+    /// the clamp follows
+    pub(super) fn rcvbuf_grow(&mut self, newval: u32) {
+        let old = u64::from(core::mem::replace(&mut self.rcvq_space.space, newval).max(1));
+        if !self.cfg.moderate_rcvbuf || self.userlocks & RCVBUF_LOCK != 0 {
+            return;
+        }
+        let mut rcvwin = u64::from(newval) << 1;
+        let rtt = u64::from(self.rcv_rtt.rtt_us >> 3);
+        let low = u64::from(self.cfg.rcvbuf_low_rtt);
+        // Linux computes with u32 and u64 that wrap on a huge `newval`
+        rcvwin = rcvwin.wrapping_add(if rtt < low {
+            rcvwin * rtt / low
+        } else {
+            (rcvwin << 1).wrapping_mul(u64::from(newval).wrapping_sub(old)) / old
+        });
+        if let Some(end) = self.ooo.last_end() {
+            rcvwin = rcvwin.wrapping_add(u64::from(end.wrapping_sub(self.rcv_nxt)));
+        }
         let rcvbuf = self
-            .space_from_win(rcvwin)
+            .space_from_win(rcvwin & u64::from(u32::MAX))
             .min(u64::from(self.cfg.rmem_max)) as u32;
         if rcvbuf > self.rcvbuf {
             self.rcvbuf = rcvbuf;
             self.window_clamp = self.win_from_space(i64::from(rcvbuf)).max(0) as u32;
+        }
+    }
+
+    /// Linux tcp_collapse_credit_add: what the receive queues grew by
+    /// since they held `rmem` counts towards the next collapse
+    pub(super) fn collapse_credit_add(&mut self, rmem: usize) {
+        let delta = self.rmem_alloc().saturating_sub(rmem);
+        if self.collapse_credit < self.rcvbuf {
+            let delta = delta.min(u32::MAX as usize) as u32;
+            self.collapse_credit = self.collapse_credit.saturating_add(delta);
         }
     }
 

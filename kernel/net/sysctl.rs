@@ -42,6 +42,8 @@ pub struct NetSysctl {
     pub icmp_ratemask: AtomicI32,
     pub icmp_msgs_per_sec: AtomicI32,
     pub icmp_msgs_burst: AtomicI32,
+    /// Below this receive RTT (us) the receive buffer grows less
+    pub tcp_rcvbuf_low_rtt: AtomicI32,
     /// connect() may pick a TIME_WAIT entry's tuple again: 0 never, 1
     /// always, 2 over loopback
     pub tcp_tw_reuse: AtomicU8,
@@ -135,6 +137,7 @@ impl Default for NetSysctl {
             icmp_ratemask: AtomicI32::new(0x1818),
             icmp_msgs_per_sec: AtomicI32::new(1000),
             icmp_msgs_burst: AtomicI32::new(50),
+            tcp_rcvbuf_low_rtt: AtomicI32::new(1000),
             tcp_tw_reuse: AtomicU8::new(2),
             tcp_tw_reuse_delay: AtomicU32::new(1000),
             tcp_syn_retries: AtomicU8::new(6),
@@ -890,6 +893,14 @@ pub static CTLS: &[NetCtl] = &[
             n.sysctl.tcp_app_win.store(v[0] as u8, Ordering::Relaxed);
             Ok(())
         },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_rcvbuf_low_rtt",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_rcvbuf_low_rtt),
+        store: |n, v| set_int(n, |s| &s.tcp_rcvbuf_low_rtt, v, 0, INT_MAX),
         text: None,
     },
     NetCtl {

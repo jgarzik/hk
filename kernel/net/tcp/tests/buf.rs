@@ -904,3 +904,88 @@ fn no_ack_after_reset() {
     assert_eq!(wire(&out).len(), 0);
     assert_eq!(p.b.dack.at, None);
 }
+
+/// Linux tcp_rcvbuf_grow: twice what the reader took in an RTT, plus
+/// the sender's growth (slow start doubles it), or over a receive RTT
+/// below tcp_rcvbuf_low_rtt the window in its proportion, plus what is
+/// queued beyond a hole
+#[test]
+fn rcvbuf_grows_as_linux() {
+    let grown = |rtt_us: u32, hole: bool| {
+        let mut p = Pair::with_cap(1460, 4096);
+        if hole {
+            let s = super::to_b(&p, p.b.rcv_nxt.wrapping_add(100), flags::ACK, &[1; 50]);
+            p.b.feed(&s, p.now, &mut Out::default());
+        }
+        p.b.rcvbuf = 4096;
+        p.b.rcv_rtt.rtt_us = rtt_us << 3;
+        p.b.rcvq_space.space = 10_000;
+        p.b.rcvbuf_grow(20_000);
+        assert_eq!(p.b.rcvq_space.space, 20_000);
+        let win = |w| p.b.space_from_win(w) as u32;
+        (p.b.rcvbuf, win(60_000), win(120_000), win(120_150))
+    };
+    let (got, low, ..) = grown(500, false);
+    assert_eq!(got, low);
+    let (got, _, start, _) = grown(2000, false);
+    assert_eq!(got, start);
+    let (got, .., hole) = grown(2000, true);
+    assert_eq!(got, hole);
+}
+
+/// What the reader left queued is not what it took (Linux
+/// tcp_rcv_space_adjust: copied -= inq)
+#[test]
+fn rcv_space_without_backlog() {
+    let mut p = Pair::with_cap(1460, 1 << 20);
+    p.send_a(&pattern(30_000));
+    p.run();
+    let space = p.b.rcvq_space.space;
+    p.b.rcv_rtt.rtt_us = 8;
+    p.now += 10;
+    p.b.tick(p.now);
+    // 16000 taken with 14000 left: less than the initial space
+    assert_eq!(p.read_b(16_000).len(), 16_000);
+    assert!(space > 2000, "{space}");
+    assert_eq!(p.b.rcvq_space.space, space);
+}
+
+/// Linux rcv_collapse_credit: a collapse walks both queues, so it waits
+/// until an eighth of the buffer was queued since the last one
+#[test]
+fn collapse_needs_credit() {
+    let (mut p, m) = mib_pair_buf(1460, 8000, crate::net::tcp::buf::RCVBUF_LOCK);
+    let mut feed = |p: &mut Pair| {
+        let s = super::to_b(p, p.b.rcv_nxt, flags::ACK, &[7]);
+        p.b.feed(&s, p.now, &mut Out::default());
+    };
+    for _ in 0..1000 {
+        feed(&mut p);
+        if m.net.fold(LINUX_MIB_TCPRCVCOLLAPSED) != 0 {
+            break;
+        }
+    }
+    assert!(
+        m.net.fold(LINUX_MIB_TCPRCVCOLLAPSED) != 0,
+        "rmem {} of {}, credit {}, window {}, prunes {}",
+        p.b.rmem_alloc(),
+        p.b.rcvbuf,
+        p.b.collapse_credit,
+        p.b.rcv_wnd(),
+        m.net.fold(LINUX_MIB_PRUNECALLED)
+    );
+    // The skb that did not fit counts again
+    assert!(
+        p.b.collapse_credit < p.b.rcvbuf >> 3,
+        "{}",
+        p.b.collapse_credit
+    );
+    let n = m.net.fold(LINUX_MIB_TCPRCVCOLLAPSED);
+    // Over the buffer again without new memory: no walk
+    let full = p.b.rcvbuf;
+    p.b.rcvbuf = 1;
+    p.b.collapse_credit = 0;
+    feed(&mut p);
+    assert_eq!(m.net.fold(LINUX_MIB_TCPRCVCOLLAPSED), n);
+    p.b.rcvbuf = full;
+}

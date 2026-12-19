@@ -310,9 +310,9 @@ Sockets and poll:
   ignores them.
 
 TCP (`net/tcp/`):
-- Tuning older than current Linux: receive buffer growth, the collapse
-  credit, HyStart's ACK delay allowance; a lingering close counts as an
-  orphan; a retransmit that finds no memory backs off.
+- Tuning older than current Linux: HyStart's ACK delay allowance; a
+  lingering close counts as an orphan; a retransmit that finds no memory
+  backs off.
 - The ACK of a FIN in ESTABLISHED is sent at once (Linux tcp_fin enters
   pingpong mode, so it may be delayed and ride on the reply).
 
