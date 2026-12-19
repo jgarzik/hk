@@ -112,6 +112,8 @@ struct Frags {
     first_ihl: Option<usize>,
     /// Bytes charged to the namespace
     mem: usize,
+    /// `ecn_bit` of each fragment so far (Linux qp->ecn)
+    ecn: u8,
     /// Killed: no more fragments (Linux INET_FRAG_COMPLETE)
     complete: bool,
     /// Input device of the latest fragment (Linux qp->iif)
@@ -164,6 +166,7 @@ impl Frags {
         }
         self.last_in = new_last_in;
         self.len = new_len;
+        let ecn = ecn_bit(skb.data()[1]);
         // No device reference while queued (Linux ip_frag_queue keeps
         // the ifindex in qp->iif; skb->dev shares rbnode's storage)
         skb.dev = None;
@@ -178,6 +181,7 @@ impl Frags {
         self.mem += skb.truesize();
         self.tree.insert_by(skb, |a, b| cb(a).off < cb(b).off);
         self.meat += end - off;
+        self.ecn |= ecn;
         if off == 0 {
             self.first_ihl = Some(ihl);
         }
@@ -208,15 +212,35 @@ impl Frags {
     }
 }
 
+/// The ECN field of `tos` as one bit of a set: Not-ECT 1, ECT(1) 2,
+/// ECT(0) 4, CE 8 (Linux ip4_frag_ecn, IPFRAG_ECN_*)
+fn ecn_bit(tos: u8) -> u8 {
+    1 << (tos & 3)
+}
+
+/// What the set of the fragments' `ecn_bit`s adds to the whole's ECN
+/// field: CE if one had it among ECT ones; None if Not-ECT is mixed
+/// with anything (RFC 3168 section 5.3; Linux ip_frag_ecn_table)
+fn reasm_ecn(set: u8) -> Option<u8> {
+    const NOT_ECT: u8 = 1;
+    const CE: u8 = 8;
+    if set & NOT_ECT != 0 && set != NOT_ECT {
+        return None;
+    }
+    Some(if set & CE != 0 && set != CE { 3 } else { 0 })
+}
+
 /// The whole datagram from a complete queue's fragments: the first
 /// one's header (fixed up), then each payload; in an skb made GFP_ATOMIC
 /// with `last`'s receive metadata (Linux ip_frag_reasm); None beyond
-/// 65535 bytes or out of memory (Linux out_oversize, out_nomem)
+/// 65535 bytes, out of memory (Linux out_oversize, out_nomem), or with
+/// ECN fields that do not go together
 fn assemble(f: &Frags, last: &Meta) -> Option<Box<SkBuff>> {
     let ihl = f.first_ihl?;
     if ihl + f.len > IP_MAX {
         return None;
     }
+    let ecn = reasm_ecn(f.ecn)?;
     let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, ihl + f.len, Gfp::ATOMIC)?;
     let first = f.tree.first()?;
     s.put_slice(&first.data()[..ihl])?;
@@ -227,6 +251,7 @@ fn assemble(f: &Frags, last: &Meta) -> Option<Box<SkBuff>> {
     }
     let out = s.data_mut();
     let tot = u16::try_from(out.len()).ok()?;
+    out[1] |= ecn;
     out[2..4].copy_from_slice(&tot.to_be_bytes());
     out[6] = 0;
     out[7] = 0;
@@ -713,6 +738,22 @@ mod tests {
         // Largest offset with a payload overflowing 16 bits
         let mut q = Frags::default();
         assert_eq!(ins(&mut q, 65528, 64, 1, false), Ins::Kill);
+    }
+
+    /// The fragments' ECN fields, by the bit each sets (Linux
+    /// ip_frag_ecn_table)
+    #[test]
+    fn ecn_sets() {
+        let (not, ect1, ect0, ce) = (ecn_bit(0), ecn_bit(1), ecn_bit(0xfe), ecn_bit(0xff));
+        for s in [not, ect1, ect0, ect0 | ect1, ce] {
+            assert_eq!(reasm_ecn(s), Some(0));
+        }
+        for s in [ce | ect0, ce | ect1, ce | ect0 | ect1] {
+            assert_eq!(reasm_ecn(s), Some(3));
+        }
+        for s in [ce, ect0, ect1, ce | ect0 | ect1] {
+            assert_eq!(reasm_ecn(s | not), None);
+        }
     }
 
     /// The head fragment's parsed options survive, whichever fragment

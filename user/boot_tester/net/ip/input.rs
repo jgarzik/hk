@@ -3,13 +3,14 @@
 use super::*;
 use crate::net::packet::recv_ll;
 use crate::net::rtnl_ack::in_netns;
-use crate::net::sk::{self, ANY, SOL_IP, SOL_SOCKET, bind, close, setint};
+use crate::net::sk::{self, ANY, SOL_IP, SOL_SOCKET, bind, close, cmsg_find, setint};
 
 pub fn run_tests() {
     in_netns(b"IP_BCAST_SELF", bcast_self);
     in_netns(b"IP_ZERO_BCAST", zero_bcast);
     in_netns(b"ICMP_REPLY_DF", reply_df);
     in_netns(b"ICMP_EE_INFO", ee_info);
+    in_netns(b"IP_FRAG_ECN", frag_ecn);
 }
 
 /// A UDP socket on `port` of any address
@@ -157,5 +158,47 @@ fn ee_info(name: &'static [u8]) -> bool {
         }
     }
     close(fd);
+    !t.failed()
+}
+
+/// The ECN field of a reassembled datagram: CE if a fragment had it
+/// among ECT ones; Not-ECT mixed with ECT is dropped (Linux
+/// ip_frag_ecn_table)
+fn frag_ecn(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(w) = Wire::new(&mut t) else {
+        return false;
+    };
+    let rx = udp_on(6603);
+    t.eq(b"IP_RECVTOS", setint(rx, SOL_IP, sk::IP_RECVTOS, 1), 0);
+    let mut u = [0u8; 32];
+    udp_dgram(1, 6603, &[5; 24], &mut u);
+    // First fragment's TOS, second's, the whole's (-1: dropped)
+    let cases = [
+        (0x02u8, 0x03u8, 3i64),
+        (0x01, 0x03, 3),
+        (0x02, 0x01, 2),
+        (0x03, 0x02, 3),
+        (0x00, 0x00, 0),
+        (0x00, 0x02, -1),
+        (0x03, 0x00, -1),
+    ];
+    for (i, (a, b, want)) in cases.into_iter().enumerate() {
+        for (tos, off) in [(a, 0usize), (b, 16)] {
+            let mut ip = Ip::new(IPPROTO_UDP, PEER, ME);
+            ip.tos = tos;
+            ip.id = 0x6610 + i as u16;
+            ip.frag = (off as u16 / 8) | if off == 0 { 0x2000 } else { 0 };
+            let mut p = [0u8; 64];
+            let k = ip.build(&u[off..off + 16], &mut p);
+            w.put_ip(&p[..k]);
+        }
+        let (mut buf, mut ctl) = ([0u8; 64], [0u8; 64]);
+        sk::poll1(rx, 1, if want < 0 { 200 } else { 1000 });
+        let (r, _, cl) = sk::recv_msg(rx, &mut buf, &mut ctl, sk::MSG_DONTWAIT);
+        let tos = cmsg_find(&ctl, cl, SOL_IP, sk::IP_TOS).map_or(-2, |c| i64::from(c[0]));
+        t.eq(b"TOS", if r == 24 { tos } else { -1 }, want);
+    }
+    close(rx);
     !t.failed()
 }

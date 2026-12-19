@@ -243,7 +243,6 @@ IPv4, ARP and routing:
 - ARP from a multicast sender MAC is dropped (Linux arp_process takes
   it: Microsoft NLB), as are gratuitous replies within locktime and
   ar_hrd 6 (arp_is_garp).
-- Reassembly keeps the first fragment's ECN only (ip_frag_ecn_table).
 - Path MTUs below min_pmtu keep DF, so nothing gets through (Linux
   locks the metric and drops DF).
 - base_reachable_time 0 makes the neighbour GC work requeue itself
