@@ -146,12 +146,8 @@ UDP has no hash4 (Linux udp_table.hash4: connected sockets by
 four-tuple, looked up before hash2), and its compute_score lacks the
 sk_incoming_cpu point (hk does not track a socket's receiving CPU).
 
-No GSO/TSO: one segment per transmission, a retransmission resends
-one MSS (`tcp_retransmit_skb`'s segs is 1; Linux sends a multi-segment
-skb as one GSO packet), and pcount above 1 only arises when the MSS
-shrinks under queued skbs. A driver gets a paged skb linearized
-(`ModNetDevOps::xmit`; Linux maps the fragments of one with
-NETIF_F_SG).
+A driver gets linear skbs of one segment, summed (`ModNetDevOps::xmit`;
+Linux maps the fragments of one with NETIF_F_SG).
 UDP, raw and ping sockets do not own the skbs they send (Linux
 sock_alloc_send_skb; the charge is `net/wmem.rs`, which TCP and
 AF_PACKET use): a closed one's frames still queued on a device do not
@@ -740,8 +736,9 @@ flags, group, alias, broadcast address, txqlen, GSO/GRO limits, rename
 (`IFLA_IFNAME`), netns moves (`IFLA_NET_NS_PID`/`FD`), operational state
 (`IFLA_OPERSTATE`), link mode (`IFLA_LINKMODE`), MAC address and
 carrier; the NIC modules take no new MAC address (EOPNOTSUPP; Linux:
-each driver's ndo_set_mac_address), and other link kinds, master, VF, proto_down and XDP settings return EOPNOTSUPP. GSO/GRO limits are kept and
-reported but bound nothing (no GSO/GRO). IFLA_TARGET_NETNSID /
+each driver's ndo_set_mac_address), and other link
+kinds, master, VF, proto_down and XDP settings return EOPNOTSUPP. The GRO
+limits are kept and reported but bound nothing (no GRO). IFLA_TARGET_NETNSID /
 IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 ## Ethtool, sock_diag and genetlink gaps

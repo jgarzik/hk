@@ -819,6 +819,7 @@ fn owned_orphan_fin_wait2_keeps_socket() {
 fn seg(len: u32, flags: u8) -> crate::net::tcp::ack::SegLen {
     crate::net::tcp::ack::SegLen {
         len,
+        seg: len,
         hlen: 32,
         truesize: 2 * len,
         flags,

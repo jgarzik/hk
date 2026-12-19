@@ -44,9 +44,11 @@ impl TcpCb {
     /// payload the data of `skb` (queued as it is, nothing copied)
     pub fn input(&mut self, s: &SegIn, skb: Box<SkBuff>, now: u64, out: &mut Out) {
         self.tick(now);
-        self.stats.segs_in = self.stats.segs_in.wrapping_add(1);
+        // Linux tcp_segs_in
+        let segs = u32::from(skb.gso.segs.max(1));
+        self.stats.segs_in = self.stats.segs_in.wrapping_add(segs);
         if s.data_len() != 0 {
-            self.stats.data_segs_in = self.stats.data_segs_in.wrapping_add(1);
+            self.stats.data_segs_in = self.stats.data_segs_in.wrapping_add(segs);
         }
         match self.state {
             TcpState::Closed | TcpState::Listen => {}

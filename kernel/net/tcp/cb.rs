@@ -332,6 +332,23 @@ pub struct Open {
     pub ts_off: u32,
     /// MSS we advertise: route MTU - 40
     pub mss: u32,
+    /// What one skb may hold
+    pub gso: GsoMax,
+}
+
+/// The largest skb a route's device takes from TCP (Linux
+/// sk_gso_max_size and sk_gso_max_segs, sk_setup_caps)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GsoMax {
+    pub size: u32,
+    pub segs: u32,
+}
+
+impl Default for GsoMax {
+    /// One segment per skb: a device without fragments
+    fn default() -> Self {
+        Self { size: 0, segs: 1 }
+    }
 }
 
 /// A segment's header (Linux struct tcphdr and the options
@@ -1031,8 +1048,12 @@ pub struct TcpCb {
     /// A listener's child not accepted yet (Linux: no sk_socket)
     pub unaccepted: bool,
     /// The rate cwnd allows, bytes/s (Linux sk_pacing_rate, which hk
-    /// computes but does not pace by)
+    /// computes but does not pace by: it sizes GSO skbs)
     pub(super) pacing_rate: u64,
+    /// What one skb may hold, from the route (Linux sk_gso_max_*)
+    pub(super) gso: GsoMax,
+    /// When data last went out, ns (Linux tcp_wstamp_ns, not paced)
+    pub(super) wstamp_ns: u64,
     /// No more data will be read (close or SHUT_RD): new data in
     /// FIN_WAIT_1/2 resets the connection (Linux tcp_rcv_state_process)
     pub rcv_shut: bool,
@@ -1326,6 +1347,8 @@ impl TcpCb {
             collapse_credit: 0,
             unaccepted: false,
             pacing_rate: u64::MAX,
+            gso: GsoMax::default(),
+            wstamp_ns: 0,
             rcv_shut: Default::default(),
             snd_wscale: Default::default(),
             rcv_wscale: Default::default(),
@@ -1439,6 +1462,7 @@ impl TcpCb {
         self.ts_off = if self.cfg.ts == 1 { o.ts_off } else { 0 };
         self.assign_cc(self.opts.ca);
         self.set_adv_mss(o.mss);
+        self.gso = o.gso;
         self.rcv_tstamp = now;
         self.lsndtime = now;
     }
@@ -1722,6 +1746,15 @@ impl TcpCb {
         }
     }
 
+    /// Bytes a write queue skb is filled to: the whole segments a GSO
+    /// skb may hold, within half the peer's window (Linux
+    /// tcp_xmit_size_goal)
+    pub(super) fn size_goal(&self) -> u32 {
+        let mss = self.live.mss.get().max(1);
+        let segs = (self.bound_half_wnd(self.gso.size) / mss).min(self.gso.segs);
+        mss * segs.max(1)
+    }
+
     /// The path MTU to the peer is `mtu`, after an ICMP frag needed: if
     /// that is less than it was, shrink the MSS and resend what is in
     /// flight in the new size (Linux tcp_v4_mtu_reduced: tcp_sync_mss,
@@ -1745,7 +1778,7 @@ impl TcpCb {
     /// Queue up to `max` bytes for sending, stored by `fill` in page
     /// fragments from `pf` (Linux tcp_sendmsg_locked with sk_page_frag;
     /// the caller calls `output`): into the tail skb of the write queue
-    /// while short of the MSS and of MAX_SKB_FRAGS, then into new ones
+    /// while short of the size goal and of MAX_SKB_FRAGS, then into new ones
     /// (tcp_stream_alloc_skb with sk_allocation: socket calls own the
     /// socket, nothing atomic), each copy covered first
     /// (tcp_wmem_schedule) and charged as it lands. `fill` gets the room
@@ -1770,8 +1803,8 @@ impl TcpCb {
             let Some(mut skb) = self.wq_tail(pf) else {
                 break;
             };
-            let mss = self.live.mss.get() as usize;
-            let mut k = self.wmem_schedule((n - done).min(mss - skb.len()).min(room));
+            let goal = self.size_goal() as usize;
+            let mut k = self.wmem_schedule((n - done).min(goal - skb.len()).min(room));
             let got = match pf.fill(k, &mut fill) {
                 Ok(None) => 0,
                 Ok(Some(f)) => {
@@ -1830,7 +1863,7 @@ impl TcpCb {
     /// room or memory
     fn wq_tail(&mut self, pf: &PageFrag) -> Option<Box<SkBuff>> {
         if let Some(t) = self.wq.pop_back() {
-            if t.len() < self.live.mss.get() as usize && t.frag_room(pf) {
+            if t.len() < self.size_goal() as usize && t.frag_room(pf) {
                 return Some(t);
             }
             self.wq.push_back(t);

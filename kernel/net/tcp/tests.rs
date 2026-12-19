@@ -121,6 +121,11 @@ fn wire(out: &Out) -> Vec<Seg> {
         .map(|skb| {
             let all: Vec<u8> = skb.view().pieces().flatten().copied().collect();
             let (h, doff) = super::output::parse(&all).unwrap();
+            let n = all.len() - doff;
+            if skb.gso.is_gso() {
+                let (size, segs) = (usize::from(skb.gso.size), usize::from(skb.gso.segs));
+                assert!(segs > 1 && n.div_ceil(size) == segs);
+            }
             Seg {
                 seq: h.seq,
                 ack: h.ack,
@@ -158,6 +163,7 @@ fn open(iss: u32, mss: u32) -> Open {
         iss,
         ts_off: iss.wrapping_mul(7919),
         mss,
+        ..Open::default()
     }
 }
 
@@ -2697,6 +2703,7 @@ fn syncookie_handshake() {
         iss: ah.ack.wrapping_sub(1),
         ts_off: 0,
         mss: 1460,
+        ..Open::default()
     };
     p.b.cookie_open(&req.syn(&ah), o, p.now);
     let mut out = Out::default();
@@ -4413,4 +4420,88 @@ fn simultaneous_open_delivered() {
     assert_eq!(p.b.state, TcpState::Established);
     assert_eq!((p.a.delivered, p.b.delivered), (2, 2));
     assert_eq!(m.net.fold(LINUX_MIB_TCPDELIVERED), 1);
+}
+
+/// Segments of every queued skb, against the packet counts
+fn counts(c: &TcpCb) {
+    let n: u32 = c.rtx.iter().map(|s| s.tcp().pcount()).sum();
+    assert_eq!(c.packets_out, n, "packets_out");
+    for s in c.rtx.iter() {
+        let t = s.tcp();
+        let (len, size) = (s.len() as u32, t.gso_size());
+        if t.pcount() > 1 {
+            assert!(size != 0 && len.div_ceil(size) == t.pcount());
+        }
+    }
+}
+
+/// A pair whose sender `a` has a device that takes `size` bytes at once
+fn gso_pair(mss: u32, size: u32) -> Pair {
+    let mut p = Pair::with_cap(mss, 1 << 20);
+    p.a.gso = super::cb::GsoMax { size, segs: 65535 };
+    p.a.sndbuf = 1 << 20;
+    p
+}
+
+/// Skbs of several segments: whole ones of one MSS but the last, as the
+/// receiver gets them cut up or not; the packet counts follow
+#[test]
+fn gso_bulk() {
+    let mut p = gso_pair(1000, 65_000);
+    let data = pattern(400_000);
+    let (mut sent, mut got) = (0, Vec::new());
+    for _ in 0..10_000 {
+        if sent < data.len() {
+            sent += p.a.send(&data[sent..]);
+        }
+        let mut out = Out::default();
+        p.a.output(p.now, &mut out);
+        p.take(true, out);
+        counts(&p.a);
+        while p.step() {
+            counts(&p.a);
+        }
+        got.extend(p.read_b(1 << 20));
+        p.run();
+        if got.len() == data.len() {
+            break;
+        }
+        if p.wire.is_empty() && sent == data.len() {
+            p.tick();
+        }
+    }
+    assert_eq!(got, data);
+    let largest = p.log.iter().map(|(_, _, s)| s.data.len()).max().unwrap();
+    assert!(largest > 10_000, "largest skb {largest}");
+    assert_eq!(p.a.packets_out, 0);
+}
+
+/// Whole skbs lost, repeated and reordered: nothing is lost to the
+/// reader, and the counts hold after every segment
+#[test]
+fn gso_loss() {
+    for f in [lossy as fn(&Pair, bool, &Seg, usize) -> Fate, messy] {
+        let mut p = gso_pair(700, 20_000);
+        p.filter = f;
+        let data = pattern(300_000);
+        let (mut sent, mut got) = (0, Vec::new());
+        for _ in 0..200_000 {
+            if sent < data.len() {
+                sent += p.send_a(&data[sent..]);
+            }
+            while p.step() {
+                counts(&p.a);
+            }
+            got.extend(p.read_b(1 << 20));
+            p.run();
+            if got.len() >= data.len() {
+                break;
+            }
+            if p.wire.is_empty() {
+                p.tick();
+                counts(&p.a);
+            }
+        }
+        assert_eq!(got, data);
+    }
 }

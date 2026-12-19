@@ -439,7 +439,7 @@ fn open(net: &NetNamespace, t: &Tuple, oif: u32) -> Open {
     Open {
         iss: isn(t),
         ts_off: ts_off(t),
-        mss: route_mss(net, t.raddr, t.laddr, oif),
+        ..route_open(net, t.raddr, t.laddr, oif)
     }
 }
 
@@ -517,10 +517,34 @@ fn save_ip_opts(net: &NetNamespace, skb: &SkBuff) -> Option<crate::net::inet::op
     (o.m.optlen != 0).then_some(o)
 }
 
-/// MSS we advertise toward `daddr` (route MTU - 40)
-fn route_mss(net: &NetNamespace, daddr: Ipv4Addr, saddr: Ipv4Addr, oif: u32) -> u32 {
-    route::output(net, daddr, saddr, oif)
-        .map_or(cb::MSS_DEFAULT, |rt| rt.mtu.saturating_sub(cb::HDRS))
+/// What the route toward `daddr` decides: the MSS we advertise (its MTU
+/// - 40) and the largest skb
+fn route_open(net: &NetNamespace, daddr: Ipv4Addr, saddr: Ipv4Addr, oif: u32) -> Open {
+    match route::output(net, daddr, saddr, oif) {
+        Ok(rt) => Open {
+            mss: rt.mtu.saturating_sub(cb::HDRS),
+            gso: gso_max(&rt.dev),
+            ..Open::default()
+        },
+        Err(_) => Open {
+            mss: cb::MSS_DEFAULT,
+            ..Open::default()
+        },
+    }
+}
+
+/// The largest skb TCP gives `dev` (Linux sk_setup_caps): always of many
+/// segments, which the stack cuts up for a device that cannot
+fn gso_max(dev: &crate::net::NetDevice) -> cb::GsoMax {
+    use crate::net::device::gso::{GSO_IPV4_MAX_SIZE_I, GSO_LEGACY_MAX_SIZE, GSO_MAX_SEGS_I};
+    /// Linux MAX_TCP_HEADER (L1_CACHE_ALIGN(128 + MAX_HEADER))
+    const MAX_TCP_HEADER: u32 = 320;
+    // An IPv4 header's length field has 16 bits: no BIG TCP
+    let size = dev.gso(GSO_IPV4_MAX_SIZE_I).min(GSO_LEGACY_MAX_SIZE);
+    cb::GsoMax {
+        size: size.saturating_sub(MAX_TCP_HEADER + 1),
+        segs: dev.gso(GSO_MAX_SEGS_I).max(1),
+    }
 }
 
 impl TcpSock {
@@ -1498,7 +1522,7 @@ impl TcpSock {
             rcvbuf_locked: caps.2 & buf::RCVBUF_LOCK != 0,
             window_clamp: opts.window_clamp,
             user_mss: opts.user_mss,
-            adv_mss: route_mss(net, t.raddr, t.laddr, oif),
+            adv_mss: route_open(net, t.raddr, t.laddr, oif).mss,
             ts_off: if c.ts == 1 { ts_off(&t) } else { 0 },
         };
         let h = syncookies::synack(s, &r, isn, &c, &a, now);
@@ -1570,7 +1594,7 @@ impl TcpSock {
         let o = Open {
             iss: s.ack.wrapping_sub(1),
             ts_off: req.tsoff,
-            mss: route_mss(&self.sk.net, t.raddr, t.laddr, self.oif()),
+            ..route_open(&self.sk.net, t.raddr, t.laddr, self.oif())
         };
         let opts = *self.listen_opts.lock();
         let caps = self.child_caps();
@@ -1883,6 +1907,7 @@ impl TcpSock {
                 iss: isn(&t),
                 ts_off: ts_off(&t),
                 mss: rt.mtu.saturating_sub(cb::HDRS),
+                gso: gso_max(&rt.dev),
             };
             g.cb.connect_init(o, now_ms());
             if let Some(r) = reuse {

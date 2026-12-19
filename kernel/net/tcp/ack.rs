@@ -32,6 +32,8 @@ const MSS_DEFAULT: u32 = 536;
 pub(super) struct SegLen {
     /// Payload bytes
     pub len: u32,
+    /// Those of one of its packets (Linux gso_size, or all)
+    pub seg: u32,
     /// TCP header bytes, options included
     pub hlen: u32,
     /// Less the head of one whose data are in fragments
@@ -43,8 +45,14 @@ pub(super) struct SegLen {
 impl SegLen {
     /// `skb`'s, its header pulled
     pub fn of(skb: &crate::net::skb::SkBuff) -> Self {
+        let len = skb.len() as u32;
         Self {
-            len: skb.len() as u32,
+            len,
+            seg: if skb.gso.is_gso() {
+                u32::from(skb.gso.size)
+            } else {
+                len
+            },
             hlen: u32::from(skb.tcp().doff) * 4,
             truesize: skb.paged_truesize() as u32,
             flags: skb.tcp().flags,
@@ -132,11 +140,11 @@ impl TcpCb {
     /// estimate changes, measure the payload share of truesize and what
     /// window the buffer holds then
     fn measure_rcv_mss(&mut self, seg: SegLen) {
-        let mut len = seg.len;
+        let mut len = seg.seg;
         let lss = core::mem::take(&mut self.dack.last_seg_size);
         if len >= self.dack.rcv_mss {
             if len != self.dack.rcv_mss {
-                let r = (u64::from(len) << 8) / u64::from(seg.truesize.max(1));
+                let r = (u64::from(seg.len) << 8) / u64::from(seg.truesize.max(1));
                 let r = r.clamp(1, 255) as u8;
                 if r != core::mem::replace(&mut self.scaling_ratio, r) {
                     self.scaling_ratio_changed();
