@@ -9,6 +9,8 @@
 //!   splice would carry past the largest offset is EINVAL
 //! - SENDFILE_ARGS: a zero count still checks the fds (EBADF), an
 //!   offset the transfer would carry past the largest offset is EINVAL
+//! - SENDFILE_SHORT: a transfer the output takes only a part of moves the
+//!   input's position by that part (splice_direct_to_actor)
 //! - VMSPLICE_IOV: more than IOV_MAX segments and a length negative as
 //!   ssize_t are EINVAL (import_iovec)
 //! - COPY_FILE_RANGE_ARGS: a zero length still checks the fds (EBADF),
@@ -34,9 +36,9 @@
 use crate::harness::T;
 use hk_syscall::{
     IoVec, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIG_DFL, SIG_IGN, SIGPIPE, Timespec,
-    sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork, sys_nanosleep, sys_open,
-    sys_pipe2, sys_pread64, sys_pwrite64, sys_read, sys_rt_sigaction, sys_sendfile, sys_splice,
-    sys_tee, sys_unlink, sys_vmsplice, sys_wait4, sys_write,
+    sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork, sys_lseek, sys_nanosleep,
+    sys_open, sys_pipe2, sys_pread64, sys_pwrite64, sys_read, sys_rt_sigaction, sys_sendfile,
+    sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice, sys_wait4, sys_write,
 };
 
 const SRC: &[u8] = b"/splice_src\0";
@@ -53,6 +55,7 @@ pub fn run_tests() {
     pipe_file_short();
     splice_args();
     sendfile_args();
+    sendfile_short();
     vmsplice_iov();
     copy_file_range_args();
     splice_wait();
@@ -158,6 +161,70 @@ fn sendfile_args() {
     t.eq(b"offset", off, 4);
     close(src);
     close(out);
+    t.done();
+}
+
+/// 1MB from a file's own position to a nonblocking socket, drained only
+/// when it is full: each call moves the position by what it sent, also
+/// when that is part of a page or nothing, so every byte arrives once
+fn sendfile_short() {
+    const LEN: usize = 1 << 20;
+    let mut t = T::new(b"SENDFILE_SHORT");
+    let src = file(SRC, b"", 0);
+    let mut page = [0u8; 4096];
+    let byte = |at: usize| (at / 4096 + at % 251) as u8;
+    for at in (0..LEN).step_by(page.len()) {
+        page.iter_mut()
+            .enumerate()
+            .for_each(|(i, b)| *b = byte(at + i));
+        sys_pwrite64(src, page.as_ptr(), page.len() as u64, at as i64);
+    }
+    let mut sv = [-1i32; 2];
+    const AF_UNIX: i32 = 1;
+    const STREAM_NONBLOCK: i32 = 1 | O_NONBLOCK as i32;
+    t.eq(
+        b"socketpair",
+        sys_socketpair(AF_UNIX, STREAM_NONBLOCK, 0, &mut sv),
+        0,
+    );
+    let (mut sent, mut seen, mut wrong, mut full) = (0usize, 0usize, 0i64, 0);
+    while seen < LEN && wrong == 0 {
+        // An odd length: the last part of a call is no whole page
+        let n = sys_sendfile(sv[0], src, core::ptr::null_mut(), 100_001);
+        if n > 0 {
+            sent += n as usize;
+            continue;
+        }
+        if n == EAGAIN {
+            full += 1;
+        } else if n != 0 {
+            wrong = n;
+        }
+        if sys_lseek(src, 0, 1) != sent as i64 {
+            wrong = 1;
+        }
+        let before = seen;
+        loop {
+            let n = sys_read(sv[1] as u64, page.as_mut_ptr(), 1000);
+            if n <= 0 {
+                break;
+            }
+            let got = &page[..n as usize];
+            if got.iter().enumerate().any(|(i, &b)| b != byte(seen + i)) {
+                wrong = 2;
+            }
+            seen += n as usize;
+        }
+        if seen == before {
+            break;
+        }
+    }
+    t.eq(b"position and data", wrong, 0);
+    t.eq(b"received", seen as i64, LEN as i64);
+    t.ok(b"socket was full", full > 0, full);
+    for fd in [src, sv[0], sv[1]] {
+        close(fd);
+    }
     t.done();
 }
 

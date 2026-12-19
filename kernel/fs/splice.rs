@@ -810,22 +810,32 @@ fn do_sendfile_to_file(
         let to_read = (count - transferred).min(PAGE_SIZE);
 
         // Read from input file
+        let at = in_file.get_pos();
         let r = match offset {
             Some(o) => in_file.pread(&mut buf[..to_read], o + transferred as u64),
             None => in_file.read(&mut buf[..to_read]),
         };
-        let r = r.and_then(|n| match n {
-            0 => Ok((0, 0)),
-            n => out_file.write(&buf[..n]).map(|w| (n, w)),
-        });
-        // An error ends the transfer: the error if nothing moved yet
-        let (got, put) = match r {
-            Ok(r) => r,
+        let got = match r {
+            Ok(0) => break,
+            Ok(n) => n,
             Err(e) if transferred == 0 => return Err(read_err(e)),
             Err(_) => break,
         };
+        let w = out_file.write(&buf[..got]);
+        let put = *w.as_ref().unwrap_or(&0);
+        if put < got && offset.is_none() {
+            // The position counts what was sent, not what was read
+            // (Linux splice_direct_to_actor: *ppos = prev_pos + ret)
+            in_file.set_pos(at + put as u64);
+        }
+        // An error ends the transfer: the error if nothing moved yet
+        if let Err(e) = w
+            && transferred == 0
+        {
+            return Err(read_err(e));
+        }
         transferred += put;
-        if got == 0 || put < got {
+        if put < got {
             break;
         }
     }
