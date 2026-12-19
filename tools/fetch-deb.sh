@@ -2,7 +2,8 @@
 #
 # Verified download of an Ubuntu .deb, for any architecture, without root.
 #
-# Native architecture: `apt-get download` (apt checks the signed lists).
+# Native architecture: the URL and hash apt has for it (apt checks the
+# signed lists).
 # Foreign architecture: the Ubuntu archive (amd64) or ports archive (arm64)
 # with apt's chain of trust done by hand: InRelease signature (archive
 # keyring) -> Packages.xz hash -> .deb hash. Nothing unverified is kept.
@@ -34,24 +35,27 @@ deb_codename() {
     fi
 }
 
-# fetch_sha <sha256> <url> <out>: <url>, which must have that hash, from a
-# cache all trees share (FETCH_CACHE_DIR, default ~/.cache/hk-fetch), by
-# hash. Of several that want one file at a time, one downloads it. Files
-# no tree has used for two weeks go.
+# fetch_sha <hash> <url> <out>: <url>, which must have that SHA-256 or
+# SHA-512 hash (told by its length), from a cache all trees share
+# (FETCH_CACHE_DIR, default ~/.cache/hk-fetch), by hash. Of several that
+# want one file at a time, one downloads it. Files no tree has used for
+# two weeks go.
 fetch_sha() (
     local sha=$1 url=$2 out=$3
     local dir=${FETCH_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/hk-fetch}
+    local check=sha256sum
+    [ ${#sha} -eq 64 ] || check=sha512sum
     mkdir -p "$dir" || return 1
     exec 7> "$dir/$sha.lock"
     flock 7
     touch "$dir/$sha.lock"
-    if ! echo "$sha  $dir/$sha" | sha256sum -c --status 2> /dev/null; then
+    if ! echo "$sha  $dir/$sha" | $check -c --status 2> /dev/null; then
         part=$dir/$sha.part
         trap 'rm -f "$part"' EXIT
         # A connection that stands still fails, rather than hang the caller
         curl -sSf --connect-timeout 60 --speed-limit 1000 --speed-time 60 \
             -o "$part" "$url" || return 1
-        echo "$sha  $part" | sha256sum -c --quiet >&2 || return 1
+        echo "$sha  $part" | $check -c --quiet >&2 || return 1
         mv "$part" "$dir/$sha"
     fi
     touch "$dir/$sha"
@@ -139,17 +143,32 @@ fetch_archive_deb() (
     mv "$tmp/pkg.deb" "$out"
 )
 
+# Fetch <pkg> of the host's own architecture and release into <out>: apt
+# says where it is and its hash, or fetches it itself if curl cannot (CI's
+# runners have a mirror+file: source)
+fetch_apt_deb() (
+    local pkg=$1 out=$2 uri hash
+    read -r uri _ _ hash < <(apt-get download --print-uris "$pkg") || return 1
+    uri=${uri#\'}
+    uri=${uri%\'}
+    case $uri:$hash in
+        http*:SHA256:* | http*:SHA512:*)
+            fetch_sha "${hash#*:}" "$uri" "$out"
+            return
+            ;;
+    esac
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    (cd "$dir" && apt-get download "$pkg" > /dev/null) || return 1
+    mv "$dir"/*.deb "$out"
+)
+
 # Fetch <pkg> for <deb-arch> into <out> (verified); [version] optional
 fetch_deb() (
     local pkg=$1 arch=$2 out=$3 ver=${4:-}
-    dir=$(mktemp -d)
-    trap 'rm -rf "$dir"' EXIT
     if [ "$arch" = "$(dpkg --print-architecture)" ] && [ -z "$ver" ]; then
-        if (cd "$dir" && apt-get download "$pkg" >/dev/null); then
-            mv "$dir"/*.deb "$out"
-            return 0
-        fi
-        return 1
+        fetch_apt_deb "$pkg" "$out"
+        return
     fi
     [ -n "$ver" ] || ver=$(apt-cache show "$pkg" | sed -n 's/^Version: //p' | head -1)
     [ -n "$ver" ] || {

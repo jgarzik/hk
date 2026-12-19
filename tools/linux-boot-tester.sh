@@ -4,7 +4,7 @@
 #
 # Same initramfs layout and QEMU machine as hk, but booting Ubuntu's generic
 # kernel. Tests whose expectations disagree with real Linux FAIL here.
-# Needs no root: the kernel .deb is fetched with `apt-get download` and
+# Needs no root: the kernel .deb is fetched by tools/fetch-deb.sh and
 # cached under target/linux-kernel/. Defaults to the native architecture;
 # `-a` selects the other one (emulated; kernel fetched from Ubuntu ports).
 #
@@ -95,7 +95,7 @@ if [ -z "${LINUX_KERNEL:-}" ]; then
     if [ ! -f "$LINUX_KERNEL" ]; then
         echo "Fetching Linux $KVER ($DEB_ARCH)..."
         if $USE_APT; then
-            (cd "$KDIR" && apt-get download "linux-image-$KVER" >/dev/null)
+            fetch_deb "linux-image-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb"
         else
             # Foreign arch: same version from the ports archive (no multiarch needed)
             fetch_deb "linux-image-unsigned-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb" "$PKGVER"
@@ -136,7 +136,7 @@ if [ -n "${KDIR:-}" ]; then
     CONFIG=$KDIR/usr/lib/linux/$KVER/config
     if [ ! -f "$CONFIG" ]; then
         if $USE_APT; then
-            (cd "$KDIR" && apt-get download "linux-buildinfo-$KVER" >/dev/null)
+            fetch_deb "linux-buildinfo-$KVER" "$DEB_ARCH" "$KDIR/linux-buildinfo.deb"
         else
             fetch_deb "linux-buildinfo-$KVER" "$DEB_ARCH" "$KDIR/linux-buildinfo.deb" "$PKGVER"
         fi
@@ -224,7 +224,7 @@ if [ -n "${KDIR:-}" ] && [ -n "${CONFIG:-}" ]; then
             MOD_TMP="$WORK/linux-mods"
             rm -rf "$MOD_TMP" && mkdir -p "$MOD_TMP"
             if $USE_APT; then
-                (cd "$MOD_TMP" && apt-get download "linux-modules-$KVER" >/dev/null)
+                fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb"
             else
                 fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb" "$PKGVER"
             fi

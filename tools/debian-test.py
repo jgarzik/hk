@@ -148,6 +148,30 @@ class DiffTest(unittest.TestCase):
             left = {p.name for p in (top / "cache").iterdir() if p.suffix != ".lock"}
             self.assertEqual(left, {sha})
 
+    def test_native_fetch_asks_apt(self):
+        # An http source is fetched by URL and hash, another by apt itself
+        data = b"package"
+        for uri, log in (("http://x/p.deb", "curl\n"), ("mirror+file:/m/p.deb", "apt\n")):
+            with tempfile.TemporaryDirectory() as directory:
+                top = Path(directory)
+                stubs = {
+                    "dpkg": "echo amd64",
+                    "apt-get": f"""if [ "$2" = --print-uris ]; then
+                        echo "'{uri}' p.deb 7 SHA512:{hashlib.sha512(data).hexdigest()}"
+                        else echo apt >> "$LOG"; printf package > p.deb; fi""",
+                    "curl": """echo curl >> "$LOG"
+                        while [ "$1" != -o ]; do shift; done; printf package > "$2\"""",
+                }
+                for name, script in stubs.items():
+                    (top / name).write_text(f"#!/bin/sh\n{script}\n")
+                    (top / name).chmod(0o755)
+                env = dict(os.environ, PATH=f"{top}:{os.environ['PATH']}", LOG=str(top / "log"),
+                           FETCH_CACHE_DIR=str(top / "cache"))
+                subprocess.run([TOOLS / "fetch-deb.sh", "p", "amd64", top / "out"], env=env,
+                               check=True)
+                self.assertEqual((top / "out").read_bytes(), data)
+                self.assertEqual((top / "log").read_text(), log)
+
     def test_stopped_harness_leaves_nothing(self):
         code = ("import pathlib, sys, tempfile, time; sys.path.insert(0, sys.argv[1]);"
                 "from stop_signals import exit_on_signals; exit_on_signals()\n"

@@ -205,7 +205,7 @@ what runs (a move, a refactor) keeps the Linux logs'
 with `LINUX_NOCACHE=1`, since a cached PASS leaves the old log in place.
 hk logs can show a verdict torn by a concurrent writer.
 
-Ubuntu packages and package indexes fetched with curl are kept by hash in
+Ubuntu packages and package indexes are kept by hash in
 `~/.cache/hk-fetch` (`FETCH_CACHE_DIR`), shared by all worktrees; files
 unused for two weeks go.
 
