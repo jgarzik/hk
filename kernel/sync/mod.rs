@@ -304,7 +304,7 @@ pub fn might_alloc_fail(size: usize, align: usize) {
 #[cfg(not(any(feature = "lockdep", test)))]
 #[cold]
 fn atomic_sleep(at: &'static core::panic::Location<'static>) {
-    use crate::arch::{CurrentArch, PerCpuOps};
+    use crate::arch::{CurrentArch, HaltOps, PerCpuOps};
     use core::sync::atomic::{AtomicBool, Ordering};
     static REPORTED: AtomicBool = AtomicBool::new(false);
     if REPORTED.swap(true, Ordering::Relaxed) {
@@ -319,4 +319,5 @@ fn atomic_sleep(at: &'static core::panic::Location<'static>) {
         CurrentArch::interrupt_depth(),
         crate::task::percpu::current_tid()
     );
+    CurrentArch::dump_stack();
 }
