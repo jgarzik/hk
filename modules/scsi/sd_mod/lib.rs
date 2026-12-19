@@ -11,11 +11,97 @@
 #[cfg(not(test))]
 extern crate alloc;
 
+use hk_scsi_abi::{HkScsiCompletion, host_status, parse_sense_hdr, sam_status, sense_key};
+
+/// The transport's errors (errno values)
+const EIO: i32 = -5;
+const ETIMEDOUT: i32 = -110;
+
 /// Validate reported SCSI sector size and capacity (Linux `sd_read_capacity`).
 pub fn validate_geometry(blocks: u64, sector_size: u32) -> bool {
     (512..=4096).contains(&sector_size)
         && sector_size.is_power_of_two()
         && blocks.checked_mul(u64::from(sector_size)).is_some()
+}
+
+/// How a command ended: the transport's error, or the completion
+type Outcome = Result<HkScsiCompletion, i32>;
+
+/// The sense data says there is no medium (ASC 3Ah)
+fn no_medium(r: &Outcome) -> bool {
+    matches!(r, Ok(c) if c.sam_status == sam_status::CHECK_CONDITION
+        && parse_sense_hdr(&c.sense, c.sense_len as usize).1 == 0x3a)
+}
+
+/// How often a command that ended in `r` is sent again in all. `io`: a
+/// read, write or cache flush; else a probe command (Linux
+/// scsi_decide_disposition and scsi_io_completion_action with
+/// SD_MAX_RETRIES; sd_spinup_disk's and read_capacity_10's
+/// failure_definitions).
+fn retries(r: &Outcome, io: bool) -> u32 {
+    const SD_MAX_RETRIES: u32 = 5;
+    const PROBE: u32 = 3;
+    const ON_RESET: u32 = 10;
+    let c = match r {
+        // The transport failed once and was reset (DID_ERROR)
+        Err(EIO) => return SD_MAX_RETRIES,
+        Err(ETIMEDOUT) if io => return SD_MAX_RETRIES,
+        Err(_) => return 0,
+        Ok(c) => c,
+    };
+    match c.host_status {
+        host_status::DID_OK => {}
+        host_status::DID_ERROR
+        | host_status::DID_BUS_BUSY
+        | host_status::DID_PARITY
+        | host_status::DID_SOFT_ERROR => return SD_MAX_RETRIES,
+        host_status::DID_TIME_OUT if io => return SD_MAX_RETRIES,
+        _ => return 0,
+    }
+    if c.sam_status == sam_status::GOOD || no_medium(r) {
+        return 0;
+    }
+    if c.sam_status != sam_status::CHECK_CONDITION {
+        // BUSY, TASK SET FULL, TASK ABORTED
+        return if io { SD_MAX_RETRIES } else { PROBE };
+    }
+    let (key, asc, ascq) = parse_sense_hdr(&c.sense, c.sense_len as usize);
+    match (key, asc, ascq) {
+        (sense_key::UNIT_ATTENTION, 0x29, _) if !io => ON_RESET,
+        _ if !io => PROBE,
+        (sense_key::UNIT_ATTENTION | sense_key::ABORTED_COMMAND, ..) => SD_MAX_RETRIES,
+        // Becoming ready
+        (sense_key::NOT_READY, 0x04, 0x01) => SD_MAX_RETRIES,
+        _ => 0,
+    }
+}
+
+/// What to do about a disk whose TEST UNIT READY ended in `r` (Linux
+/// sd_spinup_disk)
+#[derive(Debug, PartialEq, Eq)]
+enum Spin {
+    /// Go on: it is ready, or waiting will not help
+    Done,
+    /// Not ready: START UNIT, then ask each second for at most 100
+    Start,
+    /// "Medium may have changed", as slow USB flash says: ask each
+    /// second for at most 5
+    Wait,
+}
+
+fn spin(r: &Outcome) -> Spin {
+    let c = match r {
+        Ok(c) if c.sam_status == sam_status::CHECK_CONDITION && !no_medium(r) => c,
+        _ => return Spin::Done,
+    };
+    match parse_sense_hdr(&c.sense, c.sense_len as usize) {
+        // Manual intervention; standby; unavailable; sanitize and
+        // depopulation in progress
+        (sense_key::NOT_READY, 0x04, 0x03 | 0x0b | 0x0c | 0x1b | 0x24 | 0x25) => Spin::Done,
+        (sense_key::NOT_READY, ..) => Spin::Start,
+        (sense_key::UNIT_ATTENTION, 0x28, 0x00) => Spin::Wait,
+        _ => Spin::Done,
+    }
 }
 
 #[cfg(not(test))]
@@ -35,7 +121,7 @@ mod ko {
     use hk_mod::gendisk::{
         BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, disk_name, major, register_blkdev,
     };
-    use hk_mod::sync::{Ida, ModuleOwner, mdelay};
+    use hk_mod::sync::{Ida, ModuleOwner, msleep};
     use hk_mod::{try_arc, try_box};
 
     use hk_scsi_abi::{
@@ -45,7 +131,7 @@ mod ko {
         hk_scsi_dev_put, hk_scsi_disk_class, hk_scsi_driver_register, hk_scsi_driver_unregister,
     };
 
-    use super::validate_geometry;
+    use super::{Outcome, Spin, no_medium, retries, spin, validate_geometry};
 
     /// Minors per disk: whole disk + 15 partitions (Linux `SD_MINORS`).
     const SD_MINORS: u16 = 16;
@@ -88,17 +174,26 @@ mod ko {
             ok.then_some(out)
         }
 
-        fn execute(&self, cmd: &HkScsiCmd) -> ModResult<usize> {
-            let mut comp = HkScsiCompletion::default();
-            // SAFETY: `self.raw`, `cmd`, and `comp` are valid.
-            let rc = unsafe { hk_scsi_dev_execute(self.raw, cmd, &raw mut comp) };
-            if rc < 0 {
-                return Err(rc);
+        /// Send `cmd`, again while `retries` says so
+        fn run(&self, cmd: &HkScsiCmd, io: bool) -> Outcome {
+            let mut sent = 0;
+            loop {
+                let mut comp = HkScsiCompletion::default();
+                // SAFETY: `self.raw`, `cmd`, and `comp` are valid.
+                let rc = unsafe { hk_scsi_dev_execute(self.raw, cmd, &raw mut comp) };
+                let r = if rc < 0 { Err(rc) } else { Ok(comp) };
+                if sent >= retries(&r, io) {
+                    return r;
+                }
+                sent += 1;
             }
-            if !comp.is_good() {
-                return Err(EIO);
+        }
+
+        fn execute(&self, cmd: &HkScsiCmd, io: bool) -> ModResult<usize> {
+            match self.run(cmd, io)? {
+                c if c.is_good() => Ok(c.transferred),
+                _ => Err(EIO),
             }
-            Ok(comp.transferred)
         }
     }
 
@@ -144,22 +239,38 @@ mod ko {
         }
     }
 
-    fn sdev_test_unit_ready(sdev: &ScsiDevHandle) -> ModResult<()> {
-        const MAX_RETRIES: u32 = 5;
-        let cmd = HkScsiCmd::no_data(Cdb::test_unit_ready(), 5000);
-        for attempt in 0..MAX_RETRIES {
-            match sdev.execute(&cmd) {
-                Ok(_) => return Ok(()),
-                Err(e) => {
-                    if attempt + 1 < MAX_RETRIES {
-                        mdelay(1);
-                    } else {
-                        return Err(e);
-                    }
-                }
+    /// Wait until the disk can be used (Linux sd_spinup_disk). One that
+    /// does not get ready is probed all the same; ENODEV without a medium
+    fn spinup_disk(sdev: &ScsiDevHandle, name: &str) -> ModResult<()> {
+        let tur = HkScsiCmd::no_data(Cdb::test_unit_ready(), 30000);
+        let mut left = None;
+        loop {
+            let r = sdev.run(&tur, false);
+            if no_medium(&r) {
+                return Err(ENODEV);
             }
+            let max = match spin(&r) {
+                Spin::Done => return Ok(()),
+                Spin::Start => 100,
+                Spin::Wait => 5,
+            };
+            let n = match left {
+                None if max == 100 => {
+                    hk_mod::printkln!("sd {}: Spinning up disk...", name);
+                    let start = HkScsiCmd::no_data(Cdb::start_unit(), 30000);
+                    let _ = sdev.run(&start, false);
+                    max
+                }
+                None => max,
+                Some(0) => {
+                    hk_mod::printkln!("sd {}: not responding", name);
+                    return Ok(());
+                }
+                Some(n) => n,
+            };
+            left = Some(n - 1);
+            msleep(1000);
         }
-        Ok(())
     }
 
     fn sdev_read_capacity(sdev: &ScsiDevHandle) -> ModResult<Capacity> {
@@ -170,7 +281,7 @@ mod ko {
             8,
             5000,
         );
-        sdev.execute(&cmd)?;
+        sdev.execute(&cmd, false)?;
         if data.last_lba() != u32::MAX {
             return Ok(Capacity {
                 blocks: data.total_blocks(),
@@ -179,7 +290,7 @@ mod ko {
         }
         let mut d16 = try_box([0u8; 32])?;
         let cmd16 = HkScsiCmd::read(Cdb::read_capacity_16(), d16.as_mut_ptr(), 32, 5000);
-        sdev.execute(&cmd16)?;
+        sdev.execute(&cmd16, false)?;
         Ok(capacity_16(&d16))
     }
 
@@ -193,7 +304,7 @@ mod ko {
         #[inline(never)]
         fn probe(sdev: ScsiDevHandle, dev_name: &str) -> ModResult<Self> {
             hk_mod::printkln!("sd {}: probing", dev_name);
-            sdev_test_unit_ready(&sdev)?;
+            spinup_disk(&sdev, dev_name)?;
             let cap = sdev_read_capacity(&sdev)?;
             if !validate_geometry(cap.blocks, cap.block_size) {
                 hk_mod::printkln!(
@@ -221,7 +332,7 @@ mod ko {
         }
 
         fn rw(&self, cmd: &HkScsiCmd, expected_len: usize) -> ModResult<usize> {
-            let n = self.sdev.execute(cmd)?;
+            let n = self.sdev.execute(cmd, true)?;
             if n < expected_len {
                 return Err(EIO);
             }
@@ -271,7 +382,7 @@ mod ko {
                 return Err(ENODEV);
             }
             let cmd = HkScsiCmd::no_data(Cdb::synchronize_cache_10(), 60000);
-            self.sdev.execute(&cmd)?;
+            self.sdev.execute(&cmd, true)?;
             Ok(())
         }
 
@@ -647,5 +758,68 @@ mod tests {
         assert!(!validate_geometry(1024, 8192));
         assert!(!validate_geometry(1024, 1500));
         assert!(!validate_geometry(u64::MAX, 512));
+    }
+
+    fn sense(key: u8, asc: u8, ascq: u8) -> Outcome {
+        let (sense, sense_len) = hk_scsi_abi::build_fixed_sense(key, asc, ascq);
+        Ok(HkScsiCompletion {
+            sam_status: sam_status::CHECK_CONDITION,
+            sense_len,
+            sense,
+            ..HkScsiCompletion::default()
+        })
+    }
+
+    fn host(host_status: u16) -> Outcome {
+        Ok(HkScsiCompletion {
+            host_status,
+            ..HkScsiCompletion::default()
+        })
+    }
+
+    #[test]
+    fn a_transport_error_is_retried() {
+        for io in [true, false] {
+            assert_eq!(retries(&Err(EIO), io), 5);
+            assert_eq!(retries(&host(host_status::DID_ERROR), io), 5);
+            assert_eq!(retries(&Err(-19), io), 0, "no device");
+            assert_eq!(retries(&host(host_status::DID_NO_CONNECT), io), 0);
+            assert_eq!(retries(&host(host_status::DID_OK), io), 0, "good");
+        }
+        // A probe command that timed out is not sent again
+        assert_eq!(
+            (
+                retries(&Err(ETIMEDOUT), true),
+                retries(&Err(ETIMEDOUT), false)
+            ),
+            (5, 0)
+        );
+    }
+
+    #[test]
+    fn sense_decides_the_retries() {
+        use sense_key::*;
+        for (r, io, probe) in [
+            (sense(UNIT_ATTENTION, 0x29, 0), 5, 10),
+            (sense(ABORTED_COMMAND, 0, 0), 5, 3),
+            (sense(NOT_READY, 0x04, 0x01), 5, 3),
+            (sense(NOT_READY, 0x3a, 0), 0, 0),
+            (sense(MEDIUM_ERROR, 0x11, 0), 0, 3),
+            (sense(ILLEGAL_REQUEST, 0x20, 0), 0, 3),
+        ] {
+            assert_eq!((retries(&r, true), retries(&r, false)), (io, probe));
+        }
+    }
+
+    #[test]
+    fn spinup() {
+        use sense_key::*;
+        assert_eq!(spin(&host(host_status::DID_OK)), Spin::Done);
+        assert_eq!(spin(&Err(EIO)), Spin::Done);
+        assert_eq!(spin(&sense(NOT_READY, 0x04, 0x02)), Spin::Start);
+        assert_eq!(spin(&sense(NOT_READY, 0x04, 0x03)), Spin::Done);
+        assert_eq!(spin(&sense(NOT_READY, 0x3a, 0)), Spin::Done);
+        assert_eq!(spin(&sense(UNIT_ATTENTION, 0x28, 0)), Spin::Wait);
+        assert_eq!(spin(&sense(UNIT_ATTENTION, 0x29, 0)), Spin::Done);
     }
 }

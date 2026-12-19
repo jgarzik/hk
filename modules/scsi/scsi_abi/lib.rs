@@ -23,6 +23,7 @@ pub mod opcode {
     pub const TEST_UNIT_READY: u8 = 0x00;
     pub const REQUEST_SENSE: u8 = 0x03;
     pub const INQUIRY: u8 = 0x12;
+    pub const START_STOP_UNIT: u8 = 0x1B;
     pub const READ_CAPACITY_10: u8 = 0x25;
     pub const READ_10: u8 = 0x28;
     pub const WRITE_10: u8 = 0x2A;
@@ -136,6 +137,14 @@ impl Cdb {
     pub fn test_unit_ready() -> Self {
         let mut c = Self::new(6);
         c.bytes[0] = opcode::TEST_UNIT_READY;
+        c
+    }
+
+    /// START STOP UNIT: spin the disk up
+    pub fn start_unit() -> Self {
+        let mut c = Self::new(10);
+        c.bytes[0] = opcode::START_STOP_UNIT;
+        c.bytes[4] = 1;
         c
     }
 

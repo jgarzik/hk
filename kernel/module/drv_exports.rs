@@ -889,6 +889,15 @@ pub extern "C" fn hk_mdelay(ms: u64) {
 }
 export_symbol!(hk_mdelay);
 
+/// Sleep for at least `ms` milliseconds, not interruptible (Linux
+/// msleep): thread context.
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_msleep(ms: u64) {
+    // Nobody completes it; a tick more, as the current one is partly over
+    Completion::new().wait_timeout(ms_to_ticks(ms) + 1);
+}
+export_symbol!(hk_msleep);
+
 /// Busy-wait for `us` microseconds.
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_udelay(us: u64) {

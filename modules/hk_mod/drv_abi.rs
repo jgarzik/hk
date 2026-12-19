@@ -825,6 +825,7 @@ unsafe extern "C" {
     // Time, sleep, alloc scopes, IDA, uaccess
     pub fn hk_monotonic_ns() -> u64;
     pub fn hk_mdelay(ms: u64);
+    pub fn hk_msleep(ms: u64);
     pub fn hk_udelay(us: u64);
     pub fn hk_might_sleep();
     pub fn hk_with_gfp_atomic(
