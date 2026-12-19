@@ -14,9 +14,10 @@ use crate::net::nl::{
     AF_INET, IFA_LOCAL, Nl, RT_TABLE_MAIN, RTA_GATEWAY, RTA_OIF, RTM_GETADDR, RTM_GETROUTE,
     RTM_NEWADDR, RTM_NEWROUTE, Req, addr as nl_addr, ifaddr, net_setup_eth0, rtmsg,
 };
+use crate::net::packet::{ETH_P_IP, bound};
 use hk_syscall::{
-    O_CLOEXEC, POLLIN, PollFd, SIGKILL, sys_close, sys_dup3, sys_execve, sys_exit, sys_fork,
-    sys_kill, sys_pipe2, sys_poll, sys_read, sys_wait4, sys_write,
+    O_CLOEXEC, POLLIN, PollFd, SIGKILL, SOCK_DGRAM, SOCK_NONBLOCK, sys_close, sys_dup3, sys_execve,
+    sys_exit, sys_fork, sys_kill, sys_pipe2, sys_poll, sys_read, sys_wait4, sys_write,
 };
 
 /// Captured output size
@@ -371,8 +372,82 @@ fn default_gw(nl: &mut Nl, index: u32) -> Option<[u8; 4]> {
     gw
 }
 
+fn udhcpc() -> Run {
+    bb(
+        &[
+            b"udhcpc\0",
+            b"-f\0",
+            b"-n\0",
+            b"-q\0",
+            b"-i\0",
+            b"eth0\0",
+            b"-s\0",
+            b"/etc/udhcpc.sh\0",
+        ],
+        30_000,
+    )
+}
+
+/// The DHCP server's datagrams a packet socket saw
+#[derive(Default)]
+struct Replies {
+    seen: i64,
+    /// Good ones with UDP checksum 0xffff
+    ffff: i64,
+}
+
+impl Replies {
+    /// busybox 1.36 drops a good datagram whose UDP checksum computes to
+    /// 0, sent as 0xffff (RFC 768): d4_recv_raw_packet compares the two.
+    /// udhcpc keeps its random transaction ID over its retries, and
+    /// slirp's offers (and its ACKs) differ in nothing else: with one ID
+    /// in 65536 none is ever taken, on any kernel
+    fn refused(&self) -> bool {
+        self.ffff > 0
+    }
+}
+
+/// The UDP datagram of IPv4 packet `p` sums to 0 without its checksum
+/// field, pseudo-header included
+fn udp_sum_is_zero(p: &[u8], udp: usize) -> bool {
+    let len = usize::from(u16::from_be_bytes([p[udp + 4], p[udp + 5]]));
+    let Some(d) = p.get(udp..udp + len) else {
+        return false;
+    };
+    let words = |b: &[u8]| -> u32 {
+        b.chunks(2)
+            .map(|w| u32::from(w[0]) << 8 | u32::from(*w.get(1).unwrap_or(&0)))
+            .sum()
+    };
+    let mut sum = words(&p[12..20]) + 17 + len as u32 + words(&d[..6]) + words(&d[8..]);
+    while sum > 0xffff {
+        sum = (sum >> 16) + (sum & 0xffff);
+    }
+    sum == 0xffff
+}
+
+/// What packet socket `fd` (from the IP header) has queued
+fn replies(fd: i32) -> Replies {
+    let mut r = Replies::default();
+    let mut b = [0u8; 1024];
+    loop {
+        let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+        if n < 28 {
+            return r;
+        }
+        let p = &b[..n as usize];
+        let udp = usize::from(p[0] & 0xf) * 4;
+        if p[9] != 17 || udp < 20 || udp + 8 > p.len() || p[udp..udp + 4] != [0, 67, 0, 68] {
+            continue;
+        }
+        r.seen += 1;
+        r.ffff += i64::from(p[udp + 6..udp + 8] == [0xff, 0xff] && udp_sum_is_zero(p, udp));
+    }
+}
+
 /// DHCP from scratch: with eth0's address (and so its routes) removed,
-/// `udhcpc` gets slirp's lease and /etc/udhcpc.sh configures it
+/// `udhcpc` gets slirp's lease and /etc/udhcpc.sh configures it. Run
+/// again only if it was sent a reply it cannot take
 fn test_udhcpc(eth: u32) {
     const N: &[u8] = b"BUSYBOX_UDHCPC";
     let Some(mut nl) = Nl::open() else {
@@ -385,23 +460,24 @@ fn test_udhcpc(eth: u32) {
         println(b":FAIL eth0 still configured after flush");
         return;
     }
-    let r = bb(
-        &[
-            b"udhcpc\0",
-            b"-f\0",
-            b"-n\0",
-            b"-q\0",
-            b"-i\0",
-            b"eth0\0",
-            b"-s\0",
-            b"/etc/udhcpc.sh\0",
-        ],
-        30_000,
-    );
+    let tap = bound(SOCK_DGRAM | SOCK_NONBLOCK, ETH_P_IP, eth as i32);
+    let mut r = udhcpc();
+    let mut got = replies(tap);
+    if !r.ok() && got.refused() {
+        println(b"udhcpc: a reply's UDP checksum is 0xffff, which it refuses: once more");
+        r = udhcpc();
+        got = replies(tap);
+    }
+    sys_close(tap as u64);
     let plen = addr_plen(&mut nl, eth, [10, 0, 2, 15]);
     let gw = default_gw(&mut nl, eth);
     let pass = r.ok() && plen == Some(24) && gw == Some([10, 0, 2, 2]);
     report(N, pass, &r);
+    if !pass {
+        print(b"  DHCP replies that reached eth0: ");
+        print_num(got.seen);
+        println(b"");
+    }
     let r = bb(&[b"cat\0", b"/etc/resolv.conf\0"], 10_000);
     report(b"BUSYBOX_RESOLV_CONF", r.has(b"nameserver 10.0.2.3"), &r);
 }
