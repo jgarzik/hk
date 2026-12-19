@@ -65,13 +65,20 @@ pub mod icmp_type {
 
 /// Codes
 pub mod code {
+    pub const NET_UNREACH: u8 = 0;
     pub const HOST_UNREACH: u8 = 1;
     pub const PROT_UNREACH: u8 = 2;
     pub const PORT_UNREACH: u8 = 3;
     pub const FRAG_NEEDED: u8 = 4;
+    /// A strict source route cannot be followed
+    pub const SR_FAILED: u8 = 5;
+    pub const PKT_FILTERED: u8 = 13;
     /// Highest unreachable code (NR_ICMP_UNREACH)
     pub const MAX_UNREACH: u8 = 15;
-    /// Time exceeded: fragment reassembly
+    /// Redirect: for the host
+    pub const REDIR_HOST: u8 = 1;
+    /// Time exceeded: the TTL; fragment reassembly
+    pub const EXC_TTL: u8 = 0;
     pub const EXC_FRAGTIME: u8 = 1;
 }
 

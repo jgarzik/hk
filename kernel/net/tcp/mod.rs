@@ -1470,11 +1470,6 @@ impl TcpSock {
     /// tcp_syncookies is 2); true if a cookie answers. The first time,
     /// a warning (not with tcp_syncookies 2; net_info_ratelimited)
     fn syn_flood_action(&self, syncookies: u8) -> bool {
-        use crate::util::ratelimit::{
-            DEFAULT_RATELIMIT_BURST, DEFAULT_RATELIMIT_INTERVAL, RatelimitState,
-        };
-        static NET_RATELIMIT: RatelimitState =
-            RatelimitState::new(DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
         let want = syncookies != 0;
         let (mib, msg) = if want {
             (LINUX_MIB_TCPREQQFULLDOCOOKIES, "Sending cookies")
@@ -1484,7 +1479,7 @@ impl TcpSock {
         self.sk.net.mib.net.inc(mib);
         if syncookies != 2
             && !self.synflood_warned.swap(true, Ordering::Relaxed)
-            && NET_RATELIMIT.ratelimit("net_ratelimit")
+            && crate::net::net_ratelimit()
         {
             let a = self.inet.get();
             crate::printkln!(

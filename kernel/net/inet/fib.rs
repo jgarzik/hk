@@ -296,6 +296,17 @@ impl FibEntry {
         }
     }
 
+    /// Scope of the nexthop a lookup of `key` found: RT_SCOPE_HOST or
+    /// narrower for a destination on the link itself (Linux
+    /// FIB_RES_NHC(res)->nhc_scope)
+    pub fn nhc_scope(&self, key: &FlowKey) -> u8 {
+        let s = match &self.nh_obj {
+            Some(nh) => nh.good_scope(key),
+            None => self.nexthops.iter().find(|h| h.good(key)).map(|h| h.scope),
+        };
+        s.unwrap_or(RT_SCOPE_UNIVERSE)
+    }
+
     /// Number of nexthops on this route (Linux `fib_info_num_path`).
     pub fn nh_count(&self) -> usize {
         if let Some(ref nh) = self.nh_obj {
@@ -735,6 +746,9 @@ pub struct Fib {
     tables: RcuList<TableLink>,
     /// The routing rules (Linux net->ipv4.rules_ops)
     pub rules: crate::net::fib_rules::FibRules,
+    /// A local route was added by hand, to any table: the addresses alone
+    /// no longer tell what is ours (Linux fib_has_custom_local_routes)
+    custom_local: AtomicBool,
 }
 
 impl Fib {
@@ -743,7 +757,25 @@ impl Fib {
         tables.push_back(FibTable::new(RT_TABLE_MAIN)?);
         tables.push_back(FibTable::new(RT_TABLE_LOCAL)?);
         let rules = crate::net::inet::fib_rules::fib4_rules_init()?;
-        Ok(Self { tables, rules })
+        Ok(Self {
+            tables,
+            rules,
+            custom_local: AtomicBool::new(false),
+        })
+    }
+
+    /// A route of type `rtype` was added by request (Linux
+    /// inet_rtm_newroute): its type counts, not its table
+    pub fn user_route(&self, rtype: u8) {
+        if rtype == RouteType::Local as u8 {
+            self.custom_local.store(true, Relaxed);
+        }
+    }
+
+    /// Rules or local routes other than the kernel's own were ever made
+    /// (Linux fib_has_custom_local_routes, fib4_has_custom_rules)
+    pub fn custom(&self) -> bool {
+        self.custom_local.load(Relaxed) || self.rules.custom.load(Relaxed)
     }
 
     /// Table `id` exists (Linux fib_get_table != NULL)

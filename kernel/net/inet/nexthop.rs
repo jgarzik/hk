@@ -118,6 +118,10 @@ impl Nexthop {
     }
 
     /// Snapshot the current [`NhKind`] handle (lock-free after `Arc::clone`).
+    pub fn kind(&self) -> Arc<NhKind> {
+        Arc::clone(&self.inner.read())
+    }
+
     /// It, or a member of the group it is, goes out of device `oif`
     /// (Linux nexthop_uses_dev)
     pub fn uses_oif(&self, oif: u32) -> bool {
@@ -127,8 +131,13 @@ impl Nexthop {
         }
     }
 
-    pub fn kind(&self) -> Arc<NhKind> {
-        Arc::clone(&self.inner.read())
+    /// The scope of it, or of the first member of the group, that may
+    /// be used for `key`
+    pub fn good_scope(&self, key: &fib::FlowKey) -> Option<u8> {
+        match self.kind().as_ref() {
+            NhKind::Single(e) => self.any_good(key).then_some(e.scope),
+            NhKind::Group(g) => g.members.iter().find_map(|m| m.nh.good_scope(key)),
+        }
     }
 
     pub fn is_group(&self) -> bool {

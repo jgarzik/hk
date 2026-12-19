@@ -14,8 +14,11 @@ use crate::net::KernelError;
 use crate::net::NetNamespace;
 use crate::net::arp;
 use crate::net::ethernet::{self, ETH_ALEN, EtherType};
+use crate::net::inet::fib::RouteType;
 use crate::net::inet::frag::Defrag;
-use crate::net::inet::route::{self, IpInput};
+use crate::net::inet::route::{self, OutKey};
+use crate::net::inet::rt_input::{self, InKey, Input};
+use crate::net::inet::{forward, options};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 use crate::net::tcp;
@@ -314,26 +317,39 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
             Ipv4Addr::from_be_bytes([h[16], h[17], h[18], h[19]]),
         )
     };
-    // Input route (Linux ip_route_input_slow): local delivery only, no
-    // forwarding; martians and frames for other hosts are dropped
-    // A looped broadcast keeps its output route (Linux skb_valid_dst)
+    // Linux skb_valid_dst: what lo loops back keeps its output route: a
+    // broadcast or an address the sender's lookup found local, or a
+    // packet we pass on
     let looped = skb.pkt_type == ethernet::PktType::Loopback;
-    let rt = if looped {
-        IpInput::Broadcast
-    } else {
-        route::input(&net, saddr, daddr, &dev)
+    let forwarded = core::mem::take(&mut skb.ip_forwarded) && dev.is_loopback();
+    let key = InKey {
+        dev: &dev,
+        saddr,
+        daddr,
+        k: in_key(&skb, ihl),
+        ip: true,
     };
-    skb.ip_bcast = match rt {
-        IpInput::Local => false,
-        IpInput::Broadcast => true,
-        IpInput::HostUnreach => {
-            // Linux ip_error on a host that does not forward
-            net.mib.ip.inc(IPSTATS_MIB_INADDRERRORS);
-            return;
+    let mut rt = if looped {
+        Route::Broadcast
+    } else if forwarded {
+        rt_input::forwarded_to_lo(&net, &key).into()
+    } else if dev.is_loopback() {
+        match loopback(&net, saddr, daddr) {
+            Some(r) => r,
+            None => return,
         }
-        IpInput::Drop(_) => return,
+    } else {
+        rt_input::input(&net, &key).into()
     };
-    if skb.ip_bcast {
+    if matches!(rt, Route::Drop) {
+        return;
+    }
+    if ihl > IP_HLEN_MIN && !ip_rcv_options(&net, &key, &mut skb, ihl, &mut rt) {
+        return;
+    }
+    skb.ip_bcast = matches!(rt, Route::Broadcast);
+    let bc_forward = matches!(&rt, Route::Forward(rt, _) if rt.rtype == RouteType::Broadcast);
+    if skb.ip_bcast || bc_forward {
         // Linux ip_rcv_finish_core: RTN_BROADCAST route
         net.mib.ip.upd_po(
             IPSTATS_MIB_INBCASTPKTS,
@@ -341,8 +357,13 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
             skb.len(),
         );
     }
-    if ihl > IP_HLEN_MIN && !ip_rcv_options(&net, &dev, &mut skb, ihl) {
-        return;
+    match rt {
+        Route::Forward(rt, redirect) => {
+            return forward::ip_forward(&net, skb, &rt, redirect);
+        }
+        Route::Error(e) => return forward::ip_error(&net, skb, e),
+        Route::Drop => return,
+        Route::Local | Route::Broadcast => {}
     }
     let fo = u16::from_be_bytes([skb.head()[6], skb.head()[7]]);
     if fo & 0x3fff == 0 {
@@ -355,6 +376,62 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     if let Defrag::Whole(whole) = net.frags.add(&net, skb) {
         net.mib.ip.inc(IPSTATS_MIB_REASMOKS);
         ip_local_deliver(whole);
+    }
+}
+
+/// Where a received packet goes (Linux the input of its dst)
+enum Route {
+    Local,
+    Broadcast,
+    Forward(route::Rtable, bool),
+    Error(KernelError),
+    Drop,
+}
+
+impl From<Input> for Route {
+    fn from(i: Input) -> Self {
+        match i {
+            Input::Local(_) => Self::Local,
+            Input::Broadcast(_) => Self::Broadcast,
+            Input::Forward(rt, redirect) => Self::Forward(rt, redirect),
+            Input::Error(e) => Self::Error(e),
+            Input::Drop(_) => Self::Drop,
+        }
+    }
+}
+
+/// Where a packet on lo goes: it is our own, routed as it was sent
+fn loopback(net: &NetNamespace, saddr: Ipv4Addr, daddr: Ipv4Addr) -> Option<Route> {
+    if daddr.is_multicast() || saddr.is_multicast() || saddr.is_broadcast() {
+        return None;
+    }
+    if daddr.is_unspecified() && !saddr.is_unspecified() {
+        return None;
+    }
+    Some(match net.fib.addr_type(daddr) {
+        RouteType::Broadcast => Route::Broadcast,
+        _ => Route::Local,
+    })
+}
+
+/// What rules and nexthops may look at in `skb`, a packet with a header
+/// of `ihl` bytes; only a first fragment has ports (Linux
+/// fib4_rules_early_flow_dissect)
+fn in_key(skb: &SkBuff, ihl: usize) -> OutKey {
+    let h = skb.head();
+    let ports = matches!(h[9], IPPROTO_TCP | IPPROTO_UDP) && h[6] & 0x1f == 0 && h[7] == 0;
+    let port = |at: usize| match h.get(ihl + at..ihl + at + 2) {
+        Some(p) if ports => u16::from_be_bytes([p[0], p[1]]),
+        _ => 0,
+    };
+    OutKey {
+        // Linux ip4h_dscp
+        tos: h[1] & 0xfc,
+        mark: skb.mark,
+        proto: h[9],
+        sport: port(0),
+        dport: port(2),
+        ..Default::default()
     }
 }
 
@@ -407,38 +484,18 @@ fn ip_rcv_core(net: &NetNamespace, skb: &mut SkBuff) -> Option<usize> {
 /// A received header's options (Linux ip_rcv_options): compiled, our
 /// record route and timestamp slots filled (the checksum redone); a
 /// malformed set is answered with a parameter problem and dropped
-/// (InHdrErrors). A source-routed packet is dropped unless both "all"
-/// and its device accept source routes (IN_DEV_SOURCE_ROUTE) and its
-/// route is spent: hk does not forward, so one with hops left is
-/// dropped (Linux ip_options_rcv_srr routes it on). Whether to go on.
+/// (InHdrErrors). Whether to go on.
 #[cold]
 #[inline(never)]
 fn ip_rcv_options(
     net: &NetNamespace,
-    dev: &crate::net::NetDevice,
+    key: &InKey<'_>,
     skb: &mut SkBuff,
     ihl: usize,
+    rt: &mut Route,
 ) -> bool {
-    use crate::net::inet::devconf::ci;
-    use crate::net::inet::options;
-    let h = skb.head();
-    let saddr = Ipv4Addr::from_be_bytes([h[12], h[13], h[14], h[15]]);
-    let daddr = Ipv4Addr::from_be_bytes([h[16], h[17], h[18], h[19]]);
-    // Linux fib_compute_spec_dst: the address the packet was for, or
-    // ours facing the sender
-    let spec = || {
-        if net.fib.addr_type(daddr) == crate::net::inet::fib::RouteType::Local {
-            daddr
-        } else {
-            crate::net::inet::ifaddr::inet_select_addr(
-                net,
-                dev,
-                saddr,
-                crate::net::inet::ifaddr::RT_SCOPE_UNIVERSE,
-            )
-            .unwrap_or_default()
-        }
-    };
+    let local = matches!(rt, Route::Local);
+    let spec = || rt_input::spec_dst(net, key, local);
     let at = |a| net.fib.addr_type(a);
     let rcv = options::Rcv { spec_dst: &spec };
     // A clone may share the header (Linux ip_rcv_options: skb_cow)
@@ -446,41 +503,95 @@ fn ip_rcv_options(
         net.mib.ip.inc(IPSTATS_MIB_INDISCARDS);
         return false;
     };
-    let m = match options::compile(&mut h[..ihl], &rcv, &at) {
-        Ok(m) => m,
+    match options::compile(&mut h[..ihl], &rcv, &at) {
+        Ok(m) => skb.ip_opt = m,
         Err(pp) => {
             net.mib.ip.inc(IPSTATS_MIB_INHDRERRORS);
-            skb.mark_network_header();
-            if let Some(o) = crate::net::icmp::Offender::of(skb) {
-                let info = (u32::from(pp) << 24).to_be_bytes();
-                let ty = crate::net::icmp::icmp_type::PARAMETERPROB;
-                crate::net::icmp::icmp_send(net, &o, ty, 0, info);
-            }
+            param_prob(net, skb, pp);
             return false;
         }
-    };
-    if m.is_changed
-        && let Some(h) = skb.head_mut()
-    {
-        h[10] = 0;
-        h[11] = 0;
-        let c = ip_checksum(&h[..ihl]);
+    }
+    let go = skb.ip_opt.srr == 0 || ip_rcv_srr(net, key, skb, ihl, rt);
+    if skb.ip_opt.is_changed {
+        let Some(h) = skb.head_mut() else {
+            net.mib.ip.inc(IPSTATS_MIB_INDISCARDS);
+            return false;
+        };
+        let h = &mut h[..ihl];
+        h[10..12].fill(0);
+        let c = ip_checksum(h);
         h[10..12].copy_from_slice(&c.to_be_bytes());
     }
+    go
+}
+
+/// Tell the sender of `skb` that byte `at` of its header is wrong
+fn param_prob(net: &NetNamespace, skb: &mut SkBuff, at: u8) {
+    skb.mark_network_header();
+    if let Some(o) = crate::net::icmp::Offender::of(skb) {
+        let ty = crate::net::icmp::icmp_type::PARAMETERPROB;
+        crate::net::icmp::icmp_send(net, &o, ty, 0, [at, 0, 0, 0]);
+    }
+}
+
+/// A source-routed packet: accepted only where "all" and its device
+/// both say so (Linux IN_DEV_SOURCE_ROUTE), then followed to its next
+/// hop, whose route replaces `rt` (Linux ip_options_rcv_srr). Whether
+/// to go on.
+fn ip_rcv_srr(
+    net: &NetNamespace,
+    key: &InKey<'_>,
+    skb: &mut SkBuff,
+    ihl: usize,
+    rt: &mut Route,
+) -> bool {
+    use crate::net::inet::devconf::{self, ci};
+    let cnf = &key.dev.in_dev().cnf;
+    if !devconf::andconf(net, cnf, ci::ACCEPT_SOURCE_ROUTE) {
+        if devconf::orconf(net, cnf, ci::LOG_MARTIANS) && crate::net::net_ratelimit() {
+            crate::printkln!("IPv4: source route option {} -> {}", key.saddr, key.daddr);
+        }
+        return false;
+    }
+    if skb.pkt_type != ethernet::PktType::Host {
+        return false;
+    }
+    match rt {
+        Route::Local => {}
+        // Only a loose route passes through a host it does not name
+        Route::Forward(r, _) if r.rtype == RouteType::Unicast => {
+            if skb.ip_opt.is_strictroute {
+                param_prob(net, skb, 16);
+            }
+            return !skb.ip_opt.is_strictroute;
+        }
+        _ => return false,
+    }
+    let mut m = skb.ip_opt;
+    let mut to = |hop| {
+        let r = rt_input::input(net, &InKey { daddr: hop, ..*key });
+        let local = match &r {
+            Input::Local(_) => true,
+            Input::Forward(r, _) if r.rtype == RouteType::Unicast => false,
+            _ => return None,
+        };
+        *rt = r.into();
+        Some(local)
+    };
+    let Some(h) = skb.head_mut() else {
+        net.mib.ip.inc(IPSTATS_MIB_INDISCARDS);
+        return false;
+    };
+    let r = options::rcv_srr(&mut h[..ihl], &mut m, &mut to);
     skb.ip_opt = m;
-    if m.srr != 0 {
-        let all = net.devconf_all.get(ci::ACCEPT_SOURCE_ROUTE) != 0;
-        let mine = dev.in_dev().cnf.get(ci::ACCEPT_SOURCE_ROUTE) != 0;
-        let s = usize::from(m.srr);
-        let h = skb.head();
-        // Linux ip_options_rcv_srr: unicast to us only; a spent route
-        // (pointer past its length) is delivered here
-        let spent = usize::from(h[s + 2]) > usize::from(h[s + 1]);
-        if !(all && mine) || skb.pkt_type != crate::net::ethernet::PktType::Host || !spent {
-            return false;
+    match r {
+        options::Srr::Done | options::Srr::Next => true,
+        options::Srr::Drop => false,
+        options::Srr::Bad(at) => {
+            param_prob(net, skb, at);
+            false
         }
     }
-    true
 }
 
 /// Deliver a whole datagram for us to its protocol (Linux
@@ -833,6 +944,10 @@ pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelErro
         return Err(KernelError::MessageTooLong);
     }
     let payload = skb.view().skip(ihl);
+    // One passing through may itself be a fragment: its place in the
+    // whole, and whether more follow it, stay
+    let fo = u16::from_be_bytes([pkt[6], pkt[7]]);
+    let (start, mf) = (fo & 0x1fff, fo & 0x2000);
     // Later fragments repeat only the copied options (Linux
     // ip_options_fragment after the first)
     let mut later = [0u8; 60];
@@ -856,7 +971,7 @@ pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelErro
         }
         let h = f.head_mut().ok_or(KernelError::OutOfMemory)?;
         h[2..4].copy_from_slice(&((ihl + len) as u16).to_be_bytes());
-        let fo = (off / 8) as u16 | if more { 0x2000 } else { 0 };
+        let fo = (start + (off / 8) as u16) | if more { 0x2000 } else { mf };
         h[6..8].copy_from_slice(&fo.to_be_bytes());
         h[10] = 0;
         h[11] = 0;
@@ -865,6 +980,10 @@ pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelErro
         f.dev = skb.dev.clone();
         f.saddr = skb.saddr;
         f.daddr = skb.daddr;
+        // Linux ip_copy_metadata
+        f.mark = skb.mark;
+        f.priority = skb.priority;
+        f.ip_forwarded = skb.ip_forwarded;
         // Linux __ip_append_data marks the first skb only
         f.dst_pending_confirm = off == 0 && skb.dst_pending_confirm;
         // Linux ip_frag_next: skb_set_owner_w(skb2, skb->sk)

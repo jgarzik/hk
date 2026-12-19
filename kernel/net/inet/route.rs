@@ -1,9 +1,9 @@
-//! IPv4 input/output routing (Linux net/ipv4/route.c, without a route
+//! IPv4 output routing and what routes learn (Linux net/ipv4/route.c, without a route
 //! cache: every call consults the FIB)
 //!
 //! `output()` picks the device, next hop and source address for a locally
-//! generated packet (Linux ip_route_output_key_hash_rcu); `input()`
-//! classifies a received one (Linux ip_route_input_slow, no forwarding).
+//! generated packet (Linux ip_route_output_key_hash_rcu); received ones
+//! are routed in `rt_input`.
 //! Learned path MTUs are exceptions on the route's nexthop (Linux
 //! fib_nh_exception): chains per nexthop read under RCU, written under
 //! the leaf spin lock `FNHE_LOCK`. A write to net.ipv4.route.flush
@@ -20,6 +20,7 @@ use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::inet::fib::{FibEntry, FlowKey, RouteType};
 use crate::net::inet::ifaddr::{RT_SCOPE_LINK, inet_select_addr, ip_dev_find};
+use crate::net::inet::nexthop::SelectedNh;
 use crate::net::ipv4::Ipv4Addr;
 use crate::sync::rcu::RcuHead;
 use crate::util::error::KernelError;
@@ -54,6 +55,23 @@ pub struct Rtable {
 }
 
 impl Rtable {
+    /// The route of a packet to `daddr` passing through us by way of
+    /// `nh`, a nexthop of `res` (Linux __mkroute_input's rt_set_nexthop)
+    pub fn through(res: Arc<FibEntry>, nh: SelectedNh, daddr: Ipv4Addr) -> Self {
+        Self {
+            mtu: nh.dev.mtu(),
+            dev: nh.dev,
+            rtype: res.rtype,
+            saddr: Ipv4Addr(0),
+            daddr,
+            gateway: nh.gateway,
+            table: res.table,
+            mtu_locked: false,
+            fi: Some(res),
+            nh_exceptions: Some(nh.exceptions),
+        }
+    }
+
     /// Next hop to resolve on the link
     pub fn nexthop(&self) -> Ipv4Addr {
         self.gateway.unwrap_or(self.daddr)
@@ -77,28 +95,6 @@ pub fn confirm_neigh(rt: &Rtable, daddr: Ipv4Addr) {
         None => daddr,
     };
     crate::net::arp::arp_tbl().confirm_key(&rt.dev, &crate::net::neigh::key4(key));
-}
-
-/// The output device of `net`'s forwarding route for `daddr` (Linux
-/// ip_route_input_slow's fib_lookup with forwarding on: an RTN_UNICAST
-/// result's FIB_RES_DEV); None for a martian destination or a route of
-/// another type
-pub fn input_fwd(net: &NetNamespace, daddr: Ipv4Addr) -> Option<Arc<NetDevice>> {
-    if daddr.is_unspecified() || daddr.is_broadcast() || daddr.is_multicast() || daddr.is_loopback()
-    {
-        return None;
-    }
-    let key = FlowKey {
-        daddr,
-        oif: 0,
-        scope: crate::net::inet::ifaddr::RT_SCOPE_UNIVERSE,
-        ..Default::default()
-    };
-    let e = net.fib.lookup(&key).ok()?;
-    if e.rtype != RouteType::Unicast {
-        return None;
-    }
-    e.select_nh(&key, net.hash_mix).ok().map(|nh| nh.dev)
 }
 
 /// lo's index (Linux LOOPBACK_IFINDEX): the input interface of an
@@ -145,19 +141,33 @@ pub fn output_key(
     k: &OutKey,
 ) -> Result<Rtable, KernelError> {
     let mut rt = output_fib(net, daddr, saddr, oif, k)?;
-    // Linux __mkroute_output: find_exception on the nexthop, then
-    // rt_bind_exception
-    let genid = fnhe_genid(net);
-    if rt.rtype == RouteType::Unicast
-        && let Some(m) = rt
-            .nh_exceptions
-            .as_ref()
-            .and_then(|ex| ex.find(rt.daddr, genid))
-    {
+    if rt.rtype == RouteType::Unicast {
+        bind_exception(net, &mut rt);
+    }
+    Ok(rt)
+}
+
+/// Give `rt` what was learned of its destination (Linux find_exception
+/// on the nexthop, then rt_bind_exception)
+pub fn bind_exception(net: &NetNamespace, rt: &mut Rtable) {
+    let Some(ex) = &rt.nh_exceptions else {
+        return;
+    };
+    if let Some(m) = ex.find(rt.daddr, fnhe_genid(net)) {
         rt.mtu = rt.mtu.min(m.mtu);
         rt.mtu_locked = m.locked;
     }
-    Ok(rt)
+}
+
+/// The source address for the route `key` finds (Linux
+/// fib_result_prefsrc of a fib_lookup)
+pub fn prefsrc(net: &NetNamespace, key: &FlowKey) -> Option<Ipv4Addr> {
+    let res = net.fib.lookup(key).ok()?;
+    if res.prefsrc.is_some() {
+        return res.prefsrc;
+    }
+    let nh = res.select_nh(key, net.hash_mix).ok()?;
+    inet_select_addr(net, &nh.dev, nh.gateway.unwrap_or_default(), res.scope)
 }
 
 fn output_fib(
@@ -265,135 +275,6 @@ fn output_fib(
     rt.fi = Some(res);
     rt.nh_exceptions = Some(nh.exceptions);
     Ok(rt)
-}
-
-/// Simulate an incoming packet route lookup (`ip route get ... iif <dev>`,
-/// Linux `ip_route_input_slow` called from `inet_rtm_getroute`).
-pub fn input_key(
-    net: &NetNamespace,
-    daddr: Ipv4Addr,
-    saddr: Ipv4Addr,
-    iif: u32,
-    k: &OutKey,
-) -> Result<Rtable, KernelError> {
-    use crate::net::inet::devconf::ci;
-
-    let in_dev = net.dev_get_by_index(iif).ok_or(KernelError::NoDevice)?;
-    let lo = || net.loopback().ok_or(KernelError::NetworkUnreachable);
-
-    // Martian source / destination checks (Linux ip_route_input_slow).
-    if saddr.is_multicast() || saddr.is_broadcast() {
-        return Err(KernelError::InvalidArgument);
-    }
-    if daddr.is_broadcast() || (saddr.is_unspecified() && daddr.is_unspecified()) {
-        let dev = lo()?;
-        let mtu = dev.mtu();
-        return Ok(Rtable {
-            dev,
-            rtype: RouteType::Broadcast,
-            saddr: Ipv4Addr(0),
-            daddr,
-            gateway: None,
-            table: crate::net::inet::fib::RT_TABLE_LOCAL,
-            mtu,
-            mtu_locked: false,
-            fi: None,
-            nh_exceptions: None,
-        });
-    }
-    if saddr.is_unspecified() || daddr.is_unspecified() {
-        return Err(KernelError::InvalidArgument);
-    }
-    let route_localnet = in_dev.in_dev().cnf.get(ci::ROUTE_LOCALNET) != 0;
-    if !in_dev.is_loopback() && !route_localnet && (saddr.is_loopback() || daddr.is_loopback()) {
-        return Err(KernelError::InvalidArgument);
-    }
-    if daddr.is_multicast() {
-        let dev = lo()?;
-        let mtu = dev.mtu();
-        return Ok(Rtable {
-            dev,
-            rtype: RouteType::Multicast,
-            saddr: Ipv4Addr(0),
-            daddr,
-            gateway: None,
-            table: 0,
-            mtu,
-            mtu_locked: false,
-            fi: None,
-            nh_exceptions: None,
-        });
-    }
-
-    let fwd = in_dev.in_dev().cnf.get(ci::FORWARDING) != 0;
-    let key = FlowKey {
-        daddr,
-        saddr,
-        oif: 0,
-        iif,
-        tos: k.tos,
-        mark: k.mark,
-        uid: k.uid,
-        proto: k.proto,
-        sport: k.sport,
-        dport: k.dport,
-        ..Default::default()
-    };
-    let e = match net.fib.lookup(&key) {
-        Ok(e) => e,
-        Err(err) => {
-            if !fwd {
-                return Err(KernelError::HostUnreachable);
-            }
-            return Err(err);
-        }
-    };
-
-    match e.rtype {
-        RouteType::Local | RouteType::Broadcast => {
-            // Linux ip_rt_get_dev: VRF master if any, else loopback_dev (lo).
-            let dev = lo()?;
-            let mtu = dev.mtu();
-            Ok(Rtable {
-                dev,
-                rtype: e.rtype,
-                saddr: Ipv4Addr(0),
-                daddr,
-                gateway: None,
-                table: e.table,
-                mtu,
-                mtu_locked: false,
-                fi: Some(e),
-                nh_exceptions: None,
-            })
-        }
-        RouteType::Unicast => {
-            if !fwd {
-                return Err(KernelError::HostUnreachable);
-            }
-            let nh = e.select_nh(&key, net.hash_mix)?;
-            let mut mtu = nh.dev.mtu();
-            let genid = fnhe_genid(net);
-            let mut mtu_locked = false;
-            if let Some(m) = nh.exceptions.find(daddr, genid) {
-                mtu = mtu.min(m.mtu);
-                mtu_locked = m.locked;
-            }
-            Ok(Rtable {
-                dev: nh.dev,
-                rtype: RouteType::Unicast,
-                saddr: Ipv4Addr(0),
-                daddr,
-                gateway: nh.gateway,
-                table: e.table,
-                mtu,
-                mtu_locked,
-                fi: Some(e),
-                nh_exceptions: Some(nh.exceptions),
-            })
-        }
-        _ => Err(KernelError::InvalidArgument),
-    }
 }
 
 /// Validate a caller-chosen source address (Linux
@@ -729,215 +610,12 @@ pub fn rtcache_flush(net: &NetNamespace, _: &str) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Input routing decision for a received IPv4 packet
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IpInput {
-    /// Unicast to one of our addresses
-    Local,
-    /// Limited (255.255.255.255) or a local-table broadcast address
-    Broadcast,
-    /// Not ours, and we do not forward (Linux no_route with
-    /// forwarding off: an RTN_UNREACHABLE dst, -EHOSTUNREACH, whose
-    /// ip_error counts InAddrErrors)
-    HostUnreach,
-    /// Dropped (reason, for debugging)
-    Drop(&'static str),
-}
-
-/// Classify a packet received on `dev` (Linux ip_route_input_slow,
-/// route_localnet=0, no forwarding, no multicast routing yet)
-pub fn input(net: &NetNamespace, saddr: Ipv4Addr, daddr: Ipv4Addr, dev: &NetDevice) -> IpInput {
-    classify_in(net, saddr, daddr, dev.is_loopback())
-}
-
-/// `classify` against `net`'s tables and addresses
-pub fn classify_in(
-    net: &NetNamespace,
-    saddr: Ipv4Addr,
-    daddr: Ipv4Addr,
-    loopback: bool,
-) -> IpInput {
-    classify(
-        saddr,
-        daddr,
-        loopback,
-        |a| net.fib.addr_type(a),
-        |a| crate::net::inet::ifaddr::ip_dev_find(net, a).is_some(),
-    )
-}
-
-/// Pure classification: `loopback` = received on `lo` (already routed on
-/// output); `addr_type` = Linux inet_addr_type (local table); `ours` =
-/// an address assigned to one of the namespace's devices (Linux
-/// inet_lookup_ifaddr_rcu)
-pub fn classify(
-    saddr: Ipv4Addr,
-    daddr: Ipv4Addr,
-    loopback: bool,
-    addr_type: impl Fn(Ipv4Addr) -> RouteType,
-    ours: impl Fn(Ipv4Addr) -> bool,
-) -> IpInput {
-    if daddr.is_multicast() {
-        return IpInput::Drop("multicast destination");
-    }
-    if saddr.is_multicast() || saddr.is_broadcast() {
-        return IpInput::Drop("martian source");
-    }
-    if loopback {
-        // lo only carries our own traffic, already routed on output: a
-        // broadcast keeps that route's type (Linux keeps the output
-        // dst, RTCF_BROADCAST, on a looped skb)
-        return if daddr.is_unspecified() && !saddr.is_unspecified() {
-            IpInput::Drop("zero destination")
-        } else if daddr.is_unspecified()
-            || daddr.is_broadcast()
-            || addr_type(daddr) == RouteType::Broadcast
-        {
-            IpInput::Broadcast
-        } else {
-            IpInput::Local
-        };
-    }
-    // On a real device, 127/8 is martian in either direction
-    if saddr.is_loopback() || daddr.is_loopback() {
-        return IpInput::Drop("loopback address on non-loopback device");
-    }
-    // Limited broadcast may come from 0.0.0.0 (DHCP), and 0.0.0.0 to
-    // 0.0.0.0 is one; another source is validated (Linux brd_input's
-    // fib_validate_source)
-    if daddr.is_broadcast() || (saddr.is_unspecified() && daddr.is_unspecified()) {
-        return if saddr.is_unspecified() || !ours(saddr) {
-            IpInput::Broadcast
-        } else {
-            IpInput::Drop("martian source")
-        };
-    }
-    if saddr.is_unspecified() {
-        return IpInput::Drop("no source");
-    }
-    if daddr.is_unspecified() {
-        return IpInput::Drop("no destination");
-    }
-    // Source validation (Linux fib_validate_source with rp_filter off,
-    // its default, and no custom local routes or rules): one of our own
-    // addresses is spoofed
-    if ours(saddr) {
-        return IpInput::Drop("martian source");
-    }
-    match addr_type(daddr) {
-        RouteType::Local => IpInput::Local,
-        RouteType::Broadcast => IpInput::Broadcast,
-        _ => IpInput::HostUnreach,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn ip(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
         Ipv4Addr::new(a, b, c, d)
-    }
-
-    /// eth0 10.0.2.15/24 (local table: local .15, broadcast .255) + lo
-    fn types(a: Ipv4Addr) -> RouteType {
-        if a == ip(10, 0, 2, 15) || a.is_loopback() {
-            RouteType::Local
-        } else if a == ip(10, 0, 2, 255) || a.is_unspecified() || a.is_broadcast() {
-            RouteType::Broadcast
-        } else {
-            RouteType::Unicast
-        }
-    }
-
-    /// Assigned addresses: eth0's and lo's
-    fn ours(a: Ipv4Addr) -> bool {
-        a == ip(10, 0, 2, 15) || a == ip(127, 0, 0, 1)
-    }
-
-    fn eth(saddr: Ipv4Addr, daddr: Ipv4Addr) -> IpInput {
-        classify(saddr, daddr, false, types, ours)
-    }
-
-    #[test]
-    fn unicast_to_us_is_local() {
-        assert_eq!(eth(ip(10, 0, 2, 3), ip(10, 0, 2, 15)), IpInput::Local);
-        assert_eq!(eth(ip(8, 8, 8, 8), ip(10, 0, 2, 15)), IpInput::Local);
-    }
-
-    #[test]
-    fn other_hosts_are_not_forwarded() {
-        assert_eq!(eth(ip(10, 0, 2, 3), ip(10, 0, 2, 16)), IpInput::HostUnreach);
-    }
-
-    #[test]
-    fn broadcasts() {
-        assert_eq!(
-            eth(ip(10, 0, 2, 2), ip(255, 255, 255, 255)),
-            IpInput::Broadcast
-        );
-        // DHCP: limited broadcast from 0.0.0.0
-        assert_eq!(
-            eth(ip(0, 0, 0, 0), ip(255, 255, 255, 255)),
-            IpInput::Broadcast
-        );
-        assert_eq!(eth(ip(10, 0, 2, 2), ip(10, 0, 2, 255)), IpInput::Broadcast);
-        // The oldest form of one (Linux: saddr == 0 && daddr == 0)
-        assert_eq!(eth(ip(0, 0, 0, 0), ip(0, 0, 0, 0)), IpInput::Broadcast);
-        // Zero source only for limited broadcast
-        assert!(matches!(
-            eth(ip(0, 0, 0, 0), ip(10, 0, 2, 255)),
-            IpInput::Drop(_)
-        ));
-    }
-
-    #[test]
-    fn martians_dropped() {
-        let d = |s, t| matches!(eth(s, t), IpInput::Drop(_));
-        assert!(d(ip(127, 0, 0, 1), ip(10, 0, 2, 15)));
-        assert!(d(ip(10, 0, 2, 3), ip(127, 0, 0, 1)));
-        assert!(d(ip(224, 0, 0, 1), ip(10, 0, 2, 15)));
-        assert!(d(ip(255, 255, 255, 255), ip(10, 0, 2, 15)));
-        assert!(d(ip(0, 0, 0, 0), ip(10, 0, 2, 15)));
-        assert!(d(ip(10, 0, 2, 3), ip(0, 0, 0, 0)));
-        assert!(d(ip(10, 0, 2, 3), ip(224, 0, 0, 1)));
-        // The rest of 0.0.0.0/8 is unicast (Linux ipv4_is_zeronet)
-        assert_eq!(eth(ip(0, 1, 2, 3), ip(10, 0, 2, 15)), IpInput::Local);
-        assert_eq!(eth(ip(10, 0, 2, 3), ip(0, 1, 2, 3)), IpInput::HostUnreach);
-        // Spoofed own address
-        assert!(d(ip(10, 0, 2, 15), ip(10, 0, 2, 15)));
-        assert!(d(ip(10, 0, 2, 15), ip(255, 255, 255, 255)));
-    }
-
-    /// With rp_filter off only assigned addresses are spoofed sources
-    /// (Linux fib_validate_source's inet_lookup_ifaddr_rcu): a subnet
-    /// broadcast source, or another address a local route covers, is not
-    #[test]
-    fn source_validated_by_address() {
-        assert_eq!(eth(ip(10, 0, 2, 255), ip(10, 0, 2, 15)), IpInput::Local);
-        let lo24 = |a: Ipv4Addr| {
-            if (a.0 >> 8) == u32::from_be_bytes([0, 10, 9, 9]) {
-                RouteType::Local
-            } else {
-                types(a)
-            }
-        };
-        let r = classify(ip(10, 9, 9, 2), ip(10, 9, 9, 1), false, lo24, |a| {
-            a == ip(10, 9, 9, 1)
-        });
-        assert_eq!(r, IpInput::Local);
-    }
-
-    #[test]
-    fn loopback_device() {
-        let lo = |s, t| classify(s, t, true, types, ours);
-        assert_eq!(lo(ip(127, 0, 0, 1), ip(127, 0, 0, 1)), IpInput::Local);
-        assert_eq!(lo(ip(127, 0, 0, 1), ip(10, 0, 2, 255)), IpInput::Broadcast);
-        assert_eq!(lo(ip(10, 0, 2, 15), ip(10, 0, 2, 15)), IpInput::Local);
-        assert!(matches!(
-            lo(ip(127, 0, 0, 1), ip(224, 0, 0, 1)),
-            IpInput::Drop(_)
-        ));
     }
 
     fn m(mtu: u32) -> Pmtu {

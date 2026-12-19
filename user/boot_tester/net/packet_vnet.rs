@@ -37,7 +37,7 @@ pub fn run_tests() {
 }
 
 /// struct virtio_net_hdr
-fn vh(flags: u8, gso: u8, hdr_len: u16, gso_size: u16, start: u16, off: u16) -> [u8; 10] {
+pub fn vh(flags: u8, gso: u8, hdr_len: u16, gso_size: u16, start: u16, off: u16) -> [u8; 10] {
     let mut b = [0u8; 10];
     b[0] = flags;
     b[1] = gso;

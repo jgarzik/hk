@@ -28,7 +28,7 @@
 //! READ_ONCE/WRITE_ONCE).
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
@@ -350,6 +350,9 @@ pub struct RulesOps<A: 'static> {
 pub struct FibRules {
     pub ops: &'static RulesOps<crate::net::inet::fib_rules::Fib4Rule>,
     list: RcuList<RuleLink4>,
+    /// Rules were ever added or deleted: the list may no longer be the
+    /// default one (Linux fib_has_custom_rules)
+    pub custom: AtomicBool,
 }
 
 type Rule = FibRule<crate::net::inet::fib_rules::Fib4Rule>;
@@ -367,7 +370,11 @@ impl FibRules {
                 pref, table,
             ))?);
         }
-        Ok(Self { ops, list })
+        Ok(Self {
+            ops,
+            list,
+            custom: AtomicBool::new(false),
+        })
     }
 
     /// The rules, while `g` is held
@@ -855,6 +862,7 @@ pub fn newrule(
     rules
         .list
         .insert_after(Arc::clone(&rule), |x| x.pref <= pref);
+    rules.custom.store(true, Relaxed);
     notify_rule(net, rules, &rule, RTM_NEWRULE, nl);
     Ok(())
 }
@@ -890,6 +898,7 @@ pub fn delrule(
     let Some(gone) = rules.list.remove_first(|x| core::ptr::eq(x, target)) else {
         return Err(KernelError::NotFound);
     };
+    rules.custom.store(true, Relaxed);
     notify_rule(net, rules, gone.item(), RTM_DELRULE, nl);
     gone.defer();
     Ok(())

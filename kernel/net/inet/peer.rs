@@ -3,7 +3,7 @@
 //! One [`InetPeer`] per remote address a namespace has heard from
 //! (Linux struct inet_peer in net->ipv4.peers): the IP identifier
 //! counter of fragments received from it (`rid`, for ipfrag_max_dist)
-//! and the rate limit of ICMP sent to it. Peers are created on demand and collected once
+//! and the rate limits of ICMP errors and redirects sent to it. Peers are created on demand and collected once
 //! unreferenced and old enough (Linux inet_peer_gc: a time to live
 //! falling from 10 to 2 minutes as the table nears its threshold, 0
 //! past it).
@@ -38,6 +38,25 @@ const MAXTTL: u64 = 600_000;
 /// Burst allowance in multiples of the rate (XRLIM_BURST_FACTOR)
 const XRLIM_BURST: u64 = 6;
 
+/// Redirects a host is sent before it counts as deaf to them; the time
+/// after the first, doubled each time; the quiet that forgets it all, ms
+/// (Linux ip_rt_redirect_number, _load, _silence)
+pub const REDIRECT_NUMBER: u32 = 9;
+const REDIRECT_LOAD: u64 = 20;
+const REDIRECT_SILENCE: u64 = REDIRECT_LOAD << (REDIRECT_NUMBER + 1);
+/// Credit an unreachable costs, and the most there is, ms (Linux
+/// ip_rt_error_cost, ip_rt_error_burst)
+const ERROR_COST: u64 = 1000;
+const ERROR_BURST: u64 = 5 * ERROR_COST;
+
+/// May a host be told of a better way now?
+#[derive(Debug, PartialEq, Eq)]
+pub enum RedirectLimit {
+    /// Yes, for the n-th time in a row
+    Send(u32),
+    Wait,
+}
+
 /// Where a peer is in the tree: by SipHash under a key made at boot,
 /// then by address (Linux inetpeer_entry_cmp)
 type Key = (u64, Ipv4Addr);
@@ -57,6 +76,8 @@ pub struct InetPeer {
     /// spend the same credit)
     rate_tokens: AtomicU64,
     rate_last: AtomicI64,
+    /// Redirects sent to it in a row (Linux n_redirects)
+    n_redirects: AtomicU32,
     /// Last looked up, ms (Linux dtime)
     dtime: AtomicU64,
 }
@@ -79,6 +100,7 @@ impl InetPeer {
             rid: AtomicU32::new(0),
             rate_tokens: AtomicU64::new(0),
             rate_last: AtomicI64::new(ms(now) - 60_000),
+            n_redirects: AtomicU32::new(0),
             dtime: AtomicU64::new(now),
         }
     }
@@ -100,6 +122,40 @@ impl InetPeer {
         if tokens != old {
             self.rate_tokens.store(tokens, Relaxed);
         }
+        ok
+    }
+
+    /// May it be sent a redirect at `now`? (Linux ip_rt_send_redirect:
+    /// at doubling intervals, REDIRECT_NUMBER times, then not before it
+    /// has sent nothing to redirect for REDIRECT_SILENCE)
+    pub fn redirect_allow(&self, now: u64) -> RedirectLimit {
+        let last = self.rate_last.load(Relaxed);
+        if since(last, now) > REDIRECT_SILENCE {
+            self.rate_tokens.store(0, Relaxed);
+            self.n_redirects.store(0, Relaxed);
+        }
+        let n = self.n_redirects.load(Relaxed);
+        if n >= REDIRECT_NUMBER {
+            // The last packet to redirect seen, not the last redirect
+            self.rate_last.store(ms(now), Relaxed);
+            return RedirectLimit::Wait;
+        }
+        if n != 0 && since(last, now) <= REDIRECT_LOAD << n {
+            return RedirectLimit::Wait;
+        }
+        self.rate_last.store(ms(now), Relaxed);
+        self.n_redirects.store(n + 1, Relaxed);
+        RedirectLimit::Send(n + 1)
+    }
+
+    /// May it be told at `now` that a destination is unreachable? (Linux
+    /// ip_error: one a second after a burst of five)
+    pub fn error_allow(&self, now: u64) -> bool {
+        let delta = since(self.rate_last.swap(ms(now), Relaxed), now);
+        let tokens = (self.rate_tokens.load(Relaxed) + delta).min(ERROR_BURST);
+        let ok = tokens >= ERROR_COST;
+        let left = if ok { tokens - ERROR_COST } else { tokens };
+        self.rate_tokens.store(left, Relaxed);
         ok
     }
 }
@@ -289,5 +345,39 @@ mod tests {
             let n = (0..10).filter(|_| p.xrlim_allow(boot, 1000)).count();
             assert_eq!(n as u64, XRLIM_BURST, "{boot}");
         }
+    }
+
+    /// Redirects at doubling intervals, nine in a row, then silence
+    /// until the host has been quiet
+    #[test]
+    fn redirects() {
+        let p = InetPeer::new(100_000);
+        let mut now = 100_000;
+        for n in 1..=REDIRECT_NUMBER {
+            assert_eq!(p.redirect_allow(now), RedirectLimit::Send(n));
+            now += REDIRECT_LOAD << n;
+            assert_eq!(p.redirect_allow(now), RedirectLimit::Wait, "{n}");
+            now += 1;
+        }
+        // Deaf: every packet starts the wait anew
+        assert_eq!(p.redirect_allow(now), RedirectLimit::Wait);
+        for _ in 0..3 {
+            now += REDIRECT_SILENCE;
+            assert_eq!(p.redirect_allow(now), RedirectLimit::Wait);
+        }
+        now += REDIRECT_SILENCE + 1;
+        assert_eq!(p.redirect_allow(now), RedirectLimit::Send(1));
+    }
+
+    /// A burst of five errors, then one a second
+    #[test]
+    fn errors() {
+        let p = InetPeer::new(100_000);
+        for _ in 0..5 {
+            assert!(p.error_allow(100_000));
+        }
+        assert!(!p.error_allow(100_999));
+        assert!(p.error_allow(101_000));
+        assert!(!p.error_allow(101_001));
     }
 }

@@ -38,6 +38,11 @@ const TCP_MIN_RCVBUF: i64 = 4096;
 pub struct NetSysctl {
     /// ping_group_range as (high << 32) | low
     ping_group: AtomicU64,
+    /// Forwarded packets keep to learned path MTUs (Linux
+    /// sysctl_ip_fwd_use_pmtu) and take their priority from their TOS
+    /// (sysctl_ip_fwd_update_priority)
+    ip_fwd_use_pmtu: AtomicU8,
+    ip_fwd_update_priority: AtomicU8,
     pub icmp_echo_ignore_all: AtomicU8,
     pub icmp_echo_ignore_bcast: AtomicU8,
     /// icmp_ratelimit in ms
@@ -134,6 +139,8 @@ impl Default for NetSysctl {
         Self {
             // "1 0": nobody may create ping sockets
             ping_group: AtomicU64::new(1),
+            ip_fwd_use_pmtu: AtomicU8::new(0),
+            ip_fwd_update_priority: AtomicU8::new(1),
             icmp_echo_ignore_all: AtomicU8::new(0),
             icmp_echo_ignore_bcast: AtomicU8::new(1),
             icmp_ratelimit: AtomicI32::new(1000),
@@ -230,6 +237,14 @@ impl NetSysctl {
     fn set_ping_group(&self, lo: u32, hi: u32) {
         self.ping_group
             .store((u64::from(hi) << 32) | u64::from(lo), Ordering::Release);
+    }
+
+    pub fn ip_fwd_use_pmtu(&self) -> bool {
+        self.ip_fwd_use_pmtu.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn ip_fwd_update_priority(&self) -> bool {
+        self.ip_fwd_update_priority.load(Ordering::Relaxed) != 0
     }
 
     pub fn icmp_echo_ignore_all(&self) -> bool {
@@ -1115,6 +1130,22 @@ pub static CTLS: &[NetCtl] = &[
             vec![i64::from(v)]
         },
         store: |n, v| crate::net::inet::devconf::forward_store(n, &Target::All, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/ip_forward_use_pmtu",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.ip_fwd_use_pmtu),
+        store: |n, v| set_u8(n, |s| &s.ip_fwd_use_pmtu, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/ip_forward_update_priority",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.ip_fwd_update_priority),
+        store: |n, v| set_bool(n, |s| &s.ip_fwd_update_priority, v),
         text: None,
     },
     NetCtl {

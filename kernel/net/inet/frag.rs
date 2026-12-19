@@ -39,7 +39,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::inet::route::IpInput;
+use crate::net::inet::route::OutKey;
+use crate::net::inet::rt_input::{InKey, Input, input};
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::mib::*;
 use crate::net::skb::{SkBuff, SkbCb, SkbTree};
@@ -619,14 +620,24 @@ fn ip_expire(q: Arc<FragQueue>) {
     // full way (Linux ip_route_input_noref; a looped skb's output dst
     // is gone), so a loopback-addressed or self-sourced datagram gets
     // no error (martian), as on Linux
-    if net.dev_get_by_index(dead.iif).is_none() {
+    let Some(dev) = net.dev_get_by_index(dead.iif) else {
         return;
-    }
+    };
     let d = first.head();
     let saddr = Ipv4Addr::from_be_bytes([d[12], d[13], d[14], d[15]]);
     let daddr = Ipv4Addr::from_be_bytes([d[16], d[17], d[18], d[19]]);
-    let rt = crate::net::inet::route::classify_in(&net, saddr, daddr, false);
-    if matches!(rt, IpInput::Local | IpInput::Broadcast) {
+    let key = InKey {
+        dev: &dev,
+        saddr,
+        daddr,
+        k: OutKey {
+            tos: d[1] & 0xfc,
+            mark: first.mark,
+            ..Default::default()
+        },
+        ip: true,
+    };
+    if matches!(input(&net, &key), Input::Local(_) | Input::Broadcast(_)) {
         crate::net::icmp::frag_expired(&net, first.view().first(ihl + 8));
     }
 }

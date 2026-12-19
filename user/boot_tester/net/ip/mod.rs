@@ -12,8 +12,10 @@ use crate::net::raw::csum;
 use crate::net::vdev::create_veth_req;
 
 mod fib;
+mod forward;
 mod input;
 mod pmtu;
+mod redirect;
 
 const SOCK_RAW: i32 = 3;
 const ETH_P_ARP: u16 = 0x0806;
@@ -31,6 +33,8 @@ pub fn run_tests() {
     input::run_tests();
     pmtu::run_tests();
     fib::run_tests();
+    forward::run_tests();
+    redirect::run_tests();
 }
 
 /// The pair, set up
@@ -46,21 +50,27 @@ struct Wire {
 
 impl Wire {
     fn new(t: &mut T) -> Option<Self> {
+        Self::pair(t, [b"ip0\0", b"ip1\0"], ME, PEER)
+    }
+
+    /// A pair named `names` whose host end has the address `me`/24
+    /// and knows `peer` at PEER_MAC
+    fn pair(t: &mut T, names: [&[u8]; 2], me: [u8; 4], peer: [u8; 4]) -> Option<Self> {
         let mut nl = Nl::open()?;
-        let r = create_veth_req(&mut nl, b"ip0\0", b"ip1\0", None);
+        let r = create_veth_req(&mut nl, names[0], names[1], None);
         t.eq(b"veth", r, 0);
-        let (host, wire) = (index(&mut nl, b"ip0\0"), index(&mut nl, b"ip1\0"));
-        t.eq(b"up ip0", set_flags(&mut nl, host, IFF_UP, IFF_UP), 0);
-        t.eq(b"up ip1", set_flags(&mut nl, wire, IFF_UP, IFF_UP), 0);
+        let [host, wire] = names.map(|n| index(&mut nl, n));
+        t.eq(b"up host", set_flags(&mut nl, host, IFF_UP, IFF_UP), 0);
+        t.eq(b"up wire", set_flags(&mut nl, wire, IFF_UP, IFF_UP), 0);
         let f = NLM_F_CREATE | NLM_F_EXCL;
         t.eq(
             b"address",
-            i64::from(addr(&mut nl, true, host, ME, 24, f)),
+            i64::from(addr(&mut nl, true, host, me, 24, f)),
             0,
         );
         let perm = (0x80, 0);
         let r =
-            crate::net::neigh_nl::add(&mut nl, host, NLM_F_CREATE, perm, PEER, Some(PEER_MAC), 0);
+            crate::net::neigh_nl::add(&mut nl, host, NLM_F_CREATE, perm, peer, Some(PEER_MAC), 0);
         t.eq(b"neighbour", r, 0);
         let mac = mac_of(&mut nl, host)?;
         let fd = bound(SOCK_RAW, ETH_P_ALL, wire as i32);

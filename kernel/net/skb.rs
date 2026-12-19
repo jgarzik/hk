@@ -89,6 +89,9 @@ pub struct SkBuff {
     /// Received IP packet was addressed to a broadcast address (Linux
     /// RTCF_BROADCAST; set by ip_rcv)
     pub ip_bcast: bool,
+    /// We pass it on (Linux IPSKB_FORWARDED): should it come back on lo,
+    /// it goes around again and is not for us
+    pub ip_forwarded: bool,
     /// Received IP header TTL and TOS (for IP_RECVTTL / IP_RECVTOS)
     pub ip_ttl: u8,
     pub ip_tos: u8,
@@ -643,6 +646,7 @@ impl SkBuff {
             daddr: self.daddr,
             pkt_type: self.pkt_type,
             ip_bcast: self.ip_bcast,
+            ip_forwarded: self.ip_forwarded,
             ip_ttl: self.ip_ttl,
             ip_tos: self.ip_tos,
             owner: self.owner,

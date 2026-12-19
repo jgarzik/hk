@@ -5,6 +5,8 @@
 //! delivery) or a sender's (IP_OPTIONS, the IP_RETOPTS control
 //! message: [`get`]); [`build`] writes a sender's into an outgoing
 //! header; [`echo`] makes the options a reply carries back (ICMP);
+//! [`rcv_srr`] follows a received source route and [`forward`] fills our
+//! address in as the packet goes on;
 //! [`fragment`] blanks the options later fragments must not repeat;
 //! [`undo`] reverts a compiled set to what the user gave.
 //!
@@ -52,6 +54,8 @@ pub struct OptMeta {
     pub rr_needaddr: bool,
     pub ts_needtime: bool,
     pub ts_needaddr: bool,
+    /// Where a source route we follow goes next (with `srr_is_hit`)
+    pub nexthop: Ipv4Addr,
 }
 
 /// A set of options with their bytes (Linux struct ip_options with
@@ -486,6 +490,89 @@ pub fn echo(
     Ok(d)
 }
 
+/// What becomes of a received source route (Linux ip_options_rcv_srr)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Srr {
+    /// Spent: the packet is for us
+    Done,
+    /// Its next hop is another host (`OptMeta::nexthop`), and the route
+    /// there is taken
+    Next,
+    Drop,
+    /// The pointer is bad: a parameter problem at this offset
+    Bad(u8),
+}
+
+/// Follow the source route of the packet with header `h`, which is for
+/// us: past the addresses of ours in it, to the next hop (Linux
+/// ip_options_rcv_srr). `route` makes the input route to an address and
+/// says whether it is ours, None if there is none.
+pub fn rcv_srr(
+    h: &mut [u8],
+    m: &mut OptMeta,
+    route: &mut dyn FnMut(Ipv4Addr) -> Option<bool>,
+) -> Srr {
+    let s = usize::from(m.srr);
+    let (space, mut ptr) = (usize::from(h[s + 1]), usize::from(h[s + 2]));
+    while ptr <= space {
+        if ptr + 3 > space {
+            return Srr::Bad((s + 2) as u8);
+        }
+        let p = s + ptr - 1;
+        let hop = Ipv4Addr::from_be_bytes([h[p], h[p + 1], h[p + 2], h[p + 3]]);
+        match route(hop) {
+            None => return Srr::Drop,
+            Some(false) => {
+                m.srr_is_hit = true;
+                m.nexthop = hop;
+                m.is_changed = true;
+                return Srr::Next;
+            }
+            Some(true) => {
+                h[16..20].copy_from_slice(&hop.to_be_bytes());
+                m.is_changed = true;
+            }
+        }
+        ptr += 4;
+    }
+    Srr::Done
+}
+
+/// Fill in the slots of the packet with header `h` as it is passed on
+/// (Linux ip_forward_options): `ours` is our address on the way out.
+/// A source route we follow turns to its next hop, our address in its
+/// place.
+pub fn forward(h: &mut [u8], m: &mut OptMeta, ours: &dyn Fn() -> Ipv4Addr) {
+    let put = |h: &mut [u8], p: usize| h[p..p + 4].copy_from_slice(&ours().to_be_bytes());
+    if m.rr_needaddr {
+        let r = usize::from(m.rr);
+        put(h, r + usize::from(h[r + 2]) - 5);
+        m.is_changed = true;
+    }
+    if !m.srr_is_hit {
+        return;
+    }
+    let s = usize::from(m.srr);
+    let space = usize::from(h[s + 1]);
+    let hop = m.nexthop.to_be_bytes();
+    let mut ptr = usize::from(h[s + 2]);
+    while ptr + 3 <= space && h[s + ptr - 1..s + ptr + 3] != hop {
+        ptr += 4;
+    }
+    // rcv_srr found it there
+    if ptr + 3 <= space {
+        m.is_changed = true;
+        h[16..20].copy_from_slice(&hop);
+        put(h, s + ptr - 1);
+        h[s + 2] = (ptr + 4) as u8;
+    }
+    if m.ts_needaddr {
+        let t = usize::from(m.ts);
+        put(h, t + usize::from(h[t + 2]) - 9);
+        m.is_changed = true;
+    }
+}
+
 /// Blank, in header `h` with options `m`, the options that are not
 /// repeated in later fragments (Linux ip_options_fragment)
 pub fn fragment(h: &mut [u8], m: &mut OptMeta) {
@@ -648,5 +735,65 @@ mod tests {
         assert_eq!(&h2[20..27], &[IPOPT_NOOP; 7]);
         assert_eq!(m2.rr, 0);
         assert!(!m2.rr_needaddr);
+    }
+
+    /// A header with a loose source route of `hops`, its pointer at
+    /// `ptr`, and its compiled options
+    fn lsrr(hops: &[[u8; 4]], ptr: u8) -> ([u8; 60], OptMeta) {
+        let mut h = [0u8; 60];
+        let n = 3 + hops.len() * 4;
+        h[20] = IPOPT_LSRR;
+        h[21] = n as u8;
+        h[22] = ptr;
+        for (i, a) in hops.iter().enumerate() {
+            h[23 + i * 4..27 + i * 4].copy_from_slice(a);
+        }
+        let m = OptMeta {
+            optlen: (n + 1) as u8,
+            srr: 20,
+            ..Default::default()
+        };
+        (h, m)
+    }
+
+    /// Our own hops are passed over, the next one gets the packet and
+    /// our address takes its place
+    #[test]
+    fn follow_a_source_route() {
+        let (own, next, last) = ([10, 0, 0, 1], [10, 0, 1, 2], [10, 0, 2, 3]);
+        let mut route = |a: Ipv4Addr| Some(a.to_be_bytes() == own);
+        let (mut h, mut m) = lsrr(&[own, next, last], 4);
+        assert_eq!(rcv_srr(&mut h, &mut m, &mut route), Srr::Next);
+        assert!(m.srr_is_hit && m.is_changed);
+        assert_eq!(m.nexthop.to_be_bytes(), next);
+        assert_eq!(h[16..20], own);
+        forward(&mut h, &mut m, &|| Ipv4Addr::new(10, 0, 1, 1));
+        assert_eq!(h[16..20], next);
+        assert_eq!(h[22], 12);
+        assert_eq!(h[27..31], [10, 0, 1, 1]);
+        assert_eq!(h[31..35], last);
+        // Spent, ending here, nowhere to go, cut short
+        let (mut h, mut m) = lsrr(&[next], 8);
+        assert_eq!(rcv_srr(&mut h, &mut m, &mut route), Srr::Done);
+        let (mut h, mut m) = lsrr(&[own], 4);
+        assert_eq!(rcv_srr(&mut h, &mut m, &mut route), Srr::Done);
+        let (mut h, mut m) = lsrr(&[next], 4);
+        assert_eq!(rcv_srr(&mut h, &mut m, &mut |_| None), Srr::Drop);
+        for ptr in [5, 7] {
+            let (mut h, mut m) = lsrr(&[next], ptr);
+            assert_eq!(rcv_srr(&mut h, &mut m, &mut route), Srr::Bad(22));
+        }
+    }
+
+    /// Record route: our address in the slot compiling set aside
+    #[test]
+    fn record_route_passing_through() {
+        let mut h = [0u8; 32];
+        h[0] = 0x48;
+        h[20..32].copy_from_slice(&[IPOPT_RR, 11, 4, 0, 0, 0, 0, 0, 0, 0, 0, IPOPT_END]);
+        let spec = || Ipv4Addr::new(10, 0, 0, 1);
+        let mut m = compile(&mut h, &Rcv { spec_dst: &spec }, &uni).unwrap();
+        forward(&mut h, &mut m, &|| Ipv4Addr::new(10, 0, 9, 1));
+        assert_eq!(&h[22..31], &[8, 10, 0, 9, 1, 0, 0, 0, 0]);
     }
 }

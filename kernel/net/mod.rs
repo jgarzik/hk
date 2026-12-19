@@ -115,6 +115,17 @@ pub use skb::SkBuff;
 // Import unified error type
 use crate::util::error::KernelError;
 
+/// May the network log another line (Linux net_ratelimit: one limit
+/// for all it says about packets)?
+pub fn net_ratelimit() -> bool {
+    use crate::util::ratelimit::{
+        DEFAULT_RATELIMIT_BURST, DEFAULT_RATELIMIT_INTERVAL, RatelimitState,
+    };
+    static NET_RATELIMIT: RatelimitState =
+        RatelimitState::new(DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
+    NET_RATELIMIT.ratelimit("net_ratelimit")
+}
+
 /// Start the per-CPU softnet threads (after scheduling is enabled)
 pub fn start_threads() {
     dev::softnet_init();

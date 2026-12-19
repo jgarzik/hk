@@ -176,29 +176,24 @@ connections start from defaults (tcp_init_metrics), and no peer is
 proven for tcp_conn_request's last quarter of tcp_max_syn_backlog
 without SYN cookies (tcp_peer_is_proven), so it drops every new
 request there.
-No IP forwarding: net.ipv4.conf.*.forwarding
-(and ip_forward) is kept and propagated as Linux, but packets for other
-hosts are still dropped (no ip_forward / ip_route_input forwarding
-path). Of the net.ipv4.conf.* attributes (`net/inet/devconf.rs`) only
-forwarding, proxy_arp, proxy_arp_pvlan, medium_id, route_localnet (in
-input-route checks), arp_evict_nocarrier, ignore_routes_with_linkdown
-and promote_secondaries act;
-the rest are kept and shown only (rp_filter, accept/send/secure_redirects, accept_source_route,
-accept_local, log_martians, arp_filter / announce / ignore / accept /
-notify, shared_media, bootp_relay, tag, src_valid_mark,
-bc_forwarding, the IGMP knobs, drop_*, disable_xfrm / disable_policy).
-Of the neighbour sysctls (`net/core/neigh_sysctl.rs`) anycast_delay and
-gc_interval are kept only.
+Of the net.ipv4.conf.* attributes (`net/inet/devconf.rs`) these are kept
+and shown only: accept_redirects and secure_redirects (a received ICMP
+redirect is ignored), arp_filter / announce / ignore / accept / notify,
+drop_gratuitous_arp, drop_unicast_in_l2_multicast, bootp_relay, tag, the
+IGMP knobs, disable_xfrm / disable_policy. Of the neighbour sysctls
+(`net/core/neigh_sysctl.rs`) anycast_delay and gc_interval are kept only.
+IPv4 forwarding (`net/inet/forward.rs`) has no multicast routing
+(ip_mr_input; mc_forwarding reads 0) and no IP_ROUTER_ALERT sockets
+(ip_call_ra_chain: such packets are forwarded like others). Its limits are
+Linux's defaults; of net.ipv4.route.* only flush exists (no
+redirect_number / load / silence, error_cost / burst, min_pmtu,
+mtu_expires, min_adv_mss, gc_*).
 A frame received on lo counts as our own, already routed
-(`inet/route.rs` classify): Linux knows those by the route the skb
+(`net/ipv4.rs` loopback): Linux knows those by the route the skb
 keeps, and looks up any other, such as one from a packet socket, so that
 127/8 needs route_localnet and our own source address accept_local there
 too.
-IP options (`net/inet/options.rs`): UDP, raw, ping and TCP sockets send
-IP_OPTIONS / IP_RETOPTS, and ICMP replies, errors, TCP SYN-ACKs, accepted
-children and stateless resets echo incoming options; a received source
-route with hops left is dropped (no forwarding: ip_options_rcv_srr,
-ip_forward_options), and CIPSO is always refused (no DOI support).
+CIPSO (`net/inet/options.rs`) is always refused (no DOI support).
 IP_TRANSPARENT binds and sends from foreign addresses, but nothing
 steers foreign traffic to a transparent socket (no netfilter TPROXY;
 TCP resets of a transparent socket's connections are not sent

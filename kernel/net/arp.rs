@@ -191,15 +191,24 @@ fn fwd_pvlan(pvlan: bool, same_dev: bool, sip: Ipv4Addr, tip: Ipv4Addr) -> bool 
 /// it (Linux arp_process's IN_DEV_FORWARD branch: the forwarding
 /// route is unicast, and proxy_arp, proxy_arp_pvlan or a proxy entry
 /// for `tip` holds)
-fn arp_fwd(net: &NetNamespace, dev: &NetDevice, sip: Ipv4Addr, tip: Ipv4Addr) -> bool {
+fn arp_fwd(net: &NetNamespace, dev: &Arc<NetDevice>, sip: Ipv4Addr, tip: Ipv4Addr) -> bool {
     use crate::net::inet::devconf::{self, ci};
+    use crate::net::inet::rt_input;
     if !devconf::forward(dev) {
         return false;
     }
-    let Some(out) = crate::net::inet::route::input_fwd(net, tip) else {
+    let key = rt_input::InKey {
+        dev,
+        saddr: sip,
+        daddr: tip,
+        k: Default::default(),
+        ip: false,
+    };
+    let rt_input::Input::Forward(rt, _) = rt_input::input(net, &key) else {
         return false;
     };
-    let same = core::ptr::eq(Arc::as_ptr(&out), dev);
+    let out = rt.dev;
+    let same = Arc::ptr_eq(&out, dev);
     let cnf = &dev.in_dev().cnf;
     let omi = out.in_dev().cnf.get(ci::MEDIUM_ID);
     fwd_proxy(

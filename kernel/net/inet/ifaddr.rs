@@ -497,6 +497,15 @@ pub fn inet_select_addr(
     })
 }
 
+/// `a`, and `b` unless it is 0, are in one subnet of `dev` (Linux
+/// inet_addr_onlink)
+pub fn inet_addr_onlink(dev: &NetDevice, a: Ipv4Addr, b: Ipv4Addr) -> bool {
+    let g = crate::sync::rcu::read_lock();
+    dev.in_dev()
+        .addrs(&g)
+        .any(|ifa| ifa.matches(a) && (b.is_unspecified() || ifa.matches(b)))
+}
+
 /// Device owning local address `addr` (Linux __ip_dev_find, by the
 /// address hash under RCU)
 pub fn ip_dev_find(net: &NetNamespace, addr: Ipv4Addr) -> Option<Arc<NetDevice>> {

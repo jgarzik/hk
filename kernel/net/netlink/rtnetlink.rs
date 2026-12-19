@@ -2046,6 +2046,7 @@ fn newroute(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<
     let cfg = fib_config(h, p, nl, ext)?;
     let r = rtnl::lock();
     fib::fib_table_insert(&r, sk.net(), &cfg)?;
+    sk.net().fib.user_route(cfg.rtype);
     Ok(Done::Ok)
 }
 
@@ -2418,7 +2419,7 @@ fn getroute(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, Kernel
     let k = getroute_key(&rtm, &a, iif, ext)?;
     let net = sk.net();
     if iif != 0 {
-        let rt = route::input_key(net, dst, src, iif, &k)?;
+        let rt = crate::net::inet::rt_input::input_key(net, dst, src, iif, &k)?;
         let tb = lookup_table(rtm.flags, rt.table);
         if rtm.flags & RTM_F_FIB_MATCH != 0 {
             let e = rt.fi.ok_or(KernelError::HostUnreachable)?;
