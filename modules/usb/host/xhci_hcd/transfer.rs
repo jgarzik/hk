@@ -608,6 +608,21 @@ impl TransferRing {
 mod tests {
     use super::*;
 
+    #[test]
+    fn transfers_leave_block_event_interrupt_clear() {
+        // Some Intel xHCs need XHCI_AVOID_BEI. All our transfer types
+        // already leave BEI clear, so no PCI-specific override is needed.
+        for trb in [
+            Trb::normal(0x1000, 8, true, false),
+            Trb::normal(0x1000, 8, false, true),
+            Trb::setup_stage(&[0; 8], 3),
+            Trb::data_stage(0x1000, 8, true),
+            Trb::status_stage(false),
+        ] {
+            assert_eq!(trb.control & (1 << 9), 0);
+        }
+    }
+
     fn trb_n(chain: bool) -> Trb {
         Trb::normal(0x1000, 8, !chain, chain)
     }
