@@ -217,15 +217,6 @@ impl<'a> View<'a> {
         &h[..h.len().min(self.len)]
     }
 
-    /// All of a packet that is linear by construction; panics on one
-    /// with fragments
-    #[track_caller]
-    pub fn linear(&self) -> &'a [u8] {
-        let h = self.head();
-        assert!(h.len() == self.len, "skb: a paged packet");
-        h
-    }
-
     /// The bytes, piece by piece in order
     pub fn pieces(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
         let (mut skip, mut left) = (self.off, self.len);

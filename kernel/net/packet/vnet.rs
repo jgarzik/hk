@@ -76,7 +76,7 @@ pub fn from_tap(t: &Tap<'_>) -> VnetHdr {
     let mut h = VnetHdr::default();
     if t.gso.is_gso() {
         // "This is a hint as to how much should be linear"
-        h.hdr_len = t.frame.linear().len() as u16;
+        h.hdr_len = t.frame.head().len() as u16;
         h.gso_size = t.gso.size;
         h.gso_type = match t.gso.ty {
             GsoType::UdpL4 => GSO_UDP_L4,

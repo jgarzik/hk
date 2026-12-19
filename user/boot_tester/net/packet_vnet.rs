@@ -3,7 +3,8 @@
 //! only, 10 or 12 bytes, EBUSY with a ring), sends with a struct
 //! virtio_net_hdr in front (its validation: short, hdr_len, checksum
 //! bounds, GSO types), receives with one (recvmsg and the ring's
-//! frame layout), GSO frames both ways, PACKET_QDISC_BYPASS.
+//! frame layout), GSO frames both ways, one whose payload is not in its
+//! head, PACKET_QDISC_BYPASS.
 
 use hk_syscall::{SOCK_DGRAM, SOCK_RAW, sys_sendto, sys_setsockopt, sys_write};
 
@@ -32,6 +33,7 @@ pub fn run_tests() {
     test_rcv(lo);
     test_csum(lo);
     test_gso(lo);
+    test_paged(lo);
 }
 
 /// struct virtio_net_hdr
@@ -484,6 +486,43 @@ fn test_gso(lo: i32) {
     }
     for c in CONF {
         write_file(c, b"0");
+    }
+    t.done();
+}
+
+/// A tap sees a socket's own GSO skb, whose payload is in fragments
+/// behind the headers, whole and described, with and without a
+/// virtio_net_hdr
+fn test_paged(lo: i32) {
+    const SOL_UDP: i32 = 17;
+    const UDP_SEGMENT: i32 = 103;
+    let mut t = T::new(b"PACKET_GSO_PAGED");
+    let data: [u8; 2500] = core::array::from_fn(|i| (i % 251) as u8);
+    for hdr in [0usize, 10] {
+        let tap = psock(SOCK_RAW, ETH_P_IP);
+        pbind(tap, ETH_P_IP, lo);
+        if hdr != 0 {
+            t.eq(b"vnet", setint(tap, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
+        }
+        let (a, _) = udp_lo();
+        let (b, port) = udp_lo();
+        t.eq(b"segment", setint(a, SOL_UDP, UDP_SEGMENT, 1000), 0);
+        t.eq(b"send", send_to(a, &data, LO, port, 0), 2500);
+        let mut got = [0u8; 2600];
+        let hit = find(tap, &mut got, 2000, &|f: &[u8], _: &Sll| {
+            f.len() == hdr + 42 + 2500 && f[hdr + 36..hdr + 38] == port.to_be_bytes()
+        });
+        t.ok(b"whole", hit.is_some(), hdr as i64);
+        t.ok(b"data", got[hdr + 42..hdr + 2542] == data, hdr as i64);
+        if hdr != 0 {
+            let w = |at: usize| i64::from(u16::from_le_bytes([got[at], got[at + 1]]));
+            t.eq(b"gso type", i64::from(got[1]), 5);
+            t.ok(b"hdr_len", (42..=2542).contains(&w(2)), w(2));
+            t.eq(b"gso size", w(4), 1000);
+        }
+        for fd in [tap, a, b] {
+            close(fd);
+        }
     }
     t.done();
 }
