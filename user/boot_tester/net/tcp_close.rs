@@ -1,6 +1,9 @@
 //! Releasing lingering TCP sockets (hk and Linux): a close or dup2
 //! whose SO_LINGER wait blocks never stalls other tasks sharing the
 //! descriptor table (CLONE_FILES); an exiting process never lingers.
+//! And what a poller on another CPU sees of a connection's reset.
+
+use core::sync::atomic::{AtomicI32, Ordering};
 
 use hk_syscall::{
     sys_clone, sys_close, sys_exit, sys_fcntl, sys_fork, sys_listen, sys_pipe, sys_read, sys_write,
@@ -22,6 +25,92 @@ pub fn run_tests() {
     test_close_linger();
     test_dup2_linger();
     test_exit_linger();
+    test_reset_poll_err();
+}
+
+/// The child of test_reset_poll_err: for each round, poll the shared
+/// descriptor `sh[1]` (odd rounds asleep, even ones spinning) until it
+/// hangs up; the events seen go to `sh[3]`
+fn reset_poller(sh: &[AtomicI32], rounds: i32) -> ! {
+    for r in 1..=rounds {
+        while sh[0].load(Ordering::Acquire) != r {
+            hk_syscall::sys_sched_yield();
+        }
+        let fd = sh[1].load(Ordering::Acquire);
+        let ms = if r % 2 == 1 { 5000 } else { 0 };
+        sh[2].store(r, Ordering::Release);
+        let t0 = now_ms();
+        let ev = loop {
+            let (n, ev) = poll1(fd, 0, ms);
+            if n != 0 || now_ms() - t0 > 5000 {
+                break ev;
+            }
+        };
+        sh[3].store(i32::from(ev), Ordering::Release);
+        sh[4].store(r, Ordering::Release);
+    }
+    sys_exit(0);
+}
+
+/// A reset publishes the error before the hangup (Linux
+/// tcp_done_with_error: sk_err, smp_wmb, then tcp_done): no poller sees
+/// POLLHUP without POLLERR, and SO_ERROR is there for it
+fn test_reset_poll_err() {
+    const ROUNDS: i32 = 2000;
+    let mut t = T::new(b"TCP_RESET_POLL_ERR");
+    let m = hk_syscall::sys_mmap(
+        0,
+        4096,
+        hk_syscall::PROT_READ | hk_syscall::PROT_WRITE,
+        hk_syscall::MAP_SHARED | hk_syscall::MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    // SAFETY: a fresh zeroed MAP_SHARED page, never unmapped: five i32s
+    // of it are only used as atomics
+    let sh = unsafe { core::slice::from_raw_parts(m as *const AtomicI32, 5) };
+    let l = tcp();
+    bind(l, LO, 0);
+    sys_listen(l, 4);
+    let pid = sys_clone(CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    if pid == 0 {
+        reset_poller(sh, ROUNDS);
+    }
+    let wait = |i: usize, r: i32| {
+        while sh[i].load(Ordering::Acquire) != r {
+            hk_syscall::sys_sched_yield();
+        }
+    };
+    let (mut bad, mut ev) = (0i64, 0);
+    for r in 1..=ROUNDS {
+        let c = tcp();
+        connect(c, LO, port(l));
+        let s = accept(l);
+        sh[1].store(c, Ordering::Release);
+        sh[0].store(r, Ordering::Release);
+        wait(2, r);
+        let lg = [1i32, 0];
+        hk_syscall::sys_setsockopt(s, SOL_SOCKET, SO_LINGER, lg.as_ptr() as *const u8, 8);
+        close(s);
+        wait(4, r);
+        let e = sh[3].load(Ordering::Acquire);
+        // POLLERR; POLLHUP too unless the poll fell between the two
+        if e & 0x8 == 0 {
+            bad += 1;
+            ev = e;
+        }
+        t.eq(
+            b"SO_ERROR",
+            getint(c, SOL_SOCKET, SO_ERROR).1 as i64,
+            -ECONNRESET,
+        );
+        close(c);
+    }
+    wait_child(pid);
+    close(l);
+    t.ok(b"rounds without POLLERR", bad == 0, bad);
+    t.eq(b"events of the last one", ev as i64, 0);
+    t.done();
 }
 
 /// A listener whose connections get a small receive buffer

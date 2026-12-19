@@ -310,12 +310,6 @@ Sockets and poll:
   ignores them.
 
 TCP (`net/tcp/`):
-- **The socket error is published after the shutdown bits and their
-  wakeup** (`mod.rs TcpSock::emit`): a poller on another CPU sees a
-  refused connect as POLLHUP without POLLERR and reads SO_ERROR 0. Linux
-  tcp_done_with_error stores sk_err first. It can give
-  TCP_ETH0_REFUSED's "refused got 0"; that test drops the poll events,
-  so print them.
 - **A short skb that is not the queue's tail waits for the whole
   flight** (`output.rs next_seg`): after the MSS drops with data queued,
   throughput falls to about one segment per round trip (Linux
@@ -1370,9 +1364,10 @@ Tag = roadmap phase (doc/ROADMAP.md).
 10. **TCP_ETH0_REFUSED flake** (cause unproven): `TCP_ETH0_REFUSED:FAIL
     refused got 0` (hk x86, with and without LOCKDEP): a connect
     through slirp to 10.0.2.2 port 1, refused on the host, read SO_ERROR
-    0 after poll returned. The late socket error under "Networking
-    differences" (TCP) gives this output; the test drops the poll
-    events, so print them to tell.
+    0 after poll returned. Not reproduced by a thousand refused
+    connects in one boot. On failure the test prints the poll events:
+    without POLLERR the shutdown bits were seen before the error, with
+    POLLOUT alone something answered.
 
 12. **FORK_PGRP_SIGNAL flake** (hk x86, once in three local `check`
     runs): `FORK_PGRP_SIGNAL:FAIL got 11`: in round 1 a child forked

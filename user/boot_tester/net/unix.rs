@@ -42,7 +42,7 @@ const MNT_DETACH: u64 = 2;
 const ERANGE: i64 = -34;
 const ENODATA: i64 = -61;
 const EPROTOTYPE: i64 = -91;
-const ECONNRESET: i64 = -104;
+
 const ENOTCONN_: i64 = -107;
 const USER: u32 = 2000;
 

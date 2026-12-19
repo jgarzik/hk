@@ -379,8 +379,12 @@ fn test_eth0_refused() {
         let (n, ev) = poll1(fd, POLLOUT, 5000);
         if n == 1 {
             let e = getint(fd, SOL_SOCKET, SO_ERROR).1 as i64;
-            t.ok(b"refused", e == -ECONNREFUSED || e == -ETIMEDOUT, e);
-            let _ = ev;
+            let ok = e == -ECONNREFUSED || e == -ETIMEDOUT;
+            if !t.ok(b"refused", ok, e) {
+                // Intermittent (BUGS.md): refused is
+                // POLLOUT|POLLERR|POLLHUP (0x1c)
+                t.eq(b"poll events", i64::from(ev), 0x1c);
+            }
         }
     }
     close(fd);

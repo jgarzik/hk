@@ -821,15 +821,17 @@ impl TcpSock {
     }
 
     /// Apply `out` under the lock (Linux transmits and sets sk_err /
-    /// sk_shutdown under the socket lock): publish the shutdown bits and
-    /// the error (reported with the wakeups), then transmit to `t`.
-    /// Returns the wakeups still to make.
+    /// sk_shutdown under the socket lock): publish the error, then the
+    /// shutdown bits and (in `apply`) the state, so a lockless poller
+    /// that sees the hangup sees the error too (Linux
+    /// tcp_done_with_error's smp_wmb); then transmit to `t`. Returns the
+    /// wakeups still to make, which follow all of it.
     fn emit(&self, out: &mut Out, t: Option<Tuple>, confirm: &mut bool) -> u8 {
-        if out.shut != 0 {
-            self.sk.set_shutdown(out.shut);
-        }
         if let Some(e) = out.err {
             self.sk.store_err(e as u32);
+        }
+        if out.shut != 0 {
+            self.sk.or_shutdown(out.shut);
         }
         if let Some(t) = t {
             let mut p = self.inet.params();
@@ -3122,6 +3124,8 @@ impl ProtoOps for TcpSock {
             // write() in order for kernel to generate SYN+data"
             mask |= POLLOUT | POLLWRNORM;
         }
+        // Read last, after the state and shutdown bits (Linux tcp_poll:
+        // "Coupled with smp_wmb() in tcp_done_with_error()")
         if self.sk.err_pending() {
             mask |= POLLERR;
         }
