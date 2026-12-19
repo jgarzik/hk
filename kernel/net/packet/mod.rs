@@ -779,19 +779,18 @@ impl ProtoOps for PacketSock {
             return Err(KernelError::MessageTooLong);
         }
         self.sk.wmem_wait(flags & MSG_DONTWAIT != 0)?;
-        let mut data = m.data.take_at(vnet, len)?;
+        let data = m.data.take_at(vnet, len)?;
         // dev_validate_header: a whole Ethernet header
         let raw = self.sk.stype == SOCK_RAW;
         if raw && len < ETH_HLEN {
             return Err(KernelError::InvalidArgument);
         }
-        if vnet != 0 {
-            vnet::to_frame(&hdr, &mut data)?;
-        }
         let mut skb = self.build(&dev, proto, addr, &data)?;
-        // hk transmits a GSO frame unsegmented: the MTU binds it too
+        if vnet != 0 {
+            vnet::to_skb(&hdr, &mut skb)?;
+        }
         let reserve = if raw { ETH_HLEN } else { 0 };
-        if len > mtu + reserve && (gso || !extra_vlan_allowed(&dev, skb.data())) {
+        if !gso && len > mtu + reserve && !extra_vlan_allowed(&dev, skb.data()) {
             return Err(KernelError::MessageTooLong);
         }
         skb.protocol = self.tx_protocol(proto, skb.data());

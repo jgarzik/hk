@@ -134,10 +134,10 @@ impl PacketSock {
         }
         let mut data = crate::util::kmem::try_vec(tp_len, 0u8)?;
         f.r.copy_out(f.off + off, &mut data);
-        if let Some(h) = &hdr {
-            super::vnet::to_frame(h, &mut data)?;
-        }
         let mut skb = self.build(&d.dev, d.proto, d.addr, &data)?;
+        if let Some(h) = &hdr {
+            super::vnet::to_skb(h, &mut skb)?;
+        }
         skb.protocol = self.tx_protocol(d.proto, skb.data());
         let reserve = if raw { ETH_HLEN } else { 0 };
         if tp_len > d.dev.mtu() as usize + reserve

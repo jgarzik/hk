@@ -3,7 +3,7 @@
 //! only, 10 or 12 bytes, EBUSY with a ring), sends with a struct
 //! virtio_net_hdr in front (its validation: short, hdr_len, checksum
 //! bounds, GSO types), receives with one (recvmsg and the ring's
-//! frame layout), PACKET_QDISC_BYPASS.
+//! frame layout), GSO frames both ways, PACKET_QDISC_BYPASS.
 
 use hk_syscall::{SOCK_DGRAM, SOCK_RAW, sys_sendto, sys_setsockopt, sys_write};
 
@@ -17,6 +17,7 @@ use crate::net::packet_ring::{
     PACKET_RX_RING, PACKET_VERSION, TP_STATUS_USER, TPACKET_V2, map, rd8, rd16, rd32, ring_req,
 };
 use crate::net::sk::*;
+use crate::proc::sysctl::write_file;
 
 pub const PACKET_VNET_HDR: i32 = 15;
 pub const PACKET_QDISC_BYPASS: i32 = 20;
@@ -30,6 +31,7 @@ pub fn run_tests() {
     test_snd(lo);
     test_rcv(lo);
     test_csum(lo);
+    test_gso(lo);
 }
 
 /// struct virtio_net_hdr
@@ -379,5 +381,109 @@ fn test_csum(lo: i32) {
     close(u);
     close(v);
     close(all);
+    t.done();
+}
+
+/// An Ethernet + IPv4 + UDP frame over lo to `port` with `n` payload
+/// bytes (`i % 251`), its checksum field the pseudo header's sum
+fn gso_frame(out: &mut [u8], port: u16, n: usize) -> usize {
+    let sum = |b: &[u8]| {
+        let mut s = 0u32;
+        for w in b.chunks(2) {
+            s += u32::from(w[0]) << 8 | u32::from(*w.get(1).unwrap_or(&0));
+        }
+        while s >> 16 != 0 {
+            s = (s & 0xffff) + (s >> 16);
+        }
+        s as u16
+    };
+    let len = 42 + n;
+    out[..len].fill(0);
+    out[12..14].copy_from_slice(&ETH_P_IP.to_be_bytes());
+    out[14] = 0x45;
+    out[16..18].copy_from_slice(&((28 + n) as u16).to_be_bytes());
+    out[22] = 64;
+    out[23] = 17;
+    out[26..30].copy_from_slice(&LO);
+    out[30..34].copy_from_slice(&LO);
+    let c = !sum(&out[14..34]);
+    out[24..26].copy_from_slice(&c.to_be_bytes());
+    out[34..36].copy_from_slice(&4000u16.to_be_bytes());
+    out[36..38].copy_from_slice(&port.to_be_bytes());
+    let ul = ((8 + n) as u16).to_be_bytes();
+    out[38..40].copy_from_slice(&ul);
+    let mut ph = [0u8; 12];
+    ph[..8].copy_from_slice(&out[26..34]);
+    ph[9] = 17;
+    ph[10..12].copy_from_slice(&ul);
+    out[40..42].copy_from_slice(&sum(&ph).to_be_bytes());
+    for (i, b) in out[42..len].iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    len
+}
+
+/// A UDP_L4 frame beyond the MTU of one segment reaches a UDP socket as
+/// its datagrams; a tap sees it whole, its header saying how it is cut.
+/// Headers that do not match the GSO type reach nobody. A frame put on lo
+/// has no route yet, so 127/8 from ourselves needs two sysctls (Linux
+/// tools/testing/selftests/net/psock_snd.sh).
+fn test_gso(lo: i32) {
+    const CONF: [&[u8]; 2] = [
+        b"/proc/sys/net/ipv4/conf/lo/route_localnet\0",
+        b"/proc/sys/net/ipv4/conf/lo/accept_local\0",
+    ];
+    let mut t = T::new(b"PACKET_VNET_GSO");
+    for c in CONF {
+        t.ok(b"sysctl", write_file(c, b"1") > 0, 0);
+    }
+    let tap = psock(SOCK_RAW, ETH_P_IP);
+    pbind(tap, ETH_P_IP, lo);
+    t.eq(b"vnet rx", setint(tap, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
+    let tx = psock(SOCK_RAW, 0);
+    t.eq(b"vnet tx", setint(tx, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
+    let (u, port) = udp_lo();
+    let mut b = [0u8; 2600];
+    b[..10].copy_from_slice(&vh(1, 5, 42, 1000, 34, 6));
+    let len = 10 + gso_frame(&mut b[10..], port, 2500);
+    let a = Sll::new(ETH_P_IP, lo).bytes();
+    let send = |b: &[u8]| sys_sendto(tx, b.as_ptr(), len, 0, a.as_ptr(), 20);
+    t.eq(b"send", send(&b), len as i64);
+    let mut got = [0u8; 2600];
+    for (k, want) in [1000usize, 1000, 500].into_iter().enumerate() {
+        t.ok(b"waited", poll1(u, 1, 1000).0 == 1, k as i64);
+        let n = recv(u, &mut got, MSG_DONTWAIT);
+        let off = 52 + k * 1000;
+        t.ok(
+            b"datagram",
+            n == want as i64 && got[..want] == b[off..off + want],
+            n,
+        );
+    }
+    let hit = find(tap, &mut got, 2000, &|f: &[u8], _: &Sll| {
+        f.len() == len && f[10 + 36..10 + 38] == port.to_be_bytes()
+    });
+    t.ok(b"tap whole", hit.is_some(), 0);
+    if hit.is_some() {
+        t.eq(b"gso type", got[1] as i64, 5);
+        t.eq(
+            b"gso size",
+            u16::from_le_bytes([got[4], got[5]]) as i64,
+            1000,
+        );
+        t.eq(b"needs csum", got[0] as i64, 1);
+        t.eq(b"start", u16::from_le_bytes([got[6], got[7]]) as i64, 34);
+    }
+    // An IP header length of 60 puts the UDP header elsewhere than
+    // csum_start says: dropped by the segmentation code or the receiver
+    b[10 + 14] = 0x4f;
+    send(&b);
+    t.ok(b"bad header unseen", poll1(u, 1, 50).0 == 0, 0);
+    for fd in [tap, tx, u] {
+        close(fd);
+    }
+    for c in CONF {
+        write_file(c, b"0");
+    }
     t.done();
 }

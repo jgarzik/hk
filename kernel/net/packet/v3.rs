@@ -391,7 +391,7 @@ impl PacketSock {
         // Linux: no header when the frame room fell short of macoff
         let macoff = mac;
         if vnet != 0 && macoff == netoff - ETH_HLEN {
-            let h = super::vnet::from_frame(status, t.frame).bytes();
+            let h = super::vnet::from_tap(t).bytes();
             b.copy_in(
                 off + macoff - super::vnet::VNET_HDR_LEN,
                 &h[..super::vnet::VNET_HDR_LEN],

@@ -878,7 +878,8 @@ impl TcpSock {
         if let Some(t) = t
             && !out.segs.is_empty()
         {
-            let mut p = self.inet.params();
+            // Each skb takes its IDs as it goes out (`send_segs`)
+            let mut p = self.inet.params_segs(0);
             p.opt = ipv4::TxOpt::of(self.inet.options(), t.raddr);
             let k = self.sk.out_key(0, 0, 0);
             (p.mark, p.uid) = (k.mark, k.uid);

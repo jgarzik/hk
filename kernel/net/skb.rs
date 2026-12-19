@@ -261,6 +261,29 @@ impl SkBuff {
         self.d.add_frag(f, gfp)
     }
 
+    /// Append a copy of `data` in fragments from `pf`, counted in the
+    /// truesize; false without memory or room
+    #[must_use]
+    pub fn append_frags(&mut self, pf: &mut PageFrag, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            let Some(room) = pf.refill(Gfp::KERNEL) else {
+                return false;
+            };
+            let (now, rest) = data.split_at(room.min(data.len()));
+            let copy = |to: &mut [u8]| {
+                to.copy_from_slice(now);
+                Ok::<_, core::convert::Infallible>(now.len())
+            };
+            let Ok(f) = pf.fill(now.len(), copy);
+            if f.is_none_or(|f| self.add_frag(f, Gfp::KERNEL).is_err()) {
+                return false;
+            }
+            self.truesize += now.len();
+            data = rest;
+        }
+        true
+    }
+
     /// An skb like this one, charged to the same socket, of `hdr` and
     /// `n` bytes from `off` on: fragments by reference if `sg`, else all
     /// copied into its head. Not a GSO skb, its checksum unknown (Linux

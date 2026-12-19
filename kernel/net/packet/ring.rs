@@ -445,7 +445,7 @@ impl PacketSock {
         drop(rx);
 
         if vnet != 0 {
-            let h = super::vnet::from_frame(status, t.frame).bytes();
+            let h = super::vnet::from_tap(t).bytes();
             f.r.copy_in(
                 f.off + macoff - super::vnet::VNET_HDR_LEN,
                 &h[..super::vnet::VNET_HDR_LEN],

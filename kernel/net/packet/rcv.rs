@@ -79,6 +79,8 @@ pub struct PktCb {
     net_off: u16,
     /// tp_status checksum bits (`csum_status`)
     csum: u32,
+    /// Its virtio_net_hdr, for PACKET_VNET_HDR
+    vnet: super::vnet::VnetHdr,
     /// SOCK_PACKET: the device's name (sockaddr_pkt.spkt_device)
     dev_name: [u8; 14],
 }
@@ -250,7 +252,7 @@ pub fn deliver(
         if m.data.len() < vnet {
             return Err(KernelError::InvalidArgument);
         }
-        let h = super::vnet::from_frame(cb.csum, data.into()).bytes();
+        let h = cb.vnet.bytes();
         m.data.put(0, &h[..vnet])?;
     }
     let n = m.data.put(vnet, data)?;
@@ -412,6 +414,7 @@ impl PacketSock {
             sll,
             net_off: if raw { ETH_HLEN as u16 } else { 0 },
             csum: csum_status(t),
+            vnet: super::vnet::from_tap(t),
             dev_name: [0; 14],
         };
         // No memory for the copy: dropped and counted (Linux packet_rcv's

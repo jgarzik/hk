@@ -187,6 +187,11 @@ notify, shared_media, bootp_relay, tag, src_valid_mark,
 bc_forwarding, the IGMP knobs, drop_*, disable_xfrm / disable_policy).
 Of the neighbour sysctls (`net/core/neigh_sysctl.rs`) anycast_delay and
 gc_interval are kept only.
+A frame received on lo counts as our own, already routed
+(`inet/route.rs` classify): Linux knows those by the route the skb
+keeps, and looks up any other, such as one from a packet socket, so that
+127/8 needs route_localnet and our own source address accept_local there
+too.
 IP options (`net/inet/options.rs`): UDP, raw, ping and TCP sockets send
 IP_OPTIONS / IP_RETOPTS, and ICMP replies, errors, TCP SYN-ACKs, accepted
 children and stateless resets echo incoming options; a received source
@@ -204,9 +209,9 @@ forwarding and
 multicast receive; Ip InDiscards counts few of Linux's sites.
 UDP sends are not charged to SO_SNDBUF (Linux sk_wmem_alloc through
 sock_alloc_send_skb, which blocks or fails a send past it; corked
-data included), and SIOCOUTQ is 0. UDP_SEGMENT is segmented in
-software at send (Linux hands a GSO skb to the device); UDP_GRO is
-stored only (no GRO: no coalesced receive, no UDP_GRO cmsg); UDP_ENCAP
+data included), and SIOCOUTQ is 0. UDP_GRO reports the
+datagrams of one UDP_SEGMENT send over lo or veth, but a device's are
+not merged (no GRO); UDP_ENCAP
 takes 0 and L2TP only (UDP_ENCAP_ESPINUDP needs XFRM, which hk lacks).
 A device MTU below 68 does not take IPv4 off the device (Linux
 inetdev_event NETDEV_CHANGEMTU: inetdev_destroy unless inetdev_valid_mtu).
@@ -408,11 +413,9 @@ Linux's siphash flow-dissector hash.
 Fanout: PACKET_FANOUT_FLAG_DEFRAG is kept but IPv4 fragments are not
 reassembled before hashing (Linux ip_check_defrag); the flow hash is a
 jhash of the IPv4 5-tuple, not Linux's siphash flow dissector.
-PACKET_VNET_HDR: no GSO, so a send whose virtio_net_hdr asks for
-segmentation (longer than gso_size) is EINVAL where Linux segments it,
-and a NEEDS_CSUM checksum is completed in software before transmit
-where Linux leaves it CHECKSUM_PARTIAL on lo (the bytes on the wire
-differ from Linux lo, not from a device without offload).
+PACKET_VNET_HDR: a send longer than its gso_size is EINVAL for UFO
+(VIRTIO_NET_HDR_GSO_UDP) and TCPV6, which Linux segments
+(`packet::vnet::to_skb`).
 
 ## fanotify gaps
 

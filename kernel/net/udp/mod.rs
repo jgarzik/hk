@@ -53,6 +53,8 @@ use crate::net::af_inet::{
 };
 use crate::net::csum::{csum_view, finish, pseudo};
 use crate::net::dgram;
+use crate::net::features;
+use crate::net::gso::{Gso, GsoType};
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::port::{BindInfo, Flow};
 use crate::net::inet::route;
@@ -69,6 +71,7 @@ use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOL_SOCKET,
     shut_bits,
 };
+use crate::task::percpu::current;
 use crate::util::error::KernelError;
 
 /// UDP header length
@@ -365,6 +368,11 @@ impl UdpSock {
             m.name = Some(af_inet::sin_bytes(skb.saddr.unwrap_or_default(), cb.sport));
         }
         dgram::sock_cmsgs(&self.sk, m, skb.tstamp, skb.dropcount);
+        if self.uflag(uf::GRO_ENABLED) && skb.gso.is_gso() {
+            // Linux udp_cmsg_recv, before the IP ones
+            let size = i32::from(skb.gso.size);
+            m.cmsg.put(SOL_UDP, UDP_GRO, &size.to_ne_bytes());
+        }
         self.inet
             .recv_cmsgs(&self.sk.net, &mut m.cmsg, &cb.info, Some(skb));
         Ok(if flags & crate::net::msg::MSG_TRUNC != 0 {
@@ -387,8 +395,7 @@ impl UdpSock {
     }
 
     /// Send `data` as a datagram, or with `gso` as datagrams of `gso`
-    /// bytes (Linux udp_send_skb, segmented in software as
-    /// __udp_gso_segment: hk has no GSO), counting it once; EMSGSIZE
+    /// bytes in one GSO skb (Linux udp_send_skb), counting it once; EMSGSIZE
     /// past the MTU also queued with IP_RECVERR (Linux __ip_append_data)
     fn send_out(
         &self,
@@ -412,22 +419,7 @@ impl UdpSock {
             }
         }
         let mib = &self.sk.net.mib;
-        let r = if gso != 0 && data.len() > gso {
-            let mut sent = true;
-            let mut r = Ok(true);
-            for chunk in data.chunks(gso) {
-                match self.xmit(rt, d, chunk, p) {
-                    Ok(s) => sent &= s,
-                    Err(e) => {
-                        r = Err(e);
-                        break;
-                    }
-                }
-            }
-            r.map(|_| sent)
-        } else {
-            self.xmit(rt, d, data, p)
-        };
+        let r = self.xmit(rt, d, data, p);
         match r {
             // Linux udp_send_skb
             Ok(sent) => {
@@ -507,7 +499,7 @@ impl UdpSock {
             return Ok(());
         };
         self.pending.store(false, Ordering::Relaxed);
-        let mut p = self.inet.params();
+        let mut p = self.inet.params_segs(gso_segs(c.gso, c.data.len()));
         p.tos = c.tos;
         p.ttl = c.ttl.unwrap_or(p.ttl);
         p.confirm = c.confirm;
@@ -603,8 +595,17 @@ impl UdpSock {
             self.sk.net.mib.out_discard();
             KernelError::NoBufferSpace
         };
-        let mut skb = SkBuff::alloc_tx(UDP_HLEN + data.len(), Gfp::KERNEL).ok_or_else(nobufs)?;
-        skb.put_slice(data).ok_or_else(nobufs)?;
+        let gso = Gso::new(GsoType::UdpL4, d.gso, data.len());
+        // The packets of a GSO skb share its payload
+        let paged = gso.is_gso() && rt.dev.features() & features::SG != 0;
+        let lin = if paged { 0 } else { data.len() };
+        let mut skb = SkBuff::alloc_tx(UDP_HLEN + lin, Gfp::KERNEL).ok_or_else(nobufs)?;
+        if !paged {
+            skb.put_slice(data).ok_or_else(nobufs)?;
+        } else if !current().task_frag.with(|f| skb.append_frags(f, data)) {
+            return Err(nobufs());
+        }
+        skb.gso = gso;
         let h = skb.push(UDP_HLEN).ok_or_else(nobufs)?;
         h[0..2].copy_from_slice(&d.sport.to_be_bytes());
         h[2..4].copy_from_slice(&d.dport.to_be_bytes());
@@ -982,7 +983,7 @@ impl ProtoOps for UdpSock {
             return Err(e);
         }
         if !corkreq {
-            let mut p = self.inet.params();
+            let mut p = self.inet.params_segs(gso_segs(gso, data.len()));
             p.tos = c.tos.unwrap_or(p.tos);
             p.ttl = c.ttl.unwrap_or(p.ttl);
             p.confirm = flags & MSG_CONFIRM != 0;
@@ -1127,6 +1128,27 @@ pub fn udp_rcv(mut skb: SkBuff) {
 /// Queue a datagram to `s`, counting a drop (Linux __udp_queue_rcv_skb:
 /// a full buffer is RcvbufErrors, no memory MemErrors, both InErrors)
 fn queue_rcv(net: &crate::net::NetNamespace, s: &UdpSock, mut skb: SkBuff) {
+    // Linux udp_unexpected_gso, then udp_rcv_segment: a socket without
+    // UDP_GRO gets the datagrams one by one
+    if !skb.gso.is_gso() || s.uflag(uf::GRO_ENABLED) {
+        return queue_rcv_one(net, s, skb);
+    }
+    match skb.rcv_segments(Gfp::ATOMIC) {
+        Ok(mut q) => {
+            while let Some(d) = q.pop_front() {
+                queue_rcv_one(net, s, *d);
+            }
+        }
+        Err(_) => {
+            s.sk.drops.fetch_add(1, Ordering::Relaxed);
+            net.mib.udp.inc(UDP_MIB_INERRORS);
+        }
+    }
+}
+
+/// Queue one datagram, or with UDP_GRO one skb of several (Linux
+/// udp_queue_rcv_one_skb)
+fn queue_rcv_one(net: &crate::net::NetNamespace, s: &UdpSock, mut skb: SkBuff) {
     // Linux udp_queue_rcv_one_skb -> sk_filter_trim_cap(sk, skb, sizeof(udphdr)):
     // filter sees the UDP header at offset 0 and never trims below UDP_HLEN;
     // drops jump to `drop:` which increments UDP_MIB_INERRORS and sk_drops.
@@ -1201,6 +1223,11 @@ pub fn udp_err(net: &crate::net::NetNamespace, e: &crate::net::icmp::IcmpErr<'_>
 /// 0xffff)
 fn csum_ok(saddr: Ipv4Addr, daddr: Ipv4Addr, pkt: View<'_>) -> bool {
     csum(saddr, daddr, pkt) == 0
+}
+
+/// How many datagrams `len` bytes make with UDP_SEGMENT `gso`
+fn gso_segs(gso: u16, len: usize) -> u16 {
+    Gso::new(GsoType::UdpL4, gso, len).segs.max(1)
 }
 
 /// What the checksum field adds to make `pkt` sum up with its pseudo

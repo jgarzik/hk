@@ -2,18 +2,19 @@
 //! af_packet.c packet_rcv_vnet, packet_snd_vnet_parse,
 //! include/linux/virtio_net.h virtio_net_hdr_to_skb / _from_skb)
 //!
-//! Received frames get a header describing their checksum state;
-//! sent frames bring one, validated as Linux. hk has no GSO and no
-//! checksum offload: a NEEDS_CSUM checksum is completed in software
-//! before transmit (Linux skb_checksum_help, what a device without
-//! checksum offload gets), and a GSO frame longer than one segment is
-//! refused (logged in BUGS.md).
+//! Received frames get a header describing their checksum and GSO
+//! state; sent frames bring one, validated as Linux, which becomes the
+//! skb's: the checksum is left to the device and a frame longer than one
+//! segment is a GSO skb, `dodgy` until `net/gso.rs` checked its headers
+//! (`dev::dev_queue_xmit`), as the sender may have written anything.
 
+use crate::net::csum::Summed;
+use crate::net::dev::Tap;
 use crate::net::ethernet::ETH_HLEN;
-use crate::net::skb::data::View;
+use crate::net::ethernet::PktType;
+use crate::net::gso::{Gso, GsoType, TCP_MIN_GSO_SIZE};
+use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
-
-use super::ring::{TP_STATUS_CSUM_VALID, TP_STATUS_CSUMNOTREADY};
 
 /// sizeof(struct virtio_net_hdr), sizeof(struct
 /// virtio_net_hdr_mrg_rxbuf)
@@ -70,34 +71,26 @@ impl VnetHdr {
     }
 }
 
-/// Where a TCP/UDP checksum of an IPv4 frame lives: (start, offset)
-/// from the link header (Linux skb_checksum_start_offset, csum_offset
-/// of a CHECKSUM_PARTIAL skb)
-pub fn csum_loc(frame: View<'_>) -> Option<(u16, u16)> {
-    let ip = frame.bytes::<20>(ETH_HLEN)?;
-    if frame.be16(12)? != 0x0800 {
-        return None;
-    }
-    let start = (ETH_HLEN + usize::from(ip[0] & 0xf) * 4) as u16;
-    match ip[9] {
-        6 => Some((start, 16)),
-        17 => Some((start, 6)),
-        _ => None,
-    }
-}
-
-/// Linux virtio_net_hdr_from_skb (no GSO, has_data_valid): from a
-/// frame's tp_status checksum bits
-pub fn from_frame(csum: u32, frame: View<'_>) -> VnetHdr {
+/// Linux virtio_net_hdr_from_skb (has_data_valid) of a tapped frame
+pub fn from_tap(t: &Tap<'_>) -> VnetHdr {
     let mut h = VnetHdr::default();
-    if csum & TP_STATUS_CSUMNOTREADY != 0 {
-        if let Some((start, off)) = csum_loc(frame) {
+    if t.gso.is_gso() {
+        // "This is a hint as to how much should be linear"
+        h.hdr_len = t.frame.linear().len() as u16;
+        h.gso_size = t.gso.size;
+        h.gso_type = match t.gso.ty {
+            GsoType::UdpL4 => GSO_UDP_L4,
+            _ => GSO_TCPV4,
+        } | if t.gso.ecn { GSO_ECN } else { 0 };
+    }
+    match (t.ip_summed, t.csum_start) {
+        (Summed::Partial(off), Some(start)) => {
             h.flags = F_NEEDS_CSUM;
-            h.csum_start = start;
+            h.csum_start = start as u16;
             h.csum_offset = off;
         }
-    } else if csum & TP_STATUS_CSUM_VALID != 0 {
-        h.flags = F_DATA_VALID;
+        (Summed::Unnecessary, _) if t.pkt_type != PktType::Outgoing => h.flags = F_DATA_VALID,
+        _ => {}
     }
     h
 }
@@ -129,13 +122,12 @@ fn ipv4_thoff(frame: &[u8]) -> Option<(usize, u8)> {
     Some((ETH_HLEN + ihl, ip[9]))
 }
 
-/// Linux virtio_net_hdr_to_skb on a frame from its link header,
-/// EINVAL for what Linux refuses; a NEEDS_CSUM checksum is completed
-/// (skb_checksum_help: the sum from csum_start, the field included,
-/// folded, 0 sent as 0xffff). A GSO header on a frame longer than one
-/// segment is EINVAL: hk cannot segment.
-pub fn to_frame(h: &VnetHdr, frame: &mut [u8]) -> Result<(), KernelError> {
+/// Linux virtio_net_hdr_to_skb on a frame from its link header, still
+/// in one piece: EINVAL for what Linux refuses, and for UFO and IPv6
+/// TCP frames longer than one segment, which hk cannot cut up
+pub fn to_skb(h: &VnetHdr, skb: &mut SkBuff) -> Result<(), KernelError> {
     let inval = Err(KernelError::InvalidArgument);
+    let frame = skb.head();
     let len = frame.len();
     let mut nh_min_len = 20usize;
     let (mut thlen, mut ip_proto) = (0usize, 0u8);
@@ -179,7 +171,8 @@ pub fn to_frame(h: &VnetHdr, frame: &mut [u8]) -> Result<(), KernelError> {
         }
     }
     if h.gso_type != GSO_NONE {
-        let gso_size = usize::from(h.gso_size);
+        let mut size = h.gso_size;
+        let gso_size = usize::from(size);
         let mut nh_off = p_off;
         match h.gso_type & !GSO_ECN {
             GSO_UDP => nh_off -= thlen,
@@ -191,20 +184,35 @@ pub fn to_frame(h: &VnetHdr, frame: &mut [u8]) -> Result<(), KernelError> {
             {
                 return inval;
             }
+            GSO_TCPV4 | GSO_TCPV6 => {
+                if partial.is_some_and(|(_, off)| off != 16) {
+                    return inval;
+                }
+                size = size.max(TCP_MIN_GSO_SIZE);
+            }
             _ => {}
         }
-        if h.gso_size == GSO_BY_FRAGS {
+        if size == GSO_BY_FRAGS {
             return inval;
         }
-        // Linux marks a longer one GSO and segments it
-        if len - nh_off > gso_size {
-            return inval;
+        // "Too small packets are not really GSO ones"
+        if len - nh_off > usize::from(size) {
+            let ty = match h.gso_type & !GSO_ECN {
+                GSO_TCPV4 => GsoType::Tcp4,
+                GSO_UDP_L4 => GsoType::UdpL4,
+                _ => return inval,
+            };
+            skb.gso = Gso {
+                ty,
+                size,
+                segs: 0,
+                ecn: h.gso_type & GSO_ECN != 0,
+                dodgy: true,
+            };
         }
     }
     if let Some((start, off)) = partial {
-        let c = crate::net::ipv4::ip_checksum(&frame[start..]);
-        let c = if c == 0 { 0xffff } else { c };
-        frame[start + off..start + off + 2].copy_from_slice(&c.to_be_bytes());
+        skb.csum_partial_at(start, off as u16);
     }
     Ok(())
 }
@@ -250,24 +258,51 @@ mod tests {
         f
     }
 
+    fn skb(f: &[u8]) -> alloc::boxed::Box<SkBuff> {
+        let mut s = SkBuff::alloc_tx(f.len(), crate::mm::page_alloc::Gfp::KERNEL).unwrap();
+        s.put_slice(f).unwrap();
+        s
+    }
+
     #[test]
-    fn to_frame_rules() {
+    fn to_skb_rules() {
         let e = Err(KernelError::InvalidArgument);
-        let mut f = udp_frame(10);
-        assert_eq!(to_frame(&hdr(0, 9, 0, 100, 0, 0), &mut f), e);
-        assert_eq!(to_frame(&hdr(0, GSO_UDP_L4, 0, 0, 0, 0), &mut f), e);
+        let f = skb(&udp_frame(10));
+        let bad = |h: VnetHdr, f: &SkBuff| assert_eq!(to_skb(&h, &mut skb(f.head())), e);
+        bad(hdr(0, 9, 0, 100, 0, 0), &f);
+        bad(hdr(0, GSO_UDP_L4, 0, 0, 0, 0), &f);
         // checksum field past the frame
-        assert_eq!(to_frame(&hdr(F_NEEDS_CSUM, 0, 0, 0, 34, 50), &mut f), e);
-        // a UDP checksum completed in software
-        assert_eq!(to_frame(&hdr(F_NEEDS_CSUM, 0, 0, 0, 34, 6), &mut f), Ok(()));
-        assert_eq!(f[40..42], [0xff, 0xff]);
-        // GSO within one segment passes; beyond, no segmentation
-        let mut f = udp_frame(100);
-        let g = hdr(F_NEEDS_CSUM, GSO_UDP_L4, 0, 1000, 34, 6);
-        assert_eq!(to_frame(&g, &mut f), Ok(()));
-        let g = hdr(F_NEEDS_CSUM, GSO_UDP_L4, 0, 50, 34, 6);
-        assert_eq!(to_frame(&g, &mut f), e);
-        // TCPV4 without NEEDS_CSUM: the protocol must match
-        assert_eq!(to_frame(&hdr(0, GSO_TCPV4, 0, 1000, 0, 0), &mut f), e);
+        bad(hdr(F_NEEDS_CSUM, 0, 0, 0, 34, 50), &f);
+        // a UDP checksum is left to the device
+        let mut s = skb(f.head());
+        assert_eq!(to_skb(&hdr(F_NEEDS_CSUM, 0, 0, 0, 34, 6), &mut s), Ok(()));
+        assert_eq!(
+            (s.ip_summed, s.csum_start()),
+            (Summed::Partial(6), Some(34))
+        );
+        assert!(s.checksum_help());
+        assert_eq!(s.head()[40..42], [0xff, 0xff]);
+        // A frame within one segment is not a GSO skb; beyond it is one,
+        // its headers unchecked
+        let f = skb(&udp_frame(100));
+        let mut s = skb(f.head());
+        assert_eq!(
+            to_skb(&hdr(F_NEEDS_CSUM, GSO_UDP_L4, 0, 1000, 34, 6), &mut s),
+            Ok(())
+        );
+        assert!(!s.gso.is_gso());
+        assert_eq!(
+            to_skb(&hdr(F_NEEDS_CSUM, GSO_UDP_L4, 0, 50, 34, 6), &mut s),
+            Ok(())
+        );
+        assert!(s.gso.ty == GsoType::UdpL4 && s.gso.size == 50 && s.gso.dodgy);
+        // UDP_L4 needs its checksum left to the device; UFO longer than a
+        // segment is refused
+        bad(hdr(0, GSO_UDP_L4, 0, 50, 0, 0), &f);
+        bad(hdr(F_NEEDS_CSUM, GSO_UDP, 0, 50, 34, 6), &f);
+        // TCPV4: the protocol must match without NEEDS_CSUM, the field
+        // with it
+        bad(hdr(0, GSO_TCPV4, 0, 1000, 0, 0), &f);
+        bad(hdr(F_NEEDS_CSUM, GSO_TCPV4, 0, 50, 34, 6), &f);
     }
 }

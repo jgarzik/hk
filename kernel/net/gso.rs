@@ -297,17 +297,23 @@ impl SkBuff {
         ihl + (thlen + usize::from(self.gso.size)).min(self.len())
     }
 
-    /// The payloads a received GSO skb stands for, its data past the
-    /// transport header, as an skb each (Linux udp_rcv_segment)
-    pub fn rcv_segments(&self, gfp: Gfp) -> Option<SkbHead<Box<Self>>> {
-        let size = usize::from(self.gso.size);
-        let segs = count(self.len(), self.gso.size)?;
+    /// The packets a received GSO skb stands for, each like it: its data
+    /// past the transport header, its network header marked (Linux
+    /// udp_rcv_segment). `self`'s data is past its transport header.
+    pub fn rcv_segments(&mut self, gfp: Gfp) -> Result<SkbHead<Box<Self>>, KernelError> {
+        let bad = KernelError::InvalidArgument;
+        let n = self.network_offset().ok_or(bad)?;
+        self.unpull(n).ok_or(bad)?;
+        let h = headers(self, 0)?;
         let mut out = SkbHead::new();
-        for i in 0..usize::from(segs) {
-            let off = i * size;
-            out.push_back(self.segment(&[], off, size.min(self.len() - off), true, gfp)?);
+        // Their checksums stay unfinished: nobody reads them again
+        let mut q = segment(self, 0, features::SG | features::HW_CSUM, gfp)?;
+        while let Some(mut s) = q.pop_front() {
+            s.mark_network_header();
+            s.pull(h.len).ok_or(bad)?;
+            out.push_back(s);
         }
-        Some(out)
+        Ok(out)
     }
 }
 
@@ -461,12 +467,16 @@ mod tests {
     #[test]
     fn receive_segments() {
         let mut s = frame(GsoType::UdpL4, 0, 2500, 700, 1000);
-        s.pull(42).unwrap();
+        s.pull(14).unwrap();
+        s.mark_network_header();
+        s.pull(28).unwrap();
         let mut q = s.rcv_segments(Gfp::KERNEL).unwrap();
         let (mut got, mut lens) = (Vec::new(), Vec::new());
         while let Some(mut p) = q.pop_front() {
             assert!(!p.gso.is_gso());
             assert!(p.linearize());
+            let ip = p.network_view().unwrap();
+            assert_eq!(ip.be16(2), Some(28 + p.len() as u16));
             lens.push(p.len());
             got.extend_from_slice(p.data());
         }

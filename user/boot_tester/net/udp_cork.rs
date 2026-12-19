@@ -10,8 +10,10 @@
 //! - UDP_CORK_EFAULT: an append from a bad buffer fails and drops
 //!   everything corked (do_append_data's udp_flush_pending_frames).
 //! - UDP_SEGMENT: a send with a segment size arrives as datagrams of
-//!   that size (software GSO on hk, segmented at the receiver on
-//!   Linux's lo); too many segments, or SO_NO_CHECK, is EINVAL.
+//!   that size (one GSO skb over lo, segmented at the receiver); too
+//!   many segments, or SO_NO_CHECK, is EINVAL.
+//! - UDP_GRO_RECV: a socket with UDP_GRO gets that skb whole, its
+//!   segment size in a UDP_GRO control message; a lone datagram has none.
 //! - UDP_NO_CHECK: SO_NO_CHECK sends a zero checksum field, and such a
 //!   datagram is received (udp_send_skb, udp4_csum_init).
 //! - UDP_SOL_OPTS: UDP_ENCAP, UDP_NO_CHECK6_*, UDP_GRO round trips.
@@ -36,6 +38,7 @@ pub fn run_tests() {
     test_cork_efault();
     test_cork_disconnect();
     test_segment();
+    test_gro_recv();
     test_no_check();
     test_sol_opts();
 }
@@ -198,6 +201,33 @@ fn test_segment() {
     t.ok(b"nothing sent", quiet(b), 0);
     t.eq(b"negative", setint(a, SOL_UDP, UDP_SEGMENT, -1), EINVAL);
     t.eq(b"too big", setint(a, SOL_UDP, UDP_SEGMENT, 65536), EINVAL);
+    close(a);
+    close(b);
+    t.done();
+}
+
+fn test_gro_recv() {
+    let mut t = T::new(b"UDP_GRO_RECV");
+    let (a, _) = udp_lo();
+    let (b, pb) = udp_lo();
+    t.eq(b"gro", setint(b, SOL_UDP, UDP_GRO, 1), 0);
+    t.eq(b"segment", setint(a, SOL_UDP, UDP_SEGMENT, 1000), 0);
+    let mut data = [0u8; 4500];
+    for (i, x) in data.iter_mut().enumerate() {
+        *x = (i % 251) as u8;
+    }
+    let (mut buf, mut ctl) = ([0u8; 5000], [0u8; 64]);
+    for (len, want) in [(4500usize, Some(1000)), (900, None)] {
+        t.eq(b"send", send_to(a, &data[..len], LO, pb, 0), len as i64);
+        t.ok(b"waited", poll1(b, 1, 1000).0 == 1, 0);
+        let (n, _, cl) = recv_msg(b, &mut buf, &mut ctl, MSG_DONTWAIT);
+        t.ok(b"whole", n == len as i64 && buf[..len] == data[..len], n);
+        let size = cmsg_find(&ctl, cl, SOL_UDP, UDP_GRO)
+            .and_then(|d| d.try_into().ok())
+            .map(i32::from_ne_bytes);
+        t.ok(b"cmsg", size == want, size.map_or(-1, i64::from));
+    }
+    t.ok(b"no more", quiet(b), 0);
     close(a);
     close(b);
     t.done();
