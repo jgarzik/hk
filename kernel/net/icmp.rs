@@ -21,17 +21,11 @@
 //!
 //! The global credit is two atomics, updated lock-free (Linux
 //! icmp_global_allow: a stamp compare-exchange, then the credit).
-//! `IcmpRate.peers` (`crate::sync::spin::Mutex`, per namespace, thread
-//! only; Linux inet_peer_base.lock) is a leaf over the peer tree: a new
-//! peer's node is allocated GFP_ATOMIC under it, as Linux inet_getpeer
-//! does, and peers collected by the walk's GC are freed after it.
+//! The per-destination credit is in the destination's
+//! `inet::peer::InetPeer`.
 
 use crate::mm::page_alloc::Gfp;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-
-use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
-
-use crate::sync::spin::Mutex;
 
 use crate::net::NetNamespace;
 use crate::net::af_inet::RxInfo;
@@ -182,77 +176,11 @@ impl Global {
     }
 }
 
-/// Per-destination limiter (Linux inet_peer_xrlim_allow), ms
-#[derive(Clone, Copy, Debug)]
-pub struct XrLim {
-    pub tokens: u64,
-    pub last: u64,
-}
-
-/// Burst allowance in multiples of the rate (XRLIM_BURST_FACTOR)
-const BURST: u64 = 6;
-
-impl XrLim {
-    /// A new peer starts with a full burst (Linux: rate_last 60 s back)
-    pub fn new(now: u64) -> Self {
-        Self {
-            tokens: 0,
-            last: now.saturating_sub(60_000),
-        }
-    }
-
-    pub fn allow(&mut self, now: u64, timeout: u64) -> bool {
-        let delta = now.saturating_sub(self.last);
-        if delta != 0 {
-            self.last = now;
-            self.tokens = (self.tokens + delta).min(BURST * timeout);
-        }
-        if self.tokens >= timeout {
-            self.tokens -= timeout;
-            return true;
-        }
-        false
-    }
-}
-
-/// A peer (Linux struct inet_peer: its rate limiter and dtime, the
-/// last use, in ms)
-struct Peer {
-    lim: XrLim,
-    dtime: u64,
-}
-
-/// GC candidates per lookup (Linux PEER_MAX_GC)
-const PEER_MAX_GC: usize = 32;
-/// Peer time to live under high load and normally (Linux
-/// inet_peer_minttl, inet_peer_maxttl), ms
-const PEER_MINTTL: u64 = 120_000;
-const PEER_MAXTTL: u64 = 600_000;
-
-/// Peers past which entries are dropped aggressively (Linux
-/// inet_initpeers: 1% of memory in entries, 4096 to 65536 + 128)
-fn peer_threshold() -> usize {
-    static T: spin::Once<usize> = spin::Once::new();
-    *T.call_once(|| {
-        let entry = core::mem::size_of::<RbTreeNode<Ipv4Addr, Peer>>().next_multiple_of(64);
-        (crate::FRAME_ALLOCATOR.buffer_pages() * 4096 / (100 * entry)).clamp(4096, 65536 + 128)
-    })
-}
-
-/// A namespace's ICMP rate-limit state (Linux net->ipv4.icmp_global_*
-/// and net->ipv4.peers)
+/// A namespace's global ICMP rate limit (Linux
+/// net->ipv4.icmp_global_*)
+#[derive(Default)]
 pub struct IcmpRate {
     global: Global,
-    peers: Mutex<RbTree<Ipv4Addr, Peer>>,
-}
-
-impl Default for IcmpRate {
-    fn default() -> Self {
-        Self {
-            global: Global::default(),
-            peers: Mutex::new(RbTree::new()),
-        }
-    }
 }
 
 impl IcmpRate {
@@ -261,55 +189,6 @@ impl IcmpRate {
         let per_sec = i64::from(s.icmp_msgs_per_sec.load(Ordering::Relaxed));
         let burst = i64::from(s.icmp_msgs_burst.load(Ordering::Relaxed));
         self.global.allow(now, per_sec, burst)
-    }
-
-    /// Linux icmpv4_xrlim_allow: the peer for `dst` (inet_getpeer_v4,
-    /// made GFP_ATOMIC under the lock if new), then its limiter
-    /// (inet_peer_xrlim_allow; no peer, no limit). Peers the lookup
-    /// passed that outlived their time to live go (inet_peer_gc).
-    fn peer_allow(&self, dst: Ipv4Addr, now: u64, timeout: u64) -> bool {
-        let threshold = peer_threshold();
-        let mut gc = [Ipv4Addr(0); PEER_MAX_GC];
-        let mut ngc = 0;
-        let mut dead: [Option<RbTreeNode<Ipv4Addr, Peer>>; PEER_MAX_GC] =
-            [const { None }; PEER_MAX_GC];
-        let mut t = self.peers.lock();
-        let total = t.len();
-        let ttl = if total >= threshold {
-            0
-        } else {
-            PEER_MAXTTL - (PEER_MAXTTL - PEER_MINTTL) * total as u64 / threshold as u64
-        };
-        let mut visit = |k: &Ipv4Addr, p: &Peer| {
-            if ngc < PEER_MAX_GC && *k != dst && now.saturating_sub(p.dtime) >= ttl {
-                gc[ngc] = *k;
-                ngc += 1;
-            }
-        };
-        let ok = match t.get_mut_visiting(&dst, &mut visit) {
-            Some(p) => {
-                p.dtime = now;
-                p.lim.allow(now, timeout)
-            }
-            None => match RbTreeNodeReservation::new_gfp(Gfp::ATOMIC) {
-                Ok(r) => {
-                    let mut p = Peer {
-                        lim: XrLim::new(now),
-                        dtime: now,
-                    };
-                    let ok = p.lim.allow(now, timeout);
-                    let _ = t.insert(r.into_node(dst, p));
-                    ok
-                }
-                Err(_) => true,
-            },
-        };
-        for (k, d) in gc[..ngc].iter().zip(dead.iter_mut()) {
-            *d = t.remove_node(k);
-        }
-        drop(t);
-        drop(dead);
-        ok
     }
 
     fn consume(&self) {
@@ -358,7 +237,14 @@ fn xrlim_allow(
         return true;
     }
     let timeout = net.sysctl.icmp_ratelimit.load(Ordering::Relaxed).max(0) as u64;
-    if timeout != 0 && !rt.dev.is_loopback() && !net.icmp.peer_allow(daddr, now, timeout) {
+    // No memory for a peer: no limit (Linux inet_peer_xrlim_allow)
+    if timeout != 0
+        && !rt.dev.is_loopback()
+        && net
+            .peers
+            .get(daddr)
+            .is_some_and(|p| !p.xrlim_allow(now, timeout))
+    {
         net.mib.icmp.inc(ICMP_MIB_RATELIMITHOST);
         return false;
     }
@@ -933,16 +819,6 @@ mod tests {
         // Disabled rate
         let g = Global::default();
         assert!(!g.allow(10_000, 0, 50));
-    }
-
-    #[test]
-    fn peer_bucket_burst_then_rate() {
-        let mut p = XrLim::new(100_000);
-        let sent = (0..20).filter(|_| p.allow(100_000, 1000)).count();
-        assert_eq!(sent, 6);
-        assert!(!p.allow(100_500, 1000));
-        assert!(p.allow(101_000, 1000));
-        assert!(!p.allow(101_001, 1000));
     }
 
     #[test]
