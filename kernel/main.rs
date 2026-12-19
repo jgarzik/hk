@@ -164,6 +164,9 @@ pub(crate) fn kmain() -> ! {
 
     // Initialize ioremap subsystem (MMIO virtual address management)
     crate::mm::ioremap::init();
+    // SAFETY: once, at boot, after ioremap is up and the boot framebuffer
+    // is reserved
+    unsafe { gfx::earlyfb::init() };
 
     // ========================================================================
     // Phase 1b: NUMA Topology Discovery
@@ -359,6 +362,15 @@ pub(crate) fn kmain() -> ! {
         printkln!("ERR: anon_inodefs: {:?}", e);
     }
     chr_dev_init();
+    // Virtual consoles move from vgacon/dummycon to a firmware linear
+    // framebuffer (UEFI GOP, Multiboot2, DTB) as soon as they exist:
+    // tty0 has just replaced the boot consoles, and until this it shows
+    // nothing on a machine without VGA text mode
+    // SAFETY: once, at boot, after ioremap is up and the boot framebuffer
+    // is reserved
+    unsafe {
+        gfx::fbcon::init_fbcon();
+    }
     input::init();
     tty::vt::keyboard::kbd_init();
 
@@ -410,17 +422,7 @@ pub(crate) fn kmain() -> ! {
     init_flush_fput();
 
     // ========================================================================
-    // Phase 6b: Framebuffer Console Takeover (`fbcon`)
-    // ========================================================================
-    // Take over virtual consoles (`tty1..tty63`) from `vgacon`/`dummycon`
-    // when a firmware linear framebuffer (UEFI GOP / Multiboot2 / DTB) exists.
-    // SAFETY: once, at boot, after ioremap is up and boot framebuffer is reserved.
-    unsafe {
-        gfx::fbcon::init_fbcon();
-    }
-
-    // ========================================================================
-    // Phase 6c: DRM Subsystem Initialization
+    // Phase 6b: DRM Subsystem Initialization
     // ========================================================================
     // Initialize DRM subsystem (/sys/class/drm) and publish the
     // `simple-framebuffer` platform device for loadable `simpledrm.ko`.

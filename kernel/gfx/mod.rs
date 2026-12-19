@@ -30,6 +30,7 @@
 extern crate alloc;
 
 pub mod dumb;
+pub mod earlyfb;
 pub mod fb;
 pub mod fbcon;
 pub mod font;
