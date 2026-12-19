@@ -5,7 +5,7 @@
 #      warnings), test and test-arm (host unit tests, x86-64 and
 #      arm64): fail fast
 #   2. build everything the boots need, serially (shared target dirs)
-#   3. check, check-arm, check-linux, check-linux-arm and the -ci pair
+#   3. check, check-uefi (x86 hosts), check-arm, check-linux, check-linux-arm and the -ci pair
 #      (CI's reference Linux) plus both Debian workloads concurrently
 #      (NOBUILD=1; each boot has its own serial log in $QEMU_LOG_DIR)
 # Prints one line per boot, then GATE-OK or GATE-FAILED. Output of each
@@ -58,6 +58,7 @@ serial build-host-aarch64 -C user host ARCH=aarch64
 BOOTS="check check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci"
 [ "$(uname -m)" = x86_64 ] || BOOTS="check check-arm check-linux check-linux-ci"
 
+[ "$(uname -m)" = x86_64 ] && BOOTS="$BOOTS check-uefi"
 BOOTS="$BOOTS check-debian check-debian-arm"
 echo "gate: $BOOTS (parallel, ${SECONDS}s so far)"
 for b in $BOOTS; do
@@ -79,7 +80,7 @@ for b in $BOOTS; do
     if [ "$res" = FAIL ]; then
         # Where it stopped: the last serial lines and any failure lines
         log=$QEMU_LOG_DIR/serial.log
-        case $b in check-arm) log=$QEMU_LOG_DIR/serial_arm.log ;; check-linux*|check-debian*) log=$OUT/$b.out ;; esac
+        case $b in check-arm) log=$QEMU_LOG_DIR/serial_arm.log ;; check-uefi) log=$QEMU_LOG_DIR/uefi/serial.log ;; check-linux*|check-debian*) log=$OUT/$b.out ;; esac
         grep -aE 'FAIL|panic|PANIC|abort|EXCEPTION|Busy inodes' "$log" 2>/dev/null | tail -5 | sed 's/^/    /'
         echo "    (last lines of $log)"
         tail -3 "$log" 2>/dev/null | sed 's/^/    /'

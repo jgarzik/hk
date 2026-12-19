@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-gfx
+.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-uefi check-gfx
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -67,6 +67,7 @@ help:
 	@echo "  make gate     - Full per-commit gate including Debian on both architectures"
 	@echo "  make check-stress - Repeat hk boot tests and Debian L5 on both architectures"
 	@echo "                  (STRESS_N=10 per arch, STRESS_JOBS=3 at a time)"
+	@echo "  make check-uefi - x86 boot test under UEFI (OVMF, q35, Dell-sized)"
 	@echo "  make check-bigmem - x86 boot test with 6GB RAM (RAM above 4GB)"
 	@echo ""
 	@echo "  make clippy   - Run clippy linter (x86-64)"
@@ -202,6 +203,9 @@ export QEMU_MEM
 # hk boot test NIC (see run-qemu.sh): virtio (default), e1000 or e1000e
 export NIC
 
+# UEFI=1: boot x86 through UEFI firmware (see run-qemu.sh, check-uefi)
+export UEFI
+
 # NO_KVM=1: force TCG on x86 (CI's conditions); LINUX_NOCACHE=1: boot
 # check-linux* even if the PASS is cached (tools/linux-boot-tester.sh)
 export NO_KVM LINUX_NOCACHE
@@ -248,6 +252,13 @@ check: $(call nobuild,iso vfat-image disk-image)
 	else \
 		echo "Boot test PASSED"; \
 	fi
+
+# The x86 boot test under UEFI on a machine shaped like the Dell OptiPlex
+# 3020: q35, 2 CPUs, RAM up to the 32-bit PCI hole (package ovmf, and
+# grub-efi-amd64-bin for the ISO's EFI image). Own log directory, so it
+# runs beside `check`
+check-uefi:
+	@$(MAKE) check UEFI=1 QEMU_SMP=2 QEMU_MEM=3400M QEMU_LOG_DIR=$(QEMU_LOG_DIR)/uefi
 
 clean:
 	rm -rf target

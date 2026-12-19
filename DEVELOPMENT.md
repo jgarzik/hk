@@ -16,6 +16,9 @@ sudo apt install qemu-system-x86 qemu-system-arm
 # Build tools for userspace, the ISO and the test disk images
 sudo apt install build-essential cpio grub-pc-bin grub-common mtools xorriso dosfstools fdisk
 
+# UEFI boot test (make check-uefi, part of make gate on x86-64)
+sudo apt install ovmf grub-efi-amd64-bin
+
 # Cross-compiler for aarch64 userspace
 sudo apt install gcc-aarch64-linux-gnu
 
@@ -234,7 +237,7 @@ make run-arm        # aarch64
 ### QEMU configuration
 
 The default QEMU setup:
-- Memory: 512MB, 4 CPUs (`QEMU_MEM=SIZE` and `QEMU_SMP=N` override, for hk and the Linux reference; `make check-bigmem` boots x86 with 6GB, RAM above 4GB)
+- Memory: 512MB, 4 CPUs (`QEMU_MEM=SIZE` and `QEMU_SMP=N` override, for hk and the Linux reference; `make check-bigmem` boots x86 with 6GB, RAM above 4GB; `make check-uefi` boots x86 through OVMF on q35 with the Dell's 2 CPUs and 3400MB)
 - Serial output: logged to `target/qemu/serial.log` (x86-64) or `target/qemu/serial_arm.log` (aarch64); `QEMU_LOG_DIR` overrides the directory
 - Display: `-nographic` (console mode)
 - x86-64: Boots from ISO with GRUB
