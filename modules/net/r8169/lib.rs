@@ -316,8 +316,10 @@ mod driver {
                 let mut hw = self.hw.lock();
                 hw.write_mac(&io, self.mac);
                 if let Err(e) = hw.init_phy(&io, self.fw.as_ref()) {
-                    printkln!("r8169: PHY firmware apply failed ({:?}), continuing", e);
+                    printkln!("r8169: PHY configuration failed ({:?})", e);
+                    return Err(EIO);
                 }
+                self.pci().enable_bus_master();
                 hw.hw_start(&io, rx_dma, tx_dma);
             }
             let link = read_link_info(&io);
@@ -345,8 +347,8 @@ mod driver {
                 rx.napi_off = true;
             }
             let io = self.io();
-            let hw = self.hw.lock();
-            hw.hw_quiesce(&io);
+            self.hw.lock().hw_quiesce(&io);
+            self.pci().disable_device();
         }
 
         fn set_promisc(&self, enable: bool) {
@@ -649,7 +651,8 @@ mod driver {
 
         let fw = load_optional_firmware(chip.fw_name);
         if let Err(e) = hw_state.init_phy(&io, fw.as_ref()) {
-            printkln!("r8169: initial PHY config warning ({:?})", e);
+            printkln!("r8169: initial PHY configuration failed ({:?})", e);
+            return Err(EIO);
         }
 
         let dma_mask = if chip.mac_version.supports_64bit_dma() {
@@ -806,7 +809,7 @@ mod driver {
         };
 
         pci.enable_memory_space();
-        pci.enable_bus_master();
+        pci.disable_device();
 
         let bound = match r8169_setup(pdev_ref, pci, bar, mmio_phys, mmio_len) {
             Ok(b) => b,

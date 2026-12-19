@@ -74,6 +74,7 @@ pub enum FwError {
     InvalidOpcode(u32),
     InvalidTarget(usize),
     StepLimitExceeded,
+    PhyTimeout,
     NoMemory,
 }
 

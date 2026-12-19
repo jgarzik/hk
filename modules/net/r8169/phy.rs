@@ -28,6 +28,9 @@ pub struct HwState {
     pub cp_cmd: u16,
     pub irq_mask: u16,
     pub promisc: bool,
+    // Firmware callbacks cannot return errors. Latch MDIO failures until
+    // initialization finishes so a later successful read cannot hide one.
+    phy_failed: bool,
 }
 
 impl HwState {
@@ -49,6 +52,7 @@ impl HwState {
             cp_cmd,
             irq_mask: default_irq_mask(mac_version),
             promisc: false,
+            phy_failed: false,
         }
     }
 
@@ -230,14 +234,20 @@ impl HwState {
                 }
                 reg_idx
             };
-            self.phy_ocp_write(io, self.ocp_base + u32::from(off) * 2, val);
+            self.phy_failed |= !self.phy_ocp_write(io, self.ocp_base + u32::from(off) * 2, val);
         } else {
-            self.mdio_write_phyar(io, reg_idx, val);
+            self.phy_failed |= !self.mdio_write_phyar(io, reg_idx, val);
         }
     }
 
     /// Read a PHY register using GPHY OCP (RTL8168g+) or `PHYAR` (older).
-    pub fn phy_read(&self, io: &impl RegIo, reg_idx: u16) -> Option<u16> {
+    pub fn phy_read(&mut self, io: &impl RegIo, reg_idx: u16) -> Option<u16> {
+        let result = self.read_phy_reg(io, reg_idx);
+        self.phy_failed |= result.is_none();
+        result
+    }
+
+    fn read_phy_reg(&self, io: &impl RegIo, reg_idx: u16) -> Option<u16> {
         if self.mac_version.is_8168g_up() {
             if reg_idx == mii::PAGE_SELECT {
                 return Some(if self.ocp_base == OCP_STD_PHY_BASE {
@@ -322,17 +332,25 @@ impl HwState {
         };
         // Always restore standard PHY OCP base even if firmware didn't reset page 0.
         self.ocp_base = OCP_STD_PHY_BASE;
-        if res.is_ok() {
-            // Wait for any PHY soft reset started by firmware (up to 600 ms).
-            for _ in 0..12 {
-                let bmcr = self.phy_read(io, mii::BMCR).unwrap_or(0);
-                if bmcr & mii::BMCR_RESET == 0 {
-                    break;
-                }
+        let actions = res?;
+        self.wait_phy_ready(io)?;
+        Ok(actions)
+    }
+
+    fn wait_phy_ready(&mut self, io: &impl RegIo) -> Result<u16, FwError> {
+        for attempt in 0..=12 {
+            let bmcr = self.phy_read(io, mii::BMCR).ok_or(FwError::PhyTimeout)?;
+            if self.phy_failed {
+                return Err(FwError::PhyTimeout);
+            }
+            if bmcr & mii::BMCR_RESET == 0 {
+                return Ok(bmcr);
+            }
+            if attempt < 12 {
                 io.delay_ms(50);
             }
         }
-        res
+        Err(FwError::PhyTimeout)
     }
 
     fn phy_param(&mut self, io: &impl RegIo, index: u16, clear: u16, set: u16) {
@@ -387,13 +405,14 @@ impl HwState {
         io: &impl RegIo,
         fw: Option<&ParsedFirmware>,
     ) -> Result<(), FwError> {
+        self.phy_failed = false;
         // Ensure page selector starts at standard MII page 0 (some BIOSes leave it dirty).
         self.phy_write(io, mii::PAGE_SELECT, 0);
 
         // Wake the PHY before applying firmware or paged config (Linux rtl8169_init_phy:
         // phy_resume clears BMCR_PDOWN before r8169_hw_phy_config / rtl_apply_firmware,
         // which also runs the RTL8168g ERI 0x1A8 suspend quirk).
-        let bmcr = self.phy_read(io, mii::BMCR).unwrap_or(0);
+        let bmcr = self.wait_phy_ready(io)?;
         if bmcr & mii::BMCR_PDOWN != 0 {
             self.phy_write(io, mii::BMCR, bmcr & !mii::BMCR_PDOWN);
             io.delay_ms(1);
@@ -418,9 +437,10 @@ impl HwState {
         if self.supports_gmii {
             self.phy_write(io, mii::CTRL1000, mii::ADVERTISE_1000FULL);
         }
-        let bmcr = self.phy_read(io, mii::BMCR).unwrap_or(0);
+        let bmcr = self.wait_phy_ready(io)?;
         let new_bmcr = (bmcr & !mii::BMCR_PDOWN) | mii::BMCR_ANENABLE | mii::BMCR_ANRESTART;
         self.phy_write(io, mii::BMCR, new_bmcr);
+        self.wait_phy_ready(io)?;
         Ok(())
     }
 

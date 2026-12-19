@@ -748,3 +748,20 @@ fn rtl8168gu_and_fast_ethernet_use_second_ephy_sequence() {
         assert_eq!(st.ephy[&0x1e], 0x20eb);
     }
 }
+
+#[test]
+fn phy_timeout_or_stuck_reset_prevents_start() {
+    let nic = MockNic::new_rtl8168g();
+    let mut hw = HwState::new(MacVersion::Ver40, true, 0);
+    nic.st.borrow_mut().gphy_timeout = true;
+    assert_eq!(hw.init_phy(&nic, None), Err(crate::fw::FwError::PhyTimeout));
+    {
+        let mut st = nic.st.borrow_mut();
+        st.gphy_timeout = false;
+        st.gphy_ocp.insert(OCP_STD_PHY_BASE, mii::BMCR_RESET);
+        st.bmcr_reset_polls_left = 50;
+    }
+    assert_eq!(hw.init_phy(&nic, None), Err(crate::fw::FwError::PhyTimeout));
+    nic.st.borrow_mut().bmcr_reset_polls_left = 0;
+    hw.init_phy(&nic, None).unwrap();
+}
