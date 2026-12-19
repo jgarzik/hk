@@ -758,8 +758,9 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   INET_DIAG_CGROUP_ID, no TCP-MD5 or ULP information; the delayed ACK
   timer is not told, and the INET_DIAG_SKMEMINFO fields hk does not
   count are 0. `AF_INET6` returns an empty dump.
-- `NETLINK_GENERIC`: static built-in family table (`nlctrl`, `ethtool`);
-  no `CTRL_CMD_GETPOLICY` or dynamic family registration yet.
+- `NETLINK_GENERIC`: families register at boot only: none from a module,
+  none leaves, so no CTRL_CMD_NEWFAMILY, DELFAMILY or NEWMCAST_GRP
+  events.
 
 ## io_uring gaps
 

@@ -1432,40 +1432,32 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
 /// Run `cb` on each request message of `data` (Linux netlink_rcv_skb):
 /// those without NLM_F_REQUEST and control types are not passed to it,
 /// a short or truncated one ends the walk; each that fails is answered
-/// with its error, each that asks, a control message too, with an ACK
-/// (`ack`)
+/// with its error, each that asks, a control message too, with an ACK.
+/// `cb` gives true for a dump it started, which needs none.
 pub fn rcv_skb(
     sk: &NlSock,
     mut data: &[u8],
-    mut cb: impl FnMut(&attr::Hdr, &[u8]) -> Result<(), KernelError>,
+    mut cb: impl FnMut(&attr::Hdr, &[u8], &ExtAck) -> Result<bool, KernelError>,
 ) {
-    while data.len() >= attr::NLMSG_HDRLEN {
-        let Some(h) = attr::Hdr::parse(data) else {
-            return;
-        };
+    while let Some(h) = attr::Hdr::parse(data) {
         let len = h.len as usize;
         if len < attr::NLMSG_HDRLEN || data.len() < len {
             return;
         }
         let msg = &data[..len];
+        let ext = ExtAck::default();
         let r = if h.flags & NLM_F_REQUEST != 0 && h.ty >= NLMSG_MIN_TYPE {
-            cb(&h, msg)
+            cb(&h, msg, &ext)
         } else {
-            Ok(())
+            Ok(false)
         };
         match r {
-            Err(e) => ack(sk, &h, msg, -e.errno()),
-            Ok(()) if h.flags & NLM_F_ACK != 0 => ack(sk, &h, msg, 0),
-            Ok(()) => {}
+            Err(e) => ack::ack(sk, &h, msg, -e.errno(), &ext),
+            Ok(false) if h.flags & NLM_F_ACK != 0 => ack::ack(sk, &h, msg, 0, &ext),
+            Ok(_) => {}
         }
         data = &data[attr::align(len).min(data.len())..];
     }
-}
-
-/// Queue an NLMSG_ERROR (0: an ACK) for request `msg` with header `h`,
-/// without extended ACK attributes
-pub fn ack(sk: &NlSock, h: &attr::Hdr, msg: &[u8], err: i32) {
-    ack::ack(sk, h, msg, err, &ExtAck::default());
 }
 
 /// Bitmask covering multicast groups `1..=ngroups` (`u64::MAX` for `ngroups >= 64`)

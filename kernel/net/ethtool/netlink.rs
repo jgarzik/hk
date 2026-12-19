@@ -15,13 +15,13 @@ use crate::net::ethtool::{
     ETH_SS_PRIV_FLAGS, ETH_SS_STATS, ETH_SS_TEST, FEATURE_NAMES, LINK_MODE_NAMES, MSG_CLASS_NAMES,
     STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stats_count,
 };
-use crate::net::netlink::attr::{Attrs, Hdr, Msg, NLA_F_NESTED, NLA_HDRLEN, NlBuf, align};
+use crate::net::netlink::attr::{Attrs, Msg, NLA_F_NESTED, NlBuf};
 use crate::net::netlink::fit;
 use crate::net::netlink::genetlink::{
-    GENL_ADMIN_PERM, GENL_CMD_CAP_DO, GENL_CMD_CAP_DUMP, GENL_ID_ETHTOOL, GenlFamily, GenlHdr,
-    GenlMcastGroup, GenlOp,
+    self, GENL_UNS_ADMIN_PERM, GenlFamily, GenlHdr, GenlInfo, GenlOp,
 };
-use crate::net::netlink::{DumpCb, NLM_F_DUMP, NLM_F_MULTI, NlSock, kernel_skb};
+use crate::net::netlink::policy::{self, Policy, STRICT};
+use crate::net::netlink::{DumpCb, ExtAck, NLM_F_MULTI, NlSock, kernel_skb};
 use crate::net::rtnl::{self, RtnlGuard};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
@@ -41,6 +41,9 @@ const ETHTOOL_MSG_RINGS_GET: u8 = 15;
 const ETHTOOL_MSG_RINGS_SET: u8 = 16;
 const ETHTOOL_MSG_CHANNELS_GET: u8 = 17;
 const ETHTOOL_MSG_CHANNELS_SET: u8 = 18;
+const ETHTOOL_MSG_MODULE_GET: u8 = 34;
+
+mod policies;
 
 // Kernel -> user reply message IDs (Linux enum ethtool_msg_kernel)
 const ETHTOOL_MSG_STRSET_GET_REPLY: u8 = 1;
@@ -53,10 +56,12 @@ const ETHTOOL_MSG_RINGS_GET_REPLY: u8 = 16;
 const ETHTOOL_MSG_CHANNELS_GET_REPLY: u8 = 18;
 
 // Common header attributes (ETHTOOL_A_HEADER_*)
+/// Where every command has its header
+const ETHTOOL_A_HEADER: u16 = 1;
 const ETHTOOL_A_HEADER_DEV_INDEX: u16 = 1;
 const ETHTOOL_A_HEADER_DEV_NAME: u16 = 2;
 const ETHTOOL_A_HEADER_FLAGS: u16 = 3;
-const ETHTOOL_A_HEADER_MAX: u16 = 4;
+const ETHTOOL_A_HEADER_PHY_INDEX: u16 = 4;
 
 const ETHTOOL_FLAG_COMPACT_BITSETS: u32 = 1 << 0;
 
@@ -131,149 +136,142 @@ const ETHTOOL_A_CHANNELS_TX_COUNT: u16 = 7;
 const ETHTOOL_A_CHANNELS_OTHER_COUNT: u16 = 8;
 const ETHTOOL_A_CHANNELS_COMBINED_COUNT: u16 = 9;
 
+/// A command that only reads: alone for one device, as a dump for all
+const fn get(cmd: u8, p: &'static Policy) -> GenlOp {
+    GenlOp {
+        cmd,
+        flags: 0,
+        doit: Some(p),
+        dumpit: Some(p),
+        level: STRICT,
+    }
+}
+
+const fn set(cmd: u8, p: &'static Policy) -> GenlOp {
+    GenlOp {
+        cmd,
+        flags: GENL_UNS_ADMIN_PERM,
+        doit: Some(p),
+        dumpit: None,
+        level: STRICT,
+    }
+}
+
 static ETHTOOL_OPS: &[GenlOp] = &[
-    GenlOp {
-        cmd: ETHTOOL_MSG_STRSET_GET,
-        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_LINKINFO_GET,
-        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_LINKINFO_SET,
-        flags: GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_LINKMODES_GET,
-        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_LINKMODES_SET,
-        flags: GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_LINKSTATE_GET,
-        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_DEBUG_GET,
-        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_DEBUG_SET,
-        flags: GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_FEATURES_GET,
-        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_FEATURES_SET,
-        flags: GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_RINGS_GET,
-        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_RINGS_SET,
-        flags: GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_CHANNELS_GET,
-        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
-    },
-    GenlOp {
-        cmd: ETHTOOL_MSG_CHANNELS_SET,
-        flags: GENL_ADMIN_PERM | GENL_CMD_CAP_DO,
-    },
+    get(ETHTOOL_MSG_STRSET_GET, &policies::STRSET_GET),
+    get(ETHTOOL_MSG_LINKINFO_GET, &policies::GET),
+    set(ETHTOOL_MSG_LINKINFO_SET, &policies::LINKINFO_SET),
+    get(ETHTOOL_MSG_LINKMODES_GET, &policies::GET),
+    set(ETHTOOL_MSG_LINKMODES_SET, &policies::LINKMODES_SET),
+    get(ETHTOOL_MSG_LINKSTATE_GET, &policies::STATS_GET),
+    get(ETHTOOL_MSG_DEBUG_GET, &policies::GET),
+    set(ETHTOOL_MSG_DEBUG_SET, &policies::DEBUG_SET),
+    get(ETHTOOL_MSG_FEATURES_GET, &policies::GET),
+    set(ETHTOOL_MSG_FEATURES_SET, &policies::FEATURES_SET),
+    get(ETHTOOL_MSG_RINGS_GET, &policies::GET),
+    set(ETHTOOL_MSG_RINGS_SET, &policies::RINGS_SET),
+    get(ETHTOOL_MSG_CHANNELS_GET, &policies::GET),
+    set(ETHTOOL_MSG_CHANNELS_SET, &policies::CHANNELS_SET),
 ];
 
-static ETHTOOL_MCGRPS: &[GenlMcastGroup] = &[GenlMcastGroup {
-    name: "monitor",
-    id: 17,
-}];
-
-pub static ETHTOOL_FAMILY: GenlFamily = GenlFamily {
-    id: GENL_ID_ETHTOOL,
-    name: "ethtool",
-    version: 1,
-    hdrsize: 0,
-    maxattr: 20,
-    ops: ETHTOOL_OPS,
-    mcast_groups: ETHTOOL_MCGRPS,
+static ETHTOOL_FAMILY: GenlFamily = GenlFamily::new(
+    "ethtool",
+    1,
+    ETHTOOL_MSG_MODULE_GET + 1,
+    ETHTOOL_OPS,
+    &["monitor"],
     dispatch,
-};
+);
 
-struct ReqHdr<'a> {
-    dev_index: Option<u32>,
-    dev_name: Option<&'a str>,
+/// Linux ethnl_init
+pub fn init() {
+    genetlink::register(&ETHTOOL_FAMILY).expect("the ethtool family");
+}
+
+/// What the header asks for (Linux struct ethnl_req_info)
+#[derive(Default)]
+struct ReqInfo {
+    dev: Option<Arc<NetDevice>>,
     flags: u32,
 }
 
-fn parse_req_hdr<'a>(attrs: &Attrs<'a>, hdr_attr: u16) -> Result<ReqHdr<'a>, KernelError> {
-    let Some(raw) = attrs.get(hdr_attr) else {
-        return Ok(ReqHdr {
-            dev_index: None,
-            dev_name: None,
-            flags: 0,
-        });
+/// The request header, its attributes checked with the command's (Linux
+/// ethnl_parse_header_dev_get)
+fn parse_hdr(r: &GenlInfo<'_>, need_dev: bool) -> Result<ReqInfo, KernelError> {
+    use KernelError::{InvalidArgument, NoDevice};
+    let ext = r.ext;
+    let Some(raw) = r.attrs.get(ETHTOOL_A_HEADER) else {
+        if !need_dev {
+            return Ok(ReqInfo::default());
+        }
+        ext.msg("request header missing");
+        return Err(InvalidArgument);
     };
-    let h = Attrs::parse(raw, ETHTOOL_A_HEADER_MAX)?;
-    let dev_index = h.u32(ETHTOOL_A_HEADER_DEV_INDEX)?;
-    let dev_name = h.str(ETHTOOL_A_HEADER_DEV_NAME, 16)?;
+    let bad = |b, m, e| {
+        ext.attr_msg(b, m);
+        Err(e)
+    };
+    let h = Attrs::parse_lenient(raw, ETHTOOL_A_HEADER_PHY_INDEX);
+    let name = h.str(ETHTOOL_A_HEADER_DEV_NAME, policies::ALTIFNAMSIZ.into())?;
+    let net = r.sk.net();
+    let dev = if let Some(i) = h.u32(ETHTOOL_A_HEADER_DEV_INDEX)? {
+        let b = h.get(ETHTOOL_A_HEADER_DEV_INDEX).unwrap_or_default();
+        match net.dev_get_by_index(i) {
+            None => return bad(b, "no device matches ifindex", NoDevice),
+            Some(d) if name.is_some_and(|n| !d.name_eq(n)) => {
+                return bad(raw, "ifindex and name do not match", NoDevice);
+            }
+            d => d,
+        }
+    } else if let Some(n) = name {
+        let b = h.get(ETHTOOL_A_HEADER_DEV_NAME).unwrap_or_default();
+        match net.get_device(n) {
+            None => return bad(b, "no device matches name", NoDevice),
+            d => d,
+        }
+    } else if need_dev {
+        return bad(raw, "neither ifindex nor name specified", InvalidArgument);
+    } else {
+        None
+    };
+    if h.has(ETHTOOL_A_HEADER_PHY_INDEX) {
+        return match dev {
+            None => bad(raw, "phy_index set without a netdev", InvalidArgument),
+            // No device has a PHY of its own here
+            Some(_) => bad(raw, "no phy matching phyindex", NoDevice),
+        };
+    }
     let flags = h.u32(ETHTOOL_A_HEADER_FLAGS)?.unwrap_or(0);
-    Ok(ReqHdr {
-        dev_index,
-        dev_name,
-        flags,
-    })
+    Ok(ReqInfo { dev, flags })
 }
 
-/// Parse optional `ETHTOOL_A_STRSET_STRINGSETS` filter into a bitmask of
-/// requested string set IDs, 0 = none named (Linux strset_parse_request)
-fn parse_strset_filter(attrs: &Attrs<'_>) -> Result<u32, KernelError> {
-    let Some(mut raw) = attrs.get(ETHTOOL_A_STRSET_STRINGSETS) else {
+/// The string sets asked for, as bits, 0: none named (Linux
+/// strset_parse_request)
+fn parse_strset_filter(attrs: &Attrs<'_>, ext: &ExtAck) -> Result<u32, KernelError> {
+    let Some(raw) = attrs.get(ETHTOOL_A_STRSET_STRINGSETS) else {
         return Ok(0);
     };
-    const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
-    let mut mask = 0u32;
-    while raw.len() >= NLA_HDRLEN {
-        let len = u16::from_ne_bytes([raw[0], raw[1]]) as usize;
-        let ty = u16::from_ne_bytes([raw[2], raw[3]]) & NLA_TYPE_MASK;
-        if len < NLA_HDRLEN || len > raw.len() {
-            return Err(KernelError::InvalidArgument);
+    let mut bits = 0u32;
+    let mut r = Ok(());
+    policy::walk(raw, &policies::STRINGSETS, STRICT, ext, 0, &mut |_, b| {
+        if r.is_ok() {
+            r = strset_id(b, ext).map(|id| bits |= 1 << id);
         }
-        if ty == ETHTOOL_A_STRINGSETS_STRINGSET {
-            let ss = Attrs::parse(&raw[NLA_HDRLEN..len], 4)?;
-            let id = ss
-                .u32(ETHTOOL_A_STRINGSET_ID)?
-                .ok_or(KernelError::InvalidArgument)?;
-            if id >= ETH_SS_COUNT {
-                return Err(KernelError::OperationNotSupported);
-            }
-            mask |= 1 << id;
-        }
-        raw = &raw[align(len).min(raw.len())..];
-    }
-    Ok(mask)
+    })?;
+    r?;
+    Ok(bits)
 }
 
-fn resolve_dev(sk: &NlSock, rh: &ReqHdr<'_>) -> Result<Arc<NetDevice>, KernelError> {
-    let net = sk.net();
-    if let Some(idx) = rh.dev_index {
-        let dev = net.dev_get_by_index(idx).ok_or(KernelError::NoDevice)?;
-        if let Some(name) = rh.dev_name
-            && !dev.name_eq(name)
-        {
-            return Err(KernelError::NoDevice);
+/// Linux strset_get_id
+fn strset_id(b: &[u8], ext: &ExtAck) -> Result<u32, KernelError> {
+    let a = Attrs::checked(b, &policies::STRINGSET, STRICT, ext)?;
+    match a.u32(ETHTOOL_A_STRINGSET_ID)? {
+        None => Err(KernelError::InvalidArgument),
+        Some(id) if id < ETH_SS_COUNT => Ok(id),
+        Some(_) => {
+            ext.attr_msg(b, "unknown string set id");
+            Err(KernelError::OperationNotSupported)
         }
-        Ok(dev)
-    } else if let Some(name) = rh.dev_name {
-        net.get_device(name).ok_or(KernelError::NoDevice)
-    } else {
-        Err(KernelError::InvalidArgument)
     }
 }
 
@@ -453,7 +451,7 @@ fn fill_for_dev(
         _ => return Err(KernelError::OperationNotSupported),
     };
 
-    let mut m = Msg::new(GENL_ID_ETHTOOL, nl_flags, seq, pid);
+    let mut m = Msg::new(ETHTOOL_FAMILY.id(), nl_flags, seq, pid);
     m.put(
         &GenlHdr {
             cmd: reply_cmd,
@@ -620,80 +618,68 @@ impl DumpCb for EthDump {
     }
 }
 
-fn dispatch(
-    sk: &Arc<NlSock>,
-    h: &Hdr,
-    gh: GenlHdr,
-    attr_bytes: &[u8],
-) -> Result<bool, KernelError> {
-    let attrs = Attrs::parse(attr_bytes, 20)?;
-    let rh = parse_req_hdr(&attrs, 1)?;
-    let counts_only = gh.cmd == ETHTOOL_MSG_STRSET_GET && attrs.has(ETHTOOL_A_STRSET_COUNTS_ONLY);
-    let strset_filter = if gh.cmd == ETHTOOL_MSG_STRSET_GET {
-        parse_strset_filter(&attrs)?
-    } else {
-        0
-    };
-    let req = EthReq {
-        cmd: gh.cmd,
-        flags: rh.flags,
-        counts_only,
-        strset_filter,
-    };
-
-    match gh.cmd {
-        ETHTOOL_MSG_STRSET_GET
-        | ETHTOOL_MSG_LINKINFO_GET
-        | ETHTOOL_MSG_LINKMODES_GET
-        | ETHTOOL_MSG_LINKSTATE_GET
-        | ETHTOOL_MSG_DEBUG_GET
-        | ETHTOOL_MSG_FEATURES_GET
-        | ETHTOOL_MSG_RINGS_GET
-        | ETHTOOL_MSG_CHANNELS_GET => {
-            if h.flags & NLM_F_DUMP == NLM_F_DUMP {
-                // Linux ethnl_default_start: the device named has to
-                // exist, and is ignored
-                if rh.dev_index.is_some() || rh.dev_name.is_some() {
-                    resolve_dev(sk, &rh)?;
-                }
-                let cb: Box<dyn DumpCb> = try_box(EthDump {
-                    req,
-                    ifindex: 0,
-                    seq: h.seq,
-                    pid: sk.portid(),
-                })?;
-                sk.dump_start(cb, h.seq)?;
-                return Ok(true);
-            }
-            // Linux ethnl_default_doit: the header attribute is required
-            if !attrs.has(1) {
-                return Err(KernelError::InvalidArgument);
-            }
-            if gh.cmd == ETHTOOL_MSG_STRSET_GET && rh.dev_index.is_none() && rh.dev_name.is_none() {
-                // Linux strset_prepare_data
-                if strset_filter & PER_DEV_SETS != 0 {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let mut m = Msg::new(GENL_ID_ETHTOOL, 0, h.seq, sk.portid());
-                m.put(
-                    &GenlHdr {
-                        cmd: ETHTOOL_MSG_STRSET_GET_REPLY,
-                        version: 1,
-                        reserved: 0,
-                    }
-                    .to_bytes(),
-                );
-                put_strsets(&mut m, &req, None);
-                sk.unicast(kernel_skb(m.finish(), 0));
-                return Ok(false);
-            }
-            let dev = resolve_dev(sk, &rh)?;
-            let r = rtnl::lock();
-            let reply = fill_for_dev(&r, req, &dev, 0, h.seq, sk.portid())?;
-            drop(r);
-            sk.unicast(kernel_skb(reply, 0));
-            Ok(false)
-        }
-        _ => Err(KernelError::OperationNotSupported),
+/// Linux ethnl_default_doit and ethnl_default_start
+fn dispatch(r: &GenlInfo<'_>) -> Result<bool, KernelError> {
+    let strset = r.cmd == ETHTOOL_MSG_STRSET_GET;
+    if !is_get(r.cmd) {
+        return Err(KernelError::OperationNotSupported);
     }
+    let info = parse_hdr(r, !r.is_dump() && !strset)?;
+    let req = EthReq {
+        cmd: r.cmd,
+        flags: info.flags,
+        counts_only: strset && r.attrs.has(ETHTOOL_A_STRSET_COUNTS_ONLY),
+        strset_filter: if strset {
+            parse_strset_filter(&r.attrs, r.ext)?
+        } else {
+            0
+        },
+    };
+    let (seq, pid) = (r.h.seq, r.sk.portid());
+    if r.is_dump() {
+        // A device named is ignored
+        let cb: Box<dyn DumpCb> = try_box(EthDump {
+            req,
+            ifindex: 0,
+            seq,
+            pid,
+        })?;
+        r.sk.dump_start(cb, seq)?;
+        return Ok(true);
+    }
+    let Some(dev) = info.dev else {
+        strsets_reply(r, &req)?;
+        return Ok(false);
+    };
+    let g = rtnl::lock();
+    let reply = fill_for_dev(&g, req, &dev, 0, seq, pid)?;
+    drop(g);
+    r.sk.unicast(kernel_skb(reply, 0));
+    Ok(false)
+}
+
+fn is_get(cmd: u8) -> bool {
+    ETHTOOL_OPS
+        .iter()
+        .any(|o| o.cmd == cmd && o.dumpit.is_some())
+}
+
+/// The string sets that belong to no device (Linux strset_prepare_data)
+fn strsets_reply(r: &GenlInfo<'_>, req: &EthReq) -> Result<(), KernelError> {
+    if req.strset_filter & PER_DEV_SETS != 0 {
+        r.ext.msg("requested per device strings without dev");
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut m = Msg::new(ETHTOOL_FAMILY.id(), 0, r.h.seq, r.sk.portid());
+    m.put(
+        &GenlHdr {
+            cmd: ETHTOOL_MSG_STRSET_GET_REPLY,
+            version: 1,
+            reserved: 0,
+        }
+        .to_bytes(),
+    );
+    put_strsets(&mut m, req, None);
+    r.sk.unicast(kernel_skb(m.finish(), 0));
+    Ok(())
 }

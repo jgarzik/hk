@@ -4,8 +4,11 @@
 //! - NL_POLICY: the first bad attribute in message order is reported,
 //!   with its offset and its policy
 //! - NL_GETLINK_STRICT: a single RTM_GETLINK with NETLINK_GET_STRICT_CHK
+//! - GENL_CHECKS: generic netlink requests against their operation's
+//!   policy
+//! - GENL_POLICY: CTRL_CMD_GETPOLICY
 
-use hk_syscall::sys_setsockopt;
+use hk_syscall::{SOCK_RAW, sys_setsockopt, sys_socket};
 
 use crate::harness::T;
 use crate::helpers::println;
@@ -14,7 +17,9 @@ use crate::net::rtnl_ack::in_netns;
 
 const SOL_NETLINK: i32 = 270;
 const NETLINK_EXT_ACK: i32 = 11;
+const NETLINK_GENERIC: i32 = 16;
 const RTM_SETLINK: u16 = 19;
+const NLA_F_NESTED: u16 = 1 << 15;
 
 const NLMSGERR_ATTR_OFFS: u16 = 2;
 const NLMSGERR_ATTR_POLICY: u16 = 4;
@@ -24,23 +29,47 @@ const TYPE: u16 = 1;
 const MIN_S: u16 = 2;
 const MAX_S: u16 = 3;
 const MAX_LENGTH: u16 = 7;
+const IDX: u16 = 8;
+const MAXTYPE: u16 = 9;
+const MASK: u16 = 12;
 // NL_ATTR_TYPE_*
+const T_U32: i64 = 4;
 const T_S32: i64 = 8;
 const T_STRING: i64 = 11;
+const T_NUL_STRING: i64 = 12;
+const T_NESTED: i64 = 13;
 
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_NEW_IFINDEX: u16 = 49;
 const IFLA_PERM_ADDRESS: u16 = 54;
 
+const CTRL: u16 = 16;
+const GETFAMILY: u8 = 3;
+const GETPOLICY: u8 = 10;
+const FAMILY_ID: u16 = 1;
+const FAMILY_NAME: u16 = 2;
+const CTRL_OPS: u16 = 6;
+const CTRL_POLICY: u16 = 8;
+const CTRL_OP_POLICY: u16 = 9;
+const CTRL_OP: u16 = 10;
+const HASPOL: u32 = 8;
+
+const STRSET_GET: u8 = 1;
+const LINKINFO_GET: u8 = 2;
+
+const ENOENT: i64 = -2;
 const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
 const ERANGE: i64 = -34;
+const EOPNOTSUPP: i64 = -95;
 
 pub fn run_tests() {
     println(b"=== Netlink Policy Tests ===");
     in_netns(b"NL_POLICY", policy);
     in_netns(b"NL_GETLINK_STRICT", getlink_strict);
+    in_netns(b"GENL_CHECKS", genl_checks);
+    in_netns(b"GENL_POLICY", genl_policy);
 }
 
 fn opt(nl: &Nl, opt: i32) {
@@ -207,5 +236,183 @@ fn getlink_strict(name: &'static [u8]) -> bool {
     let mut get = |r: &mut Req| err(&mut nl, r, &mut any).0;
     t.eq(b"type", get(&mut typed()), EINVAL);
     t.eq(b"attribute", get(&mut mtu()), EINVAL);
+    end(t)
+}
+
+fn genl() -> Option<Nl> {
+    let fd = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC) as i32;
+    let nl = (fd >= 0).then(|| Nl::from_fd(fd))?;
+    opt(&nl, NETLINK_EXT_ACK);
+    Some(nl)
+}
+
+fn greq(fam: u16, cmd: u8) -> Req {
+    Req::new(fam, 0, &[cmd, 1, 0, 0])
+}
+
+/// The number of family `name`, 0 if there is none
+fn family(nl: &mut Nl, name: &[u8]) -> u16 {
+    let mut r = greq(CTRL, GETFAMILY);
+    r.attr(FAMILY_NAME, name);
+    nl.send(&mut r);
+    let buf = rxbuf();
+    let n = nl.recv(buf, 0).max(0) as usize;
+    let mut id = 0;
+    each_msg(&buf[..n], &mut |m| {
+        if let Some(&[a, b]) = m.attr(4, FAMILY_ID) {
+            id = u16::from_ne_bytes([a, b]);
+        }
+    });
+    id
+}
+
+/// An attribute holding `b`, as bytes, in `out`
+fn nest<'a>(out: &'a mut [u8; 64], ty: u16, b: &[u8]) -> &'a [u8] {
+    let len = 4 + b.len();
+    out[..2].copy_from_slice(&(len as u16).to_ne_bytes());
+    out[2..4].copy_from_slice(&ty.to_ne_bytes());
+    out[4..len].copy_from_slice(b);
+    &out[..(len + 3) & !3]
+}
+
+fn genl_checks(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = genl() else {
+        return false;
+    };
+    let eth = family(&mut nl, b"ethtool\0");
+    t.ok(b"ethtool", eth > CTRL, eth.into());
+    const HDR: u16 = 1 | NLA_F_NESTED;
+    let mut b = [0; 64];
+    let mut run = |r: &mut Req| err(&mut nl, r, &mut any).0;
+
+    let mut r = greq(eth, LINKINFO_GET);
+    t.eq(b"no header", run(&mut r), EINVAL);
+    r.attr(HDR, &[]);
+    t.eq(b"no device named", run(&mut r), EINVAL);
+    let lo = [8, 0, 1, 0, 1, 0, 0, 0];
+    let mut r = greq(eth, LINKINFO_GET);
+    r.attr(HDR, &lo).u32(2, 1);
+    t.eq(b"unknown attribute", run(&mut r), EINVAL);
+    let mut r = greq(eth, LINKINFO_GET);
+    r.attr(1, &lo);
+    t.eq(b"nest flag missing", run(&mut r), EINVAL);
+    let mut r = greq(eth, LINKINFO_GET);
+    r.attr(HDR, nest(&mut b, 3, &0x80u32.to_ne_bytes()));
+    t.eq(b"unknown flag", run(&mut r), EINVAL);
+    let mut r = greq(eth, LINKINFO_GET);
+    r.attr(HDR, nest(&mut b, 1, &9999u32.to_ne_bytes()));
+    t.eq(b"no such device", run(&mut r), ENODEV);
+
+    let set = |id: u32| {
+        let (mut x, mut y) = ([0; 64], [0; 64]);
+        let one = nest(&mut x, 1, &id.to_ne_bytes());
+        let mut r = greq(eth, STRSET_GET);
+        // Linux 6.8 wants a header, if an empty one
+        r.attr(HDR, &[]);
+        r.attr(2 | NLA_F_NESTED, nest(&mut y, 1 | NLA_F_NESTED, one));
+        r
+    };
+    t.eq(b"unknown string set", run(&mut set(1000)), EOPNOTSUPP);
+
+    t.eq(b"unknown command", run(&mut greq(CTRL, 60)), EOPNOTSUPP);
+    let mut r = Req::new(CTRL, 0, &[60, 1, 1, 0]);
+    t.eq(b"reserved bits", run(&mut r), EINVAL);
+    t.eq(b"dump only", run(&mut greq(CTRL, GETPOLICY)), EOPNOTSUPP);
+
+    // A dump does not mind a device, if there is one
+    let mut r = greq(eth, LINKINFO_GET);
+    r.attr(HDR, nest(&mut b, 1, &9999u32.to_ne_bytes()));
+    t.eq(
+        b"dump, no such device",
+        nl.dump(&mut r, &mut any).into(),
+        ENODEV,
+    );
+    end(t)
+}
+
+fn genl_policy(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = genl() else {
+        return false;
+    };
+    let eth = family(&mut nl, b"ethtool\0");
+
+    // Each command says whether it has a policy
+    let mut r = greq(CTRL, GETFAMILY);
+    r.attr(FAMILY_ID, &CTRL.to_ne_bytes());
+    nl.send(&mut r);
+    let buf = rxbuf();
+    let n = nl.recv(buf, 0).max(0) as usize;
+    each_msg(&buf[..n], &mut |m| {
+        let ops = inner(m.attr(4, CTRL_OPS));
+        let first = inner(ops.attr(0, 1));
+        t.eq(b"first command", val(&first, 1), GETFAMILY.into());
+        t.eq(
+            b"its flags",
+            val(&first, 2) & i64::from(HASPOL),
+            HASPOL.into(),
+        );
+    });
+
+    // One command: what it uses, then the policy and the one in it
+    let mut r = greq(CTRL, GETPOLICY);
+    r.attr(FAMILY_ID, &eth.to_ne_bytes())
+        .u32(CTRL_OP, LINKINFO_GET.into());
+    let (mut ops, mut seen) = (0, 0u32);
+    let n = nl.dump(&mut r, &mut |m| {
+        if let Some(o) = m.attr(4, CTRL_OP_POLICY) {
+            ops += 1;
+            let o = inner(Some(o));
+            let o = inner(o.attr(0, LINKINFO_GET.into()));
+            t.eq(b"do", val(&o, 1), 0);
+            t.eq(b"dump", val(&o, 2), 0);
+        }
+        let p = inner(m.attr(4, CTRL_POLICY));
+        let (outer, hdr) = (inner(p.attr(0, 0)), inner(p.attr(0, 1)));
+        if let Some(a) = outer.attr(0, 1) {
+            seen |= 1;
+            let a = inner(Some(a));
+            t.eq(b"header type", val(&a, TYPE), T_NESTED);
+            t.eq(b"header policy", val(&a, IDX), 1);
+            t.eq(b"header's last", val(&a, MAXTYPE), 3);
+        }
+        if let Some(a) = hdr.attr(0, 1) {
+            seen |= 2;
+            t.eq(b"index type", val(&inner(Some(a)), TYPE), T_U32);
+        }
+        if let Some(a) = hdr.attr(0, 2) {
+            seen |= 4;
+            let a = inner(Some(a));
+            t.eq(b"name type", val(&a, TYPE), T_NUL_STRING);
+            t.eq(b"name length", val(&a, MAX_LENGTH), 127);
+        }
+        if let Some(a) = hdr.attr(0, 3) {
+            seen |= 8;
+            t.eq(b"flags mask", val64(&inner(Some(a)), MASK) & 3, 3);
+        }
+    });
+    t.eq(b"messages", n.into(), 5);
+    t.eq(b"operations", ops, 1);
+    t.eq(b"policies", seen.into(), 15);
+
+    // A whole family
+    let mut r = greq(CTRL, GETPOLICY);
+    r.attr(FAMILY_NAME, b"nlctrl\0");
+    let mut ops = 0;
+    let n = nl.dump(&mut r, &mut |m| {
+        ops += i64::from(m.attr(4, CTRL_OP_POLICY).is_some());
+    });
+    t.eq(b"nlctrl's operations", ops, 2);
+    t.eq(b"nlctrl's attributes", i64::from(n) - ops, 5);
+
+    let mut e = |r: &mut Req| i64::from(nl.dump(r, &mut any));
+    t.eq(b"no family named", e(&mut greq(CTRL, GETPOLICY)), EINVAL);
+    let mut r = greq(CTRL, GETPOLICY);
+    r.attr(FAMILY_NAME, b"nosuch\0");
+    t.eq(b"no such family", e(&mut r), ENOENT);
+    let mut r = greq(CTRL, GETPOLICY);
+    r.attr(FAMILY_ID, &CTRL.to_ne_bytes()).u32(CTRL_OP, 60);
+    t.eq(b"no such command", e(&mut r), ENOENT);
     end(t)
 }

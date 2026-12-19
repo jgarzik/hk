@@ -324,6 +324,15 @@ impl<'a> NlBuf<'a> {
         self.buf[m.0..m.0 + 4].copy_from_slice(&len.to_ne_bytes());
     }
 
+    /// End message `m` if filling it went well, else drop it
+    pub fn msg_close(&mut self, m: NlMsg, r: Result<(), KernelError>) -> Result<(), KernelError> {
+        match r {
+            Ok(()) => self.msg_end(m),
+            Err(_) => self.msg_cancel(m),
+        }
+        r
+    }
+
     /// Drop message `m` and everything after it (Linux nlmsg_cancel)
     pub fn msg_cancel(&mut self, m: NlMsg) {
         self.buf.truncate(m.0);

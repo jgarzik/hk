@@ -15,7 +15,6 @@ use crate::util::kalloc::try_box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::ack::ack;
 use super::attr::{
     Attrs, Hdr, Msg, NLMSG_HDRLEN, NlBuf, align, attr_size, header, msg_size, nlmsg_new,
 };
@@ -215,28 +214,11 @@ enum Done {
 
 /// Process a buffer of requests sent to the kernel (Linux
 /// netlink_rcv_skb + rtnetlink_rcv_msg)
-pub fn rcv(sk: &Arc<NlSock>, mut data: &[u8], explicit: bool, _creds: &Creds) {
-    while data.len() >= NLMSG_HDRLEN {
-        let h = Hdr::parse(data).unwrap();
-        let len = h.len as usize;
-        if len < NLMSG_HDRLEN || data.len() < len {
-            return;
-        }
-        let msg = &data[..len];
-        let ext = ExtAck::default();
-        let res = if h.flags & NLM_F_REQUEST == 0 || h.ty < NLMSG_MIN_TYPE {
-            Ok(Done::Ok)
-        } else {
-            rcv_msg(sk, &h, &msg[NLMSG_HDRLEN..], explicit, &ext)
-        };
-        match res {
-            Ok(Done::Dump) => {}
-            Ok(Done::Ok) if h.flags & NLM_F_ACK != 0 => ack(sk, &h, msg, 0, &ext),
-            Ok(Done::Ok) => {}
-            Err(e) => ack(sk, &h, msg, -e.errno(), &ext),
-        }
-        data = &data[align(len).min(data.len())..];
-    }
+pub fn rcv(sk: &Arc<NlSock>, data: &[u8], explicit: bool, _creds: &Creds) {
+    rcv_skb(sk, data, |h, msg, ext| {
+        let r = rcv_msg(sk, h, &msg[NLMSG_HDRLEN..], explicit, ext)?;
+        Ok(matches!(r, Done::Dump))
+    });
 }
 
 fn reply(sk: &NlSock, data: Vec<u8>) {

@@ -14,11 +14,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use super::attr::{Attrs, Hdr, NLMSG_HDRLEN, NlBuf, align, nlmsg_new};
-use super::{
-    Creds, DumpCb, NLM_F_ACK, NLM_F_DUMP, NLM_F_MULTI, NLM_F_REQUEST, NLMSG_MIN_TYPE, NlSock, ack,
-    fit, kernel_skb,
-};
+use super::attr::{Attrs, Hdr, NLMSG_HDRLEN, NlBuf, nlmsg_new};
+use super::{Creds, DumpCb, NLM_F_DUMP, NLM_F_MULTI, NlSock, fit, kernel_skb, rcv_skb};
 use crate::net::sock::Sock;
 use crate::task::CAP_NET_ADMIN;
 use crate::util::error::KernelError;
@@ -370,27 +367,8 @@ fn dispatch(sk: &Arc<NlSock>, h: &Hdr, p: &[u8], explicit: bool) -> Result<bool,
 }
 
 /// Kernel receiver for `NETLINK_SOCK_DIAG` (Linux `sock_diag_rcv`)
-pub fn rcv(sk: &Arc<NlSock>, mut data: &[u8], explicit: bool, _creds: &Creds) {
-    while data.len() >= NLMSG_HDRLEN {
-        let Some(h) = Hdr::parse(data) else {
-            return;
-        };
-        let len = h.len as usize;
-        if len < NLMSG_HDRLEN || data.len() < len {
-            return;
-        }
-        let msg = &data[..len];
-        let res = if h.flags & NLM_F_REQUEST == 0 || h.ty < NLMSG_MIN_TYPE {
-            Ok(false)
-        } else {
-            dispatch(sk, &h, &msg[NLMSG_HDRLEN..], explicit)
-        };
-        match res {
-            Ok(true) => {}
-            Ok(false) if h.flags & NLM_F_ACK != 0 => ack(sk, &h, msg, 0),
-            Ok(false) => {}
-            Err(e) => ack(sk, &h, msg, -e.errno()),
-        }
-        data = &data[align(len).min(data.len())..];
-    }
+pub fn rcv(sk: &Arc<NlSock>, data: &[u8], explicit: bool, _creds: &Creds) {
+    rcv_skb(sk, data, |h, msg, _| {
+        dispatch(sk, h, &msg[NLMSG_HDRLEN..], explicit)
+    });
 }
