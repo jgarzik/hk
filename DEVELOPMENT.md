@@ -328,6 +328,7 @@ hk/
 │   ├── nvme/            # PCIe NVMe host driver
 │   ├── virtio/          # virtio_abi, virtio, virtio_pci
 │   ├── scsi/            # scsi_abi, scsi (midlayer, sd, sg)
+│   ├── ata/             # ata_abi, ata, ahci
 │   ├── usb/             # usbcore, xhci_hcd, usb_storage, ftdi_sio
 │   ├── fs/              # vfat, jbd2, ext4
 │   └── test/            # hk_modtest, hk_modtest_dep

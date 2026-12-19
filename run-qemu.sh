@@ -219,7 +219,7 @@ setup_x86_config() {
         )
     fi
 
-    # ICH9 AHCI SATA controller + snapshot disk (exercises ahci/libahci/ata)
+    # ICH9 AHCI SATA controller + snapshot disk (exercises ahci/ata)
     QEMU_ARGS+=(-device ich9-ahci,id=ahci)
     if [ -f "$VFAT_IMG" ]; then
         QEMU_ARGS+=(

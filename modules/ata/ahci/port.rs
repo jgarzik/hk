@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::ptr::write_volatile;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use hk_ata_abi::ahci::{
+use crate::regs::{
     AHCI_CMD_TBL_CDB, AHCI_CMD_TBL_HDR_SZ, AHCI_MAX_CMDS, AHCI_MAX_SG, AhciCmdHdr, AhciPrdtEntry,
     cap, cmd_hdr_opts, hflags, port_cmd, port_irq, port_reg, rx_fis_off, ssts,
 };
@@ -217,7 +217,7 @@ pub(crate) fn clear_port_pending(port_io: &IoMem) {
 pub(crate) fn kick_engine(ctrl: &AhciController, port: &AhciPort) {
     if let Err(e) = stop_engine(&port.io) {
         hk_mod::printkln!(
-            "libahci: port {} failed to stop engine ({}) — taking port offline",
+            "ahci: port {} failed to stop engine ({}) — taking port offline",
             port.port_no,
             e
         );
@@ -334,7 +334,7 @@ pub(crate) fn port_hardreset(ctrl: &AhciController, port_no: u8) -> ModResult<Hk
         5_000_000,
     );
     if ready.is_err() {
-        hk_mod::printkln!("libahci: port {} device busy after COMRESET", port_no);
+        hk_mod::printkln!("ahci: port {} device busy after COMRESET", port_no);
         port.online.store(false, Ordering::Release);
         return Ok(HkAtaPortProbe::default());
     }
@@ -497,7 +497,7 @@ pub(crate) fn port_exec_cmd(
 
     if !completed {
         hk_mod::printkln!(
-            "libahci: port {} command {:#04x} timed out (PxCI={:#x}, PxTFD={:#x})",
+            "ahci: port {} command {:#04x} timed out (PxCI={:#x}, PxTFD={:#x})",
             port.port_no,
             cmd.tf.command,
             port.io.read32(port_reg::CI),

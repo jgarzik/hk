@@ -95,7 +95,6 @@ MODULES=(
     "hk-mod-virtio-net:hk_mod_virtio_net:virtio_net:drivers/net"
     "hk-mod-scsi:hk_mod_scsi:scsi:drivers/scsi"
     "hk-mod-ata:hk_mod_ata:ata:drivers/ata"
-    "hk-mod-libahci:hk_mod_libahci:libahci:drivers/ata"
     "hk-mod-ahci:hk_mod_ahci:ahci:drivers/ata"
     "hk-mod-usbcore:hk_mod_usbcore:usbcore:drivers/usb/core"
     "hk-mod-xhci-hcd:hk_mod_xhci_hcd:xhci_hcd:drivers/usb/host"

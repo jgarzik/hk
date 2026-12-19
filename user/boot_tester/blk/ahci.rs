@@ -1,5 +1,5 @@
-//! End-to-end loadable AHCI/libahci/ata SATA module tests (x86-64 & arm64):
-//! - `modprobe ahci` loads `ata`, `libahci`, `ahci` over `scsi`
+//! End-to-end loadable AHCI/ata SATA module tests (x86-64 & arm64):
+//! - `modprobe ahci` loads `ata`, `ahci` over `scsi`
 //! - Discovers the ICH9 AHCI SCSI host (`proc_name == "ahci"`), `/dev/sdX`, `/dev/sgN`
 //! - Reads MBR/FAT32 sector 0 and mounts VFAT read-only to verify `HELLO.TXT`
 //! - Multi-sector (8 KiB) write + `fsync` (`SYNCHRONIZE CACHE` -> `FLUSH CACHE EXT`)
@@ -7,7 +7,7 @@
 //! - `SG_IO` SAT-2/SAT-3 commands (`INQUIRY` std + VPD 00/80/83/89, `TEST UNIT READY`,
 //!   `READ CAPACITY (10/16)`, `MODE SENSE (6)`, `ATA PASS-THROUGH (16)` `IDENTIFY DEVICE`
 //!   with `CK_COND` descriptor sense, and invalid CDB `CHECK CONDITION`)
-//! - Module refcount checks (`-EAGAIN`) + clean `rmmod` (`ahci` -> `libahci` -> `ata`)
+//! - Module refcount checks (`-EAGAIN`) + clean `rmmod` (`ahci` -> `ata`)
 //!   + PCI modalias reload + final clean `rmmod`
 
 use hk_syscall::{
@@ -515,7 +515,6 @@ fn verify_disk_io_and_vfat(dev_path: &[u8]) -> Result<(), (&'static [u8], i64)> 
 fn unload_ahci_stack() -> Result<(), (&'static [u8], i64)> {
     for (m, label) in [
         (b"ahci\0".as_slice(), b"rmmod ahci".as_slice()),
-        (b"libahci\0".as_slice(), b"rmmod libahci".as_slice()),
         (b"ata\0".as_slice(), b"rmmod ata".as_slice()),
     ] {
         let r = sys_delete_module(m.as_ptr(), 0);
@@ -532,9 +531,9 @@ pub fn run_tests() {
         return skip(N, b"hk loadable AHCI module stack");
     }
 
-    println(b"=== AHCI / libahci / ata E2E Tests ===");
+    println(b"=== AHCI / ata E2E Tests ===");
 
-    // 1. Load AHCI stack via `modprobe ahci` (resolves ahci -> libahci -> ata -> scsi)
+    // 1. Load AHCI stack via `modprobe ahci` (resolves ahci -> ata -> scsi)
     if !run_modprobe(b"ahci\0") {
         return fail_why(N, b"modprobe ahci", -1);
     }
@@ -546,12 +545,7 @@ pub fn run_tests() {
         return fail_why(N, b"read /proc/modules", n);
     }
     let mtxt = &mods[..n as usize];
-    for req in [
-        b"scsi ".as_slice(),
-        b"ata ".as_slice(),
-        b"libahci ".as_slice(),
-        b"ahci ".as_slice(),
-    ] {
+    for req in [b"scsi ".as_slice(), b"ata ".as_slice(), b"ahci ".as_slice()] {
         if !contains(mtxt, req) {
             let _ = unload_ahci_stack();
             return fail_why(N, b"missing loaded module", req.len() as i64);
@@ -595,11 +589,6 @@ pub fn run_tests() {
         let _ = unload_ahci_stack();
         return fail_why(N, b"ata dep refcnt", r);
     }
-    let r = sys_delete_module(b"libahci\0".as_ptr(), 0);
-    if r != -EAGAIN {
-        let _ = unload_ahci_stack();
-        return fail_why(N, b"libahci dep refcnt", r);
-    }
     let pin_fd = sys_open(dev_path.as_ptr(), O_RDONLY, 0);
     if pin_fd < 0 {
         let _ = unload_ahci_stack();
@@ -612,7 +601,7 @@ pub fn run_tests() {
         return fail_why(N, b"scsi open refcnt", r);
     }
 
-    // 6. Clean rmmod: ahci -> libahci -> ata
+    // 6. Clean rmmod: ahci -> ata
     if let Err((why, v)) = unload_ahci_stack() {
         return fail_why(N, why, v);
     }
@@ -628,11 +617,7 @@ pub fn run_tests() {
         return fail_why(N, b"read /proc/modules after rmmod", n);
     }
     let mtxt = &mods[..n as usize];
-    for gone in [
-        b"ahci ".as_slice(),
-        b"libahci ".as_slice(),
-        b"ata ".as_slice(),
-    ] {
+    for gone in [b"ahci ".as_slice(), b"ata ".as_slice()] {
         if contains(mtxt, gone) {
             return fail_why(N, b"ahci module remained", gone.len() as i64);
         }

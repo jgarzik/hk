@@ -1,13 +1,12 @@
-//! Shared ATA/SATA FIS and AHCI register/DMA layouts, and the `#[repr(C)]`
-//! `ata.ko` <-> `libahci.ko` <-> `ahci.ko` C-ABI declarations.
+//! Shared ATA/SATA FIS layouts and the `#[repr(C)]` C-ABI between `ata.ko`
+//! and the HBA drivers (`ahci.ko`).
 //!
-//! Pure library crate (not a `.ko` itself). Every `.ko` importing `hk_ata_*` or
-//! `hk_ahci_*` resolves them via `__ksymtab` with build-time DWARF CRCs
+//! Pure library crate (not a `.ko` itself). Every `.ko` importing `hk_ata_*`
+//! resolves them via `__ksymtab` with build-time DWARF CRCs
 //! (`tools/genmodcrc.py`) and standard `depmod(8)` module dependencies.
 
 #![cfg_attr(not(test), no_std)]
 
-pub mod ahci;
 pub mod fis;
 
 use core::ffi::c_void;
@@ -17,18 +16,12 @@ use hk_mod::drv_abi::HkDevice;
 pub use fis::{AtaDevClass, AtaProtocol, AtaTaskfile, PioSetup, RegD2H, RegH2D, SetDevBits};
 
 // ============================================================================
-// Inter-module `#[repr(C)]` C-ABI (`ata.ko` <-> `libahci.ko` <-> `ahci.ko`)
+// Inter-module `#[repr(C)]` C-ABI (`ata.ko` <-> `ahci.ko`)
 // ============================================================================
 
 /// Opaque ATA host handle owned by `ata.ko`.
 #[repr(C)]
 pub struct HkAtaHost {
-    _opaque: [u8; 0],
-}
-
-/// Opaque AHCI controller handle owned by `libahci.ko`.
-#[repr(C)]
-pub struct HkAhciCtrl {
     _opaque: [u8; 0],
 }
 
@@ -42,7 +35,7 @@ pub mod ata_err_flags {
     pub const LINK_DOWN: u32 = 1 << 4;
 }
 
-/// Command request passed from `ata.ko` to an HBA driver (`libahci.ko`).
+/// Command request passed from `ata.ko` to an HBA driver (`ahci.ko`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkAtaCmd {
@@ -67,7 +60,7 @@ impl Default for HkAtaCmd {
     }
 }
 
-/// Command completion returned by an HBA driver (`libahci.ko`) to `ata.ko`.
+/// Command completion returned by an HBA driver (`ahci.ko`) to `ata.ko`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct HkAtaCmdResult {
@@ -88,7 +81,7 @@ pub struct HkAtaPortProbe {
     pub signature: u32,
 }
 
-/// `ata.ko` <-> HBA (`libahci.ko`) operations table.
+/// `ata.ko` <-> HBA (`ahci.ko`) operations table.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkAtaHostOps {
@@ -129,59 +122,13 @@ unsafe extern "C" {
     pub fn hk_ata_host_unregister(host: *mut HkAtaHost);
 }
 
-// ============================================================================
-// Symbols exported by `libahci.ko` (`__ksymtab`)
-// ============================================================================
-
-unsafe extern "C" {
-    /// Map ABAR MMIO, perform BOHC handoff, HBA reset, and per-port DMA setup.
-    /// Does NOT enable interrupts or register with `ata` yet — caller installs
-    /// its IRQ handler using [`hk_ahci_handle_irq`] and then calls [`hk_ahci_start_host`].
-    pub fn hk_ahci_init_controller(
-        parent: *const HkDevice,
-        mmio_phys: u64,
-        mmio_len: usize,
-        hflags: u32,
-        name: *const u8,
-        name_len: usize,
-        err_out: *mut i32,
-    ) -> *mut HkAhciCtrl;
-
-    /// Query the controller's saved/effective implemented port bitmap (`PI`).
-    pub fn hk_ahci_port_map(ctrl: *const HkAhciCtrl) -> u32;
-
-    /// Query the controller's cached `HOST_CAP` register.
-    pub fn hk_ahci_cap(ctrl: *const HkAhciCtrl) -> u32;
-
-    /// Interrupt handler invoked by `ahci.ko`'s PCI IRQ trampoline.
-    /// Returns `true` if this controller had pending interrupt bits (`IRQ_HANDLED`).
-    pub fn hk_ahci_handle_irq(ctrl: *const HkAhciCtrl) -> bool;
-
-    /// Enable HBA & port interrupts and register the host with `ata.ko`
-    /// (probing ports and scanning SCSI disks).
-    pub fn hk_ahci_start_host(ctrl: *mut HkAhciCtrl) -> i32;
-
-    /// Unregister from `ata.ko`, mask all HBA/port IRQs, and halt all port
-    /// DMA & FIS-RX engines. Call BEFORE freeing the PCI IRQ registration.
-    pub fn hk_ahci_quiesce_controller(ctrl: *mut HkAhciCtrl);
-
-    /// Release the controller handle, freeing all coherent DMA memory and unmapping
-    /// BAR5 MMIO. Call AFTER freeing the PCI IRQ registration.
-    pub fn hk_ahci_free_controller(ctrl: *mut HkAhciCtrl);
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::ahci::{
-        AHCI_CMD_HDR_SZ, AHCI_CMD_TBL_HDR_SZ, AHCI_PRDT_ENTRY_SZ, AHCI_RX_FIS_SZ, AhciCmdHdr,
-        AhciCmdTblHdr, AhciPrdtEntry, AhciRxFis, cap, cmd_hdr_opts, effective_port_map,
-        max_port_slots, validate_bar_size,
-    };
     use crate::fis::{
         AtaDevClass, AtaProtocol, AtaTaskfile, PioSetup, RegD2H, RegH2D, SetDevBits,
         cmd as ata_cmd, fis_type, sig, status as ata_sts,
     };
-    use core::mem::{align_of, size_of};
+    use core::mem::size_of;
 
     #[test]
     fn struct_sizes_and_alignment() {
@@ -189,12 +136,6 @@ mod tests {
         assert_eq!(size_of::<RegD2H>(), RegD2H::SIZE);
         assert_eq!(size_of::<PioSetup>(), PioSetup::SIZE);
         assert_eq!(size_of::<SetDevBits>(), SetDevBits::SIZE);
-        assert_eq!(size_of::<AhciCmdHdr>(), AHCI_CMD_HDR_SZ);
-        assert_eq!(size_of::<AhciPrdtEntry>(), AHCI_PRDT_ENTRY_SZ);
-        assert_eq!(size_of::<AhciCmdTblHdr>(), AHCI_CMD_TBL_HDR_SZ);
-        assert_eq!(align_of::<AhciCmdTblHdr>(), 128);
-        assert_eq!(size_of::<AhciRxFis>(), AHCI_RX_FIS_SZ);
-        assert_eq!(align_of::<AhciRxFis>(), 256);
         assert_eq!(size_of::<AtaTaskfile>(), 20);
     }
 
@@ -287,43 +228,5 @@ mod tests {
         assert_eq!(AtaDevClass::from_signature(sig::SEMB), AtaDevClass::Semb);
         assert_eq!(AtaDevClass::from_signature(sig::PM), AtaDevClass::Pm);
         assert_eq!(AtaDevClass::from_signature(0xFFFF_FFFF), AtaDevClass::None);
-    }
-
-    #[test]
-    fn ahci_layouts_and_helpers() {
-        let cap_val = 5 | (31 << 8) | cap::S64A; // 6 ports, 32 slots
-        assert_eq!(cap::nr_ports(cap_val), 6);
-        assert_eq!(cap::nr_cmd_slots(cap_val), 32);
-        assert!(validate_bar_size(0x1000, cap_val, 0x3F));
-        assert!(!validate_bar_size(0x300, cap_val, 0x3F));
-        assert_eq!(effective_port_map(cap_val, 0x3F), 0x3F);
-        assert_eq!(effective_port_map(cap_val, 0), 0x3F);
-        assert_eq!(effective_port_map(cap_val, 0xFF), 0x3F);
-
-        // Sparse PI on Intel PCH (e.g. 4 ports at indices 0, 1, 4, 5 -> CAP.NP=3, PI=0x33)
-        let sparse_cap = 3 | (31 << 8);
-        let sparse_pi = effective_port_map(sparse_cap, 0x33);
-        assert_eq!(sparse_pi, 0x33);
-        assert_eq!(max_port_slots(sparse_cap, sparse_pi), 6);
-        assert!(!validate_bar_size(0x300, sparse_cap, sparse_pi));
-        assert!(validate_bar_size(0x400, sparse_cap, sparse_pi));
-
-        let opts = cmd_hdr_opts::build(5, cmd_hdr_opts::WRITE, 0, 4);
-        let hdr = AhciCmdHdr::new(opts, 0x0000_0001_2345_6000);
-        assert_eq!(u32::from_le(hdr.opts) & 0x1F, 5);
-        assert_eq!((u32::from_le(hdr.opts) >> 16) & 0xFFFF, 4);
-        assert_eq!(u32::from_le(hdr.ctba), 0x2345_6000);
-        assert_eq!(u32::from_le(hdr.ctbau), 0x0000_0001);
-
-        let prd = AhciPrdtEntry::new(0x0000_0002_0010_0000, 4096, true).unwrap();
-        assert_eq!(prd.dma_addr(), 0x0000_0002_0010_0000);
-        assert_eq!(prd.byte_len(), 4096);
-        assert_ne!(
-            u32::from_le(prd.dbc_i) & AhciPrdtEntry::IRQ_ON_COMPLETION,
-            0
-        );
-        assert!(AhciPrdtEntry::new(0x1001, 512, false).is_none()); // unaligned
-        assert!(AhciPrdtEntry::new(0x1000, 511, false).is_none()); // odd len
-        assert!(AhciPrdtEntry::new(0x1000, 0, false).is_none()); // zero len
     }
 }

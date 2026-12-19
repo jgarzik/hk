@@ -3,7 +3,7 @@ name = "hk-ata-abi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Shared ATA/SATA FIS, AHCI register/DMA layouts, and ata/libahci C-ABI"
+description = "Shared ATA/SATA FIS layouts and the ata/HBA driver C-ABI"
 
 [lib]
 path = "lib.rs"

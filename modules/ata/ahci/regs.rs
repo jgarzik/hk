@@ -229,7 +229,7 @@ pub mod cmd_hdr_opts {
     }
 }
 
-/// AHCI HBA quirk flags passed from PCI/platform glue to `libahci.ko`.
+/// Controller quirks (Linux AHCI_HFLAG_*), by PCI ID
 pub mod hflags {
     pub const NONE: u32 = 0;
     pub const NO_NCQ: u32 = 1 << 0;
@@ -408,4 +408,58 @@ pub const fn validate_bar_size(bar_len: usize, cap_val: u32, port_map: u32) -> b
     let slots = max_port_slots(cap_val, port_map);
     let min_len = host_reg::PORT_BASE + slots * host_reg::PORT_STRIDE;
     bar_len >= min_len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{align_of, size_of};
+
+    #[test]
+    fn layouts() {
+        assert_eq!(size_of::<AhciCmdHdr>(), AHCI_CMD_HDR_SZ);
+        assert_eq!(size_of::<AhciPrdtEntry>(), AHCI_PRDT_ENTRY_SZ);
+        assert_eq!(size_of::<AhciCmdTblHdr>(), AHCI_CMD_TBL_HDR_SZ);
+        assert_eq!(align_of::<AhciCmdTblHdr>(), 128);
+        assert_eq!(size_of::<AhciRxFis>(), AHCI_RX_FIS_SZ);
+        assert_eq!(align_of::<AhciRxFis>(), 256);
+    }
+
+    #[test]
+    fn ahci_layouts_and_helpers() {
+        let cap_val = 5 | (31 << 8) | cap::S64A; // 6 ports, 32 slots
+        assert_eq!(cap::nr_ports(cap_val), 6);
+        assert_eq!(cap::nr_cmd_slots(cap_val), 32);
+        assert!(validate_bar_size(0x1000, cap_val, 0x3F));
+        assert!(!validate_bar_size(0x300, cap_val, 0x3F));
+        assert_eq!(effective_port_map(cap_val, 0x3F), 0x3F);
+        assert_eq!(effective_port_map(cap_val, 0), 0x3F);
+        assert_eq!(effective_port_map(cap_val, 0xFF), 0x3F);
+
+        // Sparse PI on Intel PCH (e.g. 4 ports at indices 0, 1, 4, 5 -> CAP.NP=3, PI=0x33)
+        let sparse_cap = 3 | (31 << 8);
+        let sparse_pi = effective_port_map(sparse_cap, 0x33);
+        assert_eq!(sparse_pi, 0x33);
+        assert_eq!(max_port_slots(sparse_cap, sparse_pi), 6);
+        assert!(!validate_bar_size(0x300, sparse_cap, sparse_pi));
+        assert!(validate_bar_size(0x400, sparse_cap, sparse_pi));
+
+        let opts = cmd_hdr_opts::build(5, cmd_hdr_opts::WRITE, 0, 4);
+        let hdr = AhciCmdHdr::new(opts, 0x0000_0001_2345_6000);
+        assert_eq!(u32::from_le(hdr.opts) & 0x1F, 5);
+        assert_eq!((u32::from_le(hdr.opts) >> 16) & 0xFFFF, 4);
+        assert_eq!(u32::from_le(hdr.ctba), 0x2345_6000);
+        assert_eq!(u32::from_le(hdr.ctbau), 0x0000_0001);
+
+        let prd = AhciPrdtEntry::new(0x0000_0002_0010_0000, 4096, true).unwrap();
+        assert_eq!(prd.dma_addr(), 0x0000_0002_0010_0000);
+        assert_eq!(prd.byte_len(), 4096);
+        assert_ne!(
+            u32::from_le(prd.dbc_i) & AhciPrdtEntry::IRQ_ON_COMPLETION,
+            0
+        );
+        assert!(AhciPrdtEntry::new(0x1001, 512, false).is_none()); // unaligned
+        assert!(AhciPrdtEntry::new(0x1000, 511, false).is_none()); // odd len
+        assert!(AhciPrdtEntry::new(0x1000, 0, false).is_none()); // zero len
+    }
 }

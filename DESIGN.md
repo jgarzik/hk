@@ -50,7 +50,7 @@ resident kernel from loadable hardware drivers:
 |  Virtio (virtio, virtio_pci)    | SCSI (scsi: midlayer, sd, sg)      |
 |  USB (usbcore, xhci_hcd,        | Filesystems (vfat, jbd2, ext4)     |
 |       usb_storage, ftdi_sio)    | Graphics (simpledrm, virtio_gpu)   |
-|  ATA (ata, libahci, ahci)       | Input (atkbd, pcspkr, usbhid,      |
+|  ATA (ata, ahci)                | Input (atkbd, pcspkr, usbhid,      |
 |                                 |        virtio_input)               |
 +----------------------------------------------------------------------+
 ```
@@ -133,7 +133,7 @@ into independent Cargo workspaces with zero crate dependency from `modules/`
 on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
 `virtio_blk`, `nvme`), network (`e1000`, `e1000e`, `r8169`,
 `virtio_net`), virtio (`virtio`, `virtio_pci`), SCSI (`scsi`: midlayer, `sd` and `sg`), ATA (`ata`,
-`libahci`, `ahci`), USB (`usbcore`, `xhci_hcd`, `usb_storage`,
+`ahci`), USB (`usbcore`, `xhci_hcd`, `usb_storage`,
 `ftdi_sio`), input (`atkbd`, `pcspkr`, `usbhid`, `virtio_input`),
 graphics (`simpledrm`, `virtio_gpu`), and filesystems (`vfat`, `jbd2`,
 `ext4`)—build and ship unconditionally as `.ko` modules under `modules/`.

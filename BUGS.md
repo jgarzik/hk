@@ -1117,7 +1117,7 @@ QEMU's xHCI hides all of them.
 
 ## AHCI has one interrupt for all ports
 
-**Location**: `modules/ata/ahci/lib.rs` (`wire_irq`)
+**Location**: `modules/ata/ahci/pci.rs` (`wire_irq`)
 
 Linux ahci_init_irq asks for one MSI or MSI-X vector per port first and
 falls back to one for the controller (also when it reports MRSM); hk
