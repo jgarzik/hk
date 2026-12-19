@@ -572,6 +572,13 @@ fn cap(c: u32) -> bool {
     crate::task::capable(c)
 }
 
+/// Linux sk_is_tcp
+fn sk_is_tcp(sk: &Sock) -> bool {
+    matches!(sk.family, AF_INET | AF_INET6)
+        && sk.stype == SOCK_STREAM
+        && sk.protocol == crate::net::af_inet::IPPROTO_TCP
+}
+
 /// SO_PRIORITY `val`: TC_PRIO_BESTEFFORT..=TC_PRIO_INTERACTIVE for
 /// anyone, others with CAP_NET_RAW or CAP_NET_ADMIN (Linux
 /// sk_set_prio_allowed)
@@ -591,6 +598,10 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         return bindtodevice(sk, v);
     }
     if opt == SO_ATTACH_FILTER {
+        // A filter would tell a TCP socket's owner the sequence numbers
+        if sk_is_tcp(sk) && !cap(crate::task::CAP_NET_ADMIN) {
+            return Err(KernelError::NotPermitted);
+        }
         let locked = sk.flag(sf::FILTER_LOCKED);
         let f = try_arc(crate::net::filter::read_fprog(v, locked)?)?;
         let old = {

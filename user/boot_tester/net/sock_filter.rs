@@ -12,11 +12,12 @@ use hk_syscall::{
     AF_INET, AF_UNIX, BPF_PROG_LOAD, BPF_PROG_TYPE_SOCKET_FILTER, IoVec, MsgHdr, SOCK_DGRAM,
     SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, Timespec, sys_accept, sys_accept4, sys_bind, sys_bpf,
     sys_close, sys_connect, sys_exit, sys_fork, sys_getsockname, sys_getsockopt, sys_listen,
-    sys_nanosleep, sys_recvfrom, sys_recvmsg, sys_rename, sys_sendto, sys_setsockopt, sys_socket,
-    sys_socketpair, sys_unlink, sys_wait4,
+    sys_nanosleep, sys_recvfrom, sys_recvmsg, sys_rename, sys_sendto, sys_setresuid,
+    sys_setsockopt, sys_socket, sys_socketpair, sys_unlink, sys_wait4,
 };
 
 use crate::harness::T;
+use crate::helpers::host_mode;
 
 const AF_PACKET: i32 = 17;
 const IPPROTO_ICMP: i32 = 1;
@@ -1059,8 +1060,54 @@ fn test_ebpf_filter() {
     t.done();
 }
 
+/// In a root child, uid 65534 from here on: a bit per wrong answer
+fn unpriv_child() -> u64 {
+    if sys_setresuid(65534, 65534, 65534) != 0 {
+        return 1;
+    }
+    let pass = [SockFilter::stmt(RET_K, 0xffff)];
+    let mut bad = 0;
+    let tcp = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
+    let r = attach_cbpf(tcp, &pass);
+    if r != EPERM && !(r == 0 && host_mode()) {
+        bad |= 2;
+    }
+    // Refused before the program is looked at
+    let r = sys_setsockopt(tcp, SOL_SOCKET, SO_ATTACH_FILTER, core::ptr::null(), 0);
+    if r != EPERM && !(r == EINVAL && host_mode()) {
+        bad |= 4;
+    }
+    let udp = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+    if attach_cbpf(udp, &pass) != 0 {
+        bad |= 8;
+    }
+    let unix = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
+    if attach_cbpf(unix, &pass) != 0 {
+        bad |= 16;
+    }
+    bad
+}
+
+/// SO_ATTACH_FILTER on TCP needs CAP_NET_ADMIN, other sockets do not
+/// (Linux sk_setsockopt; CVE-2026-53236: a filter leaks the sequence
+/// numbers; 6.8 lets anyone)
+fn test_unpriv_filter() {
+    let mut t = T::new(b"SOCK_FILTER_UNPRIV");
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(unpriv_child());
+    }
+    if t.ok(b"fork", pid > 0, pid) {
+        let mut st = 0;
+        sys_wait4(pid, &mut st, 0, 0);
+        t.eq(b"wrong answers", i64::from(st), 0);
+    }
+    t.done();
+}
+
 pub fn run_tests() {
     test_get_filter();
+    test_unpriv_filter();
     test_udp_filter();
     test_tcp_filter();
     test_unix_filter();
