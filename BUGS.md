@@ -41,9 +41,9 @@ infallible, so each one is investigated, not written off.
   (`user/boot_tester/exec/busybox.rs`): a UDP checksum that computes to
   0 is sent as 0xffff (RFC 768), and udhcpc's packet socket path takes
   that for a bad one. Its transaction ID is random and kept over the
-  retries, so one run in about 65536 gets no lease from slirp.
-  BUSYBOX_UDHCPC runs it again when that is all it was offered; drop
-  that when the image's busybox has a fix.
+  retries, so for about one ID in 65536 it takes none of slirp's
+  offers, and for as many none of its ACKs. BUSYBOX_UDHCPC runs it again
+  after such a reply; drop that when the image's busybox has a fix.
 
 ## unsafe not yet wrapped or documented (doc/UNSAFE.md)
 
@@ -308,6 +308,41 @@ Sockets and poll:
   at each wait. recvmsg writes msg_namelen 0 when msg_name is NULL.
 - Unproven: UDP takes SO_MARK and SO_PRIORITY control messages and
   ignores them.
+
+TCP (`net/tcp/`):
+- **The socket error is published after the shutdown bits and their
+  wakeup** (`mod.rs TcpSock::emit`): a poller on another CPU sees a
+  refused connect as POLLHUP without POLLERR and reads SO_ERROR 0. Linux
+  tcp_done_with_error stores sk_err first. It can give
+  TCP_ETH0_REFUSED's "refused got 0"; that test drops the poll events,
+  so print them.
+- **A short skb that is not the queue's tail waits for the whole
+  flight** (`output.rs next_seg`): after the MSS drops with data queued,
+  throughput falls to about one segment per round trip (Linux
+  tcp_write_xmit: TCP_NAGLE_PUSH for all but the tail).
+- A zero window sent for memory pressure is not recorded (`cb.rs
+  select_window`), so draining the socket sends no window update and the
+  peer waits for its probe.
+- recv after the peer's FIN reports a later error (Linux SOCK_DONE: 0).
+- connect: an interrupted or timed-out one is forgotten (the next call
+  gives EISCONN, or starts over after a refusal); a failed one does not
+  disconnect the socket (old source address, shutdown bits); a TIME_WAIT
+  tuple is never reused (Linux tcp_twsk_unique).
+- A FIN beyond a hole is missed when the fast path fills the hole: EOF
+  waits for the peer to send it again.
+- Sequence checks: ACKs and resets ignore a shrunk peer window (Linux
+  tcp_acceptable_seq); `acceptable` starts at rcv_nxt and not rcv_wup; a
+  RST at rcv_nxt - 1 after the FIN, or at the right SACK edge, is not
+  taken.
+- Timers: SYN_SENT with a bad ACK waits a full RTO; the delayed ACK is
+  not capped at tcp_delack_max and ignores SO_RCVLOWAT; ICMP
+  unreachable does not undo the RTO backoff; no
+  tcp_syn_linear_timeouts.
+- Tuning older than current Linux: receive buffer growth, the collapse
+  credit, HyStart's ACK delay allowance; a lingering close counts as an
+  orphan; a retransmit that finds no memory backs off.
+- Unproven: the fast path takes data past the window and ACKs older
+  than snd_una.
 
 Netlink (`net/netlink/`):
 - **A netlink socket can stay congested for ever and hear nothing**
@@ -1304,11 +1339,12 @@ Tag = roadmap phase (doc/ROADMAP.md).
    prints the poll events, TCP state, local and peer ports, the port
    range and the /proc/net/tcp lines of the dead port.
 
-10. **TCP_ETH0_REFUSED flake** (cause unknown): `TCP_ETH0_REFUSED:FAIL
-    refused got 0` (hk x86 LOCKDEP=1, once; once earlier on hk
-    x86): a connect through slirp to 10.0.2.2 port 1, refused on the
-    host, completed (SO_ERROR 0, POLLOUT). Not reproduced on rerun;
-    the socket is an active connect (no listener-side code involved).
+10. **TCP_ETH0_REFUSED flake** (cause unproven): `TCP_ETH0_REFUSED:FAIL
+    refused got 0` (hk x86, with and without LOCKDEP): a connect
+    through slirp to 10.0.2.2 port 1, refused on the host, read SO_ERROR
+    0 after poll returned. The late socket error under "Networking
+    differences" (TCP) gives this output; the test drops the poll
+    events, so print them to tell.
 
 12. **FORK_PGRP_SIGNAL flake** (hk x86, once in three local `check`
     runs): `FORK_PGRP_SIGNAL:FAIL got 11`: in round 1 a child forked
