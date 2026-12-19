@@ -5742,7 +5742,7 @@ ISRs only ack the device, set atomics and use IRQ-safe deferral
 |------|------|-----------|-------|
 | `IrqDesc.lock` (`irq.rs`; one per line of the static `IRQ_TABLE`, Linux desc->lock) | `IrqSpinlock` | taken in IRQ (`handle_irq`) and process context (`request_irq`, a registration's drop) | leaf, except that the interrupt controller's line mask/unmask (`arch::IrqChipOps`) and the line's handlers run under it. Lines never nest: no code holds two descriptors' locks |
 | `MATRIX` (`arch/x86_64/irq.rs`, Linux vector_lock over the irq_matrix) | spin `Mutex` | thread only (`msi_alloc`, `msi_free`: a driver's probe and remove) | leaf: hands out MSI lines and per-CPU device vectors and writes each CPU's `VECTOR_IRQ` table (atomics, read lock-free with acquire by the interrupt entry on that CPU, Linux per-CPU vector_irq) |
-| `I8259A_LOCK` (`arch/x86_64/pic.rs`), `IOAPIC_LOCK` (`arch/x86_64/ioapic.rs`), `IRQ_CONTROLLER_LOCK` (`arch/aarch64/gic.rs`), `ITS_LOCK` (`arch/aarch64/gic_its.rs`) | `IrqSpinlock<()>` / `IrqSpinlock<IoApicState>` / `IrqSpinlock<ItsState>` | any context | leaf, under `IrqDesc.lock`: the chip state lines share (the PIC mask registers; IOAPIC `IOREGSEL`/`IOWIN` redirection registers and ISO/trigger state; GICD_ICFGR, 16 SPIs per register; GICv3 ITS command queue, device/LPI tables, and LPI property updates) changes under it (Linux i8259A_lock, ioapic_lock, irq-gic-common.c irq_controller_lock, its_lock) |
+| `I8259A_LOCK` (`arch/x86_64/pic.rs`), `IOAPIC_LOCK` (`arch/x86_64/ioapic.rs`), `IRQ_CONTROLLER_LOCK` (`arch/aarch64/gic.rs`), `ITS_LOCK` (`arch/aarch64/gic_its.rs`) | `IrqSpinlock<()>` / `IrqSpinlock<IoApicState>` / `IrqSpinlock<SpiTypes>` / `IrqSpinlock<ItsState>` | any context | leaf, under `IrqDesc.lock` or alone (`gic::map_irq`, as a device is set up): the chip state lines share (the PIC mask registers; IOAPIC `IOREGSEL`/`IOWIN` redirection registers and ISO/trigger state; GICD_ICFGR, 16 SPIs per register, and the SPIs' trigger types; GICv3 ITS command queue, device/LPI tables, and LPI property updates) changes under it (Linux i8259A_lock, ioapic_lock, irq-gic-common.c irq_controller_lock, its_lock) |
 | `PRT_TABLE` (`arch/x86_64/ioapic.rs`) | spin `Mutex<Vec<PrtEntry>>` | thread only (`record_acpi_tables`, `pci_intx_irq`) | leaf: parsed ACPI `_PRT` PCI IRQ routing table; dropped before taking `IOAPIC_LOCK` |
 | `PNP_DEVICES` (`hw/acpi/pnp.rs`) | spin `Mutex<Vec<PnpDevice>>` | thread only (`record_devices`, `devices`, `find_by_hid`) | leaf: boot-enumerated ACPI namespace PNP device list |
 | `MsiVectors.mask_lock` (`hw/pci/msi.rs`) | spin `Mutex<()>` | thread only (`request`, `MsiHandler::drop`) | leaf: serializes read-modify-write updates to the PCI classic MSI per-vector mask register |
@@ -5767,10 +5767,11 @@ handlers masks it, and a line nobody claims more than 99,900 times in a
 lock is dropped; a handler added to such a line unmasks it again (Linux
 __setup_irq clearing IRQS_SPURIOUS_DISABLED).
 
-- aarch64: SPIs are configured on unmask by `gic::enable_spi` (level/edge
-  in ICFGR, priority 0x80, Group 1, IROUTER -> the boot CPU, ISENABLER); PCI INTx
-  comes from the host bridge DT `interrupt-map`/`interrupt-map-mask` parsed
-  at boot (`arch/aarch64/pci_irq.rs`, matching in `hw/pci/intx.rs`), else
+- aarch64: SPIs are configured on unmask by `gic::enable_spi` (trigger type
+  in ICFGR, as `gic::map_irq` recorded it from the device tree's
+  interrupt specifier, level without one; priority 0x80, Group 1,
+  IROUTER -> the boot CPU, ISENABLER); PCI INTx comes from the host
+  bridge DT `interrupt-map`/`interrupt-map-mask` parsed at boot (`arch/aarch64/pci_irq.rs`, matching in `hw/pci/intx.rs`), else
   the QEMU virt swizzle INTID 35 + (slot + pin - 1) % 4.
 - x86-64: I/O APIC lines (`NR_GSI` of them, to the boot CPU), PCI INTx
   routed by ACPI `_PRT`; the 8259 PIC with the firmware-assigned

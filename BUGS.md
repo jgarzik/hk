@@ -278,14 +278,6 @@ getcpu reports it; nothing else uses it. Missing (Linux
   node,nodeid=0,memdev=m0,cpus=0-1 -numa node,nodeid=1,memdev=m1,cpus=2-3"
   make check`).
 
-## arm64 SPIs are all level-triggered
-
-**Location**: `arch/aarch64/gic.rs` (`enable_spi`), `arch/aarch64/irq.rs`
-
-Every SPI is configured level-sensitive; the trigger type in the
-device tree `interrupts` cell is ignored (Linux gic_irq_domain_translate
-and gic_set_type). Fine on QEMU virt, whose devices are all level.
-
 ## arm64 PSCI is called by HVC only
 
 **Location**: `arch/aarch64/power.rs`

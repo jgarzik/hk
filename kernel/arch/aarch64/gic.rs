@@ -16,8 +16,102 @@ use crate::sync::IrqSpinlock;
 
 /// GICD_ICFGR read-modify-writes, 16 SPIs per register (Linux
 /// irq-gic-common.c irq_controller_lock): SPIs are configured under
-/// their own descriptors' locks, so two lines' updates can race. A leaf
-static IRQ_CONTROLLER_LOCK: IrqSpinlock<()> = IrqSpinlock::new(());
+/// their own descriptors' locks, so two lines' updates can race. Holds
+/// the trigger types those registers get. A leaf
+static IRQ_CONTROLLER_LOCK: IrqSpinlock<SpiTypes> = IrqSpinlock::new(SpiTypes::new());
+
+// Trigger types of an interrupt specifier's flags cell (Linux
+// IRQ_TYPE_*)
+const IRQ_TYPE_NONE: u8 = 0;
+const IRQ_TYPE_EDGE_RISING: u8 = 1;
+pub const IRQ_TYPE_LEVEL_HIGH: u8 = 4;
+const IRQ_TYPE_SENSE_MASK: u32 = 0xf;
+
+/// The first SPI's INTID, and the end of the SPIs'
+const SPI_BASE: u32 = 32;
+pub const SPI_END: u32 = 1020;
+
+/// A device's interrupt as the device tree names it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IrqSpec {
+    pub intid: u32,
+    /// `IRQ_TYPE_*`
+    pub trigger: u8,
+}
+
+/// Read a GICv3 interrupt specifier `<type number flags ...>` (Linux
+/// gic_irq_domain_translate): type 0 is an SPI, 1 a PPI. Extended SPIs
+/// and PPIs (types 2, 3) are not supported
+pub fn translate(spec: &[u32]) -> Option<IrqSpec> {
+    let &[kind, number, flags, ..] = spec else {
+        return None;
+    };
+    let (base, end) = match kind {
+        0 => (SPI_BASE, SPI_END),
+        1 => (16, SPI_BASE),
+        _ => return None,
+    };
+    let intid = number.checked_add(base).filter(|i| *i < end)?;
+    Some(IrqSpec {
+        intid,
+        trigger: (flags & IRQ_TYPE_SENSE_MASK) as u8,
+    })
+}
+
+/// The trigger type of each SPI, as the device tree gave it (Linux
+/// irqd_get_trigger_type)
+struct SpiTypes([u8; (SPI_END - SPI_BASE) as usize]);
+
+impl SpiTypes {
+    const fn new() -> Self {
+        Self([IRQ_TYPE_NONE; (SPI_END - SPI_BASE) as usize])
+    }
+
+    /// Record SPI `irq.intid`'s type. Refuses one an SPI cannot have
+    /// (Linux gic_set_type), and one that differs from what another user
+    /// of the line said (Linux irq_create_fwspec_mapping)
+    fn set(&mut self, irq: IrqSpec) -> Result<(), &'static str> {
+        let slot = &mut self.0[(irq.intid - SPI_BASE) as usize];
+        match irq.trigger {
+            IRQ_TYPE_NONE => Ok(()),
+            IRQ_TYPE_LEVEL_HIGH | IRQ_TYPE_EDGE_RISING => {
+                if *slot != IRQ_TYPE_NONE && *slot != irq.trigger {
+                    return Err("trigger type mismatch");
+                }
+                *slot = irq.trigger;
+                Ok(())
+            }
+            _ => Err("trigger type not supported by an SPI"),
+        }
+    }
+
+    /// GICD_ICFGR value `old` with `intid`'s field set to its type; one
+    /// without a type stays as it was, which `init_distributor` made
+    /// level (Linux gic_configure_irq)
+    fn icfgr(&self, old: u32, intid: u32) -> u32 {
+        // Bit 1 of the 2-bit field: edge
+        let edge = 2 << ((intid % 16) * 2);
+        match self.0[(intid - SPI_BASE) as usize] {
+            IRQ_TYPE_LEVEL_HIGH => old & !edge,
+            IRQ_TYPE_EDGE_RISING => old | edge,
+            _ => old,
+        }
+    }
+}
+
+/// The line of a device's interrupt, its trigger type recorded for when
+/// the line is unmasked (Linux irq_create_fwspec_mapping); None if it
+/// cannot be used as described
+pub fn map_irq(irq: IrqSpec) -> Option<u32> {
+    if irq.intid >= SPI_BASE {
+        let res = IRQ_CONTROLLER_LOCK.lock().set(irq);
+        if let Err(why) = res {
+            printkln!("GIC: SPI {} type {}: {why}", irq.intid, irq.trigger);
+            return None;
+        }
+    }
+    Some(irq.intid)
+}
 
 // Distributor registers (GICD)
 const GICD_CTLR: usize = 0;
@@ -403,6 +497,11 @@ unsafe fn init_distributor() {
     let it_lines = (((dist.read32(GICD_TYPER) & 0x1F) + 1) * 32) as usize;
     printkln!("GIC: {} interrupt lines", it_lines);
 
+    // All SPIs level-triggered until `set_type` (Linux gic_dist_config)
+    for i in 2..(it_lines / 16) {
+        dist.write32(GICD_ICFGR + i * 4, 0);
+    }
+
     // Set all SPIs to Group 1, priority 0x80
     // SPIs start at interrupt 32
     for i in 1..(it_lines / 32) {
@@ -432,9 +531,28 @@ fn gicd_wait_rwp() {
     }
 }
 
+/// Program SPI `intid`'s trigger type (Linux gic_set_type), which must
+/// happen while it is masked: a line already set up is left alone
+fn set_type(intid: u32) {
+    let reg = GICD_ICFGR + (intid as usize / 16) * 4;
+    let types = IRQ_CONTROLLER_LOCK.lock();
+    let old = gicd().read32(reg);
+    let val = types.icfgr(old, intid);
+    if val == old {
+        return;
+    }
+    gicd().write32(reg, val);
+    // The field may be fixed in hardware
+    let stuck = gicd().read32(reg) != val;
+    drop(types);
+    if stuck {
+        printkln!("GIC: SPI {intid}: cannot set the trigger type");
+    }
+}
+
 /// Configure and enable an SPI (INTID 32..1019)
 ///
-/// Sets level trigger, priority 0x80 and Group 1 (init already did
+/// Sets its trigger type, priority 0x80 and Group 1 (init already did
 /// those two for all SPIs), routes it to CPU 0 (whose tick and threads
 /// handle device interrupts for now) and unmasks it at the distributor.
 /// Safe to call again for an already enabled SPI. Process context.
@@ -444,13 +562,7 @@ pub fn enable_spi(intid: u32) {
     }
     let n = intid as usize;
     let dist = gicd();
-    {
-        // Level trigger: clear bit 1 of the 2-bit field (1 = edge)
-        let cfg_reg = GICD_ICFGR + (n / 16) * 4;
-        let shift = (n % 16) * 2 + 1;
-        let _cfg = IRQ_CONTROLLER_LOCK.lock();
-        dist.write32(cfg_reg, dist.read32(cfg_reg) & !(1 << shift));
-    }
+    set_type(intid);
 
     // Priority (byte-addressed)
     dist.write8(GICD_IPRIORITYR + n, 0x80);
@@ -530,6 +642,45 @@ mod tests {
             sgi1r(0x44_0033_2225, 3),
             0x44 << 48 | 2 << 44 | 0x33 << 32 | 3 << 24 | 0x22 << 16 | 1 << 5
         );
+    }
+
+    #[test]
+    fn specifiers() {
+        let irq = |intid, trigger| Some(IrqSpec { intid, trigger });
+        assert_eq!(translate(&[0, 3, 4]), irq(35, 4));
+        assert_eq!(translate(&[0, 3, 1, 0]), irq(35, 1));
+        // PPI 14 with a GICv2 CPU mask in flags[15:8]
+        assert_eq!(translate(&[1, 14, 0xf08]), irq(30, 8));
+        assert_eq!(translate(&[0, 987, 4]), irq(1019, 4));
+        assert_eq!(translate(&[0, 988, 4]), None);
+        assert_eq!(translate(&[0, u32::MAX, 4]), None);
+        assert_eq!(translate(&[1, 16, 4]), None);
+        assert_eq!(translate(&[2, 0, 4]), None);
+        assert_eq!(translate(&[0, 3]), None);
+    }
+
+    #[test]
+    fn spi_types() {
+        let mut t = SpiTypes::new();
+        let spec = |intid, trigger| IrqSpec { intid, trigger };
+        // No type said: as the distributor was set up
+        assert_eq!(t.set(spec(33, 0)), Ok(()));
+        assert_eq!(t.icfgr(0, 33), 0);
+        assert_eq!(t.set(spec(33, 1)), Ok(()));
+        assert_eq!(t.icfgr(0, 33), 2 << 2);
+        assert_eq!(t.icfgr(!0, 33), !0);
+        // Another user of the line may say nothing or the same
+        assert_eq!(t.set(spec(33, 0)), Ok(()));
+        assert_eq!(t.set(spec(33, 1)), Ok(()));
+        assert!(t.set(spec(33, 4)).is_err());
+        assert_eq!(t.icfgr(0, 33), 2 << 2);
+        // Level: only its own field changes
+        assert_eq!(t.set(spec(1019, 4)), Ok(()));
+        assert_eq!(t.icfgr(!0, 1019), !(2 << 22));
+        // An SPI is neither falling edge nor active low
+        assert!(t.set(spec(40, 2)).is_err());
+        assert!(t.set(spec(40, 8)).is_err());
+        assert!(t.set(spec(40, 3)).is_err());
     }
 
     /// A region's GICR_TYPERs, `GICR_LEN` apart times `step`

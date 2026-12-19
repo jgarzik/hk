@@ -192,6 +192,18 @@ impl<'a> DeviceTree<'a> {
             .collect()
     }
 
+    /// The phandle of `node`'s interrupt parent: its own
+    /// `interrupt-parent`, else the nearest one above (Linux
+    /// of_irq_find_parent)
+    pub fn interrupt_parent(&self, node: &Node<'a>) -> Option<u32> {
+        let mut path = self.ancestors(node);
+        path.push(*node);
+        path.iter()
+            .rev()
+            .find_map(|n| n.property("interrupt-parent"))
+            .and_then(|p| p.as_u32())
+    }
+
     /// Get the chosen/stdout-path property
     pub fn chosen_stdout_path(&self) -> Option<&'a str> {
         let chosen = self.find_node("/chosen")?;
@@ -366,6 +378,13 @@ impl<'a> Node<'a> {
         self.property("status")
             .and_then(|p| p.as_str())
             .is_some_and(|s| s == "fail" || s.starts_with("fail-"))
+    }
+
+    /// Interrupt specifier `n` of `interrupts`, each `cells` cells
+    pub fn interrupt(&self, n: usize, cells: usize) -> Option<Vec<u32>> {
+        let data = self.property("interrupts")?.data();
+        let spec = data.chunks_exact(cells.checked_mul(4)?.max(4)).nth(n)?;
+        Some((0..cells).map(|c| read_be32(spec, c * 4)).collect())
     }
 
     /// Every (address, size) pair of `reg`, with the parent's cell counts
@@ -771,6 +790,32 @@ mod tests {
         assert!(reg("x,hidden").is_empty());
         assert!(reg("x,sub").is_empty());
         assert!(dt.reg_ranges(&dt.root().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn interrupts() {
+        let blob = builder::Fdt::new()
+            .begin("")
+            .cells("interrupt-parent", &[1])
+            .begin("a")
+            .cells("interrupts", &[0, 5, 4, 1, 14, 8])
+            .end()
+            .begin("b")
+            .cells("interrupt-parent", &[2])
+            .begin("c")
+            .end()
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&blob).unwrap();
+        let a = dt.find_node("/a").unwrap();
+        assert_eq!(dt.interrupt_parent(&a), Some(1));
+        assert_eq!(a.interrupt(0, 3), Some(alloc::vec![0, 5, 4]));
+        assert_eq!(a.interrupt(1, 3), Some(alloc::vec![1, 14, 8]));
+        assert_eq!(a.interrupt(2, 3), None);
+        let c = dt.find_node("/b/c").unwrap();
+        assert_eq!(dt.interrupt_parent(&c), Some(2));
+        assert_eq!(c.interrupt(0, 3), None);
     }
 
     #[test]

@@ -658,10 +658,22 @@ pub struct PrimeCellDt {
     pub name: alloc::string::String,
     pub base: u64,
     pub size: u64,
-    /// Translated GIC INTID (`GIC_SPI=0` -> `irq + 32`, `GIC_PPI=1` -> `irq + 16`)
+    /// GIC INTID
     pub irq: Option<u32>,
     /// Optional `arm,primecell-periphid` override from DT
     pub periphid_override: Option<u32>,
+}
+
+/// The line of `node`'s first interrupt (Linux of_irq_get), if it goes
+/// to the GIC
+fn first_irq(dt: &DeviceTree<'_>, node: &Node<'_>) -> Option<u32> {
+    let gic = dt.find_compatible("arm,gic-v3").into_iter().next()?;
+    let cell = |n: &str| gic.property(n).and_then(|p| p.as_u32());
+    if dt.interrupt_parent(node) != cell("phandle") {
+        return None;
+    }
+    let spec = node.interrupt(0, cell("#interrupt-cells")? as usize)?;
+    super::gic::translate(&spec).and_then(super::gic::map_irq)
 }
 
 /// Extract all enabled `"arm,primecell"` nodes from the live DTB.
@@ -682,21 +694,7 @@ pub fn extract_primecell_devices() -> Option<Vec<PrimeCellDt>> {
         let short = node.name().split('@').next().unwrap_or(node.name());
         let name = alloc::format!("{base:x}.{short}");
 
-        // Decode standard 3-cell ARM GIC interrupt specifier: <type irq flags>
-        let irq = node.property("interrupts").and_then(|p| {
-            let d = p.data();
-            if d.len() < 12 {
-                return None;
-            }
-            let ty = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
-            let num = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
-            match ty {
-                0 => num.checked_add(32), // GIC_SPI
-                1 => num.checked_add(16), // GIC_PPI
-                _ => None,
-            }
-        });
-
+        let irq = first_irq(&dt, &node);
         let periphid_override = node
             .property("arm,primecell-periphid")
             .and_then(|p| p.as_u32())

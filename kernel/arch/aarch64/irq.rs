@@ -4,16 +4,18 @@
 //! ARM GIC interrupt number ranges:
 //! - SGI (Software Generated Interrupts): 0-15 (used for IPIs)
 //! - PPI (Private Peripheral Interrupts): 16-31 (per-CPU, e.g., timer)
-//! - SPI (Shared Peripheral Interrupts): 32-287 (shared across CPUs)
+//! - SPI (Shared Peripheral Interrupts): 32-1019 (shared across CPUs)
 //! - LPI (Locality-specific Peripheral Interrupts via GICv3 ITS): kernel IRQs
-//!   288-543 mapped 1-to-1 to hardware LPI INTIDs 8192-8447
+//!   from 1024, above every SPI, mapped 1-to-1 to hardware LPI INTIDs from
+//!   8192
 
 use super::{Aarch64Arch, gic, gic_its};
 use crate::arch::IrqChipOps;
 
 impl IrqChipOps for Aarch64Arch {
     const FIRST_IRQ: u32 = 32;
-    const NR_IRQS: usize = 256 + gic_its::NR_LPI_IRQS;
+    const NR_IRQS: usize =
+        (gic_its::FIRST_LPI_IRQ - Self::FIRST_IRQ) as usize + gic_its::NR_LPI_IRQS;
 
     fn irq_unmask(irq: u32) {
         if irq < gic_its::FIRST_LPI_IRQ {

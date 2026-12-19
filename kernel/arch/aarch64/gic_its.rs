@@ -31,7 +31,7 @@ use crate::sync::IrqSpinlock;
 use crate::util::cpumask::NR_CPUS;
 
 /// First kernel IRQ number assigned to ITS LPIs (follows SPIs 32..288).
-pub const FIRST_LPI_IRQ: u32 = 288;
+pub const FIRST_LPI_IRQ: u32 = 1024;
 
 /// Number of LPI lines managed by the ITS (`virq 288..544` -> `INTID 8192..8448`).
 pub const NR_LPI_IRQS: usize = 256;
