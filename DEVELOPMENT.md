@@ -435,6 +435,13 @@ diagnostic run. `DEBIAN_NOCACHE=1` rebuilds the image and bypasses cached
 verdicts. Look under `target/debian/` for serial logs and compatibility
 ledgers. `nice make test-debian` runs just the host harness tests.
 
+`nice make check-apps` (arm64: `check-apps-arm`) runs unmodified Debian
+programs at real work on both kernels at once: procps, strace, SQLite, Git,
+Redis, nginx, OpenSSH (`tools/debian-apps-test.sh`). `APPS="git redis"` runs
+only those. Each step prints `APP <name>: OK` or `FAIL` with the failing
+line; the serial logs are `target/debian/serial-{linux,hk}-<arch>-apps.log`.
+It is not in the gate. The image needs 3GB of guest RAM (`DEBIAN_MEM`).
+
 Run `nice tools/debian-boot.sh --kernel linux --arch x86_64 --mode full`
 and repeat with `--kernel hk` after building the kernel. Compare the logs with
 `nice python3 tools/debian-diff.py --full target/debian/serial-{linux,hk}-x86_64-full.log`.

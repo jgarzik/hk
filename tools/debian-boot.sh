@@ -8,7 +8,7 @@
 #
 # Usage:
 #   tools/debian-boot.sh --kernel linux|hk --arch x86_64|aarch64 \
-#       --mode l0|sh|rcs|full|disk-ro|disk-rw|systemd|systemd-probe [--root <spec>] [--log <path>] [--fsck-after]
+#       --mode l0|sh|rcs|full|disk-ro|disk-rw|systemd|systemd-probe|apps [--root <spec>] [--log <path>] [--fsck-after]
 #
 # Env:
 #   DEBIAN_MEM      Guest RAM (default: 1536M)
@@ -383,6 +383,21 @@ case " $CMDLINE " in
         fi
         exec /sbin/poweroff -f
         ;;
+    *" hk.deb=apps "*)
+        # The application ladder (tools/debian-apps.sh)
+        hostname -F /etc/hostname
+        ip link set lo up
+        mkdir -p /dev/pts /dev/shm
+        mount -t devpts -o ptmxmode=666 devpts /dev/pts
+        mount -t tmpfs tmpfs /dev/shm
+        # What udev would make
+        ln -s /proc/self/fd /dev/fd
+        APPS=$(cat /etc/hk-apps) /usr/local/bin/hk-app-test
+        # The image has no init system, so no poweroff: reboot(2)
+        sync
+        perl -e 'syscall($ARGV[0], 0xfee1dead, 672274793, 0x4321fedc, 0)' \
+            "$([ "$(uname -m)" = aarch64 ] && echo 142 || echo 169)"
+        ;;
 esac
 
 case " $CMDLINE " in
@@ -432,6 +447,11 @@ RCLOCAL
     if [ -f "$TOP/tools/debian-guest-test.sh" ]; then
         cp "$TOP/tools/debian-guest-test.sh" "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
         chmod 0755 "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
+    fi
+
+    if [ "$MODE" = apps ]; then
+        cp "$TOP/tools/debian-apps-test.sh" "$OVERLAY_DIR/usr/local/bin/hk-app-test"
+        printf '%s\n' "${DEBIAN_APPS:-}" > "$OVERLAY_DIR/etc/hk-apps"
     fi
 
     if [ "$MODE" = full ]; then

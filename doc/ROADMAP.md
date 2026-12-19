@@ -21,6 +21,19 @@ QEMU (`1536M` RAM). All rungs L0 through L7 (`DEB_SH`, `DEB_RCS`,
 `DEB_LOGIN`/`DEB_SU`, `DEB_NET`, `DEB_TESTS`, `DEB_DISK`, `DEB_SYSTEMD`)
 are gated on both architectures against the reference Linux kernel.
 
+## The application ladder
+
+Unmodified Debian programs at work, on the same two architectures and
+against the same reference (`make check-apps`, `check-apps-arm`; by
+hand): procps, strace, SQLite, Git, Redis, nginx, OpenSSH. What a
+program trips over is fixed as found. Next rungs, each a step in
+`tools/debian-apps-test.sh` with its package in
+`tools/debian-apps-root.sh`:
+
+- The same programs as systemd services, with their shipped units.
+- PostgreSQL (SysV and POSIX shared memory, fsync), Python's own test
+  suite, gcc and make building a program, Docker's or Podman's runtime.
+
 | # | Phase | Why here |
 |---|-------|----------|
 | 9 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |

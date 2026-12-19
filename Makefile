@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-uefi check-dell check-gfx
+.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -417,6 +417,16 @@ check-dell:
 	@$(MAKE) iso MACHINE=dell MACHINE_CMDLINE=hk.diag=test
 	python3 -B tools/check-dell.py
 	@$(MAKE) iso MACHINE=dell
+
+# Unmodified Debian programs (OpenSSH, nginx, SQLite, Redis, Git) on
+# reference Linux and hk; APPS="git redis" runs only those. By hand
+check-apps:
+	@$(MAKE) build modules
+	tools/debian-apps.sh x86_64 $(APPS)
+
+check-apps-arm:
+	@$(MAKE) build-arm modules-arm
+	tools/debian-apps.sh aarch64 $(APPS)
 
 # The full per-commit gate (tools/gate.sh)
 gate:
