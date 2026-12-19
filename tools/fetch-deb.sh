@@ -58,7 +58,7 @@ archive_index() (
             # By hash: immune to a mirror updating between the two fetches
             curl -sSfo "$tmp/Packages.xz" "$base/dists/$pocket/${idx%/*}/by-hash/SHA256/$sha" ||
                 curl -sSfo "$tmp/Packages.xz" "$base/dists/$pocket/$idx" || continue
-            echo "$sha  $tmp/Packages.xz" | sha256sum -c --quiet || return 1
+            echo "$sha  $tmp/Packages.xz" | sha256sum -c --quiet >&2 || return 1
             xz -dc "$tmp/Packages.xz" >> "$out"
             echo >> "$out"
         done
@@ -112,7 +112,7 @@ fetch_archive_deb() (
         return 1
     fi
     curl -sSfo "$tmp/pkg.deb" "$base/$filename"
-    echo "$sha  $tmp/pkg.deb" | sha256sum -c --quiet || return 1
+    echo "$sha  $tmp/pkg.deb" | sha256sum -c --quiet >&2 || return 1
     mv "$tmp/pkg.deb" "$out"
 )
 
