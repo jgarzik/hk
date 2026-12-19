@@ -34,6 +34,11 @@ impl DmaAddr {
     /// Invalid/error DMA address.
     pub const INVALID: Self = Self(0);
 
+    /// An address the kernel mapped (`net::TxSkb`)
+    pub(crate) const fn mapped(raw: u64) -> Self {
+        Self(raw)
+    }
+
     /// Whether this is a valid (non-zero) DMA address.
     #[inline]
     pub const fn is_valid(self) -> bool {

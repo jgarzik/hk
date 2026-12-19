@@ -146,8 +146,11 @@ UDP has no hash4 (Linux udp_table.hash4: connected sockets by
 four-tuple, looked up before hash2), and its compute_score lacks the
 sk_incoming_cpu point (hk does not track a socket's receiving CPU).
 
-A driver gets linear skbs of one segment, summed (`ModNetDevOps::xmit`;
-Linux maps the fragments of one with NETIF_F_SG).
+e1000, e1000e and r8169 take linear skbs only, each checksummed by the
+stack (Linux e1000_tso, e1000_tx_csum, e1000_tx_map; rtl8169_tso_csum_v2
+and rtl8169_xmit_frags, with their per-chip quirks).
+virtio_net's checksum offload, TSO and USO have only run against their
+unit tests: QEMU's user network offers none of them.
 UDP, raw and ping sockets do not own the skbs they send (Linux
 sock_alloc_send_skb; the charge is `net/wmem.rs`, which TCP and
 AF_PACKET use): a closed one's frames still queued on a device do not

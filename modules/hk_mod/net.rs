@@ -5,15 +5,17 @@ use alloc::string::String;
 use core::ffi::c_void;
 
 use crate::dev::DeviceRef;
+use crate::dma::DmaAddr;
 use crate::drv_abi::{
-    HK_ETH_GSTRING_LEN, HK_NAPI_POLL_WEIGHT, HK_NET_SKB_PAD, HkEthtoolChannels, HkEthtoolInfo,
-    HkEthtoolRing, HkNapi, HkNetDev, HkNetDevOps, HkNetDevWeak, HkSkb, hk_napi_complete_done,
-    hk_napi_create, hk_napi_destroy, hk_napi_disable, hk_napi_enable, hk_napi_polls,
-    hk_napi_schedule, hk_netdev_carrier_off, hk_netdev_carrier_ok, hk_netdev_carrier_on,
-    hk_netdev_downgrade, hk_netdev_inc_multicast, hk_netdev_inc_rx_dropped,
+    HK_ETH_GSTRING_LEN, HK_NAPI_POLL_WEIGHT, HK_NET_SKB_PAD, HK_SKB_MAX_SEGS, HkDmaSeg,
+    HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing, HkNapi, HkNetDev, HkNetDevOps, HkNetDevWeak,
+    HkSkb, HkSkbTx, hk_napi_complete_done, hk_napi_create, hk_napi_destroy, hk_napi_disable,
+    hk_napi_enable, hk_napi_polls, hk_napi_schedule, hk_netdev_carrier_off, hk_netdev_carrier_ok,
+    hk_netdev_carrier_on, hk_netdev_downgrade, hk_netdev_inc_multicast, hk_netdev_inc_rx_dropped,
     hk_netdev_inc_rx_errors, hk_netdev_name, hk_netdev_put, hk_netdev_register, hk_netdev_running,
     hk_netdev_rx_packet, hk_netdev_unregister, hk_netdev_weak_free, hk_netdev_weak_upgrade,
-    hk_netif_receive_skb, hk_skb_alloc, hk_skb_data, hk_skb_free, hk_skb_len, hk_skb_put,
+    hk_netif_receive_skb, hk_skb_alloc, hk_skb_data, hk_skb_dma_map, hk_skb_dma_unmap, hk_skb_free,
+    hk_skb_head_mut, hk_skb_len, hk_skb_put, hk_skb_tx_info,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::try_box;
@@ -160,6 +162,80 @@ impl Drop for Skb {
             // SAFETY: `self.raw` is owned.
             unsafe { hk_skb_free(self.raw) };
         }
+    }
+}
+
+impl Skb {
+    /// What the device must do to send it
+    pub fn tx_info(&self) -> HkSkbTx {
+        let mut t = HkSkbTx::default();
+        // SAFETY: `self.raw` is live, `t` writable.
+        unsafe { hk_skb_tx_info(self.raw, &raw mut t) };
+        t
+    }
+
+    /// Its head, for writing: a private copy if a clone shares it (Linux
+    /// skb_cow_head). None without memory
+    pub fn head_mut(&mut self) -> Option<&mut [u8]> {
+        // SAFETY: `self.raw` is exclusively owned.
+        let p = unsafe { hk_skb_head_mut(self.raw) };
+        let n = self.tx_info().headlen as usize;
+        // SAFETY: the head is `n` initialized bytes that only `self`
+        // reaches, borrowed with it
+        (!p.is_null()).then(|| unsafe { core::slice::from_raw_parts_mut(p, n) })
+    }
+}
+
+/// An skb a device reads: every piece mapped for it. The skb can not be
+/// reached, so nothing changes under the device, until
+/// [`unmap`](Self::unmap) or the drop, which frees it: a driver keeps
+/// this until the device reported it sent, or was reset.
+pub struct TxSkb {
+    skb: core::mem::ManuallyDrop<Skb>,
+    segs: [HkDmaSeg; HK_SKB_MAX_SEGS],
+    n: usize,
+}
+
+impl TxSkb {
+    /// Map `skb` for a device that addresses `dma_mask`. None, the skb
+    /// freed, if a piece can not be mapped
+    pub fn map(skb: Skb, dma_mask: u64) -> Option<Self> {
+        let mut segs = [HkDmaSeg::default(); HK_SKB_MAX_SEGS];
+        // SAFETY: `skb` is owned and from here on out of reach until it
+        // is unmapped; `segs` has room for what is said.
+        let n = unsafe { hk_skb_dma_map(skb.raw, dma_mask, segs.as_mut_ptr(), segs.len()) };
+        (n != 0).then(|| Self {
+            skb: core::mem::ManuallyDrop::new(skb),
+            segs,
+            n,
+        })
+    }
+
+    /// Its pieces in order: where the device reads them, and their bytes
+    pub fn segs(&self) -> impl ExactSizeIterator<Item = (DmaAddr, u32)> + '_ {
+        self.segs[..self.n]
+            .iter()
+            .map(|s| (DmaAddr::mapped(s.addr), s.len))
+    }
+
+    /// The device is done with it: the skb again, to free where no lock
+    /// is held, as its socket may be woken or go with it
+    pub fn unmap(self) -> Skb {
+        let mut me = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `segs[..n]` is from `map`; `me` is not dropped, so this
+        // runs once.
+        unsafe { hk_skb_dma_unmap(me.segs.as_ptr(), me.n) };
+        // SAFETY: taken once, `me` is not used again.
+        unsafe { core::mem::ManuallyDrop::take(&mut me.skb) }
+    }
+}
+
+impl Drop for TxSkb {
+    fn drop(&mut self) {
+        // SAFETY: `segs[..n]` is from `map` and was not unmapped.
+        unsafe { hk_skb_dma_unmap(self.segs.as_ptr(), self.n) };
+        // SAFETY: not taken by `unmap`, which forgets `self`.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.skb) };
     }
 }
 

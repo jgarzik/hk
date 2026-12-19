@@ -729,6 +729,7 @@ mod driver {
             drop_ctx: Some(e1000e_drop_ops_ctx),
             mtu: 1500,
             max_mtu: 1500,
+            features: 0,
         };
         // SAFETY: `ops` callbacks match `E1000e`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {

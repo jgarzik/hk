@@ -627,6 +627,56 @@ pub struct HkEthtoolInfo {
     pub msglevel: u32,
 }
 
+/// Features a driver announces in `HkNetDevOps::features` (Linux
+/// NETIF_F_SG, HW_CSUM, RXCSUM, TSO, TSO_ECN, GSO_UDP_L4)
+pub const HK_NETIF_F_SG: u64 = 1 << 0;
+pub const HK_NETIF_F_HW_CSUM: u64 = 1 << 1;
+pub const HK_NETIF_F_RXCSUM: u64 = 1 << 2;
+pub const HK_NETIF_F_TSO: u64 = 1 << 3;
+pub const HK_NETIF_F_TSO_ECN: u64 = 1 << 4;
+pub const HK_NETIF_F_GSO_UDP_L4: u64 = 1 << 5;
+
+/// `HkSkbTx::gso_type`
+pub const HK_GSO_NONE: u8 = 0;
+pub const HK_GSO_TCP4: u8 = 1;
+pub const HK_GSO_UDP_L4: u8 = 2;
+
+/// Most DMA segments of one skb: its head and MAX_SKB_FRAGS fragments
+pub const HK_SKB_MAX_SEGS: usize = 18;
+
+/// What a driver needs to know to send an skb (Linux skb->len, ip_summed,
+/// csum_start, csum_offset and skb_shinfo's gso_*). Offsets are from the
+/// start of the frame.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkSkbTx {
+    pub len: u32,
+    /// Bytes in the head; all headers of a GSO skb are there
+    pub headlen: u32,
+    /// The device sums from here to the end (CHECKSUM_PARTIAL, `csum`)
+    pub csum_start: u16,
+    /// and stores the sum this far after `csum_start`
+    pub csum_offset: u16,
+    /// The network header
+    pub nh_off: u16,
+    pub gso_size: u16,
+    pub gso_segs: u16,
+    pub gso_type: u8,
+    pub csum: bool,
+    /// CWR is set (SKB_GSO_TCP_ECN)
+    pub gso_ecn: bool,
+    pub _pad: [u8; 3],
+}
+
+/// One piece of an skb as the device sees it
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkDmaSeg {
+    pub addr: u64,
+    pub len: u32,
+    pub _pad: u32,
+}
+
 /// Operations table for a loadable network device (`NetDeviceOps`).
 ///
 /// `xmit` takes ownership of `skb` and must eventually release it via
@@ -645,6 +695,8 @@ pub struct HkNetDevOps {
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     pub mtu: u32,
     pub max_mtu: u32,
+    /// `HK_NETIF_F_*`
+    pub features: u64,
 }
 
 /// Operations table for a dynamically registered bio-based `Disk`.
@@ -854,7 +906,10 @@ mod tests {
         assert_eq!(offset_of!(HkEthtoolInfo, speed), 40);
         assert_eq!(offset_of!(HkEthtoolInfo, ring), 52);
         assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);
-        assert_eq!(size_of::<HkNetDevOps>(), 72);
+        assert_eq!(size_of::<HkNetDevOps>(), 80);
+        assert_eq!(size_of::<HkSkbTx>(), 24);
+        assert_eq!(offset_of!(HkSkbTx, gso_type), 18);
+        assert_eq!(size_of::<HkDmaSeg>(), 16);
         assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
         assert_eq!(size_of::<HkDiskOps>(), 40);
         assert_eq!(size_of::<HkTtyOps>(), 104);

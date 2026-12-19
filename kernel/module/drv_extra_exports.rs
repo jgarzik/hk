@@ -25,12 +25,14 @@ use crate::input::{
 };
 use crate::irq::IrqRegistration;
 use crate::mm::page_alloc::Gfp;
+use crate::net::csum::Summed;
 use crate::net::dev::{
     self as netdev_core, Napi, NapiPoll, napi_complete_done, napi_disable, napi_enable,
     napi_schedule, netif_napi_add, netif_napi_del,
 };
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethtool::{DriverName, EthtoolChannels, EthtoolInfo, EthtoolRing};
+use crate::net::gso::GsoType;
 use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -1201,6 +1203,118 @@ pub unsafe extern "C" fn hk_skb_len(skb: *const HkSkb) -> usize {
 }
 export_symbol!(hk_skb_len);
 
+/// Describe `skb`, handed to a driver's `xmit`, in `*out`.
+///
+/// # Safety
+/// `skb` must be a valid `*const HkSkb`, `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_tx_info(skb: *const HkSkb, out: *mut HkSkbTx) {
+    // SAFETY: caller contract.
+    let s = unsafe { &*skb.cast::<SkBuff>() };
+    // SAFETY: caller contract.
+    unsafe { out.write(skb_tx_info(s)) };
+}
+export_symbol!(hk_skb_tx_info);
+
+fn skb_tx_info(s: &SkBuff) -> HkSkbTx {
+    let mut t = HkSkbTx {
+        len: s.len() as u32,
+        headlen: s.headlen() as u32,
+        nh_off: crate::net::ethernet::ETH_HLEN as u16,
+        ..HkSkbTx::default()
+    };
+    if let Summed::Partial(off) = s.ip_summed
+        && let Some(at) = s.csum_start()
+    {
+        (t.csum, t.csum_start, t.csum_offset) = (true, at as u16, off);
+    }
+    if s.gso.is_gso() {
+        t.gso_type = match s.gso.ty {
+            GsoType::Tcp4 => HK_GSO_TCP4,
+            GsoType::UdpL4 => HK_GSO_UDP_L4,
+            GsoType::None => HK_GSO_NONE,
+        };
+        (t.gso_size, t.gso_segs, t.gso_ecn) = (s.gso.size, s.gso.segs, s.gso.ecn);
+    }
+    t
+}
+
+/// The bytes of `skb`'s head, for writing: a head that a clone shares is
+/// copied first (Linux skb_cow_head). Null without memory.
+///
+/// # Safety
+/// `skb` must be an exclusively owned `*mut HkSkb`; the pointer is good
+/// for `HkSkbTx::headlen` bytes until `skb` is used otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_head_mut(skb: *mut HkSkb) -> *mut u8 {
+    // SAFETY: caller contract.
+    let s = unsafe { &mut *skb.cast::<SkBuff>() };
+    s.head_mut()
+        .map_or(core::ptr::null_mut(), |h| h.as_mut_ptr())
+}
+export_symbol!(hk_skb_head_mut);
+
+/// Map all of `skb` for a device that addresses `dma_mask` to read: its
+/// head, if it holds anything, and each fragment, in order, in
+/// `out[..max]` (Linux dma_map_single of skb->data, skb_frag_dma_map).
+/// Returns how many, or 0 with nothing mapped if one did not fit or could
+/// not be mapped.
+///
+/// # Safety
+/// `skb` must be an owned `*const HkSkb` that is neither changed nor
+/// freed until `hk_skb_dma_unmap`; `out` holds `max` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_dma_map(
+    skb: *const HkSkb,
+    dma_mask: u64,
+    out: *mut HkDmaSeg,
+    max: usize,
+) -> usize {
+    // SAFETY: caller contract.
+    let s = unsafe { &*skb.cast::<SkBuff>() };
+    let mut n = 0;
+    for p in s.view().pieces().filter(|p| !p.is_empty()) {
+        // SAFETY: the piece belongs to `skb`, whose bytes the caller
+        // leaves alone while they are mapped
+        let a = unsafe {
+            dma::dma_map_single_raw(dma_mask, p.as_ptr(), p.len(), DmaDirection::ToDevice)
+        };
+        let (Some(addr), true) = (a, n < max) else {
+            if let Some(a) = a {
+                dma::dma_unmap_single_raw(a, p.len(), DmaDirection::ToDevice);
+            }
+            // SAFETY: the first `n` entries were written below
+            unsafe { hk_skb_dma_unmap(out, n) };
+            return 0;
+        };
+        let seg = HkDmaSeg {
+            addr,
+            len: p.len() as u32,
+            _pad: 0,
+        };
+        // SAFETY: n < max
+        unsafe { out.add(n).write(seg) };
+        n += 1;
+    }
+    n
+}
+export_symbol!(hk_skb_dma_map);
+
+/// Undo `hk_skb_dma_map`.
+///
+/// # Safety
+/// `segs[..n]` must be what one `hk_skb_dma_map` wrote, the device done
+/// with it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_dma_unmap(segs: *const HkDmaSeg, n: usize) {
+    for i in 0..n {
+        // SAFETY: caller contract.
+        let s = unsafe { segs.add(i).read() };
+        dma::dma_unmap_single_raw(s.addr, s.len as usize, DmaDirection::ToDevice);
+    }
+}
+export_symbol!(hk_skb_dma_unmap);
+
 /// Free an owned `SkBuff`.
 ///
 /// # Safety
@@ -1255,7 +1369,11 @@ impl Drop for ModNetDevOps {
 }
 
 impl NetDeviceOps for ModNetDevOps {
-    fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError> {
+    fn xmit(&self, mut skb: Box<SkBuff>) -> Result<(), KernelError> {
+        // The driver keeps it until the device has sent it; unregister
+        // waits for every reference to the device before that is stopped
+        // (Linux skb->dev counts none)
+        skb.dev = None;
         let raw = Box::into_raw(skb).cast::<HkSkb>();
         // SAFETY: transfers ownership of `raw` to module `xmit`, which frees it via `hk_skb_free`.
         let rc = unsafe { (self.ops.xmit)(self.ops.ctx, raw) };
@@ -1268,6 +1386,21 @@ impl NetDeviceOps for ModNetDevOps {
 
     fn mac_address(&self) -> [u8; 6] {
         self.mac
+    }
+
+    fn features(&self) -> u64 {
+        use crate::net::features as f;
+        const MAP: [(u64, u64); 6] = [
+            (HK_NETIF_F_SG, f::SG),
+            (HK_NETIF_F_HW_CSUM, f::HW_CSUM),
+            (HK_NETIF_F_RXCSUM, f::RXCSUM),
+            (HK_NETIF_F_TSO, f::TSO),
+            (HK_NETIF_F_TSO_ECN, f::TSO_ECN),
+            (HK_NETIF_F_GSO_UDP_L4, f::GSO_UDP_L4),
+        ];
+        MAP.iter()
+            .filter(|(a, _)| self.ops.features & a != 0)
+            .fold(0, |v, (_, b)| v | b)
     }
 
     fn mtu(&self) -> u32 {

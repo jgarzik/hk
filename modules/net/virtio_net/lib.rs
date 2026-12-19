@@ -1,9 +1,14 @@
 //! Loadable Virtio Network Device Driver (`virtio_net.ko`, Linux
 //! `drivers/net/virtio_net.c`).
 //!
-//! Uses `virtio.ko` split virtqueues, coherent 2 KiB bounce buffers,
-//! NAPI polling in `softnet/N`, ethtool metadata, and opaque `Skb` ownership
-//! transfer across the kernel/module netdev ABI.
+//! Uses `virtio.ko` split virtqueues, NAPI polling in `softnet/N`, ethtool
+//! metadata, and opaque `Skb` ownership transfer across the kernel/module
+//! netdev ABI. Received frames are copied out of coherent 2 KiB buffers. An
+//! skb to send is mapped and read by the device where it is: a coherent
+//! slot holds its struct virtio_net_hdr and, with indirect descriptors,
+//! its descriptor table, and the skb stays in `TxQueue::bufs` until the
+//! device returns the slot. It is freed with the queue's lock released,
+//! since that may wake its socket.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -19,24 +24,75 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaAddr, DmaBox};
 use hk_mod::drv_abi::{
-    HkDevice, HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb,
+    HK_GSO_NONE, HK_GSO_TCP4, HK_GSO_UDP_L4, HK_NETIF_F_GSO_UDP_L4, HK_NETIF_F_HW_CSUM,
+    HK_NETIF_F_SG, HK_NETIF_F_TSO, HK_NETIF_F_TSO_ECN, HK_SKB_MAX_SEGS, HkDevice,
+    HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb, HkSkbTx,
 };
 use hk_mod::err::{EMSGSIZE, ENOBUFS, ENODEV, ENOMEM, ModResult};
 use hk_mod::net::{
     NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
-    NetDevWeak, Skb, ethtool,
+    NetDevWeak, Skb, TxSkb, ethtool,
 };
 use hk_mod::sync::SpinLock;
 use hk_mod::{printkln, try_arc, try_box};
 use hk_virtio_abi::{
-    HkVirtioDev, HkVirtioDriverOps, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, Virtqueue, VringCb, id,
+    Desc, HkVirtioDev, HkVirtioDriverOps, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, Virtqueue, VringCb,
+    id, set_chain,
 };
 #[cfg(not(test))]
 use hk_virtio_abi::{VirtioDevRef, VirtioDriverReg, VirtioIrq};
 
 mod net_feature {
+    pub const CSUM: u32 = 0;
     pub const MAC: u32 = 5;
+    pub const HOST_TSO4: u32 = 11;
+    pub const HOST_ECN: u32 = 13;
     pub const STATUS: u32 = 16;
+    pub const HOST_USO: u32 = 56;
+}
+
+/// What a device with the virtio features `has` does for its sender
+/// (Linux virtnet_probe; NETIF_F_SG and the rest need VIRTIO_NET_F_CSUM)
+fn netdev_features(has: impl Fn(u32) -> bool) -> u64 {
+    if !has(net_feature::CSUM) {
+        return 0;
+    }
+    [
+        (net_feature::HOST_TSO4, HK_NETIF_F_TSO),
+        (net_feature::HOST_ECN, HK_NETIF_F_TSO_ECN),
+        (net_feature::HOST_USO, HK_NETIF_F_GSO_UDP_L4),
+    ]
+    .iter()
+    .filter(|(f, _)| has(*f))
+    .fold(HK_NETIF_F_HW_CSUM | HK_NETIF_F_SG, |v, (_, b)| v | b)
+}
+
+/// struct virtio_net_hdr_v1 of the skb `t` describes (Linux
+/// virtio_net_hdr_from_skb)
+fn tx_hdr(t: &HkSkbTx) -> [u8; HDR_LEN] {
+    const NEEDS_CSUM: u8 = 1;
+    const GSO_TCPV4: u8 = 1;
+    const GSO_UDP_L4: u8 = 5;
+    const GSO_ECN: u8 = 0x80;
+    let mut h = [0u8; HDR_LEN];
+    let mut put = |at: usize, v: u16| h[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    if t.gso_type != HK_GSO_NONE {
+        // A hint: how much of it is headers
+        put(2, t.headlen as u16);
+        put(4, t.gso_size);
+    }
+    if t.csum {
+        put(6, t.csum_start);
+        put(8, t.csum_offset);
+        h[0] = NEEDS_CSUM;
+    }
+    h[1] = match t.gso_type {
+        HK_GSO_TCP4 if t.gso_ecn => GSO_TCPV4 | GSO_ECN,
+        HK_GSO_TCP4 => GSO_TCPV4,
+        HK_GSO_UDP_L4 => GSO_UDP_L4,
+        _ => 0,
+    };
+    h
 }
 
 mod cfg {
@@ -48,7 +104,15 @@ const S_LINK_UP: u16 = 1;
 const HDR_LEN: usize = 12;
 const BUF_SIZE: usize = 2048;
 const MAX_FRAME: usize = 1518;
-const MAX_TX: usize = BUF_SIZE - HDR_LEN;
+/// Descriptors of one skb: its virtio_net_hdr and its pieces
+const TX_DESCS: usize = HK_SKB_MAX_SEGS + 1;
+/// A transmit slot: the virtio_net_hdr, then the indirect table
+const TX_SLOT: usize = 512;
+const TX_TABLE: usize = 16;
+/// Sent skbs freed at a time, the queue unlocked
+const TX_BATCH: usize = 16;
+
+const _: () = assert!(TX_TABLE + TX_DESCS * size_of::<Desc>() <= TX_SLOT);
 const RXQ: u16 = 0;
 const TXQ: u16 = 1;
 
@@ -86,7 +150,9 @@ mod driver {
 
     struct TxQueue {
         vq: Virtqueue,
-        pool: Pool,
+        slots: DmaBox,
+        /// The skb the device reads, per slot in use
+        bufs: Vec<Option<TxSkb>>,
         free: Vec<u16>,
     }
 
@@ -98,10 +164,45 @@ mod driver {
     }
 
     impl TxQueue {
-        fn reclaim(&mut self) {
-            while let Some((i, _)) = self.vq.get() {
+        /// Take back up to a batch of skbs the device has sent; how many
+        fn reclaim(&mut self, done: &mut [Option<Skb>; TX_BATCH]) -> usize {
+            let mut n = 0;
+            while n < done.len()
+                && let Some((i, _)) = self.vq.get()
+            {
+                done[n] = self.bufs[i].take().map(TxSkb::unmap);
                 self.free.push(i as u16);
+                n += 1;
             }
+            n
+        }
+
+        /// Hand `skb` to the device behind `hdr` in slot `i` (Linux
+        /// xmit_skb); false if the ring is full
+        fn add(&mut self, i: usize, hdr: &[u8; HDR_LEN], skb: &TxSkb) -> bool {
+            let at = i * TX_SLOT;
+            let (Some(hdr_dma), Some(table_dma)) = (
+                self.slots.dma_addr_at(at),
+                self.slots.dma_addr_at(at + TX_TABLE),
+            ) else {
+                return false;
+            };
+            self.slots.copy_from_slice(at, hdr);
+            let mut t = [Desc::default(); TX_DESCS];
+            let n = skb.segs().len() + 1;
+            let t = &mut t[..n];
+            set_chain(t, 0, Sg::new(hdr_dma, HDR_LEN as u32), false);
+            for (k, (dma, len)) in skb.segs().enumerate() {
+                set_chain(t, k + 1, Sg::new(dma, len), false);
+            }
+            if !self.vq.indirect() {
+                return self.vq.add_chain(t, i).is_ok();
+            }
+            for (k, d) in t.iter().enumerate() {
+                let off = at + TX_TABLE + k * size_of::<Desc>();
+                self.slots.write_volatile(off, *d);
+            }
+            self.vq.add_indirect(table_dma, n as u16, i).is_ok()
         }
     }
 
@@ -110,6 +211,7 @@ mod driver {
         rx: SpinLock<Option<RxQueue>>,
         tx: SpinLock<Option<TxQueue>>,
         rx_cb: VringCb,
+        tx_cb: VringCb,
         /// Lock-free pointer to owned `Box<NapiHandle>` set before `request_irq`
         /// and taken/freed on `remove` after `free_irq`.
         napi: AtomicPtr<NapiHandle>,
@@ -117,6 +219,8 @@ mod driver {
         config_pending: AtomicBool,
         rx_ring_num: u32,
         tx_ring_num: u32,
+        /// Read once: asking the transport sleeps
+        dma_mask: u64,
     }
 
     impl VirtioNet {
@@ -175,29 +279,63 @@ mod driver {
             );
         }
 
-        fn transmit(&self, skb: &Skb) -> ModResult<()> {
-            let data = skb.data();
-            let len = data.len();
-            if len == 0 || len > MAX_TX {
+        /// Linux start_xmit with NAPI: the device interrupts once most of
+        /// what it holds is sent, and the poll frees it
+        fn transmit(&self, skb: Skb) -> ModResult<()> {
+            let info = skb.tx_info();
+            if info.len == 0 || (info.gso_type == HK_GSO_NONE && info.len as usize > MAX_FRAME) {
                 return Err(EMSGSIZE);
             }
+            let hdr = tx_hdr(&info);
+            let mut skb = Some(TxSkb::map(skb, self.dma_mask).ok_or(ENOMEM)?);
+            let mut done = [const { None }; TX_BATCH];
+            // What was sent, and an skb refused, go with no lock held
+            if self.queue(&hdr, &mut skb, &mut done)? {
+                self.disable_cbs();
+                if let Some(napi) = self.napi_ref() {
+                    napi.schedule();
+                }
+            }
+            Ok(())
+        }
+
+        /// Queue the skb, taking it from `skb`; true if most of what the
+        /// device held is sent already: then no interrupt comes for it
+        fn queue(
+            &self,
+            hdr: &[u8; HDR_LEN],
+            skb: &mut Option<TxSkb>,
+            done: &mut [Option<Skb>; TX_BATCH],
+        ) -> ModResult<bool> {
             let mut tx = self.tx.lock();
             let tx = tx.as_mut().ok_or(ENODEV)?;
-            tx.reclaim();
-            let Some(i) = tx.free.pop() else {
-                return Err(ENOBUFS);
-            };
-            let i = i as usize;
-            let off = tx.pool.off(i);
-            tx.pool.mem.zero_range(off, HDR_LEN);
-            tx.pool.mem.copy_from_slice(off + HDR_LEN, data);
-            let sg = Sg::new(tx.pool.dma(i), (HDR_LEN + len) as u32);
-            if tx.vq.add(&[sg], &[], i).is_err() {
-                tx.free.push(i as u16);
+            tx.reclaim(done);
+            let i = tx.free.pop().ok_or(ENOBUFS)?;
+            if !skb.as_ref().is_some_and(|s| tx.add(usize::from(i), hdr, s)) {
+                tx.free.push(i);
                 return Err(ENOBUFS);
             }
+            // The device may read it from here on
+            tx.bufs[usize::from(i)] = skb.take();
             tx.vq.kick();
-            Ok(())
+            Ok(!tx.vq.enable_cb_delayed())
+        }
+
+        /// Free what the device has sent (Linux virtnet_poll_tx)
+        fn clean_tx(&self) {
+            loop {
+                let mut done = [const { None }; TX_BATCH];
+                let n = match self.tx.lock().as_mut() {
+                    Some(tx) => {
+                        tx.vq.disable_cb();
+                        tx.reclaim(&mut done)
+                    }
+                    None => 0,
+                };
+                if n < TX_BATCH {
+                    return;
+                }
+            }
         }
 
         fn rx_skb(dev: &NetDevRef, pool: &Pool, i: usize, len: usize) -> Option<Skb> {
@@ -248,13 +386,21 @@ mod driver {
             n
         }
 
+        fn disable_cbs(&self) {
+            self.rx_cb.disable();
+            self.tx_cb.disable();
+        }
+
         fn rearm(&self, is_running: impl FnOnce() -> bool) -> bool {
             let rx = self.rx.lock();
             let Some(rx) = rx.as_ref() else { return false };
             if !is_running() {
                 return false;
             }
-            let pending = !rx.vq.enable_cb();
+            let mut pending = !rx.vq.enable_cb();
+            if let Some(tx) = self.tx.lock().as_ref() {
+                pending |= !tx.vq.enable_cb();
+            }
             pending || self.config_pending.load(Ordering::SeqCst)
         }
 
@@ -265,9 +411,7 @@ mod driver {
             {
                 self.update_carrier_ref(d);
             }
-            if let Some(tx) = self.tx.lock().as_mut() {
-                tx.reclaim();
-            }
+            self.clean_tx();
 
             // Batch 16 SKBs (256 B) instead of 64 (1024 B) to keep the NAPI
             // RX stack shallow above `receive_skb -> ip_rcv -> tcp_v4_rcv`.
@@ -296,7 +440,7 @@ mod driver {
                 && napi.complete_done(work)
                 && self.rearm(|| dev.as_ref().is_some_and(NetDevRef::is_running))
             {
-                self.rx_cb.disable();
+                self.disable_cbs();
                 napi.schedule();
             }
             drop(dev);
@@ -310,7 +454,8 @@ mod driver {
 
     impl VirtioIrq for VnIrq {
         fn vq_interrupt(&self, _vq: Option<u16>) {
-            self.dev.rx_cb.disable();
+            // One poll serves both queues
+            self.dev.disable_cbs();
             if let Some(napi) = self.dev.napi_ref() {
                 napi.schedule();
             }
@@ -331,7 +476,7 @@ mod driver {
         let d = unsafe { &*ctx.cast::<VirtioNet>() };
         // SAFETY: kernel transfers ownership of `skb`; `Drop` calls `hk_skb_free`.
         let skb = unsafe { Skb::from_raw(skb) };
-        match d.transmit(&skb) {
+        match d.transmit(skb) {
             Ok(()) => 0,
             Err(e) => e,
         }
@@ -352,7 +497,7 @@ mod driver {
             rx.napi_off = false;
         }
         if d.rearm(|| nd.is_running()) {
-            d.rx_cb.disable();
+            d.disable_cbs();
             if let Some(napi) = d.napi_ref() {
                 napi.schedule();
             }
@@ -372,7 +517,7 @@ mod driver {
         if let Some(rx) = rx.as_mut() {
             rx.napi_off = true;
         }
-        d.rx_cb.disable();
+        d.disable_cbs();
         0
     }
 
@@ -460,16 +605,20 @@ mod driver {
         };
         let bufs = (|| {
             let rp = Pool::new(dma_mask, rvq.num())?;
-            let tp = Pool::new(dma_mask, tvq.num())?;
             let n = tvq.num();
+            let len = usize::from(n);
+            let slots = DmaBox::alloc(dma_mask, len * TX_SLOT, false).ok_or(ENOMEM)?;
             let mut free = Vec::new();
-            free.try_reserve_exact(usize::from(n)).map_err(|_| ENOMEM)?;
+            free.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+            let mut bufs = Vec::new();
+            bufs.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+            bufs.resize_with(len, || None);
             for k in (0..n).rev() {
                 free.push(k);
             }
-            Ok((rp, tp, free))
+            Ok((rp, slots, bufs, free))
         })();
-        let (rpool, tpool, free) = match bufs {
+        let (rpool, slots, bufs, free) = match bufs {
             Ok(b) => b,
             Err(e) => {
                 let _ = vdev.del_vqs([rvq, tvq]);
@@ -482,7 +631,8 @@ mod driver {
             napi_off: true,
         };
         let tx = TxQueue {
-            pool: tpool,
+            slots,
+            bufs,
             free,
             vq: tvq,
         };
@@ -507,7 +657,7 @@ mod driver {
         let (Some(rx), Some(tx)) = (rx, tx) else {
             return;
         };
-        let pools = (rx.pool, tx.pool);
+        let pools = (rx.pool, tx.slots, tx.bufs);
         if d.vdev.del_vqs([rx.vq, tx.vq]).is_err() {
             printkln!("virtio-net: {}: reset failed", d.vdev.bus_id());
             core::mem::forget(pools);
@@ -534,7 +684,7 @@ mod driver {
                 self.device.vdev.irqs(),
                 polls,
             );
-            self.device.rx_cb.disable();
+            self.device.disable_cbs();
         }
 
         fn remove(&self) {
@@ -602,20 +752,23 @@ mod driver {
         let rx_ring_num = u32::from(rx.vq.num());
         let tx_ring_num = u32::from(tx.vq.num());
         let rx_cb = rx.vq.cb();
+        let tx_cb = tx.vq.cb();
         let device = match try_arc(VirtioNet {
             vdev: vdev.clone(),
             rx: rx_lock,
             tx: tx_lock,
             rx_cb,
+            tx_cb,
             napi: AtomicPtr::new(core::ptr::null_mut()),
             netdev: nd_weak_lock,
             config_pending: AtomicBool::new(false),
             rx_ring_num,
             tx_ring_num,
+            dma_mask: vdev.dma_mask(),
         }) {
             Ok(a) => a,
             Err(e) => {
-                let pools = (rx.pool, tx.pool);
+                let pools = (rx.pool, tx.slots, tx.bufs);
                 if vdev.del_vqs([rx.vq, tx.vq]).is_err() {
                     core::mem::forget(pools);
                 }
@@ -673,6 +826,7 @@ mod driver {
             drop_ctx: Some(vn_drop_ops_ctx),
             mtu: 1500,
             max_mtu: 1500,
+            features: netdev_features(|f| vdev.has_feature(f)),
         };
         // SAFETY: `ops` callbacks match `VirtioNet`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {
@@ -752,7 +906,16 @@ mod driver {
         }];
         let ops = HkVirtioDriverOps {
             ctx: core::ptr::null_mut(),
-            features: (1u64 << net_feature::MAC) | (1u64 << net_feature::STATUS),
+            features: [
+                net_feature::CSUM,
+                net_feature::MAC,
+                net_feature::HOST_TSO4,
+                net_feature::HOST_ECN,
+                net_feature::STATUS,
+                net_feature::HOST_USO,
+            ]
+            .iter()
+            .fold(0, |v, f| v | 1u64 << f),
             probe: vn_probe,
             remove: Some(vn_remove),
             shutdown: Some(vn_shutdown),
@@ -788,5 +951,46 @@ mod driver {
         alias: "virtio:d00000001v*",
         init: virtio_net_init,
         exit: Some(virtio_net_exit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn features_need_csum() {
+        assert_eq!(netdev_features(|f| f != net_feature::CSUM), 0);
+        assert_eq!(
+            netdev_features(|f| f == net_feature::CSUM),
+            HK_NETIF_F_HW_CSUM | HK_NETIF_F_SG
+        );
+        let all = netdev_features(|_| true);
+        assert_eq!(
+            all & !(HK_NETIF_F_HW_CSUM | HK_NETIF_F_SG),
+            HK_NETIF_F_TSO | HK_NETIF_F_TSO_ECN | HK_NETIF_F_GSO_UDP_L4
+        );
+    }
+
+    /// struct virtio_net_hdr_v1: flags, gso_type, hdr_len, gso_size,
+    /// csum_start, csum_offset, num_buffers
+    #[test]
+    fn headers() {
+        let mut t = HkSkbTx {
+            len: 60,
+            headlen: 60,
+            ..HkSkbTx::default()
+        };
+        assert_eq!(tx_hdr(&t), [0; HDR_LEN]);
+        (t.csum, t.csum_start, t.csum_offset) = (true, 34, 16);
+        assert_eq!(tx_hdr(&t), [1, 0, 0, 0, 0, 0, 34, 0, 16, 0, 0, 0]);
+        (t.len, t.headlen) = (30_000, 66);
+        (t.gso_type, t.gso_size, t.gso_segs) = (HK_GSO_TCP4, 1448, 21);
+        let want = [1, 1, 66, 0, 0xa8, 5, 34, 0, 16, 0, 0, 0];
+        assert_eq!(tx_hdr(&t), want);
+        t.gso_ecn = true;
+        assert_eq!(tx_hdr(&t)[1], 0x81);
+        (t.gso_type, t.gso_ecn) = (HK_GSO_UDP_L4, false);
+        assert_eq!(tx_hdr(&t)[1], 5);
     }
 }

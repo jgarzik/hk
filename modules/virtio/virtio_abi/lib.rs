@@ -400,6 +400,7 @@ impl VirtioDevRef {
         String::from(core::str::from_utf8(&buf[..n]).unwrap_or(""))
     }
 
+    /// Sleeps (the transport's lock): for probe, not for a hot path
     pub fn dma_mask(&self) -> u64 {
         // SAFETY: `self.raw` is live.
         unsafe { hk_virtio_dev_dma_mask(self.raw) }

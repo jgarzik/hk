@@ -748,6 +748,7 @@ mod driver {
             drop_ctx: Some(r8169_drop_ops_ctx),
             mtu: 1500,
             max_mtu: 1500,
+            features: 0,
         };
         // SAFETY: `ops` callbacks match `R8169`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {
