@@ -38,12 +38,11 @@ pub mod tlb;
 pub mod uaccess;
 pub mod uapi;
 
-use alloc::vec;
 use core::arch::asm;
 
 use crate::arch::{
-    AcpiInfo, AcpiOps, Arch, ArchBusOps, ContextOps, CpuInfo, CpuOps, ExceptionOps, FrameAlloc,
-    HaltOps, InitramfsOps, LocalTimerOps, MemoryLayoutOps, PerCpuOps, PowerInfo, PowerOps,
+    Arch, ArchBusOps, ContextOps, CpuOps, ExceptionOps, FrameAlloc, HaltOps, HwCpuId, InitramfsOps,
+    LocalTimerOps, MemoryLayoutOps, PerCpuOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps,
     SchedArch, SmpOps, TimekeeperOps, UserModeOps, VfsInitOps,
 };
 
@@ -228,10 +227,10 @@ fn early_init() {
 }
 
 // ============================================================================
-// AcpiOps trait implementation (DTB parsing - stub for now)
+// PlatformOps trait implementation (device tree)
 // ============================================================================
 
-impl AcpiOps for Aarch64Arch {
+impl PlatformOps for Aarch64Arch {
     fn numa_init() -> bool {
         dtb::init_numa_topology()
     }
@@ -240,85 +239,41 @@ impl AcpiOps for Aarch64Arch {
         dtb::extract_simple_framebuffer()
     }
 
-    fn parse_acpi() -> Option<AcpiInfo> {
-        if dtb::boot_phys() == 0 {
-            // Fallback to hardcoded values if no DTB
-            crate::printkln!("DTB: no pointer, using fallback");
-            return Some(fallback_acpi_info());
+    fn platform_info() -> Option<PlatformInfo> {
+        let dt = dtb::parse_dtb();
+        match &dt {
+            Some(dt) => crate::printkln!("DTB: GIC at {:#x}, {} CPUs", dt.gic_base, dt.cpus.len()),
+            None => crate::printkln!("DTB: none usable, assuming QEMU virt"),
         }
-
-        // Parse DTB
-        match dtb::parse_dtb() {
-            Some(info) => {
-                crate::printkln!(
-                    "DTB: GIC at {:#x}, {} CPUs",
-                    info.interrupt_controller_base,
-                    info.cpus.len()
-                );
-                Some(info)
-            }
-            None => {
-                crate::printkln!("DTB: parse failed, using fallback");
-                Some(fallback_acpi_info())
-            }
-        }
-    }
-}
-
-/// Fallback ACPI info with hardcoded QEMU virt values
-fn fallback_acpi_info() -> AcpiInfo {
-    AcpiInfo {
-        interrupt_controller_base: 0x0800_0000,
-        cpus: vec![
-            CpuInfo {
-                hw_cpu_id: 0,
-                enabled: true,
-                is_bsp: true,
-            },
-            CpuInfo {
-                hw_cpu_id: 1,
-                enabled: true,
-                is_bsp: false,
-            },
-            CpuInfo {
-                hw_cpu_id: 2,
-                enabled: true,
-                is_bsp: false,
-            },
-            CpuInfo {
-                hw_cpu_id: 3,
-                enabled: true,
-                is_bsp: false,
-            },
-        ],
-        bsp_cpu_id: 0,
-        power_info: None,
+        let dt = dt.unwrap_or_else(dtb::DtInfo::qemu_virt);
+        Some(PlatformInfo {
+            interrupt_controller_base: dt.gic_base,
+            cpus: dt.cpus,
+            // PSCI, not ACPI power ports
+            power_info: None,
+        })
     }
 }
 
 // ============================================================================
-// SmpOps trait implementation (stub for now)
+// SmpOps trait implementation
 // ============================================================================
 
 impl SmpOps for Aarch64Arch {
-    fn smp_init<FA: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, frame_alloc: &mut FA) -> usize {
-        smp::init(acpi, frame_alloc)
+    fn smp_init<FA: FrameAlloc<PhysAddr = u64>>(
+        platform: &PlatformInfo,
+        _frame_alloc: &mut FA,
+    ) -> usize {
+        smp::init(&platform.cpus)
     }
 
     fn enable_ap_scheduling() {
         smp::enable_ap_scheduling();
     }
-
-    fn set_bsp_cpu_id(acpi: &mut AcpiInfo, hw_id: u32) {
-        acpi.bsp_cpu_id = hw_id;
-        for cpu in acpi.cpus.iter_mut() {
-            cpu.is_bsp = cpu.hw_cpu_id == hw_id;
-        }
-    }
 }
 
 // ============================================================================
-// LocalTimerOps trait implementation (stub for now)
+// LocalTimerOps trait implementation
 // ============================================================================
 
 impl LocalTimerOps for Aarch64Arch {
@@ -329,8 +284,8 @@ impl LocalTimerOps for Aarch64Arch {
         // This function is a no-op on aarch64 since we don't use a LAPIC-style model
     }
 
-    fn current_hw_cpu_id() -> u32 {
-        cpu::cpu_id()
+    fn current_hw_cpu_id() -> HwCpuId {
+        HwCpuId::from(cpu::cpu_id())
     }
 
     fn calibrate_and_start_timer(_vector: u8, interval_ms: u32) -> u32 {
@@ -344,7 +299,7 @@ impl LocalTimerOps for Aarch64Arch {
 }
 
 // ============================================================================
-// TimekeeperOps trait implementation (stub for now)
+// TimekeeperOps trait implementation
 // ============================================================================
 
 /// ARM Generic Timer clock source
@@ -481,7 +436,7 @@ impl ArchBusOps for Aarch64Arch {
 }
 
 // ============================================================================
-// UserModeOps trait implementation (stub for now)
+// UserModeOps trait implementation
 // ============================================================================
 
 impl UserModeOps for Aarch64Arch {
@@ -522,7 +477,7 @@ impl UserModeOps for Aarch64Arch {
 }
 
 // ============================================================================
-// PerCpuOps trait implementation (stub for now)
+// PerCpuOps trait implementation
 // ============================================================================
 
 impl PerCpuOps for Aarch64Arch {

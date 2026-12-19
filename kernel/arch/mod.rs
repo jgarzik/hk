@@ -20,7 +20,7 @@
 //! - [`EarlyConOps`] - Boot UART output (earlycon, panic)
 //! - [`IrqChipOps`] - Device interrupt controller lines (mask, unmask)
 //! - [`DmaSyncOps`] - Cache maintenance for streaming DMA
-//! - [`AcpiOps`] - Platform hardware discovery (ACPI/device tree)
+//! - [`PlatformOps`] - Platform hardware discovery (ACPI, device tree)
 //! - [`SmpOps`] - Multi-processor initialization
 //! - [`LocalTimerOps`] - Per-CPU timer operations
 //! - [`TimekeeperOps`] - Clock source and RTC operations
@@ -836,17 +836,11 @@ pub trait KmapOps: IoremapOps {
 // Platform Discovery Traits and Structs
 // ============================================================================
 
-/// CPU information from platform discovery
-#[derive(Debug, Clone, Copy)]
-pub struct CpuInfo {
-    /// Hardware CPU ID (APIC ID on x86, MPIDR on ARM)
-    /// 32-bit for X2APIC support on x86-64
-    pub hw_cpu_id: u32,
-    /// Whether this CPU is enabled
-    pub enabled: bool,
-    /// Whether this is the bootstrap processor
-    pub is_bsp: bool,
-}
+/// A CPU's hardware id, as firmware names it and the interrupt
+/// controller routes to it (Linux cpu_physical_id, phys_cpuid_t): the
+/// 32-bit x2APIC id on x86-64, the MPIDR affinity fields on arm64
+/// (Linux MPIDR_HWID_BITMASK: 40 bits)
+pub type HwCpuId = u64;
 
 /// Power management information from ACPI/device tree
 /// Fields are x86-specific (ACPI); ARM uses PSCI instead
@@ -861,32 +855,27 @@ pub struct PowerInfo {
     pub reset: Option<crate::hw::acpi::hw::ResetReg>,
 }
 
-/// Platform hardware information from ACPI or device tree
-///
-/// This struct provides an architecture-neutral representation of
-/// hardware discovered during boot. On x86, this comes from ACPI tables.
-/// On ARM, this would come from the device tree.
+/// What boot needs to know of the machine, whichever firmware
+/// description it came from: each arch fills it from its own (x86-64
+/// `acpi::AcpiInfo`, arm64 `dtb::DtInfo`)
 #[derive(Debug, Default)]
-pub struct AcpiInfo {
-    /// Base address of local interrupt controller (LAPIC on x86, GIC on ARM)
+pub struct PlatformInfo {
+    /// Physical base of the interrupt controller (x86-64 local APIC,
+    /// arm64 GIC distributor)
     pub interrupt_controller_base: u64,
-    /// List of CPUs discovered
-    pub cpus: Vec<CpuInfo>,
-    /// Bootstrap processor CPU ID (32-bit for X2APIC support)
-    pub bsp_cpu_id: u32,
+    /// Every usable CPU, in the order they come up (Linux
+    /// cpu_possible_mask); the boot CPU may be anywhere or missing
+    pub cpus: Vec<HwCpuId>,
     /// Power management info (if available, x86-specific)
     pub power_info: Option<PowerInfo>,
 }
 
-/// Platform hardware discovery operations
-///
-/// Abstracts ACPI parsing on x86 and device tree parsing on ARM
-/// into a common interface for hardware discovery.
-pub trait AcpiOps {
-    /// Parse platform firmware tables and return hardware info
-    ///
-    /// Returns None if parsing fails or tables are not available.
-    fn parse_acpi() -> Option<AcpiInfo>;
+/// Platform hardware discovery, from ACPI (x86-64) or the device tree
+/// (arm64)
+pub trait PlatformOps {
+    /// The machine as the firmware describes it; None without a usable
+    /// description the arch can do without
+    fn platform_info() -> Option<PlatformInfo>;
 
     /// Set up the NUMA topology from firmware (ACPI SRAT/SLIT, DT
     /// numa-node-id); false if it describes none (one node then)
@@ -905,25 +894,21 @@ pub trait SmpOps {
     /// Initialize and start application processors
     ///
     /// # Arguments
-    /// * `acpi` - Platform hardware info with CPU list
+    /// * `platform` - Platform hardware info with CPU list
     /// * `frame_alloc` - Frame allocator for AP stacks
     ///
     /// # Returns
     /// Number of CPUs successfully brought online (including BSP)
-    fn smp_init<FA: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, frame_alloc: &mut FA) -> usize;
+    fn smp_init<FA: FrameAlloc<PhysAddr = u64>>(
+        platform: &PlatformInfo,
+        frame_alloc: &mut FA,
+    ) -> usize;
 
     /// Enable scheduling on application processors
     ///
     /// Called after all APs are initialized to allow them to start
     /// running scheduled tasks.
     fn enable_ap_scheduling();
-
-    /// Set the BSP CPU ID in the ACPI info
-    ///
-    /// # Arguments
-    /// * `acpi` - Platform hardware info to update
-    /// * `hw_id` - Hardware CPU ID of the bootstrap processor
-    fn set_bsp_cpu_id(acpi: &mut AcpiInfo, hw_id: u32);
 }
 
 /// Local interrupt controller and timer operations
@@ -944,10 +929,8 @@ pub trait LocalTimerOps {
     /// * `base_virt` - Virtual address of the interrupt controller
     unsafe fn init_local_interrupt_controller(base_virt: u64);
 
-    /// Get the current CPU's hardware ID
-    ///
-    /// Returns APIC ID on x86 (32-bit for X2APIC), MPIDR-derived ID on ARM.
-    fn current_hw_cpu_id() -> u32;
+    /// The calling CPU's hardware id
+    fn current_hw_cpu_id() -> HwCpuId;
 
     /// Calibrate and start the local timer
     ///

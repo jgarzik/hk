@@ -60,8 +60,6 @@ pub struct CpuInfo {
     pub apic_id: u32,
     /// Whether this CPU is enabled
     pub enabled: bool,
-    /// Whether this is the bootstrap processor
-    pub is_bsp: bool,
 }
 
 /// Information about an I/O APIC found in MADT (type 1)
@@ -95,8 +93,6 @@ pub struct AcpiInfo {
     pub lapic_base: u64,
     /// List of CPUs found
     pub cpus: Vec<CpuInfo>,
-    /// Bootstrap processor's APIC ID (32-bit for X2APIC support)
-    pub bsp_apic_id: u32,
     /// Power management information (for shutdown/reboot)
     pub power_info: Option<PowerInfo>,
     /// I/O APIC controllers discovered from MADT
@@ -459,7 +455,6 @@ fn parse_madt(t: &[u8]) -> Result<AcpiInfo, KernelError> {
     let mut info = AcpiInfo {
         lapic_base: u64::from(le32(t, 36).ok_or_else(short)?),
         cpus: Vec::new(),
-        bsp_apic_id: 0,   // Will be set after LAPIC is mapped
         power_info: None, // Will be set after FADT parsing
         ioapics: Vec::new(),
         isos: Vec::new(),
@@ -478,7 +473,6 @@ fn parse_madt(t: &[u8]) -> Result<AcpiInfo, KernelError> {
                     info.cpus.push(CpuInfo {
                         apic_id: u32::from(e[3]),
                         enabled: true,
-                        is_bsp: false, // Will be set after LAPIC is mapped
                     });
                 }
             }
@@ -496,7 +490,6 @@ fn parse_madt(t: &[u8]) -> Result<AcpiInfo, KernelError> {
                     info.cpus.push(CpuInfo {
                         apic_id: x2apic_id,
                         enabled: true,
-                        is_bsp: false,
                     });
                 }
             }

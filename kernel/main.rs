@@ -79,8 +79,8 @@ use crate::arch::ArchBusOps;
 use crate::arch::ArchPageTable;
 use crate::arch::CurrentArch;
 use crate::arch::{
-    AcpiOps, CpuOps, ExceptionOps, HaltOps, InitramfsOps, LocalTimerOps, MemoryLayoutOps, PowerOps,
-    SmpOps, TimekeeperOps, VfsInitOps,
+    CpuOps, ExceptionOps, HaltOps, InitramfsOps, LocalTimerOps, MemoryLayoutOps, PlatformOps,
+    PowerOps, SmpOps, TimekeeperOps, VfsInitOps,
 };
 
 use crate::hw::dma::{DirectDmaOps, dma_init};
@@ -191,25 +191,24 @@ pub(crate) fn kmain() -> ! {
     // ========================================================================
 
     // Initialize SMP (bring up additional CPUs)
-    if let Some(mut acpi_info) = CurrentArch::parse_acpi() {
+    if let Some(platform) = CurrentArch::platform_info() {
         // Every possible CPU's per-CPU area, before anything sizes
         // per-CPU data by the CPU count (Linux setup_per_cpu_areas from
-        // the possible map prefilled from the MADT/DT): each enabled CPU
+        // the possible map prefilled from the MADT/DT): each CPU
         // listed, plus the boot CPU if the list leaves it out (the
         // bring-up loop then numbers every entry as an AP)
         let me = CurrentArch::current_hw_cpu_id();
-        let en = || acpi_info.cpus.iter().filter(|c| c.enabled);
-        let bsp_missing = !en().any(|c| c.hw_cpu_id == me);
-        crate::cpu::setup_areas((en().count() + usize::from(bsp_missing)) as u32);
+        let bsp_missing = !platform.cpus.contains(&me);
+        crate::cpu::setup_areas((platform.cpus.len() + usize::from(bsp_missing)) as u32);
 
         // Initialize power management from ACPI/device tree
-        if let Some(power_info) = &acpi_info.power_info {
+        if let Some(power_info) = &platform.power_info {
             CurrentArch::power_init(power_info);
         }
 
         // Map local interrupt controller MMIO region
         // SAFETY: the interrupt controller's registers from ACPI/DTB
-        match unsafe { crate::mm::ioremap::ioremap(acpi_info.interrupt_controller_base, 4096) } {
+        match unsafe { crate::mm::ioremap::ioremap(platform.interrupt_controller_base, 4096) } {
             Err(e) => {
                 printkln!("SMP: Failed to ioremap interrupt controller: {:?}", e);
             }
@@ -220,11 +219,7 @@ pub(crate) fn kmain() -> ! {
                     CurrentArch::init_local_interrupt_controller(ic_virt as u64);
                 }
 
-                // Read BSP CPU ID and initialize SMP
-                let bsp_id = CurrentArch::current_hw_cpu_id();
-                CurrentArch::set_bsp_cpu_id(&mut acpi_info, bsp_id);
-
-                let online = CurrentArch::smp_init(&acpi_info, &mut frame_alloc);
+                let online = CurrentArch::smp_init(&platform, &mut frame_alloc);
                 smp::init(online as u32);
                 // Every CPU has recorded its node (numa::cpu_up) by now
                 mm::numa::print_topology();

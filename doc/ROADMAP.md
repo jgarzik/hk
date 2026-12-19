@@ -24,7 +24,6 @@ are gated on both architectures against the reference Linux kernel.
 | # | Phase | Why here |
 |---|-------|----------|
 | 9 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
-| 10 | M3 — rest of the bus/DT cleanup | after the drivers settle |
 | 11 | K — remaining `.ko` driver ABI | micro-macrokernel boundary (`DESIGN.md`) |
 | 12 | M5 — split functions over 150 lines | pure moves |
 | 13 | S1 — idioms | small, wide |
@@ -49,11 +48,6 @@ Remaining, in the Dell order:
   storage (Lynx Point xHCI, EHCI port routing), the AHCI `8086:8c02` PCS
   quirk, RTL8168g firmware load, MSI and sustained TCP, Debian to a
   login, clean shutdown.
-
-## 10. M3 — rest of the bus/DT cleanup
-
-- aarch64 DT information in its own type, not AcpiInfo; remaining
-  "(stub for now)" banners.
 
 ## 11. K — remaining `.ko` driver ABI
 

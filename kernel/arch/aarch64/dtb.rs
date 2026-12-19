@@ -1,15 +1,14 @@
 //! Device Tree parsing for aarch64 hardware discovery
 //!
 //! This module extracts hardware configuration from the Device Tree Blob (DTB)
-//! passed by the bootloader. It produces an AcpiInfo structure compatible with
-//! the architecture-independent kernel code.
+//! passed by the bootloader (`DtInfo` and the per-device structs below).
 
 extern crate alloc;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::{AcpiInfo, CpuInfo, phys_to_virt};
+use crate::arch::{HwCpuId, phys_to_virt};
 use crate::dt::DeviceTree;
 
 /// Physical address of the boot DTB (0: none); set once by `set_boot`
@@ -30,11 +29,29 @@ pub fn boot_phys() -> u64 {
     DTB_PHYS.load(Ordering::Relaxed)
 }
 
-/// Parse DTB and extract hardware configuration
-pub fn parse_dtb() -> Option<AcpiInfo> {
-    let dtb_data = blob()?;
+/// What the device tree says of the machine's interrupt controller and
+/// CPUs
+#[derive(Debug, PartialEq, Eq)]
+pub struct DtInfo {
+    /// Physical base of the GIC distributor
+    pub gic_base: u64,
+    /// The CPUs' MPIDR affinities
+    pub cpus: Vec<HwCpuId>,
+}
 
-    let dt = DeviceTree::from_fdt(dtb_data).ok()?;
+impl DtInfo {
+    /// QEMU virt's, for a boot without a usable DTB
+    pub fn qemu_virt() -> Self {
+        Self {
+            gic_base: 0x0800_0000,
+            cpus: (0..4).collect(),
+        }
+    }
+}
+
+/// Parse the DTB's hardware description; None without a usable one
+pub fn parse_dtb() -> Option<DtInfo> {
+    let dt = DeviceTree::from_fdt(blob()?).ok()?;
 
     // Extract GIC distributor base address
     let gic_base = extract_gic_base(&dt)?;
@@ -42,20 +59,8 @@ pub fn parse_dtb() -> Option<AcpiInfo> {
     // PCI INTx routing (host bridge interrupt-map)
     super::pci_irq::init_from_dt(&dt);
 
-    // Extract CPU list
     let cpus = extract_cpus(&dt);
-
-    // If no CPUs found, return None (invalid DTB)
-    if cpus.is_empty() {
-        return None;
-    }
-
-    Some(AcpiInfo {
-        interrupt_controller_base: gic_base,
-        cpus,
-        bsp_cpu_id: 0,    // Will be set later from MPIDR
-        power_info: None, // ARM uses PSCI, not ACPI power ports
-    })
+    (!cpus.is_empty()).then_some(DtInfo { gic_base, cpus })
 }
 
 /// Extract GIC distributor base address from DTB
@@ -82,7 +87,7 @@ fn extract_gic_base(dt: &DeviceTree<'_>) -> Option<u64> {
 }
 
 /// Extract CPU list from DTB /cpus node
-fn extract_cpus(dt: &DeviceTree<'_>) -> Vec<CpuInfo> {
+fn extract_cpus(dt: &DeviceTree<'_>) -> Vec<HwCpuId> {
     let mut cpus = Vec::new();
 
     let Some(cpus_node) = dt.find_node("/cpus") else {
@@ -119,15 +124,13 @@ fn extract_cpus(dt: &DeviceTree<'_>) -> Vec<CpuInfo> {
             .map(|s| s != "disabled")
             .unwrap_or(true);
 
-        cpus.push(CpuInfo {
-            hw_cpu_id: cpu_id,
-            enabled,
-            is_bsp: cpu_id == 0, // CPU 0 is BSP
-        });
+        if enabled {
+            cpus.push(HwCpuId::from(cpu_id));
+        }
     }
 
     // Sort by CPU ID for consistency
-    cpus.sort_unstable_by_key(|c| c.hw_cpu_id);
+    cpus.sort_unstable();
 
     cpus
 }

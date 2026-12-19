@@ -7,12 +7,11 @@
 
 use ::core::sync::atomic::{AtomicU32, Ordering};
 
-use super::acpi::AcpiInfo;
 use super::cpu;
 use super::lapic::LocalApic;
 use super::paging::phys_to_virt;
 use super::percpu::{self, MAX_CPUS};
-use crate::arch::FrameAlloc;
+use crate::arch::{FrameAlloc, HwCpuId};
 use crate::printkln;
 
 /// Trampoline code location in low memory (must be below 1MB for real mode)
@@ -43,11 +42,11 @@ unsafe extern "C" {
 /// Flag set by AP when it's ready
 static AP_READY: AtomicU32 = AtomicU32::new(0);
 
-/// Initialize SMP - bring up all APs
+/// Initialize SMP - bring up the APs among `cpus` (their APIC ids)
 ///
 /// Returns the total number of CPUs online (including BSP).
 /// Note: Caller must have already initialized LAPIC via LocalApic::new()
-pub fn init<F: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, frame_alloc: &mut F) -> usize {
+pub fn init<F: FrameAlloc<PhysAddr = u64>>(cpus: &[HwCpuId], frame_alloc: &mut F) -> usize {
     // Use existing LAPIC instance (already mapped via ioremap in main.rs)
     let lapic = LocalApic::get();
     let bsp_apic_id = u32::from(lapic.id());
@@ -79,13 +78,10 @@ pub fn init<F: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, frame_alloc: &mut F)
 
     // Start each AP
     let mut cpu_id = 1u32;
-    for cpu_info in &acpi.cpus {
-        if cpu_info.apic_id == bsp_apic_id {
+    // An APIC id fits 32 bits (the MADT fields it came from)
+    for apic_id in cpus.iter().filter_map(|&c| u32::try_from(c).ok()) {
+        if apic_id == bsp_apic_id {
             continue; // Skip BSP
-        }
-
-        if !cpu_info.enabled {
-            continue;
         }
 
         if cpu_id as usize >= MAX_CPUS {
@@ -102,10 +98,7 @@ pub fn init<F: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, frame_alloc: &mut F)
             if stack_base != 0 {
                 cpu::free_stack(frame_alloc, stack_base, AP_STACK_SIZE);
             }
-            printkln!(
-                "SMP: Failed to allocate stacks for APIC {}",
-                cpu_info.apic_id
-            );
+            printkln!("SMP: Failed to allocate stacks for APIC {}", apic_id);
             continue;
         };
         crate::irq_stack::set(cpu_id, irq);
@@ -131,17 +124,17 @@ pub fn init<F: FrameAlloc<PhysAddr = u64>>(acpi: &AcpiInfo, frame_alloc: &mut F)
             core::ptr::write_volatile(entry_ptr, ap_entry as *const () as u64);
             core::ptr::write_volatile(stack_ptr, stack_top);
             core::ptr::write_volatile(cpu_id_ptr, cpu_id);
-            core::ptr::write_volatile(apic_id_ptr, cpu_info.apic_id);
+            core::ptr::write_volatile(apic_id_ptr, apic_id);
         }
 
         // Clear ready flag and start AP
         AP_READY.store(0, Ordering::SeqCst);
 
-        if start_ap(&lapic, cpu_info.apic_id) {
-            printkln!("SMP_CPU_ONLINE: cpu={} apic={}", cpu_id, cpu_info.apic_id);
+        if start_ap(&lapic, apic_id) {
+            printkln!("SMP_CPU_ONLINE: cpu={} apic={}", cpu_id, apic_id);
             cpu_id += 1;
         } else {
-            printkln!("SMP: Failed to start APIC {}", cpu_info.apic_id);
+            printkln!("SMP: Failed to start APIC {}", apic_id);
         }
     }
 
