@@ -13,8 +13,8 @@ use crate::fs::file::File;
 use crate::fs::io::fget;
 use crate::fs::syscall::UIO_MAXIOV;
 use crate::net::msg::{
-    self, Dst, Iov, MMsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_WAITFORONE, MsgHdr,
-    RecvMsg, SendMsg, Src, UserMsgHdr, addr_in, addr_out,
+    self, Dst, Iov, MMsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB,
+    MSG_WAITFORONE, MsgHdr, RecvMsg, SendMsg, Src, UserMsgHdr, addr_in, addr_out,
 };
 use crate::net::socket::{
     OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, SOL_SOCKET, file_nb, put_opt,
@@ -31,10 +31,14 @@ fn sockfd(fd: i32) -> KernelResult<(FileRef, Arc<dyn ProtoOps>)> {
     Ok((file, s))
 }
 
+/// The flags of a new descriptor
+fn fd_flags(cloexec: bool) -> u32 {
+    if cloexec { crate::task::FD_CLOEXEC } else { 0 }
+}
+
 /// Install `file` in a new descriptor, close-on-exec if `cloexec`
 pub fn fd_install(file: FileRef, cloexec: bool) -> KernelResult<i32> {
-    let fl = if cloexec { crate::task::FD_CLOEXEC } else { 0 };
-    crate::fs::io::fd_install(file, fl)
+    crate::fs::io::fd_install(file, fd_flags(cloexec))
 }
 
 /// SOCK_NONBLOCK / SOCK_CLOEXEC of a type or accept4 flags argument
@@ -92,7 +96,7 @@ pub fn sys_socketpair(
     // Both descriptors reserved and stored before either file is
     // installed; a failure releases the reservations (Linux
     // __sys_socketpair: get_unused_fd_flags, put_user, fd_install)
-    let fl = if cloexec { crate::task::FD_CLOEXEC } else { 0 };
+    let fl = fd_flags(cloexec);
     let fd1 = crate::fs::io::get_unused_fd_flags(fl)?;
     let fd2 = crate::fs::io::get_unused_fd_flags(fl)?;
     sv.write(&[fd1.fd(), fd2.fd()])?;
@@ -136,8 +140,10 @@ pub fn sys_accept(fd: i32, addr: UserPtr<u8>, lenp: UserPtr<u32>) -> KernelResul
     sys_accept4(fd, addr, lenp, 0)
 }
 
-/// accept4(fd, addr, addrlen, flags) (Linux do_accept: a fault copying
-/// the peer address drops the new connection and returns EFAULT)
+/// accept4(fd, addr, addrlen, flags) (Linux __sys_accept4_file: the
+/// descriptor first, so the limit costs no connection; do_accept: a
+/// fault copying the peer address drops the new connection and returns
+/// EFAULT)
 pub fn sys_accept4(
     fd: i32,
     addr: UserPtr<u8>,
@@ -147,6 +153,7 @@ pub fn sys_accept4(
     let (nb_new, cloexec) = type_flags(flags)?;
     let (file, s) = sockfd(fd)?;
     let nb = file_nb(&file, 0) & MSG_DONTWAIT != 0;
+    let newfd = crate::fs::io::get_unused_fd_flags(fd_flags(cloexec))?;
     let child = s.accept(nb)?;
     let peer = child.getname(true);
     let newfile = sock_alloc_file(child, nb_new)?;
@@ -154,7 +161,7 @@ pub fn sys_accept4(
         let a = peer.map_err(|_| KernelError::ConnectionAborted)?;
         addr_out(addr, lenp, &a)?;
     }
-    fd_install(newfile, cloexec)
+    Ok(newfd.install(newfile))
 }
 
 /// getsockname(fd, addr, addrlen)
@@ -316,13 +323,15 @@ pub fn sys_sendmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResul
     sendmsg_one(&file, &*s, msg, flags)
 }
 
-/// One recvmsg; writes msg_namelen/msg_controllen/msg_flags back
+/// One recvmsg; writes msg_namelen (with a name buffer, as Linux
+/// move_addr_to_user), msg_controllen and msg_flags back. The bytes
+/// received and those flags
 fn recvmsg_one(
     file: &File,
     s: &dyn ProtoOps,
     msg: UserPtr<UserMsgHdr>,
     flags: i32,
-) -> KernelResult<usize> {
+) -> KernelResult<(usize, i32)> {
     let h = MsgHdr::read(msg)?;
     let mut m = RecvMsg::new(Dst::User(h.iov()?), !h.name.is_null(), h.controllen);
     m.flags = flags & MSG_CMSG_CLOEXEC;
@@ -334,24 +343,26 @@ fn recvmsg_one(
         copy_to_user(h.control.addr(), &m.cmsg.buf)?;
     }
     m.cmsg.install_fds();
-    let mut namelen = 0;
-    if let (Some(a), false) = (&m.name, h.name.is_null()) {
+    let namelen = if h.name.is_null() {
+        None
+    } else {
+        let a = m.name.as_deref().unwrap_or(&[]);
         let k = (h.namelen as usize).min(a.len());
         copy_to_user(h.name.addr(), &a[..k])?;
-        namelen = a.len() as u32;
-    }
+        Some(a.len() as u32)
+    };
     let mut fl = m.flags;
     if m.cmsg.trunc {
         fl |= MSG_CTRUNC;
     }
     msg::msghdr_out(msg, namelen, m.cmsg.buf.len(), fl)?;
-    Ok(n)
+    Ok((n, fl))
 }
 
 /// recvmsg(fd, msg, flags)
 pub fn sys_recvmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
     let (file, s) = sockfd(fd)?;
-    recvmsg_one(&file, &*s, msg, flags)
+    recvmsg_one(&file, &*s, msg, flags).map(|(n, _)| n)
 }
 
 /// sendmmsg(fd, msgvec, vlen, flags): the count sent, or the first
@@ -361,11 +372,10 @@ pub fn sys_sendmmsg(fd: i32, vec: UserPtr<MMsgHdr>, vlen: u32, flags: i32) -> Ke
     let mut n = 0;
     for i in 0..(vlen as usize).min(UIO_MAXIOV) {
         let at = MMsgHdr::at(vec, i);
-        match sendmsg_one(&file, &*s, MMsgHdr::hdr(at), flags) {
-            Ok(k) => {
-                MMsgHdr::set_len(at, k as u32)?;
-                n += 1;
-            }
+        let r = sendmsg_one(&file, &*s, MMsgHdr::hdr(at), flags)
+            .and_then(|k| MMsgHdr::set_len(at, k as u32));
+        match r {
+            Ok(()) => n += 1,
             Err(e) if n == 0 => return Err(e),
             Err(_) => break,
         }
@@ -373,9 +383,8 @@ pub fn sys_sendmmsg(fd: i32, vec: UserPtr<MMsgHdr>, vlen: u32, flags: i32) -> Ke
     Ok(n)
 }
 
-/// recvmmsg(fd, msgvec, vlen, flags, timeout): MSG_WAITFORONE makes all
-/// but the first non-blocking; the timeout is checked after each
-/// datagram (Linux do_recvmmsg)
+/// recvmmsg(fd, msgvec, vlen, flags, timeout): the time left is written
+/// back after a message came (Linux __sys_recvmmsg)
 pub fn sys_recvmmsg(
     fd: i32,
     vec: UserPtr<MMsgHdr>,
@@ -383,28 +392,78 @@ pub fn sys_recvmmsg(
     flags: i32,
     timeout: UserPtr<LinuxTimespec>,
 ) -> KernelResult<usize> {
-    let (file, s) = sockfd(fd)?;
     let deadline = mmsg_deadline(timeout)?;
-    let mut flags = flags;
+    let (n, left) = do_recvmmsg(fd, vec, vlen, flags, deadline)?;
+    if n > 0
+        && let Some(left) = left
+    {
+        timeout.write(&LinuxTimespec::from_ns(left))?;
+    }
+    Ok(n)
+}
+
+/// Linux do_recvmmsg: MSG_WAITFORONE makes all but the first
+/// non-blocking; the timeout is checked after each datagram, and
+/// out-of-band data ends it. The datagrams and the time left
+fn do_recvmmsg(
+    fd: i32,
+    vec: UserPtr<MMsgHdr>,
+    vlen: u32,
+    mut flags: i32,
+    deadline: Option<u64>,
+) -> KernelResult<(usize, Option<u64>)> {
+    let (file, s) = sockfd(fd)?;
+    if flags & MSG_ERRQUEUE == 0
+        && let Some(e) = s.sk().take_err()
+    {
+        return Err(e);
+    }
+    let mut left = None;
     let mut n = 0;
-    for i in 0..(vlen as usize).min(UIO_MAXIOV) {
-        let at = MMsgHdr::at(vec, i);
-        match recvmsg_one(&file, &*s, MMsgHdr::hdr(at), flags) {
-            Ok(k) => {
+    while n < vlen as usize {
+        let at = MMsgHdr::at(vec, n);
+        let r = recvmsg_one(&file, &*s, MMsgHdr::hdr(at), flags & !MSG_WAITFORONE).and_then(
+            |(k, fl)| {
                 MMsgHdr::set_len(at, k as u32)?;
-                n += 1;
-            }
+                Ok(fl)
+            },
+        );
+        let fl = match r {
+            Ok(fl) => fl,
             Err(e) if n == 0 => return Err(e),
-            Err(_) => break,
-        }
+            Err(e) => {
+                mmsg_err(s.sk(), e);
+                break;
+            }
+        };
+        n += 1;
         if flags & MSG_WAITFORONE != 0 {
             flags |= MSG_DONTWAIT;
         }
-        if deadline.is_some_and(|d| crate::time::monotonic_ns() >= d) {
+        if let Some(d) = deadline {
+            let l = d.saturating_sub(crate::time::monotonic_ns());
+            left = Some(l);
+            if l == 0 {
+                break;
+            }
+        }
+        if fl & MSG_OOB != 0 {
             break;
         }
+        crate::task::percpu::cond_resched();
     }
-    Ok(n)
+    Ok((n, left))
+}
+
+/// An error after a message came: the next call or SO_ERROR reports it
+/// (Linux do_recvmmsg), but for a signal's, which is delivered now
+fn mmsg_err(sk: &crate::net::sock::Sock, e: KernelError) {
+    if !matches!(
+        e,
+        KernelError::WouldBlock | KernelError::RestartSys | KernelError::Interrupted
+    ) {
+        sk.store_err(e as u32);
+    }
 }
 
 /// CLOCK_MONOTONIC deadline of a recvmmsg timeout

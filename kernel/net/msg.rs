@@ -264,15 +264,18 @@ impl MsgHdr {
     }
 }
 
-/// Write back recvmsg results into the user msghdr at `p`
+/// Write back recvmsg results into the user msghdr at `p`; no
+/// `namelen` (no name buffer) leaves msg_namelen as it is
 pub fn msghdr_out(
     p: UserPtr<UserMsgHdr>,
-    namelen: u32,
+    namelen: Option<u32>,
     controllen: usize,
     flags: i32,
 ) -> Result<(), KernelError> {
     let a = p.addr();
-    field::<u32>(a, offset_of!(UserMsgHdr, namelen)).write(&namelen)?;
+    if let Some(n) = namelen {
+        field::<u32>(a, offset_of!(UserMsgHdr, namelen)).write(&n)?;
+    }
     field::<u64>(a, offset_of!(UserMsgHdr, controllen)).write(&(controllen as u64))?;
     field::<i32>(a, offset_of!(UserMsgHdr, flags)).write(&flags)?;
     Ok(())

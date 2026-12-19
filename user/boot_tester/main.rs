@@ -449,6 +449,7 @@ pub fn run_all_tests() {
     net::ipopts::run_tests();
     net::packet::run_tests();
     net::packet_ring::run_tests();
+    net::mmsg::run_tests();
     net::packet_fanout::run_tests();
     net::packet_vnet::run_tests();
     net::packet_spkt::run_tests();

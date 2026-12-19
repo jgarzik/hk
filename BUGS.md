@@ -282,9 +282,10 @@ IPv4, ARP and routing:
   the same metric (fib_select_default).
 
 Sockets and poll:
-- **accept() at the fd limit destroys the connection** (`syscall.rs
-  sys_accept4`): the fd is taken after the accept, so EMFILE drops the
-  child, and an empty queue blocks instead of EMFILE.
+- accept() at the system's file limit (ENFILE), or without memory for
+  the file, drops the connection (`syscall.rs sys_accept4`: Linux
+  do_accept allocates the file before it takes a connection; hk's
+  `sock_alloc_file` wants the socket).
 - **SO_LINGER with a negative time aborts the connection**, losing
   unsent data (Linux: waits without limit); l_onoff 0 overwrites the
   stored time.
@@ -293,9 +294,6 @@ Sockets and poll:
 - poll() starts its timeout over after a signal without a handler
   (SIGSTOP, SIGCONT; Linux do_restart_poll), leaves revents stale on
   EINTR and writes back `events`.
-- recvmmsg: MSG_WAITFORONE is EINVAL on AF_PACKET; an error after the
-  first message is lost (Linux: sk_err), the time left is not written
-  back, and MSG_OOB does not stop it.
 - connect(AF_UNSPEC): a raw socket keeps the connect's source address
   and device and goes on receiving; a ping socket keeps its device
   (Linux __udp_disconnect).
@@ -305,7 +303,7 @@ Sockets and poll:
 - AF_PACKET: PACKET_STATISTICS can miss a frame already received;
   memberships stop at 256; 802.1AD frames get the VLAN's 4 extra bytes;
   sends are not charged to SO_SNDBUF; a ring send's timeout starts over
-  at each wait. recvmsg writes msg_namelen 0 when msg_name is NULL.
+  at each wait.
 - Unproven: UDP takes SO_MARK and SO_PRIORITY control messages and
   ignores them.
 

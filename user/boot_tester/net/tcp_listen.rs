@@ -60,6 +60,7 @@ const TCP_FASTOPEN: i32 = 23;
 
 pub fn run_tests() {
     crate::helpers::println(b"=== TCP Listener Tests ===");
+    test_accept_emfile();
     test_tw_isn();
     test_syncookie();
     test_max_syn_backlog();
@@ -126,6 +127,40 @@ fn accept_in(l: i32, ms: i32) -> i32 {
         return -1;
     }
     sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32
+}
+
+/// The descriptor comes first (Linux __sys_accept4_file): at the limit
+/// accept fails EMFILE, also with nothing queued, and the connection
+/// stays for the next accept
+fn test_accept_emfile() {
+    const RLIMIT_NOFILE: u32 = 7;
+    let mut t = T::new(b"ACCEPT_EMFILE");
+    let (l, p) = listener(4);
+    let c = tcp();
+    let next = udp();
+    close(next);
+    let mut old = hk_syscall::RLimit::new(0, 0);
+    hk_syscall::sys_getrlimit(RLIMIT_NOFILE, &mut old);
+    let low = hk_syscall::RLimit::new(next as u64, old.rlim_max);
+    let acc = || sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut());
+    t.eq(b"limit", hk_syscall::sys_setrlimit(RLIMIT_NOFILE, &low), 0);
+    // Nothing is queued: without the limit this would block
+    let tv = [1i64, 0];
+    hk_syscall::sys_setsockopt(l, SOL_SOCKET, SO_RCVTIMEO, tv.as_ptr() as *const u8, 16);
+    t.eq(b"empty", acc(), -24);
+    t.eq(b"connect", connect(c, LO, p), 0);
+    t.eq(b"send", send(c, b"hi", 0), 2);
+    t.eq(b"queued", poll1(l, 1, 2000).0, 1);
+    t.eq(b"at the limit", acc(), -24);
+    hk_syscall::sys_setrlimit(RLIMIT_NOFILE, &old);
+    let s = accept_in(l, 2000);
+    t.ok(b"accept", s >= 0, s as i64);
+    let mut b = [0u8; 4];
+    t.eq(b"its data", recv(s, &mut b, 0), 2);
+    close(s);
+    close(c);
+    close(l);
+    t.done();
 }
 
 fn test_tw_isn() {
