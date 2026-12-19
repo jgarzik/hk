@@ -409,6 +409,10 @@ mod tests {
     struct MockNic {
         regs: RefCell<BTreeMap<usize, u32>>,
         eerd_words: [u16; 8],
+        deny_mdio: bool,
+        flash: BTreeMap<u32, u32>,
+        mdio_commands: RefCell<alloc::vec::Vec<u32>>,
+        delays: RefCell<alloc::vec::Vec<u64>>,
     }
 
     impl MockNic {
@@ -421,6 +425,10 @@ mod tests {
             m.insert(reg::EECD, eecd::PRES | eecd::AUTO_RD);
             Self {
                 regs: RefCell::new(m),
+                deny_mdio: false,
+                flash: BTreeMap::new(),
+                mdio_commands: RefCell::default(),
+                delays: RefCell::default(),
                 eerd_words: [0x5452, 0x1200, 0x5634, 0, 0, 0, 0, 0],
             }
         }
@@ -454,7 +462,20 @@ mod tests {
                         regs.insert(reg::STATUS, st & !status::GIO_MASTER_ENABLE);
                     }
                 }
+                reg::EXTCNF_CTRL if self.deny_mdio => {}
+                0xe004 if !self.flash.is_empty() => match val {
+                    7 => {
+                        regs.insert(off, 1 << 14);
+                    }
+                    0x0301_0000 => {
+                        let data = self.flash[&regs[&0xe008]];
+                        regs.insert(0xe010, data);
+                        regs.insert(off, (1 << 14) | 1);
+                    }
+                    _ => panic!("unexpected flash operation {val:#x}"),
+                },
                 reg::MDIC => {
+                    self.mdio_commands.borrow_mut().push(val);
                     regs.insert(off, val | crate::regs::mdic::READY);
                 }
                 reg::IMC => {
@@ -480,7 +501,9 @@ mod tests {
             }
         }
 
-        fn udelay(&self, _us: u64) {}
+        fn udelay(&self, us: u64) {
+            self.delays.borrow_mut().push(us);
+        }
     }
 
     #[test]
@@ -620,5 +643,48 @@ mod tests {
         nic.write32(reg::VFTA, 42);
         assert!(hw.prepare(&nic));
         assert_eq!(nic.reg(reg::VFTA), 42);
+    }
+
+    #[test]
+    fn spt_reads_phy_script_from_valid_second_bank() {
+        use crate::regs::mdic;
+        let mut nic = MockNic::new();
+        // STRAP zero gives two 2 KiB banks. Only bank one is valid.
+        nic.flash.insert(0x26, 0);
+        nic.flash.insert(2048 + 0x26, 0x8000);
+        nic.flash.insert(2048, (31 << 16) | (769 << 5));
+        nic.flash.insert(2052, (18 << 16) | 0xcafe);
+        nic.regs.borrow_mut().insert(0xe004, 1 << 14);
+        nic.write32(0x5b54, 64);
+        nic.write32(reg::STATUS, 512);
+        nic.write32(0x28, 1 << 27);
+        nic.write32(0xf08, 2 << 16);
+        let hw = HwState::new(identify_device(dev_id::PCH_SPT_I219_LM2).unwrap());
+        assert!(hw.prepare(&nic));
+        let write = mdic::OP_WRITE | (1 << mdic::PHY_SHIFT);
+        let commands = [
+            write | (31 << mdic::REG_SHIFT) | (769 << 5),
+            write | (18 << mdic::REG_SHIFT) | 0xcafe,
+        ];
+        assert!(
+            nic.mdio_commands
+                .borrow()
+                .windows(2)
+                .any(|pair| pair == commands)
+        );
+        assert_eq!(nic.reg(reg::EXTCNF_CTRL), 0);
+    }
+
+    #[test]
+    fn discrete_82574_requires_mdio_grant_and_post_autoread_delay() {
+        let mut nic = MockNic::new();
+        let hw = HwState::new(identify_device(dev_id::I82574L).unwrap());
+        nic.deny_mdio = true;
+        assert!(!hw.prepare(&nic));
+        assert_eq!(nic.reg(reg::RAH0), 0);
+        nic.deny_mdio = false;
+        assert!(hw.prepare(&nic));
+        assert_eq!(nic.delays.borrow().last(), Some(&25_000));
+        assert_eq!(nic.reg(reg::EXTCNF_CTRL), 0);
     }
 }
