@@ -647,6 +647,31 @@ impl TcpSock {
         }
     }
 
+    /// The port of a socket about to listen (Linux inet_csk_listen_start's
+    /// get_port): an unused one if it has none, else its own unless
+    /// another socket on it conflicts with a listener
+    fn listen_port(&self, me: &Arc<Self>, g: &mut Inner) -> Result<(), KernelError> {
+        let a = self.inet.get();
+        if a.sport == 0 {
+            let range = self.sk.net.port_range.get();
+            let p = self
+                .sk
+                .net
+                .tcp
+                .bind(me, &self.bind_info(a.rcv_saddr), 0, range)?;
+            g.bound = true;
+            self.inet.addr.lock().sport = p;
+        } else if !self
+            .sk
+            .net
+            .tcp
+            .can_listen(me, &self.bind_info(a.rcv_saddr), a.sport)
+        {
+            return Err(KernelError::AddressInUse);
+        }
+        Ok(())
+    }
+
     fn oif(&self) -> u32 {
         self.sk.bound_dev_if()
     }
@@ -3084,23 +3109,14 @@ impl ProtoOps for TcpSock {
             TcpState::Closed if g.ss == Ss::Unconnected && g.tuple.is_none() => {}
             _ => return Err(KernelError::InvalidArgument),
         }
-        let a = self.inet.get();
-        if a.sport == 0 {
-            let range = self.sk.net.port_range.get();
-            let p = self
-                .sk
-                .net
-                .tcp
-                .bind(&me, &self.bind_info(a.rcv_saddr), 0, range)?;
-            g.bound = true;
-            self.inet.addr.lock().sport = p;
-        } else if !self
-            .sk
-            .net
-            .tcp
-            .can_listen(&me, &self.bind_info(a.rcv_saddr), a.sport)
-        {
-            return Err(KernelError::AddressInUse);
+        // Linux inet_csk_listen_start: a listener to other sockets'
+        // conflict checks before its own, so of two that share the port
+        // at most one listens
+        self.sk.set_flag(sf::ACCEPTCONN, true);
+        let claimed = self.listen_port(&me, &mut g);
+        if claimed.is_err() {
+            self.sk.set_flag(sf::ACCEPTCONN, false);
+            return claimed;
         }
         *self.queue.lock() = Some(Accept {
             backlog,
@@ -3120,7 +3136,6 @@ impl ProtoOps for TcpSock {
             self.sk.net.tcp.fastopen_init_key_once();
         }
         g.cb.state = TcpState::Listen;
-        self.sk.set_flag(sf::ACCEPTCONN, true);
         // The options children copy, set before the listener can be
         // found: a SYN backlogged while this call owns the socket is
         // answered at its release, before `apply` would copy them

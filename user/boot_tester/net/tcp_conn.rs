@@ -2,6 +2,8 @@
 //! resets (close with unread data, SO_LINGER 0), the TIME_WAIT bind rule,
 //! refused and unanswered connects on eth0.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use hk_syscall::{
     AF_INET, SHUT_WR, SOCK_NONBLOCK, SOCK_STREAM, sys_exit, sys_fork, sys_getsockopt, sys_listen,
     sys_setsockopt, sys_shutdown, sys_socket,
@@ -33,6 +35,7 @@ pub fn run_tests() {
     test_rst_unread_last_ack();
     test_linger0();
     test_time_wait_bind();
+    test_listen_race();
     test_time_wait_reuse();
     test_ephemeral_owners();
     test_eth0_refused();
@@ -286,6 +289,77 @@ fn test_time_wait_bind() {
     for f in [c2, s2, r] {
         close(f);
     }
+    t.done();
+}
+
+/// Both sides came to step `n` of `steps`, this one `me`
+fn step(steps: &[AtomicU32; 2], me: usize, n: u32) {
+    steps[me].store(n, Ordering::Release);
+    while steps[1 - me].load(Ordering::Acquire) < n {
+        hk_syscall::sys_sched_yield();
+    }
+}
+
+/// Round after round, a SO_REUSEADDR socket bound to `p` listens at the
+/// same time as the other side's: what listen returned is told through
+/// `res`. The rounds both listened in, and those neither did
+fn listen_rounds(sh: &[AtomicU32; 4], me: usize, p: u16) -> (u32, u32) {
+    const ROUNDS: u32 = 2000;
+    let (steps, res) = sh.split_at(2);
+    let steps: &[AtomicU32; 2] = steps.try_into().unwrap();
+    let (mut both, mut none) = (0, 0);
+    for i in 0..ROUNDS {
+        let s = tcp();
+        setint(s, SOL_SOCKET, SO_REUSEADDR, 1);
+        let b = bind(s, LO, p);
+        step(steps, me, 3 * i + 1);
+        let l = if b == 0 { sys_listen(s, 1) } else { b };
+        res[me].store(u32::from(l == 0), Ordering::Release);
+        step(steps, me, 3 * i + 2);
+        let n = res[0].load(Ordering::Acquire) + res[1].load(Ordering::Acquire);
+        both += u32::from(n == 2);
+        none += u32::from(n == 0);
+        close(s);
+        step(steps, me, 3 * i + 3);
+    }
+    (both, none)
+}
+
+/// Of two SO_REUSEADDR sockets on one port at most one listens, also
+/// when both ask at once (Linux inet_csk_listen_start: TCP_LISTEN is
+/// set before get_port looks for a conflict)
+fn test_listen_race() {
+    let mut t = T::new(b"TCP_LISTEN_RACE");
+    let m = hk_syscall::sys_mmap(
+        0,
+        4096,
+        hk_syscall::PROT_READ | hk_syscall::PROT_WRITE,
+        hk_syscall::MAP_SHARED | hk_syscall::MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if !t.ok(b"mmap", m > 0, m) {
+        return t.done();
+    }
+    // SAFETY: a fresh zeroed shared page, mapped until the end
+    let sh = unsafe { &*(m as *const [AtomicU32; 4]) };
+    let s = tcp();
+    bind(s, LO, 0);
+    let p = port(s);
+    close(s);
+    let pid = sys_fork();
+    if pid == 0 {
+        listen_rounds(sh, 1, p);
+        sys_exit(0);
+    }
+    if t.ok(b"fork", pid > 0, pid) {
+        let (both, none) = listen_rounds(sh, 0, p);
+        t.eq(b"rounds both listened", i64::from(both), 0);
+        // Each may see the other: then neither does (as Linux)
+        t.ok(b"some listened", none < 2000, i64::from(none));
+        t.eq(b"child", i64::from(wait_child(pid)), 0);
+    }
+    hk_syscall::sys_munmap(m as u64, 4096);
     t.done();
 }
 
