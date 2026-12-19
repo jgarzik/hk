@@ -426,7 +426,7 @@ Extended attributes:
 
 13. Debugging, perf, BPF
 
-- [x] ptrace (subset: event stops; no PEEKUSER/REGSET/FPREGS)
+- [x] ptrace (subset: no PEEKUSER/POKEUSER/FPREGS/SET_SYSCALL_INFO; REGSET: NT_PRSTATUS only)
 - [x] perf_event_open (stub: EOPNOTSUPP)
 - [x] bpf (HASH/ARRAY maps, SOCKET_FILTER; not attachable)
 - [x] membarrier

@@ -45,6 +45,7 @@ const SYSGOOD_TRAP: i32 = 0x80 | 5;
 
 pub fn run_tests() {
     test_syscall_stop();
+    test_syscall_info();
     test_stop_kill();
     test_peek_dumpable();
     test_poke_text();
@@ -303,6 +304,95 @@ fn test_syscall_stop() {
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
     t.eq(b"exit status", ((st >> 8) & 0xff) as i64, want);
+    t.done();
+}
+
+/// What strace reads at each stop (Linux ptrace_get_syscall_info): no
+/// syscall at a signal's, the number and arguments at entry, the result
+/// at exit, each with the PC and SP that PTRACE_GETREGSET's NT_PRSTATUS
+/// has; a short buffer gets its part, and the size stays the whole. A
+/// register set is cut to the iovec, its length told, and refused if it
+/// is unknown or no whole number of words
+fn test_syscall_info() {
+    const GET_SYSCALL_INFO: i64 = 0x420e;
+    const GETREGSET: i64 = 0x4204;
+    const SETREGSET: i64 = 0x4205;
+    const NT_PRSTATUS: u64 = 1;
+    const EINVAL: i64 = -22;
+    #[cfg(target_arch = "x86_64")]
+    const ARCH: (u64, i64, usize, usize, usize) = (0xc000_003e, 110, 27, 16, 19);
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: (u64, i64, usize, usize, usize) = (0xc000_00b7, 173, 34, 32, 31);
+    let (arch, getppid, words, pc, sp) = ARCH;
+    let mut t = T::new(b"PTRACE_SYSCALL_INFO");
+    let pid = sys_fork();
+    if pid == 0 {
+        traced_child();
+    }
+    let mut b = [0u64; 11];
+    let mut info = |size: u64| {
+        b = [u64::MAX; 11];
+        let n = sys_ptrace(GET_SYSCALL_INFO, pid, size, b.as_mut_ptr() as u64);
+        (n, b)
+    };
+    t.eq(b"sigstop stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    sys_ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD);
+    let (n, v) = info(88);
+    t.eq(b"signal stop's size", n, 24);
+    t.eq(
+        b"signal stop: arch, no syscall",
+        v[0] as i64,
+        (arch << 32) as i64,
+    );
+
+    sys_ptrace(PTRACE_SYSCALL, pid, 0, 0);
+    t.eq(b"entry stop", stop_sig(pid) as i64, SYSGOOD_TRAP as i64);
+    let (n, v) = info(88);
+    t.eq(b"entry size", n, 80);
+    t.eq(b"entry kind", (v[0] & 0xff) as i64, 1);
+    t.eq(b"entry number", v[3] as i64, getppid);
+    let mut regs = [0u64; 40];
+    let mut iov = [regs.as_mut_ptr() as u64, 320];
+    let mut set = |req: i64, kind: u64, len: u64| {
+        iov[1] = len;
+        let r = sys_ptrace(req, pid, kind, iov.as_mut_ptr() as u64);
+        (r, iov[1])
+    };
+    let full = words as u64 * 8;
+    t.eq(b"getregset", set(GETREGSET, NT_PRSTATUS, 320).0, 0);
+    t.eq(
+        b"set's length",
+        set(GETREGSET, NT_PRSTATUS, 320).1 as i64,
+        full as i64,
+    );
+    t.eq(
+        b"short set's length",
+        set(GETREGSET, NT_PRSTATUS, 16).1 as i64,
+        16,
+    );
+    t.eq(b"setregset", set(SETREGSET, NT_PRSTATUS, full).0, 0);
+    t.eq(b"partial word", set(GETREGSET, NT_PRSTATUS, 12).0, EINVAL);
+    t.eq(b"unknown set", set(GETREGSET, 0x7777, 320).0, EINVAL);
+    t.ok(b"pc", regs[pc] == v[1] && v[1] != 0, v[1] as i64);
+    t.ok(b"sp", regs[sp] == v[2] && v[2] != 0, v[2] as i64);
+
+    sys_ptrace(PTRACE_SYSCALL, pid, 0, 0);
+    t.eq(b"exit stop", stop_sig(pid) as i64, SYSGOOD_TRAP as i64);
+    let (n, v) = info(88);
+    t.eq(b"exit size", n, 33);
+    t.eq(b"exit kind", (v[0] & 0xff) as i64, 2);
+    t.eq(b"exit result", v[3] as i64, sys_getpid());
+    t.eq(b"no error", (v[4] & 0xff) as i64, 0);
+    let (n, v) = info(8);
+    t.eq(b"short buffer's size", n, 33);
+    t.ok(
+        b"short buffer",
+        v[0] != u64::MAX && v[1] == u64::MAX,
+        v[1] as i64,
+    );
+
+    sys_kill(pid, SIGKILL);
+    sys_wait4(pid, core::ptr::null_mut(), 0, 0);
     t.done();
 }
 

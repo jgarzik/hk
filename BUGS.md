@@ -636,11 +636,13 @@ return trampoline stands in for the vDSO's sigtramp, shown as
 
 ## ptrace request gaps
 
-**Location**: `task/ptrace.rs`
+**Location**: `task/ptrace.rs`, `task/ptrace_regs.rs`
 
-PTRACE_PEEKUSER/POKEUSER, PTRACE_GETFPREGS/SETFPREGS and
-PTRACE_GETREGSET/SETREGSET are EINVAL (Linux arch_ptrace: gdb reads
-debug registers and FP state through them).
+PTRACE_PEEKUSER/POKEUSER, PTRACE_GETFPREGS/SETFPREGS and, but for
+NT_PRSTATUS, PTRACE_GETREGSET/SETREGSET are EINVAL (Linux arch_ptrace,
+user_regset: gdb reads debug registers and FP state through them, arm64
+tracers change the syscall with NT_ARM_SYSTEM_CALL).
+PTRACE_SET_SYSCALL_INFO is unknown (EIO).
 
 PTRACE_TRACER_SIPID (`user/boot_tester/signal/ptrace_stop.rs`
 `test_tracer_sipid`) hung once in 20 `make check-stress OVERFLOW=1` x86
