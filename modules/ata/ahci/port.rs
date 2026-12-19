@@ -19,7 +19,7 @@ use hk_mod::sync::{IrqSpinlock, WaitQueue, mdelay, poll_timeout};
 
 use crate::ctrl::AhciController;
 use crate::dma::{dma_read_bytes, dma_read_u32, dma_write_bytes, dma_write_u32, dma_zero_bytes};
-use crate::{classify_port_irq_error, prdt_even_len};
+use crate::{classify_port_irq_error, port_dma_idle, prdt_even_len};
 
 /// Byte offset of `AhciRxFis` (256-byte aligned) inside `AhciPort::cl_fis`
 /// (right after the 1024-byte `AhciCmdHdr[32]` command list).
@@ -37,8 +37,9 @@ pub(crate) struct PortIrqState {
 /// - `cl_fis` is a 4 KiB coherent page holding `PxCLB` (`0..1024`) and `PxFB`
 ///   (`1024..1280`); `cmd_tbl` is a 4 KiB coherent page holding the 128-byte
 ///   Command Table header plus `AHCI_MAX_SG` 16-byte PRDT entries.
-/// - `Drop` halts `PxCMD.ST` and `PxCMD.FRE` before `cl_fis`, `cmd_tbl`, or
-///   `bounce_pages` are freed, ensuring the HBA cannot DMA into freed pages.
+/// - Dropped only while `dma_off`: the HBA may write to `cl_fis` and
+///   `bounce_pages` otherwise. `AhciController`'s drop leaks a port that
+///   does not stop.
 /// - `irq_lock` is a pure leaf `IrqSpinlock` (class 3); `cmd_wq` wakes occur
 ///   only after releasing `irq_lock`.
 pub(crate) struct AhciPort {
@@ -56,18 +57,32 @@ pub(crate) struct AhciPort {
     /// Wait queue woken after releasing `irq_lock` when a command finishes.
     pub(crate) cmd_wq: WaitQueue,
     pub(crate) online: AtomicBool,
-}
-
-impl Drop for AhciPort {
-    fn drop(&mut self) {
-        // Ensure command and FIS-RX DMA engines are stopped before `DmaBox`
-        // fields drop, even on partial initialization error paths.
-        let _ = stop_engine(&self.io);
-        let _ = stop_fis_rx(&self.io);
-    }
+    /// The HBA does not access this port's memory: before `start_fis_rx`
+    /// and after a `halt` that succeeded
+    pub(crate) dma_off: AtomicBool,
 }
 
 impl AhciPort {
+    /// Stop the command engine, then the FIS reception (Linux
+    /// ahci_deinit_port); false: the port may still do DMA
+    pub(crate) fn halt(&self) -> bool {
+        if self.dma_off.load(Ordering::Acquire) {
+            return true;
+        }
+        let _ = stop_engine(&self.io).and_then(|()| stop_fis_rx(&self.io));
+        let cmd = self.io.read32(port_reg::CMD);
+        let off = port_dma_idle(cmd);
+        if !off {
+            hk_mod::printkln!(
+                "ahci: port {} does not stop (PxCMD={:#x})",
+                self.port_no,
+                cmd
+            );
+        }
+        self.dma_off.store(off, Ordering::Release);
+        off
+    }
+
     fn rx_fis_cpu(&self) -> *mut u8 {
         // SAFETY: `RX_FIS_OFFSET + 256 <= FRAME_SIZE` inside `self.cl_fis`.
         unsafe { self.cl_fis.cpu_addr().add(RX_FIS_OFFSET) }
@@ -148,6 +163,7 @@ pub(crate) fn stop_engine(port_io: &IoMem) -> ModResult<()> {
 }
 
 pub(crate) fn start_fis_rx(port: &AhciPort, cap_val: u32, ctrl_hflags: u32) {
+    port.dma_off.store(false, Ordering::Release);
     let cl_dma = port.cmd_list_dma();
     let fb_dma = port.rx_fis_dma();
 

@@ -20,7 +20,7 @@ pub mod regs;
 
 use hk_ata_abi::ata_err_flags;
 
-use crate::regs::{hflags, port_irq};
+use crate::regs::{hflags, port_cmd, port_irq};
 
 pub const PCI_VENDOR_INTEL: u16 = 0x8086;
 pub const PCI_CLASS_STORAGE_SATA_AHCI: u32 = 0x010601;
@@ -74,6 +74,13 @@ pub const fn classify_port_irq_error(mut px_is: u32, ctrl_hflags: u32) -> u32 {
     flags
 }
 
+/// Whether a port whose `PxCMD` reads `px_cmd` does no DMA: its command and
+/// FIS engines are off and have stopped, or the device is gone (all ones)
+pub const fn port_dma_idle(px_cmd: u32) -> bool {
+    const ON: u32 = port_cmd::ST | port_cmd::CR | port_cmd::FRE | port_cmd::FR;
+    px_cmd == u32::MAX || px_cmd & ON == 0
+}
+
 /// Compute the controller's DMA mask from `HOST_CAP.S64A` and quirk flags.
 pub const fn ahci_dma_mask(cap_val: u32, ctrl_hflags: u32) -> u64 {
     if (cap_val & crate::regs::cap::S64A) != 0 && (ctrl_hflags & hflags::ONLY_32BIT) == 0 {
@@ -110,6 +117,17 @@ mod tests {
         assert_eq!(pci_quirk_flags(0x144d, 0xa800), hflags::NO_MSI);
         // JMicron
         assert_eq!(pci_quirk_flags(0x197b, 0x2363), hflags::IGN_IRQ_IF_ERR);
+    }
+
+    #[test]
+    fn port_dma() {
+        assert!(port_dma_idle(0));
+        assert!(port_dma_idle(port_cmd::POD | port_cmd::SUD));
+        for on in [port_cmd::ST, port_cmd::CR, port_cmd::FRE, port_cmd::FR] {
+            assert!(!port_dma_idle(port_cmd::POD | on));
+        }
+        // Unplugged
+        assert!(port_dma_idle(u32::MAX));
     }
 
     #[test]

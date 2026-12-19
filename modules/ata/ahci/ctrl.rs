@@ -30,11 +30,8 @@ use crate::port::{
 
 /// Generic AHCI controller state owned via `Arc<AhciController>`.
 ///
-/// # Invariants
-/// - **Drop order**: `ports` MUST be declared before `io` so every
-///   `AhciPort::drop` halts `PxCMD.ST` / `PxCMD.FRE` via `port.io` while
-///   `io: IoRemap` is still mapped (Rust drops struct fields in declaration
-///   order).
+/// Once started it is quiesced before it is dropped; a port whose DMA did
+/// not stop by then is leaked with its memory.
 pub(crate) struct AhciController {
     pub(crate) parent: DeviceRef,
     pub(crate) ports: Vec<Option<AhciPort>>,
@@ -113,6 +110,20 @@ fn reset_hba(io: &IoMem, saved_pi: u32) -> ModResult<()> {
         let _ = io.read32(host_reg::PI);
     }
     Ok(())
+}
+
+impl Drop for AhciController {
+    fn drop(&mut self) {
+        for port in self.ports.iter_mut().filter_map(Option::take) {
+            if !port.dma_off.load(Ordering::Acquire) {
+                hk_mod::printkln!(
+                    "ahci: port {} may still do DMA, its memory is not freed",
+                    port.port_no
+                );
+                core::mem::forget(port);
+            }
+        }
+    }
 }
 
 /// # Safety
@@ -263,6 +274,7 @@ impl AhciController {
                 )?,
                 cmd_wq: WaitQueue::try_new()?,
                 online: AtomicBool::new(false),
+                dma_off: AtomicBool::new(true),
             };
             ports.push(Some(port));
         }
@@ -415,6 +427,19 @@ impl AhciController {
         Ok(())
     }
 
+    /// Stop the DMA of every port, with a reset of the controller if one
+    /// does not stop by itself
+    fn halt_dma(&self) {
+        let halt = || {
+            let running = self.ports.iter().flatten().filter(|p| !p.halt());
+            running.count() == 0
+        };
+        if !halt() {
+            let _ = reset_hba(&self.io, self.port_map);
+            halt();
+        }
+    }
+
     /// Unregister from `ata.ko`, mask the interrupts and halt every port's
     /// engines; before the interrupt handler goes
     pub(crate) fn quiesce(&self) {
@@ -436,8 +461,9 @@ impl AhciController {
         for port in self.ports.iter().flatten() {
             port.online.store(false, Ordering::Release);
             port.io.write32(port_reg::IE, 0);
-            let _ = stop_engine(&port.io);
-            let _ = stop_fis_rx(&port.io);
+        }
+        self.halt_dma();
+        for port in self.ports.iter().flatten() {
             clear_port_pending(&port.io);
             port.cmd_wq.wake_all();
         }

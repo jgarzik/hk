@@ -121,15 +121,16 @@ impl BoundAhci {
     }
 
     /// Detach from `ata.ko` and halt the HBA, wait out the interrupt
-    /// handler, free the controller, disable the device: in this order
+    /// handler, end the function's bus mastering, free the controller: in
+    /// this order, so that no DMA goes to freed memory
     fn teardown(&mut self) {
         let Some(ctrl) = self.ctrl.take() else {
             return;
         };
         ctrl.quiesce();
         drop(self.irq.take());
-        drop(ctrl);
         self.pci_dev.disable_device();
+        drop(ctrl);
     }
 }
 
