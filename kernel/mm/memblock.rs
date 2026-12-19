@@ -175,7 +175,7 @@ fn for_each_minus(m: Range, holes: &[Range], f: &mut dyn FnMut(u64, u64)) {
 pub enum NomapError {
     /// RAM in use already
     Busy,
-    /// No room for another range
+    /// No room for another range: reserved instead
     Full,
 }
 
@@ -248,14 +248,19 @@ impl Memblock {
 
     /// Keep [base, base + size), widened to whole pages, out of the
     /// linear map and out of use (Linux early_init_dt_reserve_memory,
-    /// memblock_mark_nomap). RAM in use already is refused: the kernel
-    /// needs it mapped
+    /// memblock_mark_nomap). RAM in use already is refused, as Linux
+    /// does: the kernel needs it mapped. A range the table has no room
+    /// for (Linux's grows) is reserved instead: mapped, but not used
     pub fn mark_nomap(&mut self, base: u64, size: u64) -> Result<(), NomapError> {
         let (b, e) = outer(base, size);
         if self.memory.overlaps(b, e) && self.reserved.overlaps(b, e) {
             return Err(NomapError::Busy);
         }
-        self.nomap.add(b, e).then_some(()).ok_or(NomapError::Full)
+        if !self.nomap.add(b, e) {
+            self.reserve(base, size);
+            return Err(NomapError::Full);
+        }
+        Ok(())
     }
 
     /// Call `f(base, end)` for every RAM range of the linear map (memory
@@ -475,6 +480,21 @@ mod tests {
         // Early allocations stay clear of it
         assert_eq!(m.alloc(0x6000, 0x1000), Some(0x1a000));
         assert_eq!(m.alloc(0x6000, 0x1000), Some(0x12000));
+    }
+
+    /// A no-map range the table has no room for is kept from the page
+    /// allocator all the same, as a reservation
+    #[test]
+    fn nomap_table_full_reserves() {
+        let mut m = Memblock::new();
+        m.add(0, 0x1000_0000);
+        let mut at = 0x1000;
+        while m.mark_nomap(at, 0x1000) == Ok(()) {
+            at += 0x2000;
+        }
+        let mut free = false;
+        m.for_each_free(|b, e| free |= b < at + 0x1000 && at < e);
+        assert!(!free, "refused no-map range {at:#x} is free RAM");
     }
 
     #[test]
