@@ -52,7 +52,7 @@ pub(crate) struct AhciPort {
     /// Reusable 4 KiB coherent DMA pages used as scatter-gather PRDT buffers.
     /// Accessed only by the single thread serialized by `ata`'s `AtaPort.state`.
     pub(crate) bounce_pages: hk_mod::sync::SpinLock<Vec<DmaBox>>,
-    /// Pure leaf `IrqSpinlock` (class 3) shared with hardirq `hk_ahci_handle_irq`.
+    /// Pure leaf `IrqSpinlock` (class 3) shared with the hardirq handler (`intr`).
     pub(crate) irq_lock: IrqSpinlock<PortIrqState>,
     /// Wait queue woken after releasing `irq_lock` when a command finishes.
     pub(crate) cmd_wq: WaitQueue,
