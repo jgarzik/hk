@@ -1383,7 +1383,8 @@ fn test_vt_p8() -> R {
 
         #[cfg(target_arch = "x86_64")]
         {
-            // x86-64 vgacon: GET -> modify glyph 1 -> SET -> GET verify -> restore
+            // x86-64 vgacon, or fbcon on a firmware framebuffer (UEFI):
+            // GET -> modify glyph 1 -> SET -> GET verify -> restore
             let mut font_buf = [0u8; 32 * 512];
             let mut fop = ConsoleFontOp {
                 op: KD_FONT_OP_GET,
@@ -1395,7 +1396,7 @@ fn test_vt_p8() -> R {
             };
             let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut fop) as u64);
             check(
-                b"p8_vgacon_font_get",
+                b"p8_font_get",
                 r == 0 && fop.width == 8 && fop.height == 16 && fop.charcount == 256,
                 if r != 0 { r } else { i64::from(fop.height) },
             )?;
@@ -1413,7 +1414,7 @@ fn test_vt_p8() -> R {
                 data: mod_buf.as_mut_ptr() as u64,
             };
             let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut sop) as u64);
-            check(b"p8_vgacon_font_set", r == 0, r)?;
+            check(b"p8_font_set", r == 0, r)?;
 
             let mut chk_buf = [0u8; 32 * 512];
             let mut gop = ConsoleFontOp {
@@ -1426,7 +1427,7 @@ fn test_vt_p8() -> R {
             };
             let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut gop) as u64);
             check(
-                b"p8_vgacon_font_rt",
+                b"p8_font_rt",
                 r == 0 && chk_buf[32] == (orig_byte ^ 0x55),
                 i64::from(chk_buf[32]),
             )?;
@@ -1442,7 +1443,14 @@ fn test_vt_p8() -> R {
             };
             let _ = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut rop) as u64);
 
-            // vgacon SET_DEFAULT returns ENOSYS on Linux
+            // SET_DEFAULT: ENOSYS on vgacon (as Linux), 0 on fbcon
+            let fb = b"/sys/bus/platform/devices/simple-framebuffer/modalias\0";
+            let mut st = Stat::default();
+            let want = if sys_stat(fb.as_ptr(), &mut st) == 0 {
+                0
+            } else {
+                ENOSYS
+            };
             let mut dop = ConsoleFontOp {
                 op: KD_FONT_OP_SET_DEFAULT,
                 flags: 0,
@@ -1452,7 +1460,7 @@ fn test_vt_p8() -> R {
                 data: 0,
             };
             let r = sys_ioctl(fd0 as i32, KDFONTOP, (&raw mut dop) as u64);
-            check(b"p8_vgacon_setdef_enosys", r == ENOSYS, r)?;
+            check(b"p8_font_setdef", r == want, r)?;
         }
 
         #[cfg(not(target_arch = "x86_64"))]

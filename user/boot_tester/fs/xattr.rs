@@ -14,7 +14,7 @@
 //! - Test xattr on directories
 //! - Test getxattr with buffer too small returns ERANGE
 //! - XATTR_SPACE: user.* attributes draw on a per-file-system space
-//!   (tmpfs: half of RAM's pages times 1 KB) and are ENOSPC past it;
+//!   (tmpfs: its inode limit times 1 KB) and are ENOSPC past it;
 //!   removing them gives it back (Linux shmem_xattr_handler_set)
 //! - XATTR_NAME_BYTES: a name that is not UTF-8 round-trips
 //! - XATTR_NAME_RANGE: empty and 256-byte names are ERANGE, unterminated
@@ -153,9 +153,19 @@ fn test_xattr_name_range() {
 fn test_xattr_space() {
     const ENOSPC: i64 = -28;
     const VAL: usize = 65536;
-    // 3000 * 64 KB is past half of the test machines' RAM
-    const MAX: usize = 3000;
-    let path = b"/tmp/xattr_space\0";
+    // 64 * 64 KB is past the 1 MB of 1024 inodes
+    const MAX: usize = 64;
+    let dir = b"/tmp/xattr_fs\0";
+    let path = b"/tmp/xattr_fs/space\0";
+    // A mount of its own: the default limit grows with RAM
+    sys_mkdir(dir.as_ptr(), 0o755);
+    let mounted = hk_syscall::sys_mount(
+        b"tmpfs\0".as_ptr(),
+        dir.as_ptr(),
+        b"tmpfs\0".as_ptr(),
+        0,
+        b"nr_inodes=1024\0".as_ptr() as u64,
+    );
     let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644) as i32;
     let val = hk_syscall::sys_mmap(0, VAL as u64, 3, 0x22, -1, 0);
     let set_name = |name: &mut [u8; 12], i: usize| {
@@ -165,7 +175,7 @@ fn test_xattr_space() {
     };
     let mut name = *b"user.sp0000\0";
     let (mut made, mut last) = (0, 0);
-    while made < MAX && fd >= 0 && val > 0 {
+    while made < MAX && mounted == 0 && fd >= 0 && val > 0 {
         set_name(&mut name, made);
         last = sys_fsetxattr(fd, name.as_ptr(), val as *const u8, VAL, 0);
         if last != 0 {
@@ -184,7 +194,10 @@ fn test_xattr_space() {
         hk_syscall::sys_munmap(val as u64, VAL as u64);
     }
     sys_close(fd as u64);
-    hk_syscall::sys_unlink(path.as_ptr());
+    if mounted == 0 {
+        hk_syscall::sys_umount2(dir.as_ptr(), 0);
+    }
+    hk_syscall::sys_rmdir(dir.as_ptr());
     crate::harness::verdict(
         b"XATTR_SPACE",
         made > 0 && last == ENOSPC && again == 0,
