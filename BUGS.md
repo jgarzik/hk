@@ -208,9 +208,8 @@ takes 0 and L2TP only (UDP_ENCAP_ESPINUDP needs XFRM, which hk lacks).
 SO_NO_CHECK does not turn off the UDP send checksum (Linux udp_send_skb
 sends CHECKSUM_NONE with a zero check field): `udp::UdpSock::xmit`
 always computes it.
-A device MTU change leaves path MTU exceptions (`route::NhExceptions`)
-as they are (Linux NETDEV_CHANGEMTU fib_sync_mtu lowers them with it and
-raises those equal to the old MTU).
+A device MTU below 68 does not take IPv4 off the device (Linux
+inetdev_event NETDEV_CHANGEMTU: inetdev_destroy unless inetdev_valid_mtu).
 
 ## netns_cleanup selftest fails on many CPUs
 
@@ -240,8 +239,6 @@ IPv4, ARP and routing:
   the same prefix (Linux fib_find_alias).
 - A gateway is not looked up in the route's own table first (Linux
   fib_check_nh_v4_gw).
-- Path MTUs below min_pmtu keep DF, so nothing gets through (Linux
-  locks the metric and drops DF).
 - A dead default gateway is not left for another of the same metric
   (fib_select_default).
 - `ignore_routes_with_linkdown` is stored and never read: a lookup takes

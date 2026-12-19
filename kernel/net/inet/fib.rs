@@ -247,18 +247,18 @@ impl FibEntry {
         self.nexthops.len()
     }
 
-    /// Invoke `f` on every nexthop's `(dev_mtu, exceptions)` pair (Linux
+    /// Invoke `f` on every nexthop's exceptions (Linux
     /// `__ip_rt_update_pmtu` multipath fan-out).
     pub fn for_each_nh_exceptions(
         &self,
-        mut f: impl FnMut(u32, &crate::net::inet::route::NhExceptions),
+        mut f: impl FnMut(&crate::net::inet::route::NhExceptions),
     ) {
         if let Some(ref nh) = self.nh_obj {
             nh.for_each_exceptions(f);
             return;
         }
         for nh in &self.nexthops {
-            f(nh.dev.mtu(), &nh.exceptions);
+            f(&nh.exceptions);
         }
     }
 
@@ -1379,6 +1379,21 @@ fn fib_sync_down_dev(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, for
         }
         any_marked && e.nexthops.iter().all(FibNh::is_dead)
     })
+}
+
+/// `dev`'s MTU changed from `orig`: so do the path MTUs learned on the
+/// nexthops through it (Linux fib_sync_mtu; nexthop objects:
+/// `nexthop_sync_mtu`)
+pub fn fib_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
+    let new = dev.mtu();
+    let g = crate::sync::rcu::read_lock();
+    for e in net.fib.entries(&g) {
+        for nh in &e.nexthops {
+            if core::ptr::eq(Arc::as_ptr(&nh.dev), dev) {
+                nh.exceptions.update_mtu(new, orig);
+            }
+        }
+    }
 }
 
 /// Clear `RTNH_F_DEAD` on surviving multipath hops through `dev` when `dev`

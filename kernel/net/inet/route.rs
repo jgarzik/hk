@@ -13,7 +13,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
@@ -42,6 +42,10 @@ pub struct Rtable {
     pub table: u32,
     /// Path MTU: the device's, or less if learned (ICMP frag needed)
     pub mtu: u32,
+    /// That path MTU is ip_rt_min_pmtu, the path's being less still:
+    /// packets go without DF, to be fragmented on the way (Linux
+    /// ip_mtu_locked)
+    pub mtu_locked: bool,
     /// The route it came from (Linux the fib_info its nexthop is in),
     /// for a unicast route out of the FIB
     pub fi: Option<Arc<FibEntry>>,
@@ -153,7 +157,8 @@ pub fn output_key(
             .as_ref()
             .and_then(|ex| ex.find(rt.daddr, genid))
     {
-        rt.mtu = rt.mtu.min(m);
+        rt.mtu = rt.mtu.min(m.mtu);
+        rt.mtu_locked = m.locked;
     }
     Ok(rt)
 }
@@ -288,6 +293,7 @@ pub fn input_key(
             gateway: None,
             table: crate::net::inet::fib::RT_TABLE_LOCAL,
             mtu,
+            mtu_locked: false,
             fi: None,
             nh_exceptions: None,
         });
@@ -310,6 +316,7 @@ pub fn input_key(
             gateway: None,
             table: 0,
             mtu,
+            mtu_locked: false,
             fi: None,
             nh_exceptions: None,
         });
@@ -352,6 +359,7 @@ pub fn input_key(
                 gateway: None,
                 table: e.table,
                 mtu,
+                mtu_locked: false,
                 fi: Some(e),
                 nh_exceptions: None,
             })
@@ -363,8 +371,10 @@ pub fn input_key(
             let nh = e.select_nh(&key, net.hash_mix)?;
             let mut mtu = nh.dev.mtu();
             let genid = fnhe_genid(net);
+            let mut mtu_locked = false;
             if let Some(m) = nh.exceptions.find(daddr, genid) {
-                mtu = mtu.min(m);
+                mtu = mtu.min(m.mtu);
+                mtu_locked = m.locked;
             }
             Ok(Rtable {
                 dev: nh.dev,
@@ -374,6 +384,7 @@ pub fn input_key(
                 gateway: nh.gateway,
                 table: e.table,
                 mtu,
+                mtu_locked,
                 fi: Some(e),
                 nh_exceptions: Some(nh.exceptions),
             })
@@ -436,6 +447,7 @@ fn make(
         gateway,
         table,
         mtu,
+        mtu_locked: false,
         fi: None,
         nh_exceptions: None,
     })
@@ -472,6 +484,8 @@ pub struct FibNhException {
     genid: AtomicU32,
     /// Path MTU, 0 = none (Linux fnhe_pmtu, READ_ONCE by readers)
     pmtu: AtomicU32,
+    /// It is ip_rt_min_pmtu, the path's being less (fnhe_mtu_locked)
+    mtu_locked: AtomicBool,
     /// Expiry, ms; 0 = never (fnhe_expires)
     expires: AtomicU64,
     /// Last update, ms, to pick the oldest (fnhe_stamp)
@@ -485,6 +499,13 @@ crate::hadapter!(pub FnheLink, FibNhException, link);
 crate::rcu_head!(FibNhException, rcu);
 
 type FnheChain = RcuHList<FnheLink, FnheLock>;
+
+/// A learned path MTU (Linux fnhe_pmtu, fnhe_mtu_locked)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pmtu {
+    pub mtu: u32,
+    pub locked: bool,
+}
 
 /// A nexthop's exceptions (Linux nhc_exceptions): the chains, allocated
 /// at the first exception (GFP_ATOMIC under FNHE_LOCK, as Linux), read
@@ -526,7 +547,7 @@ impl NhExceptions {
     /// `genid`, if any: an expired exception is deleted (Linux
     /// find_exception), one of an older generation reset
     /// (rt_bind_exception)
-    pub fn find(&self, daddr: Ipv4Addr, genid: u32) -> Option<u32> {
+    pub fn find(&self, daddr: Ipv4Addr, genid: u32) -> Option<Pmtu> {
         let chain = self.chain(daddr)?;
         let now = crate::net::neigh::now_ms();
         {
@@ -535,7 +556,9 @@ impl NhExceptions {
             let exp = e.expires.load(Relaxed);
             if exp == 0 || exp >= now {
                 if e.genid.load(Relaxed) == genid {
-                    return Some(e.pmtu.load(Relaxed)).filter(|&m| m != 0);
+                    let mtu = e.pmtu.load(Relaxed);
+                    let locked = e.mtu_locked.load(Relaxed);
+                    return (mtu != 0).then_some(Pmtu { mtu, locked });
                 }
                 drop(g);
                 self.reset_stale(daddr, genid);
@@ -560,6 +583,7 @@ impl NhExceptions {
             e.genid.store(genid, Relaxed);
             e.pmtu.store(0, Relaxed);
             e.expires.store(0, Relaxed);
+            e.mtu_locked.store(false, Relaxed);
         }
     }
 
@@ -574,12 +598,35 @@ impl NhExceptions {
         }
     }
 
+    /// The first hop's MTU went from `orig` to `new`: a larger path MTU
+    /// is lowered to it, one that was the device's own follows it up
+    /// (Linux fib_nhc_update_mtu, fnhe_update_pmtu)
+    pub fn update_mtu(&self, new: u32, orig: u32) {
+        let Some(chains) = self.0.get() else {
+            return;
+        };
+        for chain in chains {
+            let o = FNHE_LOCK.lock();
+            for e in chain.iter_locked(&o) {
+                let pmtu = e.pmtu.load(Relaxed);
+                if e.mtu_locked.load(Relaxed) {
+                    if new <= pmtu {
+                        e.pmtu.store(new, Relaxed);
+                        e.mtu_locked.store(false, Relaxed);
+                    }
+                } else if new < pmtu || orig == pmtu {
+                    e.pmtu.store(new, Relaxed);
+                }
+            }
+        }
+    }
+
     /// Record path MTU `pmtu` towards `daddr` until `expires`, in
     /// generation `genid` (Linux update_or_create_fnhe): an existing
     /// exception is updated in place; a new one is allocated GFP_ATOMIC
     /// under the lock, the oldest of a chain past its (randomized)
     /// depth removed first. No memory: nothing is learned.
-    fn update(&self, daddr: Ipv4Addr, pmtu: u32, expires: u64, genid: u32) {
+    fn update(&self, daddr: Ipv4Addr, pmtu: Pmtu, expires: u64, genid: u32) {
         let now = crate::net::neigh::now_ms();
         let mut o = FNHE_LOCK.lock();
         let Some(chains) = self.chains(&o) else {
@@ -593,7 +640,8 @@ impl NhExceptions {
             .find(|e| e.daddr == daddr)
         {
             e.genid.store(genid, Relaxed);
-            e.pmtu.store(pmtu, Relaxed);
+            e.pmtu.store(pmtu.mtu, Relaxed);
+            e.mtu_locked.store(pmtu.locked, Relaxed);
             e.expires.store(expires.max(1), Relaxed);
             e.stamp.store(now, Relaxed);
             return;
@@ -608,7 +656,8 @@ impl NhExceptions {
         let e = FibNhException {
             daddr,
             genid: AtomicU32::new(genid),
-            pmtu: AtomicU32::new(pmtu),
+            pmtu: AtomicU32::new(pmtu.mtu),
+            mtu_locked: AtomicBool::new(pmtu.locked),
             expires: AtomicU64::new(expires.max(1)),
             stamp: AtomicU64::new(now),
             link: HNode::new(),
@@ -634,42 +683,28 @@ fn fnhe_remove_oldest(chain: &FnheChain, o: &mut FnheLock) {
     }
 }
 
-/// ICMP frag needed said `mtu` on the path of `rt`: lower its path MTU,
-/// never below ip_rt_min_pmtu, as an exception on its nexthop (Linux
+/// ICMP frag needed said `mtu` on the path of `rt`: lower its path MTU
+/// as an exception on its nexthop, every one of a multipath route. A
+/// path MTU below ip_rt_min_pmtu is not believed: the minimum is
+/// recorded, locked, so that packets go without DF. (Linux
 /// __ip_rt_update_pmtu -> update_or_create_fnhe)
 pub fn update_pmtu(net: &NetNamespace, rt: &Rtable, mtu: u32) {
+    if rt.mtu_locked || rt.mtu < mtu {
+        return;
+    }
+    let locked = mtu < MIN_PMTU;
+    let pmtu = Pmtu {
+        mtu: if locked { rt.mtu.min(MIN_PMTU) } else { mtu },
+        locked,
+    };
     let expires = crate::net::neigh::now_ms() + PMTU_EXPIRES;
     let genid = fnhe_genid(net);
-    // Linux __ip_rt_update_pmtu: for multipath routes (inline or nexthop
-    // group), evaluate each hop's own MTU so a smaller-MTU sibling hop does
-    // not suppress updates on higher-MTU hops.
     if let Some(fi) = &rt.fi
         && fi.nh_count() > 1
     {
-        fi.for_each_nh_exceptions(|hop_mtu, ex| {
-            let cur = ex.find(rt.daddr, genid).map_or(hop_mtu, |p| p.min(hop_mtu));
-            if mtu < cur {
-                let clamped = if mtu < MIN_PMTU {
-                    cur.min(MIN_PMTU)
-                } else {
-                    mtu
-                };
-                ex.update(rt.daddr, clamped, expires, genid);
-            }
-        });
-        return;
-    }
-    let cur = rt.mtu;
-    if mtu >= cur {
-        return;
-    }
-    let mtu = if mtu < MIN_PMTU {
-        cur.min(MIN_PMTU)
-    } else {
-        mtu
-    };
-    if let Some(ex) = &rt.nh_exceptions {
-        ex.update(rt.daddr, mtu, expires, genid);
+        fi.for_each_nh_exceptions(|ex| ex.update(rt.daddr, pmtu, expires, genid));
+    } else if let Some(ex) = &rt.nh_exceptions {
+        ex.update(rt.daddr, pmtu, expires, genid);
     }
 }
 
@@ -899,6 +934,38 @@ mod tests {
         ));
     }
 
+    fn m(mtu: u32) -> Pmtu {
+        Pmtu { mtu, locked: false }
+    }
+
+    /// The device's MTU changed (Linux fnhe_update_pmtu): a path MTU
+    /// above it comes down, one equal to the old MTU follows, a smaller
+    /// one stays; a locked one is replaced only by a smaller MTU
+    #[test]
+    fn device_mtu_changes() {
+        let nh = NhExceptions::default();
+        // No exceptions yet
+        nh.update_mtu(1400, 1500);
+        let later = crate::net::neigh::now_ms() + 60_000;
+        let (a, b, c) = (ip(192, 0, 2, 1), ip(192, 0, 2, 2), ip(192, 0, 2, 3));
+        let locked = Pmtu {
+            mtu: 552,
+            locked: true,
+        };
+        nh.update(a, m(1400), later, 0);
+        nh.update(b, m(1000), later, 0);
+        nh.update(c, locked, later, 0);
+        nh.update_mtu(1300, 1500);
+        assert_eq!(nh.find(a, 0), Some(m(1300)));
+        assert_eq!(nh.find(b, 0), Some(m(1000)));
+        nh.update_mtu(1500, 1300);
+        assert_eq!(nh.find(a, 0), Some(m(1500)));
+        assert_eq!(nh.find(b, 0), Some(m(1000)));
+        assert_eq!(nh.find(c, 0), Some(locked));
+        nh.update_mtu(500, 1500);
+        assert_eq!(nh.find(c, 0), Some(m(500)));
+    }
+
     /// An exception is found until deleted, updated in place, and a
     /// chain never grows past twice the reclaim depth
     #[test]
@@ -907,10 +974,10 @@ mod tests {
         let d = ip(192, 0, 2, 1);
         assert_eq!(nh.find(d, 0), None);
         let later = crate::net::neigh::now_ms() + 60_000;
-        nh.update(d, 1400, later, 0);
-        assert_eq!(nh.find(d, 0), Some(1400));
-        nh.update(d, 1300, later, 0);
-        assert_eq!(nh.find(d, 0), Some(1300));
+        nh.update(d, m(1400), later, 0);
+        assert_eq!(nh.find(d, 0), Some(m(1400)));
+        nh.update(d, m(1300), later, 0);
+        assert_eq!(nh.find(d, 0), Some(m(1300)));
         // Deleted (as an expired one is)
         nh.del(d);
         assert_eq!(nh.find(d, 0), None);
@@ -922,13 +989,13 @@ mod tests {
             .take(3 * FNHE_RECLAIM_DEPTH)
             .collect();
         for a in &same {
-            nh.update(*a, 1000, later, 0);
+            nh.update(*a, m(1000), later, 0);
         }
         let g = crate::sync::rcu::read_lock();
         let depth = nh.chain(d).unwrap().iter(&g).count();
         assert!(depth <= 2 * FNHE_RECLAIM_DEPTH, "depth {depth}");
         drop(g);
-        assert_eq!(nh.find(*same.last().unwrap(), 0), Some(1000));
+        assert_eq!(nh.find(*same.last().unwrap(), 0), Some(m(1000)));
     }
 
     /// After a flush (a new generation) an exception counts as reset:
@@ -938,15 +1005,15 @@ mod tests {
         let nh = NhExceptions::default();
         let d = ip(198, 51, 100, 9);
         let later = crate::net::neigh::now_ms() + 60_000;
-        nh.update(d, 1280, later, 4);
-        assert_eq!(nh.find(d, 4), Some(1280));
+        nh.update(d, m(1280), later, 4);
+        assert_eq!(nh.find(d, 4), Some(m(1280)));
         assert_eq!(nh.find(d, 5), None);
         assert_eq!(nh.find(d, 5), None);
         assert_eq!(nh.find(d, 4), None);
         let g = crate::sync::rcu::read_lock();
         assert_eq!(nh.chain(d).unwrap().iter(&g).count(), 1);
         drop(g);
-        nh.update(d, 1300, later, 5);
-        assert_eq!(nh.find(d, 5), Some(1300));
+        nh.update(d, m(1300), later, 5);
+        assert_eq!(nh.find(d, 5), Some(m(1300)));
     }
 }

@@ -135,22 +135,18 @@ impl Nexthop {
         }
     }
 
-    /// Invoke `f` on every underlying `(dev_mtu, exceptions)` pair (Linux
+    /// Invoke `f` on every underlying exceptions (Linux
     /// `__ip_rt_update_pmtu` multipath fan-out across nexthop groups).
-    pub fn for_each_exceptions(&self, mut f: impl FnMut(u32, &NhExceptions)) {
+    pub fn for_each_exceptions(&self, mut f: impl FnMut(&NhExceptions)) {
         let kind = self.kind();
         match kind.as_ref() {
             NhKind::Single(e) => {
-                if let Some(d) = e.dev.as_ref() {
-                    f(d.mtu(), &e.exceptions);
-                }
+                f(&e.exceptions);
             }
             NhKind::Group(g) => {
                 for m in &g.members {
-                    if let NhKind::Single(e) = m.nh.kind().as_ref()
-                        && let Some(d) = e.dev.as_ref()
-                    {
-                        f(d.mtu(), &e.exceptions);
+                    if let NhKind::Single(e) = m.nh.kind().as_ref() {
+                        f(&e.exceptions);
                     }
                 }
             }
@@ -431,6 +427,21 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
         scope,
         exceptions: try_arc(NhExceptions::default())?,
     }))
+}
+
+/// `dev`'s MTU changed from `orig`: so do the path MTUs learned on the
+/// nexthop objects through it (Linux nexthop_sync_mtu)
+pub fn nexthop_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
+    let g = crate::sync::rcu::read_lock();
+    for n in net.nexthops.iter(&g) {
+        if let NhKind::Single(e) = n.kind().as_ref()
+            && e.dev
+                .as_ref()
+                .is_some_and(|d| core::ptr::eq(Arc::as_ptr(d), dev))
+        {
+            e.exceptions.update_mtu(dev.mtu(), orig);
+        }
+    }
 }
 
 /// Add or replace a nexthop object (RTNL held; Linux `nexthop_add` /

@@ -12,6 +12,7 @@ use crate::net::raw::csum;
 use crate::net::vdev::create_veth_req;
 
 mod input;
+mod pmtu;
 
 const SOCK_RAW: i32 = 3;
 const ETH_P_ARP: u16 = 0x0806;
@@ -27,6 +28,7 @@ const PEER_MAC: [u8; 6] = [2, 0x66, 0, 0, 0, 2];
 pub fn run_tests() {
     crate::helpers::println(b"=== IPv4 Input, Output and Route Tests ===");
     input::run_tests();
+    pmtu::run_tests();
 }
 
 /// The pair, set up

@@ -631,9 +631,13 @@ impl IpParams {
         self.pmtudisc < pmtu::DO || self.pmtudisc == pmtu::OMIT
     }
 
-    /// DF on a packet that fits (Linux __ip_make_skb)
-    fn df(&self) -> bool {
-        matches!(self.pmtudisc, pmtu::WANT | pmtu::DO | pmtu::PROBE)
+    /// DF on a packet that fits (Linux __ip_make_skb, ip_dont_fragment)
+    fn df(&self, rt: &route::Rtable) -> bool {
+        match self.pmtudisc {
+            pmtu::DO | pmtu::PROBE => true,
+            pmtu::WANT => !rt.mtu_locked,
+            _ => false,
+        }
     }
 }
 
@@ -662,7 +666,7 @@ pub fn ip_send_rt(
     if tot_len > u16::MAX as usize || (frag && !p.may_frag()) {
         return Err(KernelError::MessageTooLong);
     }
-    let df = !frag && p.df();
+    let df = !frag && p.df(rt);
     let id = match p.id {
         Some(id) => id,
         None if df => 0,

@@ -349,7 +349,7 @@ pub fn netns_exit(net: &Arc<crate::net::NetNamespace>) {
 /// (dev_validate_mtu): both ioctl's ifr_mtu and IFLA_MTU's u32 arrive
 /// here as one, so a value above INT_MAX is negative.
 pub fn dev_set_mtu(
-    _rtnl: &RtnlGuard,
+    rtnl: &RtnlGuard,
     net: &NetNamespace,
     dev: &NetDevice,
     mtu: i32,
@@ -360,7 +360,11 @@ pub fn dev_set_mtu(
         return Err(KernelError::InvalidArgument);
     }
     if mtu != dev.mtu() {
+        let orig = dev.mtu();
         dev.store_mtu(mtu);
+        // Linux NETDEV_CHANGEMTU: fib_netdev_event, nh_netdev_event
+        crate::net::inet::fib::fib_sync_mtu(rtnl, net, dev, orig);
+        crate::net::inet::nexthop::nexthop_sync_mtu(rtnl, net, dev, orig);
         rtnetlink::notify_link(net, dev, 0);
     }
     Ok(())
