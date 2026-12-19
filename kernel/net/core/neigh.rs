@@ -867,10 +867,11 @@ impl NeighTable {
         SYSTEM_WQ.queue_delayed_work(w.clone(), self.gc_delay());
     }
 
-    /// Every BASE_REACHABLE/2 (Linux neigh_periodic_work's re-queue)
+    /// Every BASE_REACHABLE/2, at least a second (Linux
+    /// neigh_periodic_work's re-queue)
     fn gc_delay(&self) -> u64 {
         let base = self.parms.val(var::BASE_REACHABLE_TIME);
-        crate::task::percpu::ms_to_ticks(base / 2)
+        crate::task::percpu::ms_to_ticks((base / 2).max(1000))
     }
 
     /// gc_thresh1/2/3 (index 0..3; a negative write counts as 0)
@@ -1178,7 +1179,16 @@ impl NeighTable {
     pub fn output(&self, n: &Arc<Neighbour>, skb: Box<SkBuff>) -> Result<(), KernelError> {
         let mut i = n.inner.lock();
         if i.dead {
-            return Err(KernelError::HostUnreachable);
+            // Collected since it was looked up. A stale address is still
+            // good for this packet; without one it is dropped, which is
+            // no error (Linux __neigh_event_send's out_dead)
+            let (stale, ha) = (i.st.state == nud::STALE, i.st.ha);
+            drop(i);
+            return if stale {
+                (self.ops.output)(skb, ha)
+            } else {
+                Ok(())
+            };
         }
         let deadline = i.st.timer;
         let now = now_ms();

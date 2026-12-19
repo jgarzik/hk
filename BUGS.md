@@ -242,9 +242,6 @@ IPv4, ARP and routing:
   fib_check_nh_v4_gw).
 - Path MTUs below min_pmtu keep DF, so nothing gets through (Linux
   locks the metric and drops DF).
-- base_reachable_time 0 makes the neighbour GC work requeue itself
-  without a delay (Linux: at least a second).
-- A STALE neighbour collected in the middle of a send drops the packet.
 - A dead default gateway is not left for another of the same metric
   (fib_select_default).
 - `ignore_routes_with_linkdown` is stored and never read: a lookup takes
