@@ -96,11 +96,9 @@ pub struct SkBuff {
     /// as an id, 0 if none): its own outgoing tap skips it (Linux
     /// skb_loop_sk)
     pub owner: usize,
-    /// The transport checksum is left to the device (Linux ip_summed
-    /// CHECKSUM_PARTIAL: a UDP datagram out through lo, whose
-    /// NETIF_F_HW_CSUM Linux uses; hk computes it anyway); seen by the
-    /// packet taps (TP_STATUS_CSUMNOTREADY), kept as lo loops it back
-    pub csum_partial: bool,
+    /// What is known of the transport checksum (Linux ip_summed,
+    /// csum_offset); set with `net/csum.rs`
+    pub ip_summed: crate::net::csum::Summed,
     /// The sender saw forward progress: the next hop's neighbour entry
     /// is confirmed as the packet goes out (Linux dst_pending_confirm,
     /// skb_set_dst_pending_confirm; sock_confirm_neigh)
@@ -532,6 +530,16 @@ impl SkBuff {
         }
     }
 
+    /// The data starts where a checksum left to the device does
+    pub fn mark_csum(&mut self) {
+        self.d.mark_csum();
+    }
+
+    /// The marked start of the checksum, from the data's
+    pub fn csum_start(&self) -> Option<usize> {
+        self.d.csum_offset()
+    }
+
     /// The received packet's data offset past its IP header (None if
     /// none was marked): `unpull` that much to get back to it
     pub fn network_offset(&self) -> Option<usize> {
@@ -571,7 +579,7 @@ impl SkBuff {
             ip_ttl: self.ip_ttl,
             ip_tos: self.ip_tos,
             owner: self.owner,
-            csum_partial: self.csum_partial,
+            ip_summed: self.ip_summed,
             dst_pending_confirm: self.dst_pending_confirm,
             ip_opt: self.ip_opt,
             sk: None,

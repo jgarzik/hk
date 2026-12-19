@@ -12,6 +12,8 @@
 //! - UDP_SEGMENT: a send with a segment size arrives as datagrams of
 //!   that size (software GSO on hk, segmented at the receiver on
 //!   Linux's lo); too many segments, or SO_NO_CHECK, is EINVAL.
+//! - UDP_NO_CHECK: SO_NO_CHECK sends a zero checksum field, and such a
+//!   datagram is received (udp_send_skb, udp4_csum_init).
 //! - UDP_SOL_OPTS: UDP_ENCAP, UDP_NO_CHECK6_*, UDP_GRO round trips.
 
 use crate::harness::T;
@@ -34,6 +36,7 @@ pub fn run_tests() {
     test_cork_efault();
     test_cork_disconnect();
     test_segment();
+    test_no_check();
     test_sol_opts();
 }
 
@@ -197,6 +200,46 @@ fn test_segment() {
     t.eq(b"too big", setint(a, SOL_UDP, UDP_SEGMENT, 65536), EINVAL);
     close(a);
     close(b);
+    t.done();
+}
+
+/// The checksum field of the next UDP datagram to `port` on `raw`
+fn udp_check(raw: i32, port: u16) -> Option<u16> {
+    let mut b = [0u8; 128];
+    for _ in 0..32 {
+        let n = recv_wait(raw, &mut b);
+        if n < 28 {
+            return None;
+        }
+        let h = usize::from(b[0] & 0xf) * 4;
+        if b[h + 2..h + 4] == port.to_be_bytes() {
+            return Some(u16::from_be_bytes([b[h + 6], b[h + 7]]));
+        }
+    }
+    None
+}
+
+fn test_no_check() {
+    let mut t = T::new(b"UDP_NO_CHECK");
+    let raw = hk_syscall::sys_socket(2, hk_syscall::SOCK_RAW, 17) as i32;
+    t.ok(b"raw", raw >= 0, i64::from(raw));
+    let (a, _) = udp_lo();
+    let (b, pb) = udp_lo();
+    let mut buf = [0u8; 8];
+    for (on, want) in [(0, false), (1, true), (0, false)] {
+        t.eq(b"set", setint(a, SOL_SOCKET, SO_NO_CHECK, on), 0);
+        t.eq(b"send", send_to(a, b"nc", LO, pb, 0), 2);
+        t.eq(b"received", recv_wait(b, &mut buf), 2);
+        let c = udp_check(raw, pb);
+        t.ok(
+            b"check field",
+            c.is_some_and(|c| (c == 0) == want),
+            c.map_or(-1, i64::from),
+        );
+    }
+    for fd in [raw, a, b] {
+        close(fd);
+    }
     t.done();
 }
 

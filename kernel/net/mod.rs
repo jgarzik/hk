@@ -61,6 +61,8 @@ pub mod devioctl;
 pub mod dgram;
 pub mod ethernet;
 pub mod ethtool;
+#[path = "core/features.rs"]
+pub mod features;
 #[path = "core/fib_rules.rs"]
 pub mod fib_rules;
 #[path = "core/filter.rs"]

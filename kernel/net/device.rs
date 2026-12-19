@@ -123,6 +123,11 @@ pub trait NetDeviceOps: Send + Sync {
         1500
     }
 
+    /// What it can do (`features::*`; Linux hw_features)
+    fn features(&self) -> u64 {
+        0
+    }
+
     /// Open/start the interface (Linux ndo_open; called under RTNL with
     /// the device going up). Drivers report the current link state with
     /// `netif_carrier_on/off` from here.
@@ -354,6 +359,9 @@ pub struct NetDevice {
     /// Largest MTU the driver supports (Linux max_mtu; 0 = no limit)
     max_mtu: u32,
 
+    /// What it can do (Linux dev->features; `features::*`), for good
+    features: u64,
+
     /// Device statistics
     pub stats: NetDeviceStats,
 
@@ -449,6 +457,7 @@ impl NetDevice {
     pub fn new(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
         let mtu = ops.mtu();
         let max_mtu = ops.max_mtu();
+        let features = crate::net::features::fix(ops.features());
         let link_kind = ops.link_kind();
         let flags = link.flags;
         let (txqlen, bcast) = (link.txqlen, mac_word(&link.broadcast));
@@ -463,6 +472,7 @@ impl NetDevice {
             ops: RwLock::new(Some(ops)),
             link_kind,
             max_mtu,
+            features,
             stats: NetDeviceStats::default(),
             ip_ptr: InDevice::default(),
             net: RwLock::new(Weak::new()),
@@ -723,6 +733,11 @@ impl NetDevice {
     /// unlock
     pub(crate) fn swap_ifalias(&self, a: Option<Arc<str>>) -> Option<Arc<str>> {
         core::mem::replace(&mut *self.ifalias.write(), a)
+    }
+
+    /// What the device can do (`features::*`)
+    pub fn features(&self) -> u64 {
+        self.features
     }
 
     /// GSO/GRO limit `i` (`gso::*` index)

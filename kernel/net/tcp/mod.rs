@@ -469,12 +469,6 @@ fn send(net: &NetNamespace, t: &Tuple, skb: Box<SkBuff>, p: IpParams, oif: u32) 
     let Ok(rt) = route::output_key(net, hop, t.laddr, oif, &k) else {
         return false;
     };
-    let mut skb = skb;
-    // Linux validate_xmit_skb: a device without checksum offload gets
-    // the checksum done (skb_checksum_help); lo keeps it partial
-    if !rt.dev.is_loopback() {
-        skb.csum_partial = false;
-    }
     let _ = ipv4::ip_send_rt(net, &rt, skb, IPPROTO_TCP, p);
     true
 }
@@ -496,8 +490,6 @@ fn send_segs(
     confirm: &mut bool,
 ) {
     while let Some(mut skb) = out.segs.pop_front() {
-        // Linux tcp_v4_send_check: CHECKSUM_PARTIAL (hk sums it anyway)
-        skb.csum_partial = true;
         skb.set_owner_w(sk.clone());
         p.confirm = *confirm;
         if output::finish_hdr(&mut skb, t).is_none() {
@@ -2425,7 +2417,7 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     if !skb.may_pull(usize::from(doff) * 4) {
         return;
     }
-    if output::checksum(saddr, daddr, skb.view()) != 0 {
+    if !skb.csum_unnecessary() && output::checksum(saddr, daddr, skb.view()) != 0 {
         tcp.inc(TCP_MIB_CSUMERRORS);
         tcp.inc(TCP_MIB_INERRS);
         return;

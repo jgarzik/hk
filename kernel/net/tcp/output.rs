@@ -27,7 +27,7 @@ use super::cb::{
 };
 use super::recovery::{CaState, tag, tso_segs};
 use crate::mm::page_alloc::Gfp;
-use crate::net::csum::{csum_view, finish};
+use crate::net::csum::{csum_view, finish, pseudo};
 use crate::net::ipv4::{self, IPPROTO_TCP, Ipv4Addr};
 use crate::net::mib::*;
 use crate::net::skb::data::View;
@@ -1068,30 +1068,32 @@ pub fn put_seg(skb: &mut SkBuff, h: &Seg) -> Option<()> {
 }
 
 /// A segment's header (at `skb`'s data) from `t.laddr:lport` to
-/// `t.raddr:rport`, checksummed (Linux tcp_transmit_skb's th->source /
-/// th->dest and tcp_v4_send_check)
+/// `t.raddr:rport`, the checksum left to the device (Linux
+/// tcp_transmit_skb's th->source / th->dest and __tcp_v4_send_check)
 pub fn finish_hdr(skb: &mut SkBuff, t: &Tuple) -> Option<()> {
+    let len = skb.len();
     let d = skb.head_mut()?;
     if d.len() < HLEN {
         return None;
     }
     d[0..2].copy_from_slice(&t.lport.to_be_bytes());
     d[2..4].copy_from_slice(&t.rport.to_be_bytes());
-    d[16..18].fill(0);
-    let c = checksum(t.laddr, t.raddr, skb.view());
-    skb.head_mut()?[16..18].copy_from_slice(&c.to_be_bytes());
+    let init = ipv4::pseudo_header_checksum(t.laddr, t.raddr, IPPROTO_TCP, len as u16);
+    d[16..18].copy_from_slice(&pseudo(init).to_be_bytes());
+    skb.csum_partial(16);
     skb.saddr = Some(t.laddr);
     skb.daddr = Some(t.raddr);
     Some(())
 }
 
 /// A header-only segment `h` from `t`, ready for IP (no socket: RSTs
-/// for unknown tuples, a listener's stray-ACK reset)
+/// for unknown tuples, a listener's stray-ACK reset), its checksum done
+/// (Linux ip_send_unicast_reply)
 pub fn build(h: &Seg, t: &Tuple, gfp: Gfp) -> Option<Box<SkBuff>> {
     let mut skb = SkBuff::alloc_tx(0, gfp)?;
     put_seg(&mut skb, h)?;
     finish_hdr(&mut skb, t)?;
-    Some(skb)
+    skb.checksum_help().then_some(skb)
 }
 
 /// Parse a received segment, its whole header in the linear part

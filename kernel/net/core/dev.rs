@@ -53,8 +53,10 @@ use crate::util::list::{ArcList, Link};
 use crate::util::rculist::RcuList;
 use spin::Once;
 
+use crate::net::csum::Summed;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, PktType};
+use crate::net::features;
 use crate::net::skb::data::View;
 use crate::net::skb::{SkBuff, SkbQueue};
 use crate::sync::IrqSpinlock;
@@ -86,8 +88,8 @@ pub struct Tap<'a> {
     pub pkt_type: PktType,
     /// Sending socket of an outgoing frame (`SkBuff::owner`), 0 if none
     pub owner: usize,
-    /// `SkBuff::csum_partial` (Linux skb->ip_summed == CHECKSUM_PARTIAL)
-    pub csum_partial: bool,
+    /// `SkBuff::ip_summed`
+    pub ip_summed: Summed,
     /// skb->protocol of a frame a packet socket sent (it may differ
     /// from the frame's EtherType, or be 0); None: the frame's
     pub protocol: Option<u16>,
@@ -713,7 +715,7 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
             frame,
             pkt_type: skb.pkt_type,
             owner: 0,
-            csum_partial: skb.csum_partial,
+            ip_summed: skb.ip_summed,
             mark: skb.mark,
             priority: skb.priority,
             protocol: None,
@@ -731,21 +733,35 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
     }
 }
 
+/// Make a frame one its device takes (Linux validate_xmit_skb): in one
+/// piece without NETIF_F_SG, its checksum done without NETIF_F_HW_CSUM;
+/// false without memory or if its checksum lies outside it
+fn validate_xmit_skb(skb: &mut SkBuff, dev: &NetDevice) -> bool {
+    let f = dev.features();
+    (f & features::SG != 0 || skb.linearize())
+        && (f & features::HW_CSUM != 0 || skb.checksum_help())
+}
+
 /// Transmit a frame on `skb.dev` (Linux `dev_queue_xmit`; no qdisc).
 /// `skb.data()` starts at the link-layer header. The taps see it as
-/// PACKET_OUTGOING first (Linux dev_queue_xmit_nit), if the device is up.
-pub fn dev_queue_xmit(skb: Box<SkBuff>) -> Result<(), crate::util::error::KernelError> {
+/// PACKET_OUTGOING, as the device gets it (Linux xmit_one's
+/// dev_queue_xmit_nit), if the device is up.
+pub fn dev_queue_xmit(mut skb: Box<SkBuff>) -> Result<(), crate::util::error::KernelError> {
     let dev: Arc<NetDevice> = skb
         .dev
         .clone()
         .ok_or(crate::util::error::KernelError::NoDevice)?;
     if dev.is_up() {
+        if !validate_xmit_skb(&mut skb, &dev) {
+            dev.stats.inc_tx_dropped();
+            return Err(crate::util::error::KernelError::OutOfMemory);
+        }
         deliver_taps(&Tap {
             dev: &dev,
             frame: skb.view(),
             pkt_type: PktType::Outgoing,
             owner: skb.owner,
-            csum_partial: skb.csum_partial,
+            ip_summed: skb.ip_summed,
             mark: skb.mark,
             priority: skb.priority,
             protocol: (skb.owner != 0).then(|| skb.protocol.to_be()),

@@ -520,6 +520,11 @@ impl NetDeviceOps for LoopbackOps {
         [0, 0, 0, 0, 0, 0] // Loopback has no MAC
     }
 
+    fn features(&self) -> u64 {
+        use crate::net::features;
+        features::SG | features::HW_CSUM | features::RXCSUM
+    }
+
     fn mtu(&self) -> u32 {
         65536 // Loopback has large MTU
     }

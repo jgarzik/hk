@@ -714,8 +714,13 @@ pub fn ip_output(
     if skb.len() <= mtu {
         return ip_finish_output2(net, rt, skb);
     }
-    // Linux ip_do_fragment (slow path)
+    // Linux ip_do_fragment (slow path): no fragment has the bytes of a
+    // checksum left to the device
     let ip = &net.mib.ip;
+    if !skb.checksum_help() {
+        ip.inc(IPSTATS_MIB_FRAGFAILS);
+        return Err(KernelError::OutOfMemory);
+    }
     let frags = fragment(&skb, mtu).inspect_err(|_| ip.inc(IPSTATS_MIB_FRAGFAILS))?;
     for f in frags {
         ip_finish_output2(net, rt, f).inspect_err(|_| ip.inc(IPSTATS_MIB_FRAGFAILS))?;

@@ -23,6 +23,7 @@ use alloc::sync::{Arc, Weak};
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethernet::ETH_HLEN;
 use crate::net::ethtool::{DUPLEX_FULL, EthtoolInfo, PORT_TP};
+use crate::net::features;
 use crate::net::skb::SkBuff;
 use crate::sync::spin::RwLock;
 use crate::util::error::KernelError;
@@ -98,6 +99,11 @@ impl NetDeviceOps for DummyOps {
 
     fn mtu(&self) -> u32 {
         1500
+    }
+
+    fn features(&self) -> u64 {
+        // Linux dummy_setup
+        features::SG | features::HW_CSUM
     }
 
     fn max_mtu(&self) -> u32 {
@@ -214,6 +220,11 @@ impl NetDeviceOps for VethOps {
 
     fn mac_address(&self) -> [u8; 6] {
         self.mac
+    }
+
+    fn features(&self) -> u64 {
+        // Linux VETH_FEATURES
+        features::SG | features::HW_CSUM | features::RXCSUM
     }
 
     fn mtu(&self) -> u32 {

@@ -292,8 +292,8 @@ impl Head {
 ///
 /// # Invariants
 /// `data <= tail <= head.len()`; `data_len` is the sum of the
-/// fragments' lengths, and `frags` is None when it is 0; `mac` and `nh`
-/// are at most `tail`.
+/// fragments' lengths, and `frags` is None when it is 0; `mac`, `nh` and
+/// `csum` are at most `tail`.
 pub struct SkbData {
     head: Head,
     data: usize,
@@ -302,6 +302,9 @@ pub struct SkbData {
     mac: Option<usize>,
     /// Start of the network header in the head, if marked
     nh: Option<usize>,
+    /// Where a checksum left to the device starts (Linux csum_start:
+    /// the transport header), if marked
+    csum: Option<usize>,
     frags: Option<Arc<Frags>>,
     data_len: usize,
 }
@@ -332,6 +335,7 @@ impl SkbData {
             tail,
             mac: None,
             nh: None,
+            csum: None,
             frags: None,
             data_len: 0,
         }
@@ -418,6 +422,17 @@ impl SkbData {
         self.nh = None;
     }
 
+    /// The data starts where the checksum does
+    pub fn mark_csum(&mut self) {
+        self.csum = Some(self.data);
+    }
+
+    /// The checksum's start from the data's (Linux
+    /// skb_checksum_start_offset); None if unmarked or before it
+    pub fn csum_offset(&self) -> Option<usize> {
+        self.csum?.checked_sub(self.data)
+    }
+
     /// The packet from its MAC header, if marked
     pub fn mac_view(&self) -> Option<View<'_>> {
         Some(self.view_at(self.mac?))
@@ -444,6 +459,7 @@ impl SkbData {
         let tail = self.tail;
         self.mac = self.mac.filter(|&m| m <= tail);
         self.nh = self.nh.filter(|&n| n <= tail);
+        self.csum = self.csum.filter(|&c| c <= tail);
     }
 
     /// The linear part
@@ -487,6 +503,7 @@ impl SkbData {
         let moved = |m: Option<usize>| m?.checked_sub(from).map(|m| m + at);
         self.mac = moved(self.mac);
         self.nh = moved(self.nh);
+        self.csum = moved(self.csum);
         self.head = Head::Arc(b);
         self.data = headroom;
         self.tail = headroom + n;

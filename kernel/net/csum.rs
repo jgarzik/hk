@@ -5,8 +5,77 @@
 //! time, and turned into network order at the end. A piece that starts
 //! at an odd offset of the packet has its sum's bytes swapped (Linux
 //! csum_block_add).
+//!
+//! ## Who sums
+//!
+//! A sender to a device that can do it leaves the transport checksum
+//! undone ([`Summed::Partial`], Linux CHECKSUM_PARTIAL): the field holds
+//! the folded pseudo header sum, and the device adds the bytes from the
+//! skb's checksum mark to its end. `dev::validate_xmit_skb` does it
+//! instead for a device that cannot (`SkBuff::checksum_help`), and so
+//! does IP before it fragments. A partial skb that loops back, through
+//! lo or a veth pair, never left memory: its receiver takes it as right.
 
+use crate::net::skb::SkBuff;
 use crate::net::skb::data::View;
+
+/// What is known of an skb's transport checksum (Linux ip_summed)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Summed {
+    /// Nothing: complete when sent, to be verified when received
+    #[default]
+    None,
+    /// The receiving device found it right
+    Unnecessary,
+    /// Left to the device: the field's offset from the checksum mark
+    /// (Linux csum_offset)
+    Partial(u16),
+}
+
+impl SkBuff {
+    /// The data start at a transport header whose checksum field, `off`
+    /// bytes in, holds its pseudo header's sum: the rest is left to the
+    /// device (Linux CHECKSUM_PARTIAL, as __tcp_v4_send_check sets it)
+    pub fn csum_partial(&mut self, off: u16) {
+        self.mark_csum();
+        self.ip_summed = Summed::Partial(off);
+    }
+
+    /// The receiver need not verify the checksum of the header at its
+    /// data (Linux skb_csum_unnecessary)
+    pub fn csum_unnecessary(&self) -> bool {
+        match self.ip_summed {
+            Summed::None => false,
+            Summed::Unnecessary => true,
+            Summed::Partial(_) => self.csum_start().is_some(),
+        }
+    }
+
+    /// Finish a checksum left to the device (Linux skb_checksum_help);
+    /// false without memory or if the field is not in the packet
+    #[must_use]
+    pub fn checksum_help(&mut self) -> bool {
+        let Summed::Partial(off) = self.ip_summed else {
+            return true;
+        };
+        let Some(start) = self.csum_start() else {
+            return false;
+        };
+        let at = start + usize::from(off);
+        if !self.may_pull(at + 2) {
+            return false;
+        }
+        let sum = !csum_view(self.view().skip(start));
+        // 0 would say there is none (Linux CSUM_MANGLED_0)
+        let sum = if sum == 0 { 0xffff } else { sum };
+        let Some(h) = self.head_mut() else {
+            return false;
+        };
+        h[at..at + 2].copy_from_slice(&sum.to_be_bytes());
+        self.ip_summed = Summed::None;
+        true
+    }
+}
 
 /// Add up to 16 bits, carries around
 const fn fold(mut sum: u64) -> u16 {
@@ -54,6 +123,13 @@ pub fn csum_view(v: View<'_>) -> u16 {
     u16::from_be(fold(s))
 }
 
+/// What the field of a checksum left to the device holds: the folded
+/// sum `init` of the pseudo header (Linux ~tcp_v4_check(len, saddr,
+/// daddr, 0))
+pub const fn pseudo(init: u32) -> u16 {
+    fold(init as u64)
+}
+
 /// The checksum field of a packet whose words, with a pseudo header's
 /// `init`, sum to `sum` (Linux csum_fold of csum_tcpudp_nofold)
 pub const fn finish(init: u32, sum: u16) -> u16 {
@@ -90,6 +166,51 @@ mod tests {
         assert_eq!(csum(&ones), 0xffff);
         assert_eq!(csum(&[0; 64]), 0);
         assert_eq!(finish(0x1_fffe, 0xffff), 0);
+    }
+
+    /// A checksum left to the device, finished in software, is the one
+    /// computed at once, with the payload in fragments and the header in
+    /// a head a clone shares (the clone's field stays); a field outside
+    /// the packet is refused
+    #[test]
+    fn help_finishes_partial() {
+        use crate::net::ipv4::{Ipv4Addr, pseudo_header_checksum};
+        let (a, b) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let mut p = PageFrag::new();
+        for n in [0usize, 1, 7, 1000] {
+            let mut s = SkBuff::alloc_tx(20, Gfp::KERNEL).unwrap();
+            s.put(20).unwrap().fill(0x35);
+            p.refill(Gfp::KERNEL).unwrap();
+            let f: Result<_, ()> = p.fill(n, |d| {
+                d.iter_mut().zip(0..).for_each(|(d, i)| *d = i as u8);
+                Ok(n)
+            });
+            if let Some(f) = f.unwrap() {
+                assert!(s.add_frag(f, Gfp::KERNEL).is_ok());
+            }
+            let init = pseudo_header_checksum(a, b, 6, (20 + n) as u16);
+            s.head_mut().unwrap()[16..18].fill(0);
+            let want = finish(init, csum_view(s.view()));
+            s.head_mut().unwrap()[16..18].copy_from_slice(&pseudo(init).to_be_bytes());
+            s.csum_partial(16);
+            s.push(20).unwrap().fill(0xee);
+            assert_eq!(s.csum_start(), Some(20));
+            let c = s.clone_gfp(Gfp::KERNEL).unwrap();
+            assert!(s.checksum_help());
+            assert_eq!(s.view().be16(36), Some(want));
+            assert_eq!(c.view().be16(36), Some(pseudo(init)));
+            assert_eq!(
+                (s.ip_summed, c.ip_summed),
+                (Summed::None, Summed::Partial(16))
+            );
+            s.pull(20).unwrap();
+            assert_eq!(finish(init, csum_view(s.view())), 0);
+        }
+        let mut s = SkBuff::alloc_tx(20, Gfp::KERNEL).unwrap();
+        s.put(20).unwrap().fill(0);
+        s.csum_partial(19);
+        assert!(!s.checksum_help());
+        assert_eq!(s.head(), [0; 20]);
     }
 
     /// Pieces of odd length sum as the bytes in one piece do

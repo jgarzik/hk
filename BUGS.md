@@ -208,9 +208,6 @@ data included), and SIOCOUTQ is 0. UDP_SEGMENT is segmented in
 software at send (Linux hands a GSO skb to the device); UDP_GRO is
 stored only (no GRO: no coalesced receive, no UDP_GRO cmsg); UDP_ENCAP
 takes 0 and L2TP only (UDP_ENCAP_ESPINUDP needs XFRM, which hk lacks).
-SO_NO_CHECK does not turn off the UDP send checksum (Linux udp_send_skb
-sends CHECKSUM_NONE with a zero check field): `udp::UdpSock::xmit`
-always computes it.
 A device MTU below 68 does not take IPv4 off the device (Linux
 inetdev_event NETDEV_CHANGEMTU: inetdev_destroy unless inetdev_valid_mtu).
 
@@ -400,8 +397,8 @@ set_promisc is a no-op on virtio-net (which has no control queue: QEMU
 then delivers all frames), and no driver filters multicast: allmulti
 users are only counted.
 Checksum state (TP_STATUS_CSUMNOTREADY, PACKET_VNET_HDR's NEEDS_CSUM):
-UDP and TCP segments over lo are CHECKSUM_PARTIAL
-(`SkBuff::csum_partial`), but a corked UDP datagram is too (Linux
+a corked UDP datagram to a device with checksum offload is
+CHECKSUM_PARTIAL like any other (`udp::UdpSock::xmit`; Linux
 __ip_append_data leaves MSG_MORE sends CHECKSUM_NONE).
 The TPACKET_V3 retire timeout without tp_retire_blk_tov is always
 8 ms: packet does not consult ethtool link speed (Linux

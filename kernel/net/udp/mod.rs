@@ -51,7 +51,7 @@ use crate::util::hlist_nulls::NullsLink;
 use crate::net::af_inet::{
     self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, InetAddr, RxInfo, SOL_IP, rt_tos2priority,
 };
-use crate::net::csum::{csum_view, finish};
+use crate::net::csum::{csum_view, finish, pseudo};
 use crate::net::dgram;
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::port::{BindInfo, Flow};
@@ -609,15 +609,18 @@ impl UdpSock {
         h[0..2].copy_from_slice(&d.sport.to_be_bytes());
         h[2..4].copy_from_slice(&d.dport.to_be_bytes());
         h[4..6].copy_from_slice(&((UDP_HLEN + data.len()) as u16).to_be_bytes());
-        h[6..8].copy_from_slice(&[0, 0]);
         let saddr = rt.saddr;
-        let csum = udp_checksum(saddr, rt.daddr, skb.view());
-        skb.head_mut().ok_or_else(nobufs)?[6..8].copy_from_slice(&csum.to_be_bytes());
-        // Linux __ip_append_data: CHECKSUM_PARTIAL on a device with
-        // NETIF_F_HW_CSUM (lo) for an unfragmented datagram with a
-        // checksum (udp_send_skb: none with SO_NO_CHECK); fragments are
-        // new skbs, without it
-        skb.csum_partial = rt.dev.is_loopback() && !self.sk.flag(sf::NO_CHECK);
+        // Linux udp_send_skb: no checksum with SO_NO_CHECK, else
+        // udp4_hwcsum, which the device, or IP before it fragments,
+        // finishes
+        if self.sk.flag(sf::NO_CHECK) {
+            h[6..8].fill(0);
+        } else {
+            let len = (UDP_HLEN + data.len()) as u16;
+            let init = ipv4::pseudo_header_checksum(saddr, rt.daddr, IPPROTO_UDP as u8, len);
+            h[6..8].copy_from_slice(&pseudo(init).to_be_bytes());
+            skb.csum_partial(6);
+        }
         skb.saddr = Some(saddr);
         skb.daddr = Some(rt.daddr);
         (skb.mark, skb.priority) = (d.mark, d.priority);
@@ -1087,7 +1090,10 @@ pub fn udp_rcv(mut skb: SkBuff) {
         return;
     }
     let pkt = skb.view().first(ulen);
-    if u16::from_be_bytes([b[6], b[7]]) != 0 && !csum_ok(saddr, daddr, pkt) {
+    if u16::from_be_bytes([b[6], b[7]]) != 0
+        && !skb.csum_unnecessary()
+        && !csum_ok(saddr, daddr, pkt)
+    {
         udp.inc(UDP_MIB_CSUMERRORS);
         udp.inc(UDP_MIB_INERRORS);
         return;
@@ -1202,15 +1208,6 @@ fn csum_ok(saddr: Ipv4Addr, daddr: Ipv4Addr, pkt: View<'_>) -> bool {
 fn csum(saddr: Ipv4Addr, daddr: Ipv4Addr, pkt: View<'_>) -> u16 {
     let init = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_UDP as u8, pkt.len() as u16);
     finish(init, csum_view(pkt))
-}
-
-/// The checksum of a datagram to send, its checksum field 0: never 0,
-/// which says "none" (Linux CSUM_MANGLED_0)
-pub fn udp_checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, udp: View<'_>) -> u16 {
-    match csum(saddr, daddr, udp) {
-        0 => 0xffff,
-        c => c,
-    }
 }
 
 /// `/proc/net/udp` (Linux udp4_seq_show): every bound socket of the
