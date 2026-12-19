@@ -123,11 +123,16 @@ impl HwState {
     }
 
     /// Apply a table of `(offset, clear_mask, set_bits)` PCIe EPHY tweaks.
-    pub fn ephy_init(&self, io: &impl RegIo, entries: &[(u16, u16, u16)]) {
+    pub fn ephy_init(&self, io: &impl RegIo, entries: &[(u16, u16, u16)]) -> bool {
         for &(off, mask, bits) in entries {
-            let cur = self.ephy_read(io, off).unwrap_or(0xFFFF);
-            self.ephy_write(io, off, (cur & !mask) | bits);
+            let Some(cur) = self.ephy_read(io, off) else {
+                return false;
+            };
+            if !self.ephy_write(io, off, (cur & !mask) | bits) {
+                return false;
+            }
         }
+        true
     }
 
     /// Write a GPHY OCP register via `GPHY_OCP` (`0xB8`).
@@ -368,9 +373,13 @@ impl HwState {
         if let Some(v) = self.phy_ocp_read(io, 0xa460) {
             let bias = if v & 0x100 == 0 { 0x8000 } else { 0 };
             self.phy_modify_paged(io, 0xbcc, 0x12, 0x8000, bias);
+        } else {
+            self.phy_failed = true;
         }
         if let Some(v) = self.phy_ocp_read(io, 0xa466) {
             self.phy_modify_paged(io, 0xc41, 0x15, 2, (v >> 7) & 2);
+        } else {
+            self.phy_failed = true;
         }
 
         // Auto speed down and 10 Mb/s low-power tuning.
@@ -559,7 +568,7 @@ impl HwState {
 
     /// RTL8168g/gu/h+ specific MAC/ERI/EPHY startup sequence
     /// (Linux `rtl_hw_start_8168g` / `rtl_hw_start_8168g_1`).
-    fn hw_start_8168g(&self, io: &impl RegIo) {
+    fn hw_start_8168g(&self, io: &impl RegIo) -> bool {
         // Static/dynamic RX and TX FIFO sizes (Linux rtl_set_fifo_size).
         self.eri_write(io, 0xC8, eriar::MASK_1111, (0x08 << 16) | 0x02);
         self.eri_write(io, 0xE8, eriar::MASK_1111, (0x10 << 16) | 0x06);
@@ -587,7 +596,7 @@ impl HwState {
                 (0x1E, 0x0000, 0x0001),
                 (0x19, 0x8000, 0x0000),
             ];
-            self.ephy_init(io, E_INFO_8168G_1);
+            self.ephy_init(io, E_INFO_8168G_1)
         } else if matches!(self.mac_version, MacVersion::Ver42 | MacVersion::Ver43) {
             self.ephy_init(
                 io,
@@ -602,13 +611,14 @@ impl HwState {
                     (0x04, 0, 0x0010),
                     (0x1d, 0x4000, 0),
                 ],
-            );
+            )
+        } else {
+            true
         }
     }
 
-    /// Program MAC registers, DMA ring base addresses, TX/RX config, and enable
-    /// RX/TX engines (leaves `IMR` masked; caller enables interrupts after NAPI).
-    pub fn hw_start(&self, io: &impl RegIo, rx_dma: u64, tx_dma: u64) {
+    /// Configure the MAC and PCIe PHY while bus mastering remains disabled.
+    pub fn prepare_mac(&self, io: &impl RegIo, rx_dma: u64, tx_dma: u64) -> bool {
         self.unlock_config(io);
         io.write16(reg::CPLUS_CMD, self.cp_cmd);
 
@@ -630,7 +640,10 @@ impl HwState {
         }
 
         if self.mac_version.is_8168g_up() {
-            self.hw_start_8168g(io);
+            if !self.hw_start_8168g(io) {
+                self.lock_config(io);
+                return false;
+            }
         } else if self.mac_version == MacVersion::Ver17 {
             let cfg3 = io.read8(reg::CONFIG3);
             io.write8(reg::CONFIG3, cfg3 & !config::CFG3_BEACON_EN);
@@ -652,7 +665,11 @@ impl HwState {
 
         self.lock_config(io);
         self.pci_commit(io);
+        true
+    }
 
+    /// Start RX/TX after PCI bus mastering is enabled. Leave interrupts masked.
+    pub fn hw_start(&self, io: &impl RegIo) {
         io.write8(reg::CR, cr::TX_ENB | cr::RX_ENB);
         self.init_rxcfg(io);
 

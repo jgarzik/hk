@@ -319,8 +319,12 @@ mod driver {
                     printkln!("r8169: PHY configuration failed ({:?})", e);
                     return Err(EIO);
                 }
+                if !hw.prepare_mac(&io, rx_dma, tx_dma) {
+                    printkln!("r8169: PCIe PHY configuration timed out");
+                    return Err(EIO);
+                }
                 self.pci().enable_bus_master();
-                hw.hw_start(&io, rx_dma, tx_dma);
+                hw.hw_start(&io);
             }
             let link = read_link_info(&io);
             if link.up {

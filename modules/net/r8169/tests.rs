@@ -31,6 +31,7 @@ struct MockState {
     reset_polls_left: usize,
     gphy_busy_polls: usize,
     gphy_timeout: bool,
+    ephy_timeout: bool,
     phy_writes: Vec<(u32, u16)>,
     phyar_busy_polls: usize,
     bmcr_reset_polls_left: usize,
@@ -51,6 +52,7 @@ impl MockState {
             reset_polls_left: 2,
             gphy_busy_polls: 1,
             gphy_timeout: false,
+            ephy_timeout: false,
             phy_writes: Vec::new(),
             phyar_busy_polls: 1,
             bmcr_reset_polls_left: 0,
@@ -240,6 +242,7 @@ impl RegIo for MockNic {
                     st.write_raw32(reg::ERIAR, val | eriar::FLAG);
                 }
             }
+            reg::EPHYAR if st.ephy_timeout => st.write_raw32(off, val),
             reg::EPHYAR => {
                 let r = ((val >> ephyar::REG_SHIFT) & ephyar::REG_MASK) as u16;
                 if val & ephyar::WRITE_CMD != 0 {
@@ -419,7 +422,8 @@ fn rtl8168g_full_init_start_quiesce_lifecycle() {
     // 4. Start MAC with 64-bit DMA ring addresses above 4 GiB.
     let rx_dma = 0x0000_0002_DEAD_0000u64;
     let tx_dma = 0x0000_0003_BEEF_0000u64;
-    hw.hw_start(&nic, rx_dma, tx_dma);
+    assert!(hw.prepare_mac(&nic, rx_dma, tx_dma));
+    hw.hw_start(&nic);
 
     assert_eq!(nic.read8(reg::CFG9346), cfg9346::LOCK);
     assert_eq!(
@@ -738,7 +742,8 @@ fn rtl8168gu_and_fast_ethernet_use_second_ephy_sequence() {
         let mut hw = HwState::new(rev, rev == MacVersion::Ver42, 0);
         nic.st.borrow_mut().ephy.extend([(4, 1), (0x1d, 0xffff)]);
         hw.init_phy(&nic, None).unwrap();
-        hw.hw_start(&nic, 0x1000, 0x2000);
+        assert!(hw.prepare_mac(&nic, 0x1000, 0x2000));
+        hw.hw_start(&nic);
         let st = nic.st.borrow();
         assert_eq!(st.gphy_ocp[&0xa432] & 0x10, 0x10);
         assert!(!st.gphy_ocp.contains_key(&0xbcd8));
@@ -764,4 +769,15 @@ fn phy_timeout_or_stuck_reset_prevents_start() {
     assert_eq!(hw.init_phy(&nic, None), Err(crate::fw::FwError::PhyTimeout));
     nic.st.borrow_mut().bmcr_reset_polls_left = 0;
     hw.init_phy(&nic, None).unwrap();
+}
+
+#[test]
+fn ephy_timeout_relocks_config_before_ring_programming() {
+    let nic = MockNic::new_rtl8168g();
+    let hw = HwState::new(MacVersion::Ver40, true, 0);
+    nic.st.borrow_mut().ephy_timeout = true;
+    assert!(!hw.prepare_mac(&nic, 0x1000, 0x2000));
+    assert_eq!(nic.read8(reg::CFG9346), cfg9346::LOCK);
+    assert_eq!(nic.read32(reg::RDSAR_LOW), 0);
+    assert_eq!(nic.read8(reg::CR) & (cr::RX_ENB | cr::TX_ENB), 0);
 }
