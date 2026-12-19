@@ -444,8 +444,12 @@ mod driver {
         mac
     }
 
+    /// The virtqueues with their buffers. They interrupt through MSI-X,
+    /// a vector each and one for the configuration, else INTx (Linux
+    /// vp_find_vqs); on an error the caller frees the vectors
     fn setup_queues(vdev: &VirtioDevRef) -> ModResult<(RxQueue, TxQueue)> {
         let dma_mask = vdev.dma_mask();
+        let _ = vdev.alloc_vectors(&[0, 0])?;
         let rvq = vdev.setup_vq(RXQ)?;
         let tvq = match vdev.setup_vq(TXQ) {
             Ok(q) => q,
@@ -589,7 +593,11 @@ mod driver {
         let mac = read_mac(&vdev);
         let (rx, tx) = match setup_queues(&vdev) {
             Ok(q) => q,
-            Err(e) => return e,
+            Err(e) => {
+                let _ = vdev.reset();
+                vdev.free_irq();
+                return e;
+            }
         };
         let rx_ring_num = u32::from(rx.vq.num());
         let tx_ring_num = u32::from(tx.vq.num());
@@ -611,6 +619,7 @@ mod driver {
                 if vdev.del_vqs([rx.vq, tx.vq]).is_err() {
                     core::mem::forget(pools);
                 }
+                vdev.free_irq();
                 return e;
             }
         };
@@ -626,6 +635,7 @@ mod driver {
             Ok(b) => b,
             Err(e) => {
                 virtnet_del_vqs(&device);
+                vdev.free_irq();
                 return e;
             }
         };
@@ -640,6 +650,7 @@ mod driver {
             Err(e) => {
                 printkln!("virtio-net: no IRQ ({})", e);
                 virtnet_del_vqs(&device);
+                vdev.free_irq();
                 return e;
             }
         };
@@ -677,7 +688,7 @@ mod driver {
         };
 
         printkln!(
-            "virtio-net: {} MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} IRQ {} link {}",
+            "virtio-net: {} MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {} link {}",
             netdev.name(),
             mac[0],
             mac[1],
@@ -685,7 +696,11 @@ mod driver {
             mac[3],
             mac[4],
             mac[5],
-            irq,
+            if vdev.msix() {
+                "MSI-X".into()
+            } else {
+                alloc::format!("IRQ {irq}")
+            },
             if device.link_up() { "up" } else { "down" }
         );
         *netdev_slot.lock() = Some(netdev);
