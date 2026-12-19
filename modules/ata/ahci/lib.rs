@@ -3,7 +3,7 @@
 //! Matches PCI class `01:06:01` (`PCI_CLASS_STORAGE_SATA_AHCI`, covering QEMU
 //! ICH9 `8086:2922`, Intel Lynx Point `8086:8c02`, and generic AHCI 1.x HBAs),
 //! enables PCI memory space + bus-mastering, applies Intel PCS port-enable
-//! quirk when needed, wires MSI-X or INTx IRQ, and delegates HBA & SCSI/SAT
+//! quirk when needed, wires an MSI, MSI-X or INTx IRQ, and delegates HBA & SCSI/SAT
 //! management to `libahci.ko` + `libata.ko`.
 
 #![cfg_attr(not(test), no_std)]
@@ -29,6 +29,9 @@ pub const fn pci_quirk_flags(vendor: u16, device: u16) -> u32 {
     } else if vendor == 0x197b {
         // JMicron 36x controllers report spurious IF_ERR on device errors
         hflags::IGN_IRQ_IF_ERR
+    } else if vendor == 0x144d && matches!(device, 0x1600 | 0xa800) {
+        // Samsung SSDs in MacBooks: NCQ times out with MSI
+        hflags::NO_MSI
     } else {
         hflags::NONE
     }
@@ -50,23 +53,15 @@ mod ko {
     use hk_mod::dev::DeviceRef;
     use hk_mod::drv_abi::{HkDevice, HkDriverOps};
     use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
-    use hk_mod::irq::{IrqRegistration, IrqReturn};
-    use hk_mod::pci::{MsixHandler, MsixVectors, PciDev, PciDriver, PciId};
+    use hk_mod::irq::IrqReturn;
+    use hk_mod::pci::{
+        PCI_IRQ_LEGACY, PCI_IRQ_MSI, PCI_IRQ_MSIX, PciDev, PciDriver, PciId, PciIrq,
+    };
     use hk_mod::try_box;
 
     use crate::{
         AHCI_PCI_BAR_STANDARD, INTEL_PCS_6_REG, PCI_CLASS_STORAGE_SATA_AHCI, pci_quirk_flags,
     };
-
-    enum AhciIrq {
-        Msix {
-            _handler: MsixHandler,
-            _vecs: MsixVectors,
-        },
-        Intx {
-            _reg: IrqRegistration,
-        },
-    }
 
     /// Driver-private bound state for one AHCI PCI function.
     ///
@@ -81,7 +76,7 @@ mod ko {
         pci_dev: PciDev,
         _dev_ref: DeviceRef,
         ctrl: *mut HkAhciCtrl,
-        irq: Option<AhciIrq>,
+        irq: Option<PciIrq>,
     }
 
     // SAFETY: `ctrl` is exclusively owned by `BoundAhci` and freed after `irq` drops.
@@ -100,7 +95,7 @@ mod ko {
         }
     }
 
-    // SAFETY: `BoundAhci` drops `AhciIrq` synchronously BEFORE calling `hk_ahci_free_controller`.
+    // SAFETY: `BoundAhci` drops its `PciIrq` synchronously BEFORE calling `hk_ahci_free_controller`.
     unsafe impl Send for IrqCtrlPtr {}
     // SAFETY: `hk_ahci_handle_irq` synchronizes internally via `AhciPort.irq_lock`.
     unsafe impl Sync for IrqCtrlPtr {}
@@ -117,26 +112,27 @@ mod ko {
         }
     }
 
+    /// The controller's interrupt (Linux ahci_init_irq without a vector
+    /// per port): MSI, then MSI-X, then INTx
     #[inline(never)]
-    fn wire_irq(pci_dev: &PciDev, ctrl: *const HkAhciCtrl, flags: u32) -> ModResult<AhciIrq> {
+    fn wire_irq(pci_dev: &PciDev, ctrl: *const HkAhciCtrl, flags: u32) -> ModResult<PciIrq> {
         let ptr = IrqCtrlPtr(ctrl);
-        if (flags & hflags::NO_MSI) == 0
-            && let Ok(vecs) = pci_dev.enable_msix(&[0])
-            && let Ok(handler) = vecs.request(0, move |_irq| {
-                // SAFETY: `ptr` remains live until `AhciIrq` drops.
-                IrqReturn::from(unsafe { hk_ahci_handle_irq(ptr.as_ptr()) })
-            })
-        {
-            return Ok(AhciIrq::Msix {
-                _handler: handler,
-                _vecs: vecs,
-            });
-        }
-        let reg = pci_dev.request_irq(move |_irq| {
-            // SAFETY: `ptr` remains live until `AhciIrq` drops.
+        let tries: &[u32] = if flags & hflags::NO_MSI != 0 {
+            &[PCI_IRQ_LEGACY]
+        } else {
+            &[PCI_IRQ_MSI, PCI_IRQ_MSIX | PCI_IRQ_LEGACY]
+        };
+        let irq = pci_dev.request_one_irq(tries, move |_irq| {
+            // SAFETY: `ptr` remains live until the `PciIrq` drops.
             IrqReturn::from(unsafe { hk_ahci_handle_irq(ptr.as_ptr()) })
         })?;
-        Ok(AhciIrq::Intx { _reg: reg })
+        hk_mod::printkln!(
+            "ahci {}: IRQ {} ({:?})",
+            pci_dev.bus_id(),
+            irq.irq().unwrap_or(0),
+            irq.mode()
+        );
+        Ok(irq)
     }
 
     #[inline(never)]
@@ -367,6 +363,8 @@ mod tests {
             pci_quirk_flags(PCI_VENDOR_INTEL, 0x8c02),
             hflags::INTEL_PCS_QUIRK
         );
+        // Samsung in MacBooks
+        assert_eq!(pci_quirk_flags(0x144d, 0xa800), hflags::NO_MSI);
         // JMicron
         assert_eq!(pci_quirk_flags(0x197b, 0x2363), hflags::IGN_IRQ_IF_ERR);
     }

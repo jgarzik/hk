@@ -893,8 +893,15 @@ QEMU's xHCI hides all of them.
   (`configure_endpoints`): isochronous and non-default control
   endpoints are skipped.
 - Only 4 KiB controller pages and up to 512 scratchpad buffers.
-- INTx only (Linux tries MSI-X, then MSI); a controller without an INTx
-  line is not started, as Linux without any interrupt.
+- One interrupter, so one interrupt vector (Linux: up to one per CPU).
+
+## AHCI has one interrupt for all ports
+
+**Location**: `modules/ata/ahci/lib.rs` (`wire_irq`)
+
+Linux ahci_init_irq asks for one MSI or MSI-X vector per port first and
+falls back to one for the controller (also when it reports MRSM); hk
+takes only the latter.
 
 ## USB core gaps
 

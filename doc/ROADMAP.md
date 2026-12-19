@@ -43,7 +43,6 @@ Boot, interrupt routing, storage and network drivers are exercised in
 QEMU (`make check-uefi`: OVMF, q35, the Dell's CPU count and RAM size).
 Remaining, in the Dell order:
 
-- MSI for xHCI and AHCI, as Linux (both take INTx without MSI-X).
 - DMA for 32-bit devices with RAM above 4GB.
 - A diagnostic image for the Dell (it has no serial port): hardware
   inventory on the framebuffer, then a shell; no writes to its disks.
