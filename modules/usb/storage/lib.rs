@@ -337,7 +337,8 @@ mod ko {
     use hk_mod::drv_abi::{HkDevice, HkDriver, HkDriverOps};
     use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult, check};
     use hk_mod::sync::{Completion, SleepMutex, with_memalloc_noio};
-    use hk_mod::{try_arc, try_box};
+    use hk_mod::work::{DelayedWork, HK_WQ_UNBOUND, Workqueue};
+    use hk_mod::{modparam_u32, try_arc, try_box};
     use hk_scsi_abi::{
         HkScsiCmd, HkScsiCompletion, HkScsiHost, HkScsiHostOps, SCSI_DIR_FROM_DEV, SCSI_DIR_NONE,
         SCSI_DIR_TO_DEV, hk_scsi_host_add, hk_scsi_host_alloc, hk_scsi_host_put,
@@ -536,9 +537,42 @@ mod ko {
         }
     }
 
+    /// Seconds from a device's binding to its scan (Linux `delay_use`):
+    /// some need a moment before their first command
+    const DELAY_USE: u32 = 1;
+
+    /// The SCSI host a scan works on
+    struct ScanHost(*mut HkScsiHost);
+
+    // SAFETY: the host's functions may be called from any thread; the
+    // pointer stays valid until `usb_storage_remove` has waited for the
+    // scan (`UsbStorage.scan`)
+    unsafe impl Send for ScanHost {}
+
+    impl ScanHost {
+        /// Linux usb_stor_scan_dwork: finds the disks, which may spin up
+        /// for minutes
+        fn scan(&self) {
+            // SAFETY: a live host (type invariant)
+            unsafe { hk_scsi_host_scan(self.0) };
+        }
+    }
+
     struct UsbStorage {
         device: Arc<UsbMscDevice>,
         shost: *mut HkScsiHost,
+        /// The delayed scan, cancelled by the remove, then its queue: one
+        /// for each device, so a disk that spins up delays no other
+        scan: DelayedWork,
+        wq: Workqueue,
+    }
+
+    impl UsbStorage {
+        fn disconnected(&self) -> bool {
+            let mut info = HkUsbIntfInfo::default();
+            // SAFETY: `intf.raw` is a live handle, `info` writable
+            unsafe { hk_usb_intf_info(self.device.intf.raw, &raw mut info) && info.disconnected }
+        }
     }
 
     // SAFETY: `shost` is an owned `*mut HkScsiHost` managed exclusively by `UsbStorage`.
@@ -642,21 +676,13 @@ mod ko {
             unsafe { hk_scsi_host_put(shost) };
             return check(add_rc).map(|()| unreachable!());
         }
-        // SAFETY: `shost` is live.
-        let scan_rc = unsafe { hk_scsi_host_scan(shost) };
-        if scan_rc != 0 {
-            // SAFETY: tear down and release `shost`.
-            unsafe {
-                hk_scsi_host_remove(shost);
-                hk_scsi_host_put(shost);
+        match bind_host(msc_dev, shost) {
+            Ok(b) => {
+                // Not from here: the hub's port scan waits for this probe
+                let delay = modparam_u32("usb_storage", "delay_use").unwrap_or(DELAY_USE);
+                b.wq.mod_delayed_ms(&b.scan, u64::from(delay) * 1000);
+                Ok(b)
             }
-            return check(scan_rc).map(|()| unreachable!());
-        }
-        match try_box(UsbStorage {
-            device: msc_dev,
-            shost,
-        }) {
-            Ok(b) => Ok(b),
             Err(e) => {
                 // SAFETY: tear down `shost` on OOM.
                 unsafe {
@@ -668,6 +694,17 @@ mod ko {
         }
     }
 
+    /// The bound state of the added host `shost`, its scan not queued yet
+    fn bind_host(device: Arc<UsbMscDevice>, shost: *mut HkScsiHost) -> ModResult<Box<UsbStorage>> {
+        let host = ScanHost(shost);
+        try_box(UsbStorage {
+            device,
+            shost,
+            scan: DelayedWork::try_new(move || host.scan())?,
+            wq: Workqueue::try_new("usb_stor_scan", HK_WQ_UNBOUND)?,
+        })
+    }
+
     /// # Safety
     /// Invoked on unbind/disconnect of a mass-storage interface.
     unsafe extern "C" fn usb_storage_remove(bound: *mut c_void) {
@@ -676,6 +713,13 @@ mod ko {
         }
         // SAFETY: `bound` is a live `UsbStorage` exclusively unbinding.
         let b = unsafe { &mut *bound.cast::<UsbStorage>() };
+        // Linux quiesce_and_remove_host: a device that is gone gets no more
+        // commands or recovery delays, then the scan is cancelled or waited
+        // for. It takes no lock of this interface, whose lock we hold
+        if b.disconnected() {
+            b.device.disconnect();
+        }
+        b.wq.cancel_delayed_sync(&b.scan);
         let shost = core::mem::replace(&mut b.shost, core::ptr::null_mut());
         if !shost.is_null() {
             // SAFETY: remove SCSI host first, then disconnect transport, then release host ref.

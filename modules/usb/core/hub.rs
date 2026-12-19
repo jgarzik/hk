@@ -898,8 +898,9 @@ pub mod imp {
                 // Offload initial port enumeration onto `usb_hub_wq` (fresh
                 // 16 KiB kernel stack) and wait synchronously so caller stack
                 // depth (`finit_module` / sysfs `bind`) stays shallow while
-                // preserving exact synchronous uevent ordering
-                // (`add@/usbN -> add@/block/sdX -> bind@`).
+                // the devices are there when the controller's probe returns
+                // (`add@/usbN -> bind@`). No probe below may wait long: the
+                // ports after it wait too.
                 let h = hub.clone();
                 let d = done.clone();
                 if let Ok(scan_work) = Work::try_new(move || {

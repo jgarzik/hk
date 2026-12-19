@@ -5894,7 +5894,7 @@ the caller's buffer and the URB's are never the device's after it.
 | `Urb.st` (`urb.rs`; Linux urb->status, actual_length, unlinked, hcpriv) | `IrqSpinlock` | any context | leaf: under `Xhci.lock` (the length measured from an event) or alone (submit, giveback, the buffer copies, which only happen while the URB is not queued) |
 | `GivebackBh.list` (`hcd.rs`; Linux giveback_urb_bh.lock) | `IrqSpinlock<ArcList<Urb>>` | any context | leaf, under `Xhci.lock`: given-back URBs; the `usb_bh` work takes the whole list out under it and runs the completion handlers with nothing held. A work queued while running runs again (WORK_RERUN), as Linux's re-queues itself |
 | `FtdiGlobals.port` (`modules/usb/serial/ftdi_sio/lib.rs`; Linux usb_serial_port.lock) | `IrqSpinlock<PortState>` | any context | The USB serial port's device (slot, bulk OUT endpoint; none while no FTDI port is bound), its heap-backed write FIFO (4 KiB, Linux write_fifo), its write URB and busy flag (Linux write_urbs[0], USB_SERIAL_WRITE_BUSY). Leaf: the console write (under `OUTPUT_LOCK`, interrupt handlers included) queues into the FIFO under it, dropping what does not fit (Linux kfifo_in_locked), and asks the tick to kick the console (`console_defer_kick`, 3.6); tty writes (`ftdi_tty_write`, thread context) queue into the FIFO under it and schedule `write_work` after releasing it; the tick's kick checks it and queues `write_work` after releasing it; `write_start` (on `SYSTEM_WQ`, or the URB's completion handler in `usb_bh`) takes a chunk out and marks the URB busy under it (Linux kfifo_out_locked), then wakes TTY writers (when below `WAKEUP_CHARS`) and fills/submits the URB with it released (`Urb.st`, `Xhci.lock`); the completion handler clears busy under it. Probe and remove take it alone (remove after `TtyHandle::hangup` and `ConsoleHandle` drop released `CONSOLE_REGISTRY`), remove taking the URB out, waking writers, and poisoning the URB (`hk_usb_urb_poison`) with it released. Nothing on the transfer path prints: xHCI tracing goes to the dynamic `xhci-hcd` tracepoint system, and a failed transfer is reported once (`err_once`), so the console never queues its own transfers' messages forever |
-| `UsbHub.state` (`modules/usb/core/hub.rs`; Linux `hub->lock` / per-port lock) | sleeping `SleepMutex<HubState>` | thread only (`hub_probe`, `hub_event` on `usb_hub_wq`, `hub_remove`) | serializes port scans, hotplug connects/disconnects, and hub teardown. Root-hub initial `scan_initial()` is offloaded to `usb_hub_wq` with a synchronous `Completion` to keep caller stack depth shallow while preserving synchronous uevent ordering. Always taken parent-before-child; never held across `usb_poison_urb`, `unregister_rh_notify`, or `work.flush()`. Order: parent `Device.lock` -> `UsbHub.state` -> child `Device.lock` -> child `UsbHub.state` / `Xhci.mutex` |
+| `UsbHub.state` (`modules/usb/core/hub.rs`; Linux `hub->lock` / per-port lock) | sleeping `SleepMutex<HubState>` | thread only (`hub_probe`, `hub_event` on `usb_hub_wq`, `hub_remove`) | serializes port scans, hotplug connects/disconnects, and hub teardown. Root-hub initial `scan_initial()` is offloaded to `usb_hub_wq` with a synchronous `Completion` to keep caller stack depth shallow while the USB devices are there when the controller's probe returns. Always taken parent-before-child; never held across `usb_poison_urb`, `unregister_rh_notify`, or `work.flush()`. Order: parent `Device.lock` -> `UsbHub.state` -> child `Device.lock` -> child `UsbHub.state` / `Xhci.mutex` |
 | `UsbDevState.async_state` (`modules/usb/core/devio.rs`; Linux `ps->lock`) | `IrqSpinlock<AsyncState>` | thread (`usbfs` syscalls/poll/close) and `usb_bh` (URB completion callback) | leaf: intrusive `AsyncList`s `pending` and `completed`; zero allocations under lock; `ps.wait.wake_all()` always called after dropping it |
 | `UsbDevState.ifclaimed`, `UsbDevNode.{intfs,open_files}`, `UsbCoreGlobals.{dynids,usbfs_claims}` (`modules/usb/core/{devio,lib}.rs`) | sleeping `SleepMutex` | thread only | `usbfs_claims` maps claimed interface `HkDevice` pointer key -> `(Weak<UsbDevState>, ifno)` without dereferencing driver private data across unbind; `dynids` holds `new_id`/`remove_id` dynamic USB IDs; `open_files` tracks open `/dev/bus/usb/BBB/DDD` fds for disconnect wakeup (snapshot cloned and lock dropped before poisoning URBs); `intfs` holds child interface refs; `ifclaimed` is never held across `driver_probe_device` or `device_release_driver`; `UsbDevNode.chardev` (`SpinLock<Option<CharDevRegistration>>`) is always taken and dropped unlocked |
 
@@ -5912,14 +5912,21 @@ PCI device's lock: the root hub `usb1`, its generic driver's probe
 adding the interfaces under `usb1`'s device lock, then each port's
 device the same way, so device locks nest PCI function -> usb_device ->
 interface (parent before child, as Linux); interface drivers' probes
-(usb-storage's SCSI scan) submit URBs under them.
+(usb-storage's Get Max LUN) submit URBs under them.
+
+usb-storage scans its SCSI host from a delayed work (Linux
+usb_stor_scan_dwork) on a workqueue of the device's own, with no lock
+held: a disk may spin up for minutes. The scan takes `ScsiHostDev.scan`
+and the locks of the SCSI devices it adds, never the USB interface's. So
+the interface's remove, under that lock, can cancel the work or wait for
+it (`cancel_delayed_sync`) before it removes the host.
 
 Unbinding the xHCI runs the same nesting top-down (Linux
 usb_remove_hcd): under the PCI device's lock each USB device is
 deleted, the root hub last; its generic driver's release, under its
 lock, deletes the interfaces, whose drivers' removes run under the
-interface's lock (usb-storage: the disk's `open_mutex` for
-del_gendisk, then `UsbMscDevice.state`; ftdi_sio: `CONSOLE_REGISTRY`,
+interface's lock (usb-storage: `UsbMscDevice.state`, the wait for the
+scan, then the disk's `open_mutex` for del_gendisk; ftdi_sio: `CONSOLE_REGISTRY`,
 then `PORT`, then the write URB's poisoning, then `PORT_DEV`). The controller is then stopped: each
 slot disabled (`Xhci.mutex`, a Disable Slot command, its TDs given
 back with Shutdown), then halted and reset under `Xhci.lock`, which
