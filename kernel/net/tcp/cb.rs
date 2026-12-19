@@ -1006,6 +1006,9 @@ pub struct TcpCb {
     pub(super) collapse_credit: u32,
     /// A listener's child not accepted yet (Linux: no sk_socket)
     pub unaccepted: bool,
+    /// The rate cwnd allows, bytes/s (Linux sk_pacing_rate, which hk
+    /// computes but does not pace by)
+    pub(super) pacing_rate: u64,
     /// No more data will be read (close or SHUT_RD): new data in
     /// FIN_WAIT_1/2 resets the connection (Linux tcp_rcv_state_process)
     pub rcv_shut: bool,
@@ -1298,6 +1301,7 @@ impl TcpCb {
             rcvq_space: Default::default(),
             collapse_credit: 0,
             unaccepted: false,
+            pacing_rate: u64::MAX,
             rcv_shut: Default::default(),
             snd_wscale: Default::default(),
             rcv_wscale: Default::default(),

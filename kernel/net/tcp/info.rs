@@ -3,10 +3,9 @@
 //!
 //! `struct tcp_info` is laid out field by field in its uapi order (280
 //! bytes, the current Linux size; getsockopt truncates to the caller's
-//! length like Linux). Fields hk has no counterpart for (pacing,
-//! delivery rate, ECN) are 0, or ~0 for the pacing rates as Linux
-//! reports without pacing. cwnd, ssthresh and delivered are packets,
-//! as Linux keeps them.
+//! length like Linux). Fields hk has no counterpart for (delivery rate,
+//! ECN) are 0, tcpi_max_pacing_rate ~0 (no SO_MAX_PACING_RATE). cwnd,
+//! ssthresh and delivered are packets, as Linux keeps them.
 
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -124,7 +123,7 @@ pub fn tcp_info(cb: &TcpCb, now: u64) -> Vec<u8> {
     b.u32(cb.rcv_rtt.rtt_us >> 3);
     b.u32(cb.rcvq_space.space);
     b.u32(st.total_retrans);
-    b.u64(u64::MAX); // pacing_rate
+    b.u64(cb.pacing_rate);
     b.u64(u64::MAX); // max_pacing_rate
     b.u64(st.bytes_acked);
     b.u64(st.bytes_received);

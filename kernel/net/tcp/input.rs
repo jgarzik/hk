@@ -273,6 +273,7 @@ impl TcpCb {
         if self.srtt_us == 0 {
             self.set_rto_fallback();
         }
+        self.update_pacing_rate();
         self.live.backoff.set(0);
         self.rtx_stamp = None;
         self.live.tmr.set(None);

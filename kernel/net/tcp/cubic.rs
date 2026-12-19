@@ -6,8 +6,7 @@
 //! Linux's tcp_jiffies32 is hk's ms clock (HZ 1000, so HZ / 32 is 31 and
 //! usecs_to_jiffies rounds up to ms); bictcp_clock_us is tcp_mstamp
 //! and the ACK's RTT the us sample of tcp_clean_rtx_queue, as Linux. No
-//! pacing: hystart_ack_delay is 0 and the ACK-train threshold is half
-//! the minimum delay.
+//! pacing (SK_PACING_NONE): the ACK-train threshold is halved.
 
 use super::cb::{TcpCb, before};
 use super::cong::{AckSample, CaEvent, CongOps, reno_undo_cwnd};
@@ -40,6 +39,8 @@ const HYSTART: bool = true;
 const HYSTART_DETECT: u32 = HYSTART_ACK_TRAIN | HYSTART_DELAY;
 const HYSTART_LOW_WINDOW: u32 = 16;
 const HYSTART_ACK_DELTA_US: i32 = 2000;
+/// Linux sk_gso_max_size: GSO_LEGACY_MAX_SIZE less MAX_TCP_HEADER + 1
+const GSO_MAX_SIZE: u64 = 65536 - 321;
 
 /// Scale factors cubictcp_register precomputes: 8 * (1024 + beta) / 3 /
 /// (1024 - beta), 1024 * c / rtt, and 2^40 / (bic_scale * 10) for a
@@ -242,6 +243,15 @@ impl Cubic {
         ca.sample_cnt = 0;
     }
 
+    /// Linux hystart_ack_delay: an ACK of segments sent and received in
+    /// batches (TSO, GRO) comes later, by up to four of them at the
+    /// current rate, at most 1 ms
+    fn hystart_ack_delay(tp: &TcpCb) -> u32 {
+        (GSO_MAX_SIZE * 4 * 1_000_000)
+            .checked_div(tp.pacing_rate)
+            .map_or(0, |d| d.min(1000) as u32)
+    }
+
     /// Linux hystart_update: leave slow start at the ACK train's end
     /// or once the round's delay rises
     fn hystart_update(tp: &mut TcpCb, delay: u32) {
@@ -254,11 +264,12 @@ impl Cubic {
         }
         if HYSTART_DETECT & HYSTART_ACK_TRAIN != 0 {
             let now = tp.mstamp_us();
+            let cushion = Self::hystart_ack_delay(tp);
             let ca = &mut tp.cong.ca.cubic;
             if (now.wrapping_sub(ca.last_ack) as i32) <= HYSTART_ACK_DELTA_US {
                 ca.last_ack = now;
-                // No pacing: no ACK delay cushion, half the delay
-                let threshold = ca.delay_min >> 1;
+                // SK_PACING_NONE: half of it
+                let threshold = ca.delay_min.saturating_add(cushion) >> 1;
                 if now.wrapping_sub(ca.round_start) > threshold {
                     ca.found = true;
                     tp.net_stat(LINUX_MIB_TCPHYSTARTTRAINDETECT);
@@ -579,6 +590,26 @@ mod tests {
         }
         assert!(tp.cong.ca.cubic.found);
         assert_eq!(tp.cong.snd_ssthresh(), 32);
+    }
+
+    /// Linux hystart_ack_delay: a low rate allows for late ACKs of
+    /// batched segments, by 1 ms at most, halved with the delay
+    #[test]
+    fn hystart_ack_train_cushion() {
+        for (rate, found) in [(u64::MAX, true), (1 << 20, false)] {
+            let mut tp = cb();
+            tp.cong.set_cwnd(32);
+            tp.snd_max = tp.snd_max.wrapping_add(64_000);
+            tp.pacing_rate = rate;
+            tp.tick(1000);
+            tp.cong.ca.cubic.end_seq = tp.snd_max;
+            tp.cong.ca.cubic.round_start = tp.mstamp_us();
+            tp.cong.ca.cubic.last_ack = tp.mstamp_us();
+            // Just past half of a 1.9 ms RTT, not of 2.9 ms
+            tp.tick(1001);
+            sample(&mut tp, 1900);
+            assert_eq!(tp.cong.ca.cubic.found, found, "rate {rate}");
+        }
     }
 
     #[test]

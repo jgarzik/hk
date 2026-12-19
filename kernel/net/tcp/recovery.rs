@@ -927,6 +927,24 @@ impl TcpCb {
         } else if self.may_raise_cwnd(f) {
             self.cong_avoid(ack, acked_sacked);
         }
+        self.update_pacing_rate();
+    }
+
+    /// Linux tcp_update_pacing_rate: cwnd (or what is in flight) per
+    /// SRTT, 200 % of it in slow start far from its end, else 120 %
+    /// (tcp_pacing_ss_ratio, tcp_pacing_ca_ratio)
+    pub(super) fn update_pacing_rate(&mut self) {
+        let cwnd = self.cong.snd_cwnd();
+        let ratio = if cwnd < self.cong.snd_ssthresh() / 2 {
+            200
+        } else {
+            120
+        };
+        let rate = u64::from(self.live.mss.get())
+            .wrapping_mul((1_000_000 / 100) << 3)
+            .wrapping_mul(ratio)
+            .wrapping_mul(u64::from(cwnd.max(self.packets_out)));
+        self.pacing_rate = rate.checked_div(u64::from(self.srtt_us)).unwrap_or(rate);
     }
 
     /// Linux tcp_xmit_recovery: with cwnd updated, F-RTO's new data or
