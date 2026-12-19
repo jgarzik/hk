@@ -13,7 +13,7 @@ use crate::net::NetNamespace;
 use crate::net::arp::arp_tbl;
 use crate::net::device::NetDevice;
 use crate::net::inet::fib::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RouteType};
-use crate::net::neigh::{Key, NeighInfo, Neighbour, nud, upd};
+use crate::net::neigh::{Key, NeighInfo, Neighbour, ntf, nud, upd};
 use crate::net::netlink::attr::{Attrs, NlBuf, align, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::policy::{Attr, DEPRECATED_STRICT, Kind, LIBERAL, Policy, table, with};
 use crate::net::netlink::{
@@ -50,8 +50,8 @@ pub const NDA_MAX: u16 = 16;
 pub const NTF_USE: u32 = 0x01;
 pub const NTF_PROXY: u32 = 0x08;
 const NTF_EXT_SHIFT: u32 = 8;
-const NTF_MANAGED: u32 = 1 << NTF_EXT_SHIFT;
-const NTF_EXT_VALIDATED: u32 = 4 << NTF_EXT_SHIFT;
+/// What ndm_flags holds
+const NTF_OLD_MASK: u32 = 0xff;
 
 /// NTF_EXT_MASK: managed, locked, externally validated
 const NTF_EXT_MASK: u64 = 7;
@@ -100,13 +100,13 @@ const NEIGH_NLMSG_SIZE: usize = msg_size(
 );
 
 /// struct ndmsg bytes
-fn ndmsg_hdr(ifindex: u32, state: u16, flags: u8) -> [u8; NDMSG_LEN] {
+fn ndmsg_hdr(ifindex: u32, state: u16, flags: u8, ty: u8) -> [u8; NDMSG_LEN] {
     let mut h = [0u8; NDMSG_LEN];
     h[0] = AF_INET;
     h[4..8].copy_from_slice(&ifindex.to_ne_bytes());
     h[8..10].copy_from_slice(&state.to_ne_bytes());
     h[10] = flags;
-    h[11] = RouteType::Unicast as u8;
+    h[11] = ty;
     h
 }
 
@@ -120,7 +120,12 @@ pub fn fill_neigh(
     seq: u32,
     pid: u32,
 ) -> Result<(), KernelError> {
-    let h = ndmsg_hdr(e.ifindex, u16::from(e.state), 0);
+    let h = ndmsg_hdr(
+        e.ifindex,
+        u16::from(e.state),
+        (e.flags & NTF_OLD_MASK) as u8,
+        e.ty,
+    );
     let m = nb.msg_put(ty, flags, seq, pid, &h)?;
     match neigh_attrs(nb, e) {
         Ok(()) => {
@@ -151,6 +156,10 @@ fn neigh_attrs(nb: &mut NlBuf<'_>, e: &NeighInfo) -> Result<(), KernelError> {
     if e.protocol != 0 {
         nb.put(NDA_PROTOCOL, &[e.protocol])?;
     }
+    let ext = e.flags >> NTF_EXT_SHIFT;
+    if ext != 0 {
+        nb.put_u32(NDA_FLAGS_EXT, ext)?;
+    }
     Ok(())
 }
 
@@ -165,8 +174,12 @@ pub fn fill_pneigh(
     pid: u32,
 ) -> Result<(), KernelError> {
     let f = pn.flags();
-    // ndm_flags holds the low byte (Linux NTF_OLD_MASK)
-    let h = ndmsg_hdr(pn.ifindex(), 0, (f & 0xff) as u8 | NTF_PROXY as u8);
+    let h = ndmsg_hdr(
+        pn.ifindex(),
+        0,
+        (f & NTF_OLD_MASK) as u8 | NTF_PROXY as u8,
+        RouteType::Unicast as u8,
+    );
     let m = nb.msg_put(ty, flags, seq, pid, &h)?;
     let r = (|| {
         nb.put(NDA_DST, &pn.key[..KEY_LEN])?;
@@ -280,6 +293,17 @@ fn nd_dev(net: &NetNamespace, i: u32) -> Result<Option<Arc<NetDevice>>, KernelEr
     }
 }
 
+/// NTF_EXT_VALIDATED, if among `f`, finds a valid state: the one asked
+/// for, or the one USE and MANAGED leave the entry in, `left`
+fn can_validate(f: u32, asked: u8, left: u8) -> bool {
+    let state = if f & (NTF_USE | ntf::MANAGED) != 0 {
+        left
+    } else {
+        asked
+    };
+    f & ntf::EXT_VALIDATED == 0 || state & nud::VALID != 0
+}
+
 /// RTM_NEWNEIGH (Linux neigh_add; RTNL held by the caller)
 pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(), KernelError> {
     let r = ndmsg(p, LIBERAL, ext)?;
@@ -302,7 +326,7 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
     let key = key_of(r.family, dst, ext, "Invalid network address")?;
     let state = r.state as u8; // ndm_state is a u16 holding a u8 state
     if ndm_flags & NTF_PROXY != 0 {
-        if ndm_flags & (NTF_MANAGED | NTF_EXT_VALIDATED) != 0 {
+        if ndm_flags & (ntf::MANAGED | ntf::EXT_VALIDATED) != 0 {
             ext.msg("Invalid NTF_* flag combination");
             return Err(KernelError::InvalidArgument);
         }
@@ -322,14 +346,31 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
         Some(l) => Some(lladdr_of(l).ok_or(KernelError::InvalidArgument)?),
     };
     let tbl = arp_tbl();
-    let mut flags = upd::ADMIN | upd::OVERRIDE;
+    let mut flags = upd::ADMIN | upd::OVERRIDE | upd::OVERRIDE_ISROUTER;
     let n = match tbl.lookup(&dev, &key) {
         None if nlflags & NLM_F_CREATE == 0 => return Err(KernelError::NotFound),
-        None => tbl.create(&dev, &key, state & nud::PERMANENT != 0)?,
+        None => {
+            let perm = state & nud::PERMANENT != 0;
+            if perm && ndm_flags & ntf::MANAGED != 0 {
+                ext.msg("Invalid NTF_* flag for permanent entry");
+                return Err(KernelError::InvalidArgument);
+            }
+            // USE and MANAGED would leave it without a valid state
+            if !can_validate(ndm_flags, state, nud::NONE) {
+                ext.msg("Cannot create externally validated neighbor with an invalid state");
+                return Err(KernelError::InvalidArgument);
+            }
+            let keep = ndm_flags & (ntf::NO_GC | ntf::MANAGED);
+            tbl.create_with(&dev, &key, keep, perm || keep & ntf::NO_GC != 0)?
+        }
         Some(_) if nlflags & NLM_F_EXCL != 0 => return Err(KernelError::AlreadyExists),
         Some(n) => {
+            if !can_validate(ndm_flags, state, n.state() & !nud::PERMANENT) {
+                ext.msg("Cannot mark neighbor as externally validated with an invalid state");
+                return Err(KernelError::InvalidArgument);
+            }
             if nlflags & NLM_F_REPLACE == 0 {
-                flags &= !upd::OVERRIDE;
+                flags &= !(upd::OVERRIDE | upd::OVERRIDE_ISROUTER);
             }
             n
         }
@@ -337,8 +378,16 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
     if protocol != 0 {
         n.set_protocol(protocol);
     }
-    if ndm_flags & NTF_USE != 0 {
-        flags |= upd::USE;
+    for (n, u) in [
+        (ntf::EXT_LEARNED, upd::EXT_LEARNED),
+        (ntf::ROUTER, upd::ISROUTER),
+        (ntf::MANAGED, upd::MANAGED),
+        (NTF_USE, upd::USE),
+        (ntf::EXT_VALIDATED, upd::EXT_VALIDATED),
+    ] {
+        if ndm_flags & n != 0 {
+            flags |= u;
+        }
     }
     let r = tbl.update(&n, ll, state, flags, sk.portid());
     if let Err(e) = r {
@@ -349,7 +398,7 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
         // A non-administrative refusal cannot happen here (ADMIN)
         return Err(e);
     }
-    if ndm_flags & NTF_USE != 0 {
+    if ndm_flags & (NTF_USE | ntf::MANAGED) != 0 {
         tbl.event_send(&n);
     }
     Ok(())

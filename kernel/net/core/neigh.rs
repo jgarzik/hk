@@ -102,11 +102,32 @@ pub mod upd {
     pub const OVERRIDE: u32 = 1 << 0;
     /// Different address in a connected state: keep it, go STALE
     pub const WEAK_OVERRIDE: u32 = 1 << 1;
+    /// What ISROUTER says replaces NTF_ROUTER
+    pub const OVERRIDE_ISROUTER: u32 = 1 << 2;
     /// User-triggered (NTF_USE): only drops PERMANENT, then resolution
     /// is started by the caller
-    pub const USE: u32 = 1 << 4;
+    pub const USE: u32 = 1 << 3;
+    /// The table keeps it resolved (NTF_MANAGED); otherwise as USE
+    pub const MANAGED: u32 = 1 << 4;
+    pub const EXT_LEARNED: u32 = 1 << 5;
+    pub const ISROUTER: u32 = 1 << 6;
+    pub const EXT_VALIDATED: u32 = 1 << 8;
     /// Administrative change (netlink): may touch PERMANENT/NOARP
     pub const ADMIN: u32 = 1 << 31;
+}
+
+/// What an entry keeps of NTF_* (ndm_flags) and NTF_EXT_* (NDA_FLAGS_EXT,
+/// from bit 8)
+pub mod ntf {
+    /// Told by a control plane: never collected
+    pub const EXT_LEARNED: u32 = 0x10;
+    pub const ROUTER: u32 = 0x80;
+    /// Probed by the table to stay resolved
+    pub const MANAGED: u32 = 1 << 8;
+    /// Known good elsewhere: never collected, STALE when probes fail
+    pub const EXT_VALIDATED: u32 = 4 << 8;
+    /// Those that keep an entry off the gc list
+    pub const NO_GC: u32 = EXT_LEARNED | EXT_VALIDATED;
 }
 
 /// Link-layer address (Ethernet; IPv6 over Ethernet uses the same)
@@ -330,6 +351,8 @@ pub struct NState {
     pub used: u64,
     /// Timer deadline (IN_TIMER states)
     pub timer: Option<u64>,
+    /// `ntf` bits (Linux neigh->flags)
+    pub flags: u32,
 }
 
 impl NState {
@@ -344,6 +367,7 @@ impl NState {
             confirmed: now.saturating_sub(base_reachable.saturating_mul(2)),
             used: now,
             timer: None,
+            flags: 0,
         }
     }
 
@@ -437,9 +461,13 @@ impl NState {
             next = now + p.retrans();
         }
         if self.state & (nud::INCOMPLETE | nud::PROBE) != 0 && self.probes >= self.max_probes(p) {
-            self.state = nud::FAILED;
             self.updated = now;
             self.timer = None;
+            if self.state == nud::PROBE && self.flags & ntf::EXT_VALIDATED != 0 {
+                self.state = nud::STALE;
+                return (Act::None, true);
+            }
+            self.state = nud::FAILED;
             return (Act::Fail, true);
         }
         self.timer = (self.state & nud::IN_TIMER != 0).then(|| next.max(now + 10));
@@ -449,13 +477,52 @@ impl NState {
         (Act::None, notify)
     }
 
-    /// New information (Linux __neigh_update): `ll` = advertised
+    /// Replace the bits of `mask` in the flags; whether any changed
+    fn set_flags(&mut self, mask: u32, to: u32) -> bool {
+        let old = self.flags;
+        self.flags = old & !mask | to & mask;
+        self.flags != old
+    }
+
+    /// New information (Linux __neigh_update): an administrative one
+    /// sets the flags too, even if the rest is refused. Returns
+    /// `change`'s verdict and whether to announce the entry.
+    pub fn update(
+        &mut self,
+        p: &Parms,
+        ll: Option<Lladdr>,
+        new: u8,
+        flags: u32,
+        now: u64,
+    ) -> (Result<Act, KernelError>, bool) {
+        let mut told = false;
+        if flags & upd::ADMIN != 0 {
+            // neigh_update_flags
+            let mut to = 0;
+            for (u, n) in [
+                (upd::EXT_LEARNED, ntf::EXT_LEARNED),
+                (upd::MANAGED, ntf::MANAGED),
+                (upd::EXT_VALIDATED, ntf::EXT_VALIDATED),
+            ] {
+                if flags & u != 0 {
+                    to |= n;
+                }
+            }
+            told = self.set_flags(ntf::NO_GC | ntf::MANAGED, to);
+        }
+        match self.change(p, ll, new, flags, now) {
+            Ok((act, notify)) => (Ok(act), told | notify),
+            Err(e) => (Err(e), told),
+        }
+    }
+
+    /// The change of state and address: `ll` = advertised
     /// address (None: keep the cached one), `new` = target state, `p`
     /// the entry's parameters. Returns the action and whether the
     /// change is announced; EPERM for a non-administrative change of a
     /// NOARP or PERMANENT entry, EINVAL for a valid state without any
     /// address.
-    pub fn update(
+    fn change(
         &mut self,
         p: &Parms,
         ll: Option<Lladdr>,
@@ -467,7 +534,7 @@ impl NState {
         if flags & upd::ADMIN == 0 && old & (nud::NOARP | nud::PERMANENT) != 0 {
             return Err(KernelError::NotPermitted);
         }
-        if flags & upd::USE != 0 {
+        if flags & (upd::USE | upd::MANAGED) != 0 {
             self.state = old & !nud::PERMANENT;
             return Ok((Act::None, false));
         }
@@ -488,8 +555,10 @@ impl NState {
             self.confirmed = now;
         }
         let mut new = new;
+        let mut isrouter = flags & upd::OVERRIDE_ISROUTER != 0;
         if old & nud::VALID != 0 {
             if ll != self.ha && flags & upd::OVERRIDE == 0 {
+                isrouter = false;
                 if flags & upd::WEAK_OVERRIDE != 0 && old & nud::CONNECTED != 0 {
                     ll = self.ha;
                     new = nud::STALE;
@@ -500,9 +569,18 @@ impl NState {
                 new = old;
             }
         }
-        let notify = new != old || ll != self.ha;
+        let mut notify = new != old || ll != self.ha;
         if notify {
             self.updated = now;
+        }
+        if isrouter {
+            // neigh_update_is_router
+            let to = if flags & upd::ISROUTER != 0 {
+                ntf::ROUTER
+            } else {
+                0
+            };
+            notify |= self.set_flags(ntf::ROUTER, to);
         }
         if new != old {
             self.timer = None;
@@ -533,17 +611,22 @@ impl NState {
 
     /// Removable by GC (Linux neigh_periodic_work rule)
     pub fn stale_gc(&self, p: &Parms, now: u64) -> bool {
-        if self.state & (nud::PERMANENT | nud::IN_TIMER) != 0 {
+        if self.state & (nud::PERMANENT | nud::IN_TIMER) != 0 || self.flags & ntf::NO_GC != 0 {
             return false;
         }
         let used = self.used.max(self.confirmed);
         self.state == nud::FAILED || now >= used + p.gc_stale
     }
 
+    /// Not for the gc list (Linux neigh_update_gc_list's test)
+    fn gc_exempt(&self) -> bool {
+        self.state & nud::PERMANENT != 0 || self.flags & ntf::NO_GC != 0
+    }
+
     /// Removable under memory pressure (Linux neigh_forced_gc rule:
     /// not updated within the last 5 s)
     pub fn forced_gc(&self, now: u64) -> bool {
-        if self.state & nud::PERMANENT != 0 {
+        if self.gc_exempt() {
             return false;
         }
         self.state == nud::FAILED || self.state == nud::NOARP || now >= self.updated + 5000
@@ -563,6 +646,12 @@ pub struct NeighOps {
     pub family: u8,
     /// Bytes of `Key` used
     pub key_len: usize,
+    /// The key `dev`'s entry for `key` has (arp_constructor: one entry
+    /// for all of a loopback device)
+    pub key: fn(dev: &NetDevice, key: &Key) -> Key,
+    /// A new entry's type (RTN_*), and its address if it needs no
+    /// resolution: it is NOARP then (Linux tbl->constructor)
+    pub construct: fn(dev: &NetDevice, key: &Key) -> (u8, Option<Lladdr>),
     /// Bucket hash of `key` on `dev` (Linux neigh_table.hash); the top
     /// bits pick the bucket
     pub hash: fn(key: &Key, dev: &NetDevice, rnd: &[u32; HASH_RND]) -> u32,
@@ -659,6 +748,10 @@ pub struct Neighbour {
     /// On the table's gc list (Linux neigh->gc_list)
     gc_list: Link,
     gc_owner: Owner,
+    /// On the table's list of managed entries (Linux
+    /// neigh->managed_list)
+    managed_list: Link,
+    managed_owner: Owner,
     /// Freed a grace period after it leaves the hash (Linux neigh->rcu)
     rcu: RcuHead,
     /// Its state machine's timer (Linux neigh->timer): a pending arm
@@ -667,12 +760,15 @@ pub struct Neighbour {
     tbl: &'static NeighTable,
     pub key: Key,
     pub dev: Arc<NetDevice>,
+    /// Its address's type, RTN_* (Linux neigh->type)
+    ty: u8,
     inner: Mutex<Inner>,
 }
 
 crate::hadapter!(NeighHashLink, Neighbour, hash);
 crate::owned_adapter!(pub NeighDevLink, Neighbour, dev_list, dev_owner);
 crate::owned_adapter!(NeighGcLink, Neighbour, gc_list, gc_owner);
+crate::owned_adapter!(NeighManagedLink, Neighbour, managed_list, managed_owner);
 crate::rcu_head!(Neighbour, rcu);
 
 impl Drop for Neighbour {
@@ -688,6 +784,10 @@ impl Drop for Neighbour {
 pub struct NeighInfo {
     pub key: Key,
     pub ifindex: u32,
+    /// RTN_* of the key
+    pub ty: u8,
+    /// `ntf` bits
+    pub flags: u32,
     pub state: u8,
     pub ha: Lladdr,
     pub probes: u32,
@@ -699,14 +799,17 @@ pub struct NeighInfo {
     pub protocol: u8,
 }
 
-/// The data of a table's lock (Linux tbl->lock): the gc list, and the
-/// proof its holder writes the hash chains and the devices' lists
+/// The data of a table's lock (Linux tbl->lock): the gc list, the
+/// managed entries, and the proof its holder writes the hash chains and
+/// the devices' lists
 ///
 /// # Invariants
 /// One value exists: `NeighTable::new` makes it, once (`MADE`).
 pub struct TblLocked {
     /// Entries GC may free, oldest first (Linux tbl->gc_list)
     gc_list: OwnedList<NeighGcLink>,
+    /// Entries `managed_work` keeps resolved (Linux tbl->managed_list)
+    managed: OwnedList<NeighManagedLink>,
 }
 
 // SAFETY: one value exists (type invariant), reachable only through
@@ -800,6 +903,9 @@ pub struct NeighTable {
     proxy_timer: Alarm,
     /// neigh_periodic_work (Linux tbl->gc_work), set by `start`
     gc_work: spin::Once<Arc<IrqSpinlock<DelayedWork>>>,
+    /// Probes the managed entries (Linux tbl->managed_work), set by
+    /// `start`
+    managed_work: spin::Once<Arc<IrqSpinlock<DelayedWork>>>,
 }
 
 /// Milliseconds on the monotonic clock
@@ -844,6 +950,7 @@ impl NeighTable {
             // INVARIANT: the one value (MADE)
             lock: Mutex::new(TblLocked {
                 gc_list: OwnedList::new(),
+                managed: OwnedList::new(),
             }),
             nht: RcuArc::new(nht),
             entries: AtomicUsize::new(0),
@@ -853,12 +960,18 @@ impl NeighTable {
             proxy: Mutex::new(SkbHead::new()),
             proxy_timer: Alarm::new(ops.proxy_timer),
             gc_work: spin::Once::new(),
+            managed_work: spin::Once::new(),
         }
     }
 
     /// Start periodic GC (Linux neigh_table_init's first
     /// queue_delayed_work of gc_work)
     pub fn start(&'static self) {
+        self.managed_work.call_once(|| {
+            crate::util::kalloc::arc_nofail(IrqSpinlock::new(DelayedWork::new(move || {
+                self.managed_probe();
+            })))
+        });
         let w = self.gc_work.call_once(|| {
             crate::util::kalloc::arc_nofail(IrqSpinlock::new(DelayedWork::new(move || {
                 self.periodic_work();
@@ -926,10 +1039,23 @@ impl NeighTable {
         key: &Key,
         exempt: bool,
     ) -> Result<Arc<Neighbour>, KernelError> {
+        self.create_with(dev, key, 0, exempt)
+    }
+
+    /// `create`, a new entry with the `ntf` bits `flags` (Linux
+    /// ___neigh_create)
+    pub fn create_with(
+        &'static self,
+        dev: &Arc<NetDevice>,
+        key: &Key,
+        flags: u32,
+        exempt: bool,
+    ) -> Result<Arc<Neighbour>, KernelError> {
+        let key = &(self.ops.key)(dev, key);
         if let Some(n) = self.lookup(dev, key) {
             return Ok(n);
         }
-        let n = self.alloc(dev, key, exempt)?;
+        let n = self.alloc(dev, key, flags, exempt)?;
         let (r, lost) = self.insert(n, exempt);
         // A losing entry's last reference, after the unlock
         drop(lost);
@@ -942,6 +1068,7 @@ impl NeighTable {
         &'static self,
         dev: &Arc<NetDevice>,
         key: &Key,
+        flags: u32,
         exempt: bool,
     ) -> Result<Arc<Neighbour>, KernelError> {
         let now = now_ms();
@@ -958,6 +1085,13 @@ impl NeighTable {
                 return Err(KernelError::NoBufferSpace);
             }
         }
+        let (ty, fixed) = (self.ops.construct)(dev, key);
+        let mut st = NState::new(now, (self.ops.parms)(dev).val(var::BASE_REACHABLE_TIME));
+        st.flags = flags;
+        if let Some(ha) = fixed {
+            st.state = nud::NOARP;
+            st.ha = ha;
+        }
         // Counted first: a failed allocation drops the entry, whose
         // drop uncounts it
         self.entries.fetch_add(1, Relaxed);
@@ -968,13 +1102,16 @@ impl NeighTable {
                 dev_owner: Owner::new(),
                 gc_list: Link::new(),
                 gc_owner: Owner::new(),
+                managed_list: Link::new(),
+                managed_owner: Owner::new(),
                 rcu: RcuHead::new(),
                 timer: ArcTimer::new(neigh_timer_handler),
                 tbl: self,
                 key: *key,
                 dev: dev.clone(),
+                ty,
                 inner: Mutex::new(Inner {
-                    st: NState::new(now, (self.ops.parms)(dev).val(var::BASE_REACHABLE_TIME)),
+                    st,
                     arp_queue: SkbHead::new(),
                     arp_queue_len_bytes: 0,
                     dead: true,
@@ -1026,7 +1163,14 @@ impl NeighTable {
             let n1 = n1.get();
             return unwind(Ok(n1));
         }
-        n.inner.lock().dead = false;
+        let managed = {
+            let mut i = n.inner.lock();
+            i.dead = false;
+            i.st.flags & ntf::MANAGED != 0
+        };
+        if managed {
+            self.manage(&mut o, &n);
+        }
         if !exempt {
             o.gc_list.push_back(n.clone());
         }
@@ -1051,9 +1195,11 @@ impl NeighTable {
 
     /// Only the table references `n` besides `extra` references the
     /// caller holds (Linux refcount_read(&n->refcnt) == 1): its hash
-    /// chain, its device's list and, if on it, the gc list
+    /// chain, its device's list and, if on them, the gc list and the
+    /// managed list
     fn unused(o: &TblLocked, n: &Arc<Neighbour>, extra: usize) -> bool {
-        Arc::strong_count(n) == 2 + usize::from(o.gc_list.contains(n)) + extra
+        let lists = usize::from(o.gc_list.contains(n)) + usize::from(o.managed.contains(n));
+        Arc::strong_count(n) == 2 + lists + extra
     }
 
     /// Take `n` off the gc list, mark it dead (Linux neigh_mark_dead)
@@ -1061,6 +1207,39 @@ impl NeighTable {
         i.dead = true;
         if o.gc_list.remove(n).is_some() {
             self.gc_entries.fetch_sub(1, Relaxed);
+        }
+        drop(o.managed.remove(n));
+    }
+
+    /// Put `n` on the managed list; the first one starts the probing
+    /// (Linux neigh_add_managed_list)
+    fn manage(&self, o: &mut TblLocked, n: &Arc<Neighbour>) {
+        let first = o.managed.is_empty();
+        o.managed.push_back(n.clone());
+        if let Some(w) = self.managed_work.get().filter(|_| first) {
+            SYSTEM_WQ.queue_delayed_work(w.clone(), 0);
+        }
+    }
+
+    /// Resolve every managed entry that is not, again in
+    /// interval_probe_time (Linux neigh_managed_work). Each goes to the
+    /// list's end and is probed with the table unlocked, as nothing is
+    /// sent under its lock.
+    fn managed_probe(&self) {
+        let mut o = self.lock.lock();
+        for _ in 0..o.managed.len() {
+            let Some(n) = o.managed.pop_front() else {
+                break;
+            };
+            o.managed.push_back(n.clone());
+            drop(o);
+            self.event_send(&n);
+            drop(n);
+            o = self.lock.lock();
+        }
+        if let Some(w) = self.managed_work.get().filter(|_| !o.managed.is_empty()) {
+            let ms = self.parms.val(var::INTERVAL_PROBE_TIME_MS);
+            SYSTEM_WQ.queue_delayed_work(w.clone(), crate::task::percpu::ms_to_ticks(ms));
         }
     }
 
@@ -1253,24 +1432,25 @@ impl NeighTable {
         flags: u32,
         pid: u32,
     ) -> Result<(), KernelError> {
-        let (act, gc) = {
+        let (act, changed) = {
             let mut i = n.inner.lock();
             if i.dead {
                 return Err(KernelError::NotPermitted);
             }
-            let old = i.st.state;
+            let lists = |s: &NState| (s.gc_exempt(), s.flags & ntf::MANAGED);
+            let old = lists(&i.st);
             let now = now_ms();
-            let (act, notify) = i.st.update(&self.nparms(n, now), ll, new, flags, now)?;
+            let (act, notify) = i.st.update(&self.nparms(n, now), ll, new, flags, now);
             sync_timer(n, &i.st);
             if notify {
                 n.notify(&i, crate::net::neigh_nl::RTM_NEWNEIGH, pid);
             }
-            (act, (old ^ i.st.state) & nud::PERMANENT != 0)
+            (act, lists(&i.st) != old)
         };
-        if gc {
-            self.update_gc_list(n);
+        if changed {
+            self.update_lists(n);
         }
-        self.after(n, act);
+        self.after(n, act?);
         Ok(())
     }
 
@@ -1293,15 +1473,22 @@ impl NeighTable {
         self.after(n, act);
     }
 
-    /// A PERMANENT entry leaves the gc list, another joins it at the
-    /// tail (Linux neigh_update_gc_list)
-    fn update_gc_list(&self, n: &Arc<Neighbour>) {
+    /// An entry never collected leaves the gc list, another joins it at
+    /// the tail (Linux neigh_update_gc_list); the managed list follows
+    /// the entry's flag (neigh_update_managed_list)
+    fn update_lists(&self, n: &Arc<Neighbour>) {
         let mut o = self.lock.lock();
         let i = n.inner.lock();
         if i.dead {
             return;
         }
-        let exempt = i.st.state & nud::PERMANENT != 0;
+        let exempt = i.st.gc_exempt();
+        let managed = i.st.flags & ntf::MANAGED != 0;
+        if managed && !o.managed.contains(n) {
+            self.manage(&mut o, n);
+        } else if !managed {
+            drop(o.managed.remove(n));
+        }
         let on = o.gc_list.contains(n);
         if exempt && on {
             drop(o.gc_list.remove(n));
@@ -1568,6 +1755,8 @@ impl Neighbour {
         NeighInfo {
             key: self.key,
             ifindex: self.dev.ifindex(),
+            ty: self.ty,
+            flags: s.flags,
             state: s.state,
             ha: s.ha,
             probes: s.probes,
@@ -1617,6 +1806,18 @@ mod tests {
         NState::new(100_000, 30_000)
     }
 
+    /// An update: its action and whether it is announced, or its error
+    fn up(
+        s: &mut NState,
+        ll: Option<Lladdr>,
+        new: u8,
+        flags: u32,
+        now: u64,
+    ) -> Result<(Act, bool), KernelError> {
+        let (r, notify) = s.update(&P, ll, new, flags, now);
+        r.map(|a| (a, notify))
+    }
+
     /// Run the timer at its deadlines until it stops; returns the actions
     fn run(s: &mut NState, until: u64) -> Vec<(u64, Act)> {
         let mut out = Vec::new();
@@ -1657,7 +1858,7 @@ mod tests {
         let mut s = fresh();
         s.event_send(&P, 100_000);
         assert_eq!(
-            s.update(&P, Some(MAC), nud::REACHABLE, 0, 100_200),
+            up(&mut s, Some(MAC), nud::REACHABLE, 0, 100_200),
             Ok((Act::Flush(MAC), true))
         );
         assert_eq!(s.state, nud::REACHABLE);
@@ -1667,8 +1868,7 @@ mod tests {
     #[test]
     fn reachable_ages_to_stale_then_probes() {
         let mut s = fresh();
-        s.update(&P, Some(MAC), nud::REACHABLE, upd::OVERRIDE, 100_000)
-            .unwrap();
+        up(&mut s, Some(MAC), nud::REACHABLE, upd::OVERRIDE, 100_000).unwrap();
         // Unused: REACHABLE -> STALE after the reachable time
         let acts = run(&mut s, 200_000);
         assert!(acts.iter().all(|&(t, a)| a == Act::None && t >= 130_000));
@@ -1693,12 +1893,11 @@ mod tests {
     #[test]
     fn delay_confirmed_returns_to_reachable() {
         let mut s = fresh();
-        s.update(&P, Some(MAC), nud::STALE, upd::OVERRIDE, 100_000)
-            .unwrap();
+        up(&mut s, Some(MAC), nud::STALE, upd::OVERRIDE, 100_000).unwrap();
         s.event_send(&P, 100_000);
         assert_eq!(s.state, nud::DELAY);
         // A reply confirms within the delay window
-        s.update(&P, Some(MAC), nud::REACHABLE, 0, 102_000).unwrap();
+        up(&mut s, Some(MAC), nud::REACHABLE, 0, 102_000).unwrap();
         assert_eq!(s.state, nud::REACHABLE);
         assert!(s.timer.is_some());
     }
@@ -1706,26 +1905,30 @@ mod tests {
     #[test]
     fn address_change_needs_override() {
         let mut s = fresh();
-        s.update(&P, Some(MAC), nud::REACHABLE, upd::OVERRIDE, 100_000)
-            .unwrap();
+        up(&mut s, Some(MAC), nud::REACHABLE, upd::OVERRIDE, 100_000).unwrap();
         let other = [2, 0, 0, 0, 0, 9];
         assert_eq!(
-            s.update(&P, Some(other), nud::REACHABLE, 0, 100_100),
+            up(&mut s, Some(other), nud::REACHABLE, 0, 100_100),
             Ok((Act::None, false))
         );
         assert_eq!(s.ha, MAC);
-        s.update(&P, Some(other), nud::REACHABLE, upd::OVERRIDE, 100_200)
-            .unwrap();
+        up(&mut s, Some(other), nud::REACHABLE, upd::OVERRIDE, 100_200).unwrap();
         assert_eq!(s.ha, other);
     }
 
     #[test]
     fn permanent_is_sticky() {
         let mut s = fresh();
-        s.update(&P, Some(MAC), nud::PERMANENT, upd::ADMIN | upd::OVERRIDE, 1)
-            .unwrap();
+        up(
+            &mut s,
+            Some(MAC),
+            nud::PERMANENT,
+            upd::ADMIN | upd::OVERRIDE,
+            1,
+        )
+        .unwrap();
         assert_eq!(
-            s.update(&P, Some([1; 6]), nud::REACHABLE, upd::OVERRIDE, 2),
+            up(&mut s, Some([1; 6]), nud::REACHABLE, upd::OVERRIDE, 2),
             Err(KernelError::NotPermitted)
         );
         assert_eq!(s.state, nud::PERMANENT);
@@ -1741,38 +1944,34 @@ mod tests {
     fn notify_rules() {
         let mut s = fresh();
         assert_eq!(
-            s.update(&P, None, nud::REACHABLE, 0, 1),
+            up(&mut s, None, nud::REACHABLE, 0, 1),
             Err(KernelError::InvalidArgument)
         );
         let f = upd::ADMIN | upd::OVERRIDE;
         assert_eq!(
-            s.update(&P, Some(MAC), nud::PERMANENT, f, 1),
+            up(&mut s, Some(MAC), nud::PERMANENT, f, 1),
             Ok((Act::Flush(MAC), true))
         );
         assert_eq!(
-            s.update(&P, Some(MAC), nud::PERMANENT, f, 2),
+            up(&mut s, Some(MAC), nud::PERMANENT, f, 2),
             Ok((Act::None, false))
         );
         assert_eq!(
-            s.update(&P, Some([1; 6]), nud::PERMANENT, f, 3),
+            up(&mut s, Some([1; 6]), nud::PERMANENT, f, 3),
             Ok((Act::None, true))
         );
-        assert_eq!(s.update(&P, None, nud::FAILED, f, 4), Ok((Act::None, true)));
-        assert_eq!(
-            s.update(&P, None, nud::FAILED, f, 5),
-            Ok((Act::None, false))
-        );
+        assert_eq!(up(&mut s, None, nud::FAILED, f, 4), Ok((Act::None, true)));
+        assert_eq!(up(&mut s, None, nud::FAILED, f, 5), Ok((Act::None, false)));
         // NTF_USE: PERMANENT dropped, nothing announced
-        s.update(&P, Some(MAC), nud::PERMANENT, f, 6).unwrap();
+        up(&mut s, Some(MAC), nud::PERMANENT, f, 6).unwrap();
         assert_eq!(
-            s.update(&P, None, 0, upd::ADMIN | upd::USE, 7),
+            up(&mut s, None, 0, upd::ADMIN | upd::USE, 7),
             Ok((Act::None, false))
         );
         assert_eq!(s.state, nud::NONE);
         // Timer: REACHABLE -> DELAY quietly, DELAY -> PROBE announced
         let mut s = fresh();
-        s.update(&P, Some(MAC), nud::REACHABLE, upd::OVERRIDE, 100_000)
-            .unwrap();
+        up(&mut s, Some(MAC), nud::REACHABLE, upd::OVERRIDE, 100_000).unwrap();
         s.used = 130_000;
         let t = s.timer.unwrap();
         assert_eq!(s.timer(&P, t + 1), (Act::None, false));
@@ -1782,11 +1981,54 @@ mod tests {
         assert_eq!(s.state, nud::PROBE);
     }
 
+    /// An administrative change sets the NTF_* bits, even one refused
+    /// for want of an address; others leave them
+    #[test]
+    fn flag_rules() {
+        let f = upd::ADMIN | upd::OVERRIDE;
+        let mut s = fresh();
+        let r = s.update(&P, None, nud::STALE, f | upd::EXT_LEARNED, 1);
+        assert_eq!(r, (Err(KernelError::InvalidArgument), true));
+        assert_eq!(s.flags, ntf::EXT_LEARNED);
+        assert!(s.gc_exempt() && !s.stale_gc(&P, u64::MAX / 2));
+        // Not NTF_ROUTER without OVERRIDE_ISROUTER
+        up(&mut s, Some(MAC), nud::STALE, f | upd::ISROUTER, 2).unwrap();
+        assert_eq!(s.flags, 0);
+        let r = f | upd::OVERRIDE_ISROUTER | upd::ISROUTER;
+        assert_eq!(
+            up(&mut s, Some(MAC), nud::STALE, r, 3),
+            Ok((Act::None, true))
+        );
+        assert_eq!(s.flags, ntf::ROUTER);
+        // What is learned from the network keeps them
+        up(&mut s, Some(MAC), nud::REACHABLE, upd::OVERRIDE, 4).unwrap();
+        assert_eq!(s.flags, ntf::ROUTER);
+        // MANAGED leaves the state, but for PERMANENT
+        up(&mut s, Some(MAC), nud::PERMANENT, f, 5).unwrap();
+        assert_eq!(
+            up(&mut s, None, nud::NONE, f | upd::MANAGED, 6),
+            Ok((Act::None, true))
+        );
+        assert_eq!(s.flags & ntf::MANAGED, ntf::MANAGED);
+        assert_eq!(s.state, nud::NONE);
+    }
+
+    /// A validated entry nobody answers for is STALE, not FAILED
+    #[test]
+    fn validated_outlives_probes() {
+        for (flag, end) in [(0, nud::FAILED), (upd::EXT_VALIDATED, nud::STALE)] {
+            let mut s = fresh();
+            let f = upd::ADMIN | upd::OVERRIDE | flag;
+            up(&mut s, Some(MAC), nud::PROBE, f, 100_000).unwrap();
+            run(&mut s, 200_000);
+            assert_eq!((s.state, s.timer), (end, None));
+        }
+    }
+
     #[test]
     fn gc_rules() {
         let mut s = fresh();
-        s.update(&P, Some(MAC), nud::STALE, upd::OVERRIDE, 100_000)
-            .unwrap();
+        up(&mut s, Some(MAC), nud::STALE, upd::OVERRIDE, 100_000).unwrap();
         assert!(!s.stale_gc(&P, 120_000));
         assert!(s.stale_gc(&P, 100_000 + P.gc_stale));
         assert!(!s.forced_gc(101_000));

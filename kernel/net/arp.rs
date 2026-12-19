@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::device::{NetDevice, flags};
 use crate::net::ethernet::{self, ETH_ALEN, ETH_BROADCAST, ETH_HLEN, EtherType, PktType};
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::ifaddr::{RT_SCOPE_LINK, inet_select_addr};
@@ -215,10 +215,30 @@ fn arp_fwd(net: &NetNamespace, dev: &NetDevice, sip: Ipv4Addr, tip: Ipv4Addr) ->
     ) || (!same && arp_tbl().phash.lookup(net, &neigh::key4(tip), dev))
 }
 
+/// The type of `key` on `dev`, and its hardware address if nobody is
+/// asked for it (Linux arp_constructor)
+fn arp_constructor(dev: &NetDevice, key: &neigh::Key) -> (u8, Option<Lladdr>) {
+    let a = Ipv4Addr::from_be_bytes([key[0], key[1], key[2], key[3]]);
+    let ty = match dev.net() {
+        Some(net) => net.fib.dev_addr_type(Some(dev), a),
+        None => RouteType::Unicast,
+    };
+    let silent = flags::IFF_NOARP | flags::IFF_LOOPBACK;
+    let ha = match ty {
+        RouteType::Multicast => Some(ipv4::mc_map(a)),
+        _ if dev.admin_flags() & silent != 0 => Some(dev.mac()),
+        RouteType::Broadcast => Some(dev.broadcast()),
+        _ => None,
+    };
+    (ty as u8, ha)
+}
+
 /// The ARP table hooks
 pub static ARP_OPS: NeighOps = NeighOps {
     family: 2,
     key_len: 4,
+    key: |dev, key| if dev.is_loopback() { [0; 16] } else { *key },
+    construct: arp_constructor,
     hash: arp_hash,
     solicit: arp_solicit,
     output: ipv4::ip_finish_output,

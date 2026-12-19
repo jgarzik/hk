@@ -851,7 +851,7 @@ fn neigh_output(
 }
 
 /// Ethernet address of an IPv4 multicast group (Linux ip_eth_mc_map)
-fn mc_map(a: Ipv4Addr) -> [u8; ETH_ALEN] {
+pub fn mc_map(a: Ipv4Addr) -> [u8; ETH_ALEN] {
     let o = a.octets();
     [0x01, 0x00, 0x5e, o[1] & 0x7f, o[2], o[3]]
 }

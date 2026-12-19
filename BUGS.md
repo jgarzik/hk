@@ -183,8 +183,8 @@ accept_local, log_martians, arp_filter / announce / ignore / accept /
 notify, shared_media, bootp_relay, tag, src_valid_mark,
 bc_forwarding, the IGMP knobs, drop_*, disable_xfrm / disable_policy),
 and a change sends no RTM_NEWNETCONF (hk has no netconf messages). Of the
-neighbour sysctls (`net/core/neigh_sysctl.rs`) anycast_delay,
-interval_probe_time_ms and gc_interval are kept only.
+neighbour sysctls (`net/core/neigh_sysctl.rs`) anycast_delay
+and gc_interval are kept only.
 IP options (`net/inet/options.rs`): UDP, raw, ping and TCP sockets send
 IP_OPTIONS / IP_RETOPTS, and ICMP replies, errors, TCP SYN-ACKs, accepted
 children and stateless resets echo incoming options; a received source
@@ -721,11 +721,7 @@ reproduced, cause unknown.
 
 **Location**: `net/netlink/rtnetlink.rs`, `net/core/neigh_nl.rs`, `net/devioctl.rs`
 
-Neighbour entries keep no NTF_* flags: NTF_ROUTER, NTF_EXT_LEARNED,
-NTF_MANAGED and NTF_EXT_VALIDATED of RTM_NEWNEIGH are ignored (Linux
-stores and reports them, and probes managed entries periodically);
-ndm_type is always RTN_UNICAST (Linux arp_constructor types local and
-broadcast keys) and nda_cacheinfo.ndm_refcnt 0.
+Neighbours: nda_cacheinfo.ndm_refcnt is always 0.
 Routing rules (`net/core/fib_rules.rs`): output lookups and `ip route get`
 carry TOS/DSCP, SO_MARK, owner uid, protocol and ports, while TCP
 segments sent without the socket lock's send path (retransmit timers,

@@ -1,13 +1,14 @@
 //! Neighbour (ARP) table over eth0 and QEMU slirp (hk and Linux):
 //! resolution of the gateway (/proc/net/arp, RTM_GETNEIGH), failure of
 //! an unused address after three probes, administrative entries
-//! (RTM_NEWNEIGH / RTM_DELNEIGH errors and PERMANENT state),
+//! (RTM_NEWNEIGH / RTM_DELNEIGH errors and PERMANENT state, NTF_*
+//! flags and address types),
 //! confirmation by forward progress (MSG_CONFIRM, MSG_PROBE), proxy
 //! ARP (proxy_arp, proxy_arp_pvlan, forwarding), and a table of
 //! hundreds: a multipart dump and /proc/net/arp past a page.
 
 use crate::harness::T;
-use crate::helpers::skip;
+use crate::helpers::{host_mode, skip};
 use crate::net::nl::{
     AF_INET, Msg, NLM_F_CREATE, NLM_F_EXCL, Nl, RTM_GETNEIGH, RTM_NEWNEIGH, Req, each_msg, msleep,
     net_setup_eth0, route, rxbuf,
@@ -20,6 +21,7 @@ const NLM_F_REPLACE: u16 = 0x100;
 const NDA_DST: u16 = 1;
 const NDA_LLADDR: u16 = 2;
 const NDA_CACHEINFO: u16 = 3;
+const NDA_FLAGS_EXT: u16 = 15;
 const NUD_STALE: u16 = 0x04;
 const MSG_PROBE: i32 = 0x10;
 const MSG_CONFIRM: i32 = 0x800;
@@ -51,6 +53,7 @@ pub fn run_tests() {
     test_gateway(idx);
     test_failed(idx);
     test_admin(idx);
+    test_flags(idx);
     test_confirm(idx);
     test_proxy(idx);
     test_many(idx);
@@ -235,6 +238,111 @@ fn test_admin(idx: u32) {
     t.eq(b"del", del(&mut nl), 0);
     t.eq(b"del again", del(&mut nl), ENOENT);
     t.ok(b"gone", neigh_state(&mut nl, idx, ip).is_none(), 0);
+    t.done();
+}
+
+/// (state, ndm_flags, ndm_type, NDA_FLAGS_EXT) of `ip` on `ifindex`
+fn neigh_info(nl: &mut Nl, ifindex: u32, ip: [u8; 4]) -> Option<(u16, u8, u8, u32)> {
+    let mut r = Req::new(RTM_GETNEIGH, 0, &ndmsg(AF_INET, ifindex, 0));
+    r.attr(NDA_DST, &ip);
+    let seq = nl.send(&mut r);
+    let buf = rxbuf();
+    let n = nl.recv(buf, 0).max(0) as usize;
+    let mut out = None;
+    each_msg(&buf[..n], &mut |m| {
+        if m.ty == RTM_NEWNEIGH && m.seq == seq {
+            let ext = m.attr_u32(12, NDA_FLAGS_EXT).unwrap_or(0);
+            let st = u16::from_ne_bytes([m.body[8], m.body[9]]);
+            out = Some((st, m.body[10], m.body[11], ext));
+        }
+    });
+    out
+}
+
+/// An entry keeps NTF_EXT_LEARNED, NTF_ROUTER, NTF_EXT_MANAGED and
+/// NTF_EXT_EXT_VALIDATED (the last newer than 6.8), and tells its
+/// address's type; a managed one is resolved without any traffic
+fn test_flags(idx: u32) {
+    const LEARNED: u8 = 0x10;
+    const ROUTER: u8 = 0x80;
+    const MANAGED: u32 = 1;
+    const VALIDATED: u32 = 4;
+    const UNICAST: u8 = 1;
+    const BROADCAST: u8 = 3;
+    let mut t = T::new(b"NEIGH_FLAGS");
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"netlink", false, 0);
+        return t.done();
+    };
+    let ip = [10, 0, 2, 98];
+    let put = |nl: &mut Nl, ip: [u8; 4], state: u16, flags: u8, ext: u32, ll: bool| {
+        let mut h = ndmsg(AF_INET, idx, state);
+        h[10] = flags;
+        let mut r = Req::new(RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, &h);
+        r.attr(NDA_DST, &ip);
+        if ll {
+            r.attr(NDA_LLADDR, &[2, 0, 0, 0, 0, 0x98]);
+        }
+        if ext != 0 {
+            r.attr(NDA_FLAGS_EXT, &ext.to_ne_bytes());
+        }
+        i64::from(nl.ack(&mut r))
+    };
+    let is = |t: &mut T, nl: &mut Nl, what, want| {
+        let got = neigh_info(nl, idx, ip);
+        t.ok(what, got == Some(want), got.map_or(-1, |g| g.1.into()));
+    };
+    let both = LEARNED | ROUTER;
+    t.eq(b"add", put(&mut nl, ip, NUD_STALE, both, 0, true), 0);
+    is(&mut t, &mut nl, b"kept", (NUD_STALE, both, UNICAST, 0));
+    t.eq(b"plain", put(&mut nl, ip, NUD_STALE, 0, 0, true), 0);
+    is(&mut t, &mut nl, b"dropped", (NUD_STALE, 0, UNICAST, 0));
+    del_neigh(&mut nl, idx, ip);
+
+    let e = put(&mut nl, ip, NUD_PERMANENT, 0, MANAGED, true);
+    t.eq(b"permanent and managed", e, EINVAL);
+    t.ok(b"not created", neigh_info(&mut nl, idx, ip).is_none(), 0);
+    // The gateway answers
+    let gw = [10, 0, 2, 2];
+    del_neigh(&mut nl, idx, gw);
+    t.eq(b"managed", put(&mut nl, gw, 0, 0, MANAGED, false), 0);
+    let mut got = None;
+    for _ in 0..100 {
+        got = neigh_info(&mut nl, idx, gw);
+        if got.is_some_and(|g| g.0 & NUD_RESOLVED != 0) {
+            break;
+        }
+        msleep(20);
+    }
+    t.ok(
+        b"resolved",
+        got.is_some_and(|g| g.0 & NUD_RESOLVED != 0 && g.3 == MANAGED),
+        got.map_or(-1, |g| g.0.into()),
+    );
+    del_neigh(&mut nl, idx, gw);
+
+    if !host_mode() {
+        let e = put(&mut nl, ip, 0, 0, VALIDATED, false);
+        t.eq(b"validated, no state", e, EINVAL);
+        t.eq(
+            b"validated",
+            put(&mut nl, ip, NUD_STALE, 0, VALIDATED, true),
+            0,
+        );
+        is(
+            &mut t,
+            &mut nl,
+            b"says so",
+            (NUD_STALE, 0, UNICAST, VALIDATED),
+        );
+        del_neigh(&mut nl, idx, ip);
+    }
+
+    let bc = [10, 0, 2, 255];
+    t.eq(b"broadcast", put(&mut nl, bc, NUD_STALE, 0, 0, true), 0);
+    let ty = neigh_info(&mut nl, idx, bc).map_or(-1, |g| g.2.into());
+    t.eq(b"its type", ty, BROADCAST.into());
+    del_neigh(&mut nl, idx, bc);
     t.done();
 }
 
