@@ -206,6 +206,15 @@ fn hi() -> &'static Hashinfo {
     HASHINFO.get().expect("tcp tables not initialized")
 }
 
+/// The chains of lhash (`table` 0) or ehash
+pub(super) fn slots(table: usize) -> usize {
+    if table == 0 {
+        hi().lhash.len()
+    } else {
+        hi().ehash.len()
+    }
+}
+
 /// Linux inet_ehashfn: a keyed hash of the namespace and four-tuple
 fn ehashfn(net: usize, t: &Tuple) -> u64 {
     let w = [
@@ -769,6 +778,36 @@ impl TcpTables {
                 return best.map(|b| b.1);
             }
         }
+    }
+
+    /// Call `f` on this namespace's listeners of lhash chain `i` until
+    /// it returns false
+    pub(super) fn listeners_on(
+        &self,
+        g: &crate::sync::rcu::RcuReadGuard,
+        i: usize,
+        f: &mut dyn FnMut(&TcpSock) -> bool,
+    ) {
+        hi().lhash[i]
+            .iter_rcu(g)
+            .map(|e| e.get())
+            .filter(|s| self.mine_sk(s))
+            .all(f);
+    }
+
+    /// Call `f` on this namespace's entries of ehash chain `i` until it
+    /// returns false
+    pub(super) fn entries_on(
+        &self,
+        g: &crate::sync::rcu::RcuReadGuard,
+        i: usize,
+        f: &mut dyn FnMut(&Ent) -> bool,
+    ) {
+        hi().ehash[i]
+            .iter_rcu(g)
+            .map(|e| e.get())
+            .filter(|e| e.net == self.id())
+            .all(|e| f(&e.ent));
     }
 
     /// Walk this namespace's listeners, then its connections and

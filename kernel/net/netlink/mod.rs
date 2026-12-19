@@ -56,6 +56,7 @@
 //!   read or released with RTNL held.
 
 pub mod attr;
+mod diag;
 pub mod genetlink;
 pub mod ops;
 pub mod rtnetlink;
@@ -1346,39 +1347,6 @@ impl NlNet {
             .iter_ref(&g)
             .find(|s| s.is(net, protocol, portid))?;
         Some(s.get())
-    }
-}
-
-/// Walk bound AF_NETLINK sockets of `net` under RCU for `NETLINK_SOCK_DIAG`
-pub(super) fn walk_diag(net: &NetNamespace, mut f: impl FnMut(sock_diag::NlDiagEntry) -> bool) {
-    let Some(table) = NL_TABLE.hash.get() else {
-        return;
-    };
-    let g = crate::sync::rcu::read_lock();
-    for chain in table.iter() {
-        for s in chain.iter_ref(&g) {
-            if s.sk.net.id != net.id {
-                continue;
-            }
-            let dst = *s.dst.lock();
-            let (dst_portid, dst_group) = dst.unwrap_or_default();
-            let entry = sock_diag::NlDiagEntry {
-                stype: s.sk.stype as u8,
-                protocol: s.sk.protocol as u8,
-                state: u8::from(dst.is_some()),
-                portid: s.portid(),
-                dst_portid,
-                dst_group,
-                ino: s.sk.ino.load(Ordering::Relaxed) as u32,
-                rmem: s.rmem.load(Ordering::Relaxed) as u32,
-                rcvbuf: s.sk.rcvbuf(),
-                sndbuf: s.sk.sndbuf(),
-                drops: s.drops.load(Ordering::Relaxed),
-            };
-            if !f(entry) {
-                return;
-            }
-        }
     }
 }
 

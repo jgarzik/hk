@@ -116,6 +116,12 @@ impl Insn {
             k: u32::from_ne_bytes([b[4], b[5], b[6], b[7]]),
         }
     }
+
+    /// Encode it as user space gave it
+    pub fn to_bytes(&self) -> [u8; 8] {
+        let (c, k) = (self.code.to_ne_bytes(), self.k.to_ne_bytes());
+        [c[0], c[1], self.jt, self.jf, k[0], k[1], k[2], k[3]]
+    }
 }
 
 /// What a running program reads besides A, X and M[]

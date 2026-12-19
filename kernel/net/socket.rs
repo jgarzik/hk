@@ -876,10 +876,7 @@ pub fn sock_get_filter(
     raw.try_reserve_exact(byte_len)
         .map_err(|_| KernelError::OutOfMemory)?;
     for insn in orig {
-        raw.extend_from_slice(&insn.code.to_ne_bytes());
-        raw.push(insn.jt);
-        raw.push(insn.jf);
-        raw.extend_from_slice(&insn.k.to_ne_bytes());
+        raw.extend_from_slice(&insn.to_bytes());
     }
     crate::uaccess::copy_to_user(val.addr(), &raw).map_err(|_| KernelError::BadAddress)?;
     Ok(n)

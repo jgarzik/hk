@@ -52,6 +52,7 @@ pub mod cb;
 pub mod collapse;
 pub mod cong;
 pub mod cubic;
+pub(crate) mod diag;
 pub mod fastopen;
 pub mod info;
 pub mod input;
@@ -3507,7 +3508,7 @@ impl TcpSock {
         let g = self.lock_sock();
         let o = &g.cb.opts;
         let v = match opt {
-            TCP_INFO => return Ok(OptOut::Bytes(info::tcp_info(&g.cb, now_ms()))),
+            TCP_INFO => return Ok(OptOut::Bytes(self.info(&g))),
             TCP_CONGESTION => {
                 let mut b = alloc::vec![0u8; cong::NAME_MAX];
                 let name = g.cb.cong.name().as_bytes();

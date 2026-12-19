@@ -37,6 +37,7 @@ pub fn init() {
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::mib::INUSE_UDP;
+use crate::net::netlink::sock_diag::{FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo};
 use crate::util::kalloc::try_arc_cyclic;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -1284,52 +1285,74 @@ pub fn proc_net_udp(net: &crate::net::NetNamespace) -> Vec<u8> {
     })
 }
 
-/// Walk bound UDP sockets of `net` under RCU for `NETLINK_SOCK_DIAG`
+/// As inet_diag shows it (Linux inet_sk_diag_fill, udp_diag_get_info)
+fn diag_entry(s: &UdpSock) -> InetDiagEntry<'_> {
+    let a = s.inet.get();
+    let rmem = s.rxq.rmem();
+    InetDiagEntry {
+        state: if s.connected.load(Ordering::Acquire) {
+            1
+        } else {
+            7
+        },
+        sport: a.sport,
+        dport: a.dport,
+        saddr: a.rcv_saddr,
+        daddr: a.daddr,
+        bound_if: s.sk.bound_dev_if(),
+        mark: s.sk.mark.load(Ordering::Relaxed),
+        rqueue: rmem as u32,
+        full: Some(FullSock {
+            sk: &s.sk,
+            inet: &s.inet,
+            mem: SkMemInfo::of(&s.sk, rmem, 0),
+            raw: None,
+            tcp: None,
+        }),
+        ..InetDiagEntry::default()
+    }
+}
+
+/// Walk the bound UDP sockets of `net` from `pos` on, under RCU (Linux
+/// udp_diag_dump)
 pub(crate) fn walk_diag(
     net: &crate::net::NetNamespace,
-    mut f: impl FnMut(crate::net::netlink::sock_diag::InetDiagEntry) -> bool,
+    pos: &mut Pos,
+    want: &InetWant,
+    emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
 ) {
-    use crate::net::netlink::sock_diag::InetDiagEntry;
-    let g = crate::sync::rcu::read_lock();
-    for slot in table::hash_slots().iter() {
-        for e in slot.head.iter_rcu(&g) {
-            let s = e.get();
-            if s.sk.net.id != net.id {
-                continue;
-            }
-            let a = s.inet.get();
-            let st = if s.connected.load(Ordering::Acquire) {
-                1
-            } else {
-                7
-            };
-            let rmem = s.rxq.rmem() as u32;
-            let entry = InetDiagEntry {
-                state: st,
-                timer: 0,
-                retrans: 0,
-                sport: a.sport,
-                dport: a.dport,
-                saddr: a.rcv_saddr,
-                daddr: a.daddr,
-                bound_if: s.sk.bound_dev_if(),
-                expires: 0,
-                rqueue: rmem,
-                wqueue: 0,
-                uid: s.sk.cred.euid,
-                ino: s.sk.ino.load(Ordering::Relaxed) as u32,
-                rmem,
-                rcvbuf: s.sk.rcvbuf(),
-                wmem: 0,
-                sndbuf: s.sk.sndbuf(),
-                drops: s.sk.drops.load(Ordering::Relaxed),
-                proto: 17,
-            };
-            if !f(entry) {
+    for slot in table::hash_slots().iter().skip(pos.slot) {
+        let g = crate::sync::rcu::read_lock();
+        let mine = slot.head.iter_rcu(&g).map(|e| e.get());
+        let mine = mine.filter(|s| s.sk.net.id == net.id);
+        for (num, s) in mine.enumerate().skip(pos.num) {
+            let e = diag_entry(s);
+            if want.matches(&e) && !emit(&e) {
+                pos.num = num;
                 return;
             }
         }
+        pos.next_slot();
     }
+}
+
+/// Run `f` on the socket a datagram from `src` to `dst` would reach
+/// (Linux udp_diag_dump_one: __udp4_lib_lookup)
+pub(crate) fn diag_one(
+    net: &crate::net::NetNamespace,
+    src: (Ipv4Addr, u16),
+    dst: (Ipv4Addr, u16),
+    dif: u32,
+    f: &mut dyn FnMut(&InetDiagEntry<'_>) -> Result<(), KernelError>,
+) -> Option<Result<(), KernelError>> {
+    let k = table::Key {
+        saddr: src.0,
+        sport: src.1,
+        daddr: dst.0,
+        dport: dst.1,
+        dif,
+    };
+    table::lookup(net, &k).map(|s| f(&diag_entry(&s)))
 }
 
 #[cfg(test)]

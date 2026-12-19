@@ -359,6 +359,23 @@ impl<'a> Attrs<'a> {
         Ok(Self { tb, ext: None })
     }
 
+    /// Parse what is whole, up to the first malformed attribute (Linux
+    /// nla_for_each_attr)
+    pub fn parse_lenient(b: &'a [u8], max: u16) -> Self {
+        let mut end = 0;
+        while let Some(h) = b.get(end..end + NLA_HDRLEN) {
+            let len = u16::from_ne_bytes([h[0], h[1]]) as usize;
+            if len < NLA_HDRLEN || len > b.len() - end {
+                break;
+            }
+            end = (end + align(len)).min(b.len());
+        }
+        Self::parse(&b[..end], max).unwrap_or(Self {
+            tb: alloc::vec::Vec::new(),
+            ext: None,
+        })
+    }
+
     /// Report policy failures to `ext`
     pub fn ext(mut self, ext: &'a ExtAck) -> Self {
         self.ext = Some(ext);

@@ -40,6 +40,7 @@
 //! under RTNL) is changed under RTNL, which device promiscuity changes
 //! need: RTNL -> `mclist`.
 
+pub(crate) mod diag;
 mod fanout;
 mod opts;
 mod rcv;
@@ -69,7 +70,6 @@ use crate::net::socket::{
 };
 use crate::util::error::KernelError;
 
-pub(crate) use rcv::walk_diag;
 pub use rcv::{PacketTable, PktCb, proc_net_packet, tap};
 
 /// All protocols (ETH_P_ALL, host order)

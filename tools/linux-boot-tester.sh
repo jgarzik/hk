@@ -188,6 +188,14 @@ if [ -n "${KDIR:-}" ] && [ -n "${CONFIG:-}" ]; then
     grep -qx "CONFIG_USB_STORAGE=m" "$CONFIG" && STAGE_MODS+=("usb-storage:drivers/usb/storage/usb-storage.ko")
     grep -qx "CONFIG_SATA_AHCI=m" "$CONFIG" && STAGE_MODS+=("libahci:drivers/ata/libahci.ko" "ahci:drivers/ata/ahci.ko")
 
+    # What `ss` reads; inet_diag before the modules that need it
+    for m in INET_DIAG:ipv4/inet_diag INET_TCP_DIAG:ipv4/tcp_diag \
+        INET_UDP_DIAG:ipv4/udp_diag INET_RAW_DIAG:ipv4/raw_diag \
+        UNIX_DIAG:unix/unix_diag PACKET_DIAG:packet/af_packet_diag \
+        NETLINK_DIAG:netlink/netlink_diag; do
+        grep -qx "CONFIG_${m%%:*}=m" "$CONFIG" && STAGE_MODS+=("${m##*/}:net/${m#*:}.ko")
+    done
+
     # What this kernel has built in is in no package (arm64: libahci)
     BUILTIN=$KDIR/usr/lib/linux/$KVER/modules.builtin
     for i in "${!STAGE_MODS[@]}"; do

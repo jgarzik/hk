@@ -254,8 +254,6 @@ TCP (`net/tcp/`):
   pingpong mode, so it may be delayed and ride on the reply).
 
 Netlink (`net/netlink/`):
-- sock_diag: inet dumps ignore sport and dport, and want both NLM_F_DUMP
-  bits.
 - A new link is announced before and after its flags. A veth whose peer
   is asked to be up is created (Linux: ENOTCONN, the peer being opened
   before the pair is tied, `create_veth`).
@@ -752,18 +750,18 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 ## Ethtool, sock_diag and genetlink gaps
 
-**Location**: `net/ethtool/`, `net/netlink/sock_diag.rs`, `net/netlink/genetlink.rs`
+**Location**: `net/ethtool/`, `net/netlink/sock_diag/`, `net/netlink/genetlink.rs`
 
 - `SIOCETHTOOL` and the `"ethtool"` generic netlink family are read-only
   (`ETHTOOL_SSET`/`SFEATURES`/`SLINKSETTINGS` and genetlink `*_SET` return
   `EOPNOTSUPP`): no pause, coalesce, WOL, EEE, FEC, cable test, EEPROM, or
   register dump, and no ethtool multicast notifications.
-- `NETLINK_SOCK_DIAG`: non-dump single-socket `SOCK_DIAG_BY_FAMILY`
-  lookups are supported for `AF_INET` only (`AF_UNIX`, `AF_PACKET`, and
-  `AF_NETLINK` return `EOPNOTSUPP`); `AF_INET` bytecode filters
-  (`INET_DIAG_REQ_BYTECODE`) and extended `INET_DIAG_INFO` (`tcp_info`) /
-  `INET_DIAG_CONG` attributes are not emitted; `AF_INET6` returns an empty
-  dump.
+- `NETLINK_SOCK_DIAG`: no SOCK_DESTROY (EOPNOTSUPP; it must not destroy
+  a child not yet accepted twice, CVE-2026-139098), no dump of bound,
+  unconnected TCP sockets (TCPF_BOUND_INACTIVE), no cgroup condition or
+  INET_DIAG_CGROUP_ID, no TCP-MD5 or ULP information; the delayed ACK
+  timer is not told, and the INET_DIAG_SKMEMINFO fields hk does not
+  count are 0. `AF_INET6` returns an empty dump.
 - `NETLINK_GENERIC`: static built-in family table (`nlctrl`, `ethtool`);
   no `CTRL_CMD_GETPOLICY` or dynamic family registration yet.
 

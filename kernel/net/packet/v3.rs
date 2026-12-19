@@ -137,6 +137,12 @@ fn now_ts() -> (u32, u32) {
 }
 
 impl Kbdq {
+    /// Retire timeout, private bytes and features, as packet_diag shows
+    /// them
+    pub(super) fn diag(&self) -> (u32, u32, u32) {
+        (self.tov_ms, self.blk_sizeof_priv, self.feature_req_word)
+    }
+
     /// Linux init_prb_bdqc (the first block opened by the caller)
     pub fn new(req: &Req) -> Self {
         let tov_ms = if req.retire_blk_tov != 0 {

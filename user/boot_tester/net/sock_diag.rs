@@ -3,9 +3,8 @@
 //! Exercises socket(AF_NETLINK, SOCK_DGRAM, NETLINK_SOCK_DIAG), request
 //! validation (EINVAL / ENOENT), and SOCK_DIAG_BY_FAMILY dumps for AF_INET
 //! (TCP listener + UDP bound), AF_UNIX (bound abstract socket + UNIX_DIAG_NAME),
-//! AF_PACKET, and AF_NETLINK. On reference Linux initramfs without *_diag.ko
-//! modules loaded, per-family handlers return -ENOENT, which is accepted in
-//! host_mode() while still running full assertions whenever a handler replies.
+//! AF_PACKET, and AF_NETLINK. A reference Linux without a family's
+//! *_diag.ko answers ENOENT, which is accepted in host_mode().
 
 use hk_syscall::{
     AF_INET, AF_UNIX, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, sys_bind, sys_close, sys_getsockname,

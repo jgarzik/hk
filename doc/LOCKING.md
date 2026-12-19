@@ -6274,6 +6274,10 @@ NetNamespace tables (RwLocks; lookups drop the guard before returning);
    peer_wait head -> Sock.wq head)
   (NlSock.dump -> RTNL (link dumps) or RCU walks of devices, addresses,
    FIB, neighbours -> NlSock.rxq: dump parts)
+  (NlSock.dump, or no lock for a single lookup -> sock_diag: the socket
+   tables under RCU or their bucket locks -> TcpSock.lock's slock,
+   UnixSock.st / rq / path, PacketSock.mclist / pg_vec_lock / fanout / tx
+   -> NlSock.rxq)
   (AF_PACKET taps, from any receive or transmit path: under RCU,
    Sock.filter / PacketSock.rxq, each a leaf;
    RTNL -> PacketSock.mclist)

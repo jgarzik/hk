@@ -25,6 +25,7 @@
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::mib::INUSE_RAW;
+use crate::net::netlink::sock_diag::{FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo};
 use crate::util::kalloc::try_arc_with;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -702,48 +703,73 @@ pub fn proc_net_raw(net: &NetNamespace) -> Vec<u8> {
     })
 }
 
-/// Walk RAW IPv4 sockets of `net` under RCU for `NETLINK_SOCK_DIAG`
+/// As inet_diag shows it (Linux inet_sk_diag_fill, raw_diag_get_info)
+fn diag_entry(s: &RawSock) -> InetDiagEntry<'_> {
+    let a = s.inet.get();
+    let rmem = s.rxq.rmem();
+    InetDiagEntry {
+        state: if s.connected.load(Ordering::Acquire) {
+            1
+        } else {
+            7
+        },
+        sport: s.num,
+        saddr: a.rcv_saddr,
+        daddr: a.daddr,
+        bound_if: s.sk.bound_dev_if(),
+        mark: s.sk.mark.load(Ordering::Relaxed),
+        rqueue: rmem as u32,
+        full: Some(FullSock {
+            sk: &s.sk,
+            inet: &s.inet,
+            mem: SkMemInfo::of(&s.sk, rmem, 0),
+            raw: Some(s.num as u8),
+            tcp: None,
+        }),
+        ..InetDiagEntry::default()
+    }
+}
+
+/// Walk the raw sockets of `net` from `pos` on, under RCU (Linux
+/// raw_diag_dump)
 pub(crate) fn walk_diag(
     net: &NetNamespace,
-    mut f: impl FnMut(crate::net::netlink::sock_diag::InetDiagEntry) -> bool,
+    pos: &mut Pos,
+    want: &InetWant,
+    emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
 ) {
-    use crate::net::netlink::sock_diag::InetDiagEntry;
-    let g = crate::sync::rcu::read_lock();
-    for head in RAW_TABLE.hash.iter() {
-        for s in head.iter(&g).filter(|s| s.sk.net.id == net.id) {
-            let a = s.inet.get();
-            let st = if s.connected.load(Ordering::Acquire) {
-                1
-            } else {
-                7
-            };
-            let rmem = s.rxq.rmem() as u32;
-            let entry = InetDiagEntry {
-                state: st,
-                timer: 0,
-                retrans: 0,
-                sport: s.num,
-                dport: 0,
-                saddr: a.rcv_saddr,
-                daddr: a.daddr,
-                bound_if: s.sk.bound_dev_if(),
-                expires: 0,
-                rqueue: rmem,
-                wqueue: 0,
-                uid: s.sk.cred.euid,
-                ino: s.sk.ino.load(Ordering::Relaxed) as u32,
-                rmem,
-                rcvbuf: s.sk.rcvbuf(),
-                wmem: 0,
-                sndbuf: s.sk.sndbuf(),
-                drops: s.sk.drops.load(Ordering::Relaxed),
-                proto: s.num,
-            };
-            if !f(entry) {
+    for head in RAW_TABLE.hash.iter().skip(pos.slot) {
+        let g = crate::sync::rcu::read_lock();
+        let mine = head.iter(&g).filter(|s| s.sk.net.id == net.id);
+        for (num, s) in mine.enumerate().skip(pos.num) {
+            let e = diag_entry(s);
+            if want.matches(&e) && !emit(&e) {
+                pos.num = num;
                 return;
             }
         }
+        pos.next_slot();
     }
+}
+
+/// Run `f` on the first socket of `proto` a packet from `raddr` to
+/// `laddr` would reach (Linux raw_diag_dump_one: raw_sock_get)
+pub(crate) fn diag_one(
+    net: &NetNamespace,
+    proto: u8,
+    raddr: Ipv4Addr,
+    laddr: Ipv4Addr,
+    dif: u32,
+    f: &mut dyn FnMut(&InetDiagEntry<'_>) -> Result<(), KernelError>,
+) -> Option<Result<(), KernelError>> {
+    let s = {
+        let g = crate::sync::rcu::read_lock();
+        let mut on = slot(net, u16::from(proto)).iter_ref(&g).filter(|s| {
+            s.sk.net.id == net.id && s.num == u16::from(proto) && s.matches(raddr, laddr, dif)
+        });
+        on.next()?.get()
+    };
+    Some(f(&diag_entry(&s)))
 }
 
 /// Linux raw_hash_sk

@@ -54,6 +54,17 @@ pub struct Mreq {
 }
 
 impl Mreq {
+    /// struct packet_diag_mclist
+    pub(super) fn diag(&self) -> [u8; 44] {
+        let mut b = [0; 44];
+        b[..4].copy_from_slice(&self.ifindex.to_ne_bytes());
+        b[4..8].copy_from_slice(&self.count.to_ne_bytes());
+        b[8..10].copy_from_slice(&self.ty.to_ne_bytes());
+        b[10..12].copy_from_slice(&self.alen.to_ne_bytes());
+        b[12..].copy_from_slice(&self.addr);
+        b
+    }
+
     fn same(&self, o: &Mreq) -> bool {
         self.ifindex == o.ifindex
             && self.ty == o.ty

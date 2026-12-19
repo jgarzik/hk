@@ -440,6 +440,11 @@ impl TimeWait {
         self.inner.lock().0.expires().saturating_sub(now)
     }
 
+    /// Its connection's SO_MARK (Linux tw_mark)
+    pub(super) fn mark(&self) -> u32 {
+        self.params.mark
+    }
+
     /// TIME_WAIT or FIN_WAIT2 (/proc/net/tcp: Linux tw_substate)
     pub fn substate(&self) -> TcpState {
         self.inner.lock().0.substate()
