@@ -140,10 +140,12 @@ impl Cdb {
         c
     }
 
-    /// START STOP UNIT: spin the disk up
+    /// START STOP UNIT: start spinning the disk up and return at once
+    /// (IMMED, as Linux sd_spinup_disk)
     pub fn start_unit() -> Self {
         let mut c = Self::new(6);
         c.bytes[0] = opcode::START_STOP_UNIT;
+        c.bytes[1] = 1;
         c.bytes[4] = 1;
         c
     }
@@ -599,6 +601,14 @@ mod tests {
             let want = [6, 10, 10, 12, 16, 12, 10, 10][usize::from(c.bytes[0] >> 5)];
             assert_eq!(c.len, want, "opcode {:#x}", c.bytes[0]);
         }
+    }
+
+    /// START UNIT returns at once (IMMED) and the caller polls: a disk
+    /// slower than the command's timeout is not reset while it spins up
+    #[test]
+    fn start_unit_immed() {
+        let c = Cdb::start_unit();
+        assert_eq!(c.bytes[..6], [opcode::START_STOP_UNIT, 1, 0, 0, 1, 0]);
     }
 
     #[test]
