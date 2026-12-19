@@ -714,7 +714,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
                 desc: rx_desc,
                 bufs: rx_bufs,
                 next: 0,
-                napi_off: false,
+                napi_off: true,
             }),
             5,
         )?,
@@ -768,11 +768,8 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
     let cleanup_napi = |d: &E1000| {
         let p = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !p.is_null() {
-            // SAFETY: NAPI was never scheduled or was disabled; `p` came from `Box::into_raw`.
-            unsafe {
-                (*p).disable();
-                drop(Box::from_raw(p));
-            }
+            // SAFETY: the NAPI was never enabled; `p` came from `Box::into_raw`.
+            unsafe { drop(Box::from_raw(p)) };
         }
     };
 

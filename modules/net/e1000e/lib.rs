@@ -346,10 +346,16 @@ mod driver {
             } else {
                 nd.carrier_off();
             }
+            // Look at the link again once polling (Linux
+            // e1000e_trigger_lsc): a change after the read above may have
+            // been acknowledged by a shared line's ISR before the NAPI could
+            // be scheduled. Set before the enable, so that no cause an ISR
+            // adds after it is lost
+            self.pending_icr.store(icr::LSC, Ordering::Release);
             if let Some(napi) = self.napi_ref() {
                 napi.enable();
+                napi.schedule();
             }
-            self.pending_icr.store(0, Ordering::Release);
             enable_irqs_raw(&io, self.chip, self.irq_cfg);
             Ok(())
         }
@@ -685,8 +691,6 @@ mod driver {
         let napi_box = try_box(NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
             weak_dev.upgrade().map_or(0, |d| d.poll(budget))
         })?)?;
-        // Shared interrupts can arrive before the first open.
-        napi_box.disable();
         device
             .napi
             .store(Box::into_raw(napi_box), Ordering::Release);
@@ -694,7 +698,7 @@ mod driver {
         let cleanup_napi = |d: &E1000e| {
             let p = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
             if !p.is_null() {
-                // SAFETY: NAPI was never scheduled or was disabled; `p` came from `Box::into_raw`.
+                // SAFETY: the NAPI was never enabled; `p` came from `Box::into_raw`.
                 unsafe {
                     drop(Box::from_raw(p));
                 }

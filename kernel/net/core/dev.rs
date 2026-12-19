@@ -200,11 +200,18 @@ pub struct Napi {
 crate::adapter!(NapiLink, Napi, poll_list);
 
 impl Napi {
-    /// Create a NAPI context; attach the driver with [`netif_napi_add`]
+    /// Create a driver's NAPI context, disabled (SCHED held) until the
+    /// first [`napi_enable`], so that an interrupt before the first open
+    /// cannot queue it (Linux netif_napi_add_weight); attach the driver
+    /// with [`netif_napi_add`]
     pub fn new(weight: usize) -> Arc<Self> {
+        Self::with_state(weight, st::SCHED)
+    }
+
+    fn with_state(weight: usize, state: u32) -> Arc<Self> {
         // Driver probe has no failure path
         arc_nofail(Self {
-            state: AtomicU32::new(0),
+            state: AtomicU32::new(state),
             weight: weight.clamp(1, NAPI_POLL_WEIGHT),
             poller: Once::new(),
             polls: AtomicU64::new(0),
@@ -248,14 +255,15 @@ impl Napi {
     }
 }
 
-/// Attach `poller` to `napi` and make it schedulable (Linux
-/// netif_napi_add; process context)
+/// Attach `poller` to `napi`, still disabled (Linux netif_napi_add;
+/// process context)
 pub fn netif_napi_add(napi: &Arc<Napi>, poller: Weak<dyn NapiPoll>) {
     napi.poller.call_once(|| poller);
 }
 
 /// Forget `napi` (Linux netif_napi_del; process context): it must be
-/// disabled (`napi_disable`), so it is on no poll list and no poll runs
+/// disabled (`napi_disable`, or never enabled), so it is on no poll list
+/// and no poll runs
 pub fn netif_napi_del(napi: &Arc<Napi>) {
     debug_assert!(
         !napi.poll_list.is_linked(),
@@ -332,7 +340,8 @@ pub fn napi_complete_done(napi: &Napi, _work_done: usize) -> bool {
 
 /// Stop polling `napi` (Linux napi_disable; process context, may
 /// sleep): no new schedule from here (DISABLE), a scheduled or running
-/// poll is waited out, then SCHED is held until `napi_enable`
+/// poll is waited out, then SCHED is held until `napi_enable`. Only for
+/// an enabled one: as on Linux, disabling twice waits forever
 pub fn napi_disable(napi: &Napi) {
     napi.state.fetch_or(st::DISABLE, Ordering::SeqCst);
     while napi
@@ -411,7 +420,8 @@ impl Softnet {
     /// The backlog's NAPI, polled by [`process_backlog`] for CPU `cpu`
     fn backlog_napi(&'static self, cpu: u32) -> &'static Arc<Napi> {
         self.backlog_napi.call_once(|| {
-            let n = Napi::new(NAPI_POLL_WEIGHT);
+            // Never enabled: idle from the start (Linux net_dev_init)
+            let n = Napi::with_state(NAPI_POLL_WEIGHT, 0);
             let p: Arc<dyn NapiPoll> = arc_nofail(Backlog(cpu));
             // The poller lives as long as the per-CPU Softnet
             n.poller.call_once(|| Arc::downgrade(&p));
@@ -742,5 +752,16 @@ mod tests {
     fn no_schedule_while_disabling() {
         assert_eq!(prep_next(st::DISABLE), None);
         assert_eq!(prep_next(st::DISABLE | st::SCHED), None);
+    }
+
+    #[test]
+    fn a_new_napi_waits_for_its_first_enable() {
+        let n = Napi::new(64);
+        // An interrupt before the first open does not claim it
+        assert!(!napi_schedule_prep(&n));
+        napi_enable(&n);
+        assert!(napi_schedule_prep(&n));
+        // Held: a second schedule does not link it again
+        assert!(!napi_schedule_prep(&n));
     }
 }

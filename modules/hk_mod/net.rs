@@ -373,7 +373,8 @@ impl Drop for NetDevRegistration {
     }
 }
 
-/// Owned NAPI polling handle; must be disabled before dropping.
+/// Owned NAPI polling handle: created disabled, enabled by the driver's
+/// `open`; must be disabled (or never enabled) when dropped.
 pub struct NapiHandle {
     raw: *mut HkNapi,
 }
@@ -423,6 +424,8 @@ impl NapiHandle {
         unsafe { hk_napi_enable(self.raw) };
     }
 
+    /// Wait out a poll and hold the NAPI; only once per `enable` (a second
+    /// one waits forever).
     pub fn disable(&self) {
         // SAFETY: `self.raw` is live.
         unsafe { hk_napi_disable(self.raw) };

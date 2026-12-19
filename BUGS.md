@@ -226,12 +226,6 @@ Compared side by side with Linux; none is reproduced yet. Each needs its
 test first. Worst first within a group.
 
 Devices and interrupts:
-- **NAPI can be scheduled before the first open** (`net/core/dev.rs`
-  `Napi::new`; virtio_net, e1000): a frame between probe and the first
-  up links the NAPI, `napi_enable` clears SCHED, and a second schedule
-  links it again: a list panic, or two CPUs polling it. Linux
-  netif_napi_add_weight creates it with SCHED set. The backlog NAPI is
-  never enabled, and napi_disable on a never-enabled one must not hang.
 - `ip link set DEV promisc on` stores the flag and never tells the
   driver (`rtnl.rs dev_change_flags`; Linux __dev_set_promiscuity);
   IFLA_PROMISCUITY shows the flag, not the count.
@@ -244,9 +238,8 @@ Devices and interrupts:
   __dev_notify_flags, linkwatch_do_dev).
 - ITS command errors are ignored: `alloc_msi` returns a vector that may
   never fire (`arch/aarch64/gic_its.rs`).
-- Unproven: r8169 and e1000e clear the pending causes after enabling the
-  NAPI, which can lose a link change on a shared INTx line; operstate is
-  computed and stored without a lock against carrier changes.
+- Unproven: operstate is computed and stored without a lock against
+  carrier changes.
 - virtio_net uses INTx only (Linux vp_find_vqs tries MSI-X first), and
   MSIs of removed devices print "Unhandled LPI" in every arm64 boot.
 

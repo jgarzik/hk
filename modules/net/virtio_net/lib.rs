@@ -475,7 +475,7 @@ mod driver {
         let mut rx = RxQueue {
             pool: rpool,
             vq: rvq,
-            napi_off: false,
+            napi_off: true,
         };
         let tx = TxQueue {
             pool: tpool,
@@ -493,7 +493,7 @@ mod driver {
     fn virtnet_del_vqs(d: &VirtioNet) {
         let napi_ptr = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !napi_ptr.is_null() {
-            // SAFETY: `napi_ptr` came from `Box::into_raw`; NAPI was disabled and IRQ freed.
+            // SAFETY: `napi_ptr` came from `Box::into_raw`; the NAPI is disabled (or was never enabled), IRQ freed.
             unsafe { drop(Box::from_raw(napi_ptr)) };
         }
         let weak = d.netdev.lock().take();
@@ -639,9 +639,6 @@ mod driver {
             Ok(irq) => irq,
             Err(e) => {
                 printkln!("virtio-net: no IRQ ({})", e);
-                if let Some(napi) = device.napi_ref() {
-                    napi.disable();
-                }
                 virtnet_del_vqs(&device);
                 return e;
             }
@@ -671,9 +668,6 @@ mod driver {
         } {
             Ok(nd) => nd,
             Err(e) => {
-                if let Some(napi) = device.napi_ref() {
-                    napi.disable();
-                }
                 let _ = vdev.reset();
                 vdev.free_irq();
                 virtnet_del_vqs(&device);
