@@ -44,9 +44,8 @@ QEMU (`make check-uefi`: OVMF, q35, the Dell's CPU count and RAM size).
 Remaining, in the Dell order:
 
 - DMA for 32-bit devices with RAM above 4GB.
-- A diagnostic image for the Dell (it has no serial port): hardware
-  inventory on the framebuffer, then a shell; no writes to its disks.
-- On the machine itself: UEFI cold and warm boot, USB keyboard and
+- On the machine itself, with the diagnostic image (`make iso
+  MACHINE=dell`): UEFI cold and warm boot, USB keyboard and
   storage (Lynx Point xHCI, EHCI port routing), the AHCI `8086:8c02` PCS
   quirk, RTL8168g firmware load, MSI and sustained TCP, Debian to a
   login, clean shutdown.

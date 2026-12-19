@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-uefi check-gfx
+.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-uefi check-dell check-gfx
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -68,6 +68,7 @@ help:
 	@echo "  make check-stress - Repeat hk boot tests and Debian L5 on both architectures"
 	@echo "                  (STRESS_N=10 per arch, STRESS_JOBS=3 at a time)"
 	@echo "  make check-uefi - x86 boot test under UEFI (OVMF, q35, Dell-sized)"
+	@echo "  make check-dell - Dell diagnostic image: inventory, early panic screen"
 	@echo "  make check-bigmem - x86 boot test with 6GB RAM (RAM above 4GB)"
 	@echo ""
 	@echo "  make clippy   - Run clippy linter (x86-64)"
@@ -122,6 +123,10 @@ ifdef MACHINE
 		exit 1; \
 	fi
 	@cp boot/machines/$(MACHINE)/grub.cfg target/iso/boot/grub/grub.cfg
+	@sed -i 's|multiboot2 /boot/kernel .*|& $(MACHINE_CMDLINE)|' target/iso/boot/grub/grub.cfg
+	@if [ -d "boot/machines/$(MACHINE)/rootfs" ]; then \
+		(cd "boot/machines/$(MACHINE)/rootfs" && find . | sort | cpio -o -H newc --owner=0:0 --quiet) >> target/iso/boot/initramfs.cpio; \
+	fi
 	@grub-mkrescue -o target/$(MACHINE).iso target/iso 2>/dev/null
 	@echo "Created target/$(MACHINE).iso"
 else
@@ -403,6 +408,14 @@ check-bigmem:
 test-debian:
 	python3 -B tools/debian-test.py
 	python3 -B tools/debian-apt-test.py
+
+# The Dell's diagnostic image (boot/machines/dell) on a machine shaped
+# like it, under UEFI: the inventory must be complete and the disk
+# unwritten. By hand, not in the gate
+check-dell:
+	@$(MAKE) iso MACHINE=dell MACHINE_CMDLINE=hk.diag=test
+	python3 -B tools/check-dell.py
+	@$(MAKE) iso MACHINE=dell
 
 # The full per-commit gate (tools/gate.sh)
 gate:

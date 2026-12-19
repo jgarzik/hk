@@ -93,6 +93,13 @@ The kernel reads raw firmware, including files under `updates/<release>`,
 By default the build includes no host firmware. Check vendor redistribution
 terms before sharing an image that includes firmware.
 
+`make iso MACHINE=dell FIRMWARE_DIR=/lib/firmware` makes the diagnostic
+image for the Dell OptiPlex 3020 (`target/dell.iso`, for a USB stick; UEFI
+boot). Its init (`boot/machines/dell/rootfs/sbin/hk-diag`) loads the drivers,
+makes every disk read-only, shows the hardware inventory (`hwinfo`) and gives
+a BusyBox shell; it writes to no disk. The kernel log shows on the screen from
+early boot (`earlycon=efifb`), panics included. `make check-dell` boots it in
+QEMU: complete inventory, unwritten disk, readable early panic.
 
 ```bash
 # x86-64
