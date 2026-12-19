@@ -288,7 +288,7 @@ fn uevent_sock() -> Option<i32> {
     Some(fd)
 }
 
-fn write_str(path: &[u8], data: &[u8]) -> i64 {
+pub fn write_str(path: &[u8], data: &[u8]) -> i64 {
     let fd = sys_open(path.as_ptr(), O_WRONLY, 0);
     if fd < 0 {
         return fd;
@@ -1506,8 +1506,6 @@ fn test_bind_fail_nth() {
 
 /// The run of `test_bind_fail_nth`, with fail-nth at `fi`; MemFree lost
 fn bind_fail_nth(fi: i32) -> Result<i64, (&'static [u8], i64)> {
-    use crate::io::fault_inject::{get, set};
-    use crate::mm::mm_life::meminfo;
     let mut dl = [0u8; 256];
     let k = sys_readlink(
         b"/sys/class/net/eth0/device/driver\0".as_ptr(),
@@ -1530,6 +1528,21 @@ fn bind_fail_nth(fi: i32) -> Result<i64, (&'static [u8], i64)> {
         .rsplit(|&c| c == b'/')
         .next()
         .unwrap_or(b"");
+    binds_failing_nth(fi, drv, name, proc_has_eth0)
+}
+
+/// Device `name` bound to the driver at /sys/`drv` with its 1st, 2nd, ...
+/// allocation failing, with fail-nth at `fi`, until a bind reaches none:
+/// after a failed bind it has no driver and is not `there`. It ends
+/// bound; MemFree lost (kB)
+pub fn binds_failing_nth(
+    fi: i32,
+    drv: &[u8],
+    name: &[u8],
+    there: fn() -> bool,
+) -> Result<i64, (&'static [u8], i64)> {
+    use crate::io::fault_inject::{get, set};
+    use crate::mm::mm_life::meminfo;
     let (mut bp, mut up, mut dp) = ([0u8; 256], [0u8; 256], [0u8; 256]);
     let bind = path(&mut bp, &[b"/sys", drv, b"/bind\0"]);
     let unbind = path(&mut up, &[b"/sys", drv, b"/unbind\0"]);
@@ -1562,7 +1575,7 @@ fn bind_fail_nth(fi: i32) -> Result<i64, (&'static [u8], i64)> {
             if write_str(unbind, name) != full {
                 return Err((b"unbind after an injected bind", i64::from(nth)));
             }
-        } else if stat(link).is_ok() || proc_has_eth0() {
+        } else if stat(link).is_ok() || there() {
             return Err((b"failed bind left the device bound", i64::from(nth)));
         }
         nth += 1;
@@ -1572,7 +1585,7 @@ fn bind_fail_nth(fi: i32) -> Result<i64, (&'static [u8], i64)> {
         return Err((b"final unbind", 0));
     }
     let after = meminfo(b"MemFree:");
-    if write_str(bind, name) != full || !proc_has_eth0() {
+    if write_str(bind, name) != full || !there() {
         return Err((b"final bind", 0));
     }
     let lost = before - after;

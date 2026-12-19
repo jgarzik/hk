@@ -8,14 +8,21 @@
 //!   (4-page PRP list) block read/write/`fsync`/readback round-trips with restore
 //! - On hk: verifies module refcount pinning (`-EAGAIN`), clean `rmmod nvme`
 //!   (normal shutdown + IRQ teardown), and PCI modalias reload
+//! - NVME_REBIND: the controller unbound and bound again and again while
+//!   other processes read the disk: each read is whole and right or fails,
+//!   the disk always comes back, with as many interrupts as before
+//! - NVME_BIND_FAULT_NTH: each allocation of a bind failing in turn leaves
+//!   no disk and leaks no memory
 
 use hk_syscall::{
-    O_RDONLY, O_RDWR, Stat, sys_close, sys_delete_module, sys_fsync, sys_mkdir, sys_mount,
-    sys_open, sys_pread64, sys_pwrite64, sys_rmdir, sys_stat, sys_umount2,
+    O_DIRECT, O_RDONLY, O_RDWR, SIGKILL, Stat, Timespec, sys_close, sys_delete_module, sys_exit,
+    sys_fork, sys_fsync, sys_kill, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_pread64,
+    sys_pwrite64, sys_rmdir, sys_sched_yield, sys_stat, sys_umount2, sys_wait4,
 };
 
 use crate::harness::{fail_why, pass};
 use crate::helpers::{host_mode, println, read_file, run_modprobe, skip};
+use crate::proc::sysfs::{binds_failing_nth, each_entry, write_str};
 
 const EAGAIN: i64 = 11;
 const MS_RDONLY: u64 = 1;
@@ -233,6 +240,141 @@ fn verify_module_lifecycle() -> Result<(), (&'static [u8], i64)> {
     Ok(())
 }
 
+/// The controller's driver directory below /sys, and its device name
+const DRV: &[u8] = b"/bus/pci/drivers/nvme";
+
+/// The PCI function bound to nvme: the one link with a colon in its name
+fn function(buf: &mut [u8; 32]) -> usize {
+    let mut len = 0;
+    each_entry(b"/sys/bus/pci/drivers/nvme\0", &mut |name, _| {
+        if name.contains(&b':') && name.len() <= buf.len() {
+            buf[..name.len()].copy_from_slice(name);
+            len = name.len();
+        }
+    });
+    len
+}
+
+fn disk_there() -> bool {
+    stat_exists(DEV_PATH) || stat_exists(SYS_DIR)
+}
+
+/// Lines of /proc/interrupts naming `dev`
+fn irq_lines(dev: &[u8]) -> i64 {
+    let mut buf = [0u8; 8192];
+    let n = read_file(b"/proc/interrupts\0", &mut buf).max(0) as usize;
+    buf[..n]
+        .split(|&c| c == b'\n')
+        .filter(|l| contains(l, dev))
+        .count() as i64
+}
+
+/// Read the disk past the page cache as it comes and goes, until killed:
+/// exit 1 for a short read, 2 for the wrong data
+fn reader(sector: i64) -> ! {
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+    let mut page = Page([0; 4096]);
+    let mut first: Option<[u8; 64]> = None;
+    loop {
+        let fd = sys_open(DEV_PATH.as_ptr(), O_RDONLY | O_DIRECT, 0);
+        if fd < 0 {
+            sys_sched_yield();
+            continue;
+        }
+        loop {
+            let n = sys_pread64(fd as i32, page.0.as_mut_ptr(), 4096, sector * 4096);
+            if n < 0 {
+                break;
+            }
+            if n != 4096 {
+                sys_exit(1);
+            }
+            let mut head = [0u8; 64];
+            head.copy_from_slice(&page.0[448..512]);
+            if *first.get_or_insert(head) != head {
+                sys_exit(2);
+            }
+        }
+        sys_close(fd as u64);
+    }
+}
+
+fn rebind(dev: &[u8]) -> Result<(), (&'static [u8], i64)> {
+    const ROUNDS: i64 = 25;
+    const READERS: usize = 4;
+    let full = dev.len() as i64;
+    let irqs = irq_lines(dev);
+    let mut pids = [0i64; READERS];
+    for (i, p) in pids.iter_mut().enumerate() {
+        *p = sys_fork();
+        if *p == 0 {
+            reader(i as i64);
+        }
+    }
+    let mut res = Ok(());
+    for k in 0..ROUNDS {
+        let u = write_str(b"/sys/bus/pci/drivers/nvme/unbind\0", dev);
+        if u != full || stat_exists(SYS_DIR) {
+            res = Err((&b"unbind"[..], u));
+            break;
+        }
+        let b = write_str(b"/sys/bus/pci/drivers/nvme/bind\0", dev);
+        if b != full || !stat_exists(SYS_DIR) {
+            res = Err((b"bind", b));
+            break;
+        }
+        if irq_lines(dev) != irqs {
+            res = Err((b"interrupts after a round", k));
+            break;
+        }
+        // Let the readers find it
+        let t = Timespec {
+            tv_sec: 0,
+            tv_nsec: 5_000_000,
+        };
+        sys_nanosleep(&t, core::ptr::null_mut());
+    }
+    for p in pids {
+        sys_kill(p, SIGKILL);
+        let mut st = 0i32;
+        sys_wait4(p, &mut st, 0, 0);
+        if st & 0x7f == 0 && res.is_ok() {
+            res = Err((b"reader exit", i64::from(st >> 8)));
+        }
+    }
+    res.and_then(|()| verify_sector0_and_vfat())
+}
+
+fn bind_fail_nth(dev: &[u8]) -> Result<(), (&'static [u8], i64)> {
+    use crate::io::fault_inject::{Reach, set};
+    let fi = sys_open(b"/proc/self/fail-nth\0".as_ptr(), O_RDWR, 0);
+    if fi < 0 {
+        return Err((b"fail-nth", fi));
+    }
+    let reach = Reach::new(true);
+    let r = binds_failing_nth(fi as i32, DRV, dev, disk_there);
+    set(fi as i32, 0);
+    drop(reach);
+    sys_close(fi as u64);
+    r.and_then(|_| verify_sector0_and_vfat())
+}
+
+/// Vectors, rings and queues across unbinds and failed binds
+fn lifecycle_stress() {
+    let mut buf = [0u8; 32];
+    let n = function(&mut buf);
+    for (name, f) in [
+        (&b"NVME_REBIND"[..], rebind as fn(&[u8]) -> _),
+        (b"NVME_BIND_FAULT_NTH", bind_fail_nth),
+    ] {
+        match f(&buf[..n]) {
+            Ok(()) => pass(name),
+            Err((why, v)) => fail_why(name, why, v),
+        }
+    }
+}
+
 pub fn run_tests() {
     const N: &[u8] = b"NVME_E2E";
 
@@ -261,4 +403,7 @@ pub fn run_tests() {
     }
 
     pass(N);
+    if !host_mode() {
+        lifecycle_stress();
+    }
 }
