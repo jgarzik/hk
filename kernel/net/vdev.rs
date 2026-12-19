@@ -143,17 +143,41 @@ impl VethOps {
     }
 }
 
+/// `dev` takes `skb`, an Ethernet frame: it is up and the frame is no
+/// longer than its MTU and headers, a VLAN's included (Linux
+/// __is_skb_forwardable)
+fn is_skb_forwardable(dev: &NetDevice, skb: &SkBuff) -> bool {
+    const VLAN_HLEN: usize = 4;
+    dev.is_up() && skb.len() <= dev.mtu() as usize + ETH_HLEN + VLAN_HLEN
+}
+
+/// What a frame carried to another device forgets (Linux
+/// ____dev_forward_skb, skb_scrub_packet): its priority, and its mark if
+/// the device is in another namespace
+fn scrub(skb: &mut SkBuff, to: &NetDevice) {
+    skb.priority = 0;
+    let here = skb.dev.as_ref().and_then(|d| d.net());
+    if !here.is_some_and(|net| to.net_is(&net)) {
+        skb.mark = 0;
+    }
+}
+
 impl NetDeviceOps for VethOps {
     fn xmit(&self, mut skb: Box<SkBuff>) -> Result<(), KernelError> {
         let Some(peer) = self.peer() else {
             return Err(KernelError::NoBufferSpace);
         };
-        if !peer.is_up() || skb.len() < ETH_HLEN {
+        if skb.len() < ETH_HLEN {
             return Err(KernelError::NoBufferSpace);
         }
-        // Linux veth_xmit -> veth_forward_skb: orphan skb, switch dev to peer,
-        // queue on softnet backlog so RX runs outside the TX path.
+        // Linux veth_xmit -> veth_forward_skb -> __dev_forward_skb
+        if !is_skb_forwardable(&peer, &skb) {
+            peer.stats.inc_rx_dropped();
+            return Err(KernelError::NoBufferSpace);
+        }
+        // Queued on the softnet backlog so RX runs outside the TX path
         skb.orphan();
+        scrub(&mut skb, &peer);
         let len = skb.len();
         skb.dev = Some(Arc::clone(&peer));
         if crate::net::dev::netif_rx(skb) {

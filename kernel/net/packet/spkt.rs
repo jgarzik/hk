@@ -11,7 +11,6 @@ use core::sync::atomic::Ordering;
 
 use crate::net::dev::Tap;
 use crate::net::ethernet::ETH_HLEN;
-use crate::net::filter::Ctx;
 use crate::net::msg::SendMsg;
 use crate::net::skb::{NET_SKB_PAD, SkBuff};
 use crate::net::sockcm::SockCm;
@@ -84,22 +83,7 @@ impl PacketSock {
         let mut snap = t.frame.len();
         let filter = self.sk.filter.read().clone();
         if let Some(f) = filter {
-            let ifindex = t.dev.ifindex();
-            let res = f.run(&Ctx {
-                data: t.frame,
-                frame: t.frame,
-                net_off: ETH_HLEN,
-                protocol: proto,
-                pkt_type: t.pkt_type.num(),
-                ifindex,
-                ingress_ifindex: if t.pkt_type == crate::net::ethernet::PktType::Outgoing {
-                    0
-                } else {
-                    ifindex
-                },
-                hatype: t.dev.link().dev_type,
-                ..Default::default()
-            });
+            let res = f.run(&t.filter_ctx(t.frame, proto));
             if res == 0 {
                 return;
             }

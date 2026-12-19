@@ -1,5 +1,5 @@
 //! Network device tests: flags and promiscuity, the order and content of
-//! link announcements, carrier changes
+//! link announcements, carrier changes, frames between veth ends
 
 use hk_syscall::{sys_recvfrom, sys_setsockopt};
 
@@ -8,6 +8,7 @@ use crate::net::nl::*;
 mod carrier;
 mod notify;
 mod promisc;
+mod veth_rx;
 
 const MSG_DONTWAIT: i32 = 0x40;
 
@@ -16,6 +17,7 @@ pub fn run_tests() {
     promisc::run_tests();
     notify::run_tests();
     carrier::run_tests();
+    veth_rx::run_tests();
 }
 
 /// A NETLINK_ROUTE socket in multicast `groups`

@@ -16,7 +16,6 @@ use super::{ETH_P_802_2, ETH_P_802_3, ETH_P_ALL, PacketSock, SLL_LEN, Sll, pf};
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
 use crate::net::dev::Tap;
 use crate::net::ethernet::{ETH_HLEN, PktType};
-use crate::net::filter::Ctx;
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
 use crate::net::sock::Sock;
 use crate::net::socket::SOCK_RAW;
@@ -381,22 +380,7 @@ impl PacketSock {
         // scrutinee's guard would live across the run)
         let filter = self.sk.filter.read().clone();
         if let Some(f) = filter {
-            let ifindex = t.dev.ifindex();
-            let res = f.run(&Ctx {
-                data,
-                frame: t.frame,
-                net_off: ETH_HLEN,
-                protocol: proto,
-                pkt_type: t.pkt_type.num(),
-                ifindex,
-                ingress_ifindex: if t.pkt_type == PktType::Outgoing {
-                    0
-                } else {
-                    ifindex
-                },
-                hatype: t.dev.link().dev_type,
-                ..Default::default()
-            });
+            let res = f.run(&t.filter_ctx(data, proto));
             if res == 0 {
                 return;
             }

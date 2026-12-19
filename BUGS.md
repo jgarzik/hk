@@ -226,8 +226,6 @@ Compared side by side with Linux; none is reproduced yet. Each needs its
 test first. Worst first within a group.
 
 Devices and interrupts:
-- veth does not drop frames longer than the peer's MTU, nor clear
-  skb->mark between namespaces (`vdev.rs`; Linux __dev_forward_skb).
 - e1000_stop leaves the receiver and transmitter on: frames that came
   while down are delivered after the next up (Linux e1000_down).
 - ITS command errors are ignored: `alloc_msi` returns a vector that may

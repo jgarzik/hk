@@ -90,6 +90,31 @@ pub struct Tap<'a> {
     /// skb->protocol of a frame a packet socket sent (it may differ
     /// from the frame's EtherType, or be 0); None: the frame's
     pub protocol: Option<u16>,
+    /// The frame's skb->mark and skb->priority, for socket filters
+    pub mark: u32,
+    pub priority: u32,
+}
+
+impl Tap<'_> {
+    /// What a socket filter sees of the frame, its packet bytes being
+    /// `data` (Linux: the skb as the packet hook gets it)
+    pub fn filter_ctx<'a>(&'a self, data: &'a [u8], proto: u16) -> crate::net::filter::Ctx<'a> {
+        let ifindex = self.dev.ifindex();
+        let out = self.pkt_type == crate::net::ethernet::PktType::Outgoing;
+        crate::net::filter::Ctx {
+            data,
+            frame: self.frame,
+            net_off: crate::net::ethernet::ETH_HLEN,
+            protocol: proto,
+            pkt_type: self.pkt_type.num(),
+            ifindex,
+            ingress_ifindex: if out { 0 } else { ifindex },
+            hatype: self.dev.link().dev_type,
+            mark: self.mark,
+            priority: self.priority,
+            ..Default::default()
+        }
+    }
 }
 
 /// Tap handler (Linux ptype_all, for AF_PACKET): sees every frame
@@ -683,6 +708,8 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
             pkt_type: skb.pkt_type,
             owner: 0,
             csum_partial: skb.csum_partial,
+            mark: skb.mark,
+            priority: skb.priority,
             protocol: None,
         });
     }
@@ -713,6 +740,8 @@ pub fn dev_queue_xmit(skb: Box<SkBuff>) -> Result<(), crate::util::error::Kernel
             pkt_type: PktType::Outgoing,
             owner: skb.owner,
             csum_partial: skb.csum_partial,
+            mark: skb.mark,
+            priority: skb.priority,
             protocol: (skb.owner != 0).then(|| skb.protocol.to_be()),
         });
     }
