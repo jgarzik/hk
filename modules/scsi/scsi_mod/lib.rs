@@ -14,10 +14,22 @@ extern crate alloc;
 mod ioctl;
 
 use hk_mod::err::{EINVAL, ModResult};
+use hk_scsi_abi::{HkScsiCompletion, opcode, parse_sense_hdr, sam_status, sense_key};
 
 /// Wildcard value for channel, target ID, or LUN in sysfs `scan` writes
 /// (Linux `SCAN_WILD_CARD`).
 pub const SCAN_WILD_CARD: u64 = u64::MAX;
+
+/// Command `op` ended in a check condition that a bus reset explains
+/// (Linux scsi_check_sense): not "medium may have changed", which some
+/// devices report in place of the reset; TEST UNIT READY is told all
+fn reports_reset(op: u8, c: &HkScsiCompletion) -> bool {
+    let (key, asc, ascq) = parse_sense_hdr(&c.sense, c.sense_len as usize);
+    c.sam_status == sam_status::CHECK_CONDITION
+        && op != opcode::TEST_UNIT_READY
+        && matches!(key, sense_key::UNIT_ATTENTION | sense_key::NOT_READY)
+        && (asc, ascq) != (0x28, 0x00)
+}
 
 /// SCSI host states (mirrors Linux `enum scsi_host_state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +199,7 @@ pub(crate) mod runtime {
 
     use crate::{
         SCAN_WILD_CARD, ScsiDeviceState, ScsiHostState, device_state_legal, host_state_legal,
-        ioctl, parse_scan_args,
+        ioctl, parse_scan_args, reports_reset,
     };
 
     // ========================================================================
@@ -476,6 +488,9 @@ pub(crate) mod runtime {
         max_lun: u64,
         state: SpinLock<ScsiHostState>,
         host_busy: AtomicU32,
+        /// Bus resets after a failed command: a lone event count, which
+        /// each device compares with its `resets_seen`
+        resets: AtomicU32,
         scan: SleepMutex<HostScanState>,
         shost_gendev: SpinLock<Option<DeviceRef>>,
         shost_dev: SpinLock<Option<DeviceRef>>,
@@ -541,6 +556,7 @@ pub(crate) mod runtime {
         pub dev_type: u8,
         pub inq_periph_qual: u8,
         pub scsi_level: u8,
+        pub removable: bool,
         pub inquiry: [u8; 36],
         state: SpinLock<ScsiDeviceState>,
         queue_depth: AtomicU32,
@@ -551,6 +567,10 @@ pub(crate) mod runtime {
         ioerr_cnt: AtomicU32,
         iotmo_cnt: AtomicU32,
         timeout_secs: AtomicU32,
+        /// The host's `resets` when this device last reported one: it
+        /// differs while a report is due (Linux expecting_cc_ua). Two
+        /// commands may race for one report, as in Linux
+        resets_seen: AtomicU32,
         evt_media_change: AtomicU8,
         gendev: SpinLock<Option<DeviceRef>>,
         sdev_dev: SpinLock<Option<DeviceRef>>,
@@ -632,10 +652,17 @@ pub(crate) mod runtime {
             self.device_busy.fetch_add(1, Ordering::AcqRel);
             self.host.host_busy.fetch_add(1, Ordering::AcqRel);
 
-            let res = self
+            let mut res = self
                 .host
                 .transport
                 .execute(self.id as u8, self.lun as u8, cmd);
+            match &mut res {
+                Ok(comp) => comp.reset_ua = self.take_reset_ua(cmd.cdb[0], comp),
+                Err(EIO | ETIMEDOUT) => {
+                    self.host.resets.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {}
+            }
 
             self.host.host_busy.fetch_sub(1, Ordering::AcqRel);
             self.device_busy.fetch_sub(1, Ordering::AcqRel);
@@ -655,6 +682,12 @@ pub(crate) mod runtime {
                 Ok(_) => {}
             }
             res
+        }
+
+        /// The sense data is the report due after a reset
+        fn take_reset_ua(&self, op: u8, comp: &HkScsiCompletion) -> bool {
+            let now = self.host.resets.load(Ordering::Relaxed);
+            reports_reset(op, comp) && self.resets_seen.swap(now, Ordering::Relaxed) != now
         }
 
         fn attach_sg_with(self: &Arc<Self>, ops: &HkScsiSgOps) {
@@ -1234,6 +1267,7 @@ pub(crate) mod runtime {
             dev_type: inq.device_type(),
             inq_periph_qual: inq.peripheral_qualifier(),
             scsi_level: inq.scsi_level(),
+            removable: inq.removable(),
             inquiry: inq.as_bytes(),
             state: SpinLock::try_new(ScsiDeviceState::Running, 0)?,
             queue_depth: AtomicU32::new(shost.cmd_per_lun.max(1) as u32),
@@ -1244,6 +1278,7 @@ pub(crate) mod runtime {
             ioerr_cnt: AtomicU32::new(0),
             iotmo_cnt: AtomicU32::new(0),
             timeout_secs: AtomicU32::new(30),
+            resets_seen: AtomicU32::new(shost.resets.load(Ordering::Relaxed)),
             evt_media_change: AtomicU8::new(0),
             gendev: SpinLock::try_new(None, 1)?,
             sdev_dev: SpinLock::try_new(None, 1)?,
@@ -1440,6 +1475,7 @@ pub(crate) mod runtime {
                 max_lun,
                 state: SpinLock::try_new(ScsiHostState::Created, 0)?,
                 host_busy: AtomicU32::new(0),
+                resets: AtomicU32::new(0),
                 scan: SleepMutex::try_new(
                     HostScanState {
                         removed: false,
@@ -1686,7 +1722,7 @@ pub(crate) mod runtime {
             dev_type: s.dev_type,
             inq_periph_qual: s.inq_periph_qual,
             scsi_level: s.scsi_level,
-            _pad1: 0,
+            removable: s.removable,
             queue_depth: s.queue_depth(),
             timeout_secs: s.timeout_secs(),
             cmd_per_lun: s.host.cmd_per_lun,
@@ -2041,6 +2077,31 @@ mod tests {
         assert!(!device_state_legal(D::Cancel, D::Running));
         assert!(!device_state_legal(D::Running, D::Del));
         assert!(device_state_legal(D::Offline, D::Running));
+    }
+
+    /// After a reset a unit attention is the reset's, but never "medium
+    /// may have changed"
+    #[test]
+    fn what_reports_a_reset() {
+        let r = |op, key, asc| {
+            let (sense, sense_len) = hk_scsi_abi::build_fixed_sense(key, asc, 0);
+            let c = HkScsiCompletion {
+                sam_status: sam_status::CHECK_CONDITION,
+                sense_len,
+                sense,
+                ..HkScsiCompletion::default()
+            };
+            reports_reset(op, &c)
+        };
+        assert!(r(opcode::WRITE_10, sense_key::UNIT_ATTENTION, 0x29));
+        assert!(r(opcode::WRITE_10, sense_key::NOT_READY, 0x04));
+        assert!(!r(opcode::WRITE_10, sense_key::UNIT_ATTENTION, 0x28));
+        assert!(!r(opcode::TEST_UNIT_READY, sense_key::UNIT_ATTENTION, 0x29));
+        assert!(!r(opcode::WRITE_10, sense_key::MEDIUM_ERROR, 0x11));
+        assert!(!reports_reset(
+            opcode::WRITE_10,
+            &HkScsiCompletion::default()
+        ));
     }
 
     #[test]

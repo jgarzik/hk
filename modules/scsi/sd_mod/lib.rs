@@ -33,6 +33,26 @@ fn no_medium(r: &Outcome) -> bool {
         && parse_sense_hdr(&c.sense, c.sense_len as usize).1 == 0x3a)
 }
 
+/// The device reports an event of its own: on a removable disk the medium
+/// may be another one (Linux scsi_io_completion_action). Not so the
+/// report of our own reset
+fn media_changed(r: &Outcome) -> bool {
+    matches!(r, Ok(c) if c.sam_status == sam_status::CHECK_CONDITION
+        && !c.reset_ua
+        && parse_sense_hdr(&c.sense, c.sense_len as usize).0 == sense_key::UNIT_ATTENTION)
+}
+
+/// What is sent: it decides the retries
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A probe command
+    Probe,
+    /// A read, write or cache flush of a fixed disk
+    Io,
+    /// The same of a removable disk
+    RemovableIo,
+}
+
 /// Whether a command is sent again
 #[derive(Debug, PartialEq, Eq)]
 enum Retry {
@@ -49,11 +69,12 @@ const SD_MAX_RETRIES: u32 = 5;
 #[cfg(not(test))]
 const QUEUE_DELAY_MS: u64 = 3;
 
-/// Whether a command that ended in `r` is sent again. `io`: a read, write
-/// or cache flush; else a probe command (Linux scsi_decide_disposition
-/// and scsi_io_completion_action with SD_MAX_RETRIES; sd_spinup_disk's and
-/// read_capacity_10's failure_definitions).
-fn retry(r: &Outcome, io: bool) -> Retry {
+/// Whether a command that ended in `r` is sent again (Linux
+/// scsi_decide_disposition and scsi_io_completion_action with
+/// SD_MAX_RETRIES; a probe: sd_spinup_disk's and read_capacity_10's
+/// failure_definitions). Never to what may be another medium
+fn retry(r: &Outcome, kind: Kind) -> Retry {
+    let io = kind != Kind::Probe;
     use Retry::{Later, Times};
     const PROBE: u32 = 3;
     const ON_RESET: u32 = 10;
@@ -83,6 +104,8 @@ fn retry(r: &Outcome, io: bool) -> Retry {
     match (key, asc, ascq) {
         (sense_key::UNIT_ATTENTION, 0x29, _) if !io => Times(ON_RESET),
         _ if !io => Times(PROBE),
+        _ if c.reset_ua => Times(SD_MAX_RETRIES),
+        (sense_key::UNIT_ATTENTION, ..) if kind == Kind::RemovableIo => Times(0),
         (sense_key::UNIT_ATTENTION | sense_key::ABORTED_COMMAND, ..) => Times(SD_MAX_RETRIES),
         // Becoming ready, or an operation that ends by itself is running
         (sense_key::NOT_READY, 0x04, 0x01 | 0x04..=0x09 | 0x11 | 0x14 | 0x1a | 0x1b | 0x1d) => {
@@ -128,16 +151,16 @@ mod ko {
     use alloc::sync::Arc;
     use core::ffi::c_void;
     use core::fmt::Write as _;
-    use core::sync::atomic::{AtomicPtr, Ordering};
+    use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
     use hk_mod::dev::{DeviceRef, dev_create_file_show, device_args_named, device_create_raw};
     use hk_mod::dma::phys_to_virt;
     use hk_mod::drv_abi::{HkBio, HkDevice, HkDiskOps, HkDriver, HkDriverOps, HkQueueLimits};
-    use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ENOSPC, ModResult};
+    use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEDIUM, ENOMEM, ENOSPC, ENXIO, ModResult};
     use hk_mod::gendisk::{
         BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, disk_name, major, register_blkdev,
     };
-    use hk_mod::sync::{Ida, ModuleOwner, monotonic_ns, msleep};
+    use hk_mod::sync::{Ida, ModuleOwner, SleepMutex, monotonic_ns, msleep, with_memalloc_noio};
     use hk_mod::{try_arc, try_box};
 
     use hk_scsi_abi::{
@@ -148,8 +171,8 @@ mod ko {
     };
 
     use super::{
-        Outcome, QUEUE_DELAY_MS, Retry, SD_MAX_RETRIES, Spin, no_medium, retry, spin,
-        validate_geometry,
+        Kind, Outcome, QUEUE_DELAY_MS, Retry, SD_MAX_RETRIES, Spin, media_changed, no_medium,
+        retry, spin, validate_geometry,
     };
 
     /// Minors per disk: whole disk + 15 partitions (Linux `SD_MINORS`).
@@ -157,6 +180,9 @@ mod ko {
 
     /// Maximum disks on block major 8 (its 256 minors).
     const SD_MAX: u32 = 16;
+
+    /// Lockdep class of `ScsiDisk.changed`
+    const CHANGED_LOCK_CLASS: u32 = 6;
 
     /// Owned handle to a `ScsiDevice` exported by `scsi_mod.ko`.
     struct ScsiDevHandle {
@@ -193,21 +219,26 @@ mod ko {
             ok.then_some(out)
         }
 
+        /// Send `cmd` once
+        fn send(&self, cmd: &HkScsiCmd) -> Outcome {
+            let mut comp = HkScsiCompletion::default();
+            // SAFETY: `self.raw`, `cmd`, and `comp` are valid.
+            let rc = unsafe { hk_scsi_dev_execute(self.raw, cmd, &raw mut comp) };
+            if rc < 0 { Err(rc) } else { Ok(comp) }
+        }
+
         /// Send `cmd`, again while `retry` says so, for at most the time
         /// its tries may take (Linux scsi_cmd_runtime_exceeced)
-        fn run(&self, cmd: &HkScsiCmd, io: bool) -> Outcome {
+        fn run(&self, cmd: &HkScsiCmd, kind: Kind) -> Outcome {
             let wait_ns = u64::from(SD_MAX_RETRIES + 1) * u64::from(cmd.timeout_ms) * 1_000_000;
             let end = monotonic_ns() + wait_ns;
             let mut sent = 0;
             loop {
-                let mut comp = HkScsiCompletion::default();
-                // SAFETY: `self.raw`, `cmd`, and `comp` are valid.
-                let rc = unsafe { hk_scsi_dev_execute(self.raw, cmd, &raw mut comp) };
-                let r = if rc < 0 { Err(rc) } else { Ok(comp) };
+                let r = self.send(cmd);
                 if monotonic_ns() >= end {
                     return r;
                 }
-                match retry(&r, io) {
+                match retry(&r, kind) {
                     Retry::Times(n) if sent >= n => return r,
                     Retry::Times(_) => sent += 1,
                     Retry::Later => msleep(QUEUE_DELAY_MS),
@@ -215,11 +246,16 @@ mod ko {
             }
         }
 
-        fn execute(&self, cmd: &HkScsiCmd, io: bool) -> ModResult<usize> {
-            match self.run(cmd, io)? {
-                c if c.is_good() => Ok(c.transferred),
-                _ => Err(EIO),
-            }
+        fn execute(&self, cmd: &HkScsiCmd, kind: Kind) -> ModResult<usize> {
+            good(self.run(cmd, kind))
+        }
+    }
+
+    /// The bytes a good command moved
+    fn good(r: Outcome) -> ModResult<usize> {
+        match r? {
+            c if c.is_good() => Ok(c.transferred),
+            _ => Err(EIO),
         }
     }
 
@@ -271,7 +307,7 @@ mod ko {
         let tur = HkScsiCmd::no_data(Cdb::test_unit_ready(), 30000);
         let mut left = None;
         loop {
-            let r = sdev.run(&tur, false);
+            let r = sdev.run(&tur, Kind::Probe);
             if no_medium(&r) {
                 return Err(ENODEV);
             }
@@ -284,7 +320,7 @@ mod ko {
                 None if max == 100 => {
                     hk_mod::printkln!("sd {}: Spinning up disk...", name);
                     let start = HkScsiCmd::no_data(Cdb::start_unit(), 30000);
-                    let _ = sdev.run(&start, false);
+                    let _ = sdev.run(&start, Kind::Probe);
                     max
                 }
                 None => max,
@@ -307,7 +343,7 @@ mod ko {
             8,
             5000,
         );
-        sdev.execute(&cmd, false)?;
+        sdev.execute(&cmd, Kind::Probe)?;
         if data.last_lba() != u32::MAX {
             return Ok(Capacity {
                 blocks: data.total_blocks(),
@@ -316,22 +352,28 @@ mod ko {
         }
         let mut d16 = try_box([0u8; 32])?;
         let cmd16 = HkScsiCmd::read(Cdb::read_capacity_16(), d16.as_mut_ptr(), 32, 5000);
-        sdev.execute(&cmd16, false)?;
+        sdev.execute(&cmd16, Kind::Probe)?;
         Ok(capacity_16(&d16))
     }
 
     struct ScsiDisk {
         sdev: ScsiDevHandle,
-        capacity_sectors: u64,
+        /// Changes with the medium, while nothing has the disk open and
+        /// so no I/O reads it
+        capacity_sectors: AtomicU64,
         sector_size: u32,
+        /// A removable disk's medium may be another one, so I/O is refused
+        /// until `check_media` has read it (Linux sdev->changed). Held
+        /// across each command, so none goes out between the command that
+        /// is told of the change and the flag; none: a fixed disk
+        changed: Option<SleepMutex<bool>>,
     }
 
     impl ScsiDisk {
         #[inline(never)]
-        fn probe(sdev: ScsiDevHandle, dev_name: &str) -> ModResult<Self> {
-            hk_mod::printkln!("sd {}: probing", dev_name);
-            spinup_disk(&sdev, dev_name)?;
-            let cap = sdev_read_capacity(&sdev)?;
+        fn read_capacity(sdev: &ScsiDevHandle, dev_name: &str) -> ModResult<Capacity> {
+            spinup_disk(sdev, dev_name)?;
+            let cap = sdev_read_capacity(sdev)?;
             if !validate_geometry(cap.blocks, cap.block_size) {
                 hk_mod::printkln!(
                     "sd {}: unsupported geometry ({} blocks, {} byte sectors)",
@@ -341,24 +383,101 @@ mod ko {
                 );
                 return Err(ENODEV);
             }
+            Ok(cap)
+        }
+
+        #[inline(never)]
+        fn probe(sdev: ScsiDevHandle, removable: bool, dev_name: &str) -> ModResult<Self> {
+            hk_mod::printkln!("sd {}: probing", dev_name);
+            let cap = Self::read_capacity(&sdev, dev_name)?;
+            let changed = if removable {
+                Some(SleepMutex::try_new(false, CHANGED_LOCK_CLASS)?)
+            } else {
+                None
+            };
             Ok(Self {
                 sdev,
-                capacity_sectors: cap.blocks,
+                capacity_sectors: AtomicU64::new(cap.blocks),
                 sector_size: cap.block_size,
+                changed,
             })
         }
 
+        fn capacity(&self) -> u64 {
+            self.capacity_sectors.load(Ordering::Relaxed)
+        }
+
         fn use_16(&self) -> bool {
-            self.capacity_sectors > u64::from(u32::MAX)
+            self.capacity() > u64::from(u32::MAX)
         }
 
         fn capacity_bytes(&self) -> u64 {
-            self.capacity_sectors
-                .saturating_mul(u64::from(self.sector_size))
+            self.capacity().saturating_mul(u64::from(self.sector_size))
+        }
+
+        /// Send a read, write or flush, the first two only to the medium
+        /// last read (Linux sd_setup_read_write_cmnd)
+        fn io(&self, cmd: &HkScsiCmd, flush: bool) -> ModResult<usize> {
+            let Some(changed) = &self.changed else {
+                return self.sdev.execute(cmd, Kind::Io);
+            };
+            // Writeback takes the lock: allocations under it start none
+            with_memalloc_noio(|| {
+                let mut changed = changed.lock();
+                if *changed && !flush {
+                    return Err(EIO);
+                }
+                let r = self.sdev.run(cmd, Kind::RemovableIo);
+                *changed |= media_changed(&r);
+                good(r)
+            })
+        }
+
+        /// The first open: TEST UNIT READY says whether the medium may have
+        /// changed; if so its size is read (Linux sd_check_events and
+        /// sd_revalidate_disk). The new size in 512-byte sectors, if any
+        fn check_media(&self, name: &str) -> ModResult<Option<u64>> {
+            let Some(changed) = &self.changed else {
+                return Ok(None);
+            };
+            if !self.sdev.accepts_io() {
+                return Err(ENXIO);
+            }
+            let tur = HkScsiCmd::no_data(Cdb::test_unit_ready(), 30000);
+            with_memalloc_noio(|| {
+                let mut changed = changed.lock();
+                let mut r = Err(EIO);
+                for _ in 0..SD_MAX_RETRIES {
+                    r = self.sdev.send(&tur);
+                    let again = media_changed(&r);
+                    *changed |= again;
+                    if !again && r.is_ok() {
+                        break;
+                    }
+                }
+                if r.is_err() || no_medium(&r) {
+                    *changed = true;
+                    return Err(ENOMEDIUM);
+                }
+                if !*changed {
+                    return Ok(None);
+                }
+                let cap = Self::read_capacity(&self.sdev, name).map_err(|e| match e {
+                    ENODEV => ENOMEDIUM,
+                    e => e,
+                })?;
+                if cap.block_size != self.sector_size {
+                    hk_mod::printkln!("sd {}: the new medium's sector size differs", name);
+                    return Err(EIO);
+                }
+                self.capacity_sectors.store(cap.blocks, Ordering::Relaxed);
+                *changed = false;
+                Ok(Some(self.capacity_bytes() >> SECTOR_SHIFT))
+            })
         }
 
         fn rw(&self, cmd: &HkScsiCmd, expected_len: usize) -> ModResult<usize> {
-            let n = self.sdev.execute(cmd, true)?;
+            let n = self.io(cmd, false)?;
             if n < expected_len {
                 return Err(EIO);
             }
@@ -408,7 +527,7 @@ mod ko {
                 return Err(ENODEV);
             }
             let cmd = HkScsiCmd::no_data(Cdb::synchronize_cache_10(), 60000);
-            self.sdev.execute(&cmd, true)?;
+            self.io(&cmd, true)?;
             Ok(())
         }
 
@@ -447,6 +566,8 @@ mod ko {
 
     struct DiskCtx {
         disk: Arc<ScsiDisk>,
+        /// H:C:I:L, for messages
+        name: String,
         _index: SdIndex,
     }
 
@@ -468,6 +589,25 @@ mod ko {
         let dctx = unsafe { &*ctx.cast::<DiskCtx>() };
         // SAFETY: `sdev` and `ret_out` are valid.
         unsafe { hk_scsi_dev_ioctl(dctx.disk.sdev.as_ptr(), cmd, arg, ret_out) }
+    }
+
+    /// The type of `HkDiskOps::check_media`
+    type CheckMedia = unsafe extern "C" fn(ctx: *mut c_void, sectors: *mut u64) -> i32;
+
+    /// # Safety
+    /// Invoked by the block layer with live `ctx` and writable `sectors`.
+    unsafe extern "C" fn sd_check_media(ctx: *mut c_void, sectors: *mut u64) -> i32 {
+        // SAFETY: `ctx` is a live `DiskCtx`.
+        let dctx = unsafe { &*ctx.cast::<DiskCtx>() };
+        match dctx.disk.check_media(&dctx.name) {
+            Ok(None) => 0,
+            Ok(Some(n)) => {
+                // SAFETY: `sectors` is writable.
+                unsafe { *sectors = n };
+                1
+            }
+            Err(e) => e,
+        }
     }
 
     /// # Safety
@@ -568,7 +708,7 @@ mod ko {
         let model_str = String::from(core::str::from_utf8(&info.model).unwrap_or("").trim());
         // SAFETY: `dev` is live for the duration of `probe`.
         let parent_ref = unsafe { DeviceRef::from_borrowed_raw(dev) }.ok_or(ENODEV)?;
-        let scsi_disk = try_arc(ScsiDisk::probe(sdev, &dev_name)?)?;
+        let scsi_disk = try_arc(ScsiDisk::probe(sdev, info.removable, &dev_name)?)?;
         Ok((dev_name, model_str, parent_ref, scsi_disk))
     }
 
@@ -592,6 +732,7 @@ mod ko {
 
         let dctx = match try_box(DiskCtx {
             disk: scsi_disk.clone(),
+            name: dev_name.clone(),
             _index: index,
         }) {
             Ok(b) => b,
@@ -606,6 +747,10 @@ mod ko {
             submit_bio: sd_submit_bio,
             ioctl: Some(sd_ioctl),
             drop_ctx: Some(sd_disk_drop),
+            check_media: scsi_disk
+                .changed
+                .as_ref()
+                .map(|_| sd_check_media as CheckMedia),
         };
         // SAFETY: `disk_ops` callbacks live until `sd_disk_drop`; `owner` pins `sd_mod.ko`
         // while any open bdev exists.
@@ -806,7 +951,7 @@ mod tests {
     #[test]
     fn a_transport_error_is_retried() {
         use Retry::Times;
-        for io in [true, false] {
+        for io in [Kind::Io, Kind::RemovableIo, Kind::Probe] {
             assert_eq!(retry(&Err(EIO), io), Times(5));
             assert_eq!(retry(&host(host_status::DID_ERROR), io), Times(5));
             assert_eq!(retry(&Err(-19), io), Times(0), "no device");
@@ -814,8 +959,8 @@ mod tests {
             assert_eq!(retry(&host(host_status::DID_OK), io), Times(0), "good");
         }
         // A probe command that timed out is not sent again
-        assert_eq!(retry(&Err(ETIMEDOUT), true), Times(5));
-        assert_eq!(retry(&Err(ETIMEDOUT), false), Times(0));
+        assert_eq!(retry(&Err(ETIMEDOUT), Kind::Io), Times(5));
+        assert_eq!(retry(&Err(ETIMEDOUT), Kind::Probe), Times(0));
     }
 
     #[test]
@@ -831,8 +976,31 @@ mod tests {
             (sense(MEDIUM_ERROR, 0x11, 0), Times(0), Times(3)),
             (sense(ILLEGAL_REQUEST, 0x20, 0), Times(0), Times(3)),
         ] {
-            assert_eq!((retry(&r, true), retry(&r, false)), (io, probe));
+            assert_eq!((retry(&r, Kind::Io), retry(&r, Kind::Probe)), (io, probe));
         }
+    }
+
+    /// A removable disk's unit attention may mean another medium: nothing
+    /// is sent again, unless the report is that of our own reset
+    #[test]
+    fn another_medium_gets_no_retry() {
+        use Retry::Times;
+        use sense_key::*;
+        for asc in [0x28, 0x29, 0x3f] {
+            let r = sense(UNIT_ATTENTION, asc, 0);
+            assert_eq!(retry(&r, Kind::RemovableIo), Times(0));
+            assert!(media_changed(&r));
+        }
+        let reset = sense(UNIT_ATTENTION, 0x29, 0).map(|c| HkScsiCompletion {
+            reset_ua: true,
+            ..c
+        });
+        assert_eq!(retry(&reset, Kind::RemovableIo), Times(5));
+        assert!(!media_changed(&reset));
+        let other = sense(ABORTED_COMMAND, 0, 0);
+        assert_eq!(retry(&other, Kind::RemovableIo), Times(5));
+        assert!(!media_changed(&other));
+        assert!(!media_changed(&Err(EIO)));
     }
 
     /// A busy disk is waited for, not asked again at once
@@ -844,7 +1012,7 @@ mod tests {
                 ..HkScsiCompletion::default()
             });
             assert_eq!(
-                (retry(&r, true), retry(&r, false)),
+                (retry(&r, Kind::Io), retry(&r, Kind::Probe)),
                 (Retry::Later, Retry::Later)
             );
         }

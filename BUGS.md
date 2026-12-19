@@ -1240,8 +1240,8 @@ its no-writeback skip, before it relies on sync.
   UnixWare, Minix, AIX or DM6 subpartitions. GPT: like Linux without
   the `gpt` parameter, a bad primary header is not replaced by the
   backup.
-- BLKDISCARD, BLKZEROOUT, BLKSECDISCARD, BLKGETDISKSEQ, BLKROTATIONAL,
-  BLKDISCARDZEROES, BLKRAGET/BLKRASET, BLKFRAGET/BLKFRASET, BLKTRACE*,
+- BLKDISCARD, BLKZEROOUT, BLKSECDISCARD, BLKROTATIONAL, BLKDISCARDZEROES,
+  BLKRAGET/BLKRASET, BLKFRAGET/BLKFRASET, BLKTRACE*,
   the zone, persistent reservation and BLKPG partition ioctls are
   ENOTTY. HDIO_GETGEO is ENOTTY on sd disks (Linux sd_getgeo:
   scsicam_bios_param from the MBR, else a computed CHS).
@@ -1262,6 +1262,15 @@ its no-writeback skip, before it relies on sync.
 - No /proc/devices block section; the first disk
   registered decides the dynamic major (254 down, like Linux, but Linux
   usually has other dynamic majors registered first).
+- Removable disks: another medium is taken only at an open while nothing
+  else has the disk open (`genhd::check_media`); until then I/O to it
+  fails. Linux takes it at any open (it has the holder operations below
+  to shut a mounted filesystem down). No polling and no `events` files
+  (disk_events), so nothing is announced before an open; a drive that is
+  empty at probe gets no disk; an open with O_NONBLOCK fails without a
+  medium too; a medium with another sector size is refused (the queue
+  limits are fixed); the drive is not locked while open
+  (scsi_set_medium_removal).
 - Exclusive claims have no holder operations (Linux blk_holder_ops:
   mark_dead, sync, freeze, thaw of a mounted filesystem when its device
   goes away or is frozen), no BLK_OPEN_RESTRICT_WRITES and no

@@ -36,6 +36,7 @@ pub fn run_tests() {
     test_usbfs_devio();
     test_bus_amba();
     test_rtc_class();
+    test_removable_disk();
     test_module_usb_scsi_lifecycle();
 }
 
@@ -1373,5 +1374,46 @@ fn test_module_usb_scsi_lifecycle() {
     }
     let _ = sys_close(sg_fd as u64);
 
+    pass(N);
+}
+
+/// One of the two USB disks is removable (its INQUIRY says so), and opens
+/// and reads like the other: an open asks it for its medium first
+fn test_removable_disk() {
+    const N: &[u8] = b"SYSFS_BLK_REMOVABLE";
+    if !wait_usb_disks() {
+        return skip(N, b"no USB disks");
+    }
+    let mut removable = 0;
+    for (attr, dev) in [
+        (
+            b"/sys/block/sda/removable\0".as_slice(),
+            b"/dev/sda\0".as_slice(),
+        ),
+        (b"/sys/block/sdb/removable\0", b"/dev/sdb\0"),
+    ] {
+        let mut b = [0u8; 8];
+        let n = read_file(attr, &mut b);
+        if n != 2 || !matches!(&b[..2], b"0\n" | b"1\n") {
+            return fail_why(N, b"removable attribute", n);
+        }
+        removable += i64::from(b[0] == b'1');
+        // Twice: the second open finds the same medium
+        for _ in 0..2 {
+            let fd = sys_open(dev.as_ptr(), O_RDONLY, 0);
+            if fd < 0 {
+                return fail_why(N, b"open", fd);
+            }
+            let mut sec = [0u8; 512];
+            let n = sys_pread64(fd as i32, sec.as_mut_ptr(), 512, 0);
+            let _ = sys_close(fd as u64);
+            if n != 512 || sec[510..] != [0x55, 0xaa] {
+                return fail_why(N, b"read the boot sector", n);
+            }
+        }
+    }
+    if removable != 1 {
+        return fail_why(N, b"removable disks", removable);
+    }
     pass(N);
 }

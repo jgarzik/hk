@@ -47,6 +47,7 @@ pub const ESHUTDOWN: i32 = -108;
 pub const ETIMEDOUT: i32 = -110;
 pub const ESTALE: i32 = -116;
 pub const EFSCORRUPTED: i32 = -117; // EUCLEAN
+pub const ENOMEDIUM: i32 = -123;
 pub const ERESTARTSYS: i32 = -512;
 
 pub type ModResult<T> = Result<T, i32>;

@@ -253,6 +253,11 @@ impl InquiryData {
         self.peripheral & 0x1F
     }
 
+    /// Its medium can be changed (the RMB bit)
+    pub fn removable(&self) -> bool {
+        self.rmb & 0x80 != 0
+    }
+
     pub fn scsi_level(&self) -> u8 {
         let mut level = self.version & 0x0f;
         if level >= 2 || (level == 1 && (self.response_format & 0x0f) == 1) {
@@ -446,7 +451,9 @@ impl HkScsiCmd {
 pub struct HkScsiCompletion {
     pub transferred: usize,
     pub sam_status: u8,
-    pub _pad0: u8,
+    /// `scsi_mod`: the sense reports the transport's own reset, so the
+    /// command may be sent again (Linux `expecting_cc_ua`)
+    pub reset_ua: bool,
     pub host_status: u16,
     pub sense_len: u32,
     pub sense: [u8; SCSI_SENSE_BUFFERSIZE],
@@ -457,7 +464,7 @@ impl Default for HkScsiCompletion {
         Self {
             transferred: 0,
             sam_status: sam_status::GOOD,
-            _pad0: 0,
+            reset_ua: false,
             host_status: host_status::DID_OK,
             sense_len: 0,
             sense: [0; SCSI_SENSE_BUFFERSIZE],
@@ -472,6 +479,9 @@ impl HkScsiCompletion {
 }
 
 /// Transport ops table passed to `hk_scsi_host_alloc`.
+///
+/// `execute` returns `-EIO` or `-ETIMEDOUT` after it failed a command and
+/// reset the bus for it, so each device's next command reports a reset.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkScsiHostOps {
@@ -505,7 +515,7 @@ pub struct HkScsiDevInfo {
     pub dev_type: u8,
     pub inq_periph_qual: u8,
     pub scsi_level: u8,
-    pub _pad1: u8,
+    pub removable: bool,
     pub queue_depth: u32,
     pub timeout_secs: u32,
     pub cmd_per_lun: i16,

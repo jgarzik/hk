@@ -16,6 +16,7 @@ use core::fmt::Write;
 
 use spin::Once;
 
+use crate::base::uevent::{Action, uevent_env};
 use crate::base::{Class, Device, DeviceInfo, device_create};
 use crate::fs::kernfs::{self, KNode};
 use crate::util::error::KernelError;
@@ -75,7 +76,7 @@ fn bdev_of(dev: &Device) -> Option<&BlockDevice> {
 /// Linux part_uevent (DISKSEQ, PARTN, PARTNAME) and disk_uevent (DISKSEQ)
 fn block_uevent(dev: &Device, env: &mut Vec<Vec<u8>>) {
     let Some(b) = bdev_of(dev) else { return };
-    env.push(format!("DISKSEQ={}", b.disk.seq).into_bytes());
+    env.push(format!("DISKSEQ={}", b.disk.seq()).into_bytes());
     if b.partno != 0 {
         env.push(format!("PARTN={}", b.partno).into_bytes());
         if let Some(ref name) = b.part_volname {
@@ -124,7 +125,9 @@ const COMMON_ATTRS: [BAttr; 4] = [
 fn disk_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
     let d = dev.kobj();
     let attrs: [BAttr; 7] = [
-        (b"removable", |_| String::from("0\n")),
+        (b"removable", |b| {
+            format!("{}\n", u8::from(b.disk.check_media.get().is_some()))
+        }),
         (b"hidden", |_| String::from("0\n")),
         (b"range", |b| format!("{}\n", b.disk.minors)),
         (b"ext_range", |b| format!("{}\n", b.disk.minors)),
@@ -132,7 +135,7 @@ fn disk_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
         (b"capability", |b| {
             format!("{:x}\n", if b.disk.minors > 1 { 0 } else { 4 })
         }),
-        (b"diskseq", |b| format!("{}\n", b.disk.seq)),
+        (b"diskseq", |b| format!("{}\n", b.disk.seq())),
         (b"inflight", |_| String::from("       0        0\n")),
     ];
     for (n, f) in COMMON_ATTRS.into_iter().chain(attrs) {
@@ -283,6 +286,45 @@ fn drop_bdevs(st: &mut OpenState, from: u16) {
             bdev_device_del(&b);
         }
     }
+}
+
+/// Ask a removable disk for its medium, at the disk's first open under
+/// `open_mutex` (`st`): another one's size and partitions replace the
+/// last one's (Linux sd_open, bdev_disk_changed); with no medium there
+/// are none, and ENOMEDIUM. While the disk is open elsewhere it is not
+/// asked, and the driver goes on refusing I/O to another medium: what
+/// the openers have cached belongs to the last one
+pub(super) fn check_media(st: &mut OpenState, disk: &Disk) -> Result<(), KernelError> {
+    let Some(check) = disk.check_media.get() else {
+        return Ok(());
+    };
+    let (sectors, r) = match check(disk) {
+        Ok(None) => return Ok(()),
+        Ok(Some(n)) => (n, Ok(())),
+        Err(KernelError::NoMedium) => (0, Err(KernelError::NoMedium)),
+        Err(e) => return Err(e),
+    };
+    let Some(whole) = st.part_tbl.first().cloned().flatten() else {
+        return Err(KernelError::NoDeviceOrAddress);
+    };
+    if sectors == 0 && disk.capacity() == 0 {
+        return r;
+    }
+    if disk.minors > 1 {
+        drop_bdevs(st, 1);
+    }
+    super::blkdev::kill_bdev(&whole);
+    disk.set_medium(sectors);
+    whole
+        .bd_inode
+        .set_size(sectors << super::blkdev::SECTOR_SHIFT);
+    if sectors != 0 && disk.minors > 1 {
+        scan_partitions(st, &whole);
+    }
+    if let Some(d) = whole.kdev.get().and_then(|d| d.upgrade()) {
+        uevent_env(&d, Action::Change, &[b"DISK_MEDIA_CHANGE=1".to_vec()]);
+    }
+    r
 }
 
 /// BLKRRPART: re-read the partition table (Linux disk_scan_partitions):

@@ -908,6 +908,11 @@ pub type GetGeo = fn(&Disk, &mut HdGeometry) -> Result<(), KernelError>;
 /// `block_device_operations.ioctl`, e.g. `sd_ioctl` for `SG_IO`).
 pub type DiskIoctl = fn(&Disk, u32, u64) -> Result<i64, KernelError>;
 
+/// A removable disk's check at the first open (Linux sd_open's
+/// disk_check_media_change and sd_revalidate_disk): the size in sectors
+/// of a medium that is not the last one seen; ENOMEDIUM without one
+pub type CheckMedia = fn(&Disk) -> Result<Option<u64>, KernelError>;
+
 /// Next disk sequence number (Linux diskseq: an atomic64 counter; only
 /// uniqueness matters)
 static DISKSEQ: AtomicU64 = AtomicU64::new(1);
@@ -919,8 +924,10 @@ pub struct Disk {
     /// Minors reserved: 1 + the most partitions (1 = no partitions)
     pub minors: u16,
     pub name: String,
-    /// Size in sectors, fixed at creation (no resize yet)
-    capacity: u64,
+    /// Size in sectors: changes only with a removable disk's medium, at
+    /// its first open under `open_mutex`, when nothing else uses the
+    /// disk; a lone value, read lock-free (Linux part0's bd_nr_sectors)
+    capacity: AtomicU64,
     /// Write-protected by the device, fixed before the disk is added
     /// (Linux GD_READ_ONLY)
     ro: bool,
@@ -936,9 +943,9 @@ pub struct Disk {
     /// Its devices' exclusive claims (Linux bd_holder, bd_holders,
     /// bd_claiming), under `claim::BDEV_LOCK`
     pub(super) claims: super::claim::DiskClaims,
-    /// Sequence number, unique for the boot, set at allocation (Linux
-    /// diskseq)
-    pub seq: u64,
+    /// Sequence number, unique for the boot: a new one with each medium
+    /// (Linux diskseq), as lock-free as `capacity`
+    seq: AtomicU64,
     /// Driver state freed with the disk, after its last reference
     /// (Linux private_data with fops->free_disk: a driver's disk index)
     pub private: spin::Once<Box<dyn core::any::Any + Send + Sync>>,
@@ -948,6 +955,9 @@ pub struct Disk {
     /// The driver's custom ioctl handler, set before the disk is added;
     /// none: ENOTTY (Linux fops->ioctl)
     pub ioctl: spin::Once<DiskIoctl>,
+    /// A removable disk's check for another medium, set before the disk
+    /// is added; none: not removable (Linux GENHD_FL_REMOVABLE)
+    pub check_media: spin::Once<CheckMedia>,
     /// Owning loadable module (Linux `fops->owner`), pinned while any opener
     /// holds the whole disk or a partition.
     pub owner: spin::Once<Arc<crate::module::Module>>,
@@ -973,7 +983,7 @@ impl Disk {
             first_minor,
             minors,
             name,
-            capacity,
+            capacity: AtomicU64::new(capacity),
             ro,
             part0_ro: AtomicBool::new(false),
             queue,
@@ -985,10 +995,11 @@ impl Disk {
                 part_tbl: part_tbl.into_boxed_slice(),
             }),
             claims: crate::sync::LockedBy::new(claims),
-            seq: DISKSEQ.fetch_add(1, Ordering::Relaxed),
+            seq: AtomicU64::new(DISKSEQ.fetch_add(1, Ordering::Relaxed)),
             private: spin::Once::new(),
             getgeo: spin::Once::new(),
             ioctl: spin::Once::new(),
+            check_media: spin::Once::new(),
             owner: spin::Once::new(),
         })
         .inspect_err(|_| bdi_unregister(&wb))
@@ -996,7 +1007,20 @@ impl Disk {
 
     /// Capacity in sectors
     pub fn capacity(&self) -> u64 {
-        self.capacity
+        self.capacity.load(Ordering::Relaxed)
+    }
+
+    /// Its sequence number (Linux diskseq)
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed)
+    }
+
+    /// Another medium of `sectors` is in the disk (Linux set_capacity,
+    /// inc_diskseq), under `open_mutex`
+    pub(super) fn set_medium(&self, sectors: u64) {
+        self.capacity.store(sectors, Ordering::Relaxed);
+        let seq = DISKSEQ.fetch_add(1, Ordering::Relaxed);
+        self.seq.store(seq, Ordering::Relaxed);
     }
 
     /// Read-only, by the device or BLKROSET on the whole disk (Linux
@@ -1024,7 +1048,8 @@ pub struct BlockDevice {
     pub partno: u16,
     /// First sector on the disk
     pub start: u64,
-    /// Size in sectors, fixed at creation
+    /// A partition's size in sectors, fixed at creation (the whole
+    /// disk's is `Disk.capacity`)
     nr_sects: u64,
     pub dev: DevId,
     pub name: String,
@@ -1097,7 +1122,11 @@ impl BlockDevice {
 
     /// Size in sectors
     pub fn nr_sects(&self) -> u64 {
-        self.nr_sects
+        if self.partno == 0 {
+            self.disk.capacity()
+        } else {
+            self.nr_sects
+        }
     }
 
     /// Size in bytes
@@ -1209,6 +1238,8 @@ impl BlockDevice {
     /// `open` under `open_mutex`, the claim prepared (Linux
     /// blkdev_get_whole/_part, bd_finish_claiming)
     fn open_locked(&self, holder: Option<Holder>) -> Result<(), KernelError> {
+        // Dropped after the mutex if the first open fails
+        let _mod_ref;
         let mut st = self.disk.open_mutex.lock();
         // Checked under open_mutex: a rescan or removal that replaced
         // this device (it holds the mutex) is seen, so an open never
@@ -1221,6 +1252,15 @@ impl BlockDevice {
         {
             let mref = crate::module::try_module_get(m).ok_or(KernelError::NoDeviceOrAddress)?;
             st.mod_ref = Some(mref);
+        }
+        if st.total_openers == 0 {
+            let r = super::genhd::check_media(&mut st, &self.disk);
+            // Another medium's partitions are not this one
+            let gone = self.is_dead().then_some(KernelError::NoDeviceOrAddress);
+            if let Some(e) = r.err().or(gone) {
+                _mod_ref = st.mod_ref.take();
+                return Err(e);
+            }
         }
         st.total_openers += 1;
         if self.openers.fetch_add(1, Ordering::Relaxed) == 0 {

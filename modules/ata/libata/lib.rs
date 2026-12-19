@@ -56,7 +56,7 @@ pub fn translate_ata_result(
         return HkScsiCompletion {
             transferred,
             sam_status: sam_status::CHECK_CONDITION,
-            _pad0: 0,
+            reset_ua: false,
             host_status: host_status::DID_OK,
             sense_len,
             sense,
@@ -68,7 +68,7 @@ pub fn translate_ata_result(
         return HkScsiCompletion {
             transferred,
             sam_status: sam_status::CHECK_CONDITION,
-            _pad0: 0,
+            reset_ua: false,
             host_status: host_status::DID_OK,
             sense_len,
             sense,
@@ -78,7 +78,7 @@ pub fn translate_ata_result(
     HkScsiCompletion {
         transferred,
         sam_status: sam_status::GOOD,
-        _pad0: 0,
+        reset_ua: false,
         host_status: host_status::DID_OK,
         sense_len: 0,
         sense: [0; hk_scsi_abi::SCSI_SENSE_BUFFERSIZE],
@@ -123,7 +123,7 @@ pub fn translate_atapi_result(res: &HkAtaCmdResult, expected_bytes: usize) -> Hk
         return HkScsiCompletion {
             transferred,
             sam_status: sam_status::CHECK_CONDITION,
-            _pad0: 0,
+            reset_ua: false,
             host_status: host_status::DID_OK,
             sense_len,
             sense,
@@ -133,7 +133,7 @@ pub fn translate_atapi_result(res: &HkAtaCmdResult, expected_bytes: usize) -> Hk
     HkScsiCompletion {
         transferred,
         sam_status: sam_status::GOOD,
-        _pad0: 0,
+        reset_ua: false,
         host_status: host_status::DID_OK,
         sense_len: 0,
         sense: [0; hk_scsi_abi::SCSI_SENSE_BUFFERSIZE],
@@ -487,7 +487,7 @@ mod ko {
             SatTranslation::Simulated { transferred } => Ok(HkScsiCompletion {
                 transferred,
                 sam_status: sam_status::GOOD,
-                _pad0: 0,
+                reset_ua: false,
                 host_status: host_status::DID_OK,
                 sense_len: 0,
                 sense: [0; hk_scsi_abi::SCSI_SENSE_BUFFERSIZE],
@@ -501,7 +501,7 @@ mod ko {
                 Ok(HkScsiCompletion {
                     transferred: 0,
                     sam_status: sam_status::CHECK_CONDITION,
-                    _pad0: 0,
+                    reset_ua: false,
                     host_status: host_status::DID_OK,
                     sense_len,
                     sense,

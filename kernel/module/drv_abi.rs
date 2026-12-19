@@ -654,6 +654,10 @@ pub struct HkDiskOps {
         unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
     >,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    /// A removable disk's check for another medium, at the first open: 1
+    /// if it changed, its size in `*sectors`; 0 if not; -ENOMEDIUM
+    /// without one
+    pub check_media: Option<unsafe extern "C" fn(ctx: *mut c_void, sectors: *mut u64) -> i32>,
 }
 
 /// Operations table for a dynamically registered TTY / console driver.
@@ -849,7 +853,7 @@ mod tests {
         assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);
         assert_eq!(size_of::<HkNetDevOps>(), 72);
         assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
-        assert_eq!(size_of::<HkDiskOps>(), 32);
+        assert_eq!(size_of::<HkDiskOps>(), 40);
         assert_eq!(size_of::<HkTtyOps>(), 104);
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);

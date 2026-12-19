@@ -257,7 +257,7 @@ fn invoke_transport_cmd(
         Transport::Good(n) => Ok(HkScsiCompletion {
             transferred: n,
             sam_status: sam_status::GOOD,
-            _pad0: 0,
+            reset_ua: false,
             host_status: host_status::DID_OK,
             sense_len: 0,
             sense: [0; hk_scsi_abi::SCSI_SENSE_BUFFERSIZE],
@@ -270,7 +270,7 @@ fn invoke_transport_cmd(
             Ok(HkScsiCompletion {
                 transferred: got,
                 sam_status: sam_status::CHECK_CONDITION,
-                _pad0: 0,
+                reset_ua: false,
                 host_status: host_status::DID_OK,
                 sense_len,
                 sense,
@@ -304,7 +304,7 @@ fn invoke_transport_cmd(
             Ok(HkScsiCompletion {
                 transferred: got,
                 sam_status: sam_status::CHECK_CONDITION,
-                _pad0: 0,
+                reset_ua: false,
                 host_status: host_status::DID_OK,
                 sense_len,
                 sense,

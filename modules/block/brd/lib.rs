@@ -220,6 +220,7 @@ extern "C" fn brd_init() -> i32 {
             submit_bio: brd_submit_bio,
             ioctl: None,
             drop_ctx: Some(brd_drop_ctx),
+            check_media: None,
         };
         let name = format!("ram{}", minor);
         // SAFETY: `ops` callbacks match `BrdDevice`; `add_raw` drops `ctx` on failure.
