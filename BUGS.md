@@ -227,6 +227,13 @@ Devices and interrupts:
   device passes every frame on the wire, whoever it is for, and the stack
   drops them (Linux virtnet_set_rx_mode).
 
+Routing:
+- A nexthop group picks among its members with a carrier
+  (`net/inet/nexthop.rs`). Linux nexthop_select_path_hthr goes by the
+  neighbour's state instead (ipv4_good_nh: not a failed or incomplete
+  one), keeps the hash ranges of the members it passes over, and falls
+  back to the first good member.
+
 Sockets and poll:
 - accept() at the system's file limit (ENFILE), or without memory for
   the file, drops the connection (`syscall.rs sys_accept4`: Linux
