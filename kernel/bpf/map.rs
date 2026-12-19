@@ -183,6 +183,8 @@ static BPF_MAP_MEM_USED: AtomicU64 = AtomicU64::new(0);
 /// failure or map destruction) atomically releases both charges without locks
 /// or sleeping.
 pub struct MapCharge {
+    #[cfg(test)]
+    counter: &'static AtomicU64,
     bytes: u64,
     #[cfg(not(test))]
     user: Option<(crate::task::UcountsRef, u64)>,
@@ -195,7 +197,7 @@ impl MapCharge {
         #[cfg(not(test))]
         {
             let free = crate::FRAME_ALLOCATOR.stats().free_bytes;
-            let charge = Self::try_charge_global(bytes, free)?;
+            let charge = Self::try_charge(bytes, free, &BPF_MAP_MEM_USED)?;
             let user = if !crate::task::capable(crate::task::CAP_IPC_LOCK) {
                 let u = crate::task::percpu::current_cred().ucounts;
                 let pages = bytes.div_ceil(4096);
@@ -215,17 +217,17 @@ impl MapCharge {
         }
         #[cfg(test)]
         {
-            Self::try_charge_global(bytes, u64::MAX / 2)
+            Self::try_charge(bytes, u64::MAX / 2, &BPF_MAP_MEM_USED)
         }
     }
 
     /// Reserve `bytes` in `BPF_MAP_MEM_USED` if `bytes <= free / 2` and
     /// `used + bytes <= (free + used) / 2`.
-    fn try_charge_global(bytes: u64, free: u64) -> Result<Self, KernelError> {
+    fn try_charge(bytes: u64, free: u64, counter: &'static AtomicU64) -> Result<Self, KernelError> {
         if bytes > free / 2 {
             return Err(KernelError::OutOfMemory);
         }
-        BPF_MAP_MEM_USED
+        counter
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 let next = cur.checked_add(bytes)?;
                 let cap = free.saturating_add(cur) / 2;
@@ -234,6 +236,8 @@ impl MapCharge {
             .map_err(|_| KernelError::OutOfMemory)?;
         Ok(Self {
             bytes,
+            #[cfg(test)]
+            counter,
             #[cfg(not(test))]
             user: None,
         })
@@ -249,7 +253,11 @@ impl MapCharge {
 
 impl Drop for MapCharge {
     fn drop(&mut self) {
-        BPF_MAP_MEM_USED.fetch_sub(self.bytes, Ordering::Relaxed);
+        #[cfg(test)]
+        let counter = self.counter;
+        #[cfg(not(test))]
+        let counter = &BPF_MAP_MEM_USED;
+        counter.fetch_sub(self.bytes, Ordering::Relaxed);
         #[cfg(not(test))]
         if let Some((ref u, pages)) = self.user {
             u.dec(crate::task::Ucount::LockedVm, pages);
@@ -1013,19 +1021,15 @@ mod tests {
 
     #[test]
     fn test_map_charge_cumulative_and_drop() {
-        // Test cumulative accounting against a fixed budget
-        let base = BPF_MAP_MEM_USED.load(Ordering::Relaxed);
-        let free = 1000u64 + base;
-        let c1 = MapCharge::try_charge_global(300, free).unwrap();
-        assert_eq!(BPF_MAP_MEM_USED.load(Ordering::Relaxed), base + 300);
-        // Second 300 would push total past (free + used)/2
-        let free2 = free - 300;
-        assert!(MapCharge::try_charge_global(300, free2).is_err());
-        // Smaller 200 fits: base + 500 <= (free2 + base + 300) / 2 = (1000 + 2*base) / 2
-        let c2 = MapCharge::try_charge_global(200, free2).unwrap();
-        assert_eq!(BPF_MAP_MEM_USED.load(Ordering::Relaxed), base + 500);
-        drop(c1);
-        drop(c2);
-        assert_eq!(BPF_MAP_MEM_USED.load(Ordering::Relaxed), base);
+        // Other tests create maps concurrently and charge the global budget.
+        static USED: AtomicU64 = AtomicU64::new(0);
+        let first = MapCharge::try_charge(300, 1000, &USED).unwrap();
+        assert_eq!(USED.load(Ordering::Relaxed), 300);
+        assert!(MapCharge::try_charge(300, 700, &USED).is_err());
+        let second = MapCharge::try_charge(200, 700, &USED).unwrap();
+        assert_eq!(USED.load(Ordering::Relaxed), 500);
+        drop(first);
+        drop(second);
+        assert_eq!(USED.load(Ordering::Relaxed), 0);
     }
 }
