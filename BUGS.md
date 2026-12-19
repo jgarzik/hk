@@ -254,10 +254,6 @@ TCP (`net/tcp/`):
   pingpong mode, so it may be delayed and ride on the reply).
 
 Netlink (`net/netlink/`):
-- **Link messages can arrive out of order, so a listener keeps a stale
-  carrier state** (networkd then starts no DHCP): RTM_GETLINK fills and
-  queues without RTNL (Linux rtnl_getlink holds it since
-  6bdcf4b4e99d).
 - Dump parts are 8 KiB whatever the reader's buffer: one of 4 KiB gets
   MSG_TRUNC and loses entries (Linux netlink_dump starts below a page
   and grows to the largest recvmsg seen). `DiagDump` leaves no room for

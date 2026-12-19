@@ -547,6 +547,8 @@ impl DumpCb for RtDump {
             DumpKind::Bad(e, _) => Err(e),
             DumpKind::Empty => Ok(true),
             DumpKind::Link => {
+                // Linux rtnl_dump_ifinfo: each part filled under RTNL
+                let _r = rtnl::lock();
                 let devs = net.devices();
                 Ok(self.take(buf, &devs, |d| fill_link(d, RTM_NEWLINK, f, seq, pid, 0)))
             }
@@ -708,10 +710,14 @@ fn link_dev(
     }
 }
 
-/// RTM_GETLINK for one device
+/// RTM_GETLINK for one device (Linux rtnl_getlink): looked up, filled
+/// and queued in one RTNL hold, so that the reply cannot come after the
+/// notification of a later change and leave a listener with the older
+/// state
 fn getlink(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
     let ifm = ifinfo(p)?;
     let a = Attrs::parse(&p[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
+    let _r = rtnl::lock();
     let dev = link_dev(sk.net(), &ifm, &a)?.ok_or(KernelError::NoDevice)?;
     reply(sk, fill_link(&dev, RTM_NEWLINK, 0, h.seq, sk.portid(), 0));
     Ok(Done::Ok)

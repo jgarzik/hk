@@ -47,8 +47,9 @@
 //!   build the skb and its `Arc` before it, push, and wake `wq` after
 //!   dropping it; MSG_PEEK takes a reference under it.
 //! - Order: RTNL -> FIB/addresses -> `NL_TABLE.lock` -> `NlSock.rxq`;
-//!   `NlSock.dump` -> devices/FIB/ARP snapshots -> `NlSock.rxq`. RTNL is
-//!   never taken under `NlSock.dump`.
+//!   `NlSock.dump` -> RTNL (a link dump's part, Linux rtnl_dump_ifinfo)
+//!   or devices/FIB/ARP walks -> `NlSock.rxq`. A dump is never started,
+//!   read or released with RTNL held.
 
 pub mod attr;
 pub mod genetlink;
