@@ -8,7 +8,7 @@ use crate::net::ethtool::{
     ETH_GSTRING_LEN, ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_STATS, FEATURE_NAMES,
     LINK_MODE_NAMES, STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stat_values, stats_count,
 };
-use crate::net::rtnl;
+use crate::net::{features, rtnl};
 use crate::uaccess::{UserPtr, ioctl_read};
 use crate::util::error::KernelError;
 use crate::util::pod::FromBytes;
@@ -337,7 +337,7 @@ pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<
         | ETHTOOL_GFLAGS | ETHTOOL_GGRO => ioctl_read(useraddr, || {
             Ok(EthtoolValue {
                 cmd: ethcmd,
-                data: 0,
+                data: u32::from(dev.features() & feature_mask(ethcmd) != 0),
             })
         }),
         ETHTOOL_SSET | ETHTOOL_SFEATURES | ETHTOOL_SLINKSETTINGS => {
@@ -576,8 +576,22 @@ fn get_stats(dev: &NetDevice, ptr: UserPtr<EthtoolStats>) -> Result<i64, KernelE
     Ok(0)
 }
 
-/// `ETHTOOL_GFEATURES` (`struct ethtool_gfeatures` + trailing blocks)
-fn get_features(_dev: &NetDevice, ptr: UserPtr<EthtoolGfeatures>) -> Result<i64, KernelError> {
+/// The features a one-feature command asks about (Linux
+/// ethtool_get_feature_mask); none for GRO and the flags, which hk lacks
+fn feature_mask(cmd: u32) -> u64 {
+    match cmd {
+        ETHTOOL_GTXCSUM => features::HW_CSUM,
+        ETHTOOL_GRXCSUM => features::RXCSUM,
+        ETHTOOL_GSG => features::SG,
+        ETHTOOL_GTSO => features::TSO | features::TSO_ECN,
+        ETHTOOL_GGSO => features::GSO,
+        _ => 0,
+    }
+}
+
+/// `ETHTOOL_GFEATURES` (`struct ethtool_gfeatures` + trailing blocks):
+/// none can be changed
+fn get_features(dev: &NetDevice, ptr: UserPtr<EthtoolGfeatures>) -> Result<i64, KernelError> {
     let req = ptr.read()?;
     let blocks = FEATURE_NAMES.len().div_ceil(32) as u32;
     let copy_blocks = req.size.min(blocks) as usize;
@@ -599,7 +613,7 @@ fn get_features(_dev: &NetDevice, ptr: UserPtr<EthtoolGfeatures>) -> Result<i64,
         let block = EthtoolGetFeaturesBlock {
             available: 0,
             requested: 0,
-            active: 0,
+            active: (dev.features() >> (32 * blk)) as u32,
             never_changed: mask,
         };
         tail.offset(blk)

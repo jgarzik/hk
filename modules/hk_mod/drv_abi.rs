@@ -629,6 +629,11 @@ pub struct HkDmaSeg {
 #[derive(Clone, Copy)]
 pub struct HkNetDevOps {
     pub ctx: *mut c_void,
+    /// Send `skb`, which is the driver's from now on (Linux
+    /// ndo_start_xmit); 0, or an errno if it was dropped. It has
+    /// fragments, a checksum to finish or several segments only as far as
+    /// `features` says so (`hk_skb_tx_info`); fragments are reached by
+    /// `hk_skb_dma_map` alone, as others may write their pages
     pub xmit: unsafe extern "C" fn(ctx: *mut c_void, skb: *mut HkSkb) -> i32,
     pub open: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
     pub stop: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,

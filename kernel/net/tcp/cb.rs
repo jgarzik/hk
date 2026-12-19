@@ -345,7 +345,7 @@ pub struct GsoMax {
 }
 
 impl Default for GsoMax {
-    /// One segment per skb: a device without fragments
+    /// One segment per skb, until a route is known
     fn default() -> Self {
         Self { size: 0, segs: 1 }
     }

@@ -543,7 +543,7 @@ fn fill_for_dev(
             put_bitset(
                 &mut m,
                 ETHTOOL_A_FEATURES_ACTIVE,
-                &[],
+                &[dev.features() as u32],
                 None,
                 nbits,
                 FEATURE_NAMES,

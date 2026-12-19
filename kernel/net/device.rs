@@ -757,10 +757,10 @@ impl NetDevice {
     }
 
     /// Largest TSO frame and segments the device takes (Linux
-    /// tso_max_size, tso_max_segs: lo GSO_MAX_SIZE, others the legacy
-    /// default)
+    /// tso_max_size, tso_max_segs: GSO_MAX_SIZE for lo and veth, others
+    /// the legacy default)
     pub fn tso_max(&self) -> (u32, u32) {
-        if self.link.dev_type == ARPHRD_LOOPBACK {
+        if self.link.dev_type == ARPHRD_LOOPBACK || self.link_kind == Some("veth") {
             (gso::GSO_MAX_SIZE, gso::TSO_MAX_SEGS)
         } else {
             (gso::TSO_LEGACY_MAX_SIZE, gso::TSO_MAX_SEGS)

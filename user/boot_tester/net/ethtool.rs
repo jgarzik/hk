@@ -16,6 +16,11 @@ const IFF_LOOPBACK: u16 = 0x8;
 const ETHTOOL_GDRVINFO: u32 = 0x0000_0003;
 const ETHTOOL_GLINK: u32 = 0x0000_000a;
 const ETHTOOL_GRINGPARAM: u32 = 0x0000_0010;
+const ETHTOOL_GRXCSUM: u32 = 0x0000_0014;
+const ETHTOOL_GTXCSUM: u32 = 0x0000_0016;
+const ETHTOOL_GSG: u32 = 0x0000_0018;
+const ETHTOOL_GTSO: u32 = 0x0000_001e;
+const ETHTOOL_GGSO: u32 = 0x0000_0023;
 const ETHTOOL_GSTRINGS: u32 = 0x0000_001b;
 const ETHTOOL_GPERMADDR: u32 = 0x0000_0020;
 const ETHTOOL_GSSET_INFO: u32 = 0x0000_0037;
@@ -65,6 +70,38 @@ fn find_ether(fd: i32) -> ([u8; 16], usize) {
     ([0; 16], 0)
 }
 
+/// `dev` has the feature that the kernel calls `name`
+fn active(fd: i32, dev: &[u8], name: &[u8]) -> bool {
+    const MAX: usize = 128;
+    let mut sset = [0u8; 20];
+    sset[0..4].copy_from_slice(&ETHTOOL_GSSET_INFO.to_ne_bytes());
+    sset[8..16].copy_from_slice(&(1u64 << ETH_SS_FEATURES).to_ne_bytes());
+    if eth_ioctl(fd, dev, &mut sset) != 0 {
+        return false;
+    }
+    let n = u32::from_ne_bytes([sset[16], sset[17], sset[18], sset[19]]) as usize;
+    if n == 0 || n > MAX {
+        return false;
+    }
+    let mut gs = [0u8; 12 + MAX * 32];
+    gs[0..4].copy_from_slice(&ETHTOOL_GSTRINGS.to_ne_bytes());
+    gs[4..8].copy_from_slice(&ETH_SS_FEATURES.to_ne_bytes());
+    gs[8..12].copy_from_slice(&(n as u32).to_ne_bytes());
+    // struct ethtool_get_features_block: available, requested, active,
+    // never_changed
+    let mut gf = [0u8; 8 + 16 * MAX / 32];
+    gf[0..4].copy_from_slice(&ETHTOOL_GFEATURES.to_ne_bytes());
+    gf[4..8].copy_from_slice(&((MAX / 32) as u32).to_ne_bytes());
+    if eth_ioctl(fd, dev, &mut gs) != 0 || eth_ioctl(fd, dev, &mut gf) != 0 {
+        return false;
+    }
+    let bit = gs[12..]
+        .chunks(32)
+        .take(n)
+        .position(|s| s.starts_with(name) && s.get(name.len()) == Some(&0));
+    bit.is_some_and(|b| gf[8 + b / 32 * 16 + 8 + b % 32 / 8] >> (b % 8) & 1 != 0)
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -108,6 +145,30 @@ pub fn run_tests() {
         eth_ioctl(fd, b"lo", &mut ks),
         EOPNOTSUPP,
     );
+
+    // What lo can do: ask one by one, then as a set of named bits
+    for (name, cmd) in [
+        (&b"lo_grxcsum"[..], ETHTOOL_GRXCSUM),
+        (b"lo_gtxcsum", ETHTOOL_GTXCSUM),
+        (b"lo_gsg", ETHTOOL_GSG),
+        (b"lo_gtso", ETHTOOL_GTSO),
+        (b"lo_ggso", ETHTOOL_GGSO),
+    ] {
+        let mut v = [0u8; 8];
+        v[0..4].copy_from_slice(&cmd.to_ne_bytes());
+        let r = eth_ioctl(fd, b"lo", &mut v);
+        t.ok(name, r == 0 && v[4..] == 1u32.to_ne_bytes(), r);
+    }
+    for (name, feature) in [
+        (&b"lo_feat_sg"[..], &b"tx-scatter-gather"[..]),
+        (b"lo_feat_csum", b"tx-checksum-ip-generic"),
+        (b"lo_feat_rxcsum", b"rx-checksum"),
+        (b"lo_feat_tso", b"tx-tcp-segmentation"),
+        (b"lo_feat_uso", b"tx-udp-segmentation"),
+        (b"lo_feat_gso", b"tx-generic-segmentation"),
+    ] {
+        t.ok(name, active(fd, b"lo", feature), 0);
+    }
 
     // Nonexistent device -> ENODEV
     val[0..4].copy_from_slice(&ETHTOOL_GLINK.to_ne_bytes());

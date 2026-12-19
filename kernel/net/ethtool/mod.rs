@@ -164,16 +164,8 @@ impl Default for EthtoolInfo {
     }
 }
 
-/// Standard feature names for `ETH_SS_FEATURES` (Linux `netdev_features_strings`;
-/// all currently inactive on hk's software datapath)
-pub const FEATURE_NAMES: &[&str] = &[
-    "tx-scatter-gather",
-    "tx-checksum-ipv4",
-    "rx-checksum",
-    "tx-generic-segmentation",
-    "rx-gro",
-    "tx-tcp-segmentation",
-];
+/// Feature names for `ETH_SS_FEATURES`
+pub use crate::net::features::NAMES as FEATURE_NAMES;
 
 /// Link mode names for indices 0..8 (`ETH_SS_LINK_MODES`, Linux `link_mode_names`)
 pub const LINK_MODE_NAMES: &[&str] = &[
