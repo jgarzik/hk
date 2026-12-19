@@ -68,7 +68,10 @@ pub fn validate_boot_fb(fb: &HkBootFbInfo) -> Option<u32> {
         return None;
     }
     let min_size = u64::from(fb.pitch).checked_mul(u64::from(fb.height))?;
-    if fb.size < min_size || usize::try_from(fb.size).is_err() {
+    if fb.size < min_size
+        || fb.phys_addr.checked_add(fb.size).is_none()
+        || usize::try_from(fb.size).is_err()
+    {
         return None;
     }
     Some(bpp)
@@ -130,10 +133,12 @@ pub fn blit_sg_rect(
     let mut run_start = 0usize;
 
     for row in 0..rect.height {
-        let mut src_off = ((rect.src_y + row) as usize)
+        let mut src_off = (rect.src_y as usize)
+            .saturating_add(row as usize)
             .saturating_mul(src_pitch as usize)
             .saturating_add((rect.src_x as usize).saturating_mul(bpp as usize));
-        let mut dst_off = ((rect.dst_y + row) as usize)
+        let mut dst_off = (rect.dst_y as usize)
+            .saturating_add(row as usize)
             .saturating_mul(dst_pitch as usize)
             .saturating_add((rect.dst_x as usize).saturating_mul(bpp as usize));
         let mut rem = row_bytes;

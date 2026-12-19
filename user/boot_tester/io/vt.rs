@@ -2283,7 +2283,7 @@ fn test_simpledrm() -> R {
             drm_fd as i32,
             map.offset,
         );
-        check(b"simpledrm_mmap", addr >= 0, addr)?;
+        check(b"simpledrm_mmap", addr > 0, addr)?;
         let map_res: R = (|| {
             let ptr = addr as *mut u32;
             unsafe {
@@ -2384,6 +2384,9 @@ fn test_simpledrm() -> R {
     check(b"simpledrm_reload", reloaded, 0)?;
     let st_rc = sys_stat(b"/dev/dri/card0\0".as_ptr(), &mut st);
     check(b"simpledrm_card0_back", st_rc == 0, st_rc)?;
+    // Leave `/dev/dri/card0` clear so `test_virtio_gpu()` can bind card0 cleanly
+    // when both firmware FB and virtio-gpu are present on the same boot.
+    let _ = sys_delete_module(b"simpledrm\0".as_ptr(), 0);
     Ok(())
 }
 

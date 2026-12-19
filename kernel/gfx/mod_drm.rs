@@ -113,6 +113,9 @@ struct ModDrmState {
     fbcon_region: Option<Arc<SharedRegion>>,
     /// Currently scanned-out host resource ID (`0` = disabled).
     active_scanout_res: u32,
+    /// Client painted directly over boot firmware FB (`fbcon_res_id == 0`);
+    /// needs `fbcon_restore()` on teardown.
+    fbcon_dirty: bool,
     dumb_buffers: Vec<DumbEntry>,
     framebuffers: Vec<FbEntry>,
     next_res_id: u32,
@@ -366,6 +369,11 @@ impl GfxDriver for ModDrmDev {
             st.crtc.y = 0;
             st.crtc.mode = None;
             st.crtc.mode_valid = false;
+            let restore = st.fbcon_res_id == 0 && core::mem::take(&mut st.fbcon_dirty);
+            drop(st);
+            if restore {
+                fbcon_restore();
+            }
             return Ok(());
         }
 
@@ -384,6 +392,9 @@ impl GfxDriver for ModDrmDev {
         // Hardware scanout is now bound to `res_id`; update kernel state before flush
         // so a flush error never leaves kernel state desynchronized from hardware.
         st.active_scanout_res = res_id;
+        if st.fbcon_res_id == 0 {
+            st.fbcon_dirty = true;
+        }
         st.crtc.fb_id = fb_id;
         st.crtc.x = x;
         st.crtc.y = y;
@@ -448,30 +459,40 @@ impl GfxDriver for ModDrmDev {
     }
 
     fn rm_fb(&self, file_id: u64, fb_id: u32) -> Result<(), GfxError> {
-        let mut st = self.state.lock();
-        let pos = st
-            .framebuffers
-            .iter()
-            .position(|f| f.owner == file_id && f.fb.id == fb_id)
-            .ok_or(GfxError::NoSuchObject)?;
-        let removed = st.framebuffers.remove(pos);
-        if st.crtc.fb_id == fb_id && !st.restore_fbcon_scanout() {
-            let _ = st.call_set_scanout(0, 0, 0, 0, 0);
-            st.active_scanout_res = 0;
-            st.crtc.fb_id = 0;
-            st.crtc.x = 0;
-            st.crtc.y = 0;
-            st.crtc.mode = None;
-            st.crtc.mode_valid = false;
+        let restore = {
+            let mut st = self.state.lock();
+            let pos = st
+                .framebuffers
+                .iter()
+                .position(|f| f.owner == file_id && f.fb.id == fb_id)
+                .ok_or(GfxError::NoSuchObject)?;
+            let removed = st.framebuffers.remove(pos);
+            let mut restore = false;
+            if st.crtc.fb_id == fb_id && !st.restore_fbcon_scanout() {
+                let _ = st.call_set_scanout(0, 0, 0, 0, 0);
+                st.active_scanout_res = 0;
+                st.crtc.fb_id = 0;
+                st.crtc.x = 0;
+                st.crtc.y = 0;
+                st.crtc.mode = None;
+                st.crtc.mode_valid = false;
+                if st.fbcon_res_id == 0 && core::mem::take(&mut st.fbcon_dirty) {
+                    restore = true;
+                }
+            }
+            if let Some(d) = st
+                .dumb_buffers
+                .iter_mut()
+                .find(|d| d.resource_id == removed.resource_id)
+            {
+                d.fb_refs = d.fb_refs.saturating_sub(1);
+            }
+            st.reap_dead_dumbs();
+            restore
+        };
+        if restore {
+            fbcon_restore();
         }
-        if let Some(d) = st
-            .dumb_buffers
-            .iter_mut()
-            .find(|d| d.resource_id == removed.resource_id)
-        {
-            d.fb_refs = d.fb_refs.saturating_sub(1);
-        }
-        st.reap_dead_dumbs();
         Ok(())
     }
 
@@ -697,7 +718,7 @@ impl GfxDriver for ModDrmDev {
                     st.crtc.mode_valid = false;
                     // Drivers sharing the boot firmware framebuffer (`attach_fbcon == 0`)
                     // need `fbcon_restore()` to repaint the foreground VT.
-                    st.fbcon_res_id == 0
+                    st.fbcon_res_id == 0 && core::mem::take(&mut st.fbcon_dirty)
                 }
             } else {
                 false
@@ -715,14 +736,16 @@ impl GfxDriver for ModDrmDev {
             let mut st = self.state.lock();
             if st.restore_fbcon_scanout() {
                 true
-            } else if st.fbcon_res_id == 0 && st.active_scanout_res != 0 {
-                let _ = st.call_set_scanout(0, 0, 0, 0, 0);
-                st.active_scanout_res = 0;
-                st.crtc.fb_id = 0;
-                st.crtc.x = 0;
-                st.crtc.y = 0;
-                st.crtc.mode = None;
-                st.crtc.mode_valid = false;
+            } else if st.fbcon_res_id == 0 && core::mem::take(&mut st.fbcon_dirty) {
+                if st.active_scanout_res != 0 {
+                    let _ = st.call_set_scanout(0, 0, 0, 0, 0);
+                    st.active_scanout_res = 0;
+                    st.crtc.fb_id = 0;
+                    st.crtc.x = 0;
+                    st.crtc.y = 0;
+                    st.crtc.mode = None;
+                    st.crtc.mode_valid = false;
+                }
                 true
             } else {
                 false
@@ -827,6 +850,7 @@ impl ModDrmHandle {
                 fbcon_res_id: 0,
                 fbcon_region: None,
                 active_scanout_res: 0,
+                fbcon_dirty: false,
                 dumb_buffers: Vec::new(),
                 framebuffers: Vec::new(),
                 next_res_id: 1,
