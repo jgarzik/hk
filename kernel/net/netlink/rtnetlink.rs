@@ -15,9 +15,11 @@ use crate::util::kalloc::try_box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use super::ack::ack;
 use super::attr::{
-    Attrs, Hdr, Msg, NLA_HDRLEN, NLMSG_HDRLEN, NlBuf, align, attr_size, header, msg_size, nlmsg_new,
+    Attrs, Hdr, Msg, NLMSG_HDRLEN, NlBuf, align, attr_size, header, msg_size, nlmsg_new,
 };
+use super::policy::{DEPRECATED_STRICT, LIBERAL, Policy, STRICT};
 use super::*;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
@@ -32,7 +34,6 @@ use crate::net::ipv4::Ipv4Addr;
 use crate::net::neigh_nl::{self, NeighFilter};
 use crate::net::rtnl::{self, RtnlGuard};
 use crate::ns::NetRef;
-use crate::util::kmem::KVec;
 
 // Message types (Linux RTM_*)
 pub const RTM_BASE: u16 = 16;
@@ -54,6 +55,8 @@ pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
 const RTM_MAX: u16 = 123;
+
+mod policy;
 
 // Multicast groups (Linux RTNLGRP_*)
 pub const RTNLGRP_LINK: u32 = 1;
@@ -114,7 +117,7 @@ const IFLA_GRO_IPV4_MAX_SIZE: u16 = 64;
 const IFLA_NETNS_IMMUTABLE: u16 = 67;
 const IFLA_HEADROOM: u16 = 68;
 const IFLA_TAILROOM: u16 = 69;
-const IFLA_MAX: u16 = 69;
+const IFLA_MAX: u16 = 70;
 // IFLA_INFO_* (nested in IFLA_LINKINFO)
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
@@ -196,7 +199,6 @@ const NHA_GROUPS: u16 = 9;
 const NHA_MASTER: u16 = 10;
 const NHA_FDB: u16 = 11;
 const NHA_OP_FLAGS: u16 = 14;
-const NHA_MAX: u16 = 14;
 const NHA_OP_FLAG_RESP_GRP_RESVD_0: u32 = 1 << 1;
 
 /// Result of handling one request
@@ -235,116 +237,6 @@ pub fn rcv(sk: &Arc<NlSock>, mut data: &[u8], explicit: bool, _creds: &Creds) {
         }
         data = &data[align(len).min(data.len())..];
     }
-}
-
-/// Queue an NLMSG_ERROR (err 0 = ACK) for request `msg` (Linux
-/// netlink_ack): errors echo the whole request unless NETLINK_CAP_ACK;
-/// with NETLINK_EXT_ACK the handler's message and, for an error, the
-/// offending attribute's offset follow (netlink_ack_tlv_fill)
-fn ack(sk: &NlSock, h: &Hdr, msg: &[u8], err: i32, ext: &ExtAck) {
-    let echo = err != 0 && !sk.has_flag(sflags::CAP_ACK);
-    let tlv = if sk.has_flag(sflags::EXT_ACK) {
-        AckTlv {
-            msg: ext.get_msg(),
-            offs: ext.offs(msg).filter(|_| err != 0),
-        }
-    } else {
-        AckTlv::default()
-    };
-    match ack_msg(h.seq, sk.portid(), msg, err, echo, &tlv) {
-        Some(m) => reply(sk, m),
-        // Linux netlink_ack: no memory for even the capped ACK reports
-        // ENOBUFS on the socket
-        None => sk.sk.set_err(KernelError::NoBufferSpace),
-    }
-}
-
-/// nlmsghdr bytes
-fn nlmsg_hdr(len: usize, ty: u16, flags: u16, seq: u32, pid: u32) -> [u8; NLMSG_HDRLEN] {
-    let mut b = [0u8; NLMSG_HDRLEN];
-    b[0..4].copy_from_slice(&(len as u32).to_ne_bytes());
-    b[4..6].copy_from_slice(&ty.to_ne_bytes());
-    b[6..8].copy_from_slice(&flags.to_ne_bytes());
-    b[8..12].copy_from_slice(&seq.to_ne_bytes());
-    b[12..16].copy_from_slice(&pid.to_ne_bytes());
-    b
-}
-
-/// The extended ACK attributes of an NLMSG_ERROR (Linux
-/// netlink_ack_tlv_len / netlink_ack_tlv_fill)
-#[derive(Default)]
-struct AckTlv {
-    /// NLMSGERR_ATTR_MSG
-    msg: Option<&'static str>,
-    /// NLMSGERR_ATTR_OFFS (errors only)
-    offs: Option<u32>,
-}
-
-impl AckTlv {
-    fn len(&self) -> usize {
-        self.msg.map_or(0, |m| attr_size(m.len() + 1)) + self.offs.map_or(0, |_| attr_size(4))
-    }
-
-    /// Append them to `m` (room reserved by the caller)
-    fn fill(&self, m: &mut KVec<u8>) -> Option<()> {
-        if let Some(s) = self.msg {
-            tlv_put(m, NLMSGERR_ATTR_MSG, &[s.as_bytes(), &[0]])?;
-        }
-        if let Some(o) = self.offs {
-            tlv_put(m, NLMSGERR_ATTR_OFFS, &[&o.to_ne_bytes()])?;
-        }
-        Some(())
-    }
-}
-
-/// One attribute whose payload is `parts`, padded to 4
-fn tlv_put(m: &mut KVec<u8>, ty: u16, parts: &[&[u8]]) -> Option<()> {
-    let n: usize = parts.iter().map(|p| p.len()).sum();
-    let len = u16::try_from(NLA_HDRLEN + n).ok()?;
-    m.try_extend_from_slice(&len.to_ne_bytes()).ok()?;
-    m.try_extend_from_slice(&ty.to_ne_bytes()).ok()?;
-    for p in parts {
-        m.try_extend_from_slice(p).ok()?;
-    }
-    m.try_resize(align(m.len()), 0).ok()
-}
-
-/// The NLMSG_ERROR for request `msg`: the error, then the whole request
-/// when `echo` and the message fits a fallible allocation; else the
-/// error and the request header with NLM_F_CAPPED (Linux netlink_ack
-/// fails instead: hk falls back to the small form); the extended ACK
-/// attributes `tlv` last, with NLM_F_ACK_TLVS. None if no memory.
-fn ack_msg(seq: u32, pid: u32, msg: &[u8], err: i32, echo: bool, tlv: &AckTlv) -> Option<Vec<u8>> {
-    if echo && let Some(m) = err_msg(seq, pid, msg, err, false, tlv) {
-        return Some(m);
-    }
-    err_msg(seq, pid, &msg[..NLMSG_HDRLEN], err, true, tlv)
-}
-
-/// An NLMSG_ERROR carrying `req` (the whole request, or its header:
-/// NLM_F_CAPPED), allocated fallibly in one exact piece
-fn err_msg(
-    seq: u32,
-    pid: u32,
-    req: &[u8],
-    err: i32,
-    capped: bool,
-    tlv: &AckTlv,
-) -> Option<Vec<u8>> {
-    let body = NLMSG_HDRLEN + 4 + align(req.len());
-    let len = body + tlv.len();
-    let mut flags = if capped { NLM_F_CAPPED } else { 0 };
-    if tlv.len() != 0 {
-        flags |= NLM_F_ACK_TLVS;
-    }
-    let mut m = KVec::try_with_capacity(len).ok()?;
-    m.try_extend_from_slice(&nlmsg_hdr(len, NLMSG_ERROR, flags, seq, pid))
-        .ok()?;
-    m.try_extend_from_slice(&err.to_ne_bytes()).ok()?;
-    m.try_extend_from_slice(req).ok()?;
-    m.try_resize(body, 0).ok()?;
-    tlv.fill(&mut m)?;
-    Some(m.into_vec())
 }
 
 fn reply(sk: &NlSock, data: Vec<u8>) {
@@ -727,9 +619,12 @@ fn link_dump_kind(p: &[u8], strict: bool, flags: &mut u16) -> DumpKind {
         IFINFOMSG_LEN
     };
     let mut lf = LinkFilter::default();
-    let a = match Attrs::parse(p.get(hdr..).unwrap_or_default(), IFLA_MAX) {
+    let ext = ExtAck::default();
+    let level = if strict { DEPRECATED_STRICT } else { LIBERAL };
+    let b = p.get(hdr..).unwrap_or_default();
+    let a = match Attrs::checked(b, &policy::LINK, level, &ext) {
         Ok(a) => a,
-        Err(e) if strict => return DumpKind::Bad(e, None),
+        Err(e) if strict => return DumpKind::Bad(e, ext.get_msg()),
         Err(_) => return DumpKind::Link(lf),
     };
     for t in 1..=IFLA_MAX {
@@ -738,11 +633,7 @@ fn link_dump_kind(p: &[u8], strict: bool, flags: &mut u16) -> DumpKind {
             // No namespace ids (Linux rtnl_get_net_ns_capable failing)
             IFLA_TARGET_NETNSID => return bad(E, "Invalid target network namespace id"),
             IFLA_EXT_MASK => {}
-            IFLA_MASTER => match a.u32(t) {
-                Ok(m) => lf.master = m.unwrap_or(0),
-                Err(e) if strict => return DumpKind::Bad(e, None),
-                Err(_) => return DumpKind::Link(LinkFilter::default()),
-            },
+            IFLA_MASTER => lf.master = a.u32(t).unwrap_or(None).unwrap_or(0),
             IFLA_LINKINFO => lf.set_kind(b),
             _ if strict => return bad(E, "Unsupported attribute in link dump request"),
             _ => {}
@@ -793,52 +684,47 @@ fn link_dev(
     }
 }
 
+/// The attributes of a single RTM_GETLINK (Linux rtnl_valid_getlink_req)
+fn getlink_attrs<'a>(p: &'a [u8], strict: bool, ext: &'a ExtAck) -> Result<Attrs<'a>, KernelError> {
+    use KernelError::InvalidArgument as E;
+    let b = &p[IFINFOMSG_LEN..];
+    if !strict {
+        return Attrs::checked(b, &policy::LINK, LIBERAL, ext);
+    }
+    // __ifi_pad, ifi_type, ifi_flags, ifi_change
+    if p[1..4].iter().chain(&p[8..16]).any(|&b| b != 0) {
+        ext.msg("Invalid values in header for get link request");
+        return Err(E);
+    }
+    let a = Attrs::checked(b, &policy::LINK, DEPRECATED_STRICT, ext)?;
+    let known = [
+        IFLA_IFNAME,
+        IFLA_ALT_IFNAME,
+        IFLA_EXT_MASK,
+        IFLA_TARGET_NETNSID,
+    ];
+    if (1..=IFLA_MAX).any(|t| a.has(t) && !known.contains(&t)) {
+        ext.msg("Unsupported attribute in get link request");
+        return Err(E);
+    }
+    Ok(a)
+}
+
 /// RTM_GETLINK for one device (Linux rtnl_getlink): looked up, filled
 /// and queued in one RTNL hold, so that the reply cannot come after the
 /// notification of a later change and leave a listener with the older
 /// state
 fn getlink(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
-    let ifm = ifinfo(p)?;
-    let a = Attrs::parse(&p[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
+    let ifm = ifinfo(p).inspect_err(|_| ext.msg("Invalid header for get link"))?;
+    let a = getlink_attrs(p, sk.has_flag(sflags::STRICT_CHK), ext)?;
+    if a.has(IFLA_TARGET_NETNSID) {
+        // No namespace ids (Linux rtnl_get_net_ns_capable failing)
+        return Err(KernelError::InvalidArgument);
+    }
     let _r = rtnl::lock();
     let dev = link_dev(sk.net(), &ifm, &a)?.ok_or(KernelError::NoDevice)?;
     reply(sk, fill_link(&dev, RTM_NEWLINK, 0, h.seq, sk.portid(), 0));
     Ok(Done::Ok)
-}
-
-/// ifla_policy's NLA_REJECT attributes (read-only, EINVAL in requests)
-const IFLA_REJECT: [u16; 7] = [
-    IFLA_PERM_ADDRESS,
-    IFLA_TSO_MAX_SIZE,
-    IFLA_TSO_MAX_SEGS,
-    IFLA_ALLMULTI,
-    IFLA_NETNS_IMMUTABLE,
-    IFLA_HEADROOM,
-    IFLA_TAILROOM,
-];
-
-/// The parts of Linux ifla_policy the link requests rely on beyond the
-/// typed reads: rejected attributes, the alias length, the GSO size
-/// minimum, the txqlen range
-fn ifla_validate(a: &Attrs<'_>) -> Result<(), KernelError> {
-    if IFLA_REJECT.iter().any(|&t| a.has(t)) {
-        return Err(KernelError::InvalidArgument);
-    }
-    // NLA_BINARY, len IFALIASZ - 1
-    a.max(IFLA_IFALIAS, IFALIASZ - 1)?;
-    // NLA_POLICY_MIN(NLA_U32, MAX_TCP_HEADER + 1): a smaller GSO size
-    // underflows the socket's GSO limit
-    let min = crate::net::tcp::buf::MAX_TCP_HEADER + 1;
-    for t in [IFLA_GSO_MAX_SIZE, IFLA_GSO_IPV4_MAX_SIZE] {
-        if a.u32(t)?.is_some_and(|v| v < min) {
-            return Err(KernelError::Range);
-        }
-    }
-    // NLA_POLICY_FULL_RANGE(NLA_U32, 0..INT_MAX)
-    if a.u32(IFLA_TXQLEN)?.is_some_and(|q| q > i32::MAX as u32) {
-        return Err(KernelError::Range);
-    }
-    Ok(())
 }
 
 /// At most one of the attributes naming a namespace (Linux
@@ -877,8 +763,7 @@ fn link_get_net(a: &Attrs<'_>) -> Result<Option<NetRef>, KernelError> {
 /// RTM_SETLINK (Linux rtnl_setlink)
 fn setlink(sk: &NlSock, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
     let ifm = ifinfo(p)?;
-    let a = Attrs::parse(&p[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
-    ifla_validate(&a)?;
+    let a = Attrs::checked(&p[IFINFOMSG_LEN..], &policy::LINK, LIBERAL, ext)?;
     ensure_unique_netns(&a, ext)?;
     let tgt = link_get_net(&a)?;
     let net = sk.net();
@@ -901,11 +786,10 @@ fn setlink(sk: &NlSock, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
 /// it only changes existing devices (rtnl_changelink) or a group
 fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, KernelError> {
     let ifm = ifinfo(p)?;
-    let a = Attrs::parse(&p[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
-    ifla_validate(&a)?;
+    let a = Attrs::checked(&p[IFINFOMSG_LEN..], &policy::LINK, LIBERAL, ext)?;
     ensure_unique_netns(&a, ext)?;
     let linkinfo = match a.get(IFLA_LINKINFO) {
-        Some(b) => Some(Attrs::parse(b, IFLA_INFO_MAX)?.ext(ext)),
+        Some(b) => Some(Attrs::checked(b, &policy::LINKINFO, LIBERAL, ext)?),
         None => None,
     };
     let tgt = link_get_net(&a)?;
@@ -915,11 +799,10 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         && li.str(IFLA_INFO_KIND, 32)? == Some("veth")
         && let Some(data) = li.get(IFLA_INFO_DATA)
     {
-        let vd = Attrs::parse(data, VETH_INFO_MAX)?.ext(ext);
+        let vd = Attrs::checked(data, &policy::VETH, LIBERAL, ext)?;
         if let Some(pb) = vd.get(VETH_INFO_PEER) {
             let _ = ifinfo(pb)?;
-            let pa = Attrs::parse(&pb[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
-            ifla_validate(&pa)?;
+            let pa = Attrs::checked(&pb[IFINFOMSG_LEN..], &policy::LINK, LIBERAL, ext)?;
             ensure_unique_netns(&pa, ext)?;
             link_get_net(&pa)?
         } else {
@@ -1014,7 +897,7 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
 /// Non-virtual devices (`lo`, hardware NICs) return `EOPNOTSUPP`.
 fn dellink(sk: &NlSock, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
     let ifm = ifinfo(p)?;
-    let a = Attrs::parse(&p[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
+    let a = Attrs::checked(&p[IFINFOMSG_LEN..], &policy::LINK, LIBERAL, ext)?;
     ensure_unique_netns(&a, ext)?;
     let tgt = link_get_net(&a)?;
     let net: &NetNamespace = tgt.as_deref().unwrap_or(sk.net());
@@ -1228,7 +1111,7 @@ fn create_veth(
 ) -> Result<(), KernelError> {
     // Parse optional IFLA_INFO_DATA -> VETH_INFO_PEER (ifinfomsg + IFLA_*).
     let peer_raw: Option<&[u8]> = if let Some(data_bytes) = li.get(IFLA_INFO_DATA) {
-        let data = Attrs::parse(data_bytes, VETH_INFO_MAX)?.ext(ext);
+        let data = Attrs::checked(data_bytes, &policy::VETH, LIBERAL, ext)?;
         data.get(VETH_INFO_PEER)
     } else {
         None
@@ -1240,8 +1123,7 @@ fn create_veth(
             ext.msg("ifindex can't be negative");
             return Err(KernelError::InvalidArgument);
         }
-        let pa = Attrs::parse(&pr[IFINFOMSG_LEN..], IFLA_MAX)?.ext(ext);
-        ifla_validate(&pa)?;
+        let pa = Attrs::checked(&pr[IFINFOMSG_LEN..], &policy::LINK, LIBERAL, ext)?;
         ensure_unique_netns(&pa, ext)?;
         (pifm, Some(pa))
     } else {
@@ -1552,7 +1434,7 @@ fn do_setlink(
         return Err(OperationNotSupported);
     }
     if let Some(b) = a.get(IFLA_XDP) {
-        setlink_xdp(b)?;
+        setlink_xdp(b, ext)?;
     }
     if notify {
         notify_link(active_net, dev, 0);
@@ -1596,8 +1478,8 @@ fn dev_set_alias(r: &RtnlGuard, dev: &NetDevice, al: &[u8]) -> Result<(), Kernel
 
 /// IFLA_XDP of a link request (Linux do_setlink): checked as Linux
 /// does; attaching a program is not supported (no XDP)
-fn setlink_xdp(b: &[u8]) -> Result<(), KernelError> {
-    let x = Attrs::parse(b, IFLA_XDP_MAX)?;
+fn setlink_xdp(b: &[u8], ext: &ExtAck) -> Result<(), KernelError> {
+    let x = Attrs::checked(b, &policy::XDP, LIBERAL, ext)?;
     if x.has(IFLA_XDP_ATTACHED) || x.has(IFLA_XDP_PROG_ID) {
         return Err(KernelError::InvalidArgument);
     }
@@ -1767,8 +1649,10 @@ fn addr_dump_kind(net: &NetNamespace, p: &[u8], strict: bool, flags: &mut u16) -
     if ifm.index != 0 {
         *flags |= NLM_F_DUMP_FILTERED;
     }
-    match Attrs::parse(&p[IFADDRMSG_LEN..], IFA_MAX) {
-        Err(e) => return DumpKind::Bad(e, None),
+    let ext = ExtAck::default();
+    let level = DEPRECATED_STRICT;
+    match Attrs::checked(&p[IFADDRMSG_LEN..], &policy::ADDR, level, &ext) {
+        Err(e) => return DumpKind::Bad(e, ext.get_msg()),
         // No namespace ids: none is valid (Linux
         // rtnl_get_net_ns_capable failing)
         Ok(a) if a.has(IFA_TARGET_NETNSID) => {
@@ -1903,7 +1787,7 @@ fn ifa_attrs<'a>(a: &Attrs<'a>) -> Result<IfaAttrs<'a>, KernelError> {
 /// RTM_NEWADDR (Linux inet_rtm_newaddr, inet_validate_rtm)
 fn newaddr(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, KernelError> {
     let ifm = ifaddrmsg(p)?;
-    let a = Attrs::parse(&p[IFADDRMSG_LEN..], IFA_MAX)?.ext(ext);
+    let a = Attrs::checked(&p[IFADDRMSG_LEN..], &policy::ADDR, LIBERAL, ext)?;
     let at = ifa_attrs(&a)?;
     if ifm.prefixlen > 32 {
         ext.msg("ipv4: Invalid prefix length");
@@ -1959,7 +1843,7 @@ fn newaddr(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
 /// RTM_DELADDR (Linux inet_rtm_deladdr)
 fn deladdr(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, KernelError> {
     let ifm = ifaddrmsg(p)?;
-    let a = Attrs::parse(&p[IFADDRMSG_LEN..], IFA_MAX)?.ext(ext);
+    let a = Attrs::checked(&p[IFADDRMSG_LEN..], &policy::ADDR, LIBERAL, ext)?;
     let at = ifa_attrs(&a)?;
     let (local, label, address) = (at.local, at.label, at.address);
     let net = sk.net();
@@ -2070,7 +1954,7 @@ fn parse_multipath(mut mp: &[u8], ext: &ExtAck) -> Result<Vec<FibNhCfg>, KernelE
 /// Request -> fib config (Linux rtm_to_fib_config)
 fn fib_config(h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<FibConfig, KernelError> {
     let rtm = rtmsg(p)?;
-    let a = Attrs::parse(&p[RTMSG_LEN..], RTA_MAX)?.ext(ext);
+    let a = Attrs::checked(&p[RTMSG_LEN..], &policy::ROUTE, LIBERAL, ext)?;
     let nh_id = a.u32(RTA_NH_ID)?.unwrap_or(0);
     let multipath = match a.get(RTA_MULTIPATH) {
         Some(mp) => parse_multipath(mp, ext)?,
@@ -2199,7 +2083,7 @@ fn fib_dump_req(net: &NetNamespace, p: &[u8], ext: &ExtAck) -> Result<RouteFilte
         ext.msg("Invalid flags for FIB dump request");
         return Err(E);
     }
-    let a = Attrs::parse(&p[RTMSG_LEN..], RTA_MAX)?.ext(ext);
+    let a = Attrs::checked(&p[RTMSG_LEN..], &policy::ROUTE, DEPRECATED_STRICT, ext)?;
     let mut rf = RouteFilter {
         table: u32::from(rtm.table),
         protocol: rtm.protocol,
@@ -2482,7 +2366,7 @@ fn lookup_table(flags: u32, hit: u32) -> u32 {
 /// supporting both output routes and `RTA_IIF` input route simulation)
 fn getroute(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
     let rtm = rtmsg(p)?;
-    let a = Attrs::parse(&p[RTMSG_LEN..], RTA_MAX)?.ext(ext);
+    let a = Attrs::checked(&p[RTMSG_LEN..], &policy::ROUTE, LIBERAL, ext)?;
     let iif = a.u32(RTA_IIF)?.unwrap_or(0);
     let dst = a.in_addr(RTA_DST)?.unwrap_or_default();
     let src = a.in_addr(RTA_SRC)?.unwrap_or_default();
@@ -2692,7 +2576,7 @@ fn newnexthop(
         ext.msg("Invalid nexthop flags in ancillary header");
         return Err(KernelError::InvalidArgument);
     }
-    let a = Attrs::parse(&p[NHMSG_LEN..], NHA_MAX)?.ext(ext);
+    let a = Attrs::checked(&p[NHMSG_LEN..], &policy::NH_NEW, STRICT, ext)?;
     let id = a.u32(NHA_ID)?.unwrap_or(0);
 
     if a.has(NHA_FDB) {
@@ -2802,13 +2686,13 @@ fn newnexthop(
 }
 
 /// Validate `RTM_DELNEXTHOP` / single `RTM_GETNEXTHOP` header and `NHA_ID`.
-fn nh_valid_get_del(p: &[u8], ext: &ExtAck) -> Result<u32, KernelError> {
+fn nh_valid_get_del(p: &[u8], pol: &'static Policy, ext: &ExtAck) -> Result<u32, KernelError> {
     let nhm = nhmsg(p)?;
     if nhm.protocol != 0 || nhm.resvd != 0 || nhm.scope != 0 || nhm.flags != 0 {
         ext.msg("Invalid values in header");
         return Err(KernelError::InvalidArgument);
     }
-    let a = Attrs::parse(&p[NHMSG_LEN..], NHA_MAX)?.ext(ext);
+    let a = Attrs::checked(&p[NHMSG_LEN..], pol, STRICT, ext)?;
     let id = match a.u32(NHA_ID)? {
         Some(id) if id != 0 => id,
         _ => {
@@ -2821,7 +2705,7 @@ fn nh_valid_get_del(p: &[u8], ext: &ExtAck) -> Result<u32, KernelError> {
 
 /// `RTM_DELNEXTHOP` (Linux `rtm_del_nexthop`).
 fn delnexthop(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, KernelError> {
-    let id = nh_valid_get_del(p, ext)?;
+    let id = nh_valid_get_del(p, &policy::NH_DEL, ext)?;
     let r = rtnl::lock();
     nexthop::nexthop_del(&r, sk.net(), id, nl)?;
     Ok(Done::Ok)
@@ -2829,7 +2713,7 @@ fn delnexthop(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, K
 
 /// Single `RTM_GETNEXTHOP` (Linux `rtm_get_nexthop`).
 fn getnexthop(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
-    let id = nh_valid_get_del(p, ext)?;
+    let id = nh_valid_get_del(p, &policy::NH_GET, ext)?;
     let nh = sk.net().nexthops.find(id).ok_or(KernelError::NotFound)?;
     let sz = nexthop_nlmsg_size(&nh);
     let mut v = nlmsg_new(sz)?;
@@ -2848,12 +2732,13 @@ fn nexthop_dump_kind(p: &[u8], family: u8, flags: &mut u16) -> DumpKind {
             groups_only: false,
         });
     }
+    let ext = ExtAck::default();
     let parse = || -> Result<NhFilter, KernelError> {
         let nhm = nhmsg(p)?;
         if nhm.protocol != 0 || nhm.resvd != 0 || nhm.scope != 0 || nhm.flags != 0 {
             return Err(KernelError::InvalidArgument);
         }
-        let a = Attrs::parse(&p[NHMSG_LEN..], NHA_MAX)?;
+        let a = Attrs::checked(&p[NHMSG_LEN..], &policy::NH_DUMP, STRICT, &ext)?;
         if a.has(NHA_MASTER) {
             return Ok(NhFilter {
                 family: 255, // no VRF masters -> empty dump
@@ -2874,7 +2759,7 @@ fn nexthop_dump_kind(p: &[u8], family: u8, flags: &mut u16) -> DumpKind {
             }
             DumpKind::Nexthop(nf)
         }
-        Err(e) => DumpKind::Bad(e, None),
+        Err(e) => DumpKind::Bad(e, ext.get_msg()),
     }
 }
 
@@ -2963,99 +2848,5 @@ pub fn notify_nexthop(net: &NetNamespace, nh: &Nexthop, ty: u16, nl: NlInfo) {
     let mut nb = NlBuf::new(&mut v, sz);
     if fill_nexthop(&mut nb, nh, ty, 0, nl.seq, nl.portid).is_ok() {
         rtnl_notify(net, v, RTNLGRP_NEXTHOP, nl);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::util::kmem::MAX_KMALLOC;
-
-    fn req(len: usize) -> Vec<u8> {
-        let mut m = alloc::vec![0xabu8; len];
-        m[..4].copy_from_slice(&(len as u32).to_ne_bytes());
-        m
-    }
-
-    fn u32_at(b: &[u8], o: usize) -> u32 {
-        u32::from_ne_bytes(b[o..o + 4].try_into().unwrap())
-    }
-
-    /// An error echoes the request, padded to 4
-    #[test]
-    fn ack_echoes() {
-        let r = req(21);
-        let m = ack_msg(7, 9, &r, -22, true, &AckTlv::default()).unwrap();
-        assert_eq!(m.len(), 16 + 4 + 24);
-        assert_eq!(u32_at(&m, 0) as usize, m.len());
-        assert_eq!(u16::from_ne_bytes([m[6], m[7]]), 0);
-        assert_eq!(u32_at(&m, 8), 7);
-        assert_eq!(u32_at(&m, 16) as i32, -22);
-        assert_eq!(&m[20..41], &r[..]);
-    }
-
-    /// An ACK (or CAP_ACK) carries the error and the request header
-    #[test]
-    fn ack_capped() {
-        let r = req(40);
-        let m = ack_msg(1, 2, &r, 0, false, &AckTlv::default()).unwrap();
-        assert_eq!(m.len(), 36);
-        assert_eq!(u32_at(&m, 0), 36);
-        assert_eq!(u16::from_ne_bytes([m[4], m[5]]), NLMSG_ERROR);
-        assert_eq!(u16::from_ne_bytes([m[6], m[7]]), NLM_F_CAPPED);
-        assert_eq!(u32_at(&m, 16), 0);
-        assert_eq!(&m[20..36], &r[..16]);
-    }
-
-    /// A request whose echo would pass MAX_KMALLOC once the headers are
-    /// added gets the capped form, never an oversized allocation
-    #[test]
-    fn ack_echo_too_big() {
-        let r = req(MAX_KMALLOC - 8);
-        let m = ack_msg(1, 2, &r, -22, true, &AckTlv::default()).unwrap();
-        assert_eq!(m.len(), 36);
-        assert_eq!(u16::from_ne_bytes([m[6], m[7]]), NLM_F_CAPPED);
-        assert_eq!(u32_at(&m, 16) as i32, -22);
-    }
-
-    /// Extended ACK attributes follow the (padded) request: the message
-    /// NUL-terminated, the offset as a u32, and NLM_F_ACK_TLVS is set
-    #[test]
-    fn ack_tlvs() {
-        let r = req(21);
-        let tlv = AckTlv {
-            msg: Some("abc"),
-            offs: Some(24),
-        };
-        let m = ack_msg(3, 4, &r, -34, true, &tlv).unwrap();
-        assert_eq!(m.len(), 16 + 4 + 24 + 8 + 8);
-        assert_eq!(u32_at(&m, 0) as usize, m.len());
-        assert_eq!(u16::from_ne_bytes([m[6], m[7]]), NLM_F_ACK_TLVS);
-        let a = Attrs::parse(&m[44..], 2).unwrap();
-        assert_eq!(a.get(NLMSGERR_ATTR_MSG), Some(&b"abc\0"[..]));
-        assert_eq!(a.u32(NLMSGERR_ATTR_OFFS).unwrap(), Some(24));
-        // Capped: the request header only
-        let m = ack_msg(3, 4, &r, -34, false, &tlv).unwrap();
-        assert_eq!(m.len(), 36 + 16);
-        assert_eq!(
-            u16::from_ne_bytes([m[6], m[7]]),
-            NLM_F_CAPPED | NLM_F_ACK_TLVS
-        );
-    }
-
-    /// An attribute offset is reported only inside the request's
-    /// payload (Linux nlmsg_check_in_payload)
-    #[test]
-    fn ext_offs() {
-        let r = req(40);
-        let ext = ExtAck::default();
-        assert_eq!(ext.offs(&r), None);
-        ext.bad_attr(&r[28..32]);
-        assert_eq!(ext.offs(&r), Some(24));
-        ext.bad_attr(&r[2..4]);
-        assert_eq!(ext.offs(&r), None);
-        let other = req(40);
-        ext.bad_attr(&other[28..32]);
-        assert_eq!(ext.offs(&r), None);
     }
 }

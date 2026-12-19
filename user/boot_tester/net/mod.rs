@@ -25,6 +25,7 @@ pub mod netlink;
 pub mod nl;
 pub mod nl_diag;
 pub mod nl_dump;
+pub mod nl_policy;
 pub mod nl_sock;
 pub mod nl_strict;
 pub mod packet;

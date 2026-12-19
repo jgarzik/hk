@@ -18,7 +18,7 @@ pub const NLMSG_HDRLEN: usize = 16;
 pub const NLA_HDRLEN: usize = 4;
 /// Nested attribute flag in nla_type
 pub const NLA_F_NESTED: u16 = 1 << 15;
-const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
+pub const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
 
 /// NLMSG_ALIGN / NLA_ALIGN (4 bytes)
 pub const fn align(n: usize) -> usize {
@@ -357,6 +357,21 @@ impl<'a> Attrs<'a> {
             b = &b[align(len).min(b.len())..];
         }
         Ok(Self { tb, ext: None })
+    }
+
+    /// Parse attributes in `b`, each checked by `pol` as it comes, at a
+    /// `policy` level (Linux __nla_parse)
+    pub fn checked(
+        b: &'a [u8],
+        pol: &'static super::policy::Policy,
+        level: u8,
+        ext: &'a ExtAck,
+    ) -> Result<Self, KernelError> {
+        let mut tb = crate::util::kmem::try_vec(usize::from(pol.max()) + 1, None)?;
+        super::policy::walk(b, pol, level, ext, 0, &mut |ty, p| {
+            tb[usize::from(ty)] = Some(p);
+        })?;
+        Ok(Self { tb, ext: Some(ext) })
     }
 
     /// Parse what is whole, up to the first malformed attribute (Linux

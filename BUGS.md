@@ -726,10 +726,6 @@ NTF_MANAGED and NTF_EXT_VALIDATED of RTM_NEWNEIGH are ignored (Linux
 stores and reports them, and probes managed entries periodically);
 ndm_type is always RTN_UNICAST (Linux arp_constructor types local and
 broadcast keys) and nda_cacheinfo.ndm_refcnt 0.
-Attribute policies are checked as attributes are read, not all at
-parse time (Linux nla_parse validates every one first, so with several
-bad attributes another may be named), and extended ACKs never carry
-NLMSGERR_ATTR_POLICY (Linux netlink_policy_dump_write_attr).
 Routing rules (`net/core/fib_rules.rs`): output lookups and `ip route get`
 carry TOS/DSCP, SO_MARK, owner uid, protocol and ports, while TCP
 segments sent without the socket lock's send path (retransmit timers,

@@ -55,10 +55,12 @@
 //!   or devices/FIB/ARP walks -> `NlSock.rxq`. A dump is never started,
 //!   read or released with RTNL held.
 
+mod ack;
 pub mod attr;
 mod diag;
 pub mod genetlink;
 pub mod ops;
+pub mod policy;
 pub mod rtnetlink;
 pub mod sock_diag;
 
@@ -128,6 +130,8 @@ pub const NLM_F_ACK_TLVS: u16 = 0x200;
 /// string, the offset of the invalid attribute in the request
 pub const NLMSGERR_ATTR_MSG: u16 = 1;
 pub const NLMSGERR_ATTR_OFFS: u16 = 2;
+/// The policy that attribute failed
+pub const NLMSGERR_ATTR_POLICY: u16 = 4;
 
 /// sizeof(struct sockaddr_nl)
 pub const SOCKADDR_NL_LEN: usize = 12;
@@ -145,8 +149,8 @@ pub struct NlInfo {
 }
 
 /// What a request's handler reports beside its errno (Linux struct
-/// netlink_ext_ack: _msg, bad_attr), sent back as NLMSGERR_ATTR_MSG
-/// and NLMSGERR_ATTR_OFFS when the socket set NETLINK_EXT_ACK. Lives
+/// netlink_ext_ack: _msg, bad_attr, policy), sent back as
+/// NLMSGERR_ATTR_MSG, _OFFS and _POLICY when the socket set NETLINK_EXT_ACK. Lives
 /// on the stack of the request's processing; handlers set it through a
 /// shared reference (Linux NL_SET_ERR_MSG overwrites).
 #[derive(Default)]
@@ -155,6 +159,7 @@ pub struct ExtAck {
     /// Address of the offending attribute's header (0: none), turned
     /// into an offset against the request when the ACK is built
     bad_attr: core::cell::Cell<usize>,
+    policy: core::cell::Cell<Option<&'static policy::Attr>>,
 }
 
 impl ExtAck {
@@ -172,8 +177,19 @@ impl ExtAck {
 
     /// Linux NL_SET_ERR_MSG_ATTR
     pub fn attr_msg(&self, payload: &[u8], m: &'static str) {
+        self.policy_msg(payload, m, None);
+    }
+
+    /// Linux NL_SET_ERR_MSG_ATTR_POL
+    pub fn policy_msg(&self, payload: &[u8], m: &'static str, p: Option<&'static policy::Attr>) {
         self.bad_attr(payload);
         self.msg(m);
+        self.policy.set(p);
+    }
+
+    /// The policy that attribute failed, if any
+    pub fn get_policy(&self) -> Option<&'static policy::Attr> {
+        self.policy.get()
     }
 
     /// The message set, if any
@@ -1446,39 +1462,10 @@ pub fn rcv_skb(
     }
 }
 
-/// Queue an NLMSG_ERROR (0: an ACK) for request `msg` with header `h`
-/// (Linux netlink_ack without extended ACK attributes): an error
-/// echoes the request unless NETLINK_CAP_ACK; with no memory for even
-/// the capped form the socket gets ENOBUFS
+/// Queue an NLMSG_ERROR (0: an ACK) for request `msg` with header `h`,
+/// without extended ACK attributes
 pub fn ack(sk: &NlSock, h: &attr::Hdr, msg: &[u8], err: i32) {
-    let echo = err != 0 && !sk.has_flag(sflags::CAP_ACK);
-    let len = attr::NLMSG_HDRLEN
-        + 4
-        + if echo {
-            attr::align(msg.len())
-        } else {
-            attr::NLMSG_HDRLEN
-        };
-    let flags = if echo { 0 } else { NLM_F_CAPPED };
-    let mut m = Vec::new();
-    if m.try_reserve_exact(len).is_err() {
-        sk.sk.set_err(KernelError::NoBufferSpace);
-        return;
-    }
-    m.extend_from_slice(&(len as u32).to_ne_bytes());
-    m.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
-    m.extend_from_slice(&flags.to_ne_bytes());
-    m.extend_from_slice(&h.seq.to_ne_bytes());
-    m.extend_from_slice(&sk.portid().to_ne_bytes());
-    m.extend_from_slice(&err.to_ne_bytes());
-    let body = if echo {
-        msg
-    } else {
-        &msg[..attr::NLMSG_HDRLEN]
-    };
-    m.extend_from_slice(body);
-    m.resize(len, 0);
-    sk.unicast(kernel_skb(m, 0));
+    ack::ack(sk, h, msg, err, &ExtAck::default());
 }
 
 /// Bitmask covering multicast groups `1..=ngroups` (`u64::MAX` for `ngroups >= 64`)
