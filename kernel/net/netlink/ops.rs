@@ -7,7 +7,7 @@ use core::any::Any;
 
 use super::*;
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM};
-use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
+use crate::net::msg::{MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
 use crate::net::sock::sf;
 use crate::net::socket::{AF_UNSPEC, OptIn, OptOut, SOL_SOCKET};
 use crate::net::unix::scm::{self, Creds, Scm};
@@ -95,9 +95,15 @@ impl NlSock {
             NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP => {
                 self.membership(val as u32, opt == NETLINK_ADD_MEMBERSHIP)
             }
+            NETLINK_LISTEN_ALL_NSID if !crate::task::capable(crate::task::CAP_NET_BROADCAST) => {
+                Err(KernelError::NotPermitted)
+            }
             _ => {
                 let f = Self::opt_flag(opt).ok_or(KernelError::NoProtocolOption)?;
                 self.set_flag(f, val != 0);
+                if opt == NETLINK_NO_ENOBUFS && val != 0 {
+                    self.uncongest();
+                }
                 Ok(())
             }
         }
@@ -185,13 +191,21 @@ impl ProtoOps for NlSock {
         }
     }
 
-    /// Linux netlink_sendmsg: EMSGSIZE above sndbuf - 32 before copying;
-    /// the message carries the sender's credentials, or those it passed
-    /// as SCM_CREDENTIALS (scm_send)
+    /// Linux netlink_sendmsg: no out-of-band or empty message, EMSGSIZE
+    /// above sndbuf - 32 before copying; the message carries the
+    /// sender's credentials, or those it passed as SCM_CREDENTIALS
+    /// (scm_send), never files
     fn sendmsg(&self, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError> {
-        let creds = Scm::parse(&m.control)?.creds.unwrap_or_else(Creds::current);
-        let dst = self.dest(m)?;
+        if flags & MSG_OOB != 0 {
+            return Err(KernelError::OperationNotSupported);
+        }
         let len = m.data.len();
+        if len == 0 {
+            return Err(KernelError::NoData);
+        }
+        let scm = Scm::parse(&m.control, false)?;
+        let creds = scm.creds.unwrap_or_else(Creds::current);
+        let dst = self.dest(m)?;
         if len > self.max_msg() {
             return Err(KernelError::MessageTooLong);
         }
@@ -204,6 +218,9 @@ impl ProtoOps for NlSock {
     /// returns the real length); NETLINK_PKTINFO, then SCM_CREDENTIALS
     /// with SO_PASSCRED (Linux netlink_recvmsg -> scm_recv)
     fn recvmsg(&self, m: &mut RecvMsg<'_>, flags: i32) -> Result<usize, KernelError> {
+        if flags & MSG_OOB != 0 {
+            return Err(KernelError::OperationNotSupported);
+        }
         let skb = self.recv(flags & MSG_PEEK != 0, flags & MSG_DONTWAIT != 0)?;
         let cb = super::nl_cb(&skb);
         let data = skb.data();

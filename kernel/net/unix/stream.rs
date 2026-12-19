@@ -225,7 +225,7 @@ pub fn accept(s: &UnixSock, nonblock: bool) -> Result<Arc<UnixSock>, KernelError
 /// EOPNOTSUPP for an empty send). A partial write returns its count;
 /// EPIPE (SIGPIPE from the socket layer) only when nothing was sent.
 pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError> {
-    let mut scm = Scm::parse(&m.control)?;
+    let mut scm = Scm::parse(&m.control, true)?;
     let oob = flags & MSG_OOB != 0;
     let mut len = m.data.len();
     if oob {

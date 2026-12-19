@@ -349,7 +349,7 @@ fn err_msg(
 }
 
 fn reply(sk: &NlSock, data: Vec<u8>) {
-    sk.queue(kernel_skb(data, 0));
+    sk.unicast(kernel_skb(data, 0));
 }
 
 /// One request: permission, then dump or do

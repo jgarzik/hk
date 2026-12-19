@@ -245,6 +245,15 @@ pub struct NlProto {
     /// Unprivileged sockets may subscribe to multicast groups (`NL_CFG_F_NONROOT_RECV`)
     pub nonroot_recv: bool,
     pub input: Option<NlInput>,
+    /// Whether someone sends to a group (Linux netlink_kernel_cfg.bind
+    /// answering ENOENT); None: every group may be joined
+    pub owned: Option<fn(u32) -> bool>,
+}
+
+impl NlProto {
+    fn owns(&self, group: u32) -> bool {
+        self.owned.is_none_or(|f| f(group))
+    }
 }
 
 static ROUTE: NlProto = NlProto {
@@ -252,6 +261,7 @@ static ROUTE: NlProto = NlProto {
     nonroot_send: false,
     nonroot_recv: true,
     input: Some(rtnetlink::rcv),
+    owned: None,
 };
 
 static SOCK_DIAG: NlProto = NlProto {
@@ -259,6 +269,7 @@ static SOCK_DIAG: NlProto = NlProto {
     nonroot_send: false,
     nonroot_recv: true,
     input: Some(sock_diag::rcv),
+    owned: None,
 };
 
 static UEVENT: NlProto = NlProto {
@@ -268,6 +279,7 @@ static UEVENT: NlProto = NlProto {
     nonroot_send: false,
     nonroot_recv: true,
     input: Some(crate::base::uevent::uevent_net_rcv),
+    owned: None,
 };
 
 static USERSOCK: NlProto = NlProto {
@@ -275,6 +287,7 @@ static USERSOCK: NlProto = NlProto {
     nonroot_send: true,
     nonroot_recv: false,
     input: None,
+    owned: None,
 };
 
 static GENL: NlProto = NlProto {
@@ -282,6 +295,7 @@ static GENL: NlProto = NlProto {
     nonroot_send: false,
     nonroot_recv: true,
     input: Some(genetlink::rcv),
+    owned: Some(genetlink::owns_group),
 };
 
 /// The protocol of socket(AF_NETLINK, _, `protocol`)
@@ -316,14 +330,16 @@ pub struct NlSock {
     bound: AtomicBool,
     /// Subscribed groups: bit g-1 for group g
     groups: AtomicU64,
-    /// Connected destination (portid, group)
-    dst: Mutex<(u32, u32)>,
+    /// Destination (portid, group) of a connected socket (Linux
+    /// NETLINK_CONNECTED, dst_portid, dst_group)
+    dst: Mutex<Option<(u32, u32)>>,
     /// Receive queue (Linux sk_receive_queue): each message an skb in
     /// its `Arc`, made before the lock
     rxq: SkbQueue,
     rmem: AtomicUsize,
     pub flags: AtomicU32,
-    /// Receive queue overran; cleared when the reader empties it
+    /// Receive queue overran (Linux NETLINK_S_CONGESTED): nothing more
+    /// is queued until a reader leaves it empty (`rcv_wake`)
     congested: AtomicBool,
     /// Messages dropped on overrun
     drops: AtomicU32,
@@ -386,7 +402,7 @@ impl NlSock {
             portid: AtomicU32::new(0),
             bound: AtomicBool::new(false),
             groups: AtomicU64::new(0),
-            dst: Mutex::new((0, 0)),
+            dst: Mutex::new(None),
             rxq: SkbQueue::new(),
             rmem: AtomicUsize::new(0),
             flags: AtomicU32::new(0),
@@ -448,9 +464,15 @@ impl NlSock {
         self.sk.protocol
     }
 
-    /// Connected destination (portid, group)
+    /// Connected destination (portid, group), (0, 0) if unconnected
     pub fn dst(&self) -> (u32, u32) {
-        *self.dst.lock()
+        self.dst.lock().unwrap_or_default()
+    }
+
+    /// Takes unicasts from port `portid`: a connected socket hears its
+    /// peer only (Linux netlink_getsockbyportid)
+    fn accepts_from(&self, portid: u32) -> bool {
+        self.dst.lock().is_none_or(|(p, _)| p == portid)
     }
 
     /// Linux `netlink_allowed(sock, NL_CFG_F_NONROOT_SEND)`.
@@ -464,7 +486,8 @@ impl NlSock {
     }
 
     /// Bind to `portid` or autobind (0); EINVAL if already bound to
-    /// another port id, EADDRINUSE if taken
+    /// another port id, EADDRINUSE if taken. Groups nobody owns are
+    /// left out, the others joined.
     pub fn bind(self: &Arc<Self>, portid: u32, groups: u32) -> Result<(), KernelError> {
         if groups != 0 && !self.may_recv_mc() {
             return Err(KernelError::NotPermitted);
@@ -486,7 +509,10 @@ impl NlSock {
             self.autobind()?;
         }
         let mask = group_mask(self.proto.ngroups);
-        let g = u64::from(groups) & mask;
+        let g = (1..=u32::BITS)
+            .filter(|&n| groups & (1 << (n - 1)) != 0 && self.proto.owns(n))
+            .fold(0, |g, n| g | 1u64 << (n - 1))
+            & mask;
         // One update of the first 32 groups: a concurrent
         // ADD/DROP_MEMBERSHIP of a higher group is not lost (Linux does
         // both under netlink_table_grab)
@@ -578,15 +604,16 @@ impl NlSock {
     /// Connect (default destination); AF_UNSPEC disconnects
     pub fn connect(self: &Arc<Self>, portid: u32, groups: u32) -> Result<(), KernelError> {
         self.autobind()?;
-        *self.dst.lock() = (portid, ffs(groups));
+        *self.dst.lock() = Some((portid, ffs(groups)));
         Ok(())
     }
 
     pub fn disconnect(&self) {
-        *self.dst.lock() = (0, 0);
+        *self.dst.lock() = None;
     }
 
-    /// Join (`on`) or leave a group (NETLINK_ADD/DROP_MEMBERSHIP)
+    /// Join (`on`) or leave a group (NETLINK_ADD/DROP_MEMBERSHIP); the
+    /// socket stays unbound if it was. ENOENT to join one nobody owns.
     pub fn membership(self: &Arc<Self>, group: u32, on: bool) -> Result<(), KernelError> {
         if !self.may_recv_mc() {
             return Err(KernelError::NotPermitted);
@@ -594,7 +621,9 @@ impl NlSock {
         if group == 0 || group > self.proto.ngroups {
             return Err(KernelError::InvalidArgument);
         }
-        self.autobind()?;
+        if on && !self.proto.owns(group) {
+            return Err(KernelError::NotFound);
+        }
         let bit = 1u64 << (group - 1);
         if on {
             self.groups.fetch_or(bit, Ordering::AcqRel);
@@ -665,6 +694,12 @@ impl NlSock {
         true
     }
 
+    /// `queue` a kernel message sent to this socket alone (Linux
+    /// nlmsg_unicast from port 0): refused by one connected elsewhere
+    pub fn unicast(&self, skb: SkBuff) -> bool {
+        self.accepts_from(0) && self.queue(skb)
+    }
+
     /// Attach and charge an mqueue `SIGEV_THREAD` 32-byte cookie to `self`
     /// at registration time, waiting for receive-buffer room if full (Linux
     /// `netlink_attachskb` called from `do_mq_notify`).
@@ -695,10 +730,7 @@ impl NlSock {
     /// Refund rmem charged by `attach_notify_cookie` when a registration is
     /// aborted before delivery (Linux `netlink_detachskb`).
     fn detach_rmem(&self, ts: usize) {
-        let prev = self.rmem.fetch_sub(ts, Ordering::AcqRel);
-        if prev == ts {
-            self.congested.store(false, Ordering::Release);
-        }
+        self.rmem.fetch_sub(ts, Ordering::AcqRel);
         self.wait.wake_all();
     }
 
@@ -709,6 +741,12 @@ impl NlSock {
             self.sk.set_err(KernelError::NoBufferSpace);
         }
         self.drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// No longer congested (NETLINK_NO_ENOBUFS set): senders may go on
+    fn uncongest(&self) {
+        self.congested.store(false, Ordering::Release);
+        self.wait.wake_all();
     }
 
     /// Queue a message from a user socket: wait for room unless
@@ -758,6 +796,24 @@ impl NlSock {
     /// is reported first as ENOBUFS. Reading makes room, so a running
     /// dump continues (Linux netlink_recvmsg).
     pub fn recv(&self, peek: bool, nonblock: bool) -> Result<Arc<SkBuff>, KernelError> {
+        let r = self.recv_skb(peek, nonblock);
+        self.rcv_wake();
+        r
+    }
+
+    /// Linux netlink_rcv_wake, on every way out of a read, also one
+    /// that found nothing: the overrun that congested the socket may
+    /// have come after the queue was emptied
+    fn rcv_wake(&self) {
+        if self.rxq.is_empty() {
+            self.congested.store(false, Ordering::Release);
+        }
+        if !self.congested.load(Ordering::Acquire) {
+            self.wait.wake_all();
+        }
+    }
+
+    fn recv_skb(&self, peek: bool, nonblock: bool) -> Result<Arc<SkBuff>, KernelError> {
         let mut timeo = self.sk.rcv_timeo(nonblock);
         loop {
             if let Some(e) = self.sk.take_err() {
@@ -780,17 +836,8 @@ impl NlSock {
         if peek {
             return self.rxq.peek();
         }
-        let (skb, empty) = {
-            let mut q = self.rxq.lock();
-            let skb = q.pop_front()?;
-            (skb, q.is_empty())
-        };
+        let skb = self.rxq.lock().pop_front()?;
         self.rmem.fetch_sub(skb.truesize(), Ordering::AcqRel);
-        // Linux netlink_rcv_wake
-        if empty {
-            self.congested.store(false, Ordering::Release);
-        }
-        self.wait.wake_all();
         Some(skb)
     }
 
@@ -881,8 +928,9 @@ impl NlSock {
     }
 
     /// Send `data` to `dst` from this socket with the sender's `creds`
-    /// (Linux netlink_sendmsg after address checks): portid 0 = the
-    /// kernel
+    /// (Linux netlink_sendmsg after address checks): to the group's
+    /// members but the named port, then to the port, 0 being the kernel
+    /// (ECONNREFUSED if the protocol has no receiver there)
     pub fn send(
         self: &Arc<Self>,
         data: &[u8],
@@ -900,26 +948,25 @@ impl NlSock {
             return Err(KernelError::MessageTooLong);
         }
         let me = self.portid();
-        let cb = |group| NlCb {
+        let cb = NlCb {
             portid: me,
             group,
             creds: creds.clone(),
         };
         if group != 0 {
-            let skb = nl_skb(data.to_vec(), cb(group));
-            broadcast(&self.sk.net, self.sk.protocol, skb, me, Gfp::KERNEL);
+            let skb = nl_skb(data.to_vec(), cb.clone());
+            let not = [me, portid];
+            broadcast_but(&self.sk.net, self.sk.protocol, skb, not, Gfp::KERNEL);
         }
         if portid == 0 {
-            if group == 0
-                && let Some(input) = self.proto.input
-            {
-                input(self, data, explicit, &creds);
-            }
+            let input = self.proto.input.ok_or(KernelError::ConnectionRefused)?;
+            input(self, data, explicit, &creds);
             return Ok(data.len());
         }
         let peer = NlNet::get(&self.sk.net, self.sk.protocol, portid)
+            .filter(|p| p.accepts_from(me))
             .ok_or(KernelError::ConnectionRefused)?;
-        let mut skb = nl_skb(data.to_vec(), cb(0));
+        let mut skb = nl_skb(data.to_vec(), cb);
         if !peer.run_filter(&mut skb) {
             return Ok(data.len());
         }
@@ -966,6 +1013,12 @@ fn ffs(groups: u32) -> u32 {
 /// walks a snapshot of the list, taken before; another walks the list
 /// under RCU.
 pub fn broadcast(net: &NetNamespace, protocol: i32, skb: SkBuff, exclude: u32, gfp: Gfp) {
+    broadcast_but(net, protocol, skb, [exclude; 2], gfp);
+}
+
+/// `broadcast` except to two ports: the sender's and the one it named
+/// (Linux do_one_broadcast's exclude_sk and portid)
+fn broadcast_but(net: &NetNamespace, protocol: i32, skb: SkBuff, exclude: [u32; 2], gfp: Gfp) {
     let group = nl_cb(&skb).group;
     if group == 0 || group > 64 || !(0..MAX_LINKS as i32).contains(&protocol) {
         return;
@@ -996,7 +1049,7 @@ pub fn notify(net: &NetNamespace, protocol: i32, skb: SkBuff, portid: u32, repor
     };
     match copy {
         Some(c) => {
-            peer.queue(c);
+            peer.unicast(c);
         }
         None => peer.overrun(),
     }
@@ -1047,13 +1100,13 @@ fn mc_snapshot(list: &RcuHList<NlMcNode, NlLocked>) -> Vec<Arc<NlSock>> {
 fn deliver<'a>(
     socks: impl Iterator<Item = &'a NlSock>,
     skb: SkBuff,
-    exclude: u32,
+    exclude: [u32; 2],
     bit: u64,
     gfp: Gfp,
 ) {
     let mut first = None;
     for s in socks {
-        if s.portid() == exclude || s.groups_all() & bit == 0 {
+        if exclude.contains(&s.portid()) || s.groups_all() & bit == 0 {
             continue;
         }
         if first.is_none() {
@@ -1187,11 +1240,12 @@ pub(super) fn walk_diag(net: &NetNamespace, mut f: impl FnMut(sock_diag::NlDiagE
             if s.sk.net.id != net.id {
                 continue;
             }
-            let (dst_portid, dst_group) = *s.dst.lock();
+            let dst = *s.dst.lock();
+            let (dst_portid, dst_group) = dst.unwrap_or_default();
             let entry = sock_diag::NlDiagEntry {
                 stype: s.sk.stype as u8,
                 protocol: s.sk.protocol as u8,
-                state: u8::from(dst_portid != 0 || dst_group != 0),
+                state: u8::from(dst.is_some()),
                 portid: s.portid(),
                 dst_portid,
                 dst_group,
@@ -1199,7 +1253,7 @@ pub(super) fn walk_diag(net: &NetNamespace, mut f: impl FnMut(sock_diag::NlDiagE
                 rmem: s.rmem.load(Ordering::Relaxed) as u32,
                 rcvbuf: s.sk.rcvbuf(),
                 sndbuf: s.sk.sndbuf(),
-                drops: s.sk.drops.load(Ordering::Relaxed),
+                drops: s.drops.load(Ordering::Relaxed),
             };
             if !f(entry) {
                 return;
@@ -1272,9 +1326,10 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
 }
 
 /// Run `cb` on each request message of `data` (Linux netlink_rcv_skb):
-/// messages without NLM_F_REQUEST and control types are skipped, a
-/// short or truncated one ends the walk; each that fails is answered
-/// with its error, each that asks with an ACK (`ack`)
+/// those without NLM_F_REQUEST and control types are not passed to it,
+/// a short or truncated one ends the walk; each that fails is answered
+/// with its error, each that asks, a control message too, with an ACK
+/// (`ack`)
 pub fn rcv_skb(
     sk: &NlSock,
     mut data: &[u8],
@@ -1289,12 +1344,15 @@ pub fn rcv_skb(
             return;
         }
         let msg = &data[..len];
-        if h.flags & NLM_F_REQUEST != 0 && h.ty >= NLMSG_MIN_TYPE {
-            match cb(&h, msg) {
-                Err(e) => ack(sk, &h, msg, -e.errno()),
-                Ok(()) if h.flags & NLM_F_ACK != 0 => ack(sk, &h, msg, 0),
-                Ok(()) => {}
-            }
+        let r = if h.flags & NLM_F_REQUEST != 0 && h.ty >= NLMSG_MIN_TYPE {
+            cb(&h, msg)
+        } else {
+            Ok(())
+        };
+        match r {
+            Err(e) => ack(sk, &h, msg, -e.errno()),
+            Ok(()) if h.flags & NLM_F_ACK != 0 => ack(sk, &h, msg, 0),
+            Ok(()) => {}
         }
         data = &data[attr::align(len).min(data.len())..];
     }
@@ -1332,7 +1390,7 @@ pub fn ack(sk: &NlSock, h: &attr::Hdr, msg: &[u8], err: i32) {
     };
     m.extend_from_slice(body);
     m.resize(len, 0);
-    sk.queue(kernel_skb(m, 0));
+    sk.unicast(kernel_skb(m, 0));
 }
 
 /// Bitmask covering multicast groups `1..=ngroups` (`u64::MAX` for `ngroups >= 64`)

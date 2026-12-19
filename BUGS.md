@@ -254,11 +254,6 @@ TCP (`net/tcp/`):
   pingpong mode, so it may be delayed and ride on the reply).
 
 Netlink (`net/netlink/`):
-- **A netlink socket can stay congested for ever and hear nothing**
-  (`mod.rs NlSock::recv`): `congested` set by an overrun after the
-  reader emptied the queue is never cleared, so every later message is
-  refused without an error. Linux netlink_recvmsg runs netlink_rcv_wake
-  on every exit. Setting NETLINK_NO_ENOBUFS must clear it too.
 - **Link messages can arrive out of order, so a listener keeps a stale
   carrier state** (networkd then starts no DHCP): RTM_GETLINK fills and
   queues without RTNL (Linux rtnl_getlink holds it since
@@ -270,22 +265,15 @@ Netlink (`net/netlink/`):
 - Dumps resume by position: one deleted entry makes another vanish or
   repeat, and NLM_F_DUMP_INTR is never set (Linux resumes by ifindex,
   address index, trie key, bucket).
-- NETLINK_ADD_MEMBERSHIP binds the socket, so a later bind is EINVAL.
-- A connected netlink socket takes unicasts from any port (Linux:
-  ECONNREFUSED).
-- sock_diag: inet dumps ignore sport and dport, want both NLM_F_DUMP
-  bits, and netlink sockets always show 0 drops.
+- sock_diag: inet dumps ignore sport and dport, and want both NLM_F_DUMP
+  bits.
 - Strict dumps: the route filter ignores protocol, type and RTA_OIF, a
   missing table is empty and not ENOENT, and IFLA_TARGET_NETNSID is
   ignored for links.
 - RTM_NEWLINK that fails to configure leaves the new dummy or veth
   registered; a new link is announced before and after its flags.
 - Low: a dump part is lost silently when its `Arc` cannot be allocated;
-  a generic netlink group no family owns can be joined; SCM_RIGHTS,
-  empty sends and MSG_OOB are accepted; NETLINK_LISTEN_ALL_NSID needs no
-  CAP_NET_BROADCAST; dump parts pass the socket filter by; a multicast
-  that also names a port reaches a subscribed target twice. Unproven:
-  control messages with NLM_F_ACK get no ACK.
+  dump parts pass the socket filter by.
 
 AF_UNIX (`net/unix/`):
 - **The collector can purge a live socket's queue on weakly ordered

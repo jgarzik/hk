@@ -260,8 +260,9 @@ pub struct Scm {
 impl Scm {
     /// Parse the control messages of a send (Linux __scm_send):
     /// non-SOL_SOCKET levels are skipped, unknown SOL_SOCKET types and
-    /// malformed headers are EINVAL
-    pub fn parse(control: &[u8]) -> Result<Self, KernelError> {
+    /// malformed headers are EINVAL, as is SCM_RIGHTS unless the socket
+    /// carries files (`rights`: PF_UNIX)
+    pub fn parse(control: &[u8], rights: bool) -> Result<Self, KernelError> {
         let mut scm = Self::default();
         for c in cmsgs(control) {
             let (level, ty, data) = c?;
@@ -269,7 +270,7 @@ impl Scm {
                 continue;
             }
             match ty {
-                SCM_RIGHTS => scm.add_fds(data)?,
+                SCM_RIGHTS if rights => scm.add_fds(data)?,
                 SCM_CREDENTIALS => scm.creds = Some(check_creds(data)?),
                 _ => return Err(KernelError::InvalidArgument),
             }

@@ -229,11 +229,18 @@ fn ctrl_dispatch(
                 return Err(KernelError::InvalidArgument);
             };
             let reply = build_family_msg(fam, 0, h.seq, sk.portid());
-            sk.queue(kernel_skb(reply, 0));
+            sk.unicast(kernel_skb(reply, 0));
             Ok(false)
         }
         _ => Err(KernelError::OperationNotSupported),
     }
+}
+
+/// A family owns multicast group `group` (Linux genl_bind)
+pub fn owns_group(group: u32) -> bool {
+    FAMILIES
+        .iter()
+        .any(|f| f.mcast_groups.iter().any(|g| g.id == group))
 }
 
 /// Kernel receiver for `NETLINK_GENERIC` (Linux `genl_rcv`)

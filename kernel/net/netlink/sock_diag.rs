@@ -729,7 +729,7 @@ fn inet_get_exact(
     let mut buf = nlmsg_new(256)?;
     let mut nb = NlBuf::new(&mut buf, 256);
     fill_inet(&mut nb, &e, ext, h.ty, 0, h.seq, sk.portid())?;
-    sk.queue(kernel_skb(buf, 0));
+    sk.unicast(kernel_skb(buf, 0));
     Ok(())
 }
 

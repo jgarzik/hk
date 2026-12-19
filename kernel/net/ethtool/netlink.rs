@@ -680,14 +680,14 @@ fn dispatch(
                     .to_bytes(),
                 );
                 put_strsets(&mut m, &req, None);
-                sk.queue(kernel_skb(m.finish(), 0));
+                sk.unicast(kernel_skb(m.finish(), 0));
                 return Ok(false);
             }
             let dev = resolve_dev(sk, &rh)?;
             let r = rtnl::lock();
             let reply = fill_for_dev(&r, req, &dev, 0, h.seq, sk.portid())?;
             drop(r);
-            sk.queue(kernel_skb(reply, 0));
+            sk.unicast(kernel_skb(reply, 0));
             Ok(false)
         }
         _ => Err(KernelError::OperationNotSupported),

@@ -23,6 +23,7 @@ pub mod netdev;
 pub mod netdev_ioctl;
 pub mod netlink;
 pub mod nl;
+pub mod nl_sock;
 pub mod packet;
 pub mod packet_fanout;
 pub mod packet_ring;

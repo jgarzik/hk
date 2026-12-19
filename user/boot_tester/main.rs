@@ -425,6 +425,7 @@ pub fn run_all_tests() {
     process::pgrp_links::run_tests();
     isolated(b"SETPGID", process::setpgid::run_tests);
     net::netlink::run_tests();
+    net::nl_sock::run_tests();
     net::fib_flush::run_tests();
     net::rtnl_ack::run_tests();
     net::rtnl_link::run_tests();

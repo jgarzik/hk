@@ -133,7 +133,7 @@ enum Tx {
 
 /// Linux unix_dgram_sendmsg
 pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError> {
-    let mut scm = Scm::parse(&m.control)?;
+    let mut scm = Scm::parse(&m.control, true)?;
     if flags & MSG_OOB != 0 {
         return Err(KernelError::OperationNotSupported);
     }
