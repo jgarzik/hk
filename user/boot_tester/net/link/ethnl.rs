@@ -1,4 +1,5 @@
-//! What ethtool tells of virtual devices, over ioctl and netlink
+//! What ethtool tells of virtual devices, over ioctl and netlink, and
+//! the limits of network sysctls
 //!
 //! - ETHTOOL_VDEV: dummy has no link, message level or statistics; veth
 //!   is a 10000 Mb/s full duplex twisted pair; a device that is down has
@@ -8,16 +9,19 @@
 //! - ETHNL_STRSET: shared string sets without a device, its own for one;
 //!   EINVAL for a device's without one, EOPNOTSUPP for an unknown set.
 //! - ETHNL_FEATURES_HW: the changeable features come with a mask.
+//! - NET_SYSCTL_BOUNDS, PROC_ROUTE_METRIC.
 
 use hk_syscall::{AF_INET, SOCK_DGRAM, sys_close, sys_ioctl, sys_socket};
 
 use crate::harness::T;
+use crate::helpers::host_mode;
 use crate::net::genetlink::{
     ReqBuf, for_each_attr, genl_open, genl_recv_dump, genl_recv_one, genl_send,
 };
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::vdev::{create_dummy_req, create_veth_req};
+use crate::proc::sysctl::{read_file, write_file};
 
 const SIOCETHTOOL: u64 = 0x8946;
 const ETHTOOL_GMSGLVL: u32 = 0x7;
@@ -58,6 +62,8 @@ pub fn run_tests() {
     in_netns(b"ETHNL_DUMP_DEV", dump_dev);
     in_netns(b"ETHNL_STRSET", strset);
     in_netns(b"ETHNL_FEATURES_HW", features_hw);
+    in_netns(b"NET_SYSCTL_BOUNDS", sysctl_bounds);
+    in_netns(b"PROC_ROUTE_METRIC", route_metric);
 }
 
 /// SIOCETHTOOL on `name` with the command and data in `data`
@@ -310,5 +316,46 @@ fn features_hw(name: &'static [u8]) -> bool {
     let of = |m: u32| (m >> BITSET_NOMASK & 1, m >> BITSET_MASK & 1);
     t.ok(b"HW has a mask", of(hw) == (0, 1), i64::from(hw));
     t.ok(b"ACTIVE has none", of(active) == (1, 0), i64::from(active));
+    !t.failed()
+}
+
+fn sysctl_bounds(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    const QLEN: &[u8] = b"/proc/sys/net/unix/max_dgram_qlen\0";
+    const RMEM: &[u8] = b"/proc/sys/net/ipv4/tcp_rmem\0";
+    let r = write_file(QLEN, b"-1");
+    // Linux 6.8 takes these two
+    t.ok(b"max_dgram_qlen -1", r == EINVAL || host_mode(), r);
+    t.eq(b"max_dgram_qlen 0", write_file(QLEN, b"0"), 1);
+    let r = write_file(RMEM, b"4095 131072 6291456");
+    t.ok(b"tcp_rmem 4095", r == EINVAL || host_mode(), r);
+    t.eq(
+        b"tcp_rmem 4096",
+        write_file(RMEM, b"4096 131072 6291456"),
+        19,
+    );
+    !t.failed()
+}
+
+fn route_metric(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    const RTA_OIF: u16 = 4;
+    const RTA_PRIORITY: u16 = 6;
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let lo = super::index(&mut nl, b"lo\0");
+    t.eq(b"up", i64::from(set_link_up(&mut nl, lo, true)), 0);
+    // table main, RTPROT_STATIC, RT_SCOPE_LINK, RTN_UNICAST
+    let mut r = Req::new(RTM_NEWROUTE, 0x400, &rtmsg(24, 254, 4, 253, 1));
+    r.attr(1, &[10, 99, 1, 0]);
+    r.u32(RTA_OIF, lo).u32(RTA_PRIORITY, 3_000_000_000);
+    t.eq(b"route", i64::from(nl.ack(&mut r)), 0);
+    let mut b = [0u8; 2048];
+    let n = read_file(b"/proc/net/route\0", &mut b).max(0) as usize;
+    let has = |s: &[u8]| b[..n].windows(s.len()).any(|w| w == s);
+    // Linux 6.8 prints it signed
+    let ok = has(b"\t3000000000\t") || (host_mode() && has(b"\t-1294967296\t"));
+    t.ok(b"metric", ok, n as i64);
     !t.failed()
 }

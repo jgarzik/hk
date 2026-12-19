@@ -284,12 +284,6 @@ Netlink (`net/netlink/`):
   that also names a port reaches a subscribed target twice. Unproven:
   control messages with NLM_F_ACK get no ACK.
 
-ethtool, proc and sysctl:
-- `net.unix.max_dgram_qlen` takes negative values, which lift the limit;
-  `/proc/net/route` prints the metric signed; tcp_rmem goes down to 1.
-- icmp_msgs_per_sec and _burst, tcp_rmem[2] and tcp_wmem[2] have other
-  defaults than current Linux; compare with the reference kernels.
-
 AF_UNIX (`net/unix/`):
 - **The collector can purge a live socket's queue on weakly ordered
   CPUs** (`gc.rs peek_fpl` returns early when no collection is seen to

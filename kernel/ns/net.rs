@@ -222,6 +222,7 @@ impl NetNamespace {
                 d.store(s.load(Ordering::Relaxed), Ordering::Relaxed);
             }
         }
+        ns.sysctl.inherit(&crate::net::init_net_ns().sysctl);
         Ok(Self::attach(ns, lo, nodes))
     }
 

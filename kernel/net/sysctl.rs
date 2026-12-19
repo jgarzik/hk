@@ -19,6 +19,7 @@ use core::sync::atomic::{
 
 use alloc::sync::{Arc, Weak};
 
+use crate::mm::page::PAGE_SHIFT;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::sysctl::range;
@@ -30,6 +31,8 @@ const GID_MAX: i64 = 0x7fff_ffff;
 const PROT_SOCK: i64 = 1024;
 /// MAX_TCP_SYNCNT
 const MAX_SYNCNT: i64 = 127;
+/// Linux tcp_min_rcvbuf
+const TCP_MIN_RCVBUF: i64 = 4096;
 
 /// Per-namespace values
 pub struct NetSysctl {
@@ -135,8 +138,8 @@ impl Default for NetSysctl {
             icmp_echo_ignore_bcast: AtomicU8::new(1),
             icmp_ratelimit: AtomicI32::new(1000),
             icmp_ratemask: AtomicI32::new(0x1818),
-            icmp_msgs_per_sec: AtomicI32::new(1000),
-            icmp_msgs_burst: AtomicI32::new(50),
+            icmp_msgs_per_sec: AtomicI32::new(10_000),
+            icmp_msgs_burst: AtomicI32::new(10_000),
             tcp_rcvbuf_low_rtt: AtomicI32::new(1000),
             tcp_tw_reuse: AtomicU8::new(2),
             tcp_tw_reuse_delay: AtomicU32::new(1000),
@@ -195,6 +198,29 @@ impl Default for NetSysctl {
 }
 
 impl NetSysctl {
+    /// The initial namespace's largest TCP buffers, 1/128 of memory each
+    /// within 4 MB to send and 32 MB to receive (Linux tcp_init)
+    pub fn tcp_init(&self) {
+        let limit = crate::FRAME_ALLOCATOR.buffer_pages() << (PAGE_SHIFT - 7);
+        let wmem = limit.clamp(64 << 10, 4 << 20);
+        let rmem = limit.clamp(128 << 10, 32 << 20);
+        self.tcp_wmem[2].store(wmem as i32, Ordering::Relaxed);
+        self.tcp_rmem[2].store(rmem as i32, Ordering::Relaxed);
+    }
+
+    /// What a new namespace takes over from the initial one, `init`
+    /// (Linux tcp_sk_init)
+    pub fn inherit(&self, init: &Self) {
+        for (new, old) in [
+            (&self.tcp_rmem, &init.tcp_rmem),
+            (&self.tcp_wmem, &init.tcp_wmem),
+        ] {
+            for (n, o) in new.iter().zip(old) {
+                n.store(o.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+    }
+
     /// (low, high) of ping_group_range
     pub fn ping_group(&self) -> (u32, u32) {
         let v = self.ping_group.load(Ordering::Acquire);
@@ -575,9 +601,10 @@ fn mem3_show(m: &[AtomicI32; 3]) -> Vec<i64> {
 
 /// tcp_rmem / tcp_wmem: three integers, each at least 1 (Linux
 /// proc_dointvec_minmax, extra1 SYSCTL_ONE)
-fn mem3_store(m: &[AtomicI32; 3], v: &[i64]) -> Result<(), KernelError> {
+/// tcp_rmem and tcp_wmem, each at least `min`
+fn mem3_store(m: &[AtomicI32; 3], v: &[i64], min: i64) -> Result<(), KernelError> {
     for &x in v {
-        range(x, 1, INT_MAX)?;
+        range(x, min, INT_MAX)?;
     }
     for (a, &x) in m.iter().zip(v) {
         a.store(x as i32, Ordering::Relaxed);
@@ -872,7 +899,7 @@ pub static CTLS: &[NetCtl] = &[
         mode: 0o644,
         global: false,
         show: |n| mem3_show(&n.sysctl.tcp_rmem),
-        store: |n, v| mem3_store(&n.sysctl.tcp_rmem, v),
+        store: |n, v| mem3_store(&n.sysctl.tcp_rmem, v, TCP_MIN_RCVBUF),
         text: None,
     },
     NetCtl {
@@ -880,7 +907,7 @@ pub static CTLS: &[NetCtl] = &[
         mode: 0o644,
         global: false,
         show: |n| mem3_show(&n.sysctl.tcp_wmem),
-        store: |n, v| mem3_store(&n.sysctl.tcp_wmem, v),
+        store: |n, v| mem3_store(&n.sysctl.tcp_wmem, v, 1),
         text: None,
     },
     NetCtl {
@@ -1136,7 +1163,7 @@ pub static CTLS: &[NetCtl] = &[
         mode: 0o644,
         global: false,
         show: |n| get_i32(n, |s| &s.unix_max_dgram_qlen),
-        store: |n, v| set_int(n, |s| &s.unix_max_dgram_qlen, v, INT_MIN, INT_MAX),
+        store: |n, v| set_int(n, |s| &s.unix_max_dgram_qlen, v, 0, INT_MAX),
         text: None,
     },
 ];

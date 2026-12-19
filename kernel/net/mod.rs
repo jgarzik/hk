@@ -124,6 +124,7 @@ pub fn init() {
     link_watch::init();
     crate::ns::net::net_ns_init();
     tcp::mem::init();
+    init_net_ns().sysctl.tcp_init();
     tcp::table::init();
     udp::init();
     inet::frag::init();
