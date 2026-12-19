@@ -18,16 +18,22 @@ export DEBIAN_BASE_CPIO DEBIAN_APPS="$*"
 export DEBIAN_MEM=${DEBIAN_MEM:-3G} TIMEOUT=${TIMEOUT:-600}
 mkdir -p "$TOP/target/debian"
 
+# A lane that fails before it boots must not be judged by an older log
+rm -f "$TOP/target/debian/serial-"{linux,hk}"-$ARCH-apps.log"
+declare -A pid
 for k in linux hk; do
     "$TOP/tools/debian-boot.sh" --kernel "$k" --arch "$ARCH" --mode apps \
         > "$TOP/target/debian/apps-$k-$ARCH.out" 2>&1 &
+    pid[$k]=$!
 done
-wait
 
 rc=0
 for k in linux hk; do
+    out="$TOP/target/debian/apps-$k-$ARCH.out"
+    wait "${pid[$k]}" || { rc=1; echo "== $k: failed ($out)"; tail -n 5 "$out"; }
     log="$TOP/target/debian/serial-$k-$ARCH-apps.log"
     echo "== $k ($log)"
+    [ -f "$log" ] || { rc=1; echo "no log"; continue; }
     tr -d '\r' < "$log" | grep -aE '^(APP|    )|KERNEL PANIC|Busy inodes' || true
     if ! grep -aq '^APPS DONE: OK' "$log" || grep -aqE 'KERNEL PANIC|Busy inodes' "$log"; then
         rc=1
