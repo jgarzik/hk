@@ -12,6 +12,10 @@
 # The version defaults to apt's candidate for the native architecture
 # (Ubuntu builds the same source version for every architecture).
 
+# A function that needs temporary files runs in a subshell, whose exit
+# trap removes them: also when it fails or a signal ends it. Their names
+# are not `local`: the trap runs after the function has returned.
+
 # Archive base URL of a Debian architecture
 deb_base() {
     case $1 in
@@ -32,19 +36,19 @@ deb_codename() {
 
 # The verified package index of <deb-arch> (main, universe) into <out>,
 # newest pocket first (-updates, -security, release), as apt prefers
-archive_index() {
+archive_index() (
     local arch=$1 out=$2
-    local base codename tmp pocket idx sha
+    local base codename pocket idx sha
     base=$(deb_base "$arch")
     codename=$(deb_codename)
     tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
     : > "$out"
     for pocket in "$codename-updates" "$codename-security" "$codename"; do
         curl -sSfo "$tmp/InRelease" "$base/dists/$pocket/InRelease" || continue
         gpgv --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg \
             --output "$tmp/Release" "$tmp/InRelease" 2>/dev/null || {
             echo "fetch-deb: bad InRelease signature ($pocket)" >&2
-            rm -rf "$tmp"
             return 1
         }
         for comp in main universe; do
@@ -54,20 +58,16 @@ archive_index() {
             # By hash: immune to a mirror updating between the two fetches
             curl -sSfo "$tmp/Packages.xz" "$base/dists/$pocket/${idx%/*}/by-hash/SHA256/$sha" ||
                 curl -sSfo "$tmp/Packages.xz" "$base/dists/$pocket/$idx" || continue
-            echo "$sha  $tmp/Packages.xz" | sha256sum -c --quiet || {
-                rm -rf "$tmp"
-                return 1
-            }
+            echo "$sha  $tmp/Packages.xz" | sha256sum -c --quiet || return 1
             xz -dc "$tmp/Packages.xz" >> "$out"
             echo >> "$out"
         done
     done
-    rm -rf "$tmp"
     [ -s "$out" ] || {
         echo "fetch-deb: no package index for $codename ($arch)" >&2
         return 1
     }
-}
+)
 
 # Field <field> of the first <pkg> stanza (any version when <ver> is
 # empty) in index <file>
@@ -81,73 +81,60 @@ index_field() {
 
 # The kernel release ("6.8.0-149-generic") and version linux-image-generic
 # of the archive's Ubuntu release pulls in for <deb-arch>
-archive_kernel() {
-    local arch=$1 tmp kver ver
+archive_kernel() (
+    local arch=$1 kver ver
     tmp=$(mktemp)
-    archive_index "$arch" "$tmp" || {
-        rm -f "$tmp"
-        return 1
-    }
+    trap 'rm -rf "$tmp"' EXIT
+    archive_index "$arch" "$tmp" || return 1
     kver=$(index_field "$tmp" linux-image-generic "" Depends |
         grep -o 'linux-image-[0-9][^ ,]*-generic' | head -1)
     kver=${kver#linux-image-}
     ver=$(index_field "$tmp" "linux-image-unsigned-$kver" "" Version)
-    rm -f "$tmp"
     [ -n "$kver" ] && [ -n "$ver" ] || {
         echo "fetch-deb: no linux-image-generic kernel in $(deb_codename) ($arch)" >&2
         return 1
     }
     echo "$kver $ver"
-}
+)
 
 # Download <pkg> <ver> for <deb-arch> from the archive into <out>, verified
-fetch_archive_deb() {
+fetch_archive_deb() (
     local pkg=$1 ver=$2 arch=$3 out=$4
-    local base tmp filename sha
+    local base filename sha
     base=$(deb_base "$arch")
     tmp=$(mktemp -d)
-    archive_index "$arch" "$tmp/Packages" || {
-        rm -rf "$tmp"
-        return 1
-    }
+    trap 'rm -rf "$tmp"' EXIT
+    archive_index "$arch" "$tmp/Packages" || return 1
     filename=$(index_field "$tmp/Packages" "$pkg" "$ver" Filename)
     sha=$(index_field "$tmp/Packages" "$pkg" "$ver" SHA256)
     if [ -z "$filename" ] || [ -z "$sha" ]; then
-        rm -rf "$tmp"
         echo "fetch-deb: $pkg $ver not found in $base ($arch)" >&2
         return 1
     fi
     curl -sSfo "$tmp/pkg.deb" "$base/$filename"
-    if ! echo "$sha  $tmp/pkg.deb" | sha256sum -c --quiet; then
-        rm -rf "$tmp"
-        return 1
-    fi
+    echo "$sha  $tmp/pkg.deb" | sha256sum -c --quiet || return 1
     mv "$tmp/pkg.deb" "$out"
-    rm -rf "$tmp"
-}
+)
 
 # Fetch <pkg> for <deb-arch> into <out> (verified); [version] optional
-fetch_deb() {
+fetch_deb() (
     local pkg=$1 arch=$2 out=$3 ver=${4:-}
-    local dir
     dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
     if [ "$arch" = "$(dpkg --print-architecture)" ] && [ -z "$ver" ]; then
         if (cd "$dir" && apt-get download "$pkg" >/dev/null); then
             mv "$dir"/*.deb "$out"
-            rm -rf "$dir"
             return 0
         fi
-        rm -rf "$dir"
         return 1
     fi
-    rm -rf "$dir"
     [ -n "$ver" ] || ver=$(apt-cache show "$pkg" | sed -n 's/^Version: //p' | head -1)
     [ -n "$ver" ] || {
         echo "fetch-deb: no version of $pkg known to apt" >&2
         return 1
     }
     fetch_archive_deb "$pkg" "$ver" "$arch" "$out"
-}
+)
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     set -euo pipefail

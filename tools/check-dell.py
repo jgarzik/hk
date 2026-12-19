@@ -19,6 +19,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from stop_signals import exit_on_signals
+
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = Path(os.environ.get("QEMU_LOG_DIR", str(ROOT / "target" / "qemu"))) / "dell"
 OVMF = Path(os.environ.get("OVMF_DIR", "/usr/share/OVMF"))
@@ -166,4 +168,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    exit_on_signals()
     sys.exit(main())

@@ -16,6 +16,7 @@
 set -euo pipefail
 
 TOP=$(cd "$(dirname "$0")/.." && pwd)
+. "$TOP/tools/image-work.sh"
 ARCH=${1:-$(uname -m)}
 case "$ARCH" in
     x86_64|amd64)   ARCH=x86_64;  DEB_ARCH=amd64 ;;
@@ -56,8 +57,7 @@ exec 9>"$CACHED_IMG.lock"
 flock 9
 if [ "${DEBIAN_NOCACHE:-0}" = 1 ] || [ ! -s "$CACHED_IMG" ]; then
     echo "debian-disk: building ext4 disk image ($DEB_ARCH, hash $HASH)..."
-    WORK=$(mktemp -d "${TMPDIR:-/tmp}/hk-debian-disk.XXXXXX")
-    trap 'rm -rf "$WORK" "$CACHED_IMG.tmp"' EXIT
+    work_begin hk-debian-disk "$CACHED_IMG"
 
     # Unpack cpio, install /etc/fstab, /etc/rc.local, /usr/local/bin/hk-deb-test,
     # and run mkfs.ext4 -d all inside one fakeroot session so uid/gid/setuid
@@ -123,12 +123,12 @@ start=2048, size=1044480, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="hk-de
 EOF
     dd if="$WORK/p1.ext4" of="$CACHED_IMG.tmp" bs=1M seek=1 conv=notrunc status=none
     mv "$CACHED_IMG.tmp" "$CACHED_IMG"
-    rm -rf "$WORK"
-    trap - EXIT
+    work_end
 else
     echo "debian-disk: cached $CACHED_IMG"
 fi
 
 ln -sfn "$CACHED_IMG" "$OUT_IMG"
+cache_used "$CACHED_IMG"
 printf '%s\n' "$HASH" > "$TOP/target/debian/debian-disk-$ARCH.hash"
 echo "debian-disk: $OUT_IMG -> 512 MiB GPT ext4 (hash $HASH)"

@@ -15,6 +15,7 @@
 set -euo pipefail
 
 TOP=$(cd "$(dirname "$0")/.." && pwd)
+. "$TOP/tools/image-work.sh"
 ARCH=${1:-$(uname -m)}
 case "$ARCH" in
     x86_64|amd64)
@@ -72,9 +73,8 @@ exec 9>"$CACHED_CPIO.lock"
 flock 9
 if [ "${DEBIAN_NOCACHE:-0}" = 1 ] || [ ! -s "$CACHED_CPIO" ]; then
     echo "debian-root: building Debian $RELEASE ($DEB_ARCH, hash $HASH)..."
-    TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/hk-debian-root.XXXXXX")
-    trap 'rm -rf "$TMPDIR"' EXIT
-    TAR="$TMPDIR/root.tar"
+    work_begin hk-debian-root "$CACHED_CPIO"
+    TAR="$WORK/root.tar"
 
     # Customize hook runs inside the unshared userns as uid 0:
     # - configure hostname, /etc/hosts, /etc/network/interfaces (lo + eth0 dhcp)
@@ -115,36 +115,24 @@ EOF
     # The system-emulator CPU override also affects qemu-user via binfmt.
     # Even an empty value breaks the mmdebstrap foreign-architecture probe.
     unset QEMU_CPU
-    # Close inherited FDs >= 3 in a subshell so mmdebstrap's apt InfoFD stays < 10
-    # (dash rejects multi-digit FD redirections like `cat >&10`), while the parent
-    # keeps flock on FD 9.
-    (
-        for fd_path in /proc/self/fd/*; do
-            fd=${fd_path##*/}
-            if [ "$fd" -gt 2 ] 2>/dev/null; then
-                eval "exec ${fd}>&-" 2>/dev/null || true
-            fi
-        done
-        exec nice mmdebstrap \
-            --mode=unshare \
-            --variant=minbase \
-            --architectures="$DEB_ARCH" \
-            --include="$PACKAGES" \
-            --keyring="$KEYRING" \
-            --format=tar \
-            --customize-hook="$CUSTOMIZE" \
-            "$RELEASE" "$TAR" "$MIRROR"
-    )
+    work_mmdebstrap \
+        --variant=minbase \
+        --architectures="$DEB_ARCH" \
+        --include="$PACKAGES" \
+        --keyring="$KEYRING" \
+        --format=tar \
+        --customize-hook="$CUSTOMIZE" \
+        "$RELEASE" "$TAR" "$MIRROR"
 
     nice python3 "$TOP/tools/tar2cpio.py" "$TAR" "$CACHED_CPIO.tmp"
     mv "$CACHED_CPIO.tmp" "$CACHED_CPIO"
-    rm -rf "$TMPDIR"
-    trap - EXIT
+    work_end
 else
     echo "debian-root: cached $CACHED_CPIO"
 fi
 
 ln -sfn "$CACHED_CPIO" "$OUT_CPIO"
+cache_used "$CACHED_CPIO"
 stat -c '%s' "$CACHED_CPIO" > "$TOP/target/debian/debian-$ARCH.size"
 printf '%s\n' "$HASH" > "$TOP/target/debian/debian-$ARCH.hash"
 SIZE_MB=$(( ($(stat -c '%s' "$CACHED_CPIO") + 1048575) / 1048576 ))

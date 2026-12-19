@@ -11,6 +11,7 @@
 set -euo pipefail
 
 TOP=$(cd "$(dirname "$0")/.." && pwd)
+. "$TOP/tools/image-work.sh"
 case "$1" in
     x86_64) DEB_ARCH=amd64 ;;
     aarch64) DEB_ARCH=arm64 ;;
@@ -31,15 +32,16 @@ mkdir -p "$CACHE_DIR"
 exec 9> "$CPIO.lock"
 flock 9
 if [ ! -s "$CPIO" ]; then
-    WORK=$(mktemp -d "${TMPDIR:-/tmp}/hk-debian-apps.XXXXXX")
-    trap 'rm -rf "$WORK" "$CPIO.tmp"' EXIT
+    work_begin hk-debian-apps "$CPIO"
     # Affects qemu-user too (see tools/debian-root.sh)
     unset QEMU_CPU
-    nice mmdebstrap --mode=unshare --variant=minbase --architectures="$DEB_ARCH" \
+    work_mmdebstrap --variant=minbase --architectures="$DEB_ARCH" \
         --include="$PACKAGES" --keyring="$KEYRING" --format=tar \
         --customize-hook='echo hk-apps > "$1/etc/hostname"; echo "127.0.0.1 localhost hk-apps" > "$1/etc/hosts"; rm -f "$1"/var/cache/apt/archives/*.deb' \
-        "$RELEASE" "$WORK/root.tar" "$MIRROR" 9>&- >&2
+        "$RELEASE" "$WORK/root.tar" "$MIRROR" >&2
     nice python3 "$TOP/tools/tar2cpio.py" "$WORK/root.tar" "$CPIO.tmp" >&2
     mv "$CPIO.tmp" "$CPIO"
+    work_end
 fi
+cache_used "$CPIO"
 echo "$CPIO"
