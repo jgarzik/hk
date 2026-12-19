@@ -289,6 +289,14 @@ included, and so does the identity map each CPU starts on: until
 carve-out. Linux maps only the kernel image, the DTB and its identity
 text before paging_init.
 
+## arm64 SError, FIQ and SP_EL0 exceptions hang silently
+
+**Location**: `arch/aarch64/vectors.S` (`unhandled_exception`)
+
+The CPU stops in a WFI loop with nothing printed; Linux panics with the
+registers and ESR (do_serror, __panic_unhandled). An SError is how real
+hardware reports a bad access to a device or a secure region.
+
 ## arm64 PSCI is called by HVC only
 
 **Location**: `arch/aarch64/power.rs`
@@ -735,8 +743,19 @@ stress-test CPUs 2 and 5, or keep gate QEMUs off them (taskset).
 
 One "KERNEL PANIC" from the arm64 `exceptions.rs` kernel instruction
 abort handler, rare across many `make check-arm` runs (QEMU neoverse-n1
-with PAN, -smp 4);
-ELR/FAR were not captured. Next occurrence: capture the Message line.
+with PAN, -smp 4); its registers are not known. The panic message has
+ESR, ELR, FAR, SPSR, LR, SP and the task, and the registers and the page
+table entries of FAR come before it: keep the whole serial log of the
+next one. What each would mean: ELR = FAR a user address with EL1 in
+SPSR, an ERET with a damaged frame or a jump through a bad pointer (LR
+names the caller); a kernel text or module address whose entries are
+valid and executable, a stale TLB entry; one whose entries are not, a
+freed or not yet executable module.
+
+No cause was found by reading the path against Linux: exception entry
+and return (IRQs masked while ELR/SPSR_EL1 are restored), the IRQ stack
+switch, the PSTATE user code can set, the task switch and a dead task's
+stack, the stack area's lazy flush, ASID rollover.
 
 ## tmpfs gaps
 

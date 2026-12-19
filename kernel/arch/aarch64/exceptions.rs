@@ -84,36 +84,101 @@ extern "C" fn handle_el1_sync(frame: &mut Aarch64TrapFrame, esr: u64) {
                 }
             }
 
-            panic!(
-                "Kernel data abort at ELR={:#x}, FAR={:#x}, ISS={:#x}",
-                frame.elr, far, iss
-            );
+            die("data abort", frame, esr, Some(far));
         }
         EC_IABORT_SAME => {
             let far: u64;
             unsafe {
                 asm!("mrs {}, far_el1", out(reg) far, options(nostack, nomem));
             }
-            panic!(
-                "Kernel instruction abort at ELR={:#x}, FAR={:#x}, ISS={:#x}",
-                frame.elr, far, iss
-            );
+            die("instruction abort", frame, esr, Some(far));
         }
-        EC_SP_ALIGN | EC_PC_ALIGN => {
-            panic!("Alignment fault at ELR={:#x}, EC={:#x}", frame.elr, ec);
+        EC_SP_ALIGN | EC_PC_ALIGN => die("alignment fault", frame, esr, None),
+        EC_BRK => die("BRK instruction", frame, esr, None),
+        EC_UNKNOWN => die("undefined instruction", frame, esr, None),
+        _ => die("unhandled exception", frame, esr, None),
+    }
+}
+
+/// A fatal kernel-mode exception (Linux die_kernel_fault, __show_regs):
+/// the faulting context and, for a fault address, its translation go to
+/// the consoles, then the panic, whose message alone names the place,
+/// the address and the task
+#[cold]
+fn die(what: &str, frame: &Aarch64TrapFrame, esr: u64, far: Option<u64>) -> ! {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    /// A fault in here must not come back here
+    static DYING: AtomicBool = AtomicBool::new(false);
+
+    super::cpu::disable_interrupts();
+    crate::printk::set_oops_in_progress();
+    let me = crate::task::percpu::current();
+    let comm = me.comm();
+    let comm = comm.split(|b| *b == 0).next().unwrap_or_default();
+    let comm = core::str::from_utf8(comm).unwrap_or("?");
+    if !DYING.swap(true, Ordering::Relaxed) {
+        show_regs(frame);
+        if let Some(far) = far {
+            show_pte(far);
         }
-        EC_BRK => {
-            panic!("BRK instruction at ELR={:#x}", frame.elr);
+    }
+    panic!(
+        "Kernel {what}: ESR={esr:#x} ELR={:#x} FAR={:#x} SPSR={:#x} LR={:#x} SP={:#x} tid {} ({comm})",
+        frame.elr,
+        far.unwrap_or(0),
+        frame.spsr,
+        frame.x[30],
+        frame.sp,
+        me.tid(),
+    );
+}
+
+/// x0 to x29 (Linux __show_regs); the panic message has LR (x30)
+fn show_regs(frame: &Aarch64TrapFrame) {
+    for (i, [a, b, c]) in frame.x.as_chunks().0.iter().enumerate() {
+        let i = i * 3;
+        printkln!(
+            "x{:<2}: {a:016x} x{:<2}: {b:016x} x{:<2}: {c:016x}",
+            i,
+            i + 1,
+            i + 2
+        );
+    }
+}
+
+/// The page-table entries that translate `addr`, down to the one that
+/// ends the walk (Linux show_pte): the user table for a low address, the
+/// kernel's for a high one
+fn show_pte(addr: u64) {
+    let (name, ttbr): (_, u64) = if addr >> 55 & 1 == 0 {
+        let ttbr;
+        // SAFETY: a register read
+        unsafe { asm!("mrs {}, ttbr0_el1", out(reg) ttbr, options(nostack, nomem)) };
+        ("user", ttbr)
+    } else {
+        ("kernel", crate::mm::swapper::swapper_phys())
+    };
+    // TTBR0 holds the ASID in its top bits
+    let mut table = ttbr & 0x0000_ffff_ffff_f000;
+    printkln!("[{addr:016x}] {name} table {table:#x} (TTBR {ttbr:#x})");
+    for (level, shift) in [39, 30, 21, 12].into_iter().enumerate() {
+        // A damaged entry must not lead the walk out of RAM
+        if !crate::mm::page::pfn_valid(table >> 12) {
+            printkln!("  L{level}: table {table:#x} is not RAM");
+            return;
         }
-        EC_UNKNOWN => {
-            panic!("Unknown exception at ELR={:#x}, ESR={:#x}", frame.elr, esr);
+        let i = crate::mm::swapper::idx(addr, shift);
+        let t = super::paging::phys_to_virt_table(table);
+        // SAFETY: an aligned entry of a table in RAM, which the linear
+        // map covers; it may change or be freed meanwhile, so the value
+        // is only shown and followed within RAM
+        let e = unsafe { crate::mm::swapper::ent(t, i).read_volatile() };
+        printkln!("  L{level}[{i}]={e:016x}");
+        let e = super::paging::PageTableEntry(e);
+        if !e.is_table() {
+            return;
         }
-        _ => {
-            panic!(
-                "Unhandled EL1 sync exception: EC={:#x}, ISS={:#x}, ELR={:#x}",
-                ec, iss, frame.elr
-            );
-        }
+        table = e.addr();
     }
 }
 
