@@ -700,8 +700,10 @@ impl UnixSock {
 
     /// Wait until a message may be charged (Linux sock_alloc_send_pskb):
     /// a pending error first, EPIPE after SHUT_WR, then room below
-    /// sndbuf (one message may overshoot it)
-    fn wmem_wait(&self, timeo: &mut u64) -> Result<(), KernelError> {
+    /// sndbuf (one message may overshoot it); SO_SNDTIMEO starts anew
+    /// with each call
+    fn wmem_wait(&self, nonblock: bool) -> Result<(), KernelError> {
+        let mut timeo = self.sk.snd_timeo(nonblock);
         loop {
             if let Some(e) = self.sk.take_err() {
                 return Err(e);
@@ -712,8 +714,8 @@ impl UnixSock {
             if self.wmem.load(Ordering::Acquire) < self.sk.sndbuf() as usize {
                 return Ok(());
             }
-            self.sk.send_nospace(*timeo);
-            *timeo = self.sk.wait(*timeo, || {
+            self.sk.send_nospace(timeo);
+            timeo = self.sk.wait(timeo, || {
                 self.wmem.load(Ordering::Acquire) < self.sk.sndbuf() as usize
                     || self.sk.has_err()
                     || self.sk.shutdown() & SEND_SHUTDOWN != 0
@@ -753,12 +755,14 @@ impl UnixSock {
         }
     }
 
-    /// Linux unix_bind_bsd: create the inode first (EEXIST is
+    /// Linux unix_bind_bsd: create the inode, with the socket inode's
+    /// mode less the umask, first (EEXIST is
     /// EADDRINUSE), then fail with EINVAL, removing it, if this socket
     /// got bound meanwhile
     fn bind_bsd(&self, a: &[u8]) -> Result<(), KernelError> {
         let (path, name) = bsd_name(a)?;
-        let p = crate::fs::dir::mknod_sock(&path, 0o777).map_err(|e| match e {
+        let mode = self.sk.mode.load(Ordering::Relaxed);
+        let p = crate::fs::dir::mknod_sock(&path, mode).map_err(|e| match e {
             KernelError::AlreadyExists => KernelError::AddressInUse,
             e => e,
         })?;

@@ -22,11 +22,14 @@ use core::any::Any;
 use core::sync::atomic::Ordering;
 
 use crate::fs::file::{File, FileOps, RwFlags, flags as fflags, nowait_rw};
-use crate::fs::inode::{AsAny, Inode, InodeData, InodeMode, NULL_INODE_OPS};
+use crate::fs::inode::{
+    AsAny, Inode, InodeData, InodeMode, InodeOps, InodeRef, setattr_copy_times,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
 use crate::net::msg::{Dst, MSG_DONTWAIT, MSG_NOSIGNAL, RecvMsg, SendMsg, Src};
 use crate::net::sock::{Sock, TIMEO_FOREVER, sf};
+use crate::time::Timespec;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user};
 use crate::util::error::KernelError;
 
@@ -223,12 +226,44 @@ impl AsAny for SockInode {
 }
 impl InodeData for SockInode {}
 
+/// A new socket inode's permissions (Linux sock_alloc: S_IRWXUGO)
+pub const SOCK_MODE: u16 = 0o777;
+
+/// Linux sockfs_inode_ops
+struct SockInodeOps;
+
+impl InodeOps for SockInodeOps {
+    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
+
+    /// Linux sockfs_setattr; the socket learns the mode, as it has no
+    /// way back to its inode
+    fn setattr(
+        &self,
+        inode: &Inode,
+        atime: Option<Timespec>,
+        mtime: Option<Timespec>,
+        ctime: Option<Timespec>,
+    ) {
+        setattr_copy_times(inode, atime, mtime, ctime);
+        if let Some(s) = inode_sock(inode) {
+            let perm = inode.mode().perm();
+            s.sk().mode.store(perm, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The protocol socket behind a file, if it is a socket
 pub fn sock_of(file: &File) -> Option<Arc<dyn ProtoOps>> {
     let inode = file.get_inode()?;
     if !inode.mode().is_socket() {
         return None;
     }
+    inode_sock(&inode)
+}
+
+fn inode_sock(inode: &Inode) -> Option<Arc<dyn ProtoOps>> {
     let p = inode.get_private()?;
     Some(p.as_any().downcast_ref::<SockInode>()?.0.clone())
 }
@@ -250,13 +285,13 @@ fn sock_file(sock: Arc<dyn ProtoOps>, nonblock: bool) -> Result<FileRef, KernelE
     let now = crate::time::TIMEKEEPER.current_time();
     let inode = Inode::alloc(Inode::new(
         ino,
-        InodeMode::socket(0o777),
+        InodeMode::socket(SOCK_MODE),
         cred.fsuid,
         cred.fsgid,
         0,
         now,
         Some(&crate::fs::pseudo::SOCKFS.sb()?),
-        &NULL_INODE_OPS,
+        &SockInodeOps,
     ))?;
     // The file's owner, shared with the socket for SIGURG (Linux
     // sk_send_sigurg reaches it through sk->sk_socket->file)

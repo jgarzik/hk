@@ -1,7 +1,8 @@
 //! AF_UNIX options (hk and Linux): SO_PEEK_OFF on stream, datagram and
 //! seqpacket sockets (Linux selftests af_unix/so_peek_off.c);
 //! SO_PASSPIDFD / SCM_PIDFD and SO_PEERPIDFD (af_unix/scm_pidfd.c);
-//! SIOCUNIXFILE.
+//! SIOCUNIXFILE; what a long stream write sends with each buffer and how
+//! long it waits; the mode of a bound file.
 
 use hk_syscall::{
     AF_UNIX, O_PATH, Stat, sys_bind, sys_fstat, sys_ioctl, sys_socket, sys_stat, sys_unlink,
@@ -10,17 +11,21 @@ use hk_syscall::{
     O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_exit, sys_fcntl, sys_fork, sys_getpid, sys_open,
     sys_pidfd_send_signal, sys_pipe, sys_read, sys_setsockopt, sys_wait4, sys_write,
 };
-use hk_syscall::{sys_dup, sys_getsockopt};
+use hk_syscall::{sys_dup, sys_fchmod, sys_getsockopt, sys_umask};
 
 use crate::harness::T;
+use crate::helpers::msleep;
+use crate::net::nl::rxbuf;
 use crate::net::sk::*;
-use crate::net::unix::pair;
+use crate::net::unix::{pair, send_cmsg};
 
 const SOCK_SEQPACKET: i32 = 5;
 const SO_PEEK_OFF: i32 = 42;
 const SO_PASSPIDFD: i32 = 76;
 const SO_PEERPIDFD: i32 = 77;
 const SCM_PIDFD: i32 = 4;
+const SCM_CREDENTIALS: i32 = 2;
+const SO_PASSCRED: i32 = 16;
 const F_GETFD: i32 = 1;
 const F_GETFL: i32 = 3;
 const SIOCUNIXFILE: u64 = 0x89E0;
@@ -33,6 +38,9 @@ pub fn run_tests() {
     test_pidfd();
     test_pidfd_child();
     test_unixfile();
+    test_creds_long();
+    test_sndtimeo();
+    test_bind_mode();
 }
 
 /// Receive into a `len`-byte buffer: exactly the bytes `want`
@@ -307,5 +315,116 @@ fn test_unixfile() {
     close(d);
     close(s);
     sys_unlink(path.as_ptr());
+    t.done();
+}
+
+/// Explicit SCM_CREDENTIALS go with every buffer of a long write
+/// (Linux unix_scm_to_skb), so one read joins them all
+fn test_creds_long() {
+    let mut t = T::new(b"UNIX_CREDS_LONG");
+    let (a, b) = pair(SOCK_STREAM);
+    setint(a, SOL_SOCKET, SO_SNDBUF, 32768);
+    setint(b, SOL_SOCKET, SO_PASSCRED, 1);
+    // 65536 / 2 - 64 bytes go in the first buffer
+    let buf = rxbuf();
+    let mut cred = [0u8; 12];
+    cred[..4].copy_from_slice(&(sys_getpid() as i32).to_ne_bytes());
+    cred[4..8].copy_from_slice(&1234u32.to_ne_bytes());
+    cred[8..].copy_from_slice(&1235u32.to_ne_bytes());
+    let n = buf.len();
+    t.eq(
+        b"send",
+        send_cmsg(a, buf, SOL_SOCKET, SCM_CREDENTIALS, &cred, 0),
+        n as i64,
+    );
+    let mut ctl = [0u8; 64];
+    let (r, _, clen) = recv_msg(b, buf, &mut ctl, 0);
+    t.eq(b"one read", r, n as i64);
+    let c = cmsg_find(&ctl, clen, SOL_SOCKET, SCM_CREDENTIALS);
+    t.ok(b"creds", c.is_some_and(|d| d == cred), clen as i64);
+    close(a);
+    close(b);
+    t.done();
+}
+
+/// SO_SNDTIMEO limits the wait for each buffer (Linux
+/// sock_alloc_send_pskb), not the whole write: a reader slower than it
+/// in total, but not for any one buffer, gets everything
+fn test_sndtimeo() {
+    const ROUNDS: usize = 4;
+    let mut t = T::new(b"UNIX_SNDTIMEO_STREAM");
+    let (a, b) = pair(SOCK_STREAM);
+    setint(a, SOL_SOCKET, SO_SNDBUF, 4096);
+    let tv: [i64; 2] = [1, 0];
+    sys_setsockopt(a, SOL_SOCKET, SO_SNDTIMEO, tv.as_ptr() as *const u8, 16);
+    // What fits without a reader
+    let buf = rxbuf();
+    let mut fit = 0;
+    loop {
+        let r = send(a, &buf[..4096 - 64], MSG_DONTWAIT);
+        if r <= 0 {
+            break;
+        }
+        fit += r as usize;
+    }
+    if !t.ok(b"fits", fit > 0 && fit * ROUNDS < buf.len(), fit as i64) {
+        close(a);
+        close(b);
+        return t.done();
+    }
+    let len = fit * ROUNDS;
+    let pid = sys_fork();
+    if pid == 0 {
+        close(a);
+        // Each round empties the queue; the write ends with the last
+        let mut got = 0;
+        while got < fit + len {
+            msleep(400);
+            loop {
+                let r = recv(b, buf, MSG_DONTWAIT);
+                if r == 0 {
+                    sys_exit(0);
+                }
+                if r < 0 {
+                    break;
+                }
+                got += r as usize;
+            }
+        }
+        sys_exit(0);
+    }
+    close(b);
+    t.eq(
+        b"whole write",
+        send(a, &buf[..len], MSG_NOSIGNAL),
+        len as i64,
+    );
+    close(a);
+    let mut st = 0;
+    sys_wait4(pid, &mut st, 0, 0);
+    t.done();
+}
+
+/// bind makes the file with the socket inode's mode, less the umask
+/// (Linux unix_bind_bsd): fchmod before it decides who may connect
+fn test_bind_mode() {
+    let mut t = T::new(b"UNIX_BIND_FCHMOD");
+    let path = b"/tmp/ux_mode\0";
+    let (a, len) = sun(&path[..path.len() - 1]);
+    let old = sys_umask(0o022);
+    for (mode, want) in [(None, 0o755), (Some(0o620), 0o600), (Some(0o4777), 0o4755)] {
+        sys_unlink(path.as_ptr());
+        let s = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
+        if let Some(m) = mode {
+            t.eq(b"fchmod", sys_fchmod(s, m), 0);
+        }
+        t.eq(b"bind", sys_bind(s, a.as_ptr(), len), 0);
+        let mut st = Stat::default();
+        t.eq(b"stat", sys_stat(path.as_ptr(), &mut st), 0);
+        t.eq(b"mode", st.st_mode as i64, 0o140000 | want);
+        close(s);
+    }
+    sys_unlink(path.as_ptr());
+    sys_umask(old as u32);
     t.done();
 }

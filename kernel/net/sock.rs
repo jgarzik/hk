@@ -19,7 +19,9 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use crate::io::fasync::{FasyncList, POLL_ERR, POLL_IN, POLL_OUT, kill_fasync};
 use crate::io::poll::{
@@ -165,6 +167,9 @@ pub struct Sock {
     pub drops: AtomicU32,
     /// sockfs inode number (0 until the file exists)
     pub ino: AtomicU64,
+    /// The sockfs inode's permission bits, kept by its setattr (Linux
+    /// SOCK_INODE(sk_socket)->i_mode): a bound AF_UNIX file gets them
+    pub mode: AtomicU16,
     /// Error queue (IP_RECVERR, MSG_ERRQUEUE; Linux sk_error_queue)
     /// and its memory charge
     errq: SkbQueue<Box<SkBuff>>,
@@ -263,6 +268,7 @@ impl Sock {
             mark: AtomicU32::new(0),
             drops: AtomicU32::new(0),
             ino: AtomicU64::new(0),
+            mode: AtomicU16::new(super::socket::SOCK_MODE),
             errq: SkbQueue::new(),
             errmem: AtomicUsize::new(0),
             fasync: FasyncList::new(),

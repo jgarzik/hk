@@ -220,7 +220,8 @@ pub fn accept(s: &UnixSock, nonblock: bool) -> Result<Arc<UnixSock>, KernelError
 }
 
 /// Linux unix_stream_sendmsg: chunks of at most `chunk_max` bytes, each
-/// waiting for sndbuf room; files ride on the first skb only. With
+/// waiting for sndbuf room up to SO_SNDTIMEO; files ride on the first
+/// skb only, explicit credentials on each. With
 /// MSG_OOB the last byte goes alone as the out-of-band byte (queue_oob;
 /// EOPNOTSUPP for an empty send). A partial write returns its count;
 /// EPIPE (SIGPIPE from the socket layer) only when nothing was sent.
@@ -245,18 +246,18 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
     if s.sk.shutdown() & SEND_SHUTDOWN != 0 {
         return Err(KernelError::BrokenPipe);
     }
-    let mut timeo = s.sk.snd_timeo(flags & MSG_DONTWAIT != 0);
+    let nonblock = flags & MSG_DONTWAIT != 0;
     let mut sent = 0;
     while sent < len {
         let size = (len - sent).min(chunk_max(s));
-        match send_skb(s, &other, m, sent, size, &mut scm, &mut timeo, false) {
+        match send_skb(s, &other, m, sent, size, &mut scm, nonblock, false) {
             Ok(()) => sent += size,
             Err(e) if sent == 0 => return Err(e),
             Err(_) => return Ok(sent),
         }
     }
     if oob {
-        match send_skb(s, &other, m, sent, 1, &mut scm, &mut timeo, true) {
+        match send_skb(s, &other, m, sent, 1, &mut scm, nonblock, true) {
             Ok(()) => sent += 1,
             Err(e) if sent == 0 => return Err(e),
             Err(_) => {}
@@ -275,15 +276,15 @@ fn send_skb(
     off: usize,
     size: usize,
     scm: &mut Scm,
-    timeo: &mut u64,
+    nonblock: bool,
     urg: bool,
 ) -> Result<(), KernelError> {
-    s.wmem_wait(timeo)?;
+    s.wmem_wait(nonblock)?;
     let data = m.data.take_at(off, size)?;
     let mut skb = unix_skb(&s.arc(), data)?;
     {
         let raw = Arc::get_mut(&mut skb).expect("unix_stream: unshared skb");
-        ucb_mut(raw).creds = scm.creds.take();
+        ucb_mut(raw).creds = scm.creds.clone();
         if let Some(f) = scm.fds.take() {
             if too_many_fds() {
                 return Err(KernelError::TooManyRefs);

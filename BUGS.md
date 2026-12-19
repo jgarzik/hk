@@ -260,15 +260,10 @@ Netlink (`net/netlink/`):
   is asked to be up is created (Linux: ENOTCONN, the peer being opened
   before the pair is tied, `create_veth`).
 
-AF_UNIX (`net/unix/`):
-- **The collector can purge a live socket's queue on weakly ordered
-  CPUs** (`gc.rs peek_fpl` returns early when no collection is seen to
-  run; Linux dropped that test in 0edbc945eb9e).
-- Explicit SCM_CREDENTIALS go with the first skb of a long stream write
-  only (Linux unix_scm_to_skb: every skb).
-- bind ignores the socket inode's mode (fchmod before bind);
-  SO_SNDTIMEO is one budget for a whole stream write (Linux: for each
-  buffer).
+Sockets (`net/socket.rs`, `net/sock.rs`):
+- fchown of a socket does not change the uid its routes are looked up
+  with (Linux sockfs_setattr sets sk_uid; `Sock::out_key` takes the
+  creator's fsuid).
 
 ## Memory management gaps
 

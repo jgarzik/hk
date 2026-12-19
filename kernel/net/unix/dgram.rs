@@ -146,8 +146,8 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
         return Err(KernelError::MessageTooLong);
     }
     let nonblock = flags & MSG_DONTWAIT != 0;
+    s.wmem_wait(nonblock)?;
     let mut timeo = s.sk.snd_timeo(nonblock);
-    s.wmem_wait(&mut timeo)?;
     let mut skb = unix_skb(&s.arc(), m.data.take(len)?)?;
     {
         let raw = Arc::get_mut(&mut skb).expect("unix_dgram: unshared skb");
