@@ -14,6 +14,7 @@ pub mod disk;
 pub mod dsync;
 pub mod limits;
 pub mod mmap_dirty;
+pub mod nvme;
 pub mod odirect;
 pub mod vfat_dio;
 pub mod writeback;

@@ -83,6 +83,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-nvme"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-pcspkr"
 version = "0.3.0"
 dependencies = [

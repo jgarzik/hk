@@ -9,6 +9,7 @@ members = [
     "fs/ext4",
     "block/brd",
     "block/virtio_blk",
+    "nvme",
     "net/e1000",
     "net/r8169",
     "net/virtio_net",

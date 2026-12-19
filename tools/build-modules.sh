@@ -90,6 +90,7 @@ MODULES=(
     "hk-mod-virtio:hk_mod_virtio:virtio:drivers/virtio"
     "hk-mod-virtio-pci:hk_mod_virtio_pci:virtio_pci:drivers/virtio"
     "hk-mod-virtio-blk:hk_mod_virtio_blk:virtio_blk:drivers/block"
+    "hk-mod-nvme:hk_mod_nvme:nvme:drivers/nvme/host"
     "hk-mod-virtio-net:hk_mod_virtio_net:virtio_net:drivers/net"
     "hk-mod-scsi-mod:hk_mod_scsi_mod:scsi_mod:drivers/scsi"
     "hk-mod-sd-mod:hk_mod_sd_mod:sd_mod:drivers/scsi"

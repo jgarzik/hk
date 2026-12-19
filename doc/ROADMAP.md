@@ -59,7 +59,7 @@ on Dell OptiPlex 3020).
 
 Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
 
-- Extend the `#[repr(C)]` driver ABI for future driver classes (NVMe).
+- NVMe uses the existing PCI/MSI-X, DMA and blk-mq module ABI.
 - Place new real-hardware graphics and peripheral drivers under `modules/`
   as they are implemented, leaving only arch support, core subsystems,
   generic class cores (`kernel/gfx/` DRM/fbcon core), early consoles, and

@@ -465,6 +465,7 @@ pub fn run_all_tests() {
     process::kcmp::run_tests();
     process::modules::run_tests();
     blk::ahci::run_tests();
+    blk::nvme::run_tests();
     mm::process_vm::run_tests();
     io::tty::run_tests();
     io::tty_mode::run_tests();
