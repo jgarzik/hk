@@ -9,6 +9,9 @@
 //! fail too (Linux's default skips them).
 //!
 //! - FAULT_INJECT_<CALL>: one line per syscall, with the paths it ran
+//! - FAULT_INJECT_EPOLL_ADD: an EPOLL_CTL_ADD without memory is ENOMEM
+//!   and leaves nothing (the next add is no EEXIST); one that succeeds
+//!   reports the file's events
 //! - FAULT_INJECT_XATTR: setxattr/getxattr value buffers fail with
 //!   ENOMEM (Linux kvmalloc), no panic
 //! - FAULT_INJECT_CGROUP_MKDIR: after each failed mkdir of a cgroup the
@@ -20,9 +23,9 @@
 use crate::helpers::{print, print_num, println, skip};
 use hk_syscall::{
     EpollEvent, O_CREAT, O_RDONLY, O_RDWR, sys_close, sys_epoll_create1, sys_epoll_ctl,
-    sys_eventfd2, sys_exit, sys_fork, sys_inotify_init1, sys_lseek, sys_mkdir, sys_mount, sys_open,
-    sys_pipe2, sys_read, sys_rmdir, sys_signalfd4, sys_socket, sys_socketpair, sys_timerfd_create,
-    sys_umount2, sys_unlink, sys_wait4, sys_write,
+    sys_epoll_wait, sys_eventfd2, sys_exit, sys_fork, sys_inotify_init1, sys_lseek, sys_mkdir,
+    sys_mount, sys_open, sys_pipe2, sys_read, sys_rmdir, sys_signalfd4, sys_socket, sys_socketpair,
+    sys_timerfd_create, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 /// Most failure points one call is tried with
@@ -54,6 +57,7 @@ pub fn run_tests() {
         run(fd, name, call, undo);
     }
     run(fd, b"FORK", fork, |_| {});
+    epoll_add(fd);
     cgroup_mkdir(fd);
     set(fd, 0);
     drop(reach);
@@ -248,6 +252,41 @@ fn epoll() -> i64 {
     let ev = EpollEvent { events: 1, data: 0 };
     sys_epoll_ctl(ep as i32, 1, efd as i32, &ev);
     pack(ep as i32, efd as i32)
+}
+
+/// EPOLL_CTL_ADD of a fresh eventfd with each allocation failing in
+/// turn: ENOMEM and not watched, or watched and heard
+fn epoll_add(fd: i32) {
+    let mut t = crate::harness::T::new(b"FAULT_INJECT_EPOLL_ADD");
+    let ep = sys_epoll_create1(0) as i32;
+    let ev = EpollEvent { events: 1, data: 7 };
+    let (mut nth, mut failed) = (1, 0);
+    while nth <= MAX_NTH {
+        let efd = sys_eventfd2(0, 0) as i32;
+        set(fd, nth);
+        let r = sys_epoll_ctl(ep, 1, efd, &ev);
+        let left = get(fd);
+        set(fd, 0);
+        if r == 0 {
+            let mut got = [EpollEvent { events: 0, data: 0 }; 2];
+            let one = 1u64.to_ne_bytes();
+            sys_write(efd as u64, one.as_ptr(), 8);
+            t.eq(b"heard", sys_epoll_wait(ep, got.as_mut_ptr(), 2, 0), 1);
+        } else {
+            failed += 1;
+            t.eq(b"refused", r, -12);
+            t.eq(b"not watched", sys_epoll_ctl(ep, 2, efd, &ev), -2);
+        }
+        sys_close(efd as u64);
+        if left != 0 {
+            break;
+        }
+        nth += 1;
+    }
+    t.ok(b"ran through", nth <= MAX_NTH, i64::from(nth));
+    t.ok(b"some failed", failed > 0, failed);
+    sys_close(ep as u64);
+    t.done();
 }
 
 fn signalfd() -> i64 {

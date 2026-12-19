@@ -119,6 +119,9 @@ pub struct EpRegs {
     owners: Vec<Arc<dyn core::any::Any + Send + Sync>>,
     /// The item the entries call back to
     item: *const EpItem,
+    /// No memory for an entry: no more are made (Linux ep_pqueue.epi
+    /// cleared)
+    failed: bool,
 }
 
 // SAFETY: the raw pointers are only followed under the owning locks
@@ -128,22 +131,26 @@ unsafe impl Send for EpRegs {}
 impl EpRegs {
     /// Register a callback entry on `wq` (Linux ep_ptable_queue_proc)
     pub(crate) fn add(&mut self, wq: &WaitQueue) {
-        if self.entries.iter().any(|(q, _)| core::ptr::eq(*q, wq)) {
+        if self.failed || self.entries.iter().any(|(q, _)| core::ptr::eq(*q, wq)) {
             return;
         }
-        if self.entries.try_reserve(1).is_err() {
+        let func = WaitEntry::with_func(Some(ep_poll_callback), self.item as usize);
+        let room = crate::util::kmem::try_reserve(&mut self.entries, 1);
+        let Ok(e) = room.and_then(|()| crate::util::kalloc::try_box(func)) else {
+            self.failed = true;
             return;
-        }
-        let e = alloc::boxed::Box::pin(WaitEntry::with_func(
-            Some(ep_poll_callback),
-            self.item as usize,
-        ));
+        };
+        let e = alloc::boxed::Box::into_pin(e);
         wq.add_wait_queue(e.as_ref());
         self.entries.push((core::ptr::from_ref::<WaitQueue>(wq), e));
     }
 
     /// Keep `owner` alive while registered
     pub(crate) fn hold(&mut self, owner: Arc<dyn core::any::Any + Send + Sync>) {
+        if self.failed || crate::util::kmem::try_reserve(&mut self.owners, 1).is_err() {
+            self.failed = true;
+            return;
+        }
         self.owners.push(owner);
     }
 
@@ -360,6 +367,7 @@ impl Eventpoll {
                 entries: Vec::new(),
                 owners: Vec::new(),
                 item: w.as_ptr(),
+                failed: false,
             }),
         })?;
         items.insert(k, item.clone());
@@ -372,6 +380,7 @@ impl Eventpoll {
             entries: Vec::new(),
             owners: Vec::new(),
             item: Arc::as_ptr(&item),
+            failed: false,
         };
         let revents = {
             let mut pt = PollTable::for_epoll(&mut local);
@@ -381,6 +390,11 @@ impl Eventpoll {
             let mut regs = item.regs.lock();
             core::mem::swap(&mut regs.entries, &mut local.entries);
             core::mem::swap(&mut regs.owners, &mut local.owners);
+        }
+        if local.failed {
+            // Linux: ep_remove, whatever the poll said
+            self.delete(items, fd, file)?;
+            return Err(KernelError::OutOfMemory);
         }
         if revents & (ev.events | EPOLLERR | EPOLLHUP) != 0 {
             self.queue(&item);
