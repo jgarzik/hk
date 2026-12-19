@@ -347,12 +347,20 @@ pub struct NState {
     pub ha: Lladdr,
     pub probes: u32,
     pub updated: u64,
-    pub confirmed: u64,
+    /// Signed: in the first minute after boot "never" is before it
+    /// (Linux jiffies wrap)
+    pub confirmed: i64,
     pub used: u64,
     /// Timer deadline (IN_TIMER states)
     pub timer: Option<u64>,
     /// `ntf` bits (Linux neigh->flags)
     pub flags: u32,
+}
+
+/// The time an entry never confirmed has: two base reachable times ago
+fn never(now: u64, base_reachable: u64) -> i64 {
+    let ago = base_reachable.saturating_mul(2);
+    now.cast_signed().saturating_sub_unsigned(ago)
 }
 
 impl NState {
@@ -364,11 +372,17 @@ impl NState {
             ha: [0; 6],
             probes: 0,
             updated: now,
-            confirmed: now.saturating_sub(base_reachable.saturating_mul(2)),
+            confirmed: never(now, base_reachable),
             used: now,
             timer: None,
             flags: 0,
         }
+    }
+
+    /// The time until which the last confirmation is good for `ms`
+    fn confirmed_for(&self, ms: u64) -> u64 {
+        let until = self.confirmed.saturating_add_unsigned(ms);
+        until.max(0).cast_unsigned()
     }
 
     /// Linux neigh_max_probes
@@ -434,8 +448,9 @@ impl NState {
         let mut next = now + 1000;
         let mut notify = false;
         if s & nud::REACHABLE != 0 {
-            if now <= self.confirmed + p.reachable {
-                next = self.confirmed + p.reachable;
+            let until = self.confirmed_for(p.reachable);
+            if now <= until {
+                next = until;
             } else if now <= self.used + p.delay_probe {
                 self.state = nud::DELAY;
                 self.updated = now;
@@ -447,10 +462,10 @@ impl NState {
             }
         } else if s & nud::DELAY != 0 {
             notify = true;
-            if now <= self.confirmed + p.delay_probe {
+            if now <= self.confirmed_for(p.delay_probe) {
                 self.state = nud::REACHABLE;
                 self.updated = now;
-                next = self.confirmed + p.reachable;
+                next = self.confirmed_for(p.reachable);
             } else {
                 self.state = nud::PROBE;
                 self.updated = now;
@@ -552,7 +567,7 @@ impl NState {
             None => self.ha,
         };
         if new & nud::CONNECTED != 0 {
-            self.confirmed = now;
+            self.confirmed = now.cast_signed();
         }
         let mut new = new;
         let mut isrouter = flags & upd::OVERRIDE_ISROUTER != 0;
@@ -600,7 +615,7 @@ impl NState {
         if ll != self.ha {
             self.ha = ll;
             if new & nud::CONNECTED == 0 {
-                self.confirmed = now.saturating_sub(p.base_reachable.saturating_mul(2));
+                self.confirmed = never(now, p.base_reachable);
             }
         }
         if new != old && old & nud::VALID == 0 {
@@ -614,7 +629,7 @@ impl NState {
         if self.state & (nud::PERMANENT | nud::IN_TIMER) != 0 || self.flags & ntf::NO_GC != 0 {
             return false;
         }
-        let used = self.used.max(self.confirmed);
+        let used = self.used.max(self.confirmed_for(0));
         self.state == nud::FAILED || now >= used + p.gc_stale
     }
 
@@ -1345,8 +1360,9 @@ impl NeighTable {
         head.iter_locked(o).map(RcuRef::get).find(|n| {
             let mut i = n.inner.lock();
             let st = &mut i.st;
-            if st.used < st.confirmed && st.confirmed <= now {
-                st.used = st.confirmed;
+            let confirmed = st.confirmed_for(0);
+            if st.used < confirmed && confirmed <= now {
+                st.used = confirmed;
             }
             Self::unused(o, n, 1) && st.stale_gc(&self.nparms(n, now), now)
         })
@@ -1512,6 +1528,7 @@ impl NeighTable {
     pub fn confirm(&self, n: &Neighbour) {
         let now = now_ms();
         let mut i = n.inner.lock();
+        let now = now.cast_signed();
         if i.st.confirmed != now {
             i.st.confirmed = now;
         }
@@ -1764,7 +1781,11 @@ impl Neighbour {
             state: s.state,
             ha: s.ha,
             probes: s.probes,
-            confirmed: now.saturating_sub(s.confirmed),
+            confirmed: now
+                .cast_signed()
+                .saturating_sub(s.confirmed)
+                .max(0)
+                .cast_unsigned(),
             used: now.saturating_sub(s.used),
             updated: now.saturating_sub(s.updated),
             protocol: i.protocol,
@@ -1892,6 +1913,20 @@ mod tests {
             ]
         );
         assert_eq!(s.state, nud::FAILED);
+    }
+
+    /// Just after boot too a new entry is not confirmed: it is probed
+    #[test]
+    fn first_minute_is_unconfirmed() {
+        for boot in [0, 3_000, 29_000, 60_000] {
+            let mut s = NState::new(boot, 30_000);
+            s.update(&P, Some(MAC), nud::STALE, 0, boot).0.unwrap();
+            assert_eq!(s.event_send(&P, boot).0, Send::Now(MAC));
+            assert_eq!(s.state, nud::DELAY);
+            let t = s.timer.unwrap();
+            assert_eq!(s.timer(&P, t).0, Act::Solicit(Some(MAC)), "{boot}");
+            assert_eq!(s.state, nud::PROBE);
+        }
     }
 
     #[test]
