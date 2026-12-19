@@ -302,9 +302,10 @@ hardware reports a bad access to a device or a secure region.
 **Location**: `arch/aarch64/power.rs`
 
 The `method` property of the device tree's PSCI node is ignored (Linux
-psci_dt_init, get_set_conduit_method): a machine whose firmware answers
-at EL3 (`method = "smc"`) brings up only its boot CPU and cannot power
-off or reboot.
+psci_dt_init, get_set_conduit_method). On a machine whose firmware
+answers at EL3 (`method = "smc"`) the HVC is undefined, or goes to
+whatever runs at EL2: the first one, in `smp::init`, can end the boot
+with a kernel panic.
 
 ## CPU-time timer gaps
 

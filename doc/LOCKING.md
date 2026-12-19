@@ -2033,8 +2033,8 @@ pub struct Zone {
 
 **Location:** `mm/memblock.rs`
 
-- `MEMBLOCK` (`spin::Mutex`, leaf): RAM, reserved and no-map ranges, used only
-  on the boot CPU before SMP, in thread context (the arch fills it,
+- `MEMBLOCK` (`spin::Mutex`, leaf): RAM, reserved and no-map ranges, used
+  only on the boot CPU before SMP, in thread context (the arch fills it,
   early allocations take from it, the free ranges go to the frame
   allocator). `FRAME_ALLOCATOR` may be taken under it (handing the
   free ranges over); nothing else is.
@@ -5771,8 +5771,9 @@ __setup_irq clearing IRQS_SPURIOUS_DISABLED).
   in ICFGR, as `gic::map_irq` recorded it from the device tree's
   interrupt specifier, level without one; priority 0x80, Group 1,
   IROUTER -> the boot CPU, ISENABLER); PCI INTx comes from the host
-  bridge DT `interrupt-map`/`interrupt-map-mask` parsed at boot (`arch/aarch64/pci_irq.rs`, matching in `hw/pci/intx.rs`), else
-  the QEMU virt swizzle INTID 35 + (slot + pin - 1) % 4.
+  bridge DT `interrupt-map`/`interrupt-map-mask` parsed at boot
+  (`arch/aarch64/pci_irq.rs`, matching in `hw/pci/intx.rs`), else the
+  QEMU virt swizzle INTID 35 + (slot + pin - 1) % 4.
 - x86-64: I/O APIC lines (`NR_GSI` of them, to the boot CPU), PCI INTx
   routed by ACPI `_PRT`; the 8259 PIC with the firmware-assigned
   config-space Interrupt Line only without a MADT I/O APIC. MSI lines
