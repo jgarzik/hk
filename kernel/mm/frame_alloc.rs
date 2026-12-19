@@ -269,6 +269,11 @@ impl FrameAllocator {
         self.node.free_pages_all()
     }
 
+    /// Free pages that allocations up to `highest` may use
+    pub fn free_frames_to(&self, highest: ZoneType) -> usize {
+        self.node.free_pages_to(highest)
+    }
+
     /// Free pages above the high watermark (Linux nr_free_buffer_pages,
     /// which sizes the network memory limits)
     pub fn buffer_pages(&self) -> usize {

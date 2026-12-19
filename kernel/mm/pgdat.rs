@@ -303,6 +303,11 @@ impl Pgdat {
         self.sum(Zone::free_pages_all)
     }
 
+    /// Those that allocations up to `highest` may use
+    pub fn free_pages_to(&self, highest: ZoneType) -> usize {
+        self.zones_to(highest).map(Zone::free_pages_all).sum()
+    }
+
     /// Drop the watermarks (tests that exhaust a node)
     #[cfg(test)]
     pub fn clear_wmarks(&self) {
@@ -426,6 +431,21 @@ mod tests {
         assert_eq!(t.n.alloc_pages(3, DMA32), None);
         assert_eq!(t.n.free_pages_all(), 1024);
         assert!(t.n.alloc_pages(0, Gfp::KERNEL).is_some());
+    }
+
+    /// What a 32-bit allocation can use does not grow when memory above
+    /// 4GB is freed (kswapd0 took that for progress)
+    #[test]
+    fn free_pages_above_do_not_help_dma32() {
+        let t = split_node(64, 128);
+        let high = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
+        let low = t.n.alloc_pages(0, DMA32).unwrap();
+        let free = || (t.n.free_pages_to(Dma32), t.n.free_pages_to(Normal));
+        assert_eq!(free(), (63, 190));
+        t.n.zone(high).free_pages(high, 0);
+        assert_eq!(free(), (63, 191));
+        t.n.zone(low).free_pages(low, 0);
+        assert_eq!(free(), (64, 192));
     }
 
     /// A large block the zone above has in pieces only comes from below

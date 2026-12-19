@@ -390,10 +390,13 @@ fn shrink_at_priority(priority: usize, nr_to_reclaim: usize, sc: &ScanControl<'_
     // Run global slab/object shrinkers only during global reclaim (never let a
     // single memcg's memory.max breach thrash global dcache/slab caches).
     if sc.memcg_mask.is_none() {
-        let free_before = FRAME_ALLOCATOR.stats().free_bytes / crate::mm::PAGE_SIZE;
+        // Objects are freed in any zone; only pages the caller can use
+        // are progress
+        let before = FRAME_ALLOCATOR.free_frames_to(sc.highest);
         let _ = crate::mm::shrinker::shrink_slab(priority, sc.io);
-        let free_after = FRAME_ALLOCATOR.stats().free_bytes / crate::mm::PAGE_SIZE;
-        freed = freed.saturating_add(free_after.saturating_sub(free_before) as usize);
+        freed += FRAME_ALLOCATOR
+            .free_frames_to(sc.highest)
+            .saturating_sub(before);
     }
     freed
 }
