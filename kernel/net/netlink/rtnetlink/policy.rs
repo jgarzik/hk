@@ -2,6 +2,7 @@
 //! ifa_ipv4_policy, rtm_ipv4_policy, rtm_nh_policy_*)
 
 use super::*;
+use crate::net::device::TXQLEN_MAX;
 use crate::net::netlink::policy::{Attr, Kind, Policy, table, with};
 use Kind::{Be16, Binary, Flag, Nested, NulStr, Reject, S32, Str, U8, U16, U32, Unspec};
 
@@ -103,7 +104,7 @@ pub(super) static LINK: Policy = Policy {
             (IFLA_TAILROOM, Reject),
         ]),
         &[
-            (IFLA_TXQLEN, Attr::range(U32, 0, i32::MAX as i64)),
+            (IFLA_TXQLEN, Attr::range(U32, 0, TXQLEN_MAX as i64)),
             (IFLA_GSO_MAX_SIZE, MIN_GSO),
             (IFLA_GSO_IPV4_MAX_SIZE, MIN_GSO),
             (IFLA_NEW_IFINDEX, Attr::range(S32, 1, i32::MAX as i64)),

@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use core::mem::size_of;
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::device::{NetDevice, TXQLEN_MAX};
 use crate::net::inet::fib::{self, FibConfig, NLM_F_CREATE, RT_TABLE_MAIN, RTPROT_BOOT, RouteType};
 use crate::net::inet::ifaddr::{
     self, IFNAMSIZ, InIfaddr, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
@@ -293,6 +293,9 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
                 return Err(KernelError::InvalidArgument);
             }
             let new_q = q as u32;
+            if new_q > TXQLEN_MAX {
+                return Err(KernelError::Range);
+            }
             if dev.txqlen() != new_q {
                 dev.store_txqlen(new_q);
                 crate::net::netlink::rtnetlink::notify_link(net, &dev, 0);

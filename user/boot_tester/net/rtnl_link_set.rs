@@ -6,7 +6,8 @@
 //!   (rtnl_group_changelink); IFLA_IFALIAS is kept and an empty one
 //!   clears it, one of IFALIASZ - 1 bytes is kept, one of IFALIASZ
 //!   bytes fails ifla_policy (ERANGE);
-//!   IFLA_TXQLEN is kept (dev_change_tx_queue_len); IFLA_BROADCAST is
+//!   IFLA_TXQLEN is kept (dev_change_tx_queue_len), above S16_MAX it is
+//!   ERANGE (a 6.8 kernel takes more); IFLA_BROADCAST is
 //!   copied; GSO/GRO limits are kept up to the device's TSO limits and
 //!   GRO_MAX_SIZE, beyond them EINVAL ("too big ...", validate_linkmsg);
 //!   a GSO/GRO size within 64 KiB is the IPv4 one too
@@ -14,6 +15,7 @@
 //!   ERANGE (ifla_policy)
 
 use crate::harness::T;
+use crate::helpers::host_mode;
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
 
@@ -139,6 +141,17 @@ fn settings(name: &'static [u8]) -> bool {
         0,
     );
     t.eq(b"txqlen kept", get_u32(&mut nl, IFLA_TXQLEN), 500);
+    let mut len = |q: u32| {
+        let e = set(&mut nl, &|r| {
+            r.u32(IFLA_TXQLEN, q);
+        });
+        (e, get_u32(&mut nl, IFLA_TXQLEN))
+    };
+    let max = i16::MAX as u32;
+    t.ok(b"txqlen max", len(max) == (0, max.into()), len(max).0);
+    let (e, kept) = len(max + 1);
+    let refused = e == ERANGE && kept == max.into();
+    t.ok(b"txqlen too long", refused || (host_mode() && e == 0), e);
     // Broadcast address
     let bc = [0x02, 1, 2, 3, 4, 5];
     t.eq(

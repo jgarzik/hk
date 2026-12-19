@@ -241,6 +241,10 @@ impl NetDeviceStats {
     }
 }
 
+/// Longest transmit queue that can be asked for (Linux S16_MAX in
+/// netif_change_tx_queue_len and ifla_policy): rings are sized by it
+pub const TXQLEN_MAX: u32 = i16::MAX as u32;
+
 /// Static link-layer description of a device (Linux net_device fields set
 /// by ether_setup/loopback_setup)
 pub struct LinkInfo {

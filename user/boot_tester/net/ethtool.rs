@@ -3,7 +3,7 @@
 use hk_syscall::{AF_INET, SOCK_DGRAM, sys_close, sys_ioctl, sys_socket};
 
 use crate::harness::T;
-use crate::helpers::{println, read_file};
+use crate::helpers::{host_mode, println, read_file};
 
 const SIOCGIFNAME: u64 = 0x8910;
 const SIOCGIFFLAGS: u64 = 0x8913;
@@ -26,6 +26,7 @@ const ETH_SS_FEATURES: u32 = 4;
 
 const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
+const ERANGE: i64 = -34;
 const EOPNOTSUPP: i64 = -95;
 
 fn ifr_with_name(name: &[u8]) -> [u8; 40] {
@@ -229,6 +230,15 @@ pub fn run_tests() {
         b"siocsiftxqlen_neg",
         sys_ioctl(fd, SIOCSIFTXQLEN, ifr.as_mut_ptr() as u64),
         EINVAL,
+    );
+
+    // Above S16_MAX -> ERANGE (a 6.8 kernel takes it)
+    ifr[16..20].copy_from_slice(&0x8000i32.to_ne_bytes());
+    let r = sys_ioctl(fd, SIOCSIFTXQLEN, ifr.as_mut_ptr() as u64);
+    t.ok(
+        b"siocsiftxqlen_long",
+        r == ERANGE || (host_mode() && r == 0),
+        r,
     );
 
     // Restore original txqlen
