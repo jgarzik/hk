@@ -729,11 +729,12 @@ fn test_e2e() {
         let _ = unload_ahci_stack();
         return fail_why(N, b"open ahci disk for refcnt", pin_fd);
     }
-    let r = sys_delete_module(b"scsi\0".as_ptr(), 0);
+    // An open disk pins its host's driver (Linux scsi_device_get)
+    let r = sys_delete_module(b"ahci\0".as_ptr(), 0);
     let _ = sys_close(pin_fd as u64);
     if r != -EAGAIN {
         let _ = unload_ahci_stack();
-        return fail_why(N, b"scsi open refcnt", r);
+        return fail_why(N, b"ahci open refcnt", r);
     }
 
     // 6. Clean rmmod: ahci -> ata

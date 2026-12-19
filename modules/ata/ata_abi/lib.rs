@@ -11,7 +11,7 @@ pub mod fis;
 
 use core::ffi::c_void;
 
-use hk_mod::drv_abi::HkDevice;
+use hk_mod::drv_abi::{HkDevice, HkModWeak};
 
 pub use fis::{AtaDevClass, AtaProtocol, AtaTaskfile, PioSetup, RegD2H, RegH2D, SetDevBits};
 
@@ -95,6 +95,9 @@ pub struct HkAtaPortProbe {
 #[derive(Clone, Copy)]
 pub struct HkAtaHostOps {
     pub ctx: *mut c_void,
+    /// The HBA driver\'s module (a `ModuleOwner`), which an open device of the
+    /// host pins; read while the host is being registered
+    pub owner: *const HkModWeak,
     /// Perform COMRESET / hardreset on `port` and return link status + device signature.
     pub port_reset:
         unsafe extern "C" fn(ctx: *mut c_void, port: u8, out: *mut HkAtaPortProbe) -> i32,

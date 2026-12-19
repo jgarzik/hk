@@ -19,7 +19,7 @@ use hk_ata_abi::{
 use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaBox, FRAME_SIZE, IoMem, IoRemap};
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ModResult};
-use hk_mod::sync::{IrqSpinlock, WaitQueue, mdelay, poll_timeout};
+use hk_mod::sync::{IrqSpinlock, ModuleOwner, WaitQueue, mdelay, poll_timeout};
 use hk_mod::try_arc;
 
 use crate::ahci_dma_mask;
@@ -374,8 +374,8 @@ impl AhciController {
     }
 
     /// Enable the interrupts, whose handler is installed, and register the
-    /// host with `ata.ko`, which finds its disks
-    pub(crate) fn start(self: &Arc<Self>) -> ModResult<()> {
+    /// host with `ata.ko`, which finds its disks; they pin `owner` while open
+    pub(crate) fn start(self: &Arc<Self>, owner: &ModuleOwner) -> ModResult<()> {
         // Arm per-port FIS reception and spin-up now that PCI quirks (e.g.
         // Intel PCS) and the IRQ handler are in place.
         for port in self.ports.iter().flatten() {
@@ -395,6 +395,7 @@ impl AhciController {
 
         let ops = HkAtaHostOps {
             ctx: Arc::into_raw(self.clone()).cast_mut().cast::<c_void>(),
+            owner: owner.as_ptr(),
             port_reset: ahci_ops_port_reset,
             exec_cmd: ahci_ops_exec_cmd,
             drop_ctx: Some(ahci_ops_drop_ctx),

@@ -156,7 +156,7 @@ pub(crate) mod ko {
     use hk_mod::gendisk::{
         BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, disk_name, major, register_blkdev,
     };
-    use hk_mod::sync::{Ida, ModuleOwner, SleepMutex, monotonic_ns, msleep, with_memalloc_noio};
+    use hk_mod::sync::{Ida, SleepMutex, monotonic_ns, msleep, with_memalloc_noio};
     use hk_mod::{try_arc, try_box};
     use hk_scsi_abi::{Capacity, Cdb, capacity_10, capacity_16, device_type};
 
@@ -542,7 +542,6 @@ pub(crate) mod ko {
         /// `/sys/class/scsi_disk`
         class: Class,
         index: Arc<Ida>,
-        owner: ModuleOwner,
     }
 
     struct BoundSd {
@@ -643,8 +642,8 @@ pub(crate) mod ko {
                 .as_ref()
                 .map(|_| sd_check_media as CheckMedia),
         };
-        // SAFETY: `disk_ops` callbacks live until `sd_disk_drop`; `owner` pins the module
-        // while any open bdev exists.
+        // SAFETY: `disk_ops` callbacks live until `sd_disk_drop`; the host's owner
+        // pins its module, and so this one, while any open bdev exists.
         let disk_reg = match unsafe {
             DiskRegistration::add_raw(
                 major::SCSI_DISK,
@@ -656,7 +655,7 @@ pub(crate) mod ko {
                 true,
                 false,
                 Some(&parent_ref),
-                Some(&drv_ctx.owner),
+                Some(&scsi_disk.sdev.host.owner),
                 disk_ops,
             )
         } {
@@ -750,7 +749,6 @@ pub(crate) mod ko {
             // SAFETY: default class with no callbacks.
             class: unsafe { Class::register_raw("scsi_disk", None) }?,
             index: try_arc(Ida::try_new()?)?,
-            owner: ModuleOwner::capture(),
         })?;
         let ops = HkDriverOps {
             ctx: Box::into_raw(ctx).cast::<c_void>(),

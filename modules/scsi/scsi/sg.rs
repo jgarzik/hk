@@ -189,14 +189,14 @@ pub(crate) mod ko {
             positional: false,
             _pad: [0; 6],
         };
-        // SAFETY: `cops` callbacks live until `sg_char_drop`; `g.owner` pins
-        // the module while any `/dev/sgN` fd is open.
+        // SAFETY: `cops` callbacks live until `sg_char_drop`; the host's
+        // owner pins its module, and so this one, while any fd is open.
         let cdev = unsafe {
             CharDevRegistration::register_raw(
                 major::SCSI_GENERIC,
                 minor,
                 &name,
-                Some(&g.owner),
+                Some(&sdev.host.owner),
                 cops,
             )
         }?;

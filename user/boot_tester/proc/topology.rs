@@ -1212,13 +1212,14 @@ fn test_module_usb_scsi_lifecycle() {
         return fail_why(N, b"scsi dep refcnt", r);
     }
 
-    // 2. Open device nodes pin their owning modules (`-EAGAIN` on delete_module).
+    // 2. Open device nodes pin their owning modules (`-EAGAIN` on delete_module),
+    //    a SCSI device its host's driver (Linux scsi_device_get).
     let sg_fd = sys_open(b"/dev/sg0\0".as_ptr(), O_RDONLY, 0);
     if sg_fd < 0 {
         cleanup_trace();
         return fail_why(N, b"open /dev/sg0", sg_fd);
     }
-    let r = sys_delete_module(b"scsi\0".as_ptr(), 0);
+    let r = sys_delete_module(b"usb_storage\0".as_ptr(), 0);
     let _ = sys_close(sg_fd as u64);
     if r != -EAGAIN {
         cleanup_trace();
@@ -1230,7 +1231,7 @@ fn test_module_usb_scsi_lifecycle() {
         cleanup_trace();
         return fail_why(N, b"open /dev/sda", sd_fd);
     }
-    let r = sys_delete_module(b"scsi\0".as_ptr(), 0);
+    let r = sys_delete_module(b"usb_storage\0".as_ptr(), 0);
     let _ = sys_close(sd_fd as u64);
     if r != -EAGAIN {
         cleanup_trace();

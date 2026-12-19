@@ -743,6 +743,7 @@ pub struct HkDrmOps {
 unsafe extern "C" {
     // Module self-ref
     pub fn hk_this_module_weak() -> *mut HkModWeak;
+    pub fn hk_module_weak_clone(w: *const HkModWeak) -> *mut HkModWeak;
     pub fn hk_module_weak_free(w: *mut HkModWeak);
 
     // Sync, wait queues, completions

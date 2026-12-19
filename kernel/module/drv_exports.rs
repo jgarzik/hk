@@ -185,10 +185,31 @@ pub extern "C" fn hk_this_module_weak() -> *mut HkModWeak {
 }
 export_symbol!(hk_this_module_weak);
 
-/// Free a weak module reference returned by `hk_this_module_weak`.
+/// Another reference to the module `w` refers to, to be freed like the
+/// first; null if `w` is, or when out of memory.
 ///
 /// # Safety
-/// `w` must be null or a pointer returned by `hk_this_module_weak` not yet freed.
+/// `w` must be null or a live pointer returned by `hk_this_module_weak` or
+/// this function.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_module_weak_clone(w: *const HkModWeak) -> *mut HkModWeak {
+    if w.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let weak = unsafe { &*w.cast::<Weak<Module>>() }.clone();
+    match try_box(weak) {
+        Ok(b) => Box::into_raw(b).cast::<HkModWeak>(),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+export_symbol!(hk_module_weak_clone);
+
+/// Free a weak module reference.
+///
+/// # Safety
+/// `w` must be null or a pointer returned by `hk_this_module_weak` or
+/// `hk_module_weak_clone` not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_module_weak_free(w: *mut HkModWeak) {
     if !w.is_null() {

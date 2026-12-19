@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use hk_mod::dev::{DeviceRef, device_args_named, device_create_raw};
 use hk_mod::drv_abi::HkDevice;
 use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
-use hk_mod::sync::{SleepMutex, SpinLock};
+use hk_mod::sync::{ModuleOwner, SleepMutex, SpinLock};
 use hk_mod::{try_arc, try_box};
 use hk_scsi_abi::{HkScsiCompletion, HkScsiHost, HkScsiHostOps};
 
@@ -110,6 +110,9 @@ pub(crate) struct ScsiHostDev {
     pub(crate) host_idx: Index,
     pub(crate) transport: HostTransport,
     pub(crate) proc_name: String,
+    /// The transport's module: an open device of the host pins it, and
+    /// through it this one (Linux scsi_device_get)
+    pub(crate) owner: ModuleOwner,
     pub(crate) can_queue: i32,
     pub(crate) cmd_per_lun: i16,
     pub(crate) sg_tablesize: u16,
@@ -209,10 +212,13 @@ pub unsafe extern "C" fn hk_scsi_host_alloc(
     let sg_tablesize = ops_val.sg_tablesize;
 
     let build = move || -> ModResult<Arc<ScsiHostDev>> {
+        // SAFETY: the caller contract on `ops`.
+        let owner = unsafe { ModuleOwner::clone_raw(ops_val.owner) }?;
         try_arc(ScsiHostDev {
             host_idx,
             transport,
             proc_name: pname,
+            owner,
             can_queue,
             cmd_per_lun,
             sg_tablesize,

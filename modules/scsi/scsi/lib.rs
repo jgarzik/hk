@@ -80,7 +80,7 @@ mod runtime {
     use hk_mod::dev::{Bus, Class, Driver};
     use hk_mod::drv_abi::HkBusOps;
     use hk_mod::err::{ENOSPC, ModResult};
-    use hk_mod::sync::{Ida, ModuleOwner};
+    use hk_mod::sync::Ida;
     use hk_mod::{try_arc, try_box};
 
     use crate::bus::{scsi_bus_match, scsi_bus_uevent};
@@ -96,8 +96,6 @@ mod runtime {
         pub(crate) device_class: Class,
         pub(crate) host_class: Class,
         pub(crate) bus: Bus,
-        /// Pins the module while a device of it is open
-        pub(crate) owner: ModuleOwner,
     }
 
     impl Globals {
@@ -127,7 +125,6 @@ mod runtime {
                 device_class,
                 host_class,
                 bus,
-                owner: ModuleOwner::capture(),
             })
         }
     }

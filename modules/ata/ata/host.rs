@@ -498,6 +498,7 @@ fn register_host_inner(
     let ctx_raw = Arc::into_raw(inner.clone()).cast_mut().cast::<c_void>();
     let scsi_ops = HkScsiHostOps {
         ctx: ctx_raw,
+        owner: inner.ops.owner,
         execute: ata_scsi_execute,
         drop_ctx: Some(ata_scsi_drop_ctx),
         num_targets: n_ports as u8,

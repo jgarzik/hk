@@ -336,7 +336,7 @@ mod ko {
     use hk_mod::dev::device_name_raw;
     use hk_mod::drv_abi::{HkDevice, HkDriver, HkDriverOps};
     use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult, check};
-    use hk_mod::sync::{Completion, SleepMutex, with_memalloc_noio};
+    use hk_mod::sync::{Completion, ModuleOwner, SleepMutex, with_memalloc_noio};
     use hk_mod::work::{DelayedWork, HK_WQ_UNBOUND, Workqueue};
     use hk_mod::{modparam_u32, try_arc, try_box};
     use hk_scsi_abi::{
@@ -583,11 +583,13 @@ mod ko {
     /// # Safety
     /// Invoked by `usbcore.ko` when a BOT mass-storage interface binds.
     unsafe extern "C" fn usb_storage_probe(
-        _ctx: *mut c_void,
+        ctx: *mut c_void,
         dev: *const HkDevice,
         bound_out: *mut *mut c_void,
     ) -> i32 {
-        match usb_storage_probe_inner(dev) {
+        // SAFETY: `ctx` is the live `ModuleOwner` the driver was registered with.
+        let owner = unsafe { &*ctx.cast::<ModuleOwner>() };
+        match usb_storage_probe_inner(owner, dev) {
             Ok(b) => {
                 // SAFETY: `bound_out` is writable.
                 unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
@@ -598,7 +600,10 @@ mod ko {
     }
 
     #[inline(never)]
-    fn alloc_msc_host(dev: *const HkDevice) -> ModResult<(Arc<UsbMscDevice>, *mut HkScsiHost)> {
+    fn alloc_msc_host(
+        owner: &ModuleOwner,
+        dev: *const HkDevice,
+    ) -> ModResult<(Arc<UsbMscDevice>, *mut HkScsiHost)> {
         // SAFETY: `dev` is live during `probe`.
         let intf_raw = unsafe { hk_usb_intf_from_device(dev) };
         if intf_raw.is_null() {
@@ -644,6 +649,7 @@ mod ko {
         let ctx_raw = Arc::into_raw(msc_dev.clone()).cast_mut().cast::<c_void>();
         let hops = HkScsiHostOps {
             ctx: ctx_raw,
+            owner: owner.as_ptr(),
             execute: msc_execute,
             drop_ctx: Some(msc_drop_ctx),
             num_targets: 1,
@@ -667,8 +673,11 @@ mod ko {
     }
 
     #[inline(never)]
-    fn usb_storage_probe_inner(dev: *const HkDevice) -> ModResult<Box<UsbStorage>> {
-        let (msc_dev, shost) = alloc_msc_host(dev)?;
+    fn usb_storage_probe_inner(
+        owner: &ModuleOwner,
+        dev: *const HkDevice,
+    ) -> ModResult<Box<UsbStorage>> {
+        let (msc_dev, shost) = alloc_msc_host(owner, dev)?;
         // SAFETY: `shost` and `dev` are live.
         let add_rc = unsafe { hk_scsi_host_add(shost, dev) };
         if add_rc != 0 {
@@ -741,6 +750,13 @@ mod ko {
         }
     }
 
+    /// # Safety
+    /// Invoked once, when the driver is unregistered, with its `ModuleOwner`.
+    unsafe extern "C" fn usb_storage_drop_ctx(ctx: *mut c_void) {
+        // SAFETY: `ctx` came from `Box::into_raw` in `usb_storage_init`.
+        unsafe { drop(Box::from_raw(ctx.cast::<ModuleOwner>())) };
+    }
+
     static STORAGE_IDS: [UsbDeviceId; 1] = [UsbDeviceId::interface_info(
         class::MASS_STORAGE,
         USB_SC_SCSI,
@@ -749,13 +765,17 @@ mod ko {
     static STORAGE_DRV: AtomicPtr<HkDriver> = AtomicPtr::new(core::ptr::null_mut());
 
     extern "C" fn usb_storage_init() -> i32 {
+        let owner = match try_box(ModuleOwner::capture()) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         let ops = HkDriverOps {
-            ctx: core::ptr::null_mut(),
+            ctx: Box::into_raw(owner).cast::<c_void>(),
             probe: usb_storage_probe,
             remove: Some(usb_storage_remove),
             shutdown: None,
             drop_bound: Some(usb_storage_drop_bound),
-            drop_ctx: None,
+            drop_ctx: Some(usb_storage_drop_ctx),
         };
         let name = b"usb-storage";
         let mname = b"usb_storage";

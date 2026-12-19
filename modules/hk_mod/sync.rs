@@ -198,11 +198,11 @@ use crate::drv_abi::{
     hk_comp_complete_all, hk_comp_free, hk_comp_is_done, hk_comp_new, hk_comp_reinit, hk_comp_wait,
     hk_comp_wait_timeout_ms, hk_ida_alloc, hk_ida_destroy, hk_ida_free_id, hk_ida_new,
     hk_irq_lock_acquire, hk_irq_lock_free, hk_irq_lock_new, hk_irq_lock_release, hk_mdelay,
-    hk_might_sleep, hk_module_weak_free, hk_monotonic_ns, hk_msleep, hk_rwsem_down_read,
-    hk_rwsem_down_write, hk_rwsem_free, hk_rwsem_new, hk_rwsem_up_read, hk_rwsem_up_write,
-    hk_this_module_weak, hk_udelay, hk_with_gfp_atomic, hk_with_memalloc_noio, hk_wq_free,
-    hk_wq_new, hk_wq_wait_event, hk_wq_wait_event_interruptible, hk_wq_wait_event_timeout_ms,
-    hk_wq_wake_all, hk_wq_wake_one,
+    hk_might_sleep, hk_module_weak_clone, hk_module_weak_free, hk_monotonic_ns, hk_msleep,
+    hk_rwsem_down_read, hk_rwsem_down_write, hk_rwsem_free, hk_rwsem_new, hk_rwsem_up_read,
+    hk_rwsem_up_write, hk_this_module_weak, hk_udelay, hk_with_gfp_atomic, hk_with_memalloc_noio,
+    hk_wq_free, hk_wq_new, hk_wq_wait_event, hk_wq_wait_event_interruptible,
+    hk_wq_wait_event_timeout_ms, hk_wq_wake_all, hk_wq_wake_one,
 };
 
 /// Weak handle to the owning `.ko` module, captured during `mod_init()` and
@@ -223,6 +223,20 @@ impl ModuleOwner {
         // SAFETY: `hk_this_module_weak` is safe to call from `mod_init`.
         let raw = unsafe { hk_this_module_weak() };
         Self { raw }
+    }
+
+    /// A reference of one's own to the owner another module's C ABI passed;
+    /// null: to none
+    ///
+    /// # Safety
+    /// `raw` is null or a live `ModuleOwner`'s pointer.
+    pub unsafe fn clone_raw(raw: *const HkModWeak) -> ModResult<Self> {
+        // SAFETY: the caller's contract.
+        let own = unsafe { hk_module_weak_clone(raw) };
+        if own.is_null() && !raw.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(Self { raw: own })
     }
 
     #[inline]

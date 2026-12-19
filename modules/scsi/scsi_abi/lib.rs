@@ -13,7 +13,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
-use hk_mod::drv_abi::HkDevice;
+use hk_mod::drv_abi::{HkDevice, HkModWeak};
 
 // ============================================================================
 // SCSI protocol constants
@@ -446,6 +446,9 @@ impl HkScsiCompletion {
 #[derive(Clone, Copy)]
 pub struct HkScsiHostOps {
     pub ctx: *mut c_void,
+    /// The transport\'s module (a `ModuleOwner`), which an open device of the
+    /// host pins; read while the host is being allocated
+    pub owner: *const HkModWeak,
     pub execute: unsafe extern "C" fn(
         ctx: *mut c_void,
         target: u8,
@@ -518,7 +521,7 @@ mod tests {
         assert_eq!(size_of::<InquiryData>(), 36);
         assert_eq!(size_of::<HkScsiCmd>(), 40);
         assert_eq!(size_of::<HkScsiCompletion>(), 112);
-        assert_eq!(size_of::<HkScsiHostOps>(), 48);
+        assert_eq!(size_of::<HkScsiHostOps>(), 56);
 
         let c = Cdb::rw(false, 5, 8, false);
         assert_eq!((c.len, c.bytes[0]), (10, opcode::READ_10));
