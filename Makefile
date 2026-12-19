@@ -113,44 +113,41 @@ disk-image: $(DISK_IMAGE)
 $(DISK_IMAGE): tools/mkdisk.sh
 	@tools/mkdisk.sh $@
 
-iso: build modules user
+# Stage the image tree: $(1) the kernel, $(2) the modules' directory,
+# $(3) objcopy's flags
+define stage_iso
 	@mkdir -p target/iso/boot/grub
-	@objcopy --strip-debug $(KERNEL) target/iso/boot/kernel
-	@cat target/user/initramfs-x86_64.cpio target/modules/x86_64/modules.cpio > target/iso/boot/initramfs.cpio
-ifdef MACHINE
-	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
+	@objcopy $(3) $(1) target/iso/boot/kernel
+	@cat target/user/initramfs-x86_64.cpio target/modules/$(2)/modules.cpio > target/iso/boot/initramfs.cpio
+	@if [ -z "$(MACHINE)" ]; then \
+		cp boot/grub.cfg target/iso/boot/grub/grub.cfg; \
+	elif [ -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
+		cp "boot/machines/$(MACHINE)/grub.cfg" target/iso/boot/grub/grub.cfg; \
+	else \
 		echo "Error: Machine '$(MACHINE)' not found (missing boot/machines/$(MACHINE)/grub.cfg)"; \
 		exit 1; \
 	fi
-	@cp boot/machines/$(MACHINE)/grub.cfg target/iso/boot/grub/grub.cfg
-	@sed -i 's|multiboot2 /boot/kernel .*|& $(MACHINE_CMDLINE)|' target/iso/boot/grub/grub.cfg
-	@if [ -d "boot/machines/$(MACHINE)/rootfs" ]; then \
+	@sed -i 's|multiboot2 /boot/kernel .*|& $(if $(MACHINE),$(MACHINE_CMDLINE),$(HK_CMDLINE))|' target/iso/boot/grub/grub.cfg
+	@if [ -n "$(MACHINE)" ] && [ -d "boot/machines/$(MACHINE)/rootfs" ]; then \
 		(cd "boot/machines/$(MACHINE)/rootfs" && find . | sort | cpio -o -H newc --owner=0:0 --quiet) >> target/iso/boot/initramfs.cpio; \
 	fi
-	@grub-mkrescue -o target/$(MACHINE).iso target/iso 2>/dev/null
-	@echo "Created target/$(MACHINE).iso"
-else
-	@cp boot/grub.cfg target/iso/boot/grub/grub.cfg
-	@sed -i 's|multiboot2 /boot/kernel .*|& $(HK_CMDLINE)|' target/iso/boot/grub/grub.cfg
-	@grub-mkrescue -o target/hk-x86_64.iso target/iso 2>/dev/null
-endif
+endef
 
+# The image to write, for a machine's: target/$(MACHINE).iso, or
+# target/$(MACHINE)-debug.iso from iso-debug
+ISO_OUT ?=
+
+iso: ISO := $(or $(ISO_OUT),target/$(or $(MACHINE),hk-x86_64).iso)
+iso: build modules user
+	$(call stage_iso,$(KERNEL),x86_64,--strip-debug)
+	@grub-mkrescue -o $(ISO) target/iso 2>/dev/null
+	@echo "Created $(ISO)"
+
+iso-debug: ISO := $(or $(ISO_OUT),target/$(if $(MACHINE),$(MACHINE)-debug,hk-x86_64).iso)
 iso-debug: debug modules-debug user
-	@mkdir -p target/iso/boot/grub
-	@cp $(KERNEL_DEBUG) target/iso/boot/kernel
-	@cat target/user/initramfs-x86_64.cpio target/modules/x86_64-debug/modules.cpio > target/iso/boot/initramfs.cpio
-ifdef MACHINE
-	@if [ ! -f "boot/machines/$(MACHINE)/grub.cfg" ]; then \
-		echo "Error: Machine '$(MACHINE)' not found (missing boot/machines/$(MACHINE)/grub.cfg)"; \
-		exit 1; \
-	fi
-	@cp boot/machines/$(MACHINE)/grub.cfg target/iso/boot/grub/grub.cfg
-	@grub-mkrescue -o target/$(MACHINE)-debug.iso target/iso 2>/dev/null
-	@echo "Created target/$(MACHINE)-debug.iso"
-else
-	@cp boot/grub.cfg target/iso/boot/grub/grub.cfg
-	@grub-mkrescue -o target/hk-x86_64.iso target/iso 2>/dev/null
-endif
+	$(call stage_iso,$(KERNEL_DEBUG),x86_64-debug,)
+	@grub-mkrescue -o $(ISO) target/iso 2>/dev/null
+	@echo "Created $(ISO)"
 
 # List available machine configurations
 list-machines:
@@ -412,11 +409,11 @@ test-debian:
 
 # The Dell's diagnostic image (boot/machines/dell) on a machine shaped
 # like it, under UEFI: the inventory must be complete and the disk
-# unwritten. By hand, not in the gate
+# unwritten. An image of its own (it powers off instead of giving a
+# shell): target/dell.iso is never a test image. By hand, not in the gate
 check-dell:
-	@$(MAKE) iso MACHINE=dell MACHINE_CMDLINE=hk.diag=test
-	python3 -B tools/check-dell.py
-	@$(MAKE) iso MACHINE=dell
+	@$(MAKE) iso MACHINE=dell MACHINE_CMDLINE=hk.diag=test ISO_OUT=target/dell-test.iso
+	python3 -B tools/check-dell.py target/dell-test.iso
 
 # Unmodified Debian programs (OpenSSH, nginx, SQLite, Redis, Git) on
 # reference Linux and hk; APPS="git redis" runs only those. By hand

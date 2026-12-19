@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Boot the Dell diagnostic image (target/dell.iso, `make check-dell`) under
-UEFI in QEMU, on a machine shaped like an OptiPlex 3020, twice at once:
+"""Boot the Dell diagnostic image given (`make check-dell`: built with
+hk.diag=test) under UEFI in QEMU, on a machine shaped like an OptiPlex
+3020, twice at once:
 
 - the hardware inventory is complete and no disk is written;
 - without ACPI tables the kernel panics before any real console exists, and
@@ -21,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = Path(os.environ.get("QEMU_LOG_DIR", str(ROOT / "target" / "qemu"))) / "dell"
 OVMF = Path(os.environ.get("OVMF_DIR", "/usr/share/OVMF"))
-ISO = ROOT / "target" / "dell.iso"
+ISO = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "target" / "dell-test.iso")
 TIMEOUT_S = 180
 
 
