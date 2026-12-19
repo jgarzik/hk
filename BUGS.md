@@ -1347,6 +1347,17 @@ Tag = roadmap phase (doc/ROADMAP.md).
     taken minutes apart in time and absorbs host contention; interleave
     the low and high batches, or compare more tries.
 
+15. **CPU_ACCT_USER flake** (hk arm64 under TCG, seen once, in a gate
+    with another run on the host): `CPU_ACCT_USER:FAIL got 96`: of
+    about 200 ms spinning in user mode, 96 counted as user time, 100
+    wanted (`user/boot_tester/proc/cpu_acct.rs` `user`). Cause
+    unproven. The split is the exact runtime scaled by the ticks of the
+    process's whole life (`task/cputime.rs` `cputime_adjust`, as
+    Linux), so ticks that a busy host delays or merges leave part of
+    the new runtime to the old ratio, and boot_tester's life so far is
+    mostly system time. To tell: print the raw tick counts, or spin in
+    a fresh child.
+
 ## Namespace file gaps
 
 **Location**: `fs/pseudo/nsfs.rs`, `ns/setns.rs`
