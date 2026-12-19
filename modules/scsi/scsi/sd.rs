@@ -155,6 +155,7 @@ pub(crate) mod ko {
     use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEDIUM, ENXIO, ModResult};
     use hk_mod::gendisk::{
         BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, disk_name, major, register_blkdev,
+        unregister_blkdev,
     };
     use hk_mod::sync::{Ida, SleepMutex, monotonic_ns, msleep, with_memalloc_noio};
     use hk_mod::{try_arc, try_box};
@@ -542,6 +543,24 @@ pub(crate) mod ko {
         /// `/sys/class/scsi_disk`
         class: Class,
         index: Arc<Ida>,
+        /// Dropped after the class (Linux exit_sd)
+        _major: SdMajor,
+    }
+
+    /// The disks' major number, the driver's while it is registered
+    struct SdMajor;
+
+    impl SdMajor {
+        fn register() -> ModResult<Self> {
+            register_blkdev(major::SCSI_DISK, "sd")?;
+            Ok(Self)
+        }
+    }
+
+    impl Drop for SdMajor {
+        fn drop(&mut self) {
+            unregister_blkdev(major::SCSI_DISK, "sd");
+        }
     }
 
     struct BoundSd {
@@ -607,7 +626,6 @@ pub(crate) mod ko {
         let (dev_name, model_str, parent_ref, scsi_disk) = probe_sd_unit(dev)?;
         let index = Index::alloc(&drv_ctx.index, SD_MAX)?;
         let i = index.id();
-        register_blkdev(major::SCSI_DISK, "sd")?;
 
         let ss = scsi_disk.sector_size;
         let limits = HkQueueLimits {
@@ -745,10 +763,12 @@ pub(crate) mod ko {
     /// # Safety
     /// `bus` outlives the result.
     pub(crate) unsafe fn register(bus: &Bus) -> ModResult<Driver> {
+        let major = SdMajor::register()?;
         let ctx = try_box(SdDrvCtx {
             // SAFETY: default class with no callbacks.
             class: unsafe { Class::register_raw("scsi_disk", None) }?,
             index: try_arc(Ida::try_new()?)?,
+            _major: major,
         })?;
         let ops = HkDriverOps {
             ctx: Box::into_raw(ctx).cast::<c_void>(),
