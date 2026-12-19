@@ -1,0 +1,62 @@
+//! Values that go into a syscall's argument register
+
+/// A value as its argument register holds it
+pub(crate) trait Arg {
+    fn reg(self) -> u64;
+}
+
+macro_rules! int_args {
+    ($($t:ty),*) => {
+        $(impl Arg for $t {
+            /// Signed values are sign-extended, as C passes them
+            #[inline(always)]
+            fn reg(self) -> u64 {
+                self as u64
+            }
+        })*
+    };
+}
+
+int_args!(i32, u32, i64, u64, usize);
+
+impl<T> Arg for *const T {
+    #[inline(always)]
+    fn reg(self) -> u64 {
+        self.expose_provenance() as u64
+    }
+}
+
+impl<T> Arg for *mut T {
+    #[inline(always)]
+    fn reg(self) -> u64 {
+        self.expose_provenance() as u64
+    }
+}
+
+/// `syscall6` with up to six arguments of any `Arg` type, the rest zero
+macro_rules! syscall {
+    ($nr:expr) => { syscall!(@ $nr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) };
+    ($nr:expr, $a:expr) => { syscall!(@ $nr, $a, 0u64, 0u64, 0u64, 0u64, 0u64) };
+    ($nr:expr, $a:expr, $b:expr) => { syscall!(@ $nr, $a, $b, 0u64, 0u64, 0u64, 0u64) };
+    ($nr:expr, $a:expr, $b:expr, $c:expr) => { syscall!(@ $nr, $a, $b, $c, 0u64, 0u64, 0u64) };
+    ($nr:expr, $a:expr, $b:expr, $c:expr, $d:expr) => {
+        syscall!(@ $nr, $a, $b, $c, $d, 0u64, 0u64)
+    };
+    ($nr:expr, $a:expr, $b:expr, $c:expr, $d:expr, $e:expr) => {
+        syscall!(@ $nr, $a, $b, $c, $d, $e, 0u64)
+    };
+    ($nr:expr, $a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr) => {
+        syscall!(@ $nr, $a, $b, $c, $d, $e, $f)
+    };
+    (@ $nr:expr, $a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr) => {
+        $crate::arch::syscall6(
+            $nr,
+            $crate::arg::Arg::reg($a),
+            $crate::arg::Arg::reg($b),
+            $crate::arg::Arg::reg($c),
+            $crate::arg::Arg::reg($d),
+            $crate::arg::Arg::reg($e),
+            $crate::arg::Arg::reg($f),
+        )
+    };
+}

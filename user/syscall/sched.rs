@@ -1,0 +1,102 @@
+//! Scheduling, limits and accounting
+
+use crate::arch::*;
+use crate::types::*;
+
+/// getcpu(cpup, nodep) - get CPU and NUMA node for calling thread
+#[inline(always)]
+pub fn sys_getcpu(cpup: *mut u32, nodep: *mut u32) -> i64 {
+    unsafe { syscall!(SYS_GETCPU, cpup, nodep, 0u64) }
+}
+
+#[inline(always)]
+/// times(2): clock ticks since boot; fills `buf` (struct tms) if not
+/// null
+pub fn sys_times(buf: *mut u8) -> i64 {
+    unsafe { syscall!(SYS_TIMES, buf) }
+}
+
+pub fn sys_getrusage(who: i32, usage: *mut u8) -> i64 {
+    unsafe { syscall!(SYS_GETRUSAGE, who, usage) }
+}
+
+#[inline(always)]
+pub fn sys_getpriority(which: i32, who: u64) -> i64 {
+    unsafe { syscall!(SYS_GETPRIORITY, which, who) }
+}
+
+#[inline(always)]
+pub fn sys_setpriority(which: i32, who: u64, niceval: i32) -> i64 {
+    unsafe { syscall!(SYS_SETPRIORITY, which, who, niceval) }
+}
+
+#[inline(always)]
+pub fn sys_sched_getscheduler(pid: i64) -> i64 {
+    unsafe { syscall!(SYS_SCHED_GETSCHEDULER, pid) }
+}
+
+#[inline(always)]
+pub fn sys_sched_setscheduler(pid: i64, policy: i32, param: *const SchedParam) -> i64 {
+    unsafe { syscall!(SYS_SCHED_SETSCHEDULER, pid, policy, param) }
+}
+
+#[inline(always)]
+pub fn sys_sched_getparam(pid: i64, param: *mut SchedParam) -> i64 {
+    unsafe { syscall!(SYS_SCHED_GETPARAM, pid, param) }
+}
+
+#[inline(always)]
+pub fn sys_sched_setparam(pid: i64, param: *const SchedParam) -> i64 {
+    unsafe { syscall!(SYS_SCHED_SETPARAM, pid, param) }
+}
+
+#[inline(always)]
+pub fn sys_sched_getaffinity(pid: i64, cpusetsize: usize, mask: *mut u64) -> i64 {
+    unsafe { syscall!(SYS_SCHED_GETAFFINITY, pid, cpusetsize, mask) }
+}
+
+#[inline(always)]
+pub fn sys_sched_setaffinity(pid: i64, cpusetsize: usize, mask: *const u64) -> i64 {
+    unsafe { syscall!(SYS_SCHED_SETAFFINITY, pid, cpusetsize, mask) }
+}
+
+#[inline(always)]
+pub fn sys_sched_rr_get_interval(pid: i64, tp: *mut Timespec) -> i64 {
+    unsafe { syscall!(SYS_SCHED_RR_GET_INTERVAL, pid, tp) }
+}
+
+#[inline(always)]
+pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> i64 {
+    unsafe { syscall!(SYS_IOPRIO_SET, which, who, ioprio) }
+}
+
+#[inline(always)]
+pub fn sys_ioprio_get(which: i32, who: i32) -> i64 {
+    unsafe { syscall!(SYS_IOPRIO_GET, which, who) }
+}
+
+#[inline(always)]
+pub fn sys_getrlimit(resource: u32, rlim: *mut RLimit) -> i64 {
+    unsafe { syscall!(SYS_GETRLIMIT, resource, rlim) }
+}
+
+#[inline(always)]
+pub fn sys_setrlimit(resource: u32, rlim: *const RLimit) -> i64 {
+    unsafe { syscall!(SYS_SETRLIMIT, resource, rlim) }
+}
+
+#[inline(always)]
+pub fn sys_prlimit64(
+    pid: i32,
+    resource: u32,
+    new_rlim: *const RLimit,
+    old_rlim: *mut RLimit,
+) -> i64 {
+    unsafe { syscall!(SYS_PRLIMIT64, pid, resource, new_rlim, old_rlim) }
+}
+
+/// sched_yield()
+#[inline(always)]
+pub fn sys_sched_yield() -> i64 {
+    unsafe { syscall!(SYS_SCHED_YIELD) }
+}

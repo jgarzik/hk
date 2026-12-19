@@ -1,33 +1,41 @@
 //! Linux syscall wrappers for hk kernel testing
 //!
-//! This crate provides a common interface for Linux syscalls across different
-//! architectures (x86_64 and aarch64). Each architecture has different syscall
-//! numbers and calling conventions.
-//!
-//! # Architecture Differences
-//!
-//! | Aspect | x86_64 | aarch64 |
-//! |--------|--------|---------|
-//! | Instruction | `syscall` | `svc #0` |
-//! | Syscall Number | RAX | X8 |
-//! | Arguments | RDI, RSI, RDX, R10, R8, R9 | X0-X5 |
-//! | Return Value | RAX | X0 |
-//!
-//! Additionally, aarch64 uses different syscall numbers and has removed some
-//! legacy syscalls (open, fork, dup2) in favor of newer alternatives (openat,
-//! clone, dup3).
+//! `arch/` holds what differs between x86-64 and aarch64: the one `unsafe`
+//! entry (`syscall6`), the syscall numbers, a few structures, and the legacy
+//! calls (open, fork, dup2, ...), which aarch64 makes through their modern
+//! counterparts (openat, clone, dup3). Every other wrapper exists once, in
+//! the file of its subsystem.
 
 #![no_std]
 
-#[cfg(target_arch = "x86_64")]
-mod x86_64;
-#[cfg(target_arch = "x86_64")]
-pub use x86_64::*;
-
-#[cfg(target_arch = "aarch64")]
-mod aarch64;
-#[cfg(target_arch = "aarch64")]
-pub use aarch64::*;
-
+#[macro_use]
+mod arg;
+mod arch;
 mod types;
+
+mod fs;
+mod io;
+mod ipc;
+mod mm;
+mod mount;
+mod net;
+mod process;
+mod sched;
+mod signal;
+mod sys;
+mod time;
+
+pub use arch::*;
 pub use types::*;
+
+pub use fs::*;
+pub use io::*;
+pub use ipc::*;
+pub use mm::*;
+pub use mount::*;
+pub use net::*;
+pub use process::*;
+pub use sched::*;
+pub use signal::*;
+pub use sys::*;
+pub use time::*;

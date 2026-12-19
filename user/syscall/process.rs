@@ -1,0 +1,309 @@
+//! Processes, credentials, namespaces and tracing
+
+use crate::arch::*;
+use crate::types::*;
+
+#[inline(always)]
+pub fn sys_getpid() -> i64 {
+    unsafe { syscall!(SYS_GETPID) }
+}
+
+#[inline(always)]
+pub fn sys_getppid() -> i64 {
+    unsafe { syscall!(SYS_GETPPID) }
+}
+
+#[inline(always)]
+pub fn sys_gettid() -> i64 {
+    unsafe { syscall!(SYS_GETTID) }
+}
+
+#[inline(always)]
+pub fn sys_getpgid(pid: u64) -> i64 {
+    unsafe { syscall!(SYS_GETPGID, pid) }
+}
+
+#[inline(always)]
+pub fn sys_getsid(pid: u64) -> i64 {
+    unsafe { syscall!(SYS_GETSID, pid) }
+}
+
+#[inline(always)]
+pub fn sys_setpgid(pid: u64, pgid: u64) -> i64 {
+    unsafe { syscall!(SYS_SETPGID, pid, pgid) }
+}
+
+#[inline(always)]
+pub fn sys_setsid() -> i64 {
+    unsafe { syscall!(SYS_SETSID) }
+}
+
+#[inline(always)]
+pub fn sys_execve(pathname: *const u8, argv: *const *const u8, envp: *const *const u8) -> i64 {
+    unsafe { syscall!(SYS_EXECVE, pathname, argv, envp) }
+}
+
+/// getgroups(size, list)
+#[inline(always)]
+pub fn sys_getgroups(size: i32, list: *mut u32) -> i64 {
+    unsafe { syscall!(SYS_GETGROUPS, size, list) }
+}
+
+/// setgroups(size, list)
+#[inline(always)]
+pub fn sys_setgroups(size: i32, list: *const u32) -> i64 {
+    unsafe { syscall!(SYS_SETGROUPS, size, list) }
+}
+
+/// execveat(dirfd, pathname, argv, envp, flags)
+#[inline(always)]
+pub fn sys_execveat(
+    dirfd: i32,
+    pathname: *const u8,
+    argv: *const *const u8,
+    envp: *const *const u8,
+    flags: i32,
+) -> i64 {
+    unsafe { syscall!(SYS_EXECVEAT, dirfd, pathname, argv, envp, flags) }
+}
+
+#[inline(always)]
+pub fn sys_exit(status: u64) -> ! {
+    unsafe { syscall!(SYS_EXIT, status) };
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// exit_group(status) - terminate all threads in the process
+#[inline(always)]
+pub fn sys_exit_group(status: u64) -> ! {
+    unsafe { syscall!(SYS_EXIT_GROUP, status) };
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+#[inline(always)]
+pub fn sys_wait4(pid: i64, wstatus: *mut i32, options: i32, rusage: u64) -> i64 {
+    unsafe { syscall!(SYS_WAIT4, pid, wstatus, options, rusage) }
+}
+
+#[inline(always)]
+pub fn sys_waitid(idtype: i32, id: u64, infop: *mut SigInfo, options: i32, rusage: u64) -> i64 {
+    unsafe { syscall!(SYS_WAITID, idtype, id, infop, options, rusage) }
+}
+
+#[inline(always)]
+pub fn sys_getuid() -> i64 {
+    unsafe { syscall!(SYS_GETUID) }
+}
+
+#[inline(always)]
+pub fn sys_geteuid() -> i64 {
+    unsafe { syscall!(SYS_GETEUID) }
+}
+
+#[inline(always)]
+pub fn sys_getgid() -> i64 {
+    unsafe { syscall!(SYS_GETGID) }
+}
+
+#[inline(always)]
+pub fn sys_getegid() -> i64 {
+    unsafe { syscall!(SYS_GETEGID) }
+}
+
+#[inline(always)]
+pub fn sys_setuid(uid: u32) -> i64 {
+    unsafe { syscall!(SYS_SETUID, uid) }
+}
+
+#[inline(always)]
+pub fn sys_setgid(gid: u32) -> i64 {
+    unsafe { syscall!(SYS_SETGID, gid) }
+}
+
+#[inline(always)]
+pub fn sys_getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u32) -> i64 {
+    unsafe { syscall!(SYS_GETRESUID, ruid, euid, suid) }
+}
+
+#[inline(always)]
+pub fn sys_getresgid(rgid: *mut u32, egid: *mut u32, sgid: *mut u32) -> i64 {
+    unsafe { syscall!(SYS_GETRESGID, rgid, egid, sgid) }
+}
+
+#[inline(always)]
+pub fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> i64 {
+    unsafe { syscall!(SYS_SETRESUID, ruid, euid, suid) }
+}
+
+#[inline(always)]
+pub fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> i64 {
+    unsafe { syscall!(SYS_SETRESGID, rgid, egid, sgid) }
+}
+
+#[inline(always)]
+pub fn sys_setreuid(ruid: u32, euid: u32) -> i64 {
+    unsafe { syscall!(SYS_SETREUID, ruid, euid) }
+}
+
+#[inline(always)]
+pub fn sys_setregid(rgid: u32, egid: u32) -> i64 {
+    unsafe { syscall!(SYS_SETREGID, rgid, egid) }
+}
+
+#[inline(always)]
+pub fn sys_setfsuid(uid: u32) -> i64 {
+    unsafe { syscall!(SYS_SETFSUID, uid) }
+}
+
+#[inline(always)]
+pub fn sys_setfsgid(gid: u32) -> i64 {
+    unsafe { syscall!(SYS_SETFSGID, gid) }
+}
+
+/// prctl(option, arg2, arg3, arg4, arg5) - process/thread control
+#[inline(always)]
+pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
+    unsafe { syscall!(SYS_PRCTL, option, arg2, arg3, arg4, arg5) }
+}
+
+/// ptrace(request, pid, addr, data)
+#[inline(always)]
+pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> i64 {
+    unsafe { syscall!(SYS_PTRACE, request, pid, addr, data) }
+}
+
+#[inline(always)]
+pub fn sys_unshare(flags: u64) -> i64 {
+    unsafe { syscall!(SYS_UNSHARE, flags) }
+}
+
+#[inline(always)]
+pub fn sys_setns(fd: i32, nstype: i32) -> i64 {
+    unsafe { syscall!(SYS_SETNS, fd, nstype) }
+}
+
+/// listns(2): the ids of the namespaces `req` (struct ns_id_req) asks
+/// for, up to `nr` of them, into `ids`
+pub fn sys_listns(req: u64, ids: u64, nr: u64, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_LISTNS, req, ids, nr, flags) }
+}
+
+#[inline(always)]
+pub fn sys_set_tid_address(tidptr: *mut i32) -> i64 {
+    unsafe { syscall!(SYS_SET_TID_ADDRESS, tidptr) }
+}
+
+/// capget - get capabilities of a process
+///
+/// Gets the capabilities of the target process specified in the header.
+/// Use pid=0 for the calling process.
+///
+/// For version 3, datap must point to an array of 2 CapUserData structs.
+#[inline(always)]
+pub fn sys_capget(hdrp: *mut CapUserHeader, datap: *mut CapUserData) -> i64 {
+    unsafe { syscall!(SYS_CAPGET, hdrp, datap) }
+}
+
+/// capset - set capabilities of current process
+///
+/// Sets the capabilities of the current process.
+/// The pid in the header must be 0 or the calling process's pid.
+///
+/// For version 3, datap must point to an array of 2 CapUserData structs.
+#[inline(always)]
+pub fn sys_capset(hdrp: *const CapUserHeader, datap: *const CapUserData) -> i64 {
+    unsafe { syscall!(SYS_CAPSET, hdrp, datap) }
+}
+
+/// clone3(uargs, size) - create a new process with extended arguments
+#[inline(always)]
+pub fn sys_clone3(args: *const CloneArgs, size: usize) -> i64 {
+    unsafe { syscall!(SYS_CLONE3, args, size) }
+}
+
+/// personality(persona) - set process execution domain
+///
+/// If persona is 0xFFFFFFFF, returns current personality without changing it.
+/// Otherwise, sets new personality and returns old value.
+#[inline(always)]
+pub fn sys_personality(persona: u32) -> i64 {
+    unsafe { syscall!(SYS_PERSONALITY, persona) }
+}
+
+/// pidfd_open(pid, flags) - create pidfd for a process
+///
+/// Creates a file descriptor that refers to the process specified by pid.
+/// The flags argument is a bit mask of flags that modify the behavior:
+/// - 0: Default behavior
+/// - O_NONBLOCK (0o4000): Open in non-blocking mode
+///
+/// Returns the file descriptor on success, or a negative error code on failure.
+#[inline(always)]
+pub fn sys_pidfd_open(pid: i32, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_PIDFD_OPEN, pid, flags) }
+}
+
+/// pidfd_send_signal(pidfd, sig, info, flags) - send signal via pidfd
+///
+/// Sends the signal sig to the process referred to by the pidfd.
+/// The info argument is an optional pointer to siginfo_t for queued signals.
+/// The flags argument is reserved and must be 0.
+///
+/// Returns 0 on success, or a negative error code on failure.
+#[inline(always)]
+pub fn sys_pidfd_send_signal(pidfd: i32, sig: i32, info: *const u8, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_PIDFD_SEND_SIGNAL, pidfd, sig, info, flags) }
+}
+
+/// pidfd_getfd(pidfd, targetfd, flags) - obtain duplicate of another process's FD
+///
+/// This syscall duplicates a file descriptor from the process referred to by pidfd.
+/// Currently returns -ENOSYS as it requires PTRACE capabilities.
+///
+/// Returns the new file descriptor on success, or a negative error code on failure.
+#[inline(always)]
+pub fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_PIDFD_GETFD, pidfd, targetfd, flags) }
+}
+
+/// kcmp(pid1, pid2, type, idx1, idx2) - compare kernel resources between processes
+///
+/// Compares kernel resources (file descriptors, memory maps, etc.) between two processes.
+/// Used by container runtimes and process inspection tools.
+///
+/// # Arguments
+/// * `pid1` - First process ID
+/// * `pid2` - Second process ID
+/// * `type_` - Comparison type (KCMP_FILE, KCMP_VM, KCMP_FILES, KCMP_FS, etc.)
+/// * `idx1` - First index (fd number for KCMP_FILE, ignored otherwise)
+/// * `idx2` - Second index (fd number for KCMP_FILE, ignored otherwise)
+///
+/// # Returns
+/// * 0 if resources are equal (same kernel object)
+/// * 1 if first < second (obfuscated pointer comparison)
+/// * 2 if first > second
+/// * Negative error code on failure (ESRCH, EBADF, EINVAL, EOPNOTSUPP)
+#[inline(always)]
+pub fn sys_kcmp(pid1: u64, pid2: u64, type_: i32, idx1: u64, idx2: u64) -> i64 {
+    unsafe { syscall!(SYS_KCMP, pid1, pid2, type_, idx1, idx2) }
+}
+
+/// seccomp(operation, flags, args) - operate on secure computing state
+///
+/// Controls the seccomp sandboxing mechanism for the calling process.
+///
+/// # Arguments
+/// * `op` - Operation (SECCOMP_SET_MODE_STRICT, SECCOMP_SET_MODE_FILTER, etc.)
+/// * `flags` - Flags for the operation
+/// * `args` - Arguments (depends on operation, typically filter program pointer)
+///
+/// # Returns
+/// 0 on success, or a negative error code
+#[inline(always)]
+pub fn sys_seccomp(op: u32, flags: u32, args: u64) -> i64 {
+    unsafe { syscall!(SYS_SECCOMP, op, flags, args) }
+}

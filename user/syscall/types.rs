@@ -156,7 +156,7 @@ pub struct SigInfo {
 // Stat structures
 // ============================================================================
 
-// `struct stat` is per-arch: see `Stat` in x86_64.rs / aarch64.rs.
+// `struct stat` is per-arch: see `Stat` in arch/.
 
 /// Linux dirent64 structure
 #[repr(C, packed)]
@@ -278,6 +278,8 @@ pub const LINUX_REBOOT_CMD_POWER_OFF: u64 = 0x4321fedc;
 
 // AT_FDCWD for *at() syscalls
 pub const AT_FDCWD: i32 = -100;
+/// unlinkat(2): remove a directory
+pub const AT_REMOVEDIR: i32 = 0x200;
 
 // ============================================================================
 // Futex constants
@@ -1102,18 +1104,6 @@ pub const PR_SET_THP_DISABLE: i32 = 41;
 pub const PR_GET_THP_DISABLE: i32 = 42;
 pub const PR_SET_IO_FLUSHER: i32 = 57;
 pub const PR_GET_IO_FLUSHER: i32 = 58;
-
-// x86-64 specific prctl operations
-#[cfg(target_arch = "x86_64")]
-pub const PR_GET_TSC: i32 = 25;
-#[cfg(target_arch = "x86_64")]
-pub const PR_SET_TSC: i32 = 26;
-
-// TSC mode values (x86-64 only)
-#[cfg(target_arch = "x86_64")]
-pub const PR_TSC_ENABLE: i32 = 1;
-#[cfg(target_arch = "x86_64")]
-pub const PR_TSC_SIGSEGV: i32 = 2;
 
 /// Dumpable flag values
 pub const SUID_DUMP_DISABLE: i32 = 0;

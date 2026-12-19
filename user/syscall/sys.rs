@@ -1,0 +1,200 @@
+//! System-wide calls: names, log, reboot, modules, keys and BPF
+
+use crate::arch::*;
+use crate::types::*;
+
+/// syslog action codes
+pub const SYSLOG_ACTION_CLOSE: i32 = 0;
+pub const SYSLOG_ACTION_OPEN: i32 = 1;
+pub const SYSLOG_ACTION_READ: i32 = 2;
+pub const SYSLOG_ACTION_READ_ALL: i32 = 3;
+pub const SYSLOG_ACTION_READ_CLEAR: i32 = 4;
+pub const SYSLOG_ACTION_CLEAR: i32 = 5;
+pub const SYSLOG_ACTION_CONSOLE_OFF: i32 = 6;
+pub const SYSLOG_ACTION_CONSOLE_ON: i32 = 7;
+pub const SYSLOG_ACTION_CONSOLE_LEVEL: i32 = 8;
+pub const SYSLOG_ACTION_SIZE_UNREAD: i32 = 9;
+pub const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
+/// BPF commands
+pub const BPF_MAP_CREATE: i32 = 0;
+pub const BPF_MAP_LOOKUP_ELEM: i32 = 1;
+pub const BPF_MAP_UPDATE_ELEM: i32 = 2;
+pub const BPF_MAP_DELETE_ELEM: i32 = 3;
+pub const BPF_MAP_GET_NEXT_KEY: i32 = 4;
+pub const BPF_PROG_LOAD: i32 = 5;
+pub const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
+/// BPF map types
+pub const BPF_MAP_TYPE_HASH: u32 = 1;
+pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
+/// BPF program types
+pub const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
+/// BPF update flags
+pub const BPF_ANY: u64 = 0;
+pub const BPF_NOEXIST: u64 = 1;
+pub const BPF_EXIST: u64 = 2;
+
+#[inline(always)]
+pub fn sys_getrandom(buf: *mut u8, buflen: usize, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_GETRANDOM, buf, buflen, flags) }
+}
+
+#[inline(always)]
+pub fn sys_init_module(module_image: *const u8, len: usize, param_values: *const u8) -> i64 {
+    unsafe { syscall!(SYS_INIT_MODULE, module_image, len, param_values) }
+}
+
+#[inline(always)]
+pub fn sys_finit_module(fd: i32, param_values: *const u8, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_FINIT_MODULE, fd, param_values, flags) }
+}
+
+#[inline(always)]
+pub fn sys_delete_module(name: *const u8, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_DELETE_MODULE, name, flags) }
+}
+
+#[inline(always)]
+pub fn sys_uname(buf: *mut UtsName) -> i64 {
+    unsafe { syscall!(SYS_UNAME, buf) }
+}
+
+#[inline(always)]
+pub fn sys_sethostname(name: *const u8, len: u64) -> i64 {
+    unsafe { syscall!(SYS_SETHOSTNAME, name, len) }
+}
+
+#[inline(always)]
+pub fn sys_setdomainname(name: *const u8, len: u64) -> i64 {
+    unsafe { syscall!(SYS_SETDOMAINNAME, name, len) }
+}
+
+/// reboot(2) that returns its result (the error cases: bad magic,
+/// unknown command, no CAP_SYS_BOOT)
+#[inline(always)]
+pub fn sys_reboot_ret(magic1: u64, magic2: u64, cmd: u64) -> i64 {
+    unsafe { syscall!(SYS_REBOOT, magic1, magic2, cmd) }
+}
+
+#[inline(always)]
+pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> ! {
+    unsafe { syscall!(SYS_REBOOT, magic1, magic2, cmd) };
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+#[inline(always)]
+pub fn sys_sysinfo(info: *mut u8) -> i64 {
+    unsafe { syscall!(SYS_SYSINFO, info) }
+}
+
+/// acct(filename) - enable/disable process accounting
+#[inline(always)]
+pub fn sys_acct(filename: *const u8) -> i64 {
+    unsafe { syscall!(SYS_ACCT, filename) }
+}
+
+/// syslog(type, buf, len) - read and/or clear kernel message ring buffer
+///
+/// Type values (SYSLOG_ACTION_*):
+/// - 0: CLOSE - close the log (nop)
+/// - 1: OPEN - open the log (nop)
+/// - 2: READ - read from the log
+/// - 3: READ_ALL - read all messages
+/// - 4: READ_CLEAR - read all and clear
+/// - 5: CLEAR - clear ring buffer
+/// - 6: CONSOLE_OFF - disable printk to console
+/// - 7: CONSOLE_ON - enable printk to console
+/// - 8: CONSOLE_LEVEL - set console log level
+/// - 9: SIZE_UNREAD - return number of unread characters
+/// - 10: SIZE_BUFFER - return size of log buffer
+#[inline(always)]
+pub fn sys_syslog(type_: i32, buf: *mut u8, len: i32) -> i64 {
+    unsafe { syscall!(SYS_SYSLOG, type_, buf, len) }
+}
+
+/// vhangup() - simulate hangup on controlling terminal
+///
+/// Simulates a hangup on the current process's controlling terminal.
+/// This is typically used by login(1) to ensure a clean terminal state.
+///
+/// Returns 0 on success, or a negative error code:
+/// - -EPERM: Caller lacks CAP_SYS_TTY_CONFIG capability
+#[inline(always)]
+pub fn sys_vhangup() -> i64 {
+    unsafe { syscall!(SYS_VHANGUP) }
+}
+
+/// add_key(type, description, payload, plen, keyring) - create a key
+///
+/// Creates a new key of the specified type with the given description and
+/// payload, and links it to the specified keyring.
+///
+/// Returns the key serial number on success, or a negative error code.
+#[inline(always)]
+pub fn sys_add_key(
+    key_type: *const u8,
+    description: *const u8,
+    payload: *const u8,
+    plen: usize,
+    keyring: i32,
+) -> i64 {
+    unsafe { syscall!(SYS_ADD_KEY, key_type, description, payload, plen, keyring) }
+}
+
+/// request_key(type, description, callout_info, dest_keyring) - search for a key
+///
+/// Searches the process keyrings for a key of the specified type and description.
+/// If found, returns the key serial number. If not found and callout_info is
+/// provided, a userspace helper may be invoked (not supported in hk).
+///
+/// Returns the key serial number on success, or a negative error code.
+#[inline(always)]
+pub fn sys_request_key(
+    key_type: *const u8,
+    description: *const u8,
+    callout_info: *const u8,
+    dest_keyring: i32,
+) -> i64 {
+    unsafe {
+        syscall!(
+            SYS_REQUEST_KEY,
+            key_type,
+            description,
+            callout_info,
+            dest_keyring
+        )
+    }
+}
+
+/// keyctl(cmd, arg2, arg3, arg4, arg5) - key management operations
+///
+/// Performs various key management operations based on the cmd parameter.
+/// Common commands include:
+/// - KEYCTL_GET_KEYRING_ID (0): Get keyring ID
+/// - KEYCTL_READ (11): Read key payload
+/// - KEYCTL_DESCRIBE (6): Describe a key
+/// - KEYCTL_LINK (8): Link key to keyring
+/// - KEYCTL_UNLINK (9): Unlink key from keyring
+///
+/// Returns operation-specific value on success, or a negative error code.
+#[inline(always)]
+pub fn sys_keyctl(cmd: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
+    unsafe { syscall!(SYS_KEYCTL, cmd, arg2, arg3, arg4, arg5) }
+}
+
+/// bpf(cmd, attr, size) - BPF syscall
+///
+/// Perform operations on BPF maps and programs.
+///
+/// # Arguments
+/// * `cmd` - BPF command (BPF_MAP_CREATE, BPF_PROG_LOAD, etc.)
+/// * `attr` - Pointer to bpf_attr union
+/// * `size` - Size of the attr structure
+///
+/// # Returns
+/// File descriptor or 0 on success, negative error on failure
+#[inline(always)]
+pub fn sys_bpf(cmd: i32, attr: u64, size: u32) -> i64 {
+    unsafe { syscall!(SYS_BPF, cmd, attr, size) }
+}

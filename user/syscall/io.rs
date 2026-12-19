@@ -1,0 +1,375 @@
+//! Descriptor I/O, polling, splicing, AIO and io_uring
+
+use crate::arch::*;
+use crate::types::*;
+
+#[inline(always)]
+pub fn sys_write(fd: u64, buf: *const u8, len: u64) -> i64 {
+    unsafe { syscall!(SYS_WRITE, fd, buf, len) }
+}
+
+#[inline(always)]
+pub fn sys_read(fd: u64, buf: *mut u8, len: u64) -> i64 {
+    unsafe { syscall!(SYS_READ, fd, buf, len) }
+}
+
+#[inline(always)]
+pub fn sys_close(fd: u64) -> i64 {
+    unsafe { syscall!(SYS_CLOSE, fd) }
+}
+
+/// close_range(fd, max_fd, flags)
+#[inline(always)]
+pub fn sys_close_range(fd: u32, max_fd: u32, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_CLOSE_RANGE, fd as u64, max_fd as u64, flags as u64) }
+}
+
+#[inline(always)]
+pub fn sys_dup3(oldfd: i32, newfd: i32, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_DUP3, oldfd, newfd, flags) }
+}
+
+#[inline(always)]
+pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> i64 {
+    unsafe { syscall!(SYS_LSEEK, fd, offset, whence) }
+}
+
+#[inline(always)]
+pub fn sys_readv(fd: u64, iov: *const IoVec, iovcnt: u64) -> i64 {
+    unsafe { syscall!(SYS_READV, fd, iov, iovcnt) }
+}
+
+#[inline(always)]
+pub fn sys_writev(fd: u64, iov: *const IoVec, iovcnt: u64) -> i64 {
+    unsafe { syscall!(SYS_WRITEV, fd, iov, iovcnt) }
+}
+
+#[inline(always)]
+pub fn sys_pread64(fd: i32, buf: *mut u8, count: u64, offset: i64) -> i64 {
+    unsafe { syscall!(SYS_PREAD64, fd, buf, count, offset) }
+}
+
+#[inline(always)]
+pub fn sys_pwrite64(fd: i32, buf: *const u8, count: u64, offset: i64) -> i64 {
+    unsafe { syscall!(SYS_PWRITE64, fd, buf, count, offset) }
+}
+
+#[inline(always)]
+pub fn sys_preadv(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64) -> i64 {
+    unsafe { syscall!(SYS_PREADV, fd, iov, iovcnt, offset) }
+}
+
+#[inline(always)]
+pub fn sys_pwritev(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64) -> i64 {
+    unsafe { syscall!(SYS_PWRITEV, fd, iov, iovcnt, offset) }
+}
+
+#[inline(always)]
+pub fn sys_preadv2(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64, flags: i32) -> i64 {
+    // Linux ABI: (fd, vec, vlen, pos_l, pos_h, flags), like glibc's LO_HI_LONG
+    unsafe {
+        syscall!(
+            SYS_PREADV2,
+            fd,
+            iov,
+            iovcnt,
+            offset,
+            (offset as u64) >> 32,
+            flags
+        )
+    }
+}
+
+#[inline(always)]
+pub fn sys_pwritev2(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64, flags: i32) -> i64 {
+    // Linux ABI: (fd, vec, vlen, pos_l, pos_h, flags), like glibc's LO_HI_LONG
+    unsafe {
+        syscall!(
+            SYS_PWRITEV2,
+            fd,
+            iov,
+            iovcnt,
+            offset,
+            (offset as u64) >> 32,
+            flags
+        )
+    }
+}
+
+#[inline(always)]
+pub fn sys_getdents64(fd: u64, dirp: *mut u8, count: u64) -> i64 {
+    unsafe { syscall!(SYS_GETDENTS64, fd, dirp, count) }
+}
+
+#[inline(always)]
+pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> i64 {
+    unsafe { syscall!(SYS_FCNTL, fd, cmd, arg) }
+}
+
+#[inline(always)]
+pub fn sys_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
+    unsafe { syscall!(SYS_IOCTL, fd, request, arg) }
+}
+
+/// dup(oldfd)
+#[inline(always)]
+pub fn sys_dup(oldfd: i32) -> i64 {
+    unsafe { syscall!(SYS_DUP, oldfd) }
+}
+
+/// eventfd2(initval, flags) - create eventfd with flags
+#[inline(always)]
+pub fn sys_eventfd2(initval: u32, flags: i32) -> i64 {
+    unsafe { syscall!(SYS_EVENTFD2, initval, flags) }
+}
+
+/// signalfd4(fd, mask, sizemask, flags) - create/update signalfd
+#[inline(always)]
+pub fn sys_signalfd4(fd: i32, mask: *const u64, sizemask: usize, flags: i32) -> i64 {
+    unsafe { syscall!(SYS_SIGNALFD4, fd, mask, sizemask, flags) }
+}
+
+/// epoll_create1(flags) - create an epoll instance with flags (EPOLL_CLOEXEC)
+#[inline(always)]
+pub fn sys_epoll_create1(flags: i32) -> i64 {
+    unsafe { syscall!(SYS_EPOLL_CREATE1, flags) }
+}
+
+/// epoll_ctl(epfd, op, fd, event) - control an epoll instance
+#[inline(always)]
+pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *const EpollEvent) -> i64 {
+    unsafe { syscall!(SYS_EPOLL_CTL, epfd, op, fd, event) }
+}
+
+/// epoll_pwait(epfd, events, maxevents, timeout, sigmask, sigsetsize) - wait with signal mask
+#[inline(always)]
+pub fn sys_epoll_pwait(
+    epfd: i32,
+    events: *mut EpollEvent,
+    maxevents: i32,
+    timeout: i32,
+    sigmask: *const u64,
+    sigsetsize: usize,
+) -> i64 {
+    unsafe {
+        syscall!(
+            SYS_EPOLL_PWAIT,
+            epfd,
+            events,
+            maxevents,
+            timeout,
+            sigmask,
+            sigsetsize
+        )
+    }
+}
+
+/// epoll_pwait2(epfd, events, maxevents, timeout, sigmask, sigsetsize) - wait with timespec timeout
+#[inline(always)]
+pub fn sys_epoll_pwait2(
+    epfd: i32,
+    events: *mut EpollEvent,
+    maxevents: i32,
+    timeout: *const Timespec,
+    sigmask: *const u64,
+    sigsetsize: usize,
+) -> i64 {
+    unsafe {
+        syscall!(
+            SYS_EPOLL_PWAIT2,
+            epfd,
+            events,
+            maxevents,
+            timeout,
+            sigmask,
+            sigsetsize
+        )
+    }
+}
+
+#[inline(always)]
+pub fn sys_pipe2(pipefd: *mut i32, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_PIPE2, pipefd, flags) }
+}
+
+#[inline(always)]
+pub fn sys_ppoll(
+    fds: *mut PollFd,
+    nfds: u32,
+    tmo_p: *const Timespec,
+    sigmask: u64,
+    sigsetsize: u64,
+) -> i64 {
+    unsafe { syscall!(SYS_PPOLL, fds, nfds, tmo_p, sigmask, sigsetsize) }
+}
+
+#[inline(always)]
+pub fn sys_pselect6(
+    nfds: i32,
+    readfds: *mut FdSet,
+    writefds: *mut FdSet,
+    exceptfds: *mut FdSet,
+    timeout: *const Timespec,
+    sigmask: u64,
+) -> i64 {
+    unsafe {
+        syscall!(
+            SYS_PSELECT6,
+            nfds,
+            readfds,
+            writefds,
+            exceptfds,
+            timeout,
+            sigmask
+        )
+    }
+}
+
+#[inline(always)]
+pub fn sys_sendfile(out_fd: i32, in_fd: i32, offset: *mut i64, count: usize) -> i64 {
+    unsafe { syscall!(SYS_SENDFILE, out_fd, in_fd, offset, count) }
+}
+
+#[inline(always)]
+pub fn sys_splice(
+    fd_in: i32,
+    off_in: *mut i64,
+    fd_out: i32,
+    off_out: *mut i64,
+    len: usize,
+    flags: u32,
+) -> i64 {
+    unsafe { syscall!(SYS_SPLICE, fd_in, off_in, fd_out, off_out, len, flags) }
+}
+
+#[inline(always)]
+pub fn sys_tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_TEE, fd_in, fd_out, len, flags) }
+}
+
+#[inline(always)]
+pub fn sys_vmsplice(fd: i32, iov: *const IoVec, nr_segs: usize, flags: u32) -> i64 {
+    unsafe { syscall!(SYS_VMSPLICE, fd, iov, nr_segs, flags) }
+}
+
+#[inline(always)]
+pub fn sys_copy_file_range(
+    fd_in: i32,
+    off_in: *mut u64,
+    fd_out: i32,
+    off_out: *mut u64,
+    len: usize,
+    flags: u32,
+) -> i64 {
+    unsafe {
+        syscall!(
+            SYS_COPY_FILE_RANGE,
+            fd_in,
+            off_in,
+            fd_out,
+            off_out,
+            len,
+            flags
+        )
+    }
+}
+
+/// io_uring_setup(entries, params) - set up an io_uring instance
+///
+/// Creates a new io_uring instance with the specified number of submission queue entries.
+/// The params structure is used to pass in additional setup parameters and receive
+/// ring offsets on output.
+///
+/// Returns a file descriptor on success, or a negative error code on failure.
+#[inline(always)]
+pub fn sys_io_uring_setup(entries: u32, params: *mut IoUringParams) -> i64 {
+    unsafe { syscall!(SYS_IO_URING_SETUP, entries, params) }
+}
+
+/// io_uring_enter(fd, to_submit, min_complete, flags, argp, argsz) - submit and wait for io_uring completions
+///
+/// Submits I/O requests to the io_uring instance referenced by fd and optionally
+/// waits for completions.
+///
+/// - fd: io_uring file descriptor
+/// - to_submit: number of submissions to process from the SQ ring
+/// - min_complete: minimum number of completions to wait for (if IORING_ENTER_GETEVENTS)
+/// - flags: operation flags (IORING_ENTER_GETEVENTS, IORING_ENTER_SQ_WAKEUP, etc.)
+/// - argp: optional pointer to additional arguments
+/// - argsz: size of the argp structure
+///
+/// Returns the number of submissions processed, or a negative error code.
+#[inline(always)]
+pub fn sys_io_uring_enter(
+    fd: u32,
+    to_submit: u32,
+    min_complete: u32,
+    flags: u32,
+    argp: u64,
+    argsz: usize,
+) -> i64 {
+    unsafe {
+        syscall!(
+            SYS_IO_URING_ENTER,
+            fd,
+            to_submit,
+            min_complete,
+            flags,
+            argp,
+            argsz
+        )
+    }
+}
+
+/// io_uring_register(fd, opcode, arg, nr_args) - register resources with io_uring
+///
+/// Registers or unregisters resources (files, buffers, eventfds) with the io_uring
+/// instance for more efficient access during I/O operations.
+///
+/// - fd: io_uring file descriptor
+/// - opcode: registration operation (IORING_REGISTER_*, IORING_UNREGISTER_*)
+/// - arg: pointer to arguments (depends on opcode)
+/// - nr_args: number of arguments
+///
+/// Returns 0 on success, or a negative error code on failure.
+#[inline(always)]
+pub fn sys_io_uring_register(fd: u32, opcode: u32, arg: u64, nr_args: u32) -> i64 {
+    unsafe { syscall!(SYS_IO_URING_REGISTER, fd, opcode, arg, nr_args) }
+}
+
+/// io_setup(nr_events, ctxp)
+pub fn sys_io_setup(nr_events: u32, ctxp: *mut u64) -> i64 {
+    unsafe { syscall!(SYS_IO_SETUP, nr_events, ctxp) }
+}
+
+/// io_destroy(ctx)
+pub fn sys_io_destroy(ctx: u64) -> i64 {
+    unsafe { syscall!(SYS_IO_DESTROY, ctx) }
+}
+
+/// io_submit(ctx, nr, iocbpp)
+pub fn sys_io_submit(ctx: u64, nr: i64, iocbpp: *const u64) -> i64 {
+    unsafe { syscall!(SYS_IO_SUBMIT, ctx, nr, iocbpp) }
+}
+
+/// io_cancel(ctx, iocb, result)
+pub fn sys_io_cancel(ctx: u64, iocb: u64, result: u64) -> i64 {
+    unsafe { syscall!(SYS_IO_CANCEL, ctx, iocb, result) }
+}
+
+/// io_getevents(ctx, min_nr, nr, events, timeout)
+pub fn sys_io_getevents(ctx: u64, min_nr: i64, nr: i64, events: u64, timeout: u64) -> i64 {
+    unsafe { syscall!(SYS_IO_GETEVENTS, ctx, min_nr, nr, events, timeout) }
+}
+
+/// io_pgetevents(ctx, min_nr, nr, events, timeout, usig)
+pub fn sys_io_pgetevents(
+    ctx: u64,
+    min_nr: i64,
+    nr: i64,
+    events: u64,
+    timeout: u64,
+    usig: u64,
+) -> i64 {
+    unsafe { syscall!(SYS_IO_PGETEVENTS, ctx, min_nr, nr, events, timeout, usig) }
+}
