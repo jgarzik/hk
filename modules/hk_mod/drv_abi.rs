@@ -1262,6 +1262,8 @@ unsafe extern "C" {
     pub fn hk_skb_len(skb: *const HkSkb) -> usize;
     pub fn hk_skb_tx_info(skb: *const HkSkb, out: *mut HkSkbTx);
     pub fn hk_skb_head_mut(skb: *mut HkSkb) -> *mut u8;
+    pub fn hk_skb_may_pull(skb: *mut HkSkb, len: usize) -> bool;
+    pub fn hk_skb_pad_to(skb: *mut HkSkb, len: usize) -> bool;
     pub fn hk_skb_dma_map(
         skb: *const HkSkb,
         dma_mask: u64,

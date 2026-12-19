@@ -358,10 +358,25 @@ impl HwState {
         io.write32(reg::TXDCTL, txdctl::DMA_BURST_ENABLE);
         // Erratum workaround (`e1000_configure_tx`): mirror TXDCTL to queue 1.
         io.write32(reg::TXDCTL1, txdctl::DMA_BURST_ENABLE);
+        if self.chip.tx_offload() {
+            // Linux e1000_initialize_hw_bits_82571: bits 30:27 clear, and
+            // bit 26 set on the 82574
+            let is_82574 = self.chip.family == crate::regs::MacFamily::Mac82574;
+            let t = io.read32(reg::TARC0) & !(0xF << 27);
+            io.write32(reg::TARC0, t | (u32::from(is_82574) << 26));
+        }
         io.write32(reg::TIPG, tipg::DEFAULT_COPPER);
         io.write32(reg::TCTL, tctl::ENABLE_DEFAULT);
 
         self.configure_irqs(io);
+    }
+
+    /// The most bytes a transmit descriptor may have: the packet buffer's
+    /// transmit part less 96, at most 24 KiB (Linux tx_fifo_limit)
+    pub fn tx_fifo_limit(io: &impl RegIo) -> u32 {
+        let tx_kib = io.read32(reg::PBA) >> 16;
+        // Not below a frame, should the register read as nothing
+        ((tx_kib << 10).saturating_sub(96)).clamp(2048, 24 << 10)
     }
 
     /// Mask interrupts, stop RX/TX engines, and reset the controller.
@@ -528,6 +543,11 @@ mod tests {
         assert_eq!(nic.reg(reg::TDBAH), 0x0000_0001);
         assert_eq!(nic.reg(reg::TDLEN), 256 * 16);
         assert_eq!(nic.reg(reg::TDT), 0);
+        assert_eq!(nic.reg(reg::TARC0), 1 << 26);
+        for (pba, limit) in [(0x0014_0014, 20_384), (0x0020_0010, 24_576), (0, 2048)] {
+            nic.regs.borrow_mut().insert(reg::PBA, pba);
+            assert_eq!(HwState::tx_fifo_limit(&nic), limit);
+        }
         assert_eq!(nic.reg(reg::IVAR), encode_ivar_82574(0, 1, 2, true));
         assert_ne!(nic.reg(reg::CTRL_EXT) & ctrl_ext::EIAME, 0);
         assert_ne!(nic.reg(reg::CTRL_EXT) & ctrl_ext::PBA_CLR, 0);

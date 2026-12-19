@@ -1,8 +1,9 @@
 //! Loadable Intel 82540EM / 82545EM (e1000) Network Driver (`e1000.ko`,
 //! Linux `drivers/net/ethernet/intel/e1000/e1000_main.c`).
 //!
-//! Uses PCI BAR0 MMIO, 32-bit coherent DMA descriptor rings and 2 KiB bounce
-//! buffers, shareable INTx interrupts, NAPI polling in `softnet/N`, and
+//! Uses PCI BAR0 MMIO, 32-bit coherent DMA descriptor rings, 2 KiB receive
+//! buffers that frames are copied from, transmit from the skbs' own memory
+//! with checksum and TCP segmentation offload (`hk-intel-tx`), shareable INTx interrupts, NAPI polling in `softnet/N`, and
 //! opaque `Skb` ownership transfer across the kernel/module netdev ABI.
 
 #![cfg_attr(not(test), no_std)]
@@ -19,9 +20,10 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaBox, DmaRing, IoRemap, wmb};
 use hk_mod::drv_abi::{
-    HkDevice, HkDriverOps, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb,
+    HK_NETIF_F_HW_CSUM, HK_NETIF_F_SG, HK_NETIF_F_TSO, HkDevice, HkDriverOps, HkEthtoolInfo,
+    HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb,
 };
-use hk_mod::err::{EMSGSIZE, ENOBUFS, ENODEV, ENOMEM, ModResult};
+use hk_mod::err::{ENOBUFS, ENODEV, ENOMEM, ModResult};
 use hk_mod::irq::{IrqRegistration, IrqReturn};
 use hk_mod::net::{
     NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
@@ -30,6 +32,19 @@ use hk_mod::net::{
 use hk_mod::pci::{PciDev, PciDriver, PciId};
 use hk_mod::sync::{SpinLock, msleep};
 use hk_mod::{printkln, try_arc, try_box};
+
+use hk_intel_tx::{Frame, Limits, TX_BATCH, TX_RING_SIZE, TxRing};
+
+/// What the 8254x takes
+const TX_LIMITS: Limits = Limits {
+    dma_mask: DMA_MASK_32,
+    // ETH_ZLEN: shorter frames "may get corrupted during padding by HW"
+    min_len: 60,
+    max_len: MAX_FRAME,
+    // Linux E1000_MAX_DATA_PER_TXD
+    max_per_txd: 4096,
+    is_8254x: true,
+};
 
 const VENDOR_INTEL: u16 = 0x8086;
 const DEVICE_82540EM: u16 = 0x100E;
@@ -102,7 +117,6 @@ mod int {
 
 const RAH_AV: u32 = 1 << 31;
 const RX_RING_SIZE: usize = 128;
-const TX_RING_SIZE: usize = 64;
 const BUF_SIZE: usize = 2048;
 const MAX_FRAME: usize = 1518;
 
@@ -117,54 +131,20 @@ struct RxDesc {
     special: u16,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct TxDesc {
-    buffer_addr: u64,
-    length: u16,
-    cso: u8,
-    cmd: u8,
-    status: u8,
-    css: u8,
-    special: u16,
-}
-
 const _: () = assert!(core::mem::size_of::<RxDesc>() == 16);
-const _: () = assert!(core::mem::size_of::<TxDesc>() == 16);
 
-hk_mod::pod!(
-    RxDesc {
-        buffer_addr,
-        length,
-        checksum,
-        status,
-        errors,
-        special,
-    };
-    TxDesc {
-        buffer_addr,
-        length,
-        cso,
-        cmd,
-        status,
-        css,
-        special,
-    };
-);
+hk_mod::pod!(RxDesc {
+    buffer_addr,
+    length,
+    checksum,
+    status,
+    errors,
+    special,
+});
 
 mod rxd_stat {
     pub const DD: u8 = 1 << 0;
     pub const EOP: u8 = 1 << 1;
-}
-
-mod txd_cmd {
-    pub const EOP: u8 = 1 << 0;
-    pub const IFCS: u8 = 1 << 1;
-    pub const RS: u8 = 1 << 3;
-}
-
-mod txd_stat {
-    pub const DD: u8 = 1 << 0;
 }
 
 struct RxRing {
@@ -172,30 +152,6 @@ struct RxRing {
     bufs: Vec<DmaBox>,
     next: usize,
     napi_off: bool,
-}
-
-struct TxRing {
-    desc: DmaRing<TxDesc>,
-    bufs: Vec<DmaBox>,
-    tail: usize,
-    clean: usize,
-    /// Frames are taken (Linux netif_start_queue, netif_tx_disable)
-    started: bool,
-}
-
-impl TxRing {
-    fn reclaim(&mut self) -> usize {
-        let mut n = 0;
-        while self.clean != self.tail {
-            let st: u8 = self.desc.read_field(self.clean, offset_of!(TxDesc, status));
-            if st & txd_stat::DD == 0 {
-                break;
-            }
-            self.clean = (self.clean + 1) % TX_RING_SIZE;
-            n += 1;
-        }
-        n
-    }
 }
 
 struct E1000 {
@@ -317,21 +273,12 @@ impl E1000 {
     fn init_tx(&self) {
         let mut tx = self.tx.lock();
         let Some(tx) = tx.as_mut() else { return };
-        (tx.tail, tx.clean) = (0, 0);
-        for i in 0..TX_RING_SIZE {
-            tx.desc.write(
-                i,
-                TxDesc {
-                    buffer_addr: tx.bufs[i].dma_addr().raw(),
-                    ..TxDesc::default()
-                },
-            );
-        }
-        let phys = tx.desc.dma_addr().raw();
+        let (dma, len) = tx.reset(TX_LIMITS.max_per_txd);
+        let phys = dma.raw();
         wmb();
         self.write_reg(reg::TDBAL, phys as u32);
         self.write_reg(reg::TDBAH, (phys >> 32) as u32);
-        self.write_reg(reg::TDLEN, tx.desc.byte_len() as u32);
+        self.write_reg(reg::TDLEN, len as u32);
         self.write_reg(reg::TDH, 0);
         self.write_reg(reg::TDT, 0);
         self.write_reg(reg::TIPG, 0x0060_200A);
@@ -364,6 +311,7 @@ impl E1000 {
         }
         self.mask();
         self.reset();
+        self.purge_tx();
         self.pending_icr.store(0, Ordering::Release);
     }
 
@@ -386,40 +334,46 @@ impl E1000 {
         }
     }
 
-    fn transmit(&self, skb: &Skb) -> ModResult<()> {
-        let data = skb.data();
-        let len = data.len();
-        if len == 0 || len > BUF_SIZE {
-            return Err(EMSGSIZE);
-        }
+    /// Linux e1000_xmit_frame. What was sent, and a frame refused, are
+    /// freed with no lock held
+    fn transmit(&self, skb: Skb) -> ModResult<()> {
+        let mut f = Frame::new(skb, &TX_LIMITS)?;
+        let mut done = [const { None }; TX_BATCH];
         let mut tx = self.tx.lock();
-        let tx = tx.as_mut().ok_or(ENODEV)?;
-        if !tx.started {
+        let ring = tx.as_mut().ok_or(ENODEV)?;
+        if !ring.started {
             return Err(ENOBUFS);
         }
-        tx.reclaim();
-        let next = (tx.tail + 1) % TX_RING_SIZE;
-        if next == tx.clean {
-            return Err(ENOBUFS);
-        }
-        let i = tx.tail;
-        tx.bufs[i].copy_from_slice(0, data);
-        tx.desc
-            .write_field(i, offset_of!(TxDesc, length), len as u16);
-        tx.desc.write_field(i, offset_of!(TxDesc, cso), 0u8);
-        tx.desc.write_field(i, offset_of!(TxDesc, css), 0u8);
-        tx.desc.write_field(i, offset_of!(TxDesc, special), 0u16);
-        tx.desc.write_field(i, offset_of!(TxDesc, status), 0u8);
-        tx.desc.sync_for_device();
-        tx.desc.write_field(
-            i,
-            offset_of!(TxDesc, cmd),
-            txd_cmd::EOP | txd_cmd::IFCS | txd_cmd::RS,
-        );
-        tx.tail = next;
+        ring.reclaim(&mut done);
+        let tail = f.queue(ring)?;
         wmb();
-        self.write_reg(reg::TDT, next as u32);
+        self.write_reg(reg::TDT, tail as u32);
         Ok(())
+    }
+
+    /// Free what the device has sent
+    fn clean_tx(&self) {
+        loop {
+            let mut done = [const { None }; TX_BATCH];
+            let n = match self.tx.lock().as_mut() {
+                Some(tx) => tx.reclaim(&mut done),
+                None => 0,
+            };
+            if n < TX_BATCH {
+                return;
+            }
+        }
+    }
+
+    /// Free what the device, now reset, did not send (Linux
+    /// e1000_clean_tx_ring)
+    fn purge_tx(&self) {
+        loop {
+            let skb = self.tx.lock().as_mut().and_then(TxRing::take);
+            if skb.is_none() {
+                return;
+            }
+        }
     }
 
     fn receive(
@@ -514,9 +468,7 @@ impl E1000 {
         if icr & int::LSC != 0 {
             self.handle_link_change();
         }
-        if let Some(tx) = self.tx.lock().as_mut() {
-            tx.reclaim();
-        }
+        self.clean_tx();
 
         // Batch 16 SKBs (256 B) instead of 64 (1024 B) to keep the NAPI
         // RX stack shallow above `receive_skb -> ip_rcv -> tcp_v4_rcv`.
@@ -587,7 +539,7 @@ unsafe extern "C" fn e1000_xmit(ctx: *mut c_void, skb: *mut HkSkb) -> i32 {
     let dev = unsafe { &*ctx.cast::<E1000>() };
     // SAFETY: kernel transfers ownership of `skb`; `Drop` calls `hk_skb_free`.
     let skb = unsafe { Skb::from_raw(skb) };
-    match dev.transmit(&skb) {
+    match dev.transmit(skb) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -775,9 +727,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
     };
 
     let rx_desc = DmaRing::<RxDesc>::alloc(DMA_MASK_32, RX_RING_SIZE, false).ok_or(ENOMEM)?;
-    let tx_desc = DmaRing::<TxDesc>::alloc(DMA_MASK_32, TX_RING_SIZE, false).ok_or(ENOMEM)?;
     let rx_bufs = alloc_bufs(RX_RING_SIZE)?;
-    let tx_bufs = alloc_bufs(TX_RING_SIZE)?;
 
     let mut dev = E1000 {
         pdev: pdev_ref.clone(),
@@ -792,16 +742,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
             }),
             5,
         )?,
-        tx: SpinLock::try_new(
-            Some(TxRing {
-                desc: tx_desc,
-                bufs: tx_bufs,
-                tail: 0,
-                clean: 0,
-                started: false,
-            }),
-            6,
-        )?,
+        tx: SpinLock::try_new(Some(TxRing::new(TX_LIMITS)?), 6)?,
         napi: AtomicPtr::new(core::ptr::null_mut()),
         netdev: SpinLock::try_new(None, 7)?,
         pending_icr: AtomicU32::new(0),
@@ -872,7 +813,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         drop_ctx: Some(e1000_drop_ops_ctx),
         mtu: 1500,
         max_mtu: 1500,
-        features: 0,
+        features: HK_NETIF_F_SG | HK_NETIF_F_HW_CSUM | HK_NETIF_F_TSO,
     };
     // SAFETY: `ops` callbacks match `E1000`; `register_raw` drops `ctx` on failure.
     let netdev = match unsafe {

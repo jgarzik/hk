@@ -1254,6 +1254,33 @@ pub unsafe extern "C" fn hk_skb_head_mut(skb: *mut HkSkb) -> *mut u8 {
 }
 export_symbol!(hk_skb_head_mut);
 
+/// Have the first `len` bytes of `skb` in its linear part (Linux
+/// pskb_may_pull); false if it is shorter or without memory.
+///
+/// # Safety
+/// `skb` must be an exclusively owned `*mut HkSkb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_may_pull(skb: *mut HkSkb, len: usize) -> bool {
+    // SAFETY: caller contract.
+    unsafe { &mut *skb.cast::<SkBuff>() }.may_pull(len)
+}
+export_symbol!(hk_skb_may_pull);
+
+/// Make `skb` at least `len` bytes long, zeroes added (Linux
+/// skb_put_padto, its frame being short enough to have no fragments);
+/// false without memory.
+///
+/// # Safety
+/// `skb` must be an exclusively owned `*mut HkSkb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_pad_to(skb: *mut HkSkb, len: usize) -> bool {
+    // SAFETY: caller contract.
+    let s = unsafe { &mut *skb.cast::<SkBuff>() };
+    let n = len.saturating_sub(s.len());
+    n == 0 || s.pad(n)
+}
+export_symbol!(hk_skb_pad_to);
+
 /// Map all of `skb` for a device that addresses `dma_mask` to read: its
 /// head, if it holds anything, and each fragment, in order, in
 /// `out[..max]` (Linux dma_map_single of skb->data, skb_frag_dma_map).

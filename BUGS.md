@@ -146,9 +146,12 @@ UDP has no hash4 (Linux udp_table.hash4: connected sockets by
 four-tuple, looked up before hash2), and its compute_score lacks the
 sk_incoming_cpu point (hk does not track a socket's receiving CPU).
 
-e1000, e1000e and r8169 take linear skbs only, each checksummed by the
-stack (Linux e1000_tso, e1000_tx_csum, e1000_tx_map; rtl8169_tso_csum_v2
-and rtl8169_xmit_frags, with their per-chip quirks).
+r8169 takes linear skbs only, each checksummed by the stack (Linux
+rtl8169_tso_csum_v2 and rtl8169_xmit_frags, with their per-chip quirks).
+e1000e offers no checksum offload, scatter-gather or TSO on the 82571/2
+and the PCHs (`ChipInfo::tx_offload`), as the transmit errata settings
+Linux makes there are missing (TARC, IOSFPC: e1000_configure_tx,
+e1000_initialize_hw_bits_82571, e1000_initialize_hw_bits_ich8lan).
 virtio_net's checksum offload, TSO and USO have only run against their
 unit tests: QEMU's user network offers none of them.
 UDP, raw and ping sockets do not own the skbs they send (Linux

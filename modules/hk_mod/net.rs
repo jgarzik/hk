@@ -15,7 +15,7 @@ use crate::drv_abi::{
     hk_netdev_inc_rx_errors, hk_netdev_name, hk_netdev_put, hk_netdev_register, hk_netdev_running,
     hk_netdev_rx_packet, hk_netdev_unregister, hk_netdev_weak_free, hk_netdev_weak_upgrade,
     hk_netif_receive_skb, hk_skb_alloc, hk_skb_data, hk_skb_dma_map, hk_skb_dma_unmap, hk_skb_free,
-    hk_skb_head_mut, hk_skb_len, hk_skb_put, hk_skb_tx_info,
+    hk_skb_head_mut, hk_skb_len, hk_skb_may_pull, hk_skb_pad_to, hk_skb_put, hk_skb_tx_info,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::try_box;
@@ -172,6 +172,19 @@ impl Skb {
         // SAFETY: `self.raw` is live, `t` writable.
         unsafe { hk_skb_tx_info(self.raw, &raw mut t) };
         t
+    }
+
+    /// Have the first `len` bytes in the head (Linux pskb_may_pull)
+    pub fn may_pull(&mut self, len: usize) -> bool {
+        // SAFETY: `self.raw` is exclusively owned.
+        unsafe { hk_skb_may_pull(self.raw, len) }
+    }
+
+    /// At least `len` bytes long, zeroes added (Linux eth_skb_pad);
+    /// false without memory
+    pub fn pad_to(&mut self, len: usize) -> bool {
+        // SAFETY: `self.raw` is exclusively owned.
+        unsafe { hk_skb_pad_to(self.raw, len) }
     }
 
     /// Its head, for writing: a private copy if a clone shares it (Linux

@@ -10,6 +10,7 @@ path = "lib.rs"
 
 [dependencies]
 hk-mod = { path = "../../hk_mod" }
+hk-intel-tx = { path = "../intel_tx" }
 
 [lints]
 workspace = true

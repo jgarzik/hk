@@ -451,7 +451,22 @@ impl SkBuff {
         self.d.put(len)
     }
 
-    /// Append `data`
+    /// Append `n` zeroes, making room for them (Linux skb_pad, skb_put):
+    /// for a short frame, which becomes linear; false without memory
+    pub fn pad(&mut self, n: usize) -> bool {
+        if !self.linearize() {
+            return false;
+        }
+        // Room of its own: a clone may have written its tail
+        if (self.d.head_shared() || self.tailroom() < n)
+            && !self.d.expand_head(self.headroom(), n, Gfp::ATOMIC)
+        {
+            return false;
+        }
+        self.put(n).map(|b| b.fill(0)).is_some()
+    }
+
+    /// Append `data` (Linux skb_put_data); None without tailroom
     pub fn put_slice(&mut self, data: &[u8]) -> Option<()> {
         let buf = self.put(data.len())?;
         buf.copy_from_slice(data);

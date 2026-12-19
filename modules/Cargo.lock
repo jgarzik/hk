@@ -10,6 +10,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-intel-tx"
+version = "0.3.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod"
 version = "0.3.0"
 
@@ -48,6 +55,7 @@ dependencies = [
 name = "hk-mod-e1000"
 version = "0.3.0"
 dependencies = [
+ "hk-intel-tx",
  "hk-mod",
 ]
 
@@ -55,6 +63,7 @@ dependencies = [
 name = "hk-mod-e1000e"
 version = "0.3.0"
 dependencies = [
+ "hk-intel-tx",
  "hk-mod",
 ]
 
