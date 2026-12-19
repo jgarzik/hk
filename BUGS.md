@@ -152,11 +152,13 @@ skb as one GSO packet), and pcount above 1 only arises when the MSS
 shrinks under queued skbs. A driver gets a paged skb linearized
 (`ModNetDevOps::xmit`; Linux maps the fragments of one with
 NETIF_F_SG).
-UDP, raw, ping and TCP sockets do not own the skbs they send (Linux
-sock_alloc_send_skb, __tcp_transmit_skb; the charge is `net/wmem.rs`,
-which AF_PACKET uses): a closed one's frames still queued on a device do
-not delay its __sk_free, so "sockets: used" drops while they are in
-flight.
+UDP, raw and ping sockets do not own the skbs they send (Linux
+sock_alloc_send_skb; the charge is `net/wmem.rs`, which TCP and
+AF_PACKET use): a closed one's frames still queued on a device do not
+delay its __sk_free, so "sockets: used" drops while they are in flight.
+TCP does not look at what it has in the device's queues (no TCP small
+queues: tcp_small_queue_check; no skb_still_in_host_queue before a
+retransmission).
 A listener's requests are full child sockets in SYN_RECEIVED on its
 SYN queue (`TcpSock::child`), not Linux request socks (struct
 request_sock in ehash as TCP_NEW_SYN_RECV, inet_reqsk_alloc,

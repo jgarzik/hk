@@ -814,6 +814,8 @@ pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelErro
         f.daddr = skb.daddr;
         // Linux __ip_append_data marks the first skb only
         f.dst_pending_confirm = off == 0 && skb.dst_pending_confirm;
+        // Linux ip_frag_next: skb_set_owner_w(skb2, skb->sk)
+        f.sk = skb.sk.as_ref().map(|c| c.another(f.truesize()));
         out.push(f);
         off += len;
     }

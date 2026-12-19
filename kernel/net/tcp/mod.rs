@@ -483,8 +483,11 @@ fn send(net: &NetNamespace, t: &Tuple, skb: Box<SkBuff>, p: IpParams, oif: u32) 
 /// with ip_queue_xmit), each header put on its payload skb; each
 /// carries the socket's pending neighbour confirmation, cleared once a
 /// segment is routed with it (Linux skb_set_dst_pending_confirm from
-/// sk_dst_pending_confirm, cleared by sock_confirm_neigh)
-pub(super) fn send_segs(
+/// sk_dst_pending_confirm, cleared by sock_confirm_neigh) and is charged
+/// to `sk` until the device is done with it (refcount_add to
+/// sk_wmem_alloc)
+fn send_segs(
+    sk: &Arc<TcpSock>,
     net: &NetNamespace,
     t: &Tuple,
     out: &mut Out,
@@ -495,6 +498,7 @@ pub(super) fn send_segs(
     while let Some(mut skb) = out.segs.pop_front() {
         // Linux tcp_v4_send_check: CHECKSUM_PARTIAL (hk sums it anyway)
         skb.csum_partial = true;
+        skb.set_owner_w(sk.clone());
         p.confirm = *confirm;
         if output::finish_hdr(&mut skb, t).is_none() {
             continue;
@@ -877,12 +881,14 @@ impl TcpSock {
         if out.shut != 0 {
             self.sk.or_shutdown(out.shut);
         }
-        if let Some(t) = t {
+        if let Some(t) = t
+            && !out.segs.is_empty()
+        {
             let mut p = self.inet.params();
             p.opt = ipv4::TxOpt::of(self.inet.options(), t.raddr);
             let k = self.sk.out_key(0, 0, 0);
             (p.mark, p.uid) = (k.mark, k.uid);
-            send_segs(&self.sk.net, &t, out, p, self.oif(), confirm);
+            send_segs(&self.arc(), &self.sk.net, &t, out, p, self.oif(), confirm);
         }
         if out.err.is_some() {
             out.wake | cb::wake::ERR
@@ -2984,6 +2990,16 @@ fn sendmsg_locked(
 // ============================================================================
 // ProtoOps
 // ============================================================================
+
+impl crate::net::wmem::SkbSock for TcpSock {
+    fn sk(&self) -> &Sock {
+        &self.sk
+    }
+
+    /// Nothing waits for it (Linux tcp_wfree): writers wait for the
+    /// send queues, which only ACKs empty (SOCK_USE_WRITE_QUEUE)
+    fn wfree(&self) {}
+}
 
 impl ProtoOps for TcpSock {
     fn as_any(&self) -> &dyn Any {
