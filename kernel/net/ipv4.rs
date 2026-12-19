@@ -738,8 +738,7 @@ fn ip_finish_output_gso(
     mtu: usize,
 ) -> Result<(), KernelError> {
     use crate::net::features;
-    let h = crate::net::gso::headers(&mut skb, 0)?;
-    if h.len + usize::from(skb.gso.size) <= mtu {
+    if crate::net::gso::validate_network_len(&mut skb, 0, mtu) {
         return ip_finish_output2(net, rt, skb);
     }
     let f = rt.dev.features() & !features::GSO_SOFTWARE;

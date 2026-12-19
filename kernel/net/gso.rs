@@ -172,6 +172,15 @@ pub fn validate(skb: &mut SkBuff, nhoff: usize) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// Each packet of the GSO skb `skb`, whose IPv4 header is `nhoff` bytes
+/// into its data, fits `mtu` with its IP and transport headers (Linux
+/// skb_gso_validate_network_len). It is judged by its segments, not by its
+/// own length; one whose headers are not whole does not fit.
+pub fn validate_network_len(skb: &mut SkBuff, nhoff: usize, mtu: usize) -> bool {
+    let size = usize::from(skb.gso.size);
+    headers(skb, nhoff).is_ok_and(|h| h.len - nhoff + size <= mtu)
+}
+
 /// A device with features `f` cuts `skb` up itself (Linux !netif_needs_gso)
 pub fn dev_can(skb: &SkBuff, f: u64) -> bool {
     let need = skb.gso.feature();
@@ -492,5 +501,23 @@ mod tests {
         assert_eq!(s.network_seglen(20), 1500);
         s.gso = Gso::default();
         assert_eq!(s.network_seglen(20), 5052);
+    }
+
+    /// The MTU bounds a packet with its IP and transport headers,
+    /// wherever the IP header starts and however long the skb is
+    #[test]
+    fn fits_mtu() {
+        for (ty, hlen) in [(GsoType::Tcp4, 52), (GsoType::UdpL4, 28)] {
+            let mut s = frame(ty, 12, 5000, 100, 1000);
+            assert!(validate_network_len(&mut s, 14, hlen + 1000));
+            assert!(!validate_network_len(&mut s, 14, hlen + 999));
+            s.pull(14).unwrap();
+            assert!(validate_network_len(&mut s, 0, hlen + 1000));
+            assert!(!validate_network_len(&mut s, 0, hlen + 999));
+        }
+        // A TCP header that claims more than there is
+        let mut s = frame(GsoType::Tcp4, 0, 5000, 100, 1000);
+        s.head_mut().unwrap()[46] = 0x10;
+        assert!(!validate_network_len(&mut s, 14, 65535));
     }
 }
