@@ -19,6 +19,7 @@ pub mod neigh;
 pub mod neigh_nl;
 pub mod neigh_sysctl;
 pub mod net_stress;
+pub mod netconf;
 pub mod netdev;
 pub mod netdev_ioctl;
 pub mod netlink;

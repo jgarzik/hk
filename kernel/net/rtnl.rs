@@ -506,6 +506,7 @@ pub fn dev_change_net_namespace(
     dev.set_name(rtnl, &new_name);
     dev.set_net(target, new_ifindex);
     dev.in_dev().init(target, &new_name);
+    crate::net::inet::netconf::notify_new(target, dev);
     target.list_device(Arc::clone(dev));
     target.fib.rules.attach(dev);
     // Retag sysfs entries and emit "add" uevent in the target namespace.

@@ -37,6 +37,7 @@ use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::inet::devconf::ci;
 use crate::net::inet::fib::{self, RouteType};
+use crate::net::inet::netconf;
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::rtnetlink;
 use crate::net::netlink::{ExtAck, NlInfo};
@@ -791,6 +792,7 @@ pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) 
 pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     // Linux inetdev_destroy -> devinet_sysctl_unregister
     dev.in_dev().sysctl_unregister();
+    netconf::notify_del(net, dev);
     while let Some(ifa) = dev.in_dev().ifa_list.find(|_| true) {
         inet_del_ifa_inner(rtnl, net, dev, &ifa, NlInfo::default(), true);
     }
@@ -837,7 +839,9 @@ pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice)
     }
     let i = dev.in_dev();
     i.sysctl_unregister();
+    netconf::notify_del(net, dev);
     i.sysctl_register(&dev_name);
+    netconf::notify_new(net, dev);
 }
 
 /// Type of `addr` in the namespace (Linux inet_addr_type)

@@ -434,6 +434,7 @@ impl NetNamespace {
         dev.set_registered(&dev);
         // Linux inetdev_init from the NETDEV_REGISTER notifier
         dev.in_dev().init(self, &dev.name());
+        crate::net::inet::netconf::notify_new(self, &dev);
         self.list_device(dev.clone());
         // NETDEV_REGISTER: rules naming it take its index (Linux
         // fib_rules_event's attach_rules)

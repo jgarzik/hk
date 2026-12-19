@@ -181,10 +181,9 @@ and promote_secondaries act;
 the rest are kept and shown only (rp_filter, accept/send/secure_redirects, accept_source_route,
 accept_local, log_martians, arp_filter / announce / ignore / accept /
 notify, shared_media, bootp_relay, tag, src_valid_mark,
-bc_forwarding, the IGMP knobs, drop_*, disable_xfrm / disable_policy),
-and a change sends no RTM_NEWNETCONF (hk has no netconf messages). Of the
-neighbour sysctls (`net/core/neigh_sysctl.rs`) anycast_delay
-and gc_interval are kept only.
+bc_forwarding, the IGMP knobs, drop_*, disable_xfrm / disable_policy).
+Of the neighbour sysctls (`net/core/neigh_sysctl.rs`) anycast_delay and
+gc_interval are kept only.
 IP options (`net/inet/options.rs`): UDP, raw, ping and TCP sockets send
 IP_OPTIONS / IP_RETOPTS, and ICMP replies, errors, TCP SYN-ACKs, accepted
 children and stateless resets echo incoming options; a received source
@@ -736,8 +735,7 @@ flags, group, alias, broadcast address, txqlen, GSO/GRO limits, rename
 (`IFLA_IFNAME`), netns moves (`IFLA_NET_NS_PID`/`FD`), operational state
 (`IFLA_OPERSTATE`), link mode (`IFLA_LINKMODE`), MAC address and
 carrier; the NIC modules take no new MAC address (EOPNOTSUPP; Linux:
-each driver's ndo_set_mac_address), and other link kinds, master, VF, proto_down, XDP and per-family
-(`IFLA_AF_SPEC`) settings return EOPNOTSUPP. GSO/GRO limits are kept and
+each driver's ndo_set_mac_address), and other link kinds, master, VF, proto_down and XDP settings return EOPNOTSUPP. GSO/GRO limits are kept and
 reported but bound nothing (no GSO/GRO). IFLA_TARGET_NETNSID /
 IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 

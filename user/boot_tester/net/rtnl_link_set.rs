@@ -42,7 +42,7 @@ pub fn run_tests() {
 }
 
 /// A dummy named "d0", its ifindex
-fn add_dummy(nl: &mut Nl) -> Option<u32> {
+pub fn add_dummy(nl: &mut Nl) -> Option<u32> {
     let mut li = [0u8; 12];
     li[..2].copy_from_slice(&10u16.to_ne_bytes());
     li[2..4].copy_from_slice(&1u16.to_ne_bytes());

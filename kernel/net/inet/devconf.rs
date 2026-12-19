@@ -19,8 +19,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 
+use super::netconf::{self, Which};
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
+use crate::net::netlink::ExtAck;
+use crate::net::netlink::attr::Attrs;
+use crate::net::netlink::policy::{Attr, Kind, LIBERAL, Policy, STRICT, table, walk, with};
+use crate::net::rtnl::RtnlGuard;
 use crate::net::sysctl::{DevCtl, DevDir, Target};
 use crate::util::error::KernelError;
 
@@ -123,6 +128,11 @@ impl DevConf {
         self.data[i - 1].load(Relaxed)
     }
 
+    /// Set attribute `i`, returning the value it had
+    fn swap(&self, i: usize, v: i32) -> i32 {
+        self.data[i - 1].swap(v, Relaxed)
+    }
+
     fn put(&self, i: usize, v: i32) {
         self.data[i - 1].store(v, Relaxed);
     }
@@ -211,12 +221,11 @@ fn copy_dflt(net: &NetNamespace, i: usize) {
 
 /// Linux devinet_conf_proc for attribute `i`: the value, its state bit
 /// and the copy to the devices for "default", except for the
-/// attributes that bypass state tracking. Linux then flushes the route
-/// cache for some (devinet_conf_post_set); hk keeps none.
+/// attributes that bypass state tracking.
 fn conf_store(net: &NetNamespace, t: &Target, i: usize, v: &[i64]) -> Result<(), KernelError> {
     let val = int(v)?;
     let c = conf(net, t);
-    c.put(i, val);
+    let old = c.swap(i, val);
     match i {
         ci::NOXFRM | ci::NOPOLICY | ci::PROMOTE_SECONDARIES | ci::DROP_UNICAST_IN_L2_MULTICAST => {}
         _ => {
@@ -226,7 +235,109 @@ fn conf_store(net: &NetNamespace, t: &Target, i: usize, v: &[i64]) -> Result<(),
             }
         }
     }
+    if old != val {
+        post_set(net, c, i, ifindex(t));
+    }
     Ok(())
+}
+
+/// The index netconf messages name a directory by (Linux
+/// devinet_conf_ifindex)
+fn ifindex(t: &Target) -> i32 {
+    match t {
+        Target::All => netconf::IFINDEX_ALL,
+        Target::Default => netconf::IFINDEX_DEFAULT,
+        Target::Dev(d) => d.ifindex().cast_signed(),
+    }
+}
+
+/// Attribute `i` of `c` changed: tell those who listen (Linux
+/// devinet_conf_post_set, which also flushes the route cache for some;
+/// hk keeps none)
+fn post_set(net: &NetNamespace, c: &DevConf, i: usize, ifindex: i32) {
+    if matches!(
+        i,
+        ci::FORWARDING | ci::RP_FILTER | ci::PROXY_ARP | ci::IGNORE_ROUTES_WITH_LINKDOWN
+    ) {
+        netconf::notify(net, ifindex, c, Which::One(i));
+    }
+}
+
+/// The values RTM_SETLINK may give (Linux inet_devconf_policy)
+static CONF_POLICY: Policy = {
+    const BOOL: Attr = Attr::range(Kind::U32, 0, 1);
+    const fn upto(max: i64) -> Attr {
+        Attr::range(Kind::U32, 0, max)
+    }
+    static T: [Attr; ci::MAX + 1] = with(
+        [BOOL; ci::MAX + 1],
+        &[
+            (0, Attr::new(Kind::Unspec(0))),
+            (ci::MC_FORWARDING as u16, Attr::new(Kind::Reject)),
+            (ci::RP_FILTER as u16, upto(2)),
+            (ci::TAG as u16, Attr::new(Kind::U32)),
+            (
+                ci::MEDIUM_ID as u16,
+                Attr::range(Kind::S32, -1, i32::MAX as i64),
+            ),
+            (ci::FORCE_IGMP_VERSION as u16, upto(3)),
+            (ci::ARP_ANNOUNCE as u16, upto(2)),
+            (ci::ARP_IGNORE as u16, upto(8)),
+            (ci::ARP_ACCEPT as u16, upto(2)),
+            (
+                ci::IGMPV2_UNSOLICITED_REPORT_INTERVAL as u16,
+                Attr::new(Kind::U32),
+            ),
+            (
+                ci::IGMPV3_UNSOLICITED_REPORT_INTERVAL as u16,
+                Attr::new(Kind::U32),
+            ),
+        ],
+    );
+    Policy::new(&T)
+};
+
+/// IFLA_INET_CONF
+const INET_CONF: u16 = 1;
+
+/// Linux inet_af_policy
+static AF_POLICY: Policy = {
+    static T: [Attr; INET_CONF as usize + 1] = table(&[(INET_CONF, Kind::Nested(None))]);
+    Policy::new(&T)
+};
+
+/// Check the AF_INET part of IFLA_AF_SPEC (Linux inet_validate_link_af)
+pub fn validate_link_af(b: &[u8], ext: &ExtAck) -> Result<(), KernelError> {
+    let a = Attrs::checked(b, &AF_POLICY, LIBERAL, ext)?;
+    match a.get(INET_CONF) {
+        Some(c) => walk(c, &CONF_POLICY, STRICT, ext, 0, &mut |_, _| {}),
+        None => Ok(()),
+    }
+}
+
+/// Set what it, checked, says (Linux inet_set_link_af, RTNL held)
+pub fn set_link_af(
+    _rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &NetDevice,
+    b: &[u8],
+    ext: &ExtAck,
+) -> Result<(), KernelError> {
+    let a = Attrs::checked(b, &AF_POLICY, LIBERAL, ext)?;
+    let Some(c) = a.get(INET_CONF) else {
+        return Ok(());
+    };
+    let cnf = &dev.in_dev().cnf;
+    walk(c, &CONF_POLICY, STRICT, ext, 0, &mut |ty, v| {
+        let Some(v) = v.first_chunk().map(|v| i32::from_ne_bytes(*v)) else {
+            return;
+        };
+        let i = usize::from(ty);
+        cnf.mark(i);
+        if cnf.swap(i, v) != v {
+            post_set(net, cnf, i, dev.ifindex().cast_signed());
+        }
+    })
 }
 
 /// "all"'s forwarding changed (Linux inet_forward_change, RTNL held):
@@ -237,8 +348,13 @@ fn forward_change(net: &NetNamespace) {
     net.devconf_all
         .put(ci::ACCEPT_REDIRECTS, i32::from(on == 0));
     net.devconf_dflt.put(ci::FORWARDING, on);
+    let told = Which::One(ci::FORWARDING);
+    netconf::notify(net, netconf::IFINDEX_ALL, &net.devconf_all, told);
+    netconf::notify(net, netconf::IFINDEX_DEFAULT, &net.devconf_dflt, told);
     for dev in net.devices() {
-        dev.in_dev().cnf.set(ci::FORWARDING, on);
+        let cnf = &dev.in_dev().cnf;
+        cnf.set(ci::FORWARDING, on);
+        netconf::notify(net, dev.ifindex().cast_signed(), cnf, told);
     }
 }
 
@@ -252,14 +368,18 @@ pub fn forward_store(net: &NetNamespace, t: &Target, v: &[i64]) -> Result<(), Ke
     let val = int(v)?;
     let c = conf(net, t);
     if matches!(t, Target::Default) {
-        c.put(ci::FORWARDING, val);
+        if c.swap(ci::FORWARDING, val) != val {
+            post_set(net, c, ci::FORWARDING, ifindex(t));
+        }
         return Ok(());
     }
     let rtnl = crate::net::rtnl::lock();
-    let old = c.get(ci::FORWARDING);
-    c.put(ci::FORWARDING, val);
-    if old != val && matches!(t, Target::All) {
-        forward_change(net);
+    if c.swap(ci::FORWARDING, val) != val {
+        if matches!(t, Target::All) {
+            forward_change(net);
+        } else {
+            post_set(net, c, ci::FORWARDING, ifindex(t));
+        }
     }
     drop(rtnl);
     Ok(())

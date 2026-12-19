@@ -22,11 +22,13 @@ use super::policy::{DEPRECATED_STRICT, LIBERAL, Policy, STRICT};
 use super::*;
 use crate::net::NetNamespace;
 use crate::net::device::{NetDevice, addr_assign};
+use crate::net::inet::devconf;
 use crate::net::inet::fib::{
     self, FibConfig, FibEntry, FibNhCfg, FlowKey, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
     RT_TABLE_MAIN, RTNH_F_DEAD, RTNH_F_ONLINK, RouteType,
 };
 use crate::net::inet::ifaddr::{self, IFNAMSIZ, INFINITY_LIFE_TIME, IfaLabel, InIfaddr};
+use crate::net::inet::netconf::{self, RTM_GETNETCONF};
 use crate::net::inet::nexthop::{self, NEXTHOP_GRP_TYPE_MPATH, Nexthop, NhConfig, NhKind};
 use crate::net::inet::route;
 use crate::net::ipv4::Ipv4Addr;
@@ -251,7 +253,8 @@ fn rcv_msg(
         if !matches!(
             h.ty,
             RTM_GETLINK | RTM_GETADDR | RTM_GETROUTE | RTM_GETNEIGH | RTM_GETRULE | RTM_GETNEXTHOP
-        ) {
+        ) && !(h.ty == RTM_GETNETCONF && family == AF_INET)
+        {
             crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
             return Err(KernelError::OperationNotSupported);
         }
@@ -286,6 +289,14 @@ fn rcv_msg(
                 RTM_NEWRULE => crate::net::fib_rules::newrule(&r, net, h.flags, p, nl, ext)?,
                 _ => crate::net::fib_rules::delrule(&r, net, p, nl, ext)?,
             }
+            Ok(Done::Ok)
+        }
+        RTM_GETNETCONF if family == AF_INET => {
+            let strict = sk.has_flag(sflags::STRICT_CHK);
+            reply(
+                sk,
+                netconf::get(sk.net(), p, strict, h.seq, sk.portid(), ext)?,
+            );
             Ok(Done::Ok)
         }
         RTM_NEWLINK => newlink(sk, h, p, nl, ext),
@@ -328,6 +339,8 @@ enum DumpKind {
     Rule,
     /// Nexthop objects (filtered by family, oif, groups_only)
     Nexthop(NhFilter),
+    /// IPv4 settings: the devices', then "all" and "default"
+    Netconf,
     /// Nothing (other families, RTM_F_CLONED)
     Empty,
     /// Request rejected by strict checking: DONE carries the error and
@@ -376,6 +389,10 @@ impl RtDump {
             RTM_GETNEIGH if inet => neigh_dump_kind(p, strict, &mut flags),
             RTM_GETRULE => rule_dump_kind(sk.net(), p, strict),
             RTM_GETNEXTHOP => nexthop_dump_kind(p, family, &mut flags),
+            RTM_GETNETCONF => match netconf::dump_req(p) {
+                Err(m) if strict => bad(KernelError::InvalidArgument, m),
+                _ => DumpKind::Netconf,
+            },
             _ => DumpKind::Empty,
         };
         Self {
@@ -478,6 +495,29 @@ impl DumpCb for RtDump {
                 let ns = neigh_nl::dump_neighs(&g, net, nf).map(|(b, n)| ([b, 0, 0], n));
                 self.take(nb, ns, |nb, n| {
                     neigh_nl::fill_neigh(nb, &n.info(now), RTM_NEWNEIGH, f, seq, pid)
+                })
+            }
+            DumpKind::Netconf => {
+                // Linux inet_netconf_dump_devconf
+                let g = crate::sync::rcu::read_lock();
+                let devs = net.devices_rcu(&g).map(|d| {
+                    let i = d.ifindex();
+                    ([i, 0, 0], (i.cast_signed(), &d.in_dev().cnf))
+                });
+                let fixed = [
+                    ([u32::MAX, 0, 0], (netconf::IFINDEX_ALL, &net.devconf_all)),
+                    (
+                        [u32::MAX, 1, 0],
+                        (netconf::IFINDEX_DEFAULT, &net.devconf_dflt),
+                    ),
+                ];
+                self.take(nb, devs.chain(fixed), |nb, (ifindex, c)| {
+                    let c = netconf::About {
+                        ifindex,
+                        cnf: Some(c),
+                        which: netconf::Which::All,
+                    };
+                    netconf::fill(nb, c, netconf::RTM_NEWNETCONF, f, seq, pid)
                 })
             }
             DumpKind::Rule => {
@@ -1219,8 +1259,8 @@ fn create_veth(
 
 /// Linux validate_linkmsg: hardware addresses at least the device's
 /// length (6: hk links are Ethernet-like), GSO/GRO limits within the
-/// device's TSO limits and GRO_MAX_SIZE, IFLA_AF_SPEC of known families
-/// (AF_INET, AF_INET6; Linux rtnl_af_lookup, EAFNOSUPPORT)
+/// device's TSO limits and GRO_MAX_SIZE, IFLA_AF_SPEC for AF_INET only
+/// (Linux rtnl_af_lookup, EAFNOSUPPORT), its values as their policy says
 fn validate_linkmsg(dev: &NetDevice, a: &Attrs<'_>, ext: &ExtAck) -> Result<(), KernelError> {
     use crate::net::device::gso;
     for t in [IFLA_ADDRESS, IFLA_BROADCAST] {
@@ -1255,10 +1295,12 @@ fn validate_linkmsg(dev: &NetDevice, a: &Attrs<'_>, ext: &ExtAck) -> Result<(), 
         }
     }
     if let Some(b) = a.get(IFLA_AF_SPEC) {
-        for (af, _) in nested(b)? {
-            if af != u16::from(AF_INET) && af != u16::from(AF_INET6) {
+        for (af, b) in nested(b)? {
+            // hk has no IPv6: no such ops (Linux rtnl_af_lookup)
+            if af != u16::from(AF_INET) {
                 return Err(KernelError::AddressFamilyNotSupported);
             }
+            devconf::validate_link_af(b, ext)?;
         }
     }
     Ok(())
@@ -1415,10 +1457,10 @@ fn do_setlink(
         nested(b)?;
         return Err(OperationNotSupported);
     }
-    // No per-family link settings (Linux inet/inet6 set_link_af:
-    // devconf)
-    if a.get(IFLA_AF_SPEC).is_some_and(|b| !b.is_empty()) {
-        return Err(OperationNotSupported);
+    // Checked by validate_linkmsg
+    for (_, b) in nested(a.get(IFLA_AF_SPEC).unwrap_or_default())? {
+        devconf::set_link_af(r, active_net, dev, b, ext)?;
+        notify = true;
     }
     // No device supports proto_down (Linux do_set_proto_down)
     if a.has(IFLA_PROTO_DOWN) || a.has(IFLA_PROTO_DOWN_REASON) {
@@ -1596,7 +1638,7 @@ pub fn notify_dellink(net: &NetNamespace, dev: &NetDevice) {
 
 /// Send a notification to `group`, and back to the requester when it
 /// asked (NLM_F_ECHO; Linux rtnl_notify -> nlmsg_notify)
-fn rtnl_notify(net: &NetNamespace, data: Vec<u8>, group: u32, nl: NlInfo) {
+pub fn rtnl_notify(net: &NetNamespace, data: Vec<u8>, group: u32, nl: NlInfo) {
     // Linux rtnl_notify(GFP_KERNEL): no lock held here
     let skb = kernel_skb(data, group);
     notify(net, NETLINK_ROUTE, skb, nl.portid, nl.report, Gfp::KERNEL);
