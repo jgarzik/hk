@@ -99,6 +99,8 @@ pub struct SkBuff {
     /// What is known of the transport checksum (Linux ip_summed,
     /// csum_offset); set with `net/csum.rs`
     pub ip_summed: crate::net::csum::Summed,
+    /// The packets it stands for, if more than one (`net/gso.rs`)
+    pub gso: crate::net::gso::Gso,
     /// The sender saw forward progress: the next hop's neighbour entry
     /// is confirmed as the packet goes out (Linux dst_pending_confirm,
     /// skb_set_dst_pending_confirm; sock_confirm_neigh)
@@ -257,6 +259,27 @@ impl SkBuff {
     /// caller charges it.
     pub fn add_frag(&mut self, f: Frag, gfp: Gfp) -> Result<(), Frag> {
         self.d.add_frag(f, gfp)
+    }
+
+    /// An skb like this one, charged to the same socket, of `hdr` and
+    /// `n` bytes from `off` on: fragments by reference if `sg`, else all
+    /// copied into its head. Not a GSO skb, its checksum unknown (Linux
+    /// one turn of skb_segment)
+    pub fn segment(
+        &self,
+        hdr: &[u8],
+        off: usize,
+        n: usize,
+        sg: bool,
+        gfp: Gfp,
+    ) -> Option<Box<Self>> {
+        let d = self.d.segment(TX_HEADROOM, hdr, off, n, sg, gfp)?;
+        let mut s = self.with_data(d);
+        s.truesize = s.d.capacity() + s.d.data_len() + core::mem::size_of::<Self>();
+        s.gso = crate::net::gso::Gso::default();
+        s.ip_summed = crate::net::csum::Summed::None;
+        s.sk = self.sk.as_ref().map(|c| c.another(s.truesize));
+        try_box_gfp(s, gfp).ok()
     }
 
     /// Whether the next piece `p` gives out can be appended
@@ -530,9 +553,15 @@ impl SkBuff {
         }
     }
 
-    /// The data starts where a checksum left to the device does
-    pub fn mark_csum(&mut self) {
-        self.d.mark_csum();
+    /// A checksum left to the device starts `at` bytes into the data
+    pub fn mark_csum(&mut self, at: usize) {
+        self.d.mark_csum(at);
+    }
+
+    /// The marked start of the checksum, from the MAC header, or from
+    /// the data before one is marked (a frame going out)
+    pub fn d_csum_from_mac(&self) -> Option<usize> {
+        self.d.csum_from_mac()
     }
 
     /// The marked start of the checksum, from the data's
@@ -580,6 +609,7 @@ impl SkBuff {
             ip_tos: self.ip_tos,
             owner: self.owner,
             ip_summed: self.ip_summed,
+            gso: self.gso,
             dst_pending_confirm: self.dst_pending_confirm,
             ip_opt: self.ip_opt,
             sk: None,

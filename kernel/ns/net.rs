@@ -522,7 +522,7 @@ impl NetDeviceOps for LoopbackOps {
 
     fn features(&self) -> u64 {
         use crate::net::features;
-        features::SG | features::HW_CSUM | features::RXCSUM
+        features::SG | features::HW_CSUM | features::RXCSUM | features::GSO_SOFTWARE
     }
 
     fn mtu(&self) -> u32 {

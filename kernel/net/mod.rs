@@ -67,6 +67,7 @@ pub mod features;
 pub mod fib_rules;
 #[path = "core/filter.rs"]
 pub mod filter;
+pub mod gso;
 pub mod icmp;
 pub mod inet;
 pub mod ipv4;

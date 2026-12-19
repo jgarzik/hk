@@ -246,12 +246,17 @@ impl Inet {
     /// IP parameters of the next packet (Linux ip_select_ident_segs:
     /// a connected socket numbers its packets from its own counter)
     pub fn params(&self) -> IpParams {
+        self.params_segs(1)
+    }
+
+    /// `params` for an skb that stands for `segs` packets
+    pub fn params_segs(&self, segs: u16) -> IpParams {
         let connected = !self.get().daddr.is_unspecified();
         IpParams {
             tos: self.tos(),
             ttl: self.ttl(),
             pmtudisc: self.pmtudisc(),
-            id: connected.then(|| self.id.fetch_add(1, Ordering::Relaxed)),
+            id: connected.then(|| self.next_ids(segs)),
             icmp_type: None,
             confirm: false,
             anysrc: self.anysrc(),
@@ -259,6 +264,11 @@ impl Inet {
             mark: 0,
             uid: 0,
         }
+    }
+
+    /// The first of the next `n` IP IDs of a connected socket
+    pub fn next_ids(&self, n: u16) -> u16 {
+        self.id.fetch_add(n, Ordering::Relaxed)
     }
 
     /// A child (accept) inherits the options of its listener

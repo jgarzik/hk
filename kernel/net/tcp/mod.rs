@@ -492,6 +492,8 @@ fn send_segs(
     while let Some(mut skb) = out.segs.pop_front() {
         skb.set_owner_w(sk.clone());
         p.confirm = *confirm;
+        // Linux __ip_queue_xmit: ip_select_ident_segs(gso_segs)
+        p.id = p.id.map(|_| sk.inet.next_ids(skb.gso.segs.max(1)));
         if output::finish_hdr(&mut skb, t).is_none() {
             continue;
         }

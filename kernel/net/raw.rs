@@ -349,7 +349,7 @@ impl RawSock {
                 Ipv4Addr::from_be_bytes([h[12], h[13], h[14], h[15]]),
                 Ipv4Addr::from_be_bytes([h[16], h[17], h[18], h[19]]),
             );
-            let id = ipv4::select_ident(&self.sk.net, s, d, h[9]);
+            let id = ipv4::select_ident(&self.sk.net, s, d, h[9], 1);
             h[4..6].copy_from_slice(&id.to_be_bytes());
         }
         h[10] = 0;

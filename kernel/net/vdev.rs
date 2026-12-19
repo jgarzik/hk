@@ -103,7 +103,7 @@ impl NetDeviceOps for DummyOps {
 
     fn features(&self) -> u64 {
         // Linux dummy_setup
-        features::SG | features::HW_CSUM
+        features::SG | features::HW_CSUM | features::GSO_SOFTWARE
     }
 
     fn max_mtu(&self) -> u32 {
@@ -180,7 +180,9 @@ impl VethOps {
 /// __is_skb_forwardable)
 fn is_skb_forwardable(dev: &NetDevice, skb: &SkBuff) -> bool {
     const VLAN_HLEN: usize = 4;
-    dev.is_up() && skb.len() <= dev.mtu() as usize + ETH_HLEN + VLAN_HLEN
+    // "don't care for length since it could be forwarded without TSO
+    // segmentation"
+    dev.is_up() && (skb.gso.is_gso() || skb.len() <= dev.mtu() as usize + ETH_HLEN + VLAN_HLEN)
 }
 
 /// What a frame carried to another device forgets (Linux
@@ -224,7 +226,7 @@ impl NetDeviceOps for VethOps {
 
     fn features(&self) -> u64 {
         // Linux VETH_FEATURES
-        features::SG | features::HW_CSUM | features::RXCSUM
+        features::SG | features::HW_CSUM | features::RXCSUM | features::GSO_SOFTWARE
     }
 
     fn mtu(&self) -> u32 {

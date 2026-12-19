@@ -236,8 +236,15 @@ fn idents_reserve(hash: u32, segs: u32) -> u32 {
 }
 
 /// IP id for a datagram without a connected socket's counter (Linux
-/// __ip_select_ident: per-destination bucket chosen by a keyed hash)
-pub fn select_ident(net: &NetNamespace, saddr: Ipv4Addr, daddr: Ipv4Addr, proto: u8) -> u16 {
+/// __ip_select_ident: per-destination bucket chosen by a keyed hash);
+/// the first of `segs`, one for each packet of a GSO skb
+pub fn select_ident(
+    net: &NetNamespace,
+    saddr: Ipv4Addr,
+    daddr: Ipv4Addr,
+    proto: u8,
+    segs: u16,
+) -> u16 {
     let h = crate::net::inet::port::siphash(
         net.ip_id_key,
         &[
@@ -245,7 +252,7 @@ pub fn select_ident(net: &NetNamespace, saddr: Ipv4Addr, daddr: Ipv4Addr, proto:
             u64::from(proto),
         ],
     );
-    idents_reserve(h as u32, 1) as u16
+    idents_reserve(h as u32, u32::from(segs)) as u16
 }
 
 /// Compute IP checksum
@@ -342,6 +349,9 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
         return ip_local_deliver(skb);
     }
     // Linux ip_local_deliver -> ip_defrag
+    // A fragment stands for itself: a datagram put together from some
+    // that claim a segment size would lie about it
+    skb.gso = crate::net::gso::Gso::default();
     if let Defrag::Whole(whole) = net.frags.add(&net, skb) {
         net.mib.ip.inc(IPSTATS_MIB_REASMOKS);
         ip_local_deliver(whole);
@@ -364,7 +374,8 @@ fn ip_rcv_core(net: &NetNamespace, skb: &mut SkBuff) -> Option<usize> {
         return None;
     }
     // Linux: InNoECTPkts + the ECN field
-    ip.inc(IPSTATS_MIB_NOECTPKTS + usize::from(h[1] & 3));
+    let segs = u64::from(skb.gso.segs.max(1));
+    ip.add(IPSTATS_MIB_NOECTPKTS + usize::from(h[1] & 3), segs);
     let ihl = ((h[0] & 0x0f) as usize) * 4;
     if !skb.may_pull(ihl) {
         ip.inc(IPSTATS_MIB_INHDRERRORS);
@@ -653,7 +664,8 @@ pub fn ip_send_rt(
     let hlen = IP_HLEN_MIN + optlen;
     let tot_len = hlen + skb.len();
     let mtu = p.mtu(rt);
-    let frag = tot_len > mtu;
+    // Packets of a GSO skb are fragmented, not the skb
+    let frag = skb.network_seglen(hlen) > mtu;
     if tot_len > u16::MAX as usize || (frag && !p.may_frag()) {
         return Err(KernelError::MessageTooLong);
     }
@@ -661,7 +673,7 @@ pub fn ip_send_rt(
     let id = match p.id {
         Some(id) => id,
         None if df => 0,
-        None => select_ident(net, saddr, rt.daddr, protocol),
+        None => select_ident(net, saddr, rt.daddr, protocol, skb.gso.segs.max(1)),
     };
     let h = skb.push(hlen).ok_or(KernelError::NoBufferSpace)?;
     h[0] = 0x40 | (hlen / 4) as u8;
@@ -711,6 +723,43 @@ pub fn ip_output(
     if rt.rtype == crate::net::inet::fib::RouteType::Broadcast && !rt.dev.is_loopback() {
         bcast_loopback(&skb);
     }
+    if skb.gso.is_gso() {
+        return ip_finish_output_gso(net, rt, skb, mtu);
+    }
+    ip_fragment(net, rt, skb, mtu)
+}
+
+/// A GSO skb goes out whole if its packets fit `mtu`, else it is cut up
+/// here and each packet fragmented (Linux ip_finish_output_gso)
+fn ip_finish_output_gso(
+    net: &NetNamespace,
+    rt: &route::Rtable,
+    mut skb: Box<SkBuff>,
+    mtu: usize,
+) -> Result<(), KernelError> {
+    use crate::net::features;
+    let h = crate::net::gso::headers(&mut skb, 0)?;
+    if h.len + usize::from(skb.gso.size) <= mtu {
+        return ip_finish_output2(net, rt, skb);
+    }
+    let f = rt.dev.features() & !features::GSO_SOFTWARE;
+    let mut q = crate::net::gso::segment(&mut skb, 0, f, Gfp::ATOMIC)?;
+    let mut r = Ok(());
+    while let Some(s) = q.pop_front() {
+        if let Err(e) = ip_fragment(net, rt, s, mtu) {
+            r = Err(e);
+        }
+    }
+    r
+}
+
+/// One packet, in fragments if it exceeds `mtu` (Linux ip_fragment)
+fn ip_fragment(
+    net: &NetNamespace,
+    rt: &route::Rtable,
+    mut skb: Box<SkBuff>,
+    mtu: usize,
+) -> Result<(), KernelError> {
     if skb.len() <= mtu {
         return ip_finish_output2(net, rt, skb);
     }

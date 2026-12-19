@@ -43,6 +43,8 @@
 //!   run in the receive path (softnet or an inline backlog flush) and in
 //!   `dev_queue_xmit` callers, with no lock held by this module.
 
+use crate::mm::page_alloc::Gfp;
+use crate::util::error::KernelError;
 use crate::util::kalloc::arc_nofail;
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -57,12 +59,16 @@ use crate::net::csum::Summed;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, PktType};
 use crate::net::features;
+use crate::net::gso::{self, Gso};
 use crate::net::skb::data::View;
-use crate::net::skb::{SkBuff, SkbQueue};
+use crate::net::skb::{SkBuff, SkbHead, SkbQueue};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::kthread::KThread;
 use crate::task::percpu::cpu_has_scheduler;
+
+/// IPv4's EtherType
+const ETH_P_IP: u16 = 0x0800;
 
 /// Default NAPI weight (Linux NAPI_POLL_WEIGHT)
 pub const NAPI_POLL_WEIGHT: usize = 64;
@@ -90,6 +96,10 @@ pub struct Tap<'a> {
     pub owner: usize,
     /// `SkBuff::ip_summed`
     pub ip_summed: Summed,
+    /// Where a checksum left to the device starts in the frame
+    pub csum_start: Option<usize>,
+    /// `SkBuff::gso`
+    pub gso: Gso,
     /// skb->protocol of a frame a packet socket sent (it may differ
     /// from the frame's EtherType, or be 0); None: the frame's
     pub protocol: Option<u16>,
@@ -716,6 +726,8 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
             pkt_type: skb.pkt_type,
             owner: 0,
             ip_summed: skb.ip_summed,
+            csum_start: skb.csum_from_mac(),
+            gso: skb.gso,
             mark: skb.mark,
             priority: skb.priority,
             protocol: None,
@@ -733,40 +745,74 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
     }
 }
 
-/// Make a frame one its device takes (Linux validate_xmit_skb): in one
+/// The frames `skb` makes for its device (Linux validate_xmit_skb):
+/// itself, with a checked GSO state if the device cuts it up, in one
 /// piece without NETIF_F_SG, its checksum done without NETIF_F_HW_CSUM;
-/// false without memory or if its checksum lies outside it
-fn validate_xmit_skb(skb: &mut SkBuff, dev: &NetDevice) -> bool {
-    let f = dev.features();
-    (f & features::SG != 0 || skb.linearize())
-        && (f & features::HW_CSUM != 0 || skb.checksum_help())
+/// or, for a GSO skb beyond the device, the packets it stands for. An
+/// error (no memory, headers that do not match) leaves nothing to send.
+fn validate_xmit_skb(
+    mut skb: Box<SkBuff>,
+    dev: &NetDevice,
+) -> Result<SkbHead<Box<SkBuff>>, KernelError> {
+    let mut f = dev.features();
+    if skb.gso.is_gso() {
+        if skb.view().be16(12) != Some(ETH_P_IP) {
+            // Linux skb_mac_gso_segment: no such offload
+            return Err(KernelError::ProtocolNotSupported);
+        }
+        gso::validate(&mut skb, ethernet::ETH_HLEN)?;
+        if !dev.gso_fits(&skb) {
+            f &= !features::GSO_SOFTWARE;
+        }
+        if !gso::dev_can(&skb, f) {
+            return gso::segment(&mut skb, ethernet::ETH_HLEN, f, Gfp::ATOMIC);
+        }
+    }
+    if (f & features::SG == 0 && !skb.linearize())
+        || (f & features::HW_CSUM == 0 && !skb.checksum_help())
+    {
+        return Err(KernelError::OutOfMemory);
+    }
+    let mut q = SkbHead::new();
+    q.push_back(skb);
+    Ok(q)
 }
 
 /// Transmit a frame on `skb.dev` (Linux `dev_queue_xmit`; no qdisc).
 /// `skb.data()` starts at the link-layer header. The taps see it as
 /// PACKET_OUTGOING, as the device gets it (Linux xmit_one's
-/// dev_queue_xmit_nit), if the device is up.
-pub fn dev_queue_xmit(mut skb: Box<SkBuff>) -> Result<(), crate::util::error::KernelError> {
-    let dev: Arc<NetDevice> = skb
-        .dev
-        .clone()
-        .ok_or(crate::util::error::KernelError::NoDevice)?;
-    if dev.is_up() {
-        if !validate_xmit_skb(&mut skb, &dev) {
-            dev.stats.inc_tx_dropped();
-            return Err(crate::util::error::KernelError::OutOfMemory);
-        }
-        deliver_taps(&Tap {
-            dev: &dev,
-            frame: skb.view(),
-            pkt_type: PktType::Outgoing,
-            owner: skb.owner,
-            ip_summed: skb.ip_summed,
-            mark: skb.mark,
-            priority: skb.priority,
-            protocol: (skb.owner != 0).then(|| skb.protocol.to_be()),
-        });
+/// dev_queue_xmit_nit), if the device is up. The skb is gone either way:
+/// of a GSO skb sent as several frames, the rest still go out after one
+/// is dropped, and the last error is reported.
+pub fn dev_queue_xmit(skb: Box<SkBuff>) -> Result<(), KernelError> {
+    let dev: Arc<NetDevice> = skb.dev.clone().ok_or(KernelError::NoDevice)?;
+    if !dev.is_up() {
+        return dev.xmit(skb);
     }
+    let mut q = validate_xmit_skb(skb, &dev).inspect_err(|_| dev.stats.inc_tx_dropped())?;
+    let mut r = Ok(());
+    while let Some(s) = q.pop_front() {
+        if let Err(e) = xmit_one(s, &dev) {
+            r = Err(e);
+        }
+    }
+    r
+}
+
+/// A frame to the taps, then to the driver (Linux xmit_one)
+fn xmit_one(skb: Box<SkBuff>, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
+    deliver_taps(&Tap {
+        dev,
+        frame: skb.view(),
+        pkt_type: PktType::Outgoing,
+        owner: skb.owner,
+        ip_summed: skb.ip_summed,
+        csum_start: skb.csum_from_mac(),
+        gso: skb.gso,
+        mark: skb.mark,
+        priority: skb.priority,
+        protocol: (skb.owner != 0).then(|| skb.protocol.to_be()),
+    });
     dev.xmit(skb)
 }
 

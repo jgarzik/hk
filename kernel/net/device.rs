@@ -740,6 +740,13 @@ impl NetDevice {
         self.features
     }
 
+    /// A GSO skb is within what the administrator lets the device have
+    /// (Linux gso_within_dev_limits)
+    pub fn gso_fits(&self, skb: &SkBuff) -> bool {
+        u32::from(skb.gso.segs) <= self.gso(gso::GSO_MAX_SEGS_I)
+            && skb.len() < self.gso(gso::GSO_IPV4_MAX_SIZE_I) as usize
+    }
+
     /// GSO/GRO limit `i` (`gso::*` index)
     pub fn gso(&self, i: usize) -> u32 {
         self.gso[i].load(Ordering::Relaxed)

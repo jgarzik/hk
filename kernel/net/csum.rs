@@ -37,8 +37,23 @@ impl SkBuff {
     /// bytes in, holds its pseudo header's sum: the rest is left to the
     /// device (Linux CHECKSUM_PARTIAL, as __tcp_v4_send_check sets it)
     pub fn csum_partial(&mut self, off: u16) {
-        self.mark_csum();
+        self.csum_partial_at(0, off);
+    }
+
+    /// [`Self::csum_partial`] for a transport header `th` bytes into
+    /// the data
+    pub fn csum_partial_at(&mut self, th: usize, off: u16) {
+        self.mark_csum(th);
         self.ip_summed = Summed::Partial(off);
+    }
+
+    /// Where the checksum left to the device starts in the frame, its
+    /// link header being at or before the data
+    pub fn csum_from_mac(&self) -> Option<usize> {
+        match self.ip_summed {
+            Summed::Partial(_) => self.d_csum_from_mac(),
+            _ => None,
+        }
     }
 
     /// The receiver need not verify the checksum of the header at its

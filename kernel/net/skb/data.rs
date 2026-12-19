@@ -69,6 +69,29 @@ impl Frags {
         self.v[..self.n].iter().flatten()
     }
 
+    /// The `n` bytes from `off` on, by reference
+    fn range(&self, mut off: usize, mut n: usize) -> Self {
+        let mut r = Self::default();
+        for f in self.iter() {
+            if off >= f.len() {
+                off -= f.len();
+                continue;
+            }
+            if n == 0 {
+                break;
+            }
+            let mut g = f.clone();
+            g.advance(off);
+            g.truncate(n);
+            off = 0;
+            n -= g.len();
+            // No join: at most as many as here
+            r.v[r.n] = Some(g);
+            r.n += 1;
+        }
+        r
+    }
+
     /// Append `f`, into the last one if it continues it; handed back
     /// when the list is full
     fn push(&mut self, f: Frag) -> Result<(), Frag> {
@@ -422,15 +445,22 @@ impl SkbData {
         self.nh = None;
     }
 
-    /// The data starts where the checksum does
-    pub fn mark_csum(&mut self) {
-        self.csum = Some(self.data);
+    /// The checksum starts `at` bytes into the linear part; unmarked
+    /// past its end
+    pub fn mark_csum(&mut self, at: usize) {
+        self.csum = (at <= self.headlen()).then_some(self.data + at);
     }
 
     /// The checksum's start from the data's (Linux
     /// skb_checksum_start_offset); None if unmarked or before it
     pub fn csum_offset(&self) -> Option<usize> {
         self.csum?.checked_sub(self.data)
+    }
+
+    /// The checksum's start from the MAC header, or from the data if
+    /// there is none
+    pub fn csum_from_mac(&self) -> Option<usize> {
+        self.csum?.checked_sub(self.mac.unwrap_or(self.data))
     }
 
     /// The packet from its MAC header, if marked
@@ -880,6 +910,37 @@ impl SkbData {
         c.frags = self.frags.clone();
         c.data_len = self.data_len;
         Some(c)
+    }
+
+    /// A packet of `hdr` and the `n` bytes from `off` on, behind
+    /// `headroom` bytes: linear bytes are copied, fragments shared if
+    /// `sg`, else copied too (Linux one turn of skb_segment); None
+    /// without memory or past the end
+    pub fn segment(
+        &self,
+        headroom: usize,
+        hdr: &[u8],
+        off: usize,
+        n: usize,
+        sg: bool,
+        gfp: Gfp,
+    ) -> Option<Self> {
+        if off.checked_add(n)? > self.len() {
+            return None;
+        }
+        let hl = self.headlen();
+        let lin = if sg { n.min(hl.saturating_sub(off)) } else { n };
+        let mut s = Self::alloc(headroom, hdr.len() + lin, gfp)?;
+        s.put(hdr.len())?.copy_from_slice(hdr);
+        if lin != 0 && !self.view().copy_bits(off, s.put(lin)?) {
+            return None;
+        }
+        if let (true, Some(f)) = (lin < n, self.frags.as_ref()) {
+            let r = f.range((off + lin).saturating_sub(hl), n - lin);
+            s.frags = Some(try_arc_gfp(r, gfp).ok()?);
+            s.data_len = n - lin;
+        }
+        Some(s)
     }
 }
 
