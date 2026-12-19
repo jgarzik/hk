@@ -381,7 +381,7 @@ fn icmp_reply(
     let saddr = if skb.ip_bcast { Ipv4Addr(0) } else { dst };
     // Linux icmp_reply: the request's options echoed (none sent if
     // they cannot be), a source route followed back
-    let Some(opt) = echo_opts(net, skb.network_packet(), &skb.ip_opt) else {
+    let Some(opt) = echo_opts(net, skb.network_view().map(|v| v.head()), &skb.ip_opt) else {
         return;
     };
     let opt = ipv4::TxOpt::of(Some(opt), src);
@@ -403,7 +403,9 @@ fn icmp_reply(
         net.mib.out_discard();
         return;
     }
-    let h = out.data_mut();
+    let Some(h) = out.head_mut() else {
+        return;
+    };
     h[0] = ty;
     h[1] = code;
     h[2] = 0;
@@ -593,7 +595,7 @@ impl<'a> Offender<'a> {
     /// A received packet whose IP header was marked
     pub fn of(skb: &'a SkBuff) -> Option<Self> {
         Some(Self {
-            pkt: skb.network_packet()?,
+            pkt: skb.network_view()?.linear(),
             in_lo: skb.dev.as_ref().is_some_and(|d| d.is_loopback()),
             host: skb.pkt_type == PktType::Host,
             bcast: skb.ip_bcast,
@@ -731,7 +733,9 @@ fn xmit(
         return;
     }
     let c = ip_checksum(skb.data());
-    skb.data_mut()[2..4].copy_from_slice(&c.to_be_bytes());
+    if let Some(h) = skb.head_mut() {
+        h[2..4].copy_from_slice(&c.to_be_bytes());
+    }
     skb.saddr = Some(rt.saddr);
     skb.daddr = Some(rt.daddr);
     if ipv4::ip_send_rt(net, rt, skb, IPPROTO_ICMP, p).is_err() {
@@ -818,7 +822,7 @@ pub fn icmp_send_echo(
         .ok_or(KernelError::NoBufferSpace)?;
     skb.put_slice(payload).ok_or(KernelError::NoBufferSpace)?;
     let c = ip_checksum(skb.data());
-    skb.data_mut()[2..4].copy_from_slice(&c.to_be_bytes());
+    skb.head_mut().ok_or(KernelError::NoBufferSpace)?[2..4].copy_from_slice(&c.to_be_bytes());
     skb.daddr = Some(dest);
     ipv4::ip_queue_xmit(net, skb, IPPROTO_ICMP, IpParams::default())
 }

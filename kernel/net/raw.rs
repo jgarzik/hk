@@ -339,7 +339,7 @@ impl RawSock {
         skb.put_slice(data).ok_or(KernelError::NoBufferSpace)?;
         skb.dst_pending_confirm = confirm;
         (skb.mark, skb.priority) = (c.sockc.mark, c.sockc.priority);
-        let h = skb.data_mut();
+        let h = skb.head_mut().ok_or(KernelError::NoBufferSpace)?;
         if h[12..16] == [0; 4] {
             h[12..16].copy_from_slice(&rt.saddr.to_be_bytes());
         }
@@ -835,7 +835,7 @@ pub fn raw_deliver(net: &NetNamespace, skb: &SkBuff) -> bool {
         let Some(mut c) = skb.clone_gfp(Gfp::ATOMIC) else {
             return;
         };
-        if c.push(nhoff).is_none() {
+        if c.unpull(nhoff).is_none() {
             return;
         }
         if !s.sk.filter_trim_cap(&mut c, 1, 0x0800) {

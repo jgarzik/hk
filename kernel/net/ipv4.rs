@@ -447,7 +447,12 @@ fn ip_rcv_options(
     };
     let at = |a| net.fib.addr_type(a);
     let rcv = options::Rcv { spec_dst: &spec };
-    let m = match options::compile(&mut skb.data_mut()[..ihl], &rcv, &at) {
+    // A clone may share the header (Linux ip_rcv_options: skb_cow)
+    let Some(h) = skb.head_mut() else {
+        net.mib.ip.inc(IPSTATS_MIB_INDISCARDS);
+        return false;
+    };
+    let m = match options::compile(&mut h[..ihl], &rcv, &at) {
         Ok(m) => m,
         Err(pp) => {
             net.mib.ip.inc(IPSTATS_MIB_INHDRERRORS);
@@ -460,8 +465,9 @@ fn ip_rcv_options(
             return false;
         }
     };
-    if m.is_changed {
-        let h = skb.data_mut();
+    if m.is_changed
+        && let Some(h) = skb.head_mut()
+    {
         h[10] = 0;
         h[11] = 0;
         let c = ip_checksum(&h[..ihl]);
@@ -810,7 +816,7 @@ pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelErro
         f.put_slice(hdr).ok_or(KernelError::OutOfMemory)?;
         f.put_slice(&payload[off..off + len])
             .ok_or(KernelError::OutOfMemory)?;
-        let h = f.data_mut();
+        let h = f.head_mut().ok_or(KernelError::OutOfMemory)?;
         h[2..4].copy_from_slice(&((ihl + len) as u16).to_be_bytes());
         let fo = (off / 8) as u16 | if more { 0x2000 } else { 0 };
         h[6..8].copy_from_slice(&fo.to_be_bytes());

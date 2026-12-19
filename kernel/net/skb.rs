@@ -1,26 +1,16 @@
 //! Network Buffer (SkBuff)
 //!
-//! This module implements the network buffer structure, equivalent to
-//! Linux's sk_buff. It provides efficient packet manipulation with
-//! the head/data/tail/end pointer model.
+//! Linux's sk_buff: a packet's bytes ([`data::SkbData`]: a linear head
+//! and page fragments, both shared between clones) and what each layer
+//! knows about it, which every clone has its own copy of.
 //!
-//! ## Memory Layout
+//! ## Linear or paged
 //!
-//! ```text
-//! +-------+------+------+-------+
-//! | head  | data |      | tail  | end
-//! +-------+------+------+-------+
-//!    ^       ^              ^       ^
-//!    |       |              |       |
-//!    |       +- start of    |       +- end of buffer
-//!    |          packet data |
-//!    |                      +- end of packet data
-//!    +- start of buffer
-//!
-//! Headroom: head..data (for pushing headers)
-//! Data:     data..tail (actual packet data)
-//! Tailroom: tail..end  (for appending data)
-//! ```
+//! `head` is the linear part, `data` the whole packet and only for an
+//! skb that is linear by construction: it panics on one with fragments
+//! (a kernel bug, like Linux's skb_over_panic) instead of passing a part
+//! for the whole. Code that may meet fragments brings what it parses
+//! into the head (`may_pull`) or walks the packet (`view`).
 //!
 //! ## Queues
 //!
@@ -33,7 +23,9 @@
 //! skb->users). Queueing never allocates. An skb taken off under the
 //! lock is dropped after it (its device reference may be the last).
 
-use crate::util::kalloc::{try_box, with_gfp};
+pub mod data;
+
+use crate::util::kalloc::{try_arc_gfp_with, try_box_gfp};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -43,6 +35,7 @@ use crate::sync::spin::{Mutex, MutexGuard};
 use crate::util::list::{Link, ListPtr, OwnedList, Owner, PtrList};
 use crate::util::rbtree::{RbNode, RbRoot};
 
+use self::data::{SkbData, View};
 use crate::net::af_inet::RxInfo;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{EtherType, PktType};
@@ -60,10 +53,6 @@ pub const MAX_SKB_SIZE: usize = 65536 + 512;
 pub const TX_HEADROOM: usize = 14 + 60 + 60;
 
 /// Network buffer - equivalent to Linux sk_buff
-///
-/// # Invariants
-/// `data <= tail <= buf.len()`; `mac` and `nh`, when set, are at most
-/// `tail` (moving `tail` below one clears it).
 #[derive(Default)]
 pub struct SkBuff {
     /// Its link on a queue (Linux skb->next/prev)
@@ -73,13 +62,8 @@ pub struct SkBuff {
     /// Its node in a TCP socket's out-of-order or retransmit tree
     /// (Linux skb->rbnode); an skb is on one list or tree at a time
     rb: RbNode,
-    /// The buffer: headroom, packet data, tailroom (a Vec so a message
-    /// built in one is adopted whole, `from_vec`)
-    buf: Vec<u8>,
-    /// Start of the packet data (moves with push/pull)
-    data: usize,
-    /// End of the packet data (moves with put/trim)
-    tail: usize,
+    /// The packet's bytes and header marks
+    d: SkbData,
     /// Bytes charged to a socket buffer for it (Linux skb->truesize):
     /// the buffer and the skb itself as allocated; TCP's send skbs
     /// count their header room, then the payload copied in
@@ -125,10 +109,6 @@ pub struct SkBuff {
     /// Run when the skb is freed or orphaned (Linux skb->destructor
     /// with skb->sk: a TX ring frame's completion); not cloned
     pub destructor: Option<Box<dyn SkbDestructor>>,
-    /// Start of the MAC header in the buffer (None until received)
-    mac: Option<usize>,
-    /// Start of the IP header of a received packet (None until marked)
-    nh: Option<usize>,
     /// Arrival time, CLOCK_REALTIME ns (Linux skb->tstamp, a ktime_t;
     /// 0: not stamped yet, the receiving socket stamps it as it queues);
     /// of an skb TCP sent, when it last went out, monotonic ns (Linux
@@ -228,17 +208,13 @@ impl SkBuff {
         if total_size > MAX_SKB_SIZE {
             return None;
         }
-        with_gfp(gfp, || {
-            let buf = crate::util::kmem::try_vec(total_size, 0u8).ok()?;
-            try_box(Self {
-                truesize: buf.capacity() + core::mem::size_of::<Self>(),
-                buf,
-                data: headroom,
-                tail: headroom,
-                ..Default::default()
-            })
-            .ok()
-        })
+        let d = SkbData::alloc(headroom, data_len, gfp)?;
+        let skb = Self {
+            truesize: d.capacity() + core::mem::size_of::<Self>(),
+            d,
+            ..Default::default()
+        };
+        try_box_gfp(skb, gfp).ok()
     }
 
     /// Allocate an skb for transmitting `data_len` bytes, with headroom
@@ -257,7 +233,7 @@ impl SkBuff {
             return Some(());
         }
         let need = self.len().checked_add(n)?;
-        let room = MAX_SKB_SIZE.checked_sub(self.data)?;
+        let room = MAX_SKB_SIZE.checked_sub(self.headroom())?;
         if need > room {
             return None;
         }
@@ -267,153 +243,138 @@ impl SkBuff {
             .min(max)
             .min(room)
             .max(need);
-        let extra = self.data + want - self.buf.len();
-        with_gfp(gfp, || crate::util::kmem::try_reserve(&mut self.buf, extra)).ok()?;
-        self.buf.resize(self.data + want, 0);
-        Some(())
+        let (headroom, more) = (self.headroom(), want - self.len());
+        self.d.expand_head(headroom, more, gfp).then_some(())
     }
 
     /// Give back the buffer around the data beyond `headroom` before it
     /// once more than `slack` bytes would go: the data move to a buffer
     /// that fits, allocated under `gfp` (Linux frees the frags
-    /// tcp_trim_head and tcp_fragment leave unused); header marks are
-    /// dropped. False without memory (unchanged).
+    /// tcp_trim_head and tcp_fragment leave unused). False without
+    /// memory (unchanged).
     pub fn compact(&mut self, headroom: usize, slack: usize, gfp: Gfp) -> bool {
-        let waste = self.data.saturating_sub(headroom) + self.tailroom();
-        if waste <= slack {
-            return true;
-        }
-        let h = headroom.min(self.data);
-        let Ok(mut v) = with_gfp(gfp, || crate::util::kmem::try_vec(h + self.len(), 0u8)) else {
-            return false;
-        };
-        v[h..].copy_from_slice(self.data());
-        self.tail = h + self.len();
-        self.data = h;
-        self.buf = v;
-        self.mac = None;
-        self.nh = None;
-        true
+        let waste = self.headroom().saturating_sub(headroom) + self.tailroom();
+        waste <= slack || self.d.expand_head(headroom.min(self.headroom()), 0, gfp)
     }
 
-    /// Get current data length
+    /// The packet's length (Linux skb->len)
     #[inline]
     pub fn len(&self) -> usize {
-        self.tail - self.data
+        self.d.len()
     }
 
-    /// Check if buffer is empty
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Get headroom (space before data)
+    /// Bytes in the linear part (Linux skb_headlen)
+    #[inline]
+    pub fn headlen(&self) -> usize {
+        self.d.headlen()
+    }
+
+    /// Room before the data
     #[inline]
     pub fn headroom(&self) -> usize {
-        self.data
+        self.d.headroom()
     }
 
-    /// Get tailroom (space after tail)
+    /// Room after the data: none with fragments
     #[inline]
     pub fn tailroom(&self) -> usize {
-        self.buf.len() - self.tail
+        self.d.tailroom()
     }
 
-    /// Get the data as a byte slice
+    /// The linear part of the packet
     #[inline]
+    pub fn head(&self) -> &[u8] {
+        self.d.head()
+    }
+
+    /// The whole packet, linear or not
+    pub fn view(&self) -> View<'_> {
+        self.d.view()
+    }
+
+    /// The whole packet of an skb that is linear by construction; panics
+    /// on one with fragments
+    #[inline]
+    #[track_caller]
     pub fn data(&self) -> &[u8] {
-        &self.buf[self.data..self.tail]
+        assert!(self.d.data_len() == 0, "skb: data() of a paged skb");
+        self.d.head()
     }
 
-    /// Get the data as a mutable byte slice
+    /// The linear part to write, made this skb's own first if a clone
+    /// shares it (Linux skb_ensure_writable; GFP_ATOMIC); None without
+    /// memory
     #[inline]
-    pub fn data_mut(&mut self) -> &mut [u8] {
-        &mut self.buf[self.data..self.tail]
+    pub fn head_mut(&mut self) -> Option<&mut [u8]> {
+        if !self.d.cow_head(0, Gfp::ATOMIC) {
+            return None;
+        }
+        self.d.head_mut()
     }
 
-    /// Get raw data pointer
+    /// The first `n` bytes are in the linear part (Linux pskb_may_pull);
+    /// false if the packet is shorter or without memory
     #[inline]
-    pub fn data_ptr(&self) -> *const u8 {
-        self.data().as_ptr()
-    }
-
-    /// Get raw data pointer (mutable)
-    #[inline]
-    pub fn data_ptr_mut(&mut self) -> *mut u8 {
-        self.data_mut().as_mut_ptr()
+    #[must_use]
+    pub fn may_pull(&mut self, n: usize) -> bool {
+        self.d.may_pull(n)
     }
 
     /// Reserve headroom (call before adding data): moves the (empty) data
     /// forward; clamped to the buffer
     pub fn reserve(&mut self, len: usize) {
         debug_assert!(self.is_empty(), "reserve called on non-empty skb");
-        let at = self.tail.saturating_add(len).min(self.buf.len());
-        // INVARIANT: data == tail <= buf.len()
-        self.data = at;
-        self.tail = at;
+        let n = len.min(self.tailroom());
+        if self.d.put(n).is_some() {
+            let _ = self.d.pull(n);
+        }
     }
 
-    /// Push header - prepend bytes to the front
-    ///
-    /// Moves the data pointer backward, returns slice to fill.
-    /// Used for adding headers (Ethernet, IP, TCP).
+    /// `len` more bytes before the data, to fill with a header (Linux
+    /// skb_cow_head + skb_push); None without headroom or memory
     pub fn push(&mut self, len: usize) -> Option<&mut [u8]> {
-        if self.headroom() < len {
-            return None;
-        }
-        self.data -= len;
-        Some(&mut self.buf[self.data..self.data + len])
+        self.d.push(len)
     }
 
-    /// Pull header - consume bytes from the front
-    ///
-    /// Moves the data pointer forward, returns consumed data.
-    /// Used for parsing headers.
+    /// Go back over `len` bytes pulled before, only to read them (Linux
+    /// skb_push)
+    pub fn unpull(&mut self, len: usize) -> Option<()> {
+        self.d.unpull(len)
+    }
+
+    /// Take a header of `len` bytes off the front of the linear part;
+    /// None if it has fewer (`may_pull` first)
     pub fn pull(&mut self, len: usize) -> Option<&[u8]> {
-        if self.len() < len {
-            return None;
-        }
-        let start = self.data;
-        self.data += len;
-        Some(&self.buf[start..start + len])
+        self.d.pull(len)
     }
 
-    /// Put data - append bytes to the tail
-    ///
-    /// Moves the tail pointer forward, returns slice to fill.
-    /// Used for adding payload data.
+    /// `len` more bytes after the data, to fill; None without tailroom
     pub fn put(&mut self, len: usize) -> Option<&mut [u8]> {
-        if self.tailroom() < len {
-            return None;
-        }
-        let start = self.tail;
-        self.tail += len;
-        Some(&mut self.buf[start..start + len])
+        self.d.put(len)
     }
 
-    /// Put data from a slice
+    /// Append `data`
     pub fn put_slice(&mut self, data: &[u8]) -> Option<()> {
         let buf = self.put(data.len())?;
         buf.copy_from_slice(data);
         Some(())
     }
 
-    /// Trim data from the tail
-    ///
-    /// Moves the tail pointer backward.
+    /// Take `len` bytes off the end (Linux pskb_trim_rcsum, GFP_ATOMIC);
+    /// None if there are fewer or without memory (unchanged)
     pub fn trim(&mut self, len: usize) -> Option<()> {
-        if self.len() < len {
+        let keep = self.len().checked_sub(len)?;
+        if !self.d.trim_to(keep, Gfp::ATOMIC) {
             return None;
         }
-        self.tail -= len;
-        // INVARIANT: a header mark past the new tail is gone
-        let tail = self.tail;
-        self.mac = self.mac.filter(|&m| m <= tail);
-        self.nh = self.nh.filter(|&n| n <= tail);
         if self.ip_opt.optlen != 0 {
             let need = crate::net::ipv4::IP_HLEN_MIN + usize::from(self.ip_opt.optlen);
-            if self.nh.is_none_or(|n| tail.saturating_sub(n) < need) {
+            if self.d.network_headlen().is_none_or(|n| n < need) {
                 self.ip_opt = Default::default();
             }
         }
@@ -431,55 +392,32 @@ impl SkBuff {
         Some(())
     }
 
-    /// Reset the buffer to initial state (keeps allocation); the headroom
-    /// is clamped to the buffer
-    pub fn reset(&mut self, headroom: usize) {
-        self.data = headroom.min(self.buf.len());
-        self.tail = self.data;
-        self.protocol = EtherType::Unknown(0);
-        self.ip_protocol = 0;
-        self.saddr = None;
-        self.daddr = None;
-        self.pkt_type = PktType::Host;
-        self.ip_bcast = false;
-        self.owner = 0;
-        self.csum_partial = false;
-        self.dst_pending_confirm = false;
-        self.ip_opt = Default::default();
-        self.destructor = None;
-        self.mac = None;
-        self.nh = None;
-        self.tstamp = 0;
-        self.dropcount = 0;
-        self.cb = SkbCb::None;
-    }
-
-    /// Record the current data pointer as the start of the MAC header
+    /// The data starts at the MAC header
     pub fn mark_mac_header(&mut self) {
-        self.mac = Some(self.data);
+        self.d.mark_mac();
     }
 
     /// The received frame from its MAC header to the end (after the
     /// header was pulled), if one was recorded
-    pub fn frame_from_mac(&self) -> Option<&[u8]> {
-        self.buf.get(self.mac?..self.tail)
+    pub fn mac_view(&self) -> Option<View<'_>> {
+        self.d.mac_view()
     }
 
-    /// Record the current data pointer as the start of the IP header
+    /// The data starts at the IP header
     pub fn mark_network_header(&mut self) {
-        self.nh = Some(self.data);
+        self.d.mark_network();
     }
 
     /// The received packet from its IP header to the end (after the
     /// header was pulled), if one was recorded
-    pub fn network_packet(&self) -> Option<&[u8]> {
-        self.buf.get(self.nh?..self.tail)
+    pub fn network_view(&self) -> Option<View<'_>> {
+        self.d.network_view()
     }
 
     /// Bytes it holds: the buffer and the skb itself (host tests)
     #[cfg(test)]
     pub fn mem_size(&self) -> usize {
-        self.buf.capacity() + core::mem::size_of::<Self>()
+        self.d.capacity() + core::mem::size_of::<Self>()
     }
 
     /// Bytes charged to a socket buffer for it (Linux skb->truesize)
@@ -500,71 +438,40 @@ impl SkBuff {
     /// the Vec's capacity
     pub fn from_vec(v: Vec<u8>) -> Self {
         Self {
-            tail: v.len(),
             truesize: v.capacity() + core::mem::size_of::<Self>(),
-            buf: v,
+            d: SkbData::from_vec(v),
             ..Default::default()
         }
     }
 
     /// The received packet's data offset past its IP header (None if
-    /// none was marked): `push` that much to get back to it
+    /// none was marked): `unpull` that much to get back to it
     pub fn network_offset(&self) -> Option<usize> {
-        Some(self.data - self.nh?)
+        self.d.network_offset()
     }
 
-    /// Same as [`clone_gfp`](Self::clone_gfp), built directly inside an `Arc`
-    /// so softirq RX paths (`ping_rcv`, `raw`) avoid ~400 B stack copies.
+    /// [`clone_gfp`](Self::clone_gfp) built inside its `Arc`, so a
+    /// receive path does not copy it through its stack
     pub fn clone_arc_gfp(&self, gfp: Gfp) -> Option<Arc<Self>> {
-        let buf = with_gfp(gfp, || crate::util::kmem::try_to_vec(&self.buf)).ok()?;
-        let dev = self.dev.clone();
-        let cb = self.cb.dup();
-        crate::util::kalloc::try_arc_gfp_with(gfp, || Self {
-            list: Link::new(),
-            qowner: Owner::new(),
-            rb: RbNode::new(),
-            buf,
-            data: self.data,
-            tail: self.tail,
-            truesize: self.truesize,
-            protocol: self.protocol,
-            ip_protocol: self.ip_protocol,
-            dev,
-            saddr: self.saddr,
-            daddr: self.daddr,
-            pkt_type: self.pkt_type,
-            ip_bcast: self.ip_bcast,
-            ip_ttl: self.ip_ttl,
-            ip_tos: self.ip_tos,
-            owner: self.owner,
-            csum_partial: self.csum_partial,
-            dst_pending_confirm: self.dst_pending_confirm,
-            ip_opt: self.ip_opt,
-            destructor: None,
-            mac: self.mac,
-            nh: self.nh,
-            tstamp: self.tstamp,
-            dropcount: self.dropcount,
-            peeked: core::sync::atomic::AtomicBool::new(false),
-            mark: self.mark,
-            priority: self.priority,
-            cb,
-        })
-        .ok()
+        let d = self.d.share(gfp)?;
+        try_arc_gfp_with(gfp, || self.with_data(d)).ok()
     }
 
-    /// A copy under `gfp` with its own buffer and no queue link (Linux
-    /// skb_clone: hk skbs do not share data, so a clone copies it; the
-    /// receive paths clone GFP_ATOMIC). None on failure.
+    /// Another skb with the same bytes, shared, and no queue link or
+    /// destructor (Linux skb_clone; the receive paths clone
+    /// GFP_ATOMIC). None without memory.
     pub fn clone_gfp(&self, gfp: Gfp) -> Option<Self> {
-        let buf = with_gfp(gfp, || crate::util::kmem::try_to_vec(&self.buf)).ok()?;
-        Some(Self {
+        Some(self.with_data(self.d.share(gfp)?))
+    }
+
+    /// This skb's fields around `d` (Linux __copy_skb_header)
+    #[inline(always)]
+    fn with_data(&self, d: SkbData) -> Self {
+        Self {
             list: Link::new(),
             qowner: Owner::new(),
             rb: RbNode::new(),
-            buf,
-            data: self.data,
-            tail: self.tail,
+            d,
             truesize: self.truesize,
             protocol: self.protocol,
             ip_protocol: self.ip_protocol,
@@ -580,15 +487,13 @@ impl SkBuff {
             dst_pending_confirm: self.dst_pending_confirm,
             ip_opt: self.ip_opt,
             destructor: None,
-            mac: self.mac,
-            nh: self.nh,
             tstamp: self.tstamp,
             dropcount: self.dropcount,
             peeked: core::sync::atomic::AtomicBool::new(false),
             mark: self.mark,
             priority: self.priority,
             cb: self.cb.dup(),
-        })
+        }
     }
 
     /// Network namespace of the skb's device (receive path: the namespace
@@ -898,17 +803,17 @@ mod tests {
     fn test_bounds_from_safe_calls() {
         let mut skb = SkBuff::alloc(16, 32, Gfp::KERNEL).unwrap();
         // A headroom past the buffer is clamped: no tailroom overflow
-        skb.reset(1000);
+        skb.reserve(1000);
         assert_eq!(skb.tailroom(), 0);
         assert!(skb.put(1).is_none());
         // A MAC mark above a trimmed tail is dropped, not underflowed
-        skb.reset(16);
+        let mut skb = SkBuff::alloc(16, 32, Gfp::KERNEL).unwrap();
         skb.put(20);
         skb.pull(14);
         skb.mark_mac_header();
         skb.push(14);
         skb.trim(skb.len());
-        assert!(skb.frame_from_mac().is_none());
+        assert!(skb.mac_view().is_none());
     }
 
     fn skb(n: usize) -> Box<SkBuff> {
@@ -981,16 +886,18 @@ mod tests {
         assert!(q.is_empty());
     }
 
-    /// A clone has its own buffer and keeps the marks and cb
+    /// A clone shares the bytes until one is written, and keeps the
+    /// marks and cb
     #[test]
-    fn clone_copies() {
+    fn clone_shares() {
         let mut a = skb(4);
-        a.data_mut().copy_from_slice(b"abcd");
+        a.head_mut().unwrap().copy_from_slice(b"abcd");
         a.mark_network_header();
         a.pull(2);
         a.cb = SkbCb::Inet(InetCb::default());
         let mut c = a.clone_gfp(Gfp::ATOMIC).unwrap();
-        c.data_mut()[0] = b'X';
+        assert_eq!(c.data().as_ptr(), a.data().as_ptr());
+        c.head_mut().unwrap()[0] = b'X';
         assert_eq!(a.data(), b"cd");
         assert_eq!(c.data(), b"Xd");
         assert_eq!(c.network_offset(), Some(2));

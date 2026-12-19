@@ -706,7 +706,7 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
     };
 
     // Taps (AF_PACKET) see every frame, including other hosts' frames
-    if let Some(frame) = skb.frame_from_mac() {
+    if let Some(frame) = skb.mac_view().map(|v| v.linear()) {
         deliver_taps(&Tap {
             dev: &dev,
             frame,

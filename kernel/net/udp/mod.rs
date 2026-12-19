@@ -610,7 +610,7 @@ impl UdpSock {
         h[6..8].copy_from_slice(&[0, 0]);
         let saddr = rt.saddr;
         let csum = udp_checksum(saddr, rt.daddr, skb.data());
-        skb.data_mut()[6..8].copy_from_slice(&csum.to_be_bytes());
+        skb.head_mut().ok_or_else(nobufs)?[6..8].copy_from_slice(&csum.to_be_bytes());
         // Linux __ip_append_data: CHECKSUM_PARTIAL on a device with
         // NETIF_F_HW_CSUM (lo) for an unfragmented datagram with a
         // checksum (udp_send_skb: none with SO_NO_CHECK); fragments are
@@ -1124,7 +1124,7 @@ fn queue_rcv(net: &crate::net::NetNamespace, s: &UdpSock, mut skb: SkBuff) {
     // filter sees the UDP header at offset 0 and never trims below UDP_HLEN;
     // drops jump to `drop:` which increments UDP_MIB_INERRORS and sk_drops.
     if s.sk.filter.read().is_some() {
-        if skb.push(UDP_HLEN).is_none() {
+        if skb.unpull(UDP_HLEN).is_none() {
             net.mib.udp.inc(UDP_MIB_INERRORS);
             s.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;

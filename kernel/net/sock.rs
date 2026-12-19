@@ -337,7 +337,10 @@ impl Sock {
             return true;
         };
         let data = skb.data();
-        let (frame, net_off) = match (skb.frame_from_mac(), skb.network_packet()) {
+        let (frame, net_off) = match (
+            skb.mac_view().map(|v| v.linear()),
+            skb.network_view().map(|v| v.linear()),
+        ) {
             (Some(mac), Some(nh)) => (mac, mac.len().saturating_sub(nh.len())),
             (Some(mac), None) => (mac, 0),
             (None, Some(nh)) => (nh, 0),

@@ -79,7 +79,8 @@ impl Push {
 }
 
 /// A copy of `skb`'s payload with headroom for the headers (Linux
-/// skb_clone in tcp_transmit_skb: hk's skbs do not share data)
+/// tcp_transmit_skb shares it, skb_clone: its headers go before the
+/// payload in a head of their own)
 fn clone_data(skb: &SkBuff, gfp: Gfp) -> Option<Box<SkBuff>> {
     let mut c = SkBuff::alloc_tx(skb.len(), gfp)?;
     c.put_slice(skb.data())?;
@@ -1102,7 +1103,7 @@ pub fn put_seg(skb: &mut SkBuff, h: &Seg) -> Option<()> {
 /// `t.raddr:rport`, checksummed (Linux tcp_transmit_skb's th->source /
 /// th->dest and tcp_v4_send_check)
 pub fn finish_hdr(skb: &mut SkBuff, t: &Tuple) -> Option<()> {
-    let d = skb.data_mut();
+    let d = skb.head_mut()?;
     if d.len() < HLEN {
         return None;
     }
@@ -1110,7 +1111,7 @@ pub fn finish_hdr(skb: &mut SkBuff, t: &Tuple) -> Option<()> {
     d[2..4].copy_from_slice(&t.rport.to_be_bytes());
     d[16..18].fill(0);
     let c = checksum(t.laddr, t.raddr, skb.data());
-    skb.data_mut()[16..18].copy_from_slice(&c.to_be_bytes());
+    skb.head_mut()?[16..18].copy_from_slice(&c.to_be_bytes());
     skb.saddr = Some(t.laddr);
     skb.daddr = Some(t.raddr);
     Some(())

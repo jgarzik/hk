@@ -1388,7 +1388,7 @@ impl AttachedCookie {
             return;
         }
         if let Some(skb) = Arc::get_mut(&mut arc_skb)
-            && let Some(last) = skb.data_mut().last_mut()
+            && let Some(last) = skb.head_mut().and_then(<[u8]>::last_mut)
         {
             *last = status;
         }

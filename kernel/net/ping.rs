@@ -193,7 +193,7 @@ impl PingSock {
         let mut skb =
             SkBuff::alloc_tx(user.len(), Gfp::KERNEL).ok_or(KernelError::NoBufferSpace)?;
         skb.put_slice(user).ok_or(KernelError::NoBufferSpace)?;
-        let h = skb.data_mut();
+        let h = skb.head_mut().ok_or(KernelError::NoBufferSpace)?;
         h[2] = 0;
         h[3] = 0;
         h[4..6].copy_from_slice(&ident.to_be_bytes());

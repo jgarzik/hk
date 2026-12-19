@@ -249,7 +249,7 @@ fn assemble(f: &Frags, last: &Meta) -> Option<Box<SkBuff>> {
         let from = usize::from(c.ihl);
         s.put_slice(&frag.data()[from..from + (c.end - c.off) as usize])?;
     }
-    let out = s.data_mut();
+    let out = s.head_mut()?;
     let tot = u16::try_from(out.len()).ok()?;
     out[1] |= ecn;
     out[2..4].copy_from_slice(&tot.to_be_bytes());

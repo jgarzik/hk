@@ -139,7 +139,8 @@ UDP has no hash4 (Linux udp_table.hash4: connected sockets by
 four-tuple, looked up before hash2), and its compute_score lacks the
 sk_incoming_cpu point (hk does not track a socket's receiving CPU).
 
-skbs are linear (no paged frags, skb_shinfo frags): TCP's SACK
+No path makes skbs with fragments yet (`net/skb/data.rs` has them,
+Linux skb_shinfo frags): TCP's SACK
 shifting (`sack.rs` shift, Linux tcp_shift_skb_data / skb_shift moving
 page references) copies the bytes into the previous skb, growing its
 buffer (it gives up without memory), retransmit collapsing copies
@@ -147,8 +148,8 @@ too, a send skb's buffer grows by reallocation a page at a time as
 data are appended (Linux adds page frags), tcp_fragment, tcp_trim_head
 and shifting copy what an skb keeps into a buffer that fits it (one
 left oversized when that GFP_ATOMIC allocation fails, until freed),
-and every retransmission or transmit clone copies the payload (Linux
-skb_clone shares it). No GSO/TSO: one segment per transmission, a
+and every TCP transmission and retransmission copies the payload
+(`clone_data`; Linux shares it, skb_clone and __pskb_copy). No GSO/TSO: one segment per transmission, a
 retransmission resends one MSS (`tcp_retransmit_skb`'s segs is 1;
 Linux sends a multi-segment skb as one GSO packet), and pcount above 1
 only arises when the MSS shrinks under queued skbs.

@@ -410,7 +410,7 @@ impl Inet {
         let Some(skb) = skb.filter(|s| s.ip_opt.optlen != 0) else {
             return;
         };
-        let Some(h) = skb.network_packet() else {
+        let Some(h) = skb.network_view().map(|v| v.head()) else {
             return;
         };
         let n = usize::from(skb.ip_opt.optlen);

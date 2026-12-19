@@ -513,7 +513,7 @@ fn save_ip_opts(net: &NetNamespace, skb: &SkBuff) -> Option<crate::net::inet::op
     if skb.ip_opt.optlen == 0 {
         return None;
     }
-    let iph = skb.network_packet()?;
+    let iph = skb.network_view()?.head();
     let o = crate::net::inet::options::echo(iph, &skb.ip_opt, &|a| net.fib.addr_type(a)).ok()?;
     (o.m.optlen != 0).then_some(o)
 }
