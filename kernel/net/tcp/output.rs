@@ -27,8 +27,10 @@ use super::cb::{
 };
 use super::recovery::{CaState, tag, tso_segs};
 use crate::mm::page_alloc::Gfp;
+use crate::net::csum::{csum_view, finish};
 use crate::net::ipv4::{self, IPPROTO_TCP, Ipv4Addr};
 use crate::net::mib::*;
+use crate::net::skb::data::View;
 use crate::net::skb::{Sacks, SkBuff, TX_HEADROOM};
 
 /// TCP header without options
@@ -959,24 +961,9 @@ pub fn reset_for(s: &SegIn) -> Option<Seg> {
 // ============================================================================
 
 /// Internet checksum of a TCP segment with the IPv4 pseudo header
-pub fn checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, seg: &[u8]) -> u16 {
-    let mut sum = u64::from(ipv4::pseudo_header_checksum(
-        saddr,
-        daddr,
-        IPPROTO_TCP,
-        seg.len() as u16,
-    ));
-    let (words, rest) = seg.as_chunks::<2>();
-    for w in words {
-        sum += u64::from(u16::from_be_bytes(*w));
-    }
-    if let [b] = rest {
-        sum += u64::from(*b) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
+pub fn checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, seg: View<'_>) -> u16 {
+    let init = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_TCP, seg.len() as u16);
+    finish(init, csum_view(seg))
 }
 
 /// Endpoints of a segment on the wire
@@ -1110,7 +1097,7 @@ pub fn finish_hdr(skb: &mut SkBuff, t: &Tuple) -> Option<()> {
     d[0..2].copy_from_slice(&t.lport.to_be_bytes());
     d[2..4].copy_from_slice(&t.rport.to_be_bytes());
     d[16..18].fill(0);
-    let c = checksum(t.laddr, t.raddr, skb.data());
+    let c = checksum(t.laddr, t.raddr, skb.view());
     skb.head_mut()?[16..18].copy_from_slice(&c.to_be_bytes());
     skb.saddr = Some(t.laddr);
     skb.daddr = Some(t.raddr);
@@ -1124,6 +1111,13 @@ pub fn build(h: &Seg, t: &Tuple, gfp: Gfp) -> Option<Box<SkBuff>> {
     put_seg(&mut skb, h)?;
     finish_hdr(&mut skb, t)?;
     Some(skb)
+}
+
+/// Parse a received segment, its whole header in the linear part
+pub fn parse_skb(skb: &SkBuff) -> Option<(Seg, usize)> {
+    let (mut s, doff) = parse(skb.head())?;
+    s.set_len((skb.len() - doff) as u32);
+    Some((s, doff))
 }
 
 /// Parse a received segment (`b` = TCP header onwards, checksum already

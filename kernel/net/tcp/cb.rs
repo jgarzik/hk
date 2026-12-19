@@ -902,9 +902,12 @@ impl Ooo {
             }
             if after(end, nxt) {
                 let skip = nxt.wrapping_sub(seq) as usize;
-                let _ = skb.pull(skip);
-                skb.tcp_mut().seq = nxt;
-                return (Some(skb), sets);
+                // Without memory it is dropped, as tcp_prune_ofo_queue
+                // drops what was SACKed: the peer keeps it until ACKed
+                if skb.eat(skip) {
+                    skb.tcp_mut().seq = nxt;
+                    return (Some(skb), sets);
+                }
             }
         }
     }
@@ -1939,7 +1942,7 @@ impl TcpCb {
         let want = max.min(self.rcv_bytes.saturating_sub(skip));
         let (mut done, mut err) = (0, None);
         let mut seq = self.copied_seq.wrapping_add(skip as u32);
-        for skb in self.rcvq.iter() {
+        'skbs: for skb in self.rcvq.iter() {
             if done == want {
                 break;
             }
@@ -1947,20 +1950,20 @@ impl TcpCb {
                 continue;
             }
             let off = seq.wrapping_sub(skb.tcp().seq) as usize;
-            let piece = &skb.data()[off..];
-            let piece = &piece[..piece.len().min(want - done)];
-            match sink(piece) {
-                Ok(k) => {
-                    let k = k.min(piece.len());
-                    done += k;
-                    seq = seq.wrapping_add(k as u32);
-                    if k < piece.len() {
-                        break;
+            for piece in skb.view().skip(off).first(want - done).pieces() {
+                match sink(piece) {
+                    Ok(k) => {
+                        let k = k.min(piece.len());
+                        done += k;
+                        seq = seq.wrapping_add(k as u32);
+                        if k < piece.len() {
+                            break 'skbs;
+                        }
                     }
-                }
-                Err(e) => {
-                    err = Some(e);
-                    break;
+                    Err(e) => {
+                        err = Some(e);
+                        break 'skbs;
+                    }
                 }
             }
         }

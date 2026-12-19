@@ -598,11 +598,12 @@ fn ping_lookup(net: &NetNamespace, ident: u16, daddr: Ipv4Addr, dif: u32) -> Opt
     Some(s.get())
 }
 
-/// An echo reply arrived (Linux ping_rcv; `skb.data()` is the ICMP
+/// An echo reply arrived (Linux ping_rcv; the skb starts at the ICMP
 /// message)
 pub fn ping_rcv(net: &NetNamespace, skb: &SkBuff) {
-    let d = skb.data();
-    let ident = u16::from_be_bytes([d[4], d[5]]);
+    let Some(ident) = skb.view().be16(4) else {
+        return;
+    };
     let dif = skb.dev.as_ref().map_or(0, |d| d.ifindex());
     let Some(s) = ping_lookup(net, ident, skb.daddr.unwrap_or_default(), dif) else {
         return;

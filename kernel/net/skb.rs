@@ -325,6 +325,21 @@ impl SkBuff {
         self.d.may_pull(n)
     }
 
+    /// Bring the whole packet into the linear part (Linux
+    /// skb_linearize); false without memory
+    #[must_use]
+    pub fn linearize(&mut self) -> bool {
+        self.d.linearize()
+    }
+
+    /// Drop the first `n` bytes, linear or not (Linux pskb_pull without
+    /// the copy, __pskb_trim_head); false if there are fewer or without
+    /// memory (unchanged)
+    #[must_use]
+    pub fn eat(&mut self, n: usize) -> bool {
+        self.d.eat(n, Gfp::ATOMIC)
+    }
+
     /// Reserve headroom (call before adding data): moves the (empty) data
     /// forward; clamped to the buffer
     pub fn reserve(&mut self, len: usize) {

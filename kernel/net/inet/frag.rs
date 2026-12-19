@@ -166,7 +166,7 @@ impl Frags {
         }
         self.last_in = new_last_in;
         self.len = new_len;
-        let ecn = ecn_bit(skb.data()[1]);
+        let ecn = ecn_bit(skb.head()[1]);
         // No device reference while queued (Linux ip_frag_queue keeps
         // the ifindex in qp->iif; skb->dev shares rbnode's storage)
         skb.dev = None;
@@ -243,11 +243,14 @@ fn assemble(f: &Frags, last: &Meta) -> Option<Box<SkBuff>> {
     let ecn = reasm_ecn(f.ecn)?;
     let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, ihl + f.len, Gfp::ATOMIC)?;
     let first = f.tree.first()?;
-    s.put_slice(&first.data()[..ihl])?;
+    s.put_slice(&first.head()[..ihl])?;
     for frag in f.tree.iter() {
         let c = cb(frag);
         let from = usize::from(c.ihl);
-        s.put_slice(&frag.data()[from..from + (c.end - c.off) as usize])?;
+        let to = s.put((c.end - c.off) as usize)?;
+        if !frag.view().copy_bits(from, to) {
+            return None;
+        }
     }
     let out = s.head_mut()?;
     let tot = u16::try_from(out.len()).ok()?;
@@ -359,7 +362,7 @@ impl FragTable {
     pub fn add(&self, net: &Arc<NetNamespace>, skb: Box<SkBuff>) -> Defrag {
         let ip = &net.mib.ip;
         ip.inc(IPSTATS_MIB_REASMREQDS);
-        let pkt = skb.data();
+        let pkt = skb.head();
         let ihl = ((pkt[0] & 0x0f) as usize) * 4;
         let fo = u16::from_be_bytes([pkt[6], pkt[7]]);
         let key = FragKey {
@@ -619,12 +622,12 @@ fn ip_expire(q: Arc<FragQueue>) {
     if net.dev_get_by_index(dead.iif).is_none() {
         return;
     }
-    let d = first.data();
+    let d = first.head();
     let saddr = Ipv4Addr::from_be_bytes([d[12], d[13], d[14], d[15]]);
     let daddr = Ipv4Addr::from_be_bytes([d[16], d[17], d[18], d[19]]);
     let rt = crate::net::inet::route::classify_in(&net, saddr, daddr, false);
     if matches!(rt, IpInput::Local | IpInput::Broadcast) {
-        crate::net::icmp::frag_expired(&net, &d[..(ihl + 8).min(d.len())]);
+        crate::net::icmp::frag_expired(&net, first.view().first(ihl + 8));
     }
 }
 

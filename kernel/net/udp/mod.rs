@@ -51,6 +51,7 @@ use crate::util::hlist_nulls::NullsLink;
 use crate::net::af_inet::{
     self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, InetAddr, RxInfo, SOL_IP, rt_tos2priority,
 };
+use crate::net::csum::{csum_view, finish};
 use crate::net::dgram;
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::port::{BindInfo, Flow};
@@ -61,6 +62,7 @@ use crate::net::msg::{
     MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_PROBE, RecvMsg, SendMsg, cmsgs,
 };
 use crate::net::skb::SkBuff;
+use crate::net::skb::data::View;
 use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
 use crate::net::sockcm::SockCm;
 use crate::net::socket::{
@@ -349,7 +351,7 @@ impl UdpSock {
         let crate::net::skb::SkbCb::Inet(cb) = skb.cb else {
             return Err(KernelError::InvalidArgument);
         };
-        let data = skb.data();
+        let data = skb.view();
         let ulen = data.len();
         let off = off.min(ulen);
         let mut copied = m.data.len();
@@ -358,7 +360,7 @@ impl UdpSock {
         } else if copied < ulen {
             m.flags |= crate::net::msg::MSG_TRUNC;
         }
-        let n = m.data.put(0, &data[off..off + copied])?;
+        let n = m.data.put_view(0, data.skip(off).first(copied))?;
         if m.want_name {
             m.name = Some(af_inet::sin_bytes(skb.saddr.unwrap_or_default(), cb.sport));
         }
@@ -609,7 +611,7 @@ impl UdpSock {
         h[4..6].copy_from_slice(&((UDP_HLEN + data.len()) as u16).to_be_bytes());
         h[6..8].copy_from_slice(&[0, 0]);
         let saddr = rt.saddr;
-        let csum = udp_checksum(saddr, rt.daddr, skb.data());
+        let csum = udp_checksum(saddr, rt.daddr, skb.view());
         skb.head_mut().ok_or_else(nobufs)?[6..8].copy_from_slice(&csum.to_be_bytes());
         // Linux __ip_append_data: CHECKSUM_PARTIAL on a device with
         // NETIF_F_HW_CSUM (lo) for an unfragmented datagram with a
@@ -1073,18 +1075,18 @@ pub fn udp_rcv(mut skb: SkBuff) {
         return;
     };
     let udp = &net.mib.udp;
-    let b = skb.data();
-    if b.len() < UDP_HLEN {
+    if !skb.may_pull(UDP_HLEN) {
         udp.inc(UDP_MIB_INERRORS);
         return;
     }
+    let (b, len) = (skb.head(), skb.len());
     let ulen = u16::from_be_bytes([b[4], b[5]]) as usize;
-    if ulen < UDP_HLEN || ulen > b.len() {
+    if ulen < UDP_HLEN || ulen > len {
         // Linux short_packet
         udp.inc(UDP_MIB_INERRORS);
         return;
     }
-    let pkt = &b[..ulen];
+    let pkt = skb.view().first(ulen);
     if u16::from_be_bytes([b[6], b[7]]) != 0 && !csum_ok(saddr, daddr, pkt) {
         udp.inc(UDP_MIB_CSUMERRORS);
         udp.inc(UDP_MIB_INERRORS);
@@ -1098,9 +1100,8 @@ pub fn udp_rcv(mut skb: SkBuff) {
         dport: u16::from_be_bytes([b[2], b[3]]),
         dif,
     };
-    let pad = b.len() - ulen;
     let info = RxInfo::of(&net, &skb);
-    if skb.trim(pad).is_none() || skb.pull(UDP_HLEN).is_none() {
+    if skb.trim(len - ulen).is_none() || skb.pull(UDP_HLEN).is_none() {
         udp.inc(UDP_MIB_INERRORS);
         return;
     }
@@ -1192,40 +1193,24 @@ pub fn udp_err(net: &crate::net::NetNamespace, e: &crate::net::icmp::IcmpErr<'_>
 
 /// Verify a received UDP checksum (pseudo header + header + data sum to
 /// 0xffff)
-fn csum_ok(saddr: Ipv4Addr, daddr: Ipv4Addr, pkt: &[u8]) -> bool {
-    let mut sum = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_UDP as u8, pkt.len() as u16);
-    sum = add_words(sum, pkt);
-    fold(sum) == 0xffff
+fn csum_ok(saddr: Ipv4Addr, daddr: Ipv4Addr, pkt: View<'_>) -> bool {
+    csum(saddr, daddr, pkt) == 0
 }
 
-fn add_words(mut sum: u32, d: &[u8]) -> u32 {
-    let mut i = 0;
-    while i + 1 < d.len() {
-        sum = sum.wrapping_add(u32::from(u16::from_be_bytes([d[i], d[i + 1]])));
-        // Fold early so long datagrams cannot overflow
-        if sum & 0x8000_0000 != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        i += 2;
-    }
-    if i < d.len() {
-        sum = sum.wrapping_add(u32::from(d[i]) << 8);
-    }
-    sum
+/// What the checksum field adds to make `pkt` sum up with its pseudo
+/// header: 0 if it does already
+fn csum(saddr: Ipv4Addr, daddr: Ipv4Addr, pkt: View<'_>) -> u16 {
+    let init = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_UDP as u8, pkt.len() as u16);
+    finish(init, csum_view(pkt))
 }
 
-fn fold(mut sum: u32) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
+/// The checksum of a datagram to send, its checksum field 0: never 0,
+/// which says "none" (Linux CSUM_MANGLED_0)
+pub fn udp_checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, udp: View<'_>) -> u16 {
+    match csum(saddr, daddr, udp) {
+        0 => 0xffff,
+        c => c,
     }
-    sum as u16
-}
-
-/// UDP checksum to transmit (0 is sent as 0xffff: 0 means none)
-pub fn udp_checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, udp: &[u8]) -> u16 {
-    let sum = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_UDP as u8, udp.len() as u16);
-    let r = !fold(add_words(sum, udp));
-    if r == 0 { 0xffff } else { r }
 }
 
 /// `/proc/net/udp` (Linux udp4_seq_show): every bound socket of the

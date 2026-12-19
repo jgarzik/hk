@@ -1285,7 +1285,10 @@ impl TcpCb {
             return;
         }
         if before(seq, self.rcv_nxt) {
-            let _ = skb.pull(self.rcv_nxt.wrapping_sub(seq) as usize);
+            if !skb.eat(self.rcv_nxt.wrapping_sub(seq) as usize) {
+                // No memory: dropped, it comes again
+                return;
+            }
             seq = self.rcv_nxt;
         }
         if !skb.is_empty() && !self.rmem_ok(seq, skb.truesize(), out) {
@@ -1589,7 +1592,10 @@ fn try_coalesce(to: &mut SkBuff, from: &SkBuff) -> bool {
     if f.seq != t.end_seq || from.len() > to.tailroom() {
         return false;
     }
-    if to.put_slice(from.data()).is_none() {
+    if !to
+        .put(from.len())
+        .is_some_and(|d| from.view().copy_bits(0, d))
+    {
         return false;
     }
     let c = to.tcp_mut();

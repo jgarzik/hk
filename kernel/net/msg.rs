@@ -14,6 +14,7 @@ use crate::fs::io::import_ubuf;
 use crate::fs::iov::{IoVec, import_iovec};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::syscall::UIO_MAXIOV;
+use crate::net::skb::data::View;
 use crate::task::fdtable::UnusedFd;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user};
 use crate::util::error::KernelError;
@@ -428,6 +429,20 @@ impl<'a> Dst<'a> {
                 Ok(n)
             }
         }
+    }
+
+    /// [`put`](Self::put) of a packet's bytes, piece by piece (Linux
+    /// skb_copy_datagram_msg)
+    pub fn put_view(&mut self, off: usize, data: View<'_>) -> Result<usize, KernelError> {
+        let mut done = 0;
+        for d in data.pieces() {
+            let n = self.put(off + done, d)?;
+            done += n;
+            if n < d.len() {
+                break;
+            }
+        }
+        Ok(done)
     }
 }
 

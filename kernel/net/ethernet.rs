@@ -149,10 +149,10 @@ impl PktType {
 /// the 14-byte header and returns the EtherType (host order), or None for
 /// a runt frame.
 pub fn eth_type_trans(skb: &mut SkBuff, dev: &NetDevice) -> Option<u16> {
-    if skb.len() < ETH_HLEN {
+    if !skb.may_pull(ETH_HLEN) {
         return None;
     }
-    let data = skb.data();
+    let data = skb.head();
     let mut dest = [0u8; ETH_ALEN];
     dest.copy_from_slice(&data[0..ETH_ALEN]);
     let proto = u16::from_be_bytes([data[12], data[13]]);
@@ -202,12 +202,12 @@ pub fn eth_header(
 ///
 /// Returns header reference and advances data pointer.
 pub fn eth_hdr(skb: &SkBuff) -> Option<&EthHdr> {
-    if skb.len() < ETH_HLEN {
+    if skb.headlen() < ETH_HLEN {
         return None;
     }
 
     // Packed (alignment 1): always in place
-    crate::util::pod::FromBytes::ref_from(skb.data())
+    crate::util::pod::FromBytes::ref_from(skb.head())
 }
 
 /// Format a MAC address as string

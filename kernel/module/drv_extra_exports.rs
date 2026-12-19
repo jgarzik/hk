@@ -1255,7 +1255,12 @@ impl Drop for ModNetDevOps {
 }
 
 impl NetDeviceOps for ModNetDevOps {
-    fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError> {
+    fn xmit(&self, mut skb: Box<SkBuff>) -> Result<(), KernelError> {
+        // Drivers read one piece of memory (Linux validate_xmit_skb: a
+        // device without NETIF_F_SG)
+        if !skb.linearize() {
+            return Err(KernelError::OutOfMemory);
+        }
         let raw = Box::into_raw(skb).cast::<HkSkb>();
         // SAFETY: transfers ownership of `raw` to module `xmit`, which frees it via `hk_skb_free`.
         let rc = unsafe { (self.ops.xmit)(self.ops.ctx, raw) };

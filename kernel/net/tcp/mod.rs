@@ -997,7 +997,7 @@ impl TcpSock {
         if self.sk.filter.read().is_none() || skb.len() < 20 {
             return true;
         }
-        let doff = (((skb.data()[12] >> 4) as usize) * 4)
+        let doff = (((skb.head()[12] >> 4) as usize) * 4)
             .max(20)
             .min(skb.len());
         skb.dev = dev.cloned();
@@ -1087,7 +1087,7 @@ impl TcpSock {
     /// found by between the lookup and taking its lock
     fn do_rcv(&self, g: &mut Inner, mut skb: Box<SkBuff>, t: Tuple, now: u64, out: &mut Out) {
         // The header, then the payload alone (Linux __skb_pull)
-        let Some((s, doff)) = output::parse(skb.data()) else {
+        let Some((s, doff)) = output::parse_skb(&skb) else {
             return;
         };
         let _ = skb.pull(doff);
@@ -1190,7 +1190,7 @@ impl TcpSock {
             return;
         }
         // The header, then the payload alone (Linux __skb_pull)
-        let Some((s, doff)) = output::parse(skb.data()) else {
+        let Some((s, doff)) = output::parse_skb(&skb) else {
             return;
         };
         let _ = skb.pull(doff);
@@ -2389,7 +2389,7 @@ fn tuple_of(skb: &SkBuff, s: &Seg) -> Option<Tuple> {
 /// The header of a received segment, still at its data (Linux
 /// tcp_hdr and tcp_parse_options; it was checked by `tcp_rcv`)
 fn seg_of(skb: &SkBuff) -> Option<Seg> {
-    output::parse(skb.data()).map(|(s, _)| s)
+    output::parse_skb(skb).map(|(s, _)| s)
 }
 
 /// Receive a TCP segment (softnet or an inline loopback flush; thread
@@ -2404,23 +2404,26 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     }
     let tcp = &net.mib.tcp;
     tcp.inc(TCP_MIB_INSEGS);
-    let b = skb.data();
-    if b.len() < output::HLEN {
+    if !skb.may_pull(output::HLEN) {
         return;
     }
-    if b[12] >> 4 < 5 {
+    let doff = skb.head()[12] >> 4;
+    if doff < 5 {
         // Linux bad_packet: doff below the header
         tcp.inc(TCP_MIB_INERRS);
         return;
     }
-    if output::checksum(saddr, daddr, b) != 0 {
+    if !skb.may_pull(usize::from(doff) * 4) {
+        return;
+    }
+    if output::checksum(saddr, daddr, skb.view()) != 0 {
         tcp.inc(TCP_MIB_CSUMERRORS);
         tcp.inc(TCP_MIB_INERRS);
         return;
     }
     // The control block from the header, which stays until TCP
     // processes the segment (Linux tcp_v4_fill_cb)
-    let Some((s, doff)) = output::parse(skb.data()) else {
+    let Some((s, doff)) = output::parse_skb(&skb) else {
         return;
     };
     let cb = skb.tcp_mut();

@@ -30,12 +30,14 @@ use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::net::NetNamespace;
 use crate::net::af_inet::RxInfo;
+use crate::net::csum::csum_view;
 use crate::net::ethernet::PktType;
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::route;
 use crate::net::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, IpParams, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
+use crate::net::skb::data::View;
 use crate::sync::waitqueue::WaitQueue;
 
 /// ICMP header length
@@ -259,23 +261,22 @@ fn xrlim_allow(
 
 /// Receive an ICMP packet (from ip_local_deliver; thread context; the
 /// receiving device's namespace), counted as Linux icmp_rcv does
-pub fn icmp_rcv(skb: SkBuff) {
+pub fn icmp_rcv(mut skb: SkBuff) {
     let Some(net) = skb.net() else {
         return;
     };
     let icmp = &net.mib.icmp;
     icmp.inc(ICMP_MIB_INMSGS);
-    let d = skb.data();
-    if ip_checksum(d) != 0 {
+    if !csum_view(skb.view()) != 0 {
         icmp.inc(ICMP_MIB_CSUMERRORS);
         icmp.inc(ICMP_MIB_INERRORS);
         return;
     }
-    if d.len() < ICMP_HLEN {
+    if !skb.may_pull(ICMP_HLEN) {
         icmp.inc(ICMP_MIB_INERRORS);
         return;
     }
-    let ty = d[0];
+    let ty = skb.head()[0];
     net.mib.icmpmsg_in(ty);
     if ty == icmp_type::EXT_ECHO {
         // PROBE (RFC 8335): answered only with icmp_echo_enable_probe,
@@ -310,7 +311,14 @@ pub fn icmp_rcv(skb: SkBuff) {
         icmp_type::DEST_UNREACH
         | icmp_type::TIME_EXCEEDED
         | icmp_type::PARAMETERPROB
-        | icmp_type::SOURCE_QUENCH => icmp_unreach(&net, &skb),
+        | icmp_type::SOURCE_QUENCH => {
+            // The quoted packet is read in one piece
+            if skb.linearize() {
+                icmp_unreach(&net, &skb);
+            } else {
+                icmp.inc(ICMP_MIB_INERRORS);
+            }
+        }
         _ => {}
     }
 }
@@ -320,14 +328,14 @@ fn icmp_echo(net: &NetNamespace, skb: &SkBuff) {
     if net.sysctl.icmp_echo_ignore_all() {
         return;
     }
-    icmp_reply(net, skb, icmp_type::ECHO_REPLY, None, skb.data(), &[]);
+    icmp_reply(net, skb, icmp_type::ECHO_REPLY, None, skb.view(), &[]);
 }
 
 /// Answer a timestamp request (Linux icmp_timestamp): the request's
 /// header and originate time, then receive and transmit times, both
 /// now; anything past the originate time is not echoed
 fn icmp_timestamp(net: &NetNamespace, skb: &SkBuff) {
-    let req = skb.data();
+    let req = skb.view();
     // Linux: too short past the header
     if req.len() < ICMP_HLEN + 4 {
         net.mib.icmp.inc(ICMP_MIB_INERRORS);
@@ -337,7 +345,7 @@ fn icmp_timestamp(net: &NetNamespace, skb: &SkBuff) {
     let mut times = [0u8; 8];
     times[..4].copy_from_slice(&now);
     times[4..].copy_from_slice(&now);
-    let head = &req[..ICMP_HLEN + 4];
+    let head = req.first(ICMP_HLEN + 4);
     icmp_reply(net, skb, icmp_type::TIMESTAMPREPLY, Some(0), head, &times);
 }
 
@@ -362,7 +370,7 @@ fn icmp_reply(
     skb: &SkBuff,
     ty: u8,
     code: Option<u8>,
-    head: &[u8],
+    head: View<'_>,
     tail: &[u8],
 ) {
     let (Some(src), Some(dst)) = (skb.saddr, skb.daddr) else {
@@ -373,7 +381,7 @@ fn icmp_reply(
         return;
     }
     let now = crate::net::neigh::now_ms();
-    let code = code.unwrap_or(head[1]);
+    let code = code.or(head.bytes::<2>(0).map(|b| b[1])).unwrap_or(0);
     let Some(apply) = global_allow(net, ty, code, now) else {
         return;
     };
@@ -398,7 +406,8 @@ fn icmp_reply(
         net.mib.out_discard();
         return;
     };
-    if out.put_slice(head).is_none() || out.put_slice(tail).is_none() {
+    let copied = out.put(head.len()).is_some_and(|d| head.copy_bits(0, d));
+    if !copied || out.put_slice(tail).is_none() {
         net.mib.icmp.inc(ICMP_MIB_OUTERRORS);
         net.mib.out_discard();
         return;
@@ -579,8 +588,8 @@ fn deliver_err(net: &NetNamespace, e: &IcmpErr<'_>) {
 
 /// The packet an error is about (Linux skb_in of icmp_send)
 pub struct Offender<'a> {
-    /// IP header onwards
-    pub pkt: &'a [u8],
+    /// IP header onwards, the header in its linear part
+    pub pkt: View<'a>,
     /// Arrived on loopback (exempt from the global limit)
     pub in_lo: bool,
     /// Link-level unicast to us (PACKET_HOST)
@@ -595,7 +604,7 @@ impl<'a> Offender<'a> {
     /// A received packet whose IP header was marked
     pub fn of(skb: &'a SkBuff) -> Option<Self> {
         Some(Self {
-            pkt: skb.network_view()?.linear(),
+            pkt: skb.network_view()?,
             in_lo: skb.dev.as_ref().is_some_and(|d| d.is_loopback()),
             host: skb.pkt_type == PktType::Host,
             bcast: skb.ip_bcast,
@@ -606,7 +615,7 @@ impl<'a> Offender<'a> {
 
 /// May an error be sent about `o` at all (Linux __icmp_send guards)?
 fn may_send(net: &NetNamespace, o: &Offender<'_>, ty: u8) -> bool {
-    let p = o.pkt;
+    let p = o.pkt.head();
     if p.len() < IP_HLEN_MIN || !o.host || o.bcast {
         return false;
     }
@@ -621,8 +630,8 @@ fn may_send(net: &NetNamespace, o: &Offender<'_>, ty: u8) -> bool {
     }
     // Never an error about an ICMP error
     if is_error(ty) && p[9] == IPPROTO_ICMP {
-        match p.get(ihl) {
-            Some(&inner) if !is_error(inner) => {}
+        match o.pkt.bytes(ihl) {
+            Some([inner]) if !is_error(inner) => {}
             _ => return false,
         }
     }
@@ -645,7 +654,7 @@ pub fn icmp_send(net: &NetNamespace, o: &Offender<'_>, ty: u8, code: u8, rest: [
             None => return,
         }
     };
-    let p = o.pkt;
+    let p = o.pkt.head();
     let src = Ipv4Addr::from_be_bytes([p[12], p[13], p[14], p[15]]);
     let dst = Ipv4Addr::from_be_bytes([p[16], p[17], p[18], p[19]]);
     // Reply from the address the packet was for, if it is ours
@@ -678,7 +687,7 @@ pub fn icmp_send(net: &NetNamespace, o: &Offender<'_>, ty: u8, code: u8, rest: [
     if room <= IP_HLEN_MIN {
         return;
     }
-    let quote = &p[..p.len().min(room)];
+    let quote = o.pkt.first(room);
     let tos = if is_error(ty) {
         (p[1] & 0x1e) | 0xc0
     } else {
@@ -715,7 +724,7 @@ fn xmit(
     ty: u8,
     code: u8,
     rest: [u8; 4],
-    data: &[u8],
+    data: View<'_>,
     p: IpParams,
 ) {
     let Some(mut skb) = SkBuff::alloc_tx(ICMP_HLEN + data.len(), Gfp::ATOMIC) else {
@@ -726,7 +735,7 @@ fn xmit(
     };
     if skb.put_slice(&[ty, code, 0, 0]).is_none()
         || skb.put_slice(&rest).is_none()
-        || skb.put_slice(data).is_none()
+        || !skb.put(data.len()).is_some_and(|d| data.copy_bits(0, d))
     {
         net.mib.icmp.inc(ICMP_MIB_OUTERRORS);
         net.mib.out_discard();
@@ -765,7 +774,7 @@ pub fn link_failure(skb: &SkBuff) {
         return;
     };
     let o = Offender {
-        pkt: skb.data(),
+        pkt: skb.view(),
         in_lo: false,
         host: true,
         bcast: false,
@@ -784,7 +793,7 @@ pub fn link_failure(skb: &SkBuff) {
 
 /// A reassembly queue timed out with its first fragment in (`first`:
 /// its IP header + leading payload; Linux ip_expire)
-pub fn frag_expired(net: &NetNamespace, first: &[u8]) {
+pub fn frag_expired(net: &NetNamespace, first: View<'_>) {
     let o = Offender {
         pkt: first,
         in_lo: false,

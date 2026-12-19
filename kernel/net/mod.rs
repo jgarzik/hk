@@ -53,6 +53,7 @@ pub use crate::ns::{INIT_NET_NS, NetNamespace, NetRef, current_net_ns, init_net_
 // Submodules
 pub mod af_inet;
 pub mod arp;
+pub mod csum;
 #[path = "core/dev.rs"]
 pub mod dev;
 pub mod device;

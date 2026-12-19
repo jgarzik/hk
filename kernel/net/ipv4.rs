@@ -253,29 +253,7 @@ pub fn select_ident(net: &NetNamespace, saddr: Ipv4Addr, daddr: Ipv4Addr, proto:
 /// The checksum is the 16-bit one's complement of the one's complement
 /// sum of all 16-bit words in the header.
 pub fn ip_checksum(data: &[u8]) -> u16 {
-    // 64 bits: no slice is long enough to carry out of it (a u32 would
-    // overflow past 128KiB of 0xffff words)
-    let mut sum: u64 = 0;
-
-    // Sum all 16-bit words
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u64::from(u16::from_be_bytes([data[i], data[i + 1]]));
-        i += 2;
-    }
-
-    // Add odd byte if present
-    if i < data.len() {
-        sum += u64::from(data[i]) << 8;
-    }
-
-    // Fold to 16 bits
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-
-    // Take one's complement
-    !(sum as u16)
+    !crate::net::csum::csum(data)
 }
 
 /// Verify IP header checksum
@@ -310,7 +288,7 @@ pub fn pseudo_header_checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, protocol: u8, le
 
 /// Receive an IP packet (EtherType 0x0800 handler; thread context)
 ///
-/// `skb.data()` starts at the IP header (eth_type_trans pulled the MAC
+/// The skb starts at the IP header (eth_type_trans pulled the MAC
 /// header). The packet's namespace is its device's.
 pub fn ip_rcv(mut skb: Box<SkBuff>) {
     let Some(dev) = skb.dev.clone() else {
@@ -323,7 +301,7 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
         return;
     };
     let (saddr, daddr) = {
-        let h = skb.data();
+        let h = skb.head();
         (
             Ipv4Addr::from_be_bytes([h[12], h[13], h[14], h[15]]),
             Ipv4Addr::from_be_bytes([h[16], h[17], h[18], h[19]]),
@@ -359,7 +337,7 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     if ihl > IP_HLEN_MIN && !ip_rcv_options(&net, &dev, &mut skb, ihl) {
         return;
     }
-    let fo = u16::from_be_bytes([skb.data()[6], skb.data()[7]]);
+    let fo = u16::from_be_bytes([skb.head()[6], skb.head()[7]]);
     if fo & 0x3fff == 0 {
         return ip_local_deliver(skb);
     }
@@ -376,25 +354,31 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
 fn ip_rcv_core(net: &NetNamespace, skb: &mut SkBuff) -> Option<usize> {
     let ip = &net.mib.ip;
     ip.upd_po(IPSTATS_MIB_INPKTS, IPSTATS_MIB_INOCTETS, skb.len());
-    let h = skb.data();
-    if h.len() < IP_HLEN_MIN || h[0] >> 4 != 4 || h[0] & 0x0f < 5 {
+    if !skb.may_pull(IP_HLEN_MIN) {
+        ip.inc(IPSTATS_MIB_INHDRERRORS);
+        return None;
+    }
+    let h = skb.head();
+    if h[0] >> 4 != 4 || h[0] & 0x0f < 5 {
         ip.inc(IPSTATS_MIB_INHDRERRORS);
         return None;
     }
     // Linux: InNoECTPkts + the ECN field
     ip.inc(IPSTATS_MIB_NOECTPKTS + usize::from(h[1] & 3));
     let ihl = ((h[0] & 0x0f) as usize) * 4;
-    if ihl > h.len() {
+    if !skb.may_pull(ihl) {
         ip.inc(IPSTATS_MIB_INHDRERRORS);
         return None;
     }
+    let h = skb.head();
     if !ip_check_checksum(&h[..ihl]) {
         ip.inc(IPSTATS_MIB_CSUMERRORS);
         ip.inc(IPSTATS_MIB_INHDRERRORS);
         return None;
     }
     let tot = u16::from_be_bytes([h[2], h[3]]) as usize;
-    if tot > h.len() {
+    let len = skb.len();
+    if tot > len {
         ip.inc(IPSTATS_MIB_INTRUNCATEDPKTS);
         return None;
     }
@@ -402,8 +386,7 @@ fn ip_rcv_core(net: &NetNamespace, skb: &mut SkBuff) -> Option<usize> {
         ip.inc(IPSTATS_MIB_INHDRERRORS);
         return None;
     }
-    let pad = h.len() - tot;
-    if skb.trim(pad).is_none() {
+    if skb.trim(len - tot).is_none() {
         ip.inc(IPSTATS_MIB_INDISCARDS);
         return None;
     }
@@ -427,7 +410,7 @@ fn ip_rcv_options(
 ) -> bool {
     use crate::net::inet::devconf::ci;
     use crate::net::inet::options;
-    let h = skb.data();
+    let h = skb.head();
     let saddr = Ipv4Addr::from_be_bytes([h[12], h[13], h[14], h[15]]);
     let daddr = Ipv4Addr::from_be_bytes([h[16], h[17], h[18], h[19]]);
     // Linux fib_compute_spec_dst: the address the packet was for, or
@@ -478,7 +461,7 @@ fn ip_rcv_options(
         let all = net.devconf_all.get(ci::ACCEPT_SOURCE_ROUTE) != 0;
         let mine = dev.in_dev().cnf.get(ci::ACCEPT_SOURCE_ROUTE) != 0;
         let s = usize::from(m.srr);
-        let h = skb.data();
+        let h = skb.head();
         // Linux ip_options_rcv_srr: unicast to us only; a spent route
         // (pointer past its length) is delivered here
         let spent = usize::from(h[s + 2]) > usize::from(h[s + 1]);
@@ -493,7 +476,7 @@ fn ip_rcv_options(
 /// ip_local_deliver_finish)
 fn ip_local_deliver(mut skb: Box<SkBuff>) {
     let mut h = [0u8; IP_HLEN_MIN];
-    h.copy_from_slice(&skb.data()[..IP_HLEN_MIN]);
+    h.copy_from_slice(&skb.head()[..IP_HLEN_MIN]);
     let ihl = ((h[0] & 0x0f) as usize) * 4;
     let proto = h[9];
     skb.ip_protocol = proto;
@@ -699,7 +682,7 @@ pub fn ip_send_rt(
     let c = ip_checksum(&h[..hlen]);
     h[10..12].copy_from_slice(&c.to_be_bytes());
     if protocol == IPPROTO_ICMP
-        && let Some(ty) = p.icmp_type.or(skb.data().get(hlen).copied())
+        && let Some(ty) = p.icmp_type.or(skb.view().bytes::<1>(hlen).map(|b| b[0]))
     {
         // Linux __ip_make_skb
         net.mib.icmp_out_count(ty);
@@ -790,13 +773,13 @@ fn ip_finish_output2(
 /// ip_do_fragment slow path); ENOMEM if one cannot be allocated (Linux
 /// ip_frag_next)
 pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelError> {
-    let pkt = skb.data();
+    let pkt = skb.head();
     let ihl = ((pkt[0] & 0x0f) as usize) * 4;
     let room = (mtu.saturating_sub(ihl)) & !7;
     if room == 0 {
         return Err(KernelError::MessageTooLong);
     }
-    let payload = &pkt[ihl..];
+    let payload = skb.view().skip(ihl);
     // Later fragments repeat only the copied options (Linux
     // ip_options_fragment after the first)
     let mut later = [0u8; 60];
@@ -814,8 +797,10 @@ pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelErro
         let mut f = SkBuff::alloc_tx(ihl + len, Gfp::ATOMIC).ok_or(KernelError::OutOfMemory)?;
         let hdr = if off == 0 { &pkt[..ihl] } else { &later[..ihl] };
         f.put_slice(hdr).ok_or(KernelError::OutOfMemory)?;
-        f.put_slice(&payload[off..off + len])
-            .ok_or(KernelError::OutOfMemory)?;
+        let to = f.put(len).ok_or(KernelError::OutOfMemory)?;
+        if !payload.copy_bits(off, to) {
+            return Err(KernelError::BadAddress);
+        }
         let h = f.head_mut().ok_or(KernelError::OutOfMemory)?;
         h[2..4].copy_from_slice(&((ihl + len) as u16).to_be_bytes());
         let fo = (off / 8) as u16 | if more { 0x2000 } else { 0 };

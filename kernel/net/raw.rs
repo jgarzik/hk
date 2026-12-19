@@ -814,7 +814,7 @@ fn for_each_match(
 }
 
 /// Give every matching raw socket a copy of a packet for us (Linux
-/// raw_v4_input; `skb.data()` is the transport header, the IP header is
+/// raw_v4_input; the skb starts at the transport header, the IP header is
 /// marked). Returns whether any socket matched (even if it filtered the
 /// packet or its buffer was full): then no protocol unreachable is sent.
 pub fn raw_deliver(net: &NetNamespace, skb: &SkBuff) -> bool {
@@ -826,7 +826,7 @@ pub fn raw_deliver(net: &NetNamespace, skb: &SkBuff) -> bool {
     let info = RxInfo::of(net, skb);
     let icmp = skb.ip_protocol == IPPROTO_ICMP;
     for_each_match(net, skb.ip_protocol, saddr, daddr, dif, |s| {
-        if icmp && skb.data().first().is_none_or(|&t| s.filtered(t)) {
+        if icmp && skb.view().bytes(0).is_none_or(|[t]| s.filtered(t)) {
             return;
         }
         // No clone, no delivery (Linux raw_v4_input: a failed

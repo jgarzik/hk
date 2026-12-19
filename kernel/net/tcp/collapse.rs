@@ -97,7 +97,8 @@ fn collapse(q: &mut Queue, mut start: u32, end: u32, keep: &mut Queue, ratio: u8
             let size = data_end(skb).wrapping_sub(start) as i32;
             if size > 0 {
                 let size = copy.min(size as usize);
-                if nskb.put_slice(&skb.data()[off..off + size]).is_none() {
+                let to = nskb.put(size);
+                if !to.is_some_and(|d| skb.view().copy_bits(off, d)) {
                     break;
                 }
                 let c = nskb.tcp_mut();

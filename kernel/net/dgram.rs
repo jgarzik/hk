@@ -194,8 +194,8 @@ pub fn deliver(
     let SkbCb::Inet(cb) = skb.cb else {
         return Err(KernelError::InvalidArgument);
     };
-    let data = skb.data();
-    let n = m.data.put(0, data)?;
+    let data = skb.view();
+    let n = m.data.put_view(0, data)?;
     if n < data.len() {
         m.flags |= MSG_TRUNC;
     }

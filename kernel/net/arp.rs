@@ -287,11 +287,11 @@ pub fn arp_rcv(skb: alloc::boxed::Box<SkBuff>) {
 
 /// Handle a received or proxy-queued ARP packet (Linux arp_process,
 /// parp_redo for a queued one)
-fn arp_process(skb: Box<SkBuff>) {
-    if skb.len() < ARP_HLEN {
+fn arp_process(mut skb: Box<SkBuff>) {
+    if !skb.may_pull(ARP_HLEN) {
         return;
     }
-    let Some(hdr) = <ArpHdr as crate::util::pod::FromBytes>::read_from(skb.data()) else {
+    let Some(hdr) = <ArpHdr as crate::util::pod::FromBytes>::read_from(skb.head()) else {
         return;
     };
     if !matches!(hdr.hardware_type(), ARPHRD_ETHER | ARPHRD_IEEE802)
