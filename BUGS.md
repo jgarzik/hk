@@ -310,10 +310,7 @@ Sockets and poll:
   ignores them.
 
 TCP (`net/tcp/`):
-- connect: an interrupted or timed-out one is forgotten (the next call
-  gives EISCONN, or starts over after a refusal); a failed one does not
-  disconnect the socket (old source address, shutdown bits); a TIME_WAIT
-  tuple is never reused (Linux tcp_twsk_unique).
+- connect() never reuses a TIME_WAIT tuple (Linux tcp_twsk_unique).
 - Tuning older than current Linux: receive buffer growth, the collapse
   credit, HyStart's ACK delay allowance; a lingering close counts as an
   orphan; a retransmit that finds no memory backs off.

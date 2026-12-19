@@ -188,9 +188,12 @@ struct Inner {
     tfo_parent: Option<Weak<TcpSock>>,
     /// The deadline (ms) each of `TcpSock.timers` was last armed for
     armed: [Option<u64>; 3],
-    /// A non-blocking connect is in progress (Linux sock->state
-    /// SS_CONNECTING, under lock_sock)
-    connecting: bool,
+    /// What connect() makes of the socket (Linux sock->state, under
+    /// lock_sock)
+    ss: Ss,
+    /// Disconnects (Linux sk_disconnects): a connect() that slept over
+    /// one gives up
+    disconnects: u32,
     /// A Fast Open sendmsg is connecting (Linux tp->fastopen_req)
     fastopen_req: bool,
     /// Counted as an orphan (`cb.orphan`) until destroyed
@@ -198,6 +201,17 @@ struct Inner {
     /// The socket's SO_RCVBUF / SO_SNDBUF as `sync_caps` gave them to
     /// `cb`: what it tunes them from (`put_caps`)
     bufs: (u32, u32),
+}
+
+/// Linux socket_state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ss {
+    Unconnected,
+    /// A connect() was started and its outcome not yet collected
+    Connecting,
+    Connected,
+    /// Shut down while connecting
+    Disconnecting,
 }
 
 /// A listener's queues (Linux request_sock_queue + accept queue):
@@ -531,7 +545,8 @@ impl TcpSock {
                 parent: None,
                 tfo_parent: None,
                 armed: [None; 3],
-                connecting: false,
+                ss: Ss::Unconnected,
+                disconnects: 0,
                 bufs: (0, 0),
                 fastopen_req: false,
             }),
@@ -1779,6 +1794,7 @@ impl TcpSock {
                 ad.daddr = daddr;
                 ad.dport = dport;
             }
+            g.ss = Ss::Connecting;
             self.sk.clear_shutdown();
             // A new connection starts with no pending error (Linux
             // tcp_connect_init)
@@ -1900,9 +1916,9 @@ impl TcpSock {
     /// Linux tcp_sendmsg_fastopen: with TFO_CLIENT_ENABLE, connect
     /// carrying the first bytes of `m` in the SYN (or send the SYN a
     /// TCP_FASTOPEN_CONNECT connect deferred), then wait for the
-    /// connection unless non-blocking (__inet_stream_connect with
-    /// is_sendmsg). Returns the bytes the SYN took and the connect's
-    /// result
+    /// connection unless non-blocking (__inet_stream_connect, whose
+    /// SS_CONNECTING is EINPROGRESS here). Returns the bytes the SYN took
+    /// and the connect's result
     fn sendmsg_fastopen(
         &self,
         g: &mut Guard<'_>,
@@ -1927,8 +1943,8 @@ impl TcpSock {
             copied = self.syn_data(g, &mut out, m);
             Err(KernelError::InProgress)
         } else {
-            match g.cb.state {
-                TcpState::Closed if !g.connecting => {
+            match g.ss {
+                Ss::Unconnected if g.cb.state == TcpState::Closed => {
                     let r = m
                         .addr
                         .as_deref()
@@ -1943,20 +1959,15 @@ impl TcpSock {
                         Err(e) => Err(e),
                     }
                 }
-                TcpState::SynSent | TcpState::SynReceived => Err(KernelError::AlreadyInProgress),
+                Ss::Connecting => Err(KernelError::InProgress),
+                Ss::Disconnecting => Err(KernelError::InvalidArgument),
                 _ => Err(KernelError::AlreadyConnected),
             }
         };
         self.finish(g, &mut out);
         let r = match r {
-            Err(KernelError::InProgress) if flags & MSG_DONTWAIT == 0 => {
-                let w = self.wait_connect(g);
-                g.connecting = false;
-                w
-            }
             Err(KernelError::InProgress) => {
-                g.connecting = true;
-                Err(KernelError::InProgress)
+                self.connect_end(g, KernelError::InProgress, flags & MSG_DONTWAIT != 0)
             }
             r => r,
         };
@@ -1988,74 +1999,80 @@ impl TcpSock {
         copied
     }
 
-    /// __inet_stream_connect's part as the owner: the result now, or
-    /// None to wait for the handshake
-    fn connect_locked(
+    /// Linux __inet_stream_connect's switch on sock->state: the result,
+    /// or with a handshake under way the errno for a caller that does
+    /// not wait for its end
+    fn connect_start(
         &self,
         g: &mut Inner,
         out: &mut Out,
         a: &[u8],
-        nonblock: bool,
-    ) -> Option<Result<(), KernelError>> {
-        let state = g.cb.state;
-        if g.cb.defer_connect {
-            // SS_CONNECTING with DEFER_CONNECT: EISCONN
-            return Some(Err(KernelError::AlreadyConnected));
-        }
-        if matches!(state, TcpState::SynSent | TcpState::SynReceived) {
-            return nonblock.then_some(Err(KernelError::AlreadyInProgress));
-        }
-        // The outcome of an earlier non-blocking connect
-        if g.connecting {
-            g.connecting = false;
-            return Some(match state {
-                TcpState::Closed => {
-                    Err(self.sk.take_err().unwrap_or(KernelError::ConnectionAborted))
+    ) -> Result<KernelError, Result<(), KernelError>> {
+        match g.ss {
+            Ss::Disconnecting => Err(Err(KernelError::InvalidArgument)),
+            Ss::Connected => Err(Err(KernelError::AlreadyConnected)),
+            Ss::Connecting if g.cb.defer_connect => Err(Err(KernelError::AlreadyConnected)),
+            Ss::Connecting => Ok(KernelError::AlreadyInProgress),
+            Ss::Unconnected if g.cb.state != TcpState::Closed => {
+                Err(Err(KernelError::AlreadyConnected))
+            }
+            Ss::Unconnected => {
+                af_inet::sin_parse(a, false)
+                    .and_then(|(daddr, dport)| self.start_connect(g, daddr, dport))
+                    .map_err(Err)?;
+                // Deferred: connected as far as the caller sees (Linux:
+                // DEFER_CONNECT returns 0)
+                if self.connect_syn(g, out) {
+                    return Err(Ok(()));
                 }
-                _ => Ok(()),
-            });
-        }
-        if state != TcpState::Closed {
-            return Some(Err(KernelError::AlreadyConnected));
-        }
-        let r = af_inet::sin_parse(a, false)
-            .and_then(|(daddr, dport)| self.start_connect(g, daddr, dport));
-        match r {
-            Err(e) => Some(Err(e)),
-            // Deferred: connected as far as the caller sees (Linux
-            // __inet_stream_connect: DEFER_CONNECT returns 0)
-            Ok(()) if self.connect_syn(g, out) => {
-                g.connecting = true;
-                Some(Ok(()))
+                Ok(KernelError::InProgress)
             }
-            Ok(()) if nonblock => {
-                g.connecting = true;
-                Some(Err(KernelError::InProgress))
-            }
-            Ok(()) => None,
         }
     }
 
-    /// Wait for the handshake, the socket released while asleep (Linux
-    /// inet_wait_for_connect): send timeout -> EINPROGRESS; failure ->
-    /// the socket error or ECONNABORTED
-    fn wait_connect(&self, g: &mut Guard<'_>) -> Result<(), KernelError> {
-        let timeo = self.sk.snd_timeo(false);
-        let r = g.unlocked(|| {
-            dev::netif_rx_flush_local();
-            self.sk.wait(timeo, || {
-                !matches!(self.state(), TcpState::SynSent | TcpState::SynReceived)
-            })
-        });
-        match r {
-            Err(KernelError::WouldBlock) => return Err(KernelError::InProgress),
-            Err(e) => return Err(e),
-            Ok(_) => {}
+    /// The rest of Linux __inet_stream_connect: wait for the handshake
+    /// (inet_wait_for_connect), the socket released while asleep.
+    /// `pending` if it is still under way without time left, and so is
+    /// the connect after a signal: a later call takes it up again. A
+    /// connection that failed leaves the socket disconnected, its error
+    /// (or ECONNABORTED) returned.
+    fn connect_end(
+        &self,
+        g: &mut Guard<'_>,
+        pending: KernelError,
+        nonblock: bool,
+    ) -> Result<(), KernelError> {
+        let busy = |s: TcpState| matches!(s, TcpState::SynSent | TcpState::SynReceived);
+        if busy(g.cb.state) {
+            let timeo = self.sk.snd_timeo(nonblock);
+            if timeo == 0 {
+                // The socket is not released in between
+                return Err(pending);
+            }
+            let dis = g.disconnects;
+            let r = g.unlocked(|| {
+                dev::netif_rx_flush_local();
+                self.sk.wait(timeo, || !busy(self.state()))
+            });
+            match r {
+                Err(KernelError::WouldBlock) => return Err(pending),
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+            if dis != g.disconnects {
+                return Err(KernelError::BrokenPipe);
+            }
         }
-        if g.cb.state == TcpState::Closed {
-            return Err(self.sk.take_err().unwrap_or(KernelError::ConnectionAborted));
+        if g.cb.state != TcpState::Closed {
+            g.ss = Ss::Connected;
+            return Ok(());
         }
-        Ok(())
+        let e = self.sk.take_err().unwrap_or(KernelError::ConnectionAborted);
+        let mut out = Out::default();
+        self.disconnect_locked(g, &mut out);
+        self.finish(g, &mut out);
+        self.reset_addrs();
+        Err(e)
     }
 
     /// Readers can stop waiting: more than `more_than` bytes queued, or
@@ -2117,7 +2134,7 @@ impl TcpSock {
     /// tcp_disconnect's part under the socket lock: stop listening (its
     /// unaccepted children aborted as the owner, Linux
     /// inet_csk_listen_stop under lock_sock), abort, clear the shutdown
-    /// bits and the connecting state, report the error (ECONNRESET for a
+    /// bits and the connect state, report the error (ECONNRESET for a
     /// connection; the report comes anyway)
     fn disconnect_locked(&self, g: &mut Inner, out: &mut Out) {
         if g.cb.state == TcpState::Listen {
@@ -2135,7 +2152,8 @@ impl TcpSock {
         g.cb.disconnect(out);
         out.shut = 0;
         self.sk.clear_shutdown();
-        g.connecting = false;
+        g.ss = Ss::Unconnected;
+        g.disconnects = g.disconnects.wrapping_add(1);
         // Linux tcp_disconnect
         self.sk.set_peek_off(-1);
     }
@@ -2144,6 +2162,12 @@ impl TcpSock {
     /// and the connection's addresses
     fn disconnect_done(&self) {
         dev::netif_rx_flush_local();
+        self.reset_addrs();
+    }
+
+    /// The peer gone, and the local address if bind() did not fix it
+    /// (Linux tcp_disconnect: inet_dport, inet_bhash2_reset_saddr)
+    fn reset_addrs(&self) {
         let mut ad = self.inet.addr.lock();
         ad.daddr = Ipv4Addr::default();
         ad.dport = 0;
@@ -2954,9 +2978,7 @@ impl ProtoOps for TcpSock {
         Ok(())
     }
 
-    /// Linux __inet_stream_connect, as the owner: the state checks, the
-    /// start and SS_CONNECTING; the wait releases the socket while
-    /// asleep
+    /// Linux __inet_stream_connect under lock_sock
     fn connect(&self, a: &[u8], nonblock: bool) -> Result<(), KernelError> {
         if af_inet::sa_family(a)? == AF_UNSPEC {
             self.disconnect();
@@ -2964,15 +2986,11 @@ impl ProtoOps for TcpSock {
         }
         let mut g = self.lock_sock();
         let mut out = Out::default();
-        let next = self.connect_locked(&mut g, &mut out, a, nonblock);
+        let next = self.connect_start(&mut g, &mut out, a);
         self.finish(&mut g, &mut out);
         let r = match next {
-            Some(r) => r,
-            None => {
-                let r = self.wait_connect(&mut g);
-                g.connecting = false;
-                r
-            }
+            Ok(pending) => self.connect_end(&mut g, pending, nonblock),
+            Err(r) => r,
         };
         drop(g);
         dev::netif_rx_flush_local();
@@ -2993,7 +3011,8 @@ impl ProtoOps for TcpSock {
                 }
                 return Ok(());
             }
-            TcpState::Closed if g.tuple.is_none() => {}
+            // Linux inet_listen: SS_UNCONNECTED only
+            TcpState::Closed if g.ss == Ss::Unconnected && g.tuple.is_none() => {}
             _ => return Err(KernelError::InvalidArgument),
         }
         let a = self.inet.get();
@@ -3067,6 +3086,10 @@ impl ProtoOps for TcpSock {
                 c
             });
             if let Some(c) = c {
+                // Linux __inet_accept, sock_graft
+                let mut g = c.lock_sock();
+                g.ss = Ss::Connected;
+                drop(g);
                 return Ok(c);
             }
             if self.state() != TcpState::Listen {
@@ -3169,27 +3192,38 @@ impl ProtoOps for TcpSock {
     /// shutdown change as the owner
     fn shutdown(&self, how: i32) -> Result<(), KernelError> {
         let bits = shut_bits(how)?;
-        let (r, q) = self.step(|g, out| match g.cb.state {
-            TcpState::Closed => {
-                self.sk.or_shutdown(bits);
-                (Err(KernelError::NotConnected), false)
+        let (r, q) = self.step(|g, out| {
+            // Linux inet_shutdown
+            if g.ss == Ss::Connecting {
+                g.ss = match g.cb.state {
+                    TcpState::SynSent | TcpState::SynReceived | TcpState::Closed => {
+                        Ss::Disconnecting
+                    }
+                    _ => Ss::Connected,
+                };
             }
-            // Linux: a listener stops listening on SHUT_RD, a SYN_SENT
-            // socket goes back to unconnected (disconnect)
-            TcpState::Listen if bits & RCV_SHUTDOWN == 0 => (Ok(()), false),
-            TcpState::Listen | TcpState::SynSent => {
-                self.disconnect_locked(g, out);
-                (Ok(()), true)
-            }
-            _ => {
-                self.sk.or_shutdown(bits);
-                if bits & RCV_SHUTDOWN != 0 {
-                    g.cb.rcv_shut = true;
+            match g.cb.state {
+                TcpState::Closed => {
+                    self.sk.or_shutdown(bits);
+                    (Err(KernelError::NotConnected), false)
                 }
-                if bits & SEND_SHUTDOWN != 0 {
-                    g.cb.shutdown_wr(now_ms(), out);
+                // Linux: a listener stops listening on SHUT_RD, a SYN_SENT
+                // socket goes back to unconnected (disconnect)
+                TcpState::Listen if bits & RCV_SHUTDOWN == 0 => (Ok(()), false),
+                TcpState::Listen | TcpState::SynSent => {
+                    self.disconnect_locked(g, out);
+                    (Ok(()), true)
                 }
-                (Ok(()), false)
+                _ => {
+                    self.sk.or_shutdown(bits);
+                    if bits & RCV_SHUTDOWN != 0 {
+                        g.cb.rcv_shut = true;
+                    }
+                    if bits & SEND_SHUTDOWN != 0 {
+                        g.cb.shutdown_wr(now_ms(), out);
+                    }
+                    (Ok(()), false)
+                }
             }
         });
         if q {

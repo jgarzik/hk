@@ -27,6 +27,7 @@ pub fn run_tests() {
     test_backlog();
     test_half_close();
     test_connect_race();
+    test_connect_states();
     test_recv_after_fin();
     test_rst_unread();
     test_rst_unread_last_ack();
@@ -481,6 +482,61 @@ fn test_connect_race() {
         close(fd);
     }
     hk_syscall::sys_munmap(m as u64, 4096);
+    close(l);
+    t.done();
+}
+
+/// connect() on a socket whose handshake is under way or over (Linux
+/// __inet_stream_connect): one that ran out of SO_SNDTIMEO goes on
+/// (EINPROGRESS, then EALREADY) and a later call takes its result; a
+/// failed one leaves the socket as new; after a reset it is still the
+/// connected one
+fn test_connect_states() {
+    let mut t = T::new(b"TCP_CONNECT_STATES");
+    // A full accept queue (backlog 0 holds one): SYNs are dropped
+    let (l, p) = listener(0);
+    let c1 = tcp();
+    t.eq(b"first", connect(c1, LO, p), 0);
+    let c = tcp();
+    let snd = |fd: i32, ms: i64| {
+        let tv = [ms / 1000, ms % 1000 * 1000];
+        sys_setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, tv.as_ptr() as *const u8, 16);
+    };
+    snd(c, 100);
+    t.eq(b"timed out", connect(c, LO, p), EINPROGRESS);
+    t.eq(b"still under way", connect(c, LO, p), EALREADY);
+    close(accept(l));
+    // The SYN goes again after a second
+    snd(c, 10_000);
+    t.eq(b"its result", connect(c, LO, p), 0);
+    t.eq(b"connected", connect(c, LO, p), EISCONN);
+    // Reset: still SS_CONNECTED
+    let s = accept(l);
+    let lg = [1i32, 0];
+    sys_setsockopt(s, SOL_SOCKET, SO_LINGER, lg.as_ptr() as *const u8, 8);
+    close(s);
+    poll1(c, 0, 2000);
+    t.eq(b"after a reset", connect(c, LO, p), EISCONN);
+    t.eq(b"listen after a reset", sys_listen(c, 1), EINVAL);
+    close(c);
+    close(c1);
+    // A closed port: the failed connect disconnects the socket
+    let (dead, dp) = listener(1);
+    close(dead);
+    for nb in [false, true] {
+        let c = if nb { nb_tcp() } else { tcp() };
+        let mut r = connect(c, LO, dp);
+        if r == EINPROGRESS {
+            poll1(c, POLLOUT, 2000);
+            r = connect(c, LO, dp);
+        }
+        t.eq(b"refused", r, ECONNREFUSED);
+        t.ok(b"address reset", name(c).0 == ANY, name(c).0[0] as i64);
+        let r = connect(c, LO, p);
+        t.ok(b"used again", r == 0 || r == EINPROGRESS, r);
+        close(c);
+        close(accept(l));
+    }
     close(l);
     t.done();
 }
