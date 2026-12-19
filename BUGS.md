@@ -286,9 +286,6 @@ Sockets and poll:
   the file, drops the connection (`syscall.rs sys_accept4`: Linux
   do_accept allocates the file before it takes a connection; hk's
   `sock_alloc_file` wants the socket).
-- **SO_LINGER with a negative time aborts the connection**, losing
-  unsent data (Linux: waits without limit); l_onoff 0 overwrites the
-  stored time.
 - select() takes POLLHUP for writable and POLLERR for exceptional
   (Linux POLLOUT_SET, POLLEX_SET).
 - poll() starts its timeout over after a signal without a handler
@@ -299,7 +296,6 @@ Sockets and poll:
   (Linux __udp_disconnect).
 - getpeername succeeds after a connect to port 0 (raw, ping, udp).
 - Raw sends report ENOBUFS without IP_RECVERR and ignore MSG_MORE.
-- SO_TIMESTAMP and SO_TIMESTAMPNS are independent (Linux: one state).
 - AF_PACKET: PACKET_STATISTICS can miss a frame already received;
   memberships stop at 256; 802.1AD frames get the VLAN's 4 extra bytes;
   sends are not charged to SO_SNDBUF; a ring send's timeout starts over

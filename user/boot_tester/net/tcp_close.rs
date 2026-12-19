@@ -23,6 +23,7 @@ const LINGER_S: i32 = 5;
 pub fn run_tests() {
     crate::helpers::println(b"=== TCP Close Tests ===");
     test_close_linger();
+    test_linger_forever();
     test_dup2_linger();
     test_exit_linger();
     test_linger_not_orphan();
@@ -248,6 +249,30 @@ fn test_exit_linger() {
     close(s);
     close(p[0]);
     close(p[1]);
+    close(l);
+    t.done();
+}
+
+/// A negative l_linger waits without limit (Linux sk_setsockopt: an
+/// unsigned long of seconds), it does not abort: the peer reads all and
+/// the end of the stream
+fn test_linger_forever() {
+    let mut t = T::new(b"TCP_LINGER_NEGATIVE");
+    let l = tcp();
+    bind(l, LO, 0);
+    sys_listen(l, 1);
+    let c = tcp();
+    t.eq(b"connect", connect(c, LO, port(l)), 0);
+    let s = hk_syscall::sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let v = [1i32, -1];
+    let r = hk_syscall::sys_setsockopt(c, SOL_SOCKET, SO_LINGER, v.as_ptr() as *const u8, 8);
+    t.eq(b"set", r, 0);
+    t.eq(b"send", send(c, b"abc", 0), 3);
+    close(c);
+    let mut b = [0u8; 8];
+    t.eq(b"data", recv(s, &mut b, 0), 3);
+    t.eq(b"end", recv(s, &mut b, 0), 0);
+    close(s);
     close(l);
     t.done();
 }

@@ -128,10 +128,12 @@ pub enum WakeHow {
 /// Timeout "never" (MAX_SCHEDULE_TIMEOUT in ns)
 pub const TIMEO_FOREVER: u64 = u64::MAX;
 
-/// Common socket state
-/// SO_LINGER switch bit of `Sock.linger` (the time is the low 32 bits)
-const LINGER_ON: u64 = 1 << 32;
+/// SO_LINGER switch bit of `Sock.linger` (the rest is the time)
+const LINGER_ON: u64 = 1 << 63;
+/// The time of a wait without limit (Linux MAX_SCHEDULE_TIMEOUT / HZ)
+const LINGER_MAX: u64 = i64::MAX as u64 / 1000;
 
+/// Common socket state
 pub struct Sock {
     pub family: u16,
     pub stype: i32,
@@ -575,22 +577,27 @@ impl Sock {
     }
 
     /// SO_LINGER: the time in seconds when switched on (one atomic
-    /// snapshot of both)
-    pub fn linger(&self) -> Option<u32> {
+    /// snapshot of both), `LINGER_MAX` for a wait without limit
+    pub fn linger(&self) -> Option<u64> {
         let v = self.linger.load(Ordering::Acquire);
-        (v & LINGER_ON != 0).then_some(v as u32)
+        (v & LINGER_ON != 0).then_some(v & !LINGER_ON)
     }
 
-    /// SO_LINGER (l_onoff, l_linger) as (on, time)
-    pub fn linger_opt(&self) -> (bool, u32) {
+    /// SO_LINGER (l_onoff, l_linger) as getsockopt gives them
+    pub fn linger_opt(&self) -> (bool, i32) {
         let v = self.linger.load(Ordering::Acquire);
-        (v & LINGER_ON != 0, v as u32)
+        (v & LINGER_ON != 0, v as i32)
     }
 
-    pub fn set_linger(&self, on: bool, secs: u32) {
-        let on_bit = if on { LINGER_ON } else { 0 };
-        self.linger
-            .store(on_bit | u64::from(secs), Ordering::Release);
+    /// Set SO_LINGER (Linux sk_setsockopt): switched off, the time
+    /// stays; a negative one has no limit
+    pub fn set_linger(&self, on: bool, secs: i32) {
+        if on {
+            let secs = u64::try_from(secs).unwrap_or(LINGER_MAX);
+            self.linger.store(LINGER_ON | secs, Ordering::Release);
+        } else {
+            self.linger.fetch_and(!LINGER_ON, Ordering::AcqRel);
+        }
         self.set_flag(sf::LINGER, on);
     }
 

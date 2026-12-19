@@ -21,6 +21,8 @@ pub fn run_tests() {
     test_identity();
     test_bools();
     test_linger();
+    test_linger_off();
+    test_timestamps();
     test_timeo();
     test_bindtodevice();
     test_ip_opts();
@@ -311,6 +313,53 @@ fn test_linger() {
         sys_setsockopt(fd, SOL_SOCKET, SO_LINGER, l.as_ptr() as *const u8, 4),
         EINVAL,
     );
+    close(fd);
+    t.done();
+}
+
+/// l_onoff 0 keeps the stored time (Linux sk_setsockopt)
+fn test_linger_off() {
+    let mut t = T::new(b"SOCKOPT_LINGER_OFF");
+    let fd = tcp();
+    for l in [[1i32, 7], [0, 9]] {
+        let r = sys_setsockopt(fd, SOL_SOCKET, SO_LINGER, l.as_ptr() as *const u8, 8);
+        t.eq(b"set", r, 0);
+    }
+    let mut out = [-1i32; 2];
+    let mut len = 8u32;
+    let at = out.as_mut_ptr() as *mut u8;
+    t.eq(
+        b"get",
+        sys_getsockopt(fd, SOL_SOCKET, SO_LINGER, at, &mut len),
+        0,
+    );
+    t.eq(b"off", out[0] as i64, 0);
+    t.eq(b"time", out[1] as i64, 7);
+    close(fd);
+    t.done();
+}
+
+/// SO_TIMESTAMP and SO_TIMESTAMPNS are one setting (Linux
+/// __sock_set_timestamps)
+fn test_timestamps() {
+    const SO_TIMESTAMPNS: i32 = 35;
+    let mut t = T::new(b"SOCKOPT_TIMESTAMP_ONE");
+    let fd = udp();
+    let both = |fd| {
+        let get = |o| i64::from(getint(fd, SOL_SOCKET, o).1);
+        get(SO_TIMESTAMP) + 2 * get(SO_TIMESTAMPNS)
+    };
+    for (opt, v, want) in [
+        (SO_TIMESTAMP, 1, 1),
+        (SO_TIMESTAMPNS, 1, 2),
+        (SO_TIMESTAMP, 1, 1),
+        (SO_TIMESTAMPNS, 0, 0),
+        (SO_TIMESTAMPNS, 1, 2),
+        (SO_TIMESTAMP, 0, 0),
+    ] {
+        t.eq(b"set", setint(fd, SOL_SOCKET, opt, v), 0);
+        t.eq(b"both", both(fd), want);
+    }
     close(fd);
     t.done();
 }

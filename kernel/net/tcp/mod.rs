@@ -2187,7 +2187,7 @@ impl TcpSock {
     fn linger_time(&self) -> Option<u64> {
         match self.sk.linger() {
             Some(s) if s != 0 && !crate::task::exit::current_exiting() => {
-                Some(u64::from(s) * 1_000_000_000)
+                Some(s.saturating_mul(1_000_000_000))
             }
             _ => None,
         }

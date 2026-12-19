@@ -680,7 +680,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
                 return Err(KernelError::InvalidArgument);
             }
             let secs = get_user::<i32>(v.ptr + 4).map_err(|_| KernelError::BadAddress)?;
-            sk.set_linger(val != 0, secs.max(0) as u32);
+            sk.set_linger(val != 0, secs);
         }
         SO_RCVLOWAT => sk.set_rcvlowat(val),
         SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW | SO_SNDTIMEO_OLD | SO_SNDTIMEO_NEW => {
@@ -703,6 +703,13 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             return s
                 .set_peek_off(val)
                 .unwrap_or(Err(KernelError::OperationNotSupported));
+        }
+        // One state in two units (Linux sock_set_timestamp); switching
+        // either off ends both
+        SO_TIMESTAMP_OLD | SO_TIMESTAMPNS_OLD => {
+            let ns = opt == SO_TIMESTAMPNS_OLD;
+            sk.set_flag(sf::TIMESTAMPNS, val != 0 && ns);
+            sk.set_flag(sf::TIMESTAMP, val != 0 && !ns);
         }
         o => {
             let f = bool_opt(o).ok_or(KernelError::NoProtocolOption)?;
@@ -854,7 +861,7 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
             let mut b = Vec::with_capacity(8);
             let (on, secs) = sk.linger_opt();
             b.extend_from_slice(&i32::from(on).to_ne_bytes());
-            b.extend_from_slice(&(secs as i32).to_ne_bytes());
+            b.extend_from_slice(&secs.to_ne_bytes());
             Ok(OptOut::Bytes(b))
         }
         SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW => Ok(OptOut::Bytes(timeval_bytes(sk.rcvtimeo()))),
