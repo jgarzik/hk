@@ -204,6 +204,117 @@ A device MTU change leaves path MTU exceptions (`route::NhExceptions`)
 as they are (Linux NETDEV_CHANGEMTU fib_sync_mtu lowers them with it and
 raises those equal to the old MTU).
 
+## DHCP got no lease once in the arm64 boot test
+
+**Location**: unknown (`BUSYBOX_UDHCPC`; `BUSYBOX_RESOLV_CONF` fails with it)
+
+udhcpc sent 3 DISCOVERs, 3 s apart, and saw no OFFER; DNS, HTTP and ping
+through eth0 passed right after. Seen in one `make gate` (arm64 under
+TCG, host CPUs overcommitted). Not a stuck virtio-net receive queue or
+NAPI (it would not recover), and reading the packet socket, device and
+IPv4 code against Linux found no cause. Two ideas left: `softnet/0` did
+not run for 9 s, or something fixed for the life of one udhcpc (it
+keeps its transaction ID over the retries). Next time: a QEMU
+`filter-dump` capture (netdev `n0`) tells whether the DISCOVERs left and
+the OFFERs came.
+
+## netns_cleanup selftest fails on many CPUs
+
+**Location**: `selftest.rs` (`netns_cleanup`)
+
+Failed once with QEMU_SMP=18 on a loaded host: the dead namespace's
+loopback still had a reference when the wait ended. Either the wait is
+too short for that many CPUs' grace periods, or the reference leaks.
+
+## Networking differences from Linux, found by reading
+
+Compared side by side with Linux; none is reproduced yet. Each needs its
+test first. Worst first within a group.
+
+Devices and interrupts:
+- **NAPI can be scheduled before the first open** (`net/core/dev.rs`
+  `Napi::new`; virtio_net, e1000): a frame between probe and the first
+  up links the NAPI, `napi_enable` clears SCHED, and a second schedule
+  links it again: a list panic, or two CPUs polling it. Linux
+  netif_napi_add_weight creates it with SCHED set. The backlog NAPI is
+  never enabled, and napi_disable on a never-enabled one must not hang.
+- `ip link set DEV promisc on` stores the flag and never tells the
+  driver (`rtnl.rs dev_change_flags`; Linux __dev_set_promiscuity);
+  IFLA_PROMISCUITY shows the flag, not the count.
+- veth does not drop frames longer than the peer's MTU, nor clear
+  skb->mark between namespaces (`vdev.rs`; Linux __dev_forward_skb).
+- e1000_stop leaves the receiver and transmitter on: frames that came
+  while down are delivered after the next up (Linux e1000_down).
+- NETDEV_UP/DOWN effects are announced before the link's own
+  RTM_NEWLINK, and a carrier change of a down device is announced (Linux
+  __dev_notify_flags, linkwatch_do_dev).
+- ITS command errors are ignored: `alloc_msi` returns a vector that may
+  never fire (`arch/aarch64/gic_its.rs`).
+- Unproven: r8169 and e1000e clear the pending causes after enabling the
+  NAPI, which can lose a link change on a shared INTx line; operstate is
+  computed and stored without a lock against carrier changes.
+- virtio_net uses INTx only (Linux vp_find_vqs tries MSI-X first), and
+  MSIs of removed devices print "Unhandled LPI" in every arm64 boot.
+
+IPv4, ARP and routing:
+- **Deleting a device that is one hop of a multipath route hangs**
+  (`inet/fib.rs fib_sync_down_dev`): only that hop dies and keeps its
+  device reference, so `netdev_run_todo` waits forever. Linux drops the
+  whole route on NETDEV_UNREGISTER. Also after the device moved to
+  another namespace.
+- **A host does not receive its own broadcasts** (`ipv4.rs ip_output`):
+  no looped copy (Linux ip_mc_output); `classify` would drop it as a
+  martian, so it must keep the output route.
+- Routes are not ordered by TOS: a TOS-0 route hides one with a TOS for
+  the same prefix (Linux fib_find_alias).
+- Echo and timestamp replies carry DF (Linux: IP_PMTUDISC_DONT).
+- A gateway is not looked up in the route's own table first (Linux
+  fib_check_nh_v4_gw).
+- ARP from a multicast sender MAC is dropped (Linux arp_process takes
+  it: Microsoft NLB), as are gratuitous replies within locktime and
+  ar_hrd 6 (arp_is_garp).
+- Reassembly keeps the first fragment's ECN only (ip_frag_ecn_table).
+- IP_RECVERR's ee_info is shifted wrongly for parameter problem and raw
+  for other types; "reassembly time exceeded" reaches sockets (Linux
+  icmp_unreach stops it).
+- Path MTUs below min_pmtu keep DF, so nothing gets through (Linux
+  locks the metric and drops DF).
+- base_reachable_time 0 makes the neighbour GC work requeue itself
+  without a delay (Linux: at least a second).
+- 0.0.0.0 to 0.0.0.0 is a martian (Linux: brd_input); a STALE neighbour
+  collected in the middle of a send drops the packet.
+- Losing the carrier does not flush ARP entries (Linux
+  arp_netdev_event); a dead default gateway is not left for another of
+  the same metric (fib_select_default).
+
+Sockets and poll:
+- **accept() at the fd limit destroys the connection** (`syscall.rs
+  sys_accept4`): the fd is taken after the accept, so EMFILE drops the
+  child, and an empty queue blocks instead of EMFILE.
+- **SO_LINGER with a negative time aborts the connection**, losing
+  unsent data (Linux: waits without limit); l_onoff 0 overwrites the
+  stored time.
+- select() takes POLLHUP for writable and POLLERR for exceptional
+  (Linux POLLOUT_SET, POLLEX_SET).
+- poll() starts its timeout over after a signal without a handler
+  (SIGSTOP, SIGCONT; Linux do_restart_poll), leaves revents stale on
+  EINTR and writes back `events`.
+- recvmmsg: MSG_WAITFORONE is EINVAL on AF_PACKET; an error after the
+  first message is lost (Linux: sk_err), the time left is not written
+  back, and MSG_OOB does not stop it.
+- connect(AF_UNSPEC): a raw socket keeps the connect's source address
+  and device and goes on receiving; a ping socket keeps its device
+  (Linux __udp_disconnect).
+- getpeername succeeds after a connect to port 0 (raw, ping, udp).
+- Raw sends report ENOBUFS without IP_RECVERR and ignore MSG_MORE.
+- SO_TIMESTAMP and SO_TIMESTAMPNS are independent (Linux: one state).
+- AF_PACKET: PACKET_STATISTICS can miss a frame already received;
+  memberships stop at 256; 802.1AD frames get the VLAN's 4 extra bytes;
+  sends are not charged to SO_SNDBUF; a ring send's timeout starts over
+  at each wait. recvmsg writes msg_namelen 0 when msg_name is NULL.
+- Unproven: UDP takes SO_MARK and SO_PRIORITY control messages and
+  ignores them.
+
 ## Memory management gaps
 
 **Location**: `mm/`, `arch/*/paging.rs`, `ipc/shm.rs`, `fs/inode.rs`
@@ -333,10 +444,9 @@ signal->min_flt, signal->cmin_flt, ..).
 
 **Location**: `net/packet/`
 
-Memberships only count promiscuity/allmulti users (the
-drivers have no promiscuous or multicast filtering; set_promisc is a
-no-op on e1000 and virtio-net, which has no control queue: QEMU then
-delivers all frames).
+set_promisc is a no-op on e1000 and virtio-net (which has no control
+queue: QEMU then delivers all frames), and no driver filters multicast:
+allmulti users are only counted.
 Checksum state (TP_STATUS_CSUMNOTREADY, PACKET_VNET_HDR's NEEDS_CSUM):
 UDP and TCP segments over lo are CHECKSUM_PARTIAL
 (`SkBuff::csum_partial`), but a corked UDP datagram is too (Linux
