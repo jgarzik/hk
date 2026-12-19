@@ -106,6 +106,10 @@ Planned fix:
 - an `Mmap` RAII type for mmap'd memory;
 - atomics in place of `static mut`.
 
+Nor is it linted: `make clippy` and `clippy-arm` cover kernel/ and
+modules/ only, and clippy reports errors in user/syscall on both
+architectures (boot_tester, which needs it, was not reached).
+
 ## Network stack gaps
 
 **Location**: `net/`

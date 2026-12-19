@@ -18,10 +18,10 @@ use crate::proc::sysctl::read_file;
 
 const RTM_DELNEIGH: u16 = 29;
 const NLM_F_REPLACE: u16 = 0x100;
-const NDA_DST: u16 = 1;
-const NDA_LLADDR: u16 = 2;
+pub const NDA_DST: u16 = 1;
+pub const NDA_LLADDR: u16 = 2;
 const NDA_CACHEINFO: u16 = 3;
-const NDA_FLAGS_EXT: u16 = 15;
+pub const NDA_FLAGS_EXT: u16 = 15;
 const NUD_STALE: u16 = 0x04;
 const MSG_PROBE: i32 = 0x10;
 const MSG_CONFIRM: i32 = 0x800;
@@ -60,7 +60,7 @@ pub fn run_tests() {
 }
 
 /// struct ndmsg
-fn ndmsg(family: u8, ifindex: u32, state: u16) -> [u8; 12] {
+pub fn ndmsg(family: u8, ifindex: u32, state: u16) -> [u8; 12] {
     let mut h = [0u8; 12];
     h[0] = family;
     h[4..8].copy_from_slice(&ifindex.to_ne_bytes());

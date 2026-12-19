@@ -1,10 +1,12 @@
 //! A carrier change is put into effect by linkwatch: announced for a
 //! device that is up only (Linux linkwatch_do_dev), and its ARP entries
-//! go unless they are permanent or arp_evict_nocarrier is off (Linux
-//! arp_netdev_event)
+//! go unless they are permanent, externally validated or
+//! arp_evict_nocarrier is off (Linux arp_netdev_event, neigh_flush_dev)
 
 use super::{drain, index, listener, set_flags};
 use crate::harness::T;
+use crate::helpers::host_mode;
+use crate::net::neigh::{NDA_DST, NDA_FLAGS_EXT, NDA_LLADDR, ndmsg};
 use crate::net::neigh_nl::{add, get};
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
@@ -15,7 +17,9 @@ use crate::proc::sysctl::write_file;
 const LINKWATCH_MS: i32 = 1500;
 const NLM_F_REPLACE: u16 = 0x100;
 const NUD_REACHABLE: u16 = 0x02;
+const NUD_STALE: u16 = 0x04;
 const NUD_PERMANENT: u16 = 0x80;
+const NTF_EXT_EXT_VALIDATED: u32 = 4;
 
 pub fn run_tests() {
     in_netns(b"LINK_CARRIER_DOWN", carrier_down);
@@ -75,6 +79,16 @@ fn lose_carrier(nl: &mut Nl, ev: &Nl, a: u32, b: u32) -> bool {
     lost
 }
 
+/// Add `ip` on `idx` as NTF_EXT_EXT_VALIDATED (newer than Linux 6.8)
+fn add_validated(nl: &mut Nl, idx: u32, ip: [u8; 4]) -> i64 {
+    let flags = NLM_F_CREATE | NLM_F_REPLACE;
+    let mut r = Req::new(RTM_NEWNEIGH, flags, &ndmsg(AF_INET, idx, NUD_STALE));
+    r.attr(NDA_DST, &ip);
+    r.attr(NDA_LLADDR, &[2, 0, 0, 0, 0, 4]);
+    r.attr(NDA_FLAGS_EXT, &NTF_EXT_EXT_VALIDATED.to_ne_bytes());
+    i64::from(nl.ack(&mut r))
+}
+
 fn carrier_arp(name: &'static [u8]) -> bool {
     let mut t = T::new(name);
     let (Some(mut nl), Some(ev)) = (Nl::open(), listener(&[RTNLGRP_LINK])) else {
@@ -92,7 +106,15 @@ fn carrier_arp(name: &'static [u8]) -> bool {
     for (ip, state) in [(dynamic, NUD_REACHABLE), (fixed, NUD_PERMANENT)] {
         t.eq(b"add", add(&mut nl, a, new, (state, 0), ip, ll, 0), 0);
     }
+    let validated = [10, 9, 2, 4];
+    if !host_mode() {
+        t.eq(b"validated", add_validated(&mut nl, a, validated), 0);
+    }
     t.ok(b"carrier lost", lose_carrier(&mut nl, &ev, a, b), 0);
+    if !host_mode() {
+        let r = get(&mut nl, a, 0, validated);
+        t.ok(b"validated kept", r.is_ok(), 0);
+    }
     t.ok(b"dynamic gone", get(&mut nl, a, 0, dynamic).is_err(), 0);
     t.ok(b"permanent kept", get(&mut nl, a, 0, fixed).is_ok(), 0);
 
