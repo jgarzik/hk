@@ -270,7 +270,7 @@ impl Nexthop {
         let kind = self.kind();
         match kind.as_ref() {
             NhKind::Single(e) => e.dev.as_ref().is_some_and(|d| {
-                (key.ignore_linkstate || !fib::linkdown_ignored(d))
+                (key.ignore_linkstate || d.carrier_ok() || !fib::ignore_linkdown(d))
                     && (key.oif == 0 || d.ifindex() == key.oif)
             }),
             NhKind::Group(g) => g.members.iter().any(|m| m.nh.any_good(key)),

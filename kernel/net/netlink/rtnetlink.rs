@@ -23,7 +23,7 @@ use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::inet::fib::{
     self, FibConfig, FibEntry, FibNhCfg, FlowKey, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
-    RT_TABLE_MAIN, RTNH_F_DEAD, RTNH_F_LINKDOWN, RTNH_F_ONLINK, RouteType,
+    RT_TABLE_MAIN, RTNH_F_DEAD, RTNH_F_ONLINK, RouteType,
 };
 use crate::net::inet::ifaddr::{self, IFNAMSIZ, INFINITY_LIFE_TIME, IfaLabel, InIfaddr};
 use crate::net::inet::nexthop::{self, NEXTHOP_GRP_TYPE_MPATH, Nexthop, NhConfig, NhKind};
@@ -2112,19 +2112,10 @@ fn fill_route_tb(
         }
         if let NhKind::Single(ref s) = *nh.kind() {
             rflags |= nh.flags();
-            if e.rtype == RouteType::Unicast {
-                rflags |= s.dev.as_ref().map_or(0, |d| linkdown_flags(d));
-            }
+            rflags |= s.dev.as_ref().map_or(0, |d| carrier_flags(d));
         }
     } else if e.nexthops.len() == 1 {
-        let nh = &e.nexthops[0];
-        rflags |= nh.flags;
-        if nh.is_dead() {
-            rflags |= RTNH_F_DEAD;
-        }
-        if e.rtype == RouteType::Unicast {
-            rflags |= linkdown_flags(&nh.dev);
-        }
+        rflags |= e.nexthops[0].shown_flags();
     }
     let table8 = u8::try_from(tb).unwrap_or(RT_TABLE_COMPAT);
     let mut h = [0u8; RTMSG_LEN];
@@ -2149,17 +2140,10 @@ fn fill_route_tb(
     }
 }
 
-/// The flags of a nexthop through `dev` for its carrier: LINKDOWN
-/// without one, and DEAD if lookups skip it then (Linux
-/// fib_nexthop_info)
-fn linkdown_flags(dev: &NetDevice) -> u32 {
-    if dev.carrier_ok() {
-        0
-    } else if crate::net::inet::fib::linkdown_ignored(dev) {
-        RTNH_F_LINKDOWN | RTNH_F_DEAD
-    } else {
-        RTNH_F_LINKDOWN
-    }
+/// The flags a nexthop object through `dev` is shown with for its
+/// carrier
+fn carrier_flags(dev: &NetDevice) -> u32 {
+    crate::net::inet::fib::linkdown_flags(dev, !dev.carrier_ok())
 }
 
 /// Append one `struct rtnexthop` (plus optional nested `RTA_GATEWAY`) to `nb`.
@@ -2235,7 +2219,7 @@ fn route_attrs(nb: &mut NlBuf<'_>, e: &FibEntry, tb: u32) -> Result<(), KernelEr
                             if m.nh.is_dead() {
                                 mf |= RTNH_F_DEAD;
                             }
-                            mf |= linkdown_flags(dev);
+                            mf |= carrier_flags(dev);
                             put_rtnh(nb, dev.ifindex(), s.gateway, m.weight, mf)?;
                         }
                     }
@@ -2248,11 +2232,7 @@ fn route_attrs(nb: &mut NlBuf<'_>, e: &FibEntry, tb: u32) -> Result<(), KernelEr
     if e.nexthops.len() > 1 {
         let nest = nb.nest_start(RTA_MULTIPATH)?;
         for nh in &e.nexthops {
-            let mut nf = nh.flags;
-            if nh.is_dead() {
-                nf |= RTNH_F_DEAD;
-            }
-            nf |= linkdown_flags(&nh.dev);
+            let nf = nh.shown_flags();
             put_rtnh(nb, nh.oif(), nh.gateway, u32::from(nh.weight), nf)?;
         }
         nb.nest_end(nest)?;

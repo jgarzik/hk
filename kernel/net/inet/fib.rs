@@ -174,21 +174,43 @@ impl FibNh {
     /// It may be used for `key` (Linux fib_lookup_good_nhc)
     fn good(&self, key: &FlowKey) -> bool {
         !self.is_dead()
-            && (key.ignore_linkstate || !linkdown_ignored(&self.dev))
+            && (key.ignore_linkstate || !self.linkdown() || !ignore_linkdown(&self.dev))
             && (key.oif == 0 || self.oif() == key.oif)
+    }
+
+    /// Its device has no carrier (Linux RTNH_F_LINKDOWN, here the
+    /// carrier itself and not a copy). Never so for a local address,
+    /// which stays the host's own: Linux fib_create_info does not set
+    /// the flag on a host-scope route's nexthop, and fib_sync_down_dev
+    /// passes over RT_SCOPE_NOWHERE.
+    fn linkdown(&self) -> bool {
+        self.scope != RT_SCOPE_NOWHERE && !self.dev.carrier_ok()
+    }
+
+    /// The `RTNH_F_*` flags it is shown with (Linux fib_nexthop_info)
+    pub fn shown_flags(&self) -> u32 {
+        let dead = if self.is_dead() { RTNH_F_DEAD } else { 0 };
+        self.flags | dead | linkdown_flags(&self.dev, self.linkdown())
     }
 }
 
-/// `dev` has no carrier and its routes are to be skipped then (Linux
-/// RTNH_F_LINKDOWN with ip_ignore_linkdown: the device's own or the
-/// "all" ignore_routes_with_linkdown). The flag is the carrier itself
-/// here, not a copy kept in each nexthop.
-pub fn linkdown_ignored(dev: &NetDevice) -> bool {
+/// Routes through `dev` are to be skipped while it has no carrier
+/// (Linux ip_ignore_linkdown: its own or the "all"
+/// ignore_routes_with_linkdown)
+pub fn ignore_linkdown(dev: &NetDevice) -> bool {
     use crate::net::inet::devconf::{ci, orconf};
-    !dev.carrier_ok()
-        && dev
-            .net()
-            .is_some_and(|net| orconf(&net, &dev.in_dev().cnf, ci::IGNORE_ROUTES_WITH_LINKDOWN))
+    dev.net()
+        .is_some_and(|net| orconf(&net, &dev.in_dev().cnf, ci::IGNORE_ROUTES_WITH_LINKDOWN))
+}
+
+/// The flags a nexthop through `dev` is shown with for its link:
+/// LINKDOWN, and DEAD if lookups skip it then
+pub fn linkdown_flags(dev: &NetDevice, linkdown: bool) -> u32 {
+    match linkdown {
+        false => 0,
+        true if ignore_linkdown(dev) => RTNH_F_LINKDOWN | RTNH_F_DEAD,
+        true => RTNH_F_LINKDOWN,
+    }
 }
 
 /// One multipath hop in a [`FibConfig`] request (`RTA_MULTIPATH`).

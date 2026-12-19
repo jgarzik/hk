@@ -3,6 +3,7 @@
 use super::*;
 use crate::net::neigh_nl;
 use crate::net::rtnl_ack::in_netns;
+use crate::net::sk;
 use crate::net::vdev::create_dummy_req;
 
 const RTM_DELLINK: u16 = 17;
@@ -16,12 +17,20 @@ pub fn run_tests() {
     in_netns(b"FIB_GW_TABLE", gw_table);
     in_netns(b"FIB_DEAD_GW", dead_gw);
     in_netns(b"FIB_LINKDOWN", linkdown);
+    in_netns(b"FIB_LINKDOWN_LOCAL", linkdown_local);
     in_netns(b"FIB_MPATH_DEVDEL", mpath_devdel);
 }
 
 /// The last byte of the gateway of the route to `dst` with `tos`; 0
 /// without a gateway, an error as it is
 fn gw_of(nl: &mut Nl, dst: [u8; 4], tos: u8) -> i64 {
+    get_route(nl, dst, tos, &|m| {
+        m.attr_ip(12, RTA_GATEWAY).map_or(0, |g| i64::from(g[3]))
+    })
+}
+
+/// What `f` makes of the route to `dst` with `tos`, an error as it is
+fn get_route(nl: &mut Nl, dst: [u8; 4], tos: u8, f: &dyn Fn(&Msg) -> i64) -> i64 {
     let mut h = rtmsg(32, 0, 0, 0, 0);
     h[3] = tos;
     let mut r = Req::new(RTM_GETROUTE, 0, &h);
@@ -38,7 +47,7 @@ fn gw_of(nl: &mut Nl, dst: [u8; 4], tos: u8) -> i64 {
             if m.ty == NLMSG_ERROR {
                 out = i64::from(m.error());
             } else if m.ty == RTM_NEWROUTE {
-                out = m.attr_ip(12, RTA_GATEWAY).map_or(0, |g| i64::from(g[3]));
+                out = f(m);
             }
         });
     }
@@ -193,13 +202,67 @@ fn linkdown(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
-/// rtm_flags of the main table's route to `dst`/24
+/// Without a carrier and with ignore_routes_with_linkdown a device's own
+/// addresses stay local, those added meanwhile too: a host-scope
+/// nexthop never has RTNH_F_LINKDOWN (Linux fib_create_info,
+/// fib_sync_down_dev). Its other routes, broadcast ones as well, have
+/// it, also when added then (fib_check_nh).
+fn linkdown_local(name: &'static [u8]) -> bool {
+    const DOWN: i64 = 16 | 1;
+    const CONF: &[u8] = b"/proc/sys/net/ipv4/conf/ip0/ignore_routes_with_linkdown\0";
+    const ADDED: [u8; 4] = [10, 67, 0, 1];
+    let mut t = T::new(name);
+    let Some(mut w) = Wire::new(&mut t) else {
+        return false;
+    };
+    t.eq(b"dummy", create_dummy_req(&mut w.nl, b"ipd\0"), 0);
+    let d = index(&mut w.nl, b"ipd\0");
+    set_flags(&mut w.nl, d, IFF_UP, IFF_UP);
+    let r = route(&mut w.nl, true, [0; 4], 0, [0; 4], d, NLM_F_CREATE);
+    t.eq(b"default", i64::from(r), 0);
+    let on = crate::proc::sysctl::write_file(CONF, b"1\n") > 0;
+    t.ok(b"sysctl", on, 0);
+    t.eq(b"carrier off", set_flags(&mut w.nl, w.wire, 0, IFF_UP), 0);
+    // Put into effect within a second
+    for _ in 0..200 {
+        if flags_of(&mut w.nl, [10, 66, 0, 0]) & 0xff == DOWN {
+            break;
+        }
+        msleep(10);
+    }
+    let r = addr(&mut w.nl, true, w.host, ADDED, 24, NLM_F_CREATE);
+    t.eq(b"add address", i64::from(r), 0);
+    for (i, a) in [ME, ADDED].into_iter().enumerate() {
+        let (mut net, mut bcast, mut peer) = (a, a, a);
+        (net[3], bcast[3], peer[3]) = (0, 255, 9);
+        let rtype = |m: &Msg| i64::from(m.body[7]);
+        let r = get_route(&mut w.nl, a, 0, &rtype);
+        t.eq(b"own address is local", r, i64::from(RTN_LOCAL));
+        let fd = sk::udp();
+        t.eq(b"bind", sk::bind(fd, a, 6610 + i as u16), 0);
+        sys_close(fd as u64);
+        let oif = |m: &Msg| m.attr(12, RTA_OIF).map_or(0, |o| i64::from(o[0]));
+        let r = get_route(&mut w.nl, peer, 0, &oif);
+        t.eq(b"others by the default route", r, i64::from(d as u8));
+        t.eq(b"net", flags_of(&mut w.nl, net) & 0xff, DOWN);
+        t.eq(b"local", flags_len(&mut w.nl, a, 32) & 0xff, 0);
+        t.eq(b"broadcast", flags_len(&mut w.nl, bcast, 32) & 0xff, DOWN);
+    }
+    !t.failed()
+}
+
+/// rtm_flags of the route to `dst`/24
 fn flags_of(nl: &mut Nl, dst: [u8; 4]) -> i64 {
+    flags_len(nl, dst, 24)
+}
+
+/// rtm_flags of the route to `dst`/`len`, in any table; -1 without one
+fn flags_len(nl: &mut Nl, dst: [u8; 4], len: u8) -> i64 {
     let mut out = -1;
     nl.dump(
         &mut Req::new(RTM_GETROUTE, 0, &rtmsg(0, 0, 0, 0, 0)),
         &mut |m| {
-            if m.ty == RTM_NEWROUTE && m.body[1] == 24 && m.attr_ip(12, RTA_DST) == Some(dst) {
+            if m.ty == RTM_NEWROUTE && m.body[1] == len && m.attr_ip(12, RTA_DST) == Some(dst) {
                 out = i64::from(m.u32_at(8));
             }
         },
