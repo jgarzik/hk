@@ -86,6 +86,7 @@ MODULES=(
     "hk-mod-ext4:hk_mod_ext4:ext4:fs/ext4"
     "hk-mod-brd:hk_mod_brd:brd:drivers/block"
     "hk-mod-e1000:hk_mod_e1000:e1000:drivers/net/ethernet/intel/e1000"
+    "hk-mod-r8169:hk_mod_r8169:r8169:drivers/net/ethernet/realtek"
     "hk-mod-virtio:hk_mod_virtio:virtio:drivers/virtio"
     "hk-mod-virtio-pci:hk_mod_virtio_pci:virtio_pci:drivers/virtio"
     "hk-mod-virtio-blk:hk_mod_virtio_blk:virtio_blk:drivers/block"

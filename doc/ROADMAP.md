@@ -45,7 +45,10 @@ enumeration enough for PNP devices; request_firmware (Linux
 firmware_class paths); xHCI on Lynx Point; AHCI (`libata.ko`, `libahci.ko`,
 `ahci.ko` with SAT-2/3 on `scsi_mod` implemented and QEMU ICH9-tested;
 Intel Lynx Point `8086:8c02` PCS quirk implemented, real-hardware
-verification pending on Dell OptiPlex 3020); UEFI boot; RTL8168g.
+verification pending on Dell OptiPlex 3020); UEFI boot; RTL8168g
+(`r8169.ko` implemented with GPHY OCP/ERI, `rtl_nic/*.fw` microcode
+loading, and mock-hardware unit tests; real-hardware verification pending
+on Dell OptiPlex 3020).
 
 ## 10. M3 — rest of the bus/DT cleanup
 
