@@ -2,6 +2,7 @@
 //! liburing's ring layout), raw syscalls only
 
 pub mod bench;
+mod cancel;
 pub mod dio;
 pub mod fixed;
 pub mod iopoll;
@@ -31,6 +32,7 @@ pub fn run_tests() {
     iopoll::run_tests();
     iowq::run_tests();
     openat2::run_tests();
+    cancel::run_tests();
 }
 
 /// One mapped region

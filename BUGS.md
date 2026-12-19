@@ -816,7 +816,9 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 - IORING_OP_TIMEOUT has no timer (nothing ever completes it), and has
   no count trigger, TIMEOUT_UPDATE or MULTISHOT
 - IORING_OP_LINK_TIMEOUT returns 0 without arming anything
-- poll ops never complete asynchronously
+- poll ops never complete asynchronously: one that is not ready, like
+  a TIMEOUT, posts a CQE of 0 at once and stays pending, so a cancel
+  posts a second one for it
 - Most opcodes past IORING_OP_SHUTDOWN are not handled (EINVAL CQEs)
 - Setup flags: no SQPOLL (Linux allows it unprivileged), SUBMIT_ALL,
   COOP_TASKRUN, TASKRUN_FLAG, SINGLE_ISSUER, DEFER_TASKRUN,

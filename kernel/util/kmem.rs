@@ -223,6 +223,11 @@ impl<T> KVec<T> {
         self.0.remove(i)
     }
 
+    /// Keep the elements `f` is true for, in their order, in one pass
+    pub fn retain(&mut self, f: impl FnMut(&T) -> bool) {
+        self.0.retain(f);
+    }
+
     pub fn iter(&self) -> core::slice::Iter<'_, T> {
         self.0.iter()
     }
