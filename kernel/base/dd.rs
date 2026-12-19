@@ -46,7 +46,10 @@ pub fn driver_probe_device(drv: &'static Driver, dev: &Arc<Device>) -> Result<()
             dev.set_driver(None);
             dev.kobj().remove_child(b"driver");
             drv_dir.remove_child(name);
-            crate::printkln!("{} {}: probe failed: {:?}", drv.name, dev.name(), e);
+            // The driver does not want the device (Linux call_driver_probe)
+            if !matches!(e, KernelError::NoDevice | KernelError::NoDeviceOrAddress) {
+                crate::printkln!("{} {}: probe failed: {:?}", drv.name, dev.name(), e);
+            }
             Err(e)
         }
     }

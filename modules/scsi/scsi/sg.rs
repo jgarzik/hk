@@ -18,96 +18,26 @@ pub(crate) mod ko {
     use alloc::format;
     use alloc::sync::Arc;
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+    use core::sync::atomic::{AtomicI32, Ordering};
 
     use hk_mod::abi::HkFile;
     use hk_mod::chardev::{CharDevRegistration, major};
-    use hk_mod::dev::{DeviceRef, device_args_named, device_create_raw};
-    use hk_mod::drv_abi::{HkCharDevOps, HkDevice, HkIovDest, HkIovSource};
-    use hk_mod::err::{EINVAL, ENODEV, ENOSPC, EOPNOTSUPP, ModResult, check};
-    use hk_mod::sync::{Ida, ModuleOwner};
+    use hk_mod::dev::{Class, DeviceRef, device_args_named, device_create_raw, device_name_raw};
+    use hk_mod::drv_abi::{HkCharDevOps, HkClassOps, HkDevice, HkIovDest, HkIovSource};
+    use hk_mod::err::{EINVAL, ENODEV, EOPNOTSUPP, ModResult};
+    use hk_mod::sync::Ida;
     use hk_mod::uaccess::ioctl_write;
     use hk_mod::{try_arc, try_box};
 
-    use hk_scsi_abi::{
-        HkScsiDev, HkScsiSgOps, hk_scsi_dev_accepts_io, hk_scsi_dev_get, hk_scsi_dev_ioctl,
-        hk_scsi_dev_put, hk_scsi_generic_class, hk_scsi_register_sg_ops, hk_scsi_unregister_sg_ops,
-    };
-
     use super::{SG_DEFAULT_TIMEOUT_USER_HZ, SG_GET_TIMEOUT, SG_SET_TIMEOUT};
+    use crate::device::ScsiDevice;
+    use crate::ioctl::scsi_ioctl;
+    use crate::{Index, globals};
 
     const SG_MAX_DEVS: u32 = 256;
 
-    /// Owned handle to a `ScsiDevice` of the midlayer.
-    struct ScsiDevHandle {
-        raw: *mut HkScsiDev,
-    }
-
-    // SAFETY: `HkScsiDev` is an `Arc<ScsiDevice>` (`Send + Sync`) inside the midlayer.
-    unsafe impl Send for ScsiDevHandle {}
-    // SAFETY: same as Send.
-    unsafe impl Sync for ScsiDevHandle {}
-
-    impl ScsiDevHandle {
-        /// Bump the refcount on a borrowed `*const HkScsiDev` into an owned handle.
-        ///
-        /// # Safety
-        /// `raw` must be a valid live `*const HkScsiDev`.
-        unsafe fn from_borrowed(raw: *const HkScsiDev) -> Option<Self> {
-            if raw.is_null() {
-                return None;
-            }
-            // SAFETY: caller contract.
-            let owned = unsafe { hk_scsi_dev_get(raw) };
-            (!owned.is_null()).then_some(Self { raw: owned })
-        }
-
-        fn as_ptr(&self) -> *const HkScsiDev {
-            self.raw.cast_const()
-        }
-
-        fn accepts_io(&self) -> bool {
-            // SAFETY: `self.raw` is a live owned handle.
-            unsafe { hk_scsi_dev_accepts_io(self.raw) }
-        }
-    }
-
-    impl Drop for ScsiDevHandle {
-        fn drop(&mut self) {
-            if !self.raw.is_null() {
-                // SAFETY: releases one owned reference.
-                unsafe { hk_scsi_dev_put(self.raw) };
-            }
-        }
-    }
-
-    struct SgIndex {
-        ida: Arc<Ida>,
-        id: u32,
-    }
-
-    impl SgIndex {
-        fn alloc(ida: &Arc<Ida>) -> ModResult<Self> {
-            let id = ida.alloc();
-            if id >= SG_MAX_DEVS {
-                ida.free(id);
-                return Err(ENOSPC);
-            }
-            Ok(Self {
-                ida: ida.clone(),
-                id,
-            })
-        }
-    }
-
-    impl Drop for SgIndex {
-        fn drop(&mut self) {
-            self.ida.free(self.id);
-        }
-    }
-
     struct SgCharState {
-        sdev: ScsiDevHandle,
+        sdev: Arc<ScsiDevice>,
         timeout_user_hz: AtomicI32,
     }
 
@@ -171,8 +101,14 @@ pub(crate) mod ko {
                 }
                 Err(e) => e,
             },
-            // SAFETY: `st.sdev` and `ret_out` are valid.
-            _ => unsafe { hk_scsi_dev_ioctl(st.sdev.as_ptr(), cmd, arg, ret_out) },
+            _ => match scsi_ioctl(&st.sdev, cmd, arg) {
+                Ok(v) => {
+                    // SAFETY: `ret_out` is writable.
+                    unsafe { *ret_out = v };
+                    0
+                }
+                Err(e) => e,
+            },
         }
     }
 
@@ -185,64 +121,62 @@ pub(crate) mod ko {
         }
     }
 
-    struct SgDrvCtx {
-        ida: Arc<Ida>,
-        owner: ModuleOwner,
+    /// The driver: its class and the numbers in use
+    pub(crate) struct Sg {
+        class: Class,
+        index: Arc<Ida>,
     }
 
-    struct SgAttachment {
-        // `_cdev` MUST precede `_index` so `hk_unregister_chardev(21, minor)` runs
-        // before the minor number is returned to `drv.ida`.
+    impl Sg {
+        pub(crate) fn new() -> ModResult<Self> {
+            let ops = HkClassOps {
+                ctx: core::ptr::null_mut(),
+                devnode: Some(sg_devnode),
+                uevent: None,
+                drop_ctx: None,
+                is_block: false,
+                _pad: [0; 7],
+            };
+            Ok(Self {
+                // SAFETY: `sg_devnode` lives for the module's lifetime.
+                class: unsafe { Class::register_raw("scsi_generic", Some(ops)) }?,
+                index: try_arc(Ida::try_new()?)?,
+            })
+        }
+    }
+
+    /// What a SCSI device has here
+    pub(crate) struct SgAttachment {
+        // `_cdev` MUST precede `_index`, so the device number is
+        // unregistered before its minor is free again
         _cdev: CharDevRegistration,
-        _index: SgIndex,
+        _index: Index,
         cls_dev: DeviceRef,
-        gendev: Option<DeviceRef>,
+        gendev: DeviceRef,
     }
 
-    /// # Safety
-    /// Invoked by the midlayer for every live or newly discovered `ScsiDevice`.
-    unsafe extern "C" fn sg_attach(
-        ctx: *mut c_void,
-        sdev: *const HkScsiDev,
-        gendev: *const HkDevice,
-        sg_out: *mut *mut c_void,
-    ) -> i32 {
-        if ctx.is_null() || sdev.is_null() || sg_out.is_null() {
-            return EINVAL;
-        }
-        // SAFETY: `ctx` is the live `SgDrvCtx` stored in `SG_CTX`.
-        let drv = unsafe { &*ctx.cast::<SgDrvCtx>() };
-        match sg_attach_inner(drv, sdev, gendev) {
-            Ok(att) => {
-                // SAFETY: `sg_out` is writable.
-                unsafe { *sg_out = Box::into_raw(att).cast::<c_void>() };
-                0
-            }
-            Err(e) => e,
+    impl SgAttachment {
+        pub(crate) fn detach(self) {
+            self.gendev.remove_child("generic");
+            self.cls_dev.del();
         }
     }
 
+    /// Make `/dev/sgN` and its class device for `sdev`
     #[inline(never)]
-    fn sg_attach_inner(
-        drv: &SgDrvCtx,
-        sdev: *const HkScsiDev,
-        gendev: *const HkDevice,
-    ) -> ModResult<Box<SgAttachment>> {
-        // SAFETY: `sdev` is live for the duration of `sg_attach`.
-        let sdev_handle = unsafe { ScsiDevHandle::from_borrowed(sdev) }.ok_or(ENODEV)?;
-        // SAFETY: `gendev` is null or live for the duration of `sg_attach`.
-        let parent = unsafe { DeviceRef::from_borrowed_raw(gendev) };
-        let index = SgIndex::alloc(&drv.ida)?;
-        let minor = index.id as u16;
-        let name = format!("sg{}", index.id);
+    pub(crate) fn attach(sdev: &Arc<ScsiDevice>) -> ModResult<SgAttachment> {
+        let g = globals().ok_or(ENODEV)?;
+        let gendev = sdev.gendev().ok_or(ENODEV)?;
+        let index = Index::alloc(&g.sg.index, SG_MAX_DEVS)?;
+        let minor = index.id() as u16;
+        let name = format!("sg{minor}");
 
         let cstate = try_box(SgCharState {
-            sdev: sdev_handle,
+            sdev: sdev.clone(),
             timeout_user_hz: AtomicI32::new(SG_DEFAULT_TIMEOUT_USER_HZ),
         })?;
-        let cstate_raw = Box::into_raw(cstate).cast::<c_void>();
         let cops = HkCharDevOps {
-            ctx: cstate_raw,
+            ctx: Box::into_raw(cstate).cast::<c_void>(),
             open: None,
             release: None,
             read: Some(sg_read),
@@ -255,97 +189,59 @@ pub(crate) mod ko {
             positional: false,
             _pad: [0; 6],
         };
-        // SAFETY: `cops` callbacks live until `sg_char_drop`; `drv.owner` pins the module
-        // while any `/dev/sgN` fd is open.
+        // SAFETY: `cops` callbacks live until `sg_char_drop`; `g.owner` pins
+        // the module while any `/dev/sgN` fd is open.
         let cdev = unsafe {
             CharDevRegistration::register_raw(
                 major::SCSI_GENERIC,
                 minor,
                 &name,
-                Some(&drv.owner),
+                Some(&g.owner),
                 cops,
             )
         }?;
 
-        // SAFETY: `hk_scsi_generic_class` returns the live class owned by the midlayer.
-        let sg_class = unsafe { hk_scsi_generic_class() };
-        if sg_class.is_null() {
-            return Err(ENODEV);
-        }
         let mut cargs = device_args_named(&name);
-        cargs.parent = parent.as_ref().map_or(core::ptr::null(), DeviceRef::as_ptr);
-        cargs.class = sg_class;
+        cargs.parent = gendev.as_ptr();
+        cargs.class = g.sg.class.as_ptr();
         cargs.major = major::SCSI_GENERIC;
         cargs.minor = minor;
         cargs.has_devt = true;
         // SAFETY: all pointers in `cargs` are valid.
         let cls_dev = unsafe { device_create_raw(cargs) }?;
-
-        if let Some(ref gd) = parent {
-            let _ = gd.create_link("generic", &cls_dev);
-        }
-
-        match try_box(SgAttachment {
-            _index: index,
+        let _ = gendev.create_link("generic", &cls_dev);
+        Ok(SgAttachment {
             _cdev: cdev,
-            cls_dev: cls_dev.clone(),
-            gendev: parent.clone(),
-        }) {
-            Ok(att) => Ok(att),
-            Err(e) => {
-                if let Some(ref gd) = parent {
-                    gd.remove_child("generic");
-                }
-                cls_dev.del();
-                Err(e)
-            }
-        }
+            _index: index,
+            cls_dev,
+            gendev,
+        })
     }
 
     /// # Safety
-    /// Invoked once per attached `SgAttachment` on device teardown or module exit.
-    unsafe extern "C" fn sg_detach(sg_handle: *mut c_void) {
-        if !sg_handle.is_null() {
-            // SAFETY: `sg_handle` came from `Box::into_raw(try_box(SgAttachment))`.
-            let att = unsafe { Box::from_raw(sg_handle.cast::<SgAttachment>()) };
-            if let Some(ref gd) = att.gendev {
-                gd.remove_child("generic");
-            }
-            att.cls_dev.del();
-            // Dropping `att` drops `_cdev` (`hk_unregister_chardev`) and `_index`.
+    /// Invoked by kernel `Class::devnode` for `scsi_generic` (`/dev/sgN`, mode `0o660`).
+    unsafe extern "C" fn sg_devnode(
+        _ctx: *mut c_void,
+        dev: *const HkDevice,
+        buf: *mut u8,
+        cap: usize,
+        len_out: *mut usize,
+        mode_out: *mut u16,
+    ) -> bool {
+        // SAFETY: `dev` is live.
+        let name = unsafe { device_name_raw(dev) };
+        let bytes = name.as_bytes();
+        let n = bytes.len().min(cap);
+        if n > 0 && !buf.is_null() {
+            // SAFETY: `buf` is writable for `cap` bytes.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n) };
         }
-    }
-
-    static SG_CTX: AtomicPtr<SgDrvCtx> = AtomicPtr::new(core::ptr::null_mut());
-
-    /// Register the hooks; the midlayer is up
-    pub(crate) fn init() -> ModResult<()> {
-        let owner = ModuleOwner::capture();
-        let ida = try_arc(Ida::try_new()?)?;
-        let ctx = Box::into_raw(try_box(SgDrvCtx { ida, owner })?);
-        SG_CTX.store(ctx, Ordering::Release);
-        let ops = HkScsiSgOps {
-            ctx: ctx.cast::<c_void>(),
-            attach: sg_attach,
-            detach: sg_detach,
-        };
-        // SAFETY: `ops` callbacks and `ctx` remain valid until `exit`.
-        check(unsafe { hk_scsi_register_sg_ops(&raw const ops) }).inspect_err(|_| free_ctx())
-    }
-
-    /// Detach every `/dev/sgN`
-    pub(crate) fn exit() {
-        // SAFETY: `init` succeeded; no `/dev/sgN` is open (pinned by `owner`).
-        unsafe { hk_scsi_unregister_sg_ops() };
-        free_ctx();
-    }
-
-    fn free_ctx() {
-        let p = SG_CTX.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw` in `init`; its hooks are gone.
-            unsafe { drop(Box::from_raw(p)) };
+        // SAFETY: `len_out` and `mode_out` are writable.
+        unsafe {
+            *len_out = n;
+            *mode_out = 0o660;
         }
+        true
     }
 }
 

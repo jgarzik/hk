@@ -11,24 +11,25 @@ use hk_mod::dev::{DeviceRef, device_args_named, device_create_raw};
 use hk_mod::err::{EINVAL, ENODEV, ModResult};
 use hk_mod::sync::SpinLock;
 use hk_mod::{try_arc, try_box};
-use hk_scsi_abi::{
-    Cdb, HkScsiCmd, InquiryData, parse_report_luns, parse_sense_hdr, sam_status, sense_key,
-};
+use hk_scsi_abi::{Cdb, InquiryData, parse_report_luns, parse_sense_hdr, sam_status, sense_key};
 
 use crate::bus::{ScsiBusData, drop_bus_data};
+use crate::cmd::ScsiCmd;
 use crate::device::{ScsiDevice, ScsiTarget};
 use crate::host::{HostScanState, HostTransport, ScsiHostDev};
 use crate::state::{ScsiDeviceState, ScsiHostState};
 use crate::sysfs::sdev_attrs_cb;
-use crate::{SCAN_WILD_CARD, ScsiModGlobals, globals};
+use crate::{Globals, SCAN_WILD_CARD, globals};
 
 #[inline(never)]
 pub(crate) fn probe_inquiry(transport: &HostTransport, target: u8, lun: u8) -> Option<InquiryData> {
-    let mut data = try_box(InquiryData::default()).ok()?;
+    let mut data = try_box([0u8; 36]).ok()?;
     for attempt in 0..3 {
-        let cmd = HkScsiCmd::read(Cdb::inquiry(36), (&raw mut *data).cast::<u8>(), 36, 5000);
+        let cmd = ScsiCmd::read(Cdb::inquiry(36), &mut *data, 5000);
         match transport.execute(target, lun, &cmd) {
-            Ok(comp) if comp.is_good() && comp.transferred >= 36 => return Some(*data),
+            Ok(comp) if comp.is_good() && comp.transferred >= 36 => {
+                return Some(InquiryData::from_bytes(&data));
+            }
             Ok(comp) if comp.sam_status == sam_status::CHECK_CONDITION => {
                 let (sk, _, _) = parse_sense_hdr(&comp.sense, comp.sense_len as usize);
                 if attempt < 2
@@ -53,12 +54,7 @@ pub(crate) fn probe_report_luns(transport: &HostTransport, target: u8) -> Option
     buf.try_reserve_exact(BUF_LEN).ok()?;
     buf.resize(BUF_LEN, 0u8);
     for attempt in 0..3 {
-        let cmd = HkScsiCmd::read(
-            Cdb::report_luns(BUF_LEN as u32),
-            buf.as_mut_ptr(),
-            BUF_LEN,
-            5000,
-        );
+        let cmd = ScsiCmd::read(Cdb::report_luns(BUF_LEN as u32), &mut buf, 5000);
         match transport.execute(target, 0, &cmd) {
             Ok(comp) if comp.is_good() => {
                 return parse_report_luns(&buf[..comp.transferred.min(BUF_LEN)]);
@@ -192,7 +188,7 @@ pub(crate) fn probe_and_add_lun(
 
 #[inline(never)]
 pub(crate) fn ensure_scsi_target(
-    g: &ScsiModGlobals,
+    g: &Globals,
     shost: &Arc<ScsiHostDev>,
     host_gendev: &DeviceRef,
     scan: &mut HostScanState,
@@ -258,7 +254,7 @@ pub(crate) fn alloc_sdev(
 
 #[inline(never)]
 pub(crate) fn register_sdev_bus(
-    g: &ScsiModGlobals,
+    g: &Globals,
     target: &ScsiTarget,
     sdev: &Arc<ScsiDevice>,
     dname: &str,
@@ -278,7 +274,7 @@ pub(crate) fn register_sdev_bus(
 
 #[inline(never)]
 pub(crate) fn register_sdev_class(
-    g: &ScsiModGlobals,
+    g: &Globals,
     gendev: &DeviceRef,
     sdev: &Arc<ScsiDevice>,
     dname: &str,
@@ -345,14 +341,7 @@ pub(crate) fn add_lun_with_inquiry(
     };
     *sdev.sdev_dev.lock() = Some(cls_dev);
 
-    // Attach `/dev/sgN` while holding `g.sg_ops` so a concurrent
-    // `hk_scsi_unregister_sg_ops` (`rmmod sg`) cannot miss this device.
-    {
-        let sg_guard = g.sg_ops.lock();
-        if let Some(ref ops) = *sg_guard {
-            sdev.attach_sg_with(ops);
-        }
-    }
+    sdev.attach_sg();
 
     scan.devices.insert((channel, id, lun), sdev);
     Ok(())

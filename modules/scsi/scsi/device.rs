@@ -1,42 +1,24 @@
-//! SCSI devices: their commands, removal, and the C ABI for `sd.rs` and
-//! `sg.rs` (Linux `drivers/scsi/scsi.c`, `scsi_lib.c`)
+//! SCSI devices: their commands and removal (Linux `drivers/scsi/scsi.c`,
+//! `scsi_lib.c`)
 
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use hk_mod::dev::DeviceRef;
-use hk_mod::drv_abi::HkDevice;
 use hk_mod::err::{EINVAL, EIO, ENODEV, ETIMEDOUT, ModResult};
 use hk_mod::sync::SpinLock;
-use hk_scsi_abi::{HkScsiCmd, HkScsiCompletion, HkScsiDev, HkScsiDevInfo, HkScsiSgOps};
+use hk_scsi_abi::HkScsiCompletion;
 
-use crate::bus::sdev_from_hk_device;
+use crate::cmd::ScsiCmd;
 use crate::host::ScsiHostDev;
+use crate::reports_reset;
+use crate::sg::ko::{self as sg, SgAttachment};
 use crate::state::{ScsiDeviceState, device_state_legal};
-use crate::{ioctl, reports_reset};
 
 pub(crate) struct ScsiTarget {
     pub(crate) dev: DeviceRef,
-}
-
-pub(crate) struct SgHandle {
-    ptr: *mut c_void,
-    detach: unsafe extern "C" fn(*mut c_void),
-}
-
-// SAFETY: `sg.rs` warrants `ptr` is thread-safe and freed via `detach`.
-unsafe impl Send for SgHandle {}
-// SAFETY: same as Send.
-unsafe impl Sync for SgHandle {}
-
-impl SgHandle {
-    fn detach(self) {
-        // SAFETY: `self.ptr` came from `HkScsiSgOps::attach`.
-        unsafe { (self.detach)(self.ptr) };
-    }
 }
 
 pub(crate) struct ScsiDevice {
@@ -65,7 +47,7 @@ pub(crate) struct ScsiDevice {
     pub(crate) evt_media_change: AtomicU8,
     pub(crate) gendev: SpinLock<Option<DeviceRef>>,
     pub(crate) sdev_dev: SpinLock<Option<DeviceRef>>,
-    pub(crate) sg: SpinLock<Option<SgHandle>>,
+    pub(crate) sg: SpinLock<Option<SgAttachment>>,
 }
 
 impl ScsiDevice {
@@ -135,7 +117,7 @@ impl ScsiDevice {
         self.timeout_secs.store(secs, Ordering::Release);
     }
 
-    pub fn execute_cmd(&self, cmd: &HkScsiCmd) -> ModResult<HkScsiCompletion> {
+    pub fn execute_cmd(&self, cmd: &ScsiCmd<'_>) -> ModResult<HkScsiCompletion> {
         if !self.accepts_io() {
             return Err(ENODEV);
         }
@@ -148,7 +130,7 @@ impl ScsiDevice {
             .transport
             .execute(self.id as u8, self.lun as u8, cmd);
         match &mut res {
-            Ok(comp) => comp.reset_ua = self.take_reset_ua(cmd.cdb[0], comp),
+            Ok(comp) => comp.reset_ua = self.take_reset_ua(cmd.opcode(), comp),
             Err(EIO | ETIMEDOUT) => {
                 self.host.resets.fetch_add(1, Ordering::Relaxed);
             }
@@ -181,37 +163,17 @@ impl ScsiDevice {
         reports_reset(op, comp) && self.resets_seen.swap(now, Ordering::Relaxed) != now
     }
 
-    pub(crate) fn attach_sg_with(self: &Arc<Self>, ops: &HkScsiSgOps) {
-        if self.sg.lock().is_some() {
-            return;
-        }
-        let Some(gd) = self.gendev() else { return };
-        let mut sg_ptr: *mut c_void = core::ptr::null_mut();
-        // SAFETY: `self` and `gd` are live; `sg_ptr` is writable.
-        let rc = unsafe {
-            (ops.attach)(
-                ops.ctx,
-                Arc::as_ptr(self).cast::<HkScsiDev>(),
-                gd.as_ptr(),
-                &raw mut sg_ptr,
-            )
-        };
-        if rc == 0 && !sg_ptr.is_null() {
-            let handle = SgHandle {
-                ptr: sg_ptr,
-                detach: ops.detach,
-            };
-            let prev = self.sg.lock().replace(handle);
-            if let Some(old) = prev {
-                old.detach();
-            }
+    /// Make `/dev/sgN`; without it the device works all the same
+    pub(crate) fn attach_sg(self: &Arc<Self>) {
+        if let Ok(a) = sg::attach(self) {
+            *self.sg.lock() = Some(a);
         }
     }
 
-    pub(crate) fn detach_sg(&self) {
+    fn detach_sg(&self) {
         let old = self.sg.lock().take();
-        if let Some(h) = old {
-            h.detach();
+        if let Some(a) = old {
+            a.detach();
         }
     }
 }
@@ -253,152 +215,3 @@ pub(crate) fn scsi_remove_device(sdev: &Arc<ScsiDevice>) {
         target.dev.del();
     }
 }
-
-/// Extract an owned `*mut HkScsiDev` from a `SCSI_BUS` `HkDevice` (release with `hk_scsi_dev_put`).
-///
-/// # Safety
-/// `dev` must be a valid `*const HkDevice`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_scsi_dev_from_device(dev: *const HkDevice) -> *mut HkScsiDev {
-    match sdev_from_hk_device(dev) {
-        Some(s) => Arc::into_raw(s).cast_mut().cast::<HkScsiDev>(),
-        None => core::ptr::null_mut(),
-    }
-}
-hk_mod::export_symbol!(hk_scsi_dev_from_device);
-
-/// Increment refcount on `sdev`, returning a new owned handle.
-///
-/// # Safety
-/// `sdev` must be a valid `*const HkScsiDev`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_scsi_dev_get(sdev: *const HkScsiDev) -> *mut HkScsiDev {
-    if sdev.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `sdev` is allocated inside `Arc<ScsiDevice>`.
-    unsafe { Arc::increment_strong_count(sdev.cast::<ScsiDevice>()) };
-    sdev.cast_mut()
-}
-hk_mod::export_symbol!(hk_scsi_dev_get);
-
-/// Release one owned reference to `sdev`.
-///
-/// # Safety
-/// `sdev` must be null or an owned pointer from `hk_scsi_dev_from_device` / `hk_scsi_dev_get`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_scsi_dev_put(sdev: *mut HkScsiDev) {
-    if !sdev.is_null() {
-        // SAFETY: caller contract.
-        unsafe { drop(Arc::from_raw(sdev.cast::<ScsiDevice>())) };
-    }
-}
-hk_mod::export_symbol!(hk_scsi_dev_put);
-
-/// Populate `out` with `sdev`'s coordinates and INQUIRY metadata.
-///
-/// # Safety
-/// `sdev` and `out` must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_scsi_dev_info(sdev: *const HkScsiDev, out: *mut HkScsiDevInfo) -> bool {
-    if sdev.is_null() || out.is_null() {
-        return false;
-    }
-    // SAFETY: caller contract.
-    let s = unsafe { &*sdev.cast::<ScsiDevice>() };
-    let mut info = HkScsiDevInfo {
-        host_no: s.host_no(),
-        channel: s.channel,
-        id: s.id,
-        _pad0: 0,
-        lun: s.lun,
-        dev_type: s.dev_type,
-        inq_periph_qual: s.inq_periph_qual,
-        scsi_level: s.scsi_level,
-        removable: s.removable,
-        queue_depth: s.queue_depth(),
-        timeout_secs: s.timeout_secs(),
-        cmd_per_lun: s.host.cmd_per_lun,
-        sg_tablesize: s.host.sg_tablesize,
-        vendor: [0; 8],
-        model: [0; 16],
-        rev: [0; 4],
-        _pad2: [0; 4],
-    };
-    info.vendor.copy_from_slice(&s.inquiry[8..16]);
-    info.model.copy_from_slice(&s.inquiry[16..32]);
-    info.rev.copy_from_slice(&s.inquiry[32..36]);
-    // SAFETY: caller contract.
-    unsafe { *out = info };
-    true
-}
-hk_mod::export_symbol!(hk_scsi_dev_info);
-
-/// Return `true` if `sdev` currently accepts I/O (`ScsiDeviceState::Running`).
-///
-/// # Safety
-/// `sdev` must be a valid `*const HkScsiDev`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_scsi_dev_accepts_io(sdev: *const HkScsiDev) -> bool {
-    if sdev.is_null() {
-        return false;
-    }
-    // SAFETY: caller contract.
-    unsafe { &*sdev.cast::<ScsiDevice>() }.accepts_io()
-}
-hk_mod::export_symbol!(hk_scsi_dev_accepts_io);
-
-/// Execute a SCSI command on `sdev`, writing full SAM/host/sense completion into `comp_out`.
-///
-/// # Safety
-/// `sdev`, `cmd`, and `comp_out` must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_scsi_dev_execute(
-    sdev: *const HkScsiDev,
-    cmd: *const HkScsiCmd,
-    comp_out: *mut HkScsiCompletion,
-) -> i32 {
-    if sdev.is_null() || cmd.is_null() || comp_out.is_null() {
-        return EINVAL;
-    }
-    // SAFETY: caller contract.
-    let s = unsafe { &*sdev.cast::<ScsiDevice>() };
-    // SAFETY: caller contract.
-    let c = unsafe { &*cmd };
-    match s.execute_cmd(c) {
-        Ok(comp) => {
-            // SAFETY: caller contract.
-            unsafe { *comp_out = comp };
-            0
-        }
-        Err(e) => e,
-    }
-}
-hk_mod::export_symbol!(hk_scsi_dev_execute);
-
-/// Shared SCSI ioctls (`SG_IO`, `SG_GET_VERSION_NUM`, `SG_GET_SCSI_ID`, etc.).
-///
-/// # Safety
-/// `sdev` and `ret_out` must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_scsi_dev_ioctl(
-    sdev: *const HkScsiDev,
-    cmd: u32,
-    arg: u64,
-    ret_out: *mut i64,
-) -> i32 {
-    if sdev.is_null() || ret_out.is_null() {
-        return EINVAL;
-    }
-    // SAFETY: caller contract.
-    let s = unsafe { &*sdev.cast::<ScsiDevice>() };
-    match ioctl::scsi_ioctl(s, cmd, arg) {
-        Ok(v) => {
-            // SAFETY: caller contract.
-            unsafe { *ret_out = v };
-            0
-        }
-        Err(e) => e,
-    }
-}
-hk_mod::export_symbol!(hk_scsi_dev_ioctl);

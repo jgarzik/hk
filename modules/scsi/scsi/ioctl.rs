@@ -16,9 +16,13 @@ use hk_mod::uaccess::{
 };
 #[cfg(not(test))]
 use hk_scsi_abi::{
-    Cdb, HkScsiCmd, HkScsiCompletion, SCSI_DIR_FROM_DEV, SCSI_DIR_NONE, SCSI_DIR_TO_DEV,
-    host_status,
+    Cdb, HkScsiCompletion, SCSI_DIR_FROM_DEV, SCSI_DIR_NONE, SCSI_DIR_TO_DEV, host_status,
 };
+
+#[cfg(not(test))]
+use crate::cmd::ScsiCmd;
+#[cfg(not(test))]
+use crate::device::ScsiDevice;
 
 pub const SG_INTERFACE_ID_ORIG: i32 = b'S' as i32;
 pub const SG_DXFER_NONE: i32 = -1;
@@ -111,7 +115,7 @@ unsafe impl Pod for SgIoHdr {}
 unsafe impl Pod for SgScsiId {}
 
 #[cfg(not(test))]
-pub(crate) fn scsi_ioctl(sdev: &crate::device::ScsiDevice, cmd: u32, arg: u64) -> ModResult<i64> {
+pub(crate) fn scsi_ioctl(sdev: &ScsiDevice, cmd: u32, arg: u64) -> ModResult<i64> {
     match cmd {
         ioc::SG_IO => do_sg_io(sdev, arg),
         ioc::SG_GET_VERSION_NUM => ioctl_read(arg, || Ok(SG_VERSION_NUM)),
@@ -126,7 +130,7 @@ pub(crate) fn scsi_ioctl(sdev: &crate::device::ScsiDevice, cmd: u32, arg: u64) -
 }
 
 #[cfg(not(test))]
-fn fill_scsi_id(sdev: &crate::device::ScsiDevice) -> SgScsiId {
+fn fill_scsi_id(sdev: &ScsiDevice) -> SgScsiId {
     SgScsiId {
         host_no: sdev.host_no() as i32,
         channel: sdev.channel as i32,
@@ -140,7 +144,7 @@ fn fill_scsi_id(sdev: &crate::device::ScsiDevice) -> SgScsiId {
 }
 
 #[cfg(not(test))]
-fn do_sg_io(sdev: &crate::device::ScsiDevice, arg: u64) -> ModResult<i64> {
+fn do_sg_io(sdev: &ScsiDevice, arg: u64) -> ModResult<i64> {
     let mut hdr: SgIoHdr = copy_val_from_user(arg)?;
 
     if hdr.interface_id != SG_INTERFACE_ID_ORIG {
@@ -233,9 +237,9 @@ fn do_sg_io(sdev: &crate::device::ScsiDevice, arg: u64) -> ModResult<i64> {
     };
 
     let cmd = match direction {
-        SCSI_DIR_NONE => HkScsiCmd::no_data(cdb, timeout_ms),
-        SCSI_DIR_FROM_DEV => HkScsiCmd::read(cdb, kbuf.as_mut_ptr(), kbuf.len(), timeout_ms),
-        _ => HkScsiCmd::write(cdb, kbuf.as_mut_ptr(), kbuf.len(), timeout_ms),
+        SCSI_DIR_NONE => ScsiCmd::no_data(cdb, timeout_ms),
+        SCSI_DIR_FROM_DEV => ScsiCmd::read(cdb, &mut kbuf, timeout_ms),
+        _ => ScsiCmd::write(cdb, &kbuf, timeout_ms),
     };
 
     let start_ns = monotonic_ns();

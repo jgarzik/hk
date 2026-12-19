@@ -1,8 +1,8 @@
 //! Shared `#[repr(C)]` SCSI midlayer C-ABI types, protocol constants, CDB
-//! builders, and `extern "C"` imports for symbols exported by `scsi_mod.ko`.
+//! builders, and `extern "C"` imports for symbols exported by `scsi.ko`.
 //!
 //! Pure types + declarations only (not a `.ko` itself). Every `.ko` importing
-//! `hk_scsi_*` (`sd_mod.ko`, `sg.ko`, `usb_storage.ko`) resolves them via
+//! `hk_scsi_*` (`usb_storage.ko`, `ata.ko`) resolves them via
 //! `__ksymtab` with build-time DWARF CRCs (`tools/genmodcrc.py`) and standard
 //! `depmod(8)` module dependencies.
 
@@ -13,7 +13,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
-use hk_mod::drv_abi::{HkBus, HkClass, HkDevice, HkDriver, HkDriverOps};
+use hk_mod::drv_abi::HkDevice;
 
 // ============================================================================
 // SCSI protocol constants
@@ -245,6 +245,22 @@ pub struct InquiryData {
 }
 
 impl InquiryData {
+    pub fn from_bytes(d: &[u8; 36]) -> Self {
+        let mut out = Self {
+            peripheral: d[0],
+            rmb: d[1],
+            version: d[2],
+            response_format: d[3],
+            additional_length: d[4],
+            ..Self::default()
+        };
+        out.flags.copy_from_slice(&d[5..8]);
+        out.vendor.copy_from_slice(&d[8..16]);
+        out.product.copy_from_slice(&d[16..32]);
+        out.revision.copy_from_slice(&d[32..36]);
+        out
+    }
+
     pub fn peripheral_qualifier(&self) -> u8 {
         (self.peripheral >> 5) & 0x07
     }
@@ -281,31 +297,19 @@ impl InquiryData {
     }
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ReadCapacityData {
-    pub last_lba: [u8; 4],
-    pub block_length: [u8; 4],
-}
-
-impl ReadCapacityData {
-    pub fn last_lba(&self) -> u32 {
-        u32::from_be_bytes(self.last_lba)
-    }
-
-    pub fn block_length(&self) -> u32 {
-        u32::from_be_bytes(self.block_length)
-    }
-
-    pub fn total_blocks(&self) -> u64 {
-        u64::from(self.last_lba()) + 1
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity {
     pub blocks: u64,
     pub block_size: u32,
+}
+
+/// READ CAPACITY (10)'s answer; none: the disk is larger than it can say
+pub fn capacity_10(d: &[u8; 8]) -> Option<Capacity> {
+    let last = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+    (last != u32::MAX).then(|| Capacity {
+        blocks: u64::from(last) + 1,
+        block_size: u32::from_be_bytes([d[4], d[5], d[6], d[7]]),
+    })
 }
 
 pub fn capacity_16(d: &[u8; 32]) -> Capacity {
@@ -379,7 +383,7 @@ pub fn build_fixed_sense(sense_key: u8, asc: u8, ascq: u8) -> ([u8; SCSI_SENSE_B
 }
 
 // ============================================================================
-// Inter-module C-ABI types (`scsi_mod.ko` <-> `sd_mod.ko`, `sg.ko`, `usb_storage.ko`)
+// Inter-module C-ABI types (`scsi.ko` <-> `usb_storage.ko`, `ata.ko`)
 // ============================================================================
 
 /// Opaque SCSI host handle (`Arc<ScsiHostDev>`).
@@ -388,13 +392,7 @@ pub struct HkScsiHost {
     _opaque: [u8; 0],
 }
 
-/// Opaque SCSI device handle (`Arc<ScsiDevice>`).
-#[repr(C)]
-pub struct HkScsiDev {
-    _opaque: [u8; 0],
-}
-
-/// One SCSI command across the `scsi_mod` C-ABI.
+/// One SCSI command across the `scsi` C-ABI.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkScsiCmd {
@@ -407,51 +405,13 @@ pub struct HkScsiCmd {
     pub data_len: usize,
 }
 
-impl HkScsiCmd {
-    pub fn no_data(cdb: Cdb, timeout_ms: u32) -> Self {
-        Self {
-            cdb: cdb.bytes,
-            cdb_len: cdb.len,
-            direction: SCSI_DIR_NONE,
-            _pad: [0; 2],
-            timeout_ms,
-            data: core::ptr::null_mut(),
-            data_len: 0,
-        }
-    }
-
-    pub fn read(cdb: Cdb, data: *mut u8, data_len: usize, timeout_ms: u32) -> Self {
-        Self {
-            cdb: cdb.bytes,
-            cdb_len: cdb.len,
-            direction: SCSI_DIR_FROM_DEV,
-            _pad: [0; 2],
-            timeout_ms,
-            data,
-            data_len,
-        }
-    }
-
-    pub fn write(cdb: Cdb, data: *mut u8, data_len: usize, timeout_ms: u32) -> Self {
-        Self {
-            cdb: cdb.bytes,
-            cdb_len: cdb.len,
-            direction: SCSI_DIR_TO_DEV,
-            _pad: [0; 2],
-            timeout_ms,
-            data,
-            data_len,
-        }
-    }
-}
-
-/// Completion result of a SCSI command across the `scsi_mod` C-ABI.
+/// Completion result of a SCSI command across the `scsi` C-ABI.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkScsiCompletion {
     pub transferred: usize,
     pub sam_status: u8,
-    /// `scsi_mod`: the sense reports the transport's own reset, so the
+    /// `scsi`: the sense reports the transport's own reset, so the
     /// command may be sent again (Linux `expecting_cc_ua`)
     pub reset_ua: bool,
     pub host_status: u16,
@@ -503,52 +463,11 @@ pub struct HkScsiHostOps {
     pub sg_tablesize: u16,
 }
 
-/// Snapshot metadata of a `ScsiDevice` returned by `hk_scsi_dev_info`.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct HkScsiDevInfo {
-    pub host_no: u32,
-    pub channel: u32,
-    pub id: u32,
-    pub _pad0: u32,
-    pub lun: u64,
-    pub dev_type: u8,
-    pub inq_periph_qual: u8,
-    pub scsi_level: u8,
-    pub removable: bool,
-    pub queue_depth: u32,
-    pub timeout_secs: u32,
-    pub cmd_per_lun: i16,
-    pub sg_tablesize: u16,
-    pub vendor: [u8; 8],
-    pub model: [u8; 16],
-    pub rev: [u8; 4],
-    pub _pad2: [u8; 4],
-}
-
-/// Class-interface attachment callbacks registered by `sg.ko`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct HkScsiSgOps {
-    pub ctx: *mut c_void,
-    pub attach: unsafe extern "C" fn(
-        ctx: *mut c_void,
-        sdev: *const HkScsiDev,
-        gendev: *const HkDevice,
-        sg_out: *mut *mut c_void,
-    ) -> i32,
-    pub detach: unsafe extern "C" fn(sg_handle: *mut c_void),
-}
-
 // ============================================================================
-// Symbols exported by `scsi_mod.ko` (`__ksymtab`)
+// Symbols exported by `scsi.ko` (`__ksymtab`)
 // ============================================================================
 
 unsafe extern "C" {
-    pub fn hk_scsi_bus() -> *const HkBus;
-    pub fn hk_scsi_disk_class() -> *const HkClass;
-    pub fn hk_scsi_generic_class() -> *const HkClass;
-
     pub fn hk_scsi_host_alloc(
         proc_name: *const u8,
         proc_name_len: usize,
@@ -559,33 +478,6 @@ unsafe extern "C" {
     pub fn hk_scsi_host_scan(host: *mut HkScsiHost) -> i32;
     pub fn hk_scsi_host_remove(host: *mut HkScsiHost);
     pub fn hk_scsi_host_put(host: *mut HkScsiHost);
-
-    pub fn hk_scsi_dev_from_device(dev: *const HkDevice) -> *mut HkScsiDev;
-    pub fn hk_scsi_dev_get(sdev: *const HkScsiDev) -> *mut HkScsiDev;
-    pub fn hk_scsi_dev_put(sdev: *mut HkScsiDev);
-    pub fn hk_scsi_dev_info(sdev: *const HkScsiDev, out: *mut HkScsiDevInfo) -> bool;
-    pub fn hk_scsi_dev_accepts_io(sdev: *const HkScsiDev) -> bool;
-    pub fn hk_scsi_dev_execute(
-        sdev: *const HkScsiDev,
-        cmd: *const HkScsiCmd,
-        comp_out: *mut HkScsiCompletion,
-    ) -> i32;
-    pub fn hk_scsi_dev_ioctl(sdev: *const HkScsiDev, cmd: u32, arg: u64, ret_out: *mut i64) -> i32;
-
-    pub fn hk_scsi_driver_register(
-        name: *const u8,
-        name_len: usize,
-        mod_name: *const u8,
-        mod_name_len: usize,
-        types: *const u8,
-        type_count: usize,
-        match_any: bool,
-        ops: *const HkDriverOps,
-    ) -> *mut HkDriver;
-    pub fn hk_scsi_driver_unregister(drv: *mut HkDriver);
-
-    pub fn hk_scsi_register_sg_ops(ops: *const HkScsiSgOps) -> i32;
-    pub fn hk_scsi_unregister_sg_ops();
 }
 
 #[cfg(test)]
@@ -627,7 +519,6 @@ mod tests {
         assert_eq!(size_of::<HkScsiCmd>(), 40);
         assert_eq!(size_of::<HkScsiCompletion>(), 112);
         assert_eq!(size_of::<HkScsiHostOps>(), 48);
-        assert_eq!(size_of::<HkScsiDevInfo>(), 72);
 
         let c = Cdb::rw(false, 5, 8, false);
         assert_eq!((c.len, c.bytes[0]), (10, opcode::READ_10));
@@ -643,6 +534,16 @@ mod tests {
         d[8..12].copy_from_slice(&4096u32.to_be_bytes());
         let cap = capacity_16(&d);
         assert_eq!((cap.blocks, cap.block_size), (0x1_2345_678a, 4096));
+        let cap = capacity_10(&[0xff, 0xff, 0xff, 0xfe, 0, 0, 2, 0]);
+        let want = (u64::from(u32::MAX), 512);
+        assert_eq!(cap.map(|c| (c.blocks, c.block_size)), Some(want));
+        assert_eq!(capacity_10(&[0xff; 8]), None);
+
+        let mut raw = [0u8; 36];
+        for (b, i) in raw.iter_mut().zip(0u8..) {
+            *b = i;
+        }
+        assert_eq!(InquiryData::from_bytes(&raw).as_bytes(), raw);
 
         assert_eq!(
             scsilun_to_int(&[0xd2, 0x04, 0x0b, 0x03, 0, 0, 0, 0]),

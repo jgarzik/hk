@@ -14,31 +14,15 @@ use hk_mod::drv_abi::HkDevice;
 use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
 use hk_mod::sync::{SleepMutex, SpinLock};
 use hk_mod::{try_arc, try_box};
-use hk_scsi_abi::{HkScsiCmd, HkScsiCompletion, HkScsiHost, HkScsiHostOps};
+use hk_scsi_abi::{HkScsiCompletion, HkScsiHost, HkScsiHostOps};
 
 use crate::bus::{ScsiBusData, drop_bus_data};
+use crate::cmd::ScsiCmd;
 use crate::device::{ScsiDevice, ScsiTarget, teardown_sdev};
 use crate::scan::scsi_scan_host_selected;
 use crate::state::{ScsiHostState, host_state_legal};
 use crate::sysfs::shost_attrs_cb;
-use crate::{SCAN_WILD_CARD, globals};
-
-pub(crate) struct HostIndex(u32);
-
-impl HostIndex {
-    fn alloc() -> Option<Self> {
-        let g = globals()?;
-        Some(Self(g.host_index.alloc()))
-    }
-}
-
-impl Drop for HostIndex {
-    fn drop(&mut self) {
-        if let Some(g) = globals() {
-            g.host_index.free(self.0);
-        }
-    }
-}
+use crate::{Index, SCAN_WILD_CARD, globals};
 
 pub(crate) struct HostTransport {
     ops: HkScsiHostOps,
@@ -74,7 +58,7 @@ impl HostTransport {
         &self,
         target: u8,
         lun: u8,
-        cmd: &HkScsiCmd,
+        cmd: &ScsiCmd<'_>,
     ) -> ModResult<HkScsiCompletion> {
         self.active_calls.fetch_add(1, Ordering::SeqCst);
         if self.detached.load(Ordering::SeqCst) {
@@ -84,7 +68,7 @@ impl HostTransport {
         let _guard = HostOpsGuard(self);
         let mut comp = HkScsiCompletion::default();
         // SAFETY: `cmd` and `comp` are valid while `_guard` is held.
-        let rc = unsafe { (self.ops.execute)(self.ops.ctx, target, lun, cmd, &raw mut comp) };
+        let rc = unsafe { (self.ops.execute)(self.ops.ctx, target, lun, cmd.raw(), &raw mut comp) };
         if rc == 0 { Ok(comp) } else { Err(rc) }
     }
 
@@ -123,7 +107,7 @@ pub(crate) struct HostScanState {
 }
 
 pub(crate) struct ScsiHostDev {
-    pub(crate) host_idx: HostIndex,
+    pub(crate) host_idx: Index,
     pub(crate) transport: HostTransport,
     pub(crate) proc_name: String,
     pub(crate) can_queue: i32,
@@ -145,7 +129,7 @@ pub(crate) struct ScsiHostDev {
 
 impl ScsiHostDev {
     pub fn host_no(&self) -> u32 {
-        self.host_idx.0
+        self.host_idx.id()
     }
 
     pub fn cmd_per_lun(&self) -> i16 {
@@ -212,11 +196,11 @@ pub unsafe extern "C" fn hk_scsi_host_alloc(
             }
         }
     };
-    let Some(host_idx) = HostIndex::alloc() else {
+    let Some(host_idx) = globals().and_then(|g| Index::alloc(&g.host_index, u32::MAX).ok()) else {
         set_err(ENODEV);
         return core::ptr::null_mut();
     };
-    let unique_id = host_idx.0;
+    let unique_id = host_idx.id();
     let max_id = u32::from(ops_val.num_targets).max(1);
     let max_channel = ops_val.max_channel;
     let max_lun = ops_val.max_lun.max(1);
@@ -294,19 +278,7 @@ pub unsafe extern "C" fn hk_scsi_host_add(host: *mut HkScsiHost, parent: *const 
     };
     *shost.shost_gendev.lock() = Some(gendev.clone());
 
-    // Publish `shost` in `g.live_hosts` BEFORE creating `cls_dev` (which exposes
-    // sysfs `scan`) so a concurrent `hk_scsi_unregister_sg_ops` can never miss a
-    // host that already accepted LUN scans.
-    {
-        let mut hosts = g.live_hosts.lock();
-        hosts.retain(|w| w.strong_count() > 0);
-        hosts.push(Arc::downgrade(&shost));
-    }
-
     let Ok(cdata) = try_box(ScsiBusData::Host(Arc::clone(&shost))) else {
-        g.live_hosts
-            .lock()
-            .retain(|w| w.upgrade().is_some_and(|h| !Arc::ptr_eq(&h, &shost)));
         let old = shost.shost_gendev.lock().take();
         drop(old);
         gendev.del();
@@ -322,9 +294,6 @@ pub unsafe extern "C" fn hk_scsi_host_add(host: *mut HkScsiHost, parent: *const 
     let cls_dev = match unsafe { device_create_raw(cargs) } {
         Ok(d) => d,
         Err(e) => {
-            g.live_hosts
-                .lock()
-                .retain(|w| w.upgrade().is_some_and(|h| !Arc::ptr_eq(&h, &shost)));
             let old = shost.shost_gendev.lock().take();
             drop(old);
             gendev.del();
@@ -383,11 +352,6 @@ pub unsafe extern "C" fn hk_scsi_host_remove(host: *mut HkScsiHost) {
         for target in targets.into_iter().rev() {
             target.dev.del();
         }
-    }
-    if let Some(g) = globals() {
-        g.live_hosts
-            .lock()
-            .retain(|w| w.upgrade().is_some_and(|h| !Arc::ptr_eq(&h, &shost)));
     }
     let shost_dev = shost.shost_dev.lock().take();
     if let Some(d) = shost_dev {

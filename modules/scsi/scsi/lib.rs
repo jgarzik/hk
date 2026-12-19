@@ -15,6 +15,8 @@ extern crate alloc;
 #[cfg(not(test))]
 mod bus;
 #[cfg(not(test))]
+mod cmd;
+#[cfg(not(test))]
 mod device;
 #[cfg(not(test))]
 mod host;
@@ -67,51 +69,41 @@ pub fn parse_scan_args(data: &[u8]) -> ModResult<(u64, u64, u64)> {
 }
 
 #[cfg(not(test))]
-pub(crate) use runtime::{ScsiModGlobals, globals};
+pub(crate) use runtime::{Globals, Index, globals};
 
 #[cfg(not(test))]
 mod runtime {
     use alloc::boxed::Box;
-    use alloc::sync::Weak;
-    use alloc::vec::Vec;
+    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicPtr, Ordering};
 
-    use hk_mod::dev::{Bus, Class};
-    use hk_mod::drv_abi::{HkBusOps, HkClassOps};
-    use hk_mod::err::ModResult;
-    use hk_mod::sync::{Ida, SleepMutex};
-    use hk_mod::try_box;
-    use hk_scsi_abi::HkScsiSgOps;
+    use hk_mod::dev::{Bus, Class, Driver};
+    use hk_mod::drv_abi::HkBusOps;
+    use hk_mod::err::{ENOSPC, ModResult};
+    use hk_mod::sync::{Ida, ModuleOwner};
+    use hk_mod::{try_arc, try_box};
 
-    use crate::bus::{scsi_bus_match, scsi_bus_uevent, sg_devnode};
-    use crate::host::ScsiHostDev;
-    use crate::{sd, sg};
+    use crate::bus::{scsi_bus_match, scsi_bus_uevent};
+    use crate::sd::ko as sd;
+    use crate::sg::ko::Sg;
 
-    pub(crate) struct ScsiModGlobals {
-        pub(crate) bus: Bus,
-        pub(crate) host_class: Class,
+    /// What the module registers. The fields drop in this order at exit:
+    /// the drivers first, the bus last
+    pub(crate) struct Globals {
+        pub(crate) sg: Sg,
+        _sd: Driver,
+        pub(crate) host_index: Arc<Ida>,
         pub(crate) device_class: Class,
-        pub(crate) disk_class: Class,
-        pub(crate) generic_class: Class,
-        pub(crate) host_index: Ida,
-        pub(crate) sg_ops: SleepMutex<Option<HkScsiSgOps>>,
-        pub(crate) live_hosts: SleepMutex<Vec<Weak<ScsiHostDev>>>,
+        pub(crate) host_class: Class,
+        pub(crate) bus: Bus,
+        /// Pins the module while a device of it is open
+        pub(crate) owner: ModuleOwner,
     }
 
-    pub(crate) static GLOBALS: AtomicPtr<ScsiModGlobals> = AtomicPtr::new(core::ptr::null_mut());
-
-    pub(crate) fn globals() -> Option<&'static ScsiModGlobals> {
-        let p = GLOBALS.load(Ordering::Acquire);
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: `GLOBALS` lives from `mod_init` until `mod_exit` (after all dependents unload).
-            Some(unsafe { &*p })
-        }
-    }
-
-    fn mid_init() -> ModResult<()> {
-        let init = || -> ModResult<Box<ScsiModGlobals>> {
+    impl Globals {
+        /// The midlayer, then its drivers; if one fails, what is up goes
+        /// in reverse order
+        fn new() -> ModResult<Self> {
             let bus_ops = HkBusOps {
                 ctx: core::ptr::null_mut(),
                 matches: scsi_bus_match,
@@ -119,65 +111,72 @@ mod runtime {
                 drv_attrs: None,
                 drop_ctx: None,
             };
-            // SAFETY: callbacks live for module's lifetime (unregistered in `mod_exit`).
+            // SAFETY: the callbacks live for the module's lifetime.
             let bus = unsafe { Bus::register_raw("scsi", bus_ops) }?;
             // SAFETY: default class with no callbacks.
             let host_class = unsafe { Class::register_raw("scsi_host", None) }?;
             // SAFETY: default class with no callbacks.
             let device_class = unsafe { Class::register_raw("scsi_device", None) }?;
-            // SAFETY: default class with no callbacks.
-            let disk_class = unsafe { Class::register_raw("scsi_disk", None) }?;
-            let sg_cls_ops = HkClassOps {
-                ctx: core::ptr::null_mut(),
-                devnode: Some(sg_devnode),
-                uevent: None,
-                drop_ctx: None,
-                is_block: false,
-                _pad: [0; 7],
-            };
-            // SAFETY: `sg_devnode` lives for module's lifetime.
-            let generic_class = unsafe { Class::register_raw("scsi_generic", Some(sg_cls_ops)) }?;
-            let host_index = Ida::try_new()?;
-            let sg_ops = SleepMutex::try_new(None, 2)?;
-            let live_hosts = SleepMutex::try_new(Vec::new(), 3)?;
-            try_box(ScsiModGlobals {
-                bus,
-                host_class,
-                device_class,
-                disk_class,
-                generic_class,
+            let host_index = try_arc(Ida::try_new()?)?;
+            // SAFETY: the driver drops before the bus, here and in `Self`.
+            let sd = unsafe { sd::register(&bus) }?;
+            Ok(Self {
+                sg: Sg::new()?,
+                _sd: sd,
                 host_index,
-                sg_ops,
-                live_hosts,
+                device_class,
+                host_class,
+                bus,
+                owner: ModuleOwner::capture(),
             })
-        };
-        GLOBALS.store(Box::into_raw(init()?), Ordering::Release);
-        Ok(())
-    }
-
-    fn mid_exit() {
-        let p = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: `p` was created in `mid_init`; the drivers are gone and
-            // the transports' modules, which use this one, are unloaded.
-            unsafe { drop(Box::from_raw(p)) };
         }
     }
 
-    /// The midlayer, then its drivers; what is up goes in reverse order if
-    /// one fails
-    fn init() -> ModResult<()> {
-        mid_init()?;
-        sd::ko::init().inspect_err(|_| mid_exit())?;
-        sg::ko::init().inspect_err(|_| {
-            sd::ko::exit();
-            mid_exit();
-        })
+    static GLOBALS: AtomicPtr<Globals> = AtomicPtr::new(core::ptr::null_mut());
+
+    /// None: not initialized yet. All that calls here is a transport's
+    /// module or a device of one, so it is gone before the exit
+    pub(crate) fn globals() -> Option<&'static Globals> {
+        // SAFETY: null or from `scsi_init`; freed by `scsi_exit`, when
+        // nothing calls here (above).
+        unsafe { GLOBALS.load(Ordering::Acquire).as_ref() }
+    }
+
+    /// A number in use: a host's, a disk's, an `sg` device's
+    pub(crate) struct Index {
+        ida: Arc<Ida>,
+        id: u32,
+    }
+
+    impl Index {
+        /// The lowest free number, below `max`
+        pub(crate) fn alloc(ida: &Arc<Ida>, max: u32) -> ModResult<Self> {
+            let index = Self {
+                id: ida.alloc(),
+                ida: ida.clone(),
+            };
+            if index.id < max {
+                Ok(index)
+            } else {
+                Err(ENOSPC)
+            }
+        }
+
+        pub(crate) fn id(&self) -> u32 {
+            self.id
+        }
+    }
+
+    impl Drop for Index {
+        fn drop(&mut self) {
+            self.ida.free(self.id);
+        }
     }
 
     extern "C" fn scsi_init() -> i32 {
-        match init() {
-            Ok(()) => {
+        match Globals::new().and_then(try_box) {
+            Ok(g) => {
+                GLOBALS.store(Box::into_raw(g), Ordering::Release);
                 hk_mod::printkln!("SCSI subsystem initialized");
                 0
             }
@@ -189,9 +188,12 @@ mod runtime {
     }
 
     extern "C" fn scsi_exit() {
-        sg::ko::exit();
-        sd::ko::exit();
-        mid_exit();
+        let g = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !g.is_null() {
+            // SAFETY: from `scsi_init`; the transports' modules, which use
+            // this one, are unloaded, so nothing else has it.
+            unsafe { drop(Box::from_raw(g)) };
+        }
         hk_mod::printkln!("scsi: unloaded");
     }
 
