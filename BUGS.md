@@ -121,8 +121,12 @@ Planned fix:
 - atomics in place of `static mut`.
 
 Nor is it linted: `make clippy` and `clippy-arm` cover kernel/ and
-modules/ only, and clippy reports errors in user/syscall on both
-architectures (boot_tester, which needs it, was not reached).
+modules/ only. Clippy's errors there are a few safe functions that
+dereference a raw pointer argument or make `&mut` from `&`, which the
+fix above removes. Nearly all of its many warnings are one lint,
+hand-written NUL-terminated strings (`b"...\0"` for `c"..."`), in most
+of boot_tester's files; the rest is small. Once it is clean, add user/
+to both targets.
 
 ## Network stack gaps
 
