@@ -393,7 +393,7 @@ impl SetDevBits {
     }
 }
 
-/// `#[repr(C)]` ATA taskfile shared across the `libata` <-> `libahci` boundary.
+/// `#[repr(C)]` ATA taskfile shared across the `ata.ko` <-> HBA driver boundary.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AtaTaskfile {

@@ -7,7 +7,6 @@ name = "hk-ata-abi"
 version = "0.3.0"
 dependencies = [
  "hk-mod",
- "hk-scsi-abi",
 ]
 
 [[package]]
@@ -20,6 +19,15 @@ version = "0.3.0"
 dependencies = [
  "hk-ata-abi",
  "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-ata"
+version = "0.3.0"
+dependencies = [
+ "hk-ata-abi",
+ "hk-mod",
+ "hk-scsi-abi",
 ]
 
 [[package]]
@@ -78,15 +86,6 @@ version = "0.3.0"
 dependencies = [
  "hk-ata-abi",
  "hk-mod",
-]
-
-[[package]]
-name = "hk-mod-libata"
-version = "0.3.0"
-dependencies = [
- "hk-ata-abi",
- "hk-mod",
- "hk-scsi-abi",
 ]
 
 [[package]]

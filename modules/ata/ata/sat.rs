@@ -1,7 +1,7 @@
 //! SAT-2 / SAT-3 SCSI-to-ATA Translation helpers (T10 SAT-2 / Linux
 //! `drivers/ata/libata-scsi.c`).
 //!
-//! Pure, allocation-free protocol translation usable both in `libata.ko` and
+//! Pure, allocation-free protocol translation usable both in `ata.ko` and
 //! in host unit tests.
 
 use hk_scsi_abi::{
@@ -9,11 +9,11 @@ use hk_scsi_abi::{
     device_type, opcode, sense_key,
 };
 
-use crate::fis::{
+use crate::identify::{ATA_SECT_SIZE, AtaIdentify};
+use hk_ata_abi::fis::{
     AtaProtocol, AtaTaskfile, cmd as ata_cmd, dev_bits, error as ata_err, status as ata_sts,
     tf_flags,
 };
-use crate::identify::{ATA_SECT_SIZE, AtaIdentify};
 
 /// Additional SCSI opcodes handled by SAT beyond `hk_scsi_abi::opcode`.
 pub mod sat_opcode {
@@ -351,7 +351,7 @@ fn sat_inquiry(
             hdr[16..32].copy_from_slice(b"libata          ");
             hdr[32..36].copy_from_slice(b"0.3 ");
             // SAT-2 Table 84: 20-byte ATA Device Signature (D2H Register FIS at bytes 36..56)
-            hdr[36] = crate::fis::fis_type::REG_D2H;
+            hdr[36] = hk_ata_abi::fis::fis_type::REG_D2H;
             hdr[37] = 0x80;
             hdr[38] = ata_sts::DRDY;
             hdr[40] = 0x01; // LBA low = 1

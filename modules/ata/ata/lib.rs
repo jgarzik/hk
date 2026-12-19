@@ -1,17 +1,21 @@
-//! Loadable ATA/SATA Midlayer & SAT-2/SAT-3 Translator (`libata.ko`, Linux
-//! `drivers/ata/libata-core.c`, `drivers/ata/libata-scsi.c`).
+//! Loadable ATA/SATA midlayer and SCSI translation (`ata.ko`, Linux
+//! `libata`: `drivers/ata/libata-core.c`, `libata-scsi.c`).
 //!
-//! Registers each ATA host with `scsi_mod.ko` (`hk_scsi_host_*`) so existing
-//! `sd_mod.ko` (`/dev/sd*`) and `sg.ko` (`/dev/sg*`) automatically attach to
-//! SATA/ATA disks without duplicating block or SG_IO plumbing.
+//! Each ATA host of an HBA driver is a SCSI host of `scsi.ko`
+//! (`hk_scsi_host_*`), whose disk (`/dev/sd*`) and generic (`/dev/sg*`)
+//! drivers so serve ATA devices too.
 
 #![cfg_attr(not(test), no_std)]
 
 #[cfg(not(test))]
 mod host;
+pub mod identify;
+pub mod sat;
+#[cfg(test)]
+mod tests;
 
+use crate::sat::{ata_to_sense_error, build_ata_passthru_sense, build_sat_fixed_sense};
 use hk_ata_abi::fis::{AtaProtocol, AtaTaskfile, cmd as ata_cmd, status as ata_sts, tf_flags};
-use hk_ata_abi::sat::{ata_to_sense_error, build_ata_passthru_sense, build_sat_fixed_sense};
 use hk_ata_abi::{HkAtaCmdResult, ata_err_flags};
 use hk_scsi_abi::{
     HkScsiCompletion, SCSI_DIR_FROM_DEV, SCSI_DIR_NONE, SCSI_DIR_TO_DEV, host_status, sam_status,
@@ -176,26 +180,26 @@ pub fn build_atapi_packet_tf(direction: u8, byte_len: usize, atapi_dmadir: bool)
 
 #[cfg(not(test))]
 mod ko {
-    extern "C" fn libata_init() -> i32 {
-        hk_mod::printkln!("libata: ATA/SATA midlayer & SAT translator initialized");
+    extern "C" fn ata_init() -> i32 {
+        hk_mod::printkln!("ata: ATA/SATA midlayer & SAT translator initialized");
         0
     }
 
-    extern "C" fn libata_exit() {
-        hk_mod::printkln!("libata: unloaded");
+    extern "C" fn ata_exit() {
+        hk_mod::printkln!("ata: unloaded");
     }
 
     hk_mod::define_module! {
-        name: "libata",
+        name: "ata",
         license: "MIT",
         description: "ATA/SATA midlayer and SCSI-to-ATA Translation (SAT) layer",
-        init: libata_init,
-        exit: Some(libata_exit),
+        init: ata_init,
+        exit: Some(ata_exit),
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod result_tests {
     use super::*;
     use hk_ata_abi::fis::{error as ata_err, status as ata_sts};
     use hk_scsi_abi::{parse_sense_hdr, sense_key};

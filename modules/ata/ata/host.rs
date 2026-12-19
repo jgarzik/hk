@@ -9,9 +9,9 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
 
+use crate::identify::{AtaIdentify, bytes_to_words_into};
+use crate::sat::{SatTranslation, build_sat_fixed_sense, sat_translate};
 use hk_ata_abi::fis::{AtaDevClass, AtaProtocol, AtaTaskfile, cmd as ata_cmd, status as ata_sts};
-use hk_ata_abi::identify::{AtaIdentify, bytes_to_words_into};
-use hk_ata_abi::sat::{SatTranslation, build_sat_fixed_sense, sat_translate};
 use hk_ata_abi::{
     HkAtaCmd, HkAtaCmdResult, HkAtaHost, HkAtaHostOps, HkAtaPortProbe, ata_err_flags,
 };
@@ -294,9 +294,9 @@ fn execute_port_scsi(
     };
     // Only construct `&mut [u8]` for `SCSI_DIR_FROM_DEV` (writable output
     // buffer). For `SCSI_DIR_TO_DEV` writes, `cmd.data` may alias a live
-    // `&[u8]` in `sd_mod`, so never create `&mut [u8]` over it.
+    // `&[u8]` in `scsi`, so never create `&mut [u8]` over it.
     let data_in: &mut [u8] = if cmd.direction == SCSI_DIR_FROM_DEV && data_len > 0 {
-        // SAFETY: caller (`scsi_mod`) warrants `cmd.data[..data_len]` is uniquely writable.
+        // SAFETY: caller (`scsi`) warrants `cmd.data[..data_len]` is uniquely writable.
         unsafe { core::slice::from_raw_parts_mut(cmd.data, data_len) }
     } else {
         &mut []
@@ -378,7 +378,7 @@ fn execute_port_scsi(
 }
 
 /// # Safety
-/// Invoked by `scsi_mod.ko` with `ctx` pointing to an owned `Arc<AtaHostInner>`.
+/// Invoked by `scsi.ko` with `ctx` pointing to an owned `Arc<AtaHostInner>`.
 unsafe extern "C" fn ata_scsi_execute(
     ctx: *mut c_void,
     target: u8,
@@ -405,7 +405,7 @@ unsafe extern "C" fn ata_scsi_execute(
 }
 
 /// # Safety
-/// Invoked once by `scsi_mod.ko` when `ScsiHostDev` detaches transport ops.
+/// Invoked once by `scsi.ko` when `ScsiHostDev` detaches transport ops.
 unsafe extern "C" fn ata_scsi_drop_ctx(ctx: *mut c_void) {
     if !ctx.is_null() {
         // SAFETY: `ctx` came from `Arc::into_raw(inner.clone())`.
@@ -541,8 +541,8 @@ fn register_host_inner(
     }
 }
 
-/// Register an ATA/SATA HBA host with `libata.ko`, probe all implemented ports,
-/// and attach a `scsi_mod` host so `sd_mod`/`sg` discover SATA disks.
+/// Register an ATA/SATA HBA host with `ata.ko`, probe all implemented ports,
+/// and attach a SCSI host so its disk and `sg` drivers discover SATA disks.
 ///
 /// # Safety
 /// `name[..name_len]` and `ops` must be valid; `parent` may be null or a live

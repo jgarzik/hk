@@ -3,14 +3,13 @@ name = "hk-ata-abi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Shared ATA/SATA FIS, AHCI register/DMA layouts, SAT helpers, and libata/libahci C-ABI"
+description = "Shared ATA/SATA FIS, AHCI register/DMA layouts, and ata/libahci C-ABI"
 
 [lib]
 path = "lib.rs"
 
 [dependencies]
 hk-mod = { path = "../../hk_mod" }
-hk-scsi-abi = { path = "../../scsi/scsi_abi" }
 
 [lints]
 workspace = true

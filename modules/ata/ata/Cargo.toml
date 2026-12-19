@@ -1,9 +1,9 @@
 [package]
-name = "hk-mod-libata"
+name = "hk-mod-ata"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Loadable ATA/SATA midlayer and SAT-2/3 translator module (libata.ko)"
+description = "Loadable ATA/SATA midlayer and SAT-2/3 translator module (ata.ko)"
 
 [lib]
 path = "lib.rs"

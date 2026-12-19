@@ -2,7 +2,7 @@
 //!
 //! Implements the Bulk-Only Transport (BOT) protocol on top of `usbcore.ko`
 //! (`hk_usb_*`) and registers each bound interface as a SCSI host with
-//! `scsi_mod.ko` (`hk_scsi_host_*`).
+//! `scsi.ko` (`hk_scsi_host_*`).
 
 #![cfg_attr(not(test), no_std)]
 
@@ -494,7 +494,7 @@ mod ko {
     }
 
     /// # Safety
-    /// Invoked by `scsi_mod.ko` with live `ctx` (`Arc<UsbMscDevice>`), `cmd`, and `comp_out`.
+    /// Invoked by `scsi.ko` with live `ctx` (`Arc<UsbMscDevice>`), `cmd`, and `comp_out`.
     unsafe extern "C" fn msc_execute(
         ctx: *mut c_void,
         _target: u8,
@@ -529,7 +529,7 @@ mod ko {
     }
 
     /// # Safety
-    /// Invoked once when `scsi_mod`'s `ScsiHostDev` drops.
+    /// Invoked once when the SCSI host drops.
     unsafe extern "C" fn msc_drop_ctx(ctx: *mut c_void) {
         if !ctx.is_null() {
             // SAFETY: `ctx` came from `Arc::into_raw(msc_dev.clone())`.

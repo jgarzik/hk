@@ -4,7 +4,7 @@
 //! ICH9 `8086:2922`, Intel Lynx Point `8086:8c02`, and generic AHCI 1.x HBAs),
 //! enables PCI memory space + bus-mastering, applies Intel PCS port-enable
 //! quirk when needed, wires an MSI, MSI-X or INTx IRQ, and delegates HBA & SCSI/SAT
-//! management to `libahci.ko` + `libata.ko`.
+//! management to `libahci.ko` + `ata.ko`.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -208,7 +208,7 @@ mod ko {
             }
         };
 
-        // SAFETY: IRQ handler is active; start HBA IRQs and register with `libata`.
+        // SAFETY: IRQ handler is active; start HBA IRQs and register with `ata`.
         let rc = unsafe { hk_ahci_start_host(ctrl) };
         if rc != 0 {
             // SAFETY: quiesce before dropping IRQ, then free controller.
@@ -233,7 +233,7 @@ mod ko {
         fn teardown(&mut self) {
             let ctrl = core::mem::replace(&mut self.ctrl, core::ptr::null_mut());
             if !ctrl.is_null() {
-                // 1. Unregister from `libata`, mask IRQs, stop DMA & FIS-RX engines.
+                // 1. Unregister from `ata`, mask IRQs, stop DMA & FIS-RX engines.
                 // SAFETY: `ctrl` is live.
                 unsafe { hk_ahci_quiesce_controller(ctrl) };
                 // 2. Synchronously free PCI IRQ registration so `hk_ahci_handle_irq` cannot run.

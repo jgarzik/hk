@@ -20,7 +20,7 @@ members = [
     "scsi/scsi_abi",
     "scsi/scsi",
     "ata/ata_abi",
-    "ata/libata",
+    "ata/ata",
     "ata/libahci",
     "ata/ahci",
     "usb/usb_abi",

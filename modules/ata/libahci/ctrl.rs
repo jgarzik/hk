@@ -53,7 +53,7 @@ pub(crate) struct AhciController {
 }
 
 // SAFETY: MMIO via `IoRemap` and DMA via `DmaBox` are synchronized by
-// `libata`'s per-port mutex and `AhciPort.irq_lock`.
+// `ata`'s per-port mutex and `AhciPort.irq_lock`.
 unsafe impl Send for AhciController {}
 // SAFETY: same as Send.
 unsafe impl Sync for AhciController {}
@@ -125,7 +125,7 @@ fn reset_hba(io: &IoMem, saved_pi: u32) -> ModResult<()> {
 }
 
 /// # Safety
-/// Invoked by `libata.ko` with `ctx` pointing to an owned `Arc<AhciController>`.
+/// Invoked by `ata.ko` with `ctx` pointing to an owned `Arc<AhciController>`.
 unsafe extern "C" fn ahci_ops_port_reset(
     ctx: *mut c_void,
     port: u8,
@@ -147,7 +147,7 @@ unsafe extern "C" fn ahci_ops_port_reset(
 }
 
 /// # Safety
-/// Invoked by `libata.ko` with `ctx` pointing to an owned `Arc<AhciController>`.
+/// Invoked by `ata.ko` with `ctx` pointing to an owned `Arc<AhciController>`.
 unsafe extern "C" fn ahci_ops_exec_cmd(
     ctx: *mut c_void,
     port: u8,
@@ -172,7 +172,7 @@ unsafe extern "C" fn ahci_ops_exec_cmd(
 }
 
 /// # Safety
-/// Invoked once when `libata.ko` drops `AtaHostInner`.
+/// Invoked once when `ata.ko` drops `AtaHostInner`.
 unsafe extern "C" fn ahci_ops_drop_ctx(ctx: *mut c_void) {
     if !ctx.is_null() {
         // SAFETY: `ctx` came from `Arc::into_raw(ctrl.clone())`.
@@ -451,7 +451,7 @@ pub unsafe extern "C" fn hk_ahci_handle_irq(ctrl: *const HkAhciCtrl) -> bool {
 }
 hk_mod::export_symbol!(hk_ahci_handle_irq);
 
-/// Enable HBA interrupts and register the controller with `libata.ko`.
+/// Enable HBA interrupts and register the controller with `ata.ko`.
 ///
 /// # Safety
 /// `ctrl` must be a live pointer from [`hk_ahci_init_controller`] whose IRQ
@@ -519,7 +519,7 @@ pub unsafe extern "C" fn hk_ahci_start_host(ctrl: *mut HkAhciCtrl) -> i32 {
 }
 hk_mod::export_symbol!(hk_ahci_start_host);
 
-/// Unregister from `libata.ko`, mask all IRQs, and halt every port engine.
+/// Unregister from `ata.ko`, mask all IRQs, and halt every port engine.
 /// Must be called BEFORE freeing the PCI IRQ registration.
 ///
 /// # Safety
@@ -532,7 +532,7 @@ pub unsafe extern "C" fn hk_ahci_quiesce_controller(ctrl: *mut HkAhciCtrl) {
     // SAFETY: caller contract.
     let c = unsafe { &*ctrl.cast::<AhciController>() };
 
-    // 1. Unregister from `libata.ko` (drains SCSI devices, disks, and in-flight I/O).
+    // 1. Unregister from `ata.ko` (drains SCSI devices, disks, and in-flight I/O).
     let host = c.ata_host.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !host.is_null() {
         // SAFETY: `host` came from `hk_ata_host_register`.

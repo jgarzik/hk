@@ -49,7 +49,7 @@ pub(crate) struct AhciPort {
     /// 4 KiB coherent page: Command Table header (128 B) + up to 168 PRDT entries (2688 B).
     pub(crate) cmd_tbl: DmaBox,
     /// Reusable 4 KiB coherent DMA pages used as scatter-gather PRDT buffers.
-    /// Accessed only by the single thread serialized by `libata`'s `AtaPort.state`.
+    /// Accessed only by the single thread serialized by `ata`'s `AtaPort.state`.
     pub(crate) bounce_pages: hk_mod::sync::SpinLock<Vec<DmaBox>>,
     /// Pure leaf `IrqSpinlock` (class 3) shared with hardirq `hk_ahci_handle_irq`.
     pub(crate) irq_lock: IrqSpinlock<PortIrqState>,
@@ -416,7 +416,7 @@ pub(crate) fn port_exec_cmd(
 
     // Copy write payload into coherent scatter-gather pages.
     if proto.is_write() && data_len > 0 {
-        // SAFETY: caller (`libata`) warrants `cmd.data[..data_len]` is readable.
+        // SAFETY: caller (`ata`) warrants `cmd.data[..data_len]` is readable.
         let src = unsafe { core::slice::from_raw_parts(cmd.data.cast_const(), data_len) };
         let mut off = 0usize;
         for page in pool.pages.iter().take(n_pages) {
@@ -562,7 +562,7 @@ pub(crate) fn port_exec_cmd(
     // Copy only `transferred` bytes out of reused bounce pages so short
     // reads never overwrite trailing caller bytes with stale DMA data.
     if proto.is_read() && transferred > 0 {
-        // SAFETY: caller (`libata`) warrants `cmd.data[..data_len]` is writable
+        // SAFETY: caller (`ata`) warrants `cmd.data[..data_len]` is writable
         // and `transferred <= data_len`.
         let dst = unsafe { core::slice::from_raw_parts_mut(cmd.data, transferred) };
         let copy_pages = transferred.div_ceil(FRAME_SIZE).min(n_pages);
