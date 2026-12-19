@@ -446,7 +446,8 @@ const IPPROTO_RAW: i32 = 255;
 /// Have slirp ask for `ip` (it reflects an echo from that made-up
 /// source to the gateway, so it must resolve it) and wait for a reply
 /// of ours claiming it, seen leaving eth0: an ETH_P_ALL tap, as only
-/// those see outgoing frames (Linux dev_queue_xmit_nit)
+/// those see outgoing frames (Linux dev_queue_xmit_nit). Once it has one
+/// slirp sends the echo's reply to us, for `ip`: that has come too.
 fn proxied(eth: u32, ip: [u8; 4]) -> bool {
     use crate::net::packet::{ETH_P_ALL, bound, find};
     const PACKET_OUTGOING: u8 = 4;
@@ -472,9 +473,18 @@ fn proxied(eth: u32, ip: [u8; 4]) -> bool {
             && f[28..32] == ip
             && f[38..42] == GW
     });
+    let echo = got.is_some()
+        && find(ps, &mut buf, 3000, &|f, a| {
+            a.pkttype != PACKET_OUTGOING
+                && f.len() >= 42
+                && f[12..14] == [8, 0]
+                && f[23] == 1
+                && f[30..34] == ip
+        })
+        .is_some();
     close(raw);
     close(ps);
-    sent && got.is_some()
+    sent && echo
 }
 
 fn conf_put(dev: &[u8], name: &[u8], v: &[u8]) -> i64 {
@@ -509,10 +519,13 @@ fn test_proxy(idx: u32) {
         0,
     );
     t.ok(b"proxy_arp answered", proxied(idx, a), 0);
-    route(&mut nl, false, a, 32, [0; 4], lo, 0);
     t.eq(b"proxy_arp off", conf_put(b"eth0", b"proxy_arp", b"0"), 1);
     t.eq(b"pvlan", conf_put(b"eth0", b"proxy_arp_pvlan", b"1"), 1);
     t.ok(b"pvlan answered", proxied(idx, b), 0);
+    // Only now: the echo reply for `a` is forwarded, and without its
+    // route out of lo it would go out eth0 and leave a neighbour entry.
+    // It is through, as the one for `b` came in after it.
+    route(&mut nl, false, a, 32, [0; 4], lo, 0);
     t.eq(b"pvlan off", conf_put(b"eth0", b"proxy_arp_pvlan", b"0"), 1);
     t.eq(b"forwarding off", conf_put(b"all", b"forwarding", b"0"), 1);
     t.eq(b"proxy_arp again", conf_put(b"eth0", b"proxy_arp", b"1"), 1);
@@ -524,6 +537,15 @@ fn test_proxy(idx: u32) {
     t.ok(b"not forwarding", !proxied(idx, c), 0);
     route(&mut nl, false, c, 32, [0; 4], lo, 0);
     t.eq(b"restore", conf_put(b"eth0", b"proxy_arp", b"0"), 1);
+    // The reply for `b` did go out eth0, if it was forwarded before
+    // that was turned off: its entry, if any
+    let mut r = Req::new(RTM_DELNEIGH, 0, &ndmsg(AF_INET, idx, 0));
+    r.attr(NDA_DST, &b);
+    nl.ack(&mut r);
+    for ip in [a, b, c] {
+        let left = neigh_state(&mut nl, idx, ip);
+        t.ok(b"no entry left", left.is_none(), i64::from(ip[3]));
+    }
     t.done();
 }
 
