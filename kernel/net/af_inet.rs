@@ -19,8 +19,10 @@ use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use crate::sync::spin::Mutex;
 
 use crate::mm::page_alloc::Gfp;
+use crate::net::icmp::IcmpErr;
 use crate::net::inet::fib::RouteType;
-use crate::net::ipv4::{IP_DEFAULT_TTL, IpParams, Ipv4Addr};
+use crate::net::inet::route;
+use crate::net::ipv4::{IP_DEFAULT_TTL, IpParams, Ipv4Addr, pmtu};
 use crate::net::msg::Cmsg;
 use crate::net::skb::{SkBuff, SkbCb};
 use crate::net::sock::Sock;
@@ -33,6 +35,7 @@ pub const IPPROTO_IP: i32 = 0;
 pub const IPPROTO_ICMP: i32 = 1;
 pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
+const IPPROTO_RAW: u8 = 255;
 pub const SOL_IP: i32 = 0;
 
 /// IP-level options
@@ -130,7 +133,7 @@ impl Default for Inet {
             ttl: AtomicI32::new(-1),
             tos: AtomicU8::new(0),
             flags: AtomicU32::new(ipf::MC_LOOP),
-            pmtudisc: AtomicU8::new(crate::net::ipv4::pmtu::WANT),
+            pmtudisc: AtomicU8::new(pmtu::WANT),
             mc_ttl: AtomicU8::new(1),
             id: AtomicU16::new(crate::random::get_random_u32() as u16),
             opt: Mutex::new(None),
@@ -187,6 +190,33 @@ impl Inet {
 
     pub fn pmtudisc(&self) -> u8 {
         self.pmtudisc.load(Ordering::Acquire)
+    }
+
+    /// It takes path MTUs from ICMP (Linux ip_sk_accept_pmtu)
+    pub fn accept_pmtu(&self) -> bool {
+        !matches!(self.pmtudisc(), pmtu::INTERFACE | pmtu::OMIT)
+    }
+
+    /// Frag needed for a packet of the datagram or raw socket `sk`:
+    /// remember the smaller path MTU of its route to the quoted
+    /// destination (Linux ipv4_sk_update_pmtu; with no route cached,
+    /// always its __ipv4_sk_update_pmtu)
+    pub fn update_pmtu(&self, sk: &Sock, e: &IcmpErr<'_>) {
+        if !self.accept_pmtu() {
+            return;
+        }
+        // Linux __build_flow_key
+        let proto = if self.flag(ipf::HDRINCL) {
+            IPPROTO_RAW
+        } else {
+            u8::try_from(sk.protocol).unwrap_or(0)
+        };
+        let mut k = sk.out_key(proto, 0, 0);
+        k.tos = self.tos() & 0xfc;
+        let (daddr, saddr) = (e.inner_daddr(), e.inner_saddr());
+        if let Ok(rt) = route::output_key(&sk.net, daddr, saddr, sk.bound_dev_if(), &k) {
+            route::update_pmtu(&sk.net, &rt, e.info);
+        }
     }
 
     /// It may bind an address that is not local (Linux

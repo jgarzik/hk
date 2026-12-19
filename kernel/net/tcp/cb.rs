@@ -1698,9 +1698,10 @@ impl TcpCb {
         }
     }
 
-    /// The path MTU to the peer changed (ICMP frag needed): shrink the
-    /// MSS and resend what is in flight in the new size (Linux
-    /// tcp_v4_mtu_reduced -> tcp_simple_retransmit)
+    /// The path MTU to the peer is `mtu`, after an ICMP frag needed: if
+    /// that is less than it was, shrink the MSS and resend what is in
+    /// flight in the new size (Linux tcp_v4_mtu_reduced: tcp_sync_mss,
+    /// tcp_simple_retransmit)
     pub fn pmtu(&mut self, mtu: u32, now: u64, out: &mut Out) {
         let m = mtu.saturating_sub(HDRS).max(68);
         if m >= self.path_mss {

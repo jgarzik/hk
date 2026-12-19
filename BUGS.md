@@ -222,6 +222,10 @@ device goes unnoticed (Linux netdev_refcnt_read counts every one).
 Compared side by side with Linux; none is reproduced yet. Each needs its
 test first. Worst first within a group.
 
+Path MTU:
+- A frag-needed error for a route out lo leaves no exception
+  (`net/inet/route.rs update_pmtu`; Linux learns one there too).
+
 Devices and interrupts:
 - virtio_net negotiates no control queue (VIRTIO_NET_F_CTRL_RX): the
   device passes every frame on the wire, whoever it is for, and the stack

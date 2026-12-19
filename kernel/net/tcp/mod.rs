@@ -95,7 +95,7 @@ use crate::net::icmp::{IcmpErr, code, icmp_type};
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::port::BindInfo;
 use crate::net::inet::route;
-use crate::net::ipv4::{self, IPPROTO_TCP, IpParams, Ipv4Addr};
+use crate::net::ipv4::{self, IPPROTO_TCP, IpParams, Ipv4Addr, pmtu};
 use crate::net::mib::*;
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
@@ -1741,6 +1741,52 @@ impl TcpSock {
         }
     }
 
+    /// The route of the connection's segments from `saddr`:`sport` to
+    /// `daddr`:`dport` (Linux inet_sk_init_flowi4's flow: through its
+    /// source route, with its mark, owner, TOS and device)
+    fn route(
+        &self,
+        (saddr, sport): (Ipv4Addr, u16),
+        (daddr, dport): (Ipv4Addr, u16),
+    ) -> Result<route::Rtable, KernelError> {
+        let opt = ipv4::TxOpt::of(self.inet.options(), daddr);
+        let hop = ipv4::TxOpt::first_hop(&opt, daddr);
+        let mut k = self.sk.out_key(IPPROTO_TCP, sport, dport);
+        k.tos = self.inet.tos() & 0xfc;
+        k.anysrc = self.inet.anysrc();
+        route::output_key(&self.sk.net, hop, saddr, self.oif(), &k)
+    }
+
+    /// The path takes only `mtu` bytes: teach the route, and if the
+    /// route's path MTU is now less than the segments were sized for,
+    /// resend them smaller (Linux tcp_v4_mtu_reduced,
+    /// inet_csk_update_pmtu)
+    fn mtu_reduced(&self, g: &mut Inner, mtu: u32, now: u64, out: &mut Out) {
+        if matches!(g.cb.state, TcpState::Listen | TcpState::Closed) {
+            return;
+        }
+        let a = self.inet.get();
+        let rt = || self.route((a.saddr, a.sport), (a.daddr, a.dport));
+        let Ok(old) = rt() else {
+            return;
+        };
+        route::update_pmtu(&self.sk.net, &old, mtu);
+        let Ok(new) = rt() else {
+            return;
+        };
+        let disc = self.inet.pmtudisc();
+        // "Something is about to be wrong": a smaller path than the
+        // route believes, and no fragments (Linux ip_dont_fragment; a
+        // path MTU below the minimum goes without DF)
+        let df = disc == pmtu::DO || (disc == pmtu::WANT && mtu >= route::MIN_PMTU);
+        if mtu < new.mtu && df {
+            g.cb.soft_err = Some(KernelError::MessageTooLong);
+        }
+        if disc != pmtu::DONT {
+            g.cb.pmtu(new.mtu, now, out);
+        }
+    }
+
     // --- user calls -----------------------------------------------------------
 
     /// Begin a connection to `daddr:dport`, the socket locked (Linux
@@ -1754,12 +1800,8 @@ impl TcpSock {
             }
             let a = self.inet.get();
             let ip_opt = self.inet.options();
-            let tx_opt = ipv4::TxOpt::of(ip_opt, daddr);
-            let hop = ipv4::TxOpt::first_hop(&tx_opt, daddr);
-            let mut k = self.sk.out_key(IPPROTO_TCP, a.sport, dport);
-            k.tos = self.inet.tos() & 0xfc;
-            k.anysrc = self.inet.anysrc();
-            let rt = route::output_key(&self.sk.net, hop, a.saddr, self.oif(), &k)
+            let rt = self
+                .route((a.saddr, a.sport), (daddr, dport))
                 .inspect_err(|e| self.sk.net.mib.route_err(e))?;
             if matches!(rt.rtype, RouteType::Broadcast | RouteType::Multicast) {
                 return Err(KernelError::NetworkUnreachable);
@@ -2295,9 +2337,8 @@ impl SockHooks<Inner> for TcpSock {
         if flags & deferred::TIMER != 0 {
             self.on_timer(g, now, &mut out);
         }
-        if flags & deferred::MTU != 0 && !matches!(g.cb.state, TcpState::Listen | TcpState::Closed)
-        {
-            g.cb.pmtu(self.mtu_info.load(Ordering::Relaxed), now, &mut out);
+        if flags & deferred::MTU != 0 {
+            self.mtu_reduced(g, self.mtu_info.load(Ordering::Relaxed), now, &mut out);
         }
         if flags & deferred::ERR != 0 {
             g.cb.soft_err = KernelError::from_errno(self.err_soft.load(Ordering::Relaxed));
@@ -2441,8 +2482,9 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
             return;
         }
     };
-    let pmtudisc = s.inet.pmtudisc();
-    let Some((err, _)) = e.errno(pmtudisc) else {
+    // Frag needed teaches the route even for a socket that does no path
+    // MTU discovery (IP_PMTUDISC_DONT)
+    let Some((err, _)) = e.errno(pmtu::WANT) else {
         return;
     };
     let recverr = s.inet.flag(ipf::RECVERR);
@@ -2484,8 +2526,12 @@ impl TcpSock {
             self.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
             return false;
         }
-        if err == KernelError::MessageTooLong {
-            g.cb.pmtu(e.info, now_ms(), out);
+        if e.frag_needed() {
+            // Nothing for a request (Linux tcp_req_err)
+            let req = g.parent.is_some() && g.cb.state == TcpState::SynReceived && !g.cb.tfo;
+            if !req && self.inet.accept_pmtu() {
+                self.mtu_reduced(g, e.info, now_ms(), out);
+            }
             return false;
         }
         // RFC 6069 (Linux tcp_ld_RTO_revert)
@@ -2534,7 +2580,7 @@ impl TcpSock {
             return false;
         }
         if err == KernelError::MessageTooLong {
-            if state != TcpState::Listen {
+            if state != TcpState::Listen && self.inet.accept_pmtu() {
                 self.mtu_info.store(info, Ordering::Relaxed);
                 b.defer(deferred::MTU);
             }

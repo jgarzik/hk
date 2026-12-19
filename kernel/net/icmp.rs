@@ -5,8 +5,9 @@
 //! icmp_echo_ignore_broadcasts applies), echo replies go to ping sockets, and
 //! error messages (destination unreachable, time exceeded, parameter
 //! problem) are matched to the socket that sent the offending packet
-//! (`IcmpErr` -> raw, UDP, ping; TCP's hook waits for the TCP rewrite).
-//! Frag-needed lowers the destination's path MTU.
+//! (`IcmpErr` -> raw, UDP, ping, TCP).
+//! Frag-needed lowers the destination's path MTU once the quoted packet's
+//! protocol took it for a packet of ours (`update_pmtu`).
 //!
 //! Send: `icmp_send` builds errors about a received or locally queued
 //! packet with Linux's guards (never about ICMP errors, broadcasts,
@@ -465,6 +466,11 @@ impl IcmpErr<'_> {
         &self.inner[self.ihl()..]
     }
 
+    /// Path MTU discovery's message
+    pub fn frag_needed(&self) -> bool {
+        self.ty == icmp_type::DEST_UNREACH && self.code == code::FRAG_NEEDED
+    }
+
     /// errno and hard/soft classification shared by the datagram
     /// protocols (Linux udp_err / ping_err switch; frag needed is hard
     /// unless the socket does IP_PMTUDISC_DONT, which ignores it: None)
@@ -525,19 +531,32 @@ fn icmp_unreach(net: &NetNamespace, skb: &SkBuff) {
             tos: skb.ip_tos,
         },
     };
-    if ty == icmp_type::DEST_UNREACH && code == code::FRAG_NEEDED {
-        update_pmtu(net, &e);
-    }
     deliver_err(net, &e);
 }
 
-/// Frag needed for a packet we sent: remember the smaller path MTU
-fn update_pmtu(net: &NetNamespace, e: &IcmpErr<'_>) {
-    if net.fib.addr_type(e.inner_saddr()) != RouteType::Local {
-        return;
-    }
-    if let Ok(rt) = route::output(net, e.inner_daddr(), Ipv4Addr(0), 0) {
+/// Frag needed for a packet no socket vouches for: remember the smaller
+/// path MTU of the route the packet had (Linux ipv4_update_pmtu). The
+/// error handlers of the protocols call it, or `Inet::update_pmtu` for a
+/// socket's packet: a message nobody claims must change nothing.
+pub fn update_pmtu(net: &NetNamespace, e: &IcmpErr<'_>) {
+    let k = route::OutKey {
+        tos: e.inner[1],
+        proto: e.proto(),
+        ..Default::default()
+    };
+    // No route with a source that is not ours
+    if let Ok(rt) = route::output_key(net, e.inner_daddr(), e.inner_saddr(), 0, &k) {
         route::update_pmtu(net, &rt, e.info);
+    }
+}
+
+/// An ICMP error quoting an ICMP message (Linux icmp_err): an echo reply
+/// is the kernel's own, the rest a ping socket's
+fn icmp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
+    if e.l4()[0] != icmp_type::ECHO_REPLY {
+        crate::net::ping::ping_err(net, e);
+    } else if e.frag_needed() {
+        update_pmtu(net, e);
     }
 }
 
@@ -547,7 +566,7 @@ fn deliver_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     match e.proto() {
         ipv4::IPPROTO_TCP => crate::net::tcp::tcp_err(net, e),
         ipv4::IPPROTO_UDP => crate::net::udp::udp_err(net, e),
-        IPPROTO_ICMP => crate::net::ping::ping_err(net, e),
+        IPPROTO_ICMP => icmp_err(net, e),
         _ => {}
     }
 }

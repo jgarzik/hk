@@ -828,6 +828,9 @@ pub fn raw_err(net: &NetNamespace, e: &IcmpErr<'_>) {
 }
 
 fn err_one(s: &RawSock, e: &IcmpErr<'_>) {
+    if e.frag_needed() {
+        s.inet.update_pmtu(&s.sk, e);
+    }
     let recverr = s.inet.flag(ipf::RECVERR);
     if !recverr && !s.connected.load(Ordering::Acquire) {
         return;

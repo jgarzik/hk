@@ -28,6 +28,7 @@ pub mod packet_fanout;
 pub mod packet_ring;
 pub mod packet_spkt;
 pub mod packet_vnet;
+pub mod pmtu_err;
 pub mod raw;
 pub mod route_iif;
 pub mod rtnl_ack;
