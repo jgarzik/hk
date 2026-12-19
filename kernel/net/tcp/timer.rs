@@ -133,7 +133,11 @@ impl TcpCb {
             expired = self.syn_ack_recalc().0;
         } else if matches!(self.state, TcpState::SynSent | TcpState::SynReceived) {
             retry_until = self.syn_retries();
-            expired = self.live.retransmits.get() >= retry_until;
+            let linear = match self.state {
+                TcpState::SynSent => self.cfg.syn_linear_timeouts,
+                _ => 0,
+            };
+            expired = self.live.retransmits.get() >= retry_until + linear;
         } else {
             retry_until = self.cfg.retries2;
             if self.orphan {
@@ -381,8 +385,42 @@ impl TcpCb {
         {
             self.retransmit_skb(head, 1, now, out);
         }
-        self.live.backoff.set(self.live.backoff.get() + 1);
+        // Linux tcp_syn_linear_timeouts: a SYN's first timeouts do not
+        // back off
+        if self.state != TcpState::SynSent || self.stats.rto_count > self.cfg.syn_linear_timeouts {
+            self.live.backoff.set(self.live.backoff.get() + 1);
+        }
         self.arm_rtx_clamped(now);
+    }
+
+    /// An ICMP network or host unreachable quoting SND.UNA (Linux
+    /// tcp_ld_RTO_revert, RFC 6069): the path and not congestion lost
+    /// the retransmission, so one step of the backoff is taken back and
+    /// the timer runs from the head's last transmission, resending it
+    /// now if that time is over
+    pub fn rto_revert(&mut self, seq: u32, now: u64, out: &mut Out) {
+        self.tick(now);
+        let backoff = self.live.backoff.get();
+        if seq != self.snd_una || self.tfo || self.live.retransmits.get() == 0 || backoff == 0 {
+            return;
+        }
+        let Some(sent) = self.rtx.first().map(super::cb::skb_mstamp_us) else {
+            return;
+        };
+        self.live.backoff.set(backoff - 1);
+        if self.srtt_us != 0 {
+            self.set_rto();
+        } else {
+            self.live.rto.set(RTO_INIT);
+        }
+        let passed = usecs_to_jiffies(self.tcp_mstamp.saturating_sub(sent));
+        let left = self.rto_cur().saturating_sub(passed);
+        if left > 0 {
+            self.live.tmr.set(Some((Tmr::Rtx, now + left)));
+        } else {
+            self.live.tmr.set(None);
+            self.rtx_timer(now, out);
+        }
     }
 
     /// The receiver shrank its window over data in flight (Linux
@@ -642,7 +680,7 @@ pub(super) fn model_timeout(boundary: u32, rto_base: u64) -> u64 {
 }
 
 /// Linux TCP_TIMEOUT_MIN (2 jiffies), ms
-const TIMEOUT_MIN: u64 = 2;
+pub(super) const TIMEOUT_MIN: u64 = 2;
 
 /// Which of a connection's timers a deadline is for
 pub const RTX: usize = 0;

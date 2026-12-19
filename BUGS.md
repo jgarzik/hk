@@ -315,12 +315,6 @@ TCP (`net/tcp/`):
   gives EISCONN, or starts over after a refusal); a failed one does not
   disconnect the socket (old source address, shutdown bits); a TIME_WAIT
   tuple is never reused (Linux tcp_twsk_unique).
-- Sequence checks: ACKs and resets ignore a shrunk peer window (Linux
-  tcp_acceptable_seq).
-- Timers: SYN_SENT with a bad ACK waits a full RTO; the delayed ACK is
-  not capped at tcp_delack_max and ignores SO_RCVLOWAT; ICMP
-  unreachable does not undo the RTO backoff; no
-  tcp_syn_linear_timeouts.
 - Tuning older than current Linux: receive buffer growth, the collapse
   credit, HyStart's ACK delay allowance; a lingering close counts as an
   orphan; a retransmit that finds no memory backs off.

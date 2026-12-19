@@ -204,6 +204,7 @@ fn pass(_: &Pair, _: bool, _: &Seg, _: usize) -> Fate {
 fn cfg() -> Cfg {
     Cfg {
         syn_retries: 2,
+        syn_linear_timeouts: 0,
         synack_retries: 2,
         retries2: 15,
         fin_timeout: 60_000,
@@ -524,6 +525,161 @@ fn syn_retries_then_etimedout() {
     assert_eq!(p.now, 7000);
     assert_eq!(p.a_out.err, Some(KernelError::TimedOut));
     assert!(p.a_out.done);
+}
+
+/// Linux tcp_syn_linear_timeouts: that many timeouts of a SYN before
+/// the backoff starts, and as many more SYNs; tcp_syn_retries' time
+/// still bounds the whole
+#[test]
+fn syn_linear_timeouts() {
+    let mut p = Pair::bare();
+    let c = Cfg {
+        syn_linear_timeouts: 2,
+        ..cfg()
+    };
+    p.a = TcpCb::new(c, Default::default());
+    p.filter = drop_all;
+    let mut out = Out::default();
+    p.a.connect(open(1, 1460), 0, &mut out);
+    p.take(true, out);
+    p.until(|p| p.a.state == TcpState::Closed, 100);
+    let syns: Vec<u64> = p.log.iter().map(|l| l.0).collect();
+    assert_eq!(syns, [0, 1000, 2000, 3000, 5000]);
+    assert_eq!(p.now, 9000);
+}
+
+/// Linux tcp_rcv_synsent_state_process: a bad ACK answering the first
+/// SYN is an old connection of the peer, reset, and the SYN goes again
+/// at once; not for one after a retransmission
+#[test]
+fn syn_sent_bad_ack_resends_syn() {
+    let mut a = TcpCb::new(cfg(), Default::default());
+    a.connect(open(500, 1460), 0, &mut Out::default());
+    let bad = SegIn {
+        seq: 9,
+        ack: 77,
+        flags: flags::ACK,
+        ..Default::default()
+    };
+    let mut out = Out::default();
+    a.feed(&bad, 10, &mut out);
+    assert!(wire(&out)[0].has(flags::RST));
+    assert_eq!(a.next_timer(), Some(12));
+    let mut out = Out::default();
+    a.on_timer(12, &mut out);
+    assert_eq!(
+        (wire(&out)[0].flags & flags::SYN, wire(&out)[0].seq),
+        (flags::SYN, 500)
+    );
+    let t = a.next_timer();
+    assert!(t >= Some(1012));
+    a.feed(&bad, 20, &mut Out::default());
+    assert_eq!(a.next_timer(), t);
+}
+
+/// Linux tcp_acceptable_seq: a segment without data has SND.NXT unless
+/// the peer shrank its window below that by more than the scale's
+/// rounding; then the window's end
+#[test]
+fn control_seq_within_shrunk_window() {
+    for (wnd, over) in [(0, 2000), (14, 208), (15, 0)] {
+        let mut p = Pair::new(1000);
+        p.filter = drop_all;
+        // Two segments from the initial window of the peer, unanswered
+        p.send_a(&pattern(2000));
+        let (una, nxt) = (p.a.snd_una, p.a.snd_max);
+        assert_eq!(nxt.wrapping_sub(una), 2000);
+        let s = SegIn {
+            seq: p.a.rcv_nxt,
+            ack: una,
+            flags: flags::ACK,
+            wnd,
+            data: b"x",
+            ..Default::default()
+        };
+        p.a.feed(&s, p.now, &mut Out::default());
+        let want = nxt.wrapping_sub(over);
+        let mut out = Out::default();
+        p.a.send_ack(&mut out);
+        assert_eq!(wire(&out)[0].seq, want, "ACK, wnd {wnd}");
+        let mut out = Out::default();
+        p.a.disconnect(&mut out);
+        let w = wire(&out);
+        assert!(w[0].has(flags::RST));
+        assert_eq!(w[0].seq, want, "RST, wnd {wnd}");
+    }
+}
+
+/// Linux tcp_send_delayed_ack: at most tcp_delack_max, one tick less
+/// than the smallest RTO
+#[test]
+fn delayed_ack_before_min_rto() {
+    let mut p = Pair::new(1000);
+    p.send_a(b"x");
+    p.run();
+    p.b.live.quick.set(0);
+    p.b.live.pingpong.set(true);
+    p.b.live.ato.set(800);
+    p.b.srtt_us = 8 * 500_000;
+    let t = p.now;
+    p.send_a(b"y");
+    p.run();
+    assert_eq!(p.b.dack.at, Some(t + 199));
+}
+
+/// Linux __tcp_ack_snd_check: more than a segment unacknowledged is
+/// held while the window cannot advance, but not from a reader that
+/// waits for more (SO_RCVLOWAT), who will not make room
+#[test]
+fn rcvlowat_acks_at_once() {
+    for low in [1, 100_000] {
+        let mut p = Pair::new(1000);
+        for _ in 0..4 {
+            p.send_a(&pattern(1000));
+            p.run();
+        }
+        p.read_b(1 << 20);
+        p.run();
+        assert_eq!(p.a.snd_una, p.a.snd_max);
+        p.b.opts.rcvlowat = low;
+        p.b.live.quick.set(0);
+        p.b.rcv_ssthresh = p.b.rcv_wnd() / 2;
+        p.b.window_clamp = p.b.rcv_ssthresh;
+        p.b.dack.at = None;
+        p.send_a(&pattern(2 * p.a.live.mss.get() as usize));
+        p.run();
+        assert_eq!(p.a.snd_una == p.a.snd_max, low != 1, "rcvlowat {low}");
+    }
+}
+
+/// Linux tcp_ld_RTO_revert (RFC 6069): an unreachable quoting the head
+/// takes one step of the backoff back, the timeout counted from the
+/// head's last transmission; overdue, it is sent again now
+#[test]
+fn icmp_unreachable_reverts_backoff() {
+    let mut p = Pair::new(1000);
+    p.filter = drop_all;
+    p.send_a(b"hello");
+    let una = p.a.snd_una;
+    // Not a retransmission yet: nothing to undo
+    let t = p.a.next_timer();
+    p.a.rto_revert(una, p.now, &mut Out::default());
+    assert_eq!(p.a.next_timer(), t);
+    p.until(|p| p.a.live.backoff.get() == 3, 100);
+    let (sent, rto) = (p.now, p.a.live.rto.get());
+    assert_eq!(p.a.next_timer(), Some(sent + 8 * rto));
+    // Another segment than the head
+    p.a.rto_revert(una.wrapping_add(1), sent + 1, &mut Out::default());
+    assert_eq!(p.a.live.backoff.get(), 3);
+    p.a.rto_revert(una, sent + 1, &mut Out::default());
+    // The time passed is rounded up to a tick
+    let t = p.a.next_timer().expect("armed");
+    assert!((sent + 4 * rto - 1..=sent + 4 * rto).contains(&t));
+    let mut out = Out::default();
+    p.a.rto_revert(una, sent + 3 * rto, &mut out);
+    let w = wire(&out);
+    assert_eq!((w.len(), w[0].seq), (1, una));
+    assert_eq!(p.a.live.backoff.get(), 2);
 }
 
 #[test]

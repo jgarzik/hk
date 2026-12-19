@@ -91,7 +91,7 @@ use crate::io::poll::{
 use crate::mm::page_alloc::Gfp;
 use crate::net::KernelError;
 use crate::net::af_inet::{self, IPPROTO_TCP as PROTO_TCP, Inet, SOL_IP, ipf};
-use crate::net::icmp::IcmpErr;
+use crate::net::icmp::{IcmpErr, code, icmp_type};
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::port::BindInfo;
 use crate::net::inet::route;
@@ -367,6 +367,7 @@ pub(super) fn cfg(net: &NetNamespace) -> Cfg {
     let secs = |v: &core::sync::atomic::AtomicI32| v.load(Ordering::Relaxed).max(1) as u64 * 1000;
     Cfg {
         syn_retries: u32::from(s.tcp_syn_retries.load(Ordering::Relaxed)),
+        syn_linear_timeouts: u32::from(s.tcp_syn_linear_timeouts.load(Ordering::Relaxed)),
         synack_retries: u32::from(s.tcp_synack_retries.load(Ordering::Relaxed)),
         retries2: u32::from(s.tcp_retries2.load(Ordering::Relaxed)),
         fin_timeout: secs(&s.tcp_fin_timeout),
@@ -2423,7 +2424,7 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     match s.bh_get(&mut b) {
         Some(g) => {
             let mut out = Out::default();
-            queue(s.err_rcv(g, seq, e.info, err, recverr, &mut out));
+            queue(s.err_rcv(g, seq, e, err, recverr, &mut out));
             s.finish(g, &mut out);
         }
         None => queue(s.err_owned(&mut b, seq, e.info, err)),
@@ -2432,12 +2433,12 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
 
 impl TcpSock {
     /// tcp_v4_err on an unowned socket (`slock` held): true if the
-    /// handshake failed with `err`
+    /// handshake failed with `err`, what `e` means here
     fn err_rcv(
         &self,
         g: &mut Inner,
         seq: u32,
-        info: u32,
+        e: &IcmpErr<'_>,
         err: KernelError,
         recverr: bool,
         out: &mut Out,
@@ -2450,8 +2451,17 @@ impl TcpSock {
             return false;
         }
         if err == KernelError::MessageTooLong {
-            g.cb.pmtu(info, now_ms(), out);
+            g.cb.pmtu(e.info, now_ms(), out);
             return false;
+        }
+        // RFC 6069 (Linux tcp_ld_RTO_revert)
+        let unreach = e.ty == icmp_type::DEST_UNREACH && e.code <= code::HOST_UNREACH;
+        if unreach && g.cb.state.synced() {
+            // In the handshake the error ends the connection just below
+            g.cb.rto_revert(seq, now_ms(), out);
+            if g.cb.state == TcpState::Closed {
+                return false;
+            }
         }
         match g.cb.state {
             TcpState::SynSent | TcpState::SynReceived => {

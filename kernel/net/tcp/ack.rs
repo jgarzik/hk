@@ -17,6 +17,9 @@ use super::flags;
 /// Linux TCP_ATO_MIN / TCP_DELACK_MIN / TCP_DELACK_MAX (ms)
 pub const ATO_MIN: u64 = 40;
 pub const DELACK_MAX: u64 = 200;
+/// A delayed ACK goes before the peer's smallest RTO (Linux
+/// tcp_delack_max: tcp_rto_min less a tick)
+const DELACK_CAP: u64 = super::cb::RTO_MIN - 1;
 /// Linux TCP_MAX_QUICKACKS
 pub const MAX_QUICKACKS: u32 = 16;
 /// Smallest rcv_mss estimate (Linux TCP_MIN_MSS)
@@ -202,10 +205,12 @@ impl TcpCb {
         }
         // More than a full segment unacknowledged, and the right edge
         // would advance by at least what arrived (else the reader's
-        // tcp_cleanup_rbuf sends the ACK when it makes room)
+        // tcp_cleanup_rbuf sends the ACK when it makes room), or the
+        // reader waits for more than there is (SO_RCVLOWAT)
         let unacked = self.rcv_nxt.wrapping_sub(self.rcv_wup);
         let last = self.rcv_adv.wrapping_sub(self.rcv_wup);
-        if (unacked > self.dack.rcv_mss && self.window_now() >= last)
+        let short = (self.rcv_nxt.wrapping_sub(self.copied_seq) as i32) < self.opts.rcvlowat;
+        if (unacked > self.dack.rcv_mss && (short || self.window_now() >= last))
             || self.in_quickack()
             || !self.ooo_empty()
         {
@@ -229,6 +234,7 @@ impl TcpCb {
             }
             ato = ato.min(max);
         }
+        ato = ato.min(DELACK_CAP);
         let mut at = now + ato;
         if let Some(old) = self.dack.at {
             if old <= now + ato / 4 {
@@ -251,9 +257,11 @@ impl TcpCb {
             self.live.pingpong.set(false);
             self.live.ato.set(ATO_MIN);
         } else {
-            self.live
-                .ato
-                .set((self.live.ato.get() << 1).min(self.live.rto.get()));
+            self.live.ato.set(
+                (self.live.ato.get() << 1)
+                    .min(self.live.rto.get())
+                    .min(DELACK_MAX),
+            );
         }
         self.send_ack(out);
         self.net_stat(crate::net::mib::LINUX_MIB_DELAYEDACKS);

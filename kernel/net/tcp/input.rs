@@ -64,6 +64,12 @@ impl TcpCb {
             if after(s.ack, self.iss) && !after(s.ack, self.snd_max) {
                 // In range, so the echoed timestamp failed
                 self.net_stat(LINUX_MIB_PAWSACTIVEREJECTED);
+            } else if self.live.retransmits.get() == 0 {
+                // The peer still holds an old connection, which the
+                // reset below ends: resend the SYN at once ("previous
+                // FIN/ACK or RST/ACK might be ignored")
+                let at = now + super::timer::TIMEOUT_MIN;
+                self.live.tmr.set(Some((Tmr::Rtx, at)));
             }
             if !s.has(flags::RST) {
                 self.reset_seg(

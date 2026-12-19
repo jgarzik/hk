@@ -41,6 +41,8 @@ pub struct NetSysctl {
     pub icmp_msgs_per_sec: AtomicI32,
     pub icmp_msgs_burst: AtomicI32,
     pub tcp_syn_retries: AtomicU8,
+    /// SYN timeouts without backoff, on top of tcp_syn_retries
+    pub tcp_syn_linear_timeouts: AtomicU8,
     pub tcp_synack_retries: AtomicU8,
     /// SYN cookies: 0 never, 1 when the SYN queue is full, 2 always
     pub tcp_syncookies: AtomicU8,
@@ -127,6 +129,7 @@ impl Default for NetSysctl {
             icmp_msgs_per_sec: AtomicI32::new(1000),
             icmp_msgs_burst: AtomicI32::new(50),
             tcp_syn_retries: AtomicU8::new(6),
+            tcp_syn_linear_timeouts: AtomicU8::new(4),
             tcp_synack_retries: AtomicU8::new(5),
             // Linux tcp_sk_init
             tcp_syncookies: AtomicU8::new(1),
@@ -675,6 +678,20 @@ pub static CTLS: &[NetCtl] = &[
             range(v[0], 1, MAX_SYNCNT)?;
             n.sysctl
                 .tcp_syn_retries
+                .store(v[0] as u8, Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_syn_linear_timeouts",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_syn_linear_timeouts),
+        store: |n, v| {
+            range(v[0], 0, MAX_SYNCNT)?;
+            n.sysctl
+                .tcp_syn_linear_timeouts
                 .store(v[0] as u8, Ordering::Relaxed);
             Ok(())
         },

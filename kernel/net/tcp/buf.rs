@@ -523,6 +523,7 @@ impl TcpCb {
                 self.window_clamp = val as u32;
             }
         }
+        self.opts.rcvlowat = val;
         val
     }
 

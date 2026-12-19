@@ -572,7 +572,21 @@ impl TcpCb {
         if self.state == TcpState::Closed {
             return;
         }
-        self.send_ctl(self.snd_nxt, flags::ACK, out);
+        self.send_ctl(self.acceptable_seq(), flags::ACK, out);
+    }
+
+    /// The sequence number of a segment without data (Linux
+    /// tcp_acceptable_seq): SND.NXT, or the window's end when the peer
+    /// shrank it below by more than the window scale's rounding, so it
+    /// is not dropped as out of window
+    pub(super) fn acceptable_seq(&self) -> u32 {
+        let end = self.snd_una.wrapping_add(self.snd_wnd);
+        let over = self.snd_nxt.wrapping_sub(end);
+        if !before(end, self.snd_nxt) || (self.wscale_ok && over < 1 << self.snd_wscale) {
+            self.snd_nxt
+        } else {
+            end
+        }
     }
 
     // --- the retransmit queue ------------------------------------------------

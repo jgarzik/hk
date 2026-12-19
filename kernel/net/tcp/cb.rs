@@ -186,6 +186,9 @@ pub(super) enum MemKind {
 #[derive(Clone, Copy, Debug)]
 pub struct Cfg {
     pub syn_retries: u32,
+    /// tcp_syn_linear_timeouts: SYN timeouts before the RTO backs off,
+    /// on top of `syn_retries`
+    pub syn_linear_timeouts: u32,
     pub synack_retries: u32,
     pub retries2: u32,
     /// FIN_WAIT2 lifetime of an orphan (tcp_fin_timeout, ms)
@@ -241,6 +244,7 @@ impl Default for Cfg {
     fn default() -> Self {
         Self {
             syn_retries: 6,
+            syn_linear_timeouts: 4,
             synack_retries: 5,
             retries2: 15,
             fin_timeout: 60_000,
@@ -299,6 +303,9 @@ pub struct Opts {
     /// TCP_LINGER2: an orphan's FIN_WAIT_2 lifetime, ms (Linux
     /// tp->linger2: 0 for tcp_fin_timeout, negative for none: reset)
     pub linger2: i32,
+    /// SO_RCVLOWAT as set (0: never, the same as 1): a reader waiting
+    /// for that much needs the window's ACKs meanwhile
+    pub rcvlowat: i32,
     /// TCP_WINDOW_CLAMP as set (0: none), for the next connection and
     /// a listener's children (Linux tp->window_clamp, copied to them)
     pub window_clamp: u32,
@@ -2074,7 +2081,7 @@ impl TcpCb {
     fn send_reset(&self, out: &mut Out) {
         self.tcp_stat(TCP_MIB_OUTRSTS);
         let sent = out.ctl(Seg {
-            seq: self.snd_max,
+            seq: self.acceptable_seq(),
             ack: self.rcv_nxt,
             flags: flags::RST | flags::ACK,
             ..Default::default()
