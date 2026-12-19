@@ -44,7 +44,16 @@ pub struct HkAtaCmd {
     pub data: *mut u8,
     pub data_len: usize,
     pub timeout_ms: u32,
-    pub _pad: u32,
+    /// `ata_cmd_flags`
+    pub flags: u32,
+}
+
+/// `HkAtaCmd.flags`
+pub mod ata_cmd_flags {
+    /// The command may move less data in than `data_len`, or none, without
+    /// saying so: what it leaves out must read as zeros. Not set for plain
+    /// disk reads, whose data is always complete
+    pub const CLEAR_IN: u32 = 1 << 0;
 }
 
 impl Default for HkAtaCmd {
@@ -55,7 +64,7 @@ impl Default for HkAtaCmd {
             data: core::ptr::null_mut(),
             data_len: 0,
             timeout_ms: 5000,
-            _pad: 0,
+            flags: 0,
         }
     }
 }

@@ -13,7 +13,7 @@ use crate::identify::{AtaIdentify, bytes_to_words_into};
 use crate::sat::{SatTranslation, build_sat_fixed_sense, sat_translate};
 use hk_ata_abi::fis::{AtaDevClass, AtaProtocol, AtaTaskfile, cmd as ata_cmd, status as ata_sts};
 use hk_ata_abi::{
-    HkAtaCmd, HkAtaCmdResult, HkAtaHost, HkAtaHostOps, HkAtaPortProbe, ata_err_flags,
+    HkAtaCmd, HkAtaCmdResult, HkAtaHost, HkAtaHostOps, HkAtaPortProbe, ata_cmd_flags, ata_err_flags,
 };
 use hk_mod::drv_abi::HkDevice;
 use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult, check};
@@ -104,7 +104,7 @@ fn exec_identify(ops: &HkAtaHostOps, port_no: u8, ata_op: u8) -> ModResult<Box<A
         data: buf.as_mut_ptr(),
         data_len: buf.len(),
         timeout_ms: 5000,
-        _pad: 0,
+        flags: ata_cmd_flags::CLEAR_IN,
     };
     let mut res = HkAtaCmdResult::default();
     // SAFETY: `ops.ctx`, `cmd`, and `res` are valid for the synchronous call.
@@ -240,7 +240,7 @@ fn execute_atapi(
         data: data_ptr,
         data_len,
         timeout_ms: cmd.timeout_ms.max(5000),
-        _pad: 0,
+        flags: 0,
     };
     let mut res = HkAtaCmdResult::default();
     // SAFETY: `ops.ctx`, `ata_cmd`, and `res` are valid for this call.
@@ -351,7 +351,12 @@ fn execute_port_scsi(
                 data: data_ptr,
                 data_len: transfer_bytes,
                 timeout_ms: cmd.timeout_ms.max(5000),
-                _pad: 0,
+                // The caller chose both the opcode and the length
+                flags: if is_passthru {
+                    ata_cmd_flags::CLEAR_IN
+                } else {
+                    0
+                },
             };
             let mut res = HkAtaCmdResult::default();
             // SAFETY: `ops.ctx`, `ata_cmd`, and `res` are valid for the call.

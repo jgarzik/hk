@@ -12,7 +12,7 @@ use crate::regs::{
     cap, cmd_hdr_opts, hflags, port_cmd, port_irq, port_reg, rx_fis_off, ssts,
 };
 use hk_ata_abi::fis::{AtaDevClass, AtaTaskfile, PioSetup, RegD2H, RegH2D, status as ata_sts};
-use hk_ata_abi::{HkAtaCmd, HkAtaCmdResult, HkAtaPortProbe, ata_err_flags};
+use hk_ata_abi::{HkAtaCmd, HkAtaCmdResult, HkAtaPortProbe, ata_cmd_flags, ata_err_flags};
 use hk_mod::dma::{DmaBox, FRAME_SIZE, IoMem, dma_rmb, dma_wmb, wmb};
 use hk_mod::err::{EBUSY, EINVAL, EIO, ENODEV, ENOMEM, ModResult};
 use hk_mod::sync::{IrqSpinlock, WaitQueue, mdelay, poll_timeout};
@@ -414,6 +414,14 @@ pub(crate) fn port_exec_cmd(
         }
     }
 
+    // The pages hold an earlier command's data
+    if proto.is_read() && cmd.flags & ata_cmd_flags::CLEAR_IN != 0 {
+        for page in pool.pages.iter().take(n_pages) {
+            // SAFETY: a live `FRAME_SIZE` coherent DMA page.
+            unsafe { dma_zero_bytes(page.cpu_addr(), FRAME_SIZE) };
+        }
+    }
+
     // Copy write payload into coherent scatter-gather pages.
     if proto.is_write() && data_len > 0 {
         // SAFETY: caller (`ata`) warrants `cmd.data[..data_len]` is readable.
@@ -549,6 +557,7 @@ pub(crate) fn port_exec_cmd(
 
     // AHCI 1.3.1 §4.2.2 notes PRDBC is optional for non-ATAPI commands on
     // some HBAs; on clean non-ATAPI completion report `data_len` if PRDBC==0.
+    // A command that may really have moved nothing has cleared pages.
     let transferred = if !proto.is_atapi()
         && (result_tf.command & (ata_sts::ERR | ata_sts::DF)) == 0
         && data_len > 0

@@ -9,10 +9,12 @@
 //!   with `CK_COND` descriptor sense, and invalid CDB `CHECK CONDITION`)
 //! - Module refcount checks (`-EAGAIN`) + clean `rmmod` (`ahci` -> `ata`)
 //!   + PCI modalias reload + final clean `rmmod`
+//! - On Linux too: a passthrough read that moves less than it declares
 
 use hk_syscall::{
-    O_RDONLY, O_RDWR, Stat, sys_close, sys_delete_module, sys_fsync, sys_ioctl, sys_mkdir,
-    sys_mount, sys_open, sys_pread64, sys_pwrite64, sys_readlink, sys_rmdir, sys_stat, sys_umount2,
+    O_RDONLY, O_RDWR, Stat, Timespec, sys_close, sys_delete_module, sys_finit_module, sys_fsync,
+    sys_ioctl, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_pread64, sys_pwrite64,
+    sys_readlink, sys_rmdir, sys_stat, sys_umount2,
 };
 
 use crate::harness::{fail_why, pass};
@@ -525,7 +527,140 @@ fn unload_ahci_stack() -> Result<(), (&'static [u8], i64)> {
     Ok(())
 }
 
+/// Load `ahci`: on Linux from the files that its boot script stages
+fn load_ahci() -> bool {
+    if !host_mode() {
+        return run_modprobe(b"ahci\0");
+    }
+    for m in [
+        b"/lib/modules/libahci.ko\0".as_slice(),
+        b"/lib/modules/ahci.ko\0",
+    ] {
+        let fd = sys_open(m.as_ptr(), O_RDONLY, 0);
+        if fd < 0 {
+            return false;
+        }
+        let r = sys_finit_module(fd as i32, b"\0".as_ptr(), 0);
+        let _ = sys_close(fd as u64);
+        if r != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn unload_ahci() {
+    if !host_mode() {
+        let _ = unload_ahci_stack();
+        return;
+    }
+    let _ = sys_delete_module(b"ahci\0".as_ptr(), 0);
+    let _ = sys_delete_module(b"libahci\0".as_ptr(), 0);
+}
+
+/// The sg node of the AHCI disk; Linux looks for disks in the background,
+/// so wait for it, 5 seconds at most
+fn wait_ahci_sg(out: &mut [u8; 64]) -> Option<&[u8]> {
+    let tick = Timespec {
+        tv_sec: 0,
+        tv_nsec: 20_000_000,
+    };
+    let (mut host, mut sd) = ([0u8; 32], [0u8; 32]);
+    for _ in 0..250 {
+        if let Some((_, n)) = find_ahci_disk(&mut host, &mut sd)
+            && let Some(len) = find_sg_for_blk(&sd[..n], out).map(<[u8]>::len)
+        {
+            return Some(&out[..len]);
+        }
+        sys_nanosleep(&tick, core::ptr::null_mut());
+    }
+    None
+}
+
+/// One command on an open of its own (Linux's sg keeps a buffer per open)
+fn sg_once(sg: &[u8], cdb: &[u8], data: &mut [u8]) -> Result<SgIoHdr, i64> {
+    let fd = sys_open(sg.as_ptr(), O_RDWR, 0);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let r = sg_exec(fd as i32, cdb, SG_DXFER_FROM_DEV, data, &mut [0u8; 64]);
+    let _ = sys_close(fd as u64);
+    r
+}
+
+/// ATA PASS-THROUGH (16) that declares 8 sectors of data-in
+fn passthru_in(proto: u8, command: u8) -> [u8; 16] {
+    let mut cdb = [0u8; 16];
+    cdb[0] = 0x85;
+    cdb[1] = proto << 1;
+    cdb[2] = 0x0E; // T_DIR=in, BYT_BLOK, T_LENGTH=count
+    cdb[6] = 8;
+    cdb[13] = 0x40;
+    cdb[14] = command;
+    cdb
+}
+
+/// A passthrough command whose opcode moves less data than it declares, or
+/// none, leaves the rest of the buffer as it was or zero: never the data
+/// of an earlier command
+fn check_passthru_short(sg: &[u8]) -> Result<(), (&'static [u8], i64)> {
+    const CHECK_POWER_MODE: u8 = 0xE5;
+    const IDENTIFY: u8 = 0xEC;
+    const PIO_IN: u8 = 4;
+    const DMA: u8 = 6;
+    const MARK: u8 = 0xEE;
+    for (proto, command, moved, why) in [
+        (PIO_IN, CHECK_POWER_MODE, 0, b"PIO-in, no data".as_slice()),
+        (DMA, CHECK_POWER_MODE, 0, b"DMA-in, no data"),
+        (PIO_IN, IDENTIFY, 512, b"PIO-in, short"),
+    ] {
+        // READ (10): 8 sectors, the disk's first, which are not all zero
+        let mut old = [0u8; 4096];
+        let h = sg_once(sg, &[0x28, 0, 0, 0, 0, 0, 0, 0, 8, 0], &mut old)
+            .map_err(|e| (&b"READ (10)"[..], e))?;
+        if h.status != 0 || old[moved..].iter().all(|&b| b == 0) {
+            return Err((b"READ (10) data", i64::from(h.status)));
+        }
+        let mut buf = [MARK; 4096];
+        let h = sg_once(sg, &passthru_in(proto, command), &mut buf).map_err(|e| (why, e))?;
+        if h.status != 0 || h.host_status != 0 {
+            return Err((why, i64::from(h.status)));
+        }
+        if let Some(i) = buf[moved..].iter().position(|&b| b != 0 && b != MARK) {
+            return Err((why, (moved + i) as i64));
+        }
+    }
+    Ok(())
+}
+
+fn test_passthru_short() {
+    const N: &[u8] = b"AHCI_PASSTHRU_SHORT";
+    if !load_ahci() {
+        unload_ahci();
+        return if host_mode() {
+            skip(N, b"no ahci module")
+        } else {
+            fail_why(N, b"modprobe ahci", -1)
+        };
+    }
+    let mut sg = [0u8; 64];
+    let r = match wait_ahci_sg(&mut sg) {
+        Some(p) => check_passthru_short(p),
+        None => Err((&b"no sgN for ahci disk"[..], 0)),
+    };
+    unload_ahci();
+    match r {
+        Ok(()) => pass(N),
+        Err((why, v)) => fail_why(N, why, v),
+    }
+}
+
 pub fn run_tests() {
+    test_passthru_short();
+    test_e2e();
+}
+
+fn test_e2e() {
     const N: &[u8] = b"AHCI_E2E";
     if host_mode() {
         return skip(N, b"hk loadable AHCI module stack");

@@ -186,6 +186,7 @@ if [ -n "${KDIR:-}" ] && [ -n "${CONFIG:-}" ]; then
     grep -qx "CONFIG_USB_XHCI_PCI_RENESAS=m" "$CONFIG" && STAGE_MODS+=("xhci-pci-renesas:drivers/usb/host/xhci-pci-renesas.ko")
     grep -qx "CONFIG_USB_XHCI_PCI=m" "$CONFIG" && STAGE_MODS+=("xhci-pci:drivers/usb/host/xhci-pci.ko")
     grep -qx "CONFIG_USB_STORAGE=m" "$CONFIG" && STAGE_MODS+=("usb-storage:drivers/usb/storage/usb-storage.ko")
+    grep -qx "CONFIG_SATA_AHCI=m" "$CONFIG" && STAGE_MODS+=("libahci:drivers/ata/libahci.ko" "ahci:drivers/ata/ahci.ko")
 
     MISSING_MODS=false
     for spec in "${STAGE_MODS[@]}"; do
@@ -292,6 +293,16 @@ if [ -f target/vfat.img ]; then
     )
 fi
 
+# SATA disk on an ICH9 AHCI controller (as run-qemu.sh); its driver is
+# loaded by the tests that use it
+AHCI=(-device ich9-ahci,id=ahci)
+if [ -f target/vfat.img ]; then
+    AHCI+=(
+        -drive id=ahcidisk,if=none,format=raw,file=target/vfat.img,snapshot=on
+        -device ide-hd,drive=ahcidisk,bus=ahci.0
+    )
+fi
+
 # Network: same slirp network as hk (tools/qemu-net.sh); virtio-net is
 # built into Ubuntu's generic kernel (CONFIG_VIRTIO_NET=y, VIRTIO_PCI=y on
 # amd64 and arm64), so it comes up as eth0 without modules
@@ -310,7 +321,7 @@ linux_cache_key() {
         tools/fetch-deb.sh tools/qemu-net.sh tools/netpeer tools/cpio-test.sh \
         tools/dyn-root.sh | LC_ALL=C sort -u) || return 1
     {
-        echo "$ARCH $TIMEOUT $SMP $MEM ${KVM[*]} ${QEMU_MACHINE[*]} ${DISK[*]} ${USB[*]} ${HK_CMDLINE:-}" &&
+        echo "$ARCH $TIMEOUT $SMP $MEM ${KVM[*]} ${QEMU_MACHINE[*]} ${DISK[*]} ${USB[*]} ${AHCI[*]} ${HK_CMDLINE:-}" &&
             echo "${QEMU_NET[*]//"$TOP"/}" &&
             "$QEMU_BIN" --version &&
             uname -r &&
@@ -335,7 +346,7 @@ fi
 
 echo "Booting boot_tester on Linux ($([ ${#KVM[@]} = 0 ] && echo TCG || echo KVM), ${TIMEOUT}s timeout)..."
 timeout "$TIMEOUT" "$QEMU_BIN" "${KVM[@]}" "${QEMU_MACHINE[@]}" \
-    -m "$MEM" -smp "$SMP" -nographic -no-reboot -monitor none "${QEMU_NET[@]}" "${DISK[@]}" "${USB[@]}" \
+    -m "$MEM" -smp "$SMP" -nographic -no-reboot -monitor none "${QEMU_NET[@]}" "${DISK[@]}" "${USB[@]}" "${AHCI[@]}" \
     -kernel "$LINUX_KERNEL" -initrd "$WORK/initramfs.cpio" \
     -append "console=$CONSOLE rdinit=/bin/init panic=-1 quiet $KHO_OFF ${HK_CMDLINE:-}" \
     -serial file:"$SERIAL_LOG" "${SERIAL2[@]}" </dev/null || true
