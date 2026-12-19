@@ -278,6 +278,17 @@ getcpu reports it; nothing else uses it. Missing (Linux
   node,nodeid=0,memdev=m0,cpus=0-1 -numa node,nodeid=1,memdev=m1,cpus=2-3"
   make check`).
 
+## arm64 no-map memory is mapped until the final page tables are live
+
+**Location**: `arch/aarch64/boot.S` (`create_boot_tables`),
+`arch/aarch64/kmap.rs` (`init`)
+
+The boot tables map RAM in 1GB blocks, /reserved-memory `no-map` ranges
+included, and so does the identity map each CPU starts on: until
+`kmap::init` (a CPU's `drop_idmap`) it may speculatively read a secure
+carve-out. Linux maps only the kernel image, the DTB and its identity
+text before paging_init.
+
 ## arm64 PSCI is called by HVC only
 
 **Location**: `arch/aarch64/power.rs`
@@ -1073,9 +1084,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
 1. **pcp_free drains the hot end** (J). `mm/page_alloc.rs` `pcp_free`: a
    freed page is pushed at the head and a drain pops from the head;
    Linux returns the cold tail.
-2. **arm64 /reserved-memory no-map regions are linear-mapped** (D;
-   real HW). `arch/aarch64/dtb.rs` `for_each_firmware_reserved`: Linux memblock_mark_nomap
-   removes them (speculative access to secure carve-outs).
 3. **memblock does not grow its arrays** (J). `mm/memblock.rs`: 512
    ranges per set; RAM ranges past that are dropped with a warning (as
    Linux before memblock_allow_resize), but a reservation past it still

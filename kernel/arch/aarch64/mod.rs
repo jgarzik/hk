@@ -599,19 +599,11 @@ impl SchedArch for Aarch64Arch {
 
 impl MemoryLayoutOps for Aarch64Arch {
     fn memblock_init() {
-        // RAM was added by `kmap::init` (it linear-maps every range)
-        let dtb = dtb::boot_phys();
-        let mut mb = crate::mm::memblock::MEMBLOCK.lock();
-        mb.set_limit(crate::mm::swapper::direct_end());
-        let (start, end) = crate::mm::swapper::image_range();
-        mb.reserve(start, end - start);
-        if let Some(n) = dtb::total_size() {
-            mb.reserve(dtb, n as u64);
-        }
-        if let Some(i) = dtb::extract_initramfs() {
-            mb.reserve(i.start, i.end.saturating_sub(i.start));
-        }
-        dtb::for_each_firmware_reserved(|base, size| mb.reserve(base, size));
+        // `kmap::init` told it the RAM and the ranges in use; now the
+        // whole linear map can be allocated from
+        crate::mm::memblock::MEMBLOCK
+            .lock()
+            .set_limit(crate::mm::swapper::direct_end());
     }
 }
 

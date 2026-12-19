@@ -2033,7 +2033,7 @@ pub struct Zone {
 
 **Location:** `mm/memblock.rs`
 
-- `MEMBLOCK` (`spin::Mutex`, leaf): RAM and reserved ranges, used only
+- `MEMBLOCK` (`spin::Mutex`, leaf): RAM, reserved and no-map ranges, used only
   on the boot CPU before SMP, in thread context (the arch fills it,
   early allocations take from it, the free ranges go to the frame
   allocator). `FRAME_ALLOCATOR` may be taken under it (handing the

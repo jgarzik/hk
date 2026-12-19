@@ -4,7 +4,9 @@
 //! two sets of ranges: `memory`, every RAM range the firmware reports
 //! (multiboot2 memory map, DTB /memory nodes), and `reserved`, what is
 //! in use already (kernel image, boot modules, DTB, initrd, early
-//! allocations such as the memory map itself). The page allocator is
+//! allocations such as the memory map itself). `nomap` marks RAM the
+//! kernel must not touch, not even speculatively: it has struct pages,
+//! but is neither in the linear map nor ever free. The page allocator is
 //! built from them: every free range (memory minus reserved) is handed
 //! to it once at boot (Linux memblock_free_all), and memblock is not used
 //! afterwards.
@@ -111,6 +113,12 @@ impl RangeSet {
         true
     }
 
+    /// [base, end) meets one of the ranges
+    pub fn overlaps(&self, base: u64, end: u64) -> bool {
+        let i = self.ranges().partition_point(|x| x.end <= base);
+        base < end && self.ranges().get(i).is_some_and(|x| x.base < end)
+    }
+
     /// Bytes covered
     pub fn total(&self) -> u64 {
         self.ranges().iter().map(Range::size).sum()
@@ -147,11 +155,37 @@ fn warn_dropped(b: u64, e: u64) {
     }
 }
 
+/// Call `f(base, end)` for what `holes` leave of `m`, in address order
+fn for_each_minus(m: Range, holes: &[Range], f: &mut dyn FnMut(u64, u64)) {
+    let mut cur = m.base;
+    let first = holes.partition_point(|h| h.end <= m.base);
+    for h in holes[first..].iter().take_while(|h| h.base < m.end) {
+        if h.base > cur {
+            f(cur, h.base);
+        }
+        cur = cur.max(h.end);
+    }
+    if cur < m.end {
+        f(cur, m.end);
+    }
+}
+
+/// Why `mark_nomap` refused a range
+#[derive(Debug, PartialEq, Eq)]
+pub enum NomapError {
+    /// RAM in use already
+    Busy,
+    /// No room for another range
+    Full,
+}
+
 /// RAM and reserved ranges, plus the highest address early allocations
 /// may use (Linux memblock.current_limit)
 pub struct Memblock {
     pub memory: RangeSet,
     pub reserved: RangeSet,
+    /// Ranges left out of the linear map (Linux MEMBLOCK_NOMAP)
+    nomap: RangeSet,
     limit: u64,
 }
 
@@ -160,6 +194,7 @@ impl Memblock {
         Self {
             memory: RangeSet::new(),
             reserved: RangeSet::new(),
+            nomap: RangeSet::new(),
             limit: u64::MAX,
         }
     }
@@ -211,31 +246,49 @@ impl Memblock {
         );
     }
 
+    /// Keep [base, base + size), widened to whole pages, out of the
+    /// linear map and out of use (Linux early_init_dt_reserve_memory,
+    /// memblock_mark_nomap). RAM in use already is refused: the kernel
+    /// needs it mapped
+    pub fn mark_nomap(&mut self, base: u64, size: u64) -> Result<(), NomapError> {
+        let (b, e) = outer(base, size);
+        if self.memory.overlaps(b, e) && self.reserved.overlaps(b, e) {
+            return Err(NomapError::Busy);
+        }
+        self.nomap.add(b, e).then_some(()).ok_or(NomapError::Full)
+    }
+
+    /// Call `f(base, end)` for every RAM range of the linear map (memory
+    /// minus nomap), in address order (Linux for_each_mem_range)
+    pub fn for_each_mapped(&self, mut f: impl FnMut(u64, u64)) {
+        for &m in self.memory.ranges() {
+            for_each_minus(m, self.nomap.ranges(), &mut f);
+        }
+    }
+
+    /// The first RAM range of the linear map that starts at or after
+    /// `from` (for a caller that allocates between two)
+    pub fn next_mapped(&self, from: u64) -> Option<Range> {
+        let mut found = None;
+        self.for_each_mapped(|base, end| {
+            if found.is_none() && base >= from {
+                found = Some(Range { base, end });
+            }
+        });
+        found
+    }
+
     /// Early allocations stay below `limit` (what the direct map covers)
     pub fn set_limit(&mut self, limit: u64) {
         self.limit = limit;
     }
 
-    /// Call `f(base, end)` for every free range (memory minus reserved),
+    /// Call `f(base, end)` for every free range (memory minus nomap
+    /// and reserved),
     /// in address order (Linux for_each_free_mem_range)
     pub fn for_each_free(&self, mut f: impl FnMut(u64, u64)) {
         let res = self.reserved.ranges();
-        for m in self.memory.ranges() {
-            let mut cur = m.base;
-            let first = res.partition_point(|r| r.end <= m.base);
-            for r in &res[first..] {
-                if r.base >= m.end {
-                    break;
-                }
-                if r.base > cur {
-                    f(cur, r.base);
-                }
-                cur = cur.max(r.end);
-            }
-            if cur < m.end {
-                f(cur, m.end);
-            }
-        }
+        self.for_each_mapped(|base, end| for_each_minus(Range { base, end }, res, &mut f));
     }
 
     /// Allocate `size` bytes aligned to `align` (a power of two), top
@@ -363,6 +416,59 @@ mod tests {
             got,
             [(0x2000, 0x4000), (0x5000, 0x9000), (0x21000, 0x30000)]
         );
+    }
+
+    /// A no-map range is neither mapped nor free, wherever it lies, and
+    /// is still RAM with struct pages
+    #[test]
+    fn nomap_is_not_mapped_or_free() {
+        let mut m = Memblock::new();
+        m.add(0x10000, 0x10000);
+        m.add(0x40000, 0x10000);
+        m.reserve(0x18000, 0x1000);
+        // Sub-page edges widen; one range spans the gap between banks
+        assert_eq!(m.mark_nomap(0x12800, 0x1000), Ok(()));
+        assert_eq!(m.mark_nomap(0x1f000, 0x22000), Ok(()));
+        let mut mapped = Vec::new();
+        m.for_each_mapped(|b, e| mapped.push((b, e)));
+        assert_eq!(
+            mapped,
+            [(0x10000, 0x12000), (0x14000, 0x1f000), (0x41000, 0x50000)]
+        );
+        let mut free = Vec::new();
+        m.for_each_free(|b, e| free.push((b, e)));
+        assert_eq!(
+            free,
+            [
+                (0x10000, 0x12000),
+                (0x14000, 0x18000),
+                (0x19000, 0x1f000),
+                (0x41000, 0x50000)
+            ]
+        );
+        assert_eq!(m.memory.total(), 0x20000);
+        let next = |from| m.next_mapped(from).map(|r| (r.base, r.end));
+        assert_eq!(next(0), Some((0x10000, 0x12000)));
+        assert_eq!(next(0x12000), Some((0x14000, 0x1f000)));
+        assert_eq!(next(0x50000), None);
+    }
+
+    /// RAM in use cannot become no-map; a range outside RAM can, over a
+    /// reservation or not
+    #[test]
+    fn nomap_refuses_used_ram() {
+        let mut m = Memblock::new();
+        m.add(0x10000, 0x10000);
+        m.reserve(0x18000, 0x1000);
+        m.reserve(0x80000, 0x1000);
+        assert_eq!(m.mark_nomap(0x17000, 0x2000), Err(NomapError::Busy));
+        assert_eq!(m.mark_nomap(0x80000, 0x1000), Ok(()));
+        assert_eq!(m.mark_nomap(0x19000, 0x1000), Ok(()));
+        assert!(!m.memory.overlaps(0x20000, 0x30000));
+        assert!(!m.memory.overlaps(0x10000, 0x10000));
+        // Early allocations stay clear of it
+        assert_eq!(m.alloc(0x6000, 0x1000), Some(0x1a000));
+        assert_eq!(m.alloc(0x6000, 0x1000), Some(0x12000));
     }
 
     #[test]

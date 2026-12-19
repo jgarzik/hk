@@ -69,12 +69,21 @@ pub fn set_direct_end(end: u64) {
 
 /// A zeroed page-table page from the pool, as its physical address
 fn pool_page() -> u64 {
-    let n = POOL_USED.fetch_add(1, Ordering::Relaxed);
-    assert!(n < POOL_PAGES, "kmap: page-table pool exhausted");
+    try_pool_page().expect("kmap: page-table pool exhausted")
+}
+
+/// `pool_page`, None once the pool is used up
+pub fn try_pool_page() -> Option<u64> {
+    let n = POOL_USED.load(Ordering::Relaxed);
+    if n >= POOL_PAGES {
+        return None;
+    }
+    // One CPU takes pages (before SMP)
+    POOL_USED.store(n + 1, Ordering::Relaxed);
     // SAFETY: page `n` of the pool, in bounds, handed out once (the
     // counter); only its address is taken
     let t = unsafe { &raw mut (*POOL.get()).0[n] };
-    pa_symbol(t as u64)
+    Some(pa_symbol(t as u64))
 }
 
 /// Entry `idx` of `table`
@@ -93,7 +102,7 @@ pub unsafe fn ent(table: *mut RawPageTable, idx: usize) -> *mut u64 {
 /// # Safety
 /// `e` is an entry of a boot or kernel table this CPU alone changes
 /// (before SMP); `table` gives zeroed frames.
-unsafe fn descend(e: *mut u64, table: &mut dyn FnMut() -> u64) -> *mut RawPageTable {
+pub unsafe fn descend(e: *mut u64, table: &mut dyn FnMut() -> u64) -> *mut RawPageTable {
     // SAFETY: the caller's guarantee
     unsafe {
         if !CurrentArch::pte_present(*e) {

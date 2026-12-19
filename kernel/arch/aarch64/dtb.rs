@@ -237,32 +237,54 @@ pub fn for_each_memory(mut f: impl FnMut(u64, u64)) -> bool {
     any
 }
 
-/// Call `f(base, size)` for every range the firmware keeps for itself:
-/// the FDT memory reservation block and each /reserved-memory child
-/// (Linux early_init_fdt_scan_reserved_mem; `no-map` ranges are only
-/// reserved, they stay in the linear map)
-pub fn for_each_firmware_reserved(mut f: impl FnMut(u64, u64)) {
-    let Some(b) = blob() else {
-        return;
-    };
-    let be64 = |o: usize| u64::from_be_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
-    let mut off = u32::from_be_bytes([b[16], b[17], b[18], b[19]]) as usize;
-    while off + 16 <= b.len() {
-        let (base, size) = (be64(off), be64(off + 8));
-        if base == 0 && size == 0 {
-            break;
-        }
-        f(base, size);
-        off += 16;
+/// A range the firmware keeps for itself
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FwReserved {
+    pub base: u64,
+    pub size: u64,
+    /// The kernel must not even map it
+    pub nomap: bool,
+}
+
+/// Call `f` for every range the firmware keeps for itself (Linux
+/// early_init_fdt_scan_reserved_mem)
+pub fn for_each_firmware_reserved(f: impl FnMut(FwReserved)) {
+    if let Some(b) = blob() {
+        scan_reserved(b, f);
     }
-    let Ok(dt) = DeviceTree::from_fdt(b) else {
+}
+
+/// `for_each_firmware_reserved` for the blob `b`: the available
+/// /reserved-memory children (Linux fdt_scan_reserved_mem), then the FDT
+/// memory reservation block
+fn scan_reserved(b: &[u8], mut f: impl FnMut(FwReserved)) {
+    let dt = DeviceTree::from_fdt(b).ok();
+    if let Some(rm) = dt.as_ref().and_then(|dt| dt.find_node("/reserved-memory")) {
+        let cells = rm.cells();
+        for c in rm.children().filter(Node::is_available) {
+            let nomap = c.property("no-map").is_some();
+            for (base, size) in c.regs(cells).filter(|&(_, size)| size != 0) {
+                f(FwReserved { base, size, nomap });
+            }
+        }
+    }
+    let be = |o: usize| -> Option<u64> {
+        let v = b.get(o..o.checked_add(8)?)?;
+        Some(u64::from_be_bytes(v.try_into().ok()?))
+    };
+    // off_mem_rsvmap, a u32 at byte 16
+    let Some(mut off) = be(16).map(|v| (v >> 32) as usize) else {
         return;
     };
-    if let Some(rm) = dt.find_node("/reserved-memory") {
-        let cells = rm.cells();
-        for c in rm.children() {
-            c.regs(cells).for_each(|(base, size)| f(base, size));
-        }
+    while let (Some(base), Some(size)) = (be(off), be(off + 8))
+        && size != 0
+    {
+        f(FwReserved {
+            base,
+            size,
+            nomap: false,
+        });
+        off += 16;
     }
 }
 
@@ -892,6 +914,54 @@ mod tests {
         assert_eq!(init_cpus(&blob, 0x100).0, [0x100]);
         let empty = Fdt::new().begin("").end().build();
         assert_eq!(init_cpus(&empty, 7).0, [7]);
+    }
+
+    #[test]
+    fn firmware_reserved() {
+        let blob = Fdt::new()
+            .memreserve(0x4000_0000, 0x1000)
+            .memreserve(0, 0x2000)
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("reserved-memory")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[1])
+            .prop("ranges", &[])
+            .begin("secure@100000000")
+            .cells("reg", &[1, 0, 0x3000, 2, 0x1000, 0x1000])
+            .prop("no-map", &[])
+            .end()
+            .begin("fb@50000000")
+            .cells("reg", &[0, 0x5000_0000, 0x10_0000])
+            .end()
+            .begin("off@60000000")
+            .str("status", "disabled")
+            .cells("reg", &[0, 0x6000_0000, 0x10_0000])
+            .prop("no-map", &[])
+            .end()
+            .begin("dynamic")
+            .cells("size", &[0x1000])
+            .end()
+            .end()
+            .end()
+            .build();
+        let mut got = Vec::new();
+        scan_reserved(&blob, |r| got.push((r.base, r.size, r.nomap)));
+        assert_eq!(
+            got,
+            [
+                (0x1_0000_0000, 0x3000, true),
+                (0x2_0000_1000, 0x1000, true),
+                (0x5000_0000, 0x10_0000, false),
+                (0x4000_0000, 0x1000, false),
+                (0, 0x2000, false),
+            ]
+        );
+        // Nothing reserved, and a blob cut short
+        let empty = Fdt::new().begin("").end().build();
+        scan_reserved(&empty, |_| panic!());
+        scan_reserved(&blob[..18], |_| panic!());
     }
 
     #[test]
