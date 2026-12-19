@@ -1648,6 +1648,25 @@ pub fn rtnl_notify(net: &NetNamespace, data: Vec<u8>, group: u32, nl: NlInfo) {
     notify(net, NETLINK_ROUTE, skb, nl.portid, nl.report, Gfp::KERNEL);
 }
 
+/// A message of at most `size` bytes that `fill` writes
+fn sized_msg(
+    size: usize,
+    fill: impl FnOnce(&mut NlBuf<'_>) -> Result<(), KernelError>,
+) -> Result<Vec<u8>, KernelError> {
+    let mut v = nlmsg_new(size).map_err(|_| KernelError::NoBufferSpace)?;
+    fill(&mut NlBuf::new(&mut v, size))?;
+    Ok(v)
+}
+
+/// `rtnl_notify` a message, or tell `group` that one is missing (Linux
+/// rtnl_set_sk_err)
+fn rtnl_announce(net: &NetNamespace, m: Result<Vec<u8>, KernelError>, group: u32, nl: NlInfo) {
+    match m {
+        Ok(v) => rtnl_notify(net, v, group, nl),
+        Err(e) => super::set_err(net, NETLINK_ROUTE, group, e),
+    }
+}
+
 // ============================================================================
 // Addresses
 // ============================================================================
@@ -1780,15 +1799,12 @@ fn addr_attrs(nb: &mut NlBuf<'_>, ifa: &InIfaddr, flags: u32) -> Result<(), Kern
 }
 
 /// Announce an address change to RTNLGRP_IPV4_IFADDR (Linux rtmsg_ifa:
-/// a message sized first, then filled; dropped if no memory)
+/// a message sized first, then filled)
 pub fn notify_addr(net: &NetNamespace, dev: &NetDevice, ifa: &InIfaddr, ty: u16, nl: NlInfo) {
-    let Ok(mut v) = nlmsg_new(ADDR_NLMSG_SIZE) else {
-        return;
-    };
-    let mut nb = NlBuf::new(&mut v, ADDR_NLMSG_SIZE);
-    if fill_addr(&mut nb, dev, ifa, ty, 0, nl.seq, nl.portid).is_ok() {
-        rtnl_notify(net, v, RTNLGRP_IPV4_IFADDR, nl);
-    }
+    let m = sized_msg(ADDR_NLMSG_SIZE, |nb| {
+        fill_addr(nb, dev, ifa, ty, 0, nl.seq, nl.portid)
+    });
+    rtnl_announce(net, m, RTNLGRP_IPV4_IFADDR, nl);
 }
 
 /// The attributes of an address request, read as Linux's
@@ -1936,17 +1952,12 @@ fn rtmsg(p: &[u8]) -> Result<RtMsg, KernelError> {
 /// Parse an `RTA_MULTIPATH` attribute payload into hop configs (Linux
 /// `fib_get_nhs` / `fib_count_nexthops`).
 fn parse_multipath(mut mp: &[u8], ext: &ExtAck) -> Result<Vec<FibNhCfg>, KernelError> {
-    const MAX_MP_HOPS: usize = 256;
     if mp.len() < RTNH_LEN {
         ext.msg("Invalid multipath nexthop configuration");
         return Err(KernelError::InvalidArgument);
     }
     let mut hops = Vec::new();
     while mp.len() >= RTNH_LEN {
-        if hops.len() >= MAX_MP_HOPS {
-            ext.msg("Too many multipath nexthops");
-            return Err(KernelError::InvalidArgument);
-        }
         let rtnh_len = u16::from_ne_bytes([mp[0], mp[1]]) as usize;
         if rtnh_len < RTNH_LEN || rtnh_len > mp.len() {
             ext.msg("Invalid nexthop length in RTA_MULTIPATH");
@@ -2332,21 +2343,16 @@ fn route_attrs(nb: &mut NlBuf<'_>, e: &FibEntry, tb: u32) -> Result<(), KernelEr
 }
 
 /// A route as one message in a buffer of its own (sized first, Linux
-/// nlmsg_new(fib_nlmsg_size)); None if no memory
-fn route_msg(e: &FibEntry, ty: u16, seq: u32, pid: u32) -> Option<Vec<u8>> {
+/// nlmsg_new(fib_nlmsg_size)); EMSGSIZE if no attribute holds its hops
+fn route_msg(e: &FibEntry, ty: u16, seq: u32, pid: u32) -> Result<Vec<u8>, KernelError> {
     let sz = route_nlmsg_size(e);
-    let mut v = nlmsg_new(sz).ok()?;
-    let mut nb = NlBuf::new(&mut v, sz);
-    fill_route(&mut nb, e, ty, 0, seq, pid).ok()?;
-    Some(v)
+    sized_msg(sz, |nb| fill_route(nb, e, ty, 0, seq, pid))
 }
 
-/// Announce a route change to RTNLGRP_IPV4_ROUTE (Linux rtmsg_fib;
-/// dropped if no memory)
+/// Announce a route change to RTNLGRP_IPV4_ROUTE (Linux rtmsg_fib)
 pub fn notify_route(net: &NetNamespace, e: &FibEntry, ty: u16, nl: NlInfo) {
-    if let Some(v) = route_msg(e, ty, nl.seq, nl.portid) {
-        rtnl_notify(net, v, RTNLGRP_IPV4_ROUTE, nl);
-    }
+    let m = route_msg(e, ty, nl.seq, nl.portid);
+    rtnl_announce(net, m, RTNLGRP_IPV4_ROUTE, nl);
 }
 
 /// Linux `INVALID_UID`: default UID for input route lookups (`RTA_IIF != 0`)
@@ -2568,30 +2574,34 @@ fn nhmsg(p: &[u8]) -> Result<NhMsg, KernelError> {
     })
 }
 
-/// Parse `NHA_GROUP` array of `struct nexthop_grp`.
-fn parse_nh_group(data: &[u8]) -> Result<Vec<(u32, u32)>, KernelError> {
-    // Bounded so NHA_GROUP and compat RTA_MULTIPATH always fit a part
-    // and u16 nla_len without aborting RTM_GETNEXTHOP / RTM_GETROUTE dumps.
-    const MAX_NH_GROUP_MEMBERS: usize = 256;
+/// The members and weights of `NHA_GROUP`, an array of `struct
+/// nexthop_grp` (Linux nh_check_attr_group): as many as it holds
+fn parse_nh_group(data: &[u8], ext: &ExtAck) -> Result<Vec<(u32, u32)>, KernelError> {
+    let bad = |m| {
+        ext.msg(m);
+        Err(KernelError::InvalidArgument)
+    };
     if data.is_empty() || !data.len().is_multiple_of(NH_GRP_LEN) {
-        return Err(KernelError::InvalidArgument);
-    }
-    let count = data.len() / NH_GRP_LEN;
-    if count > MAX_NH_GROUP_MEMBERS {
-        return Err(KernelError::InvalidArgument);
+        return bad("Invalid length for nexthop group attribute");
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(count)
+    out.try_reserve_exact(data.len() / NH_GRP_LEN)
         .map_err(|_| KernelError::OutOfMemory)?;
     for chunk in data.as_chunks::<NH_GRP_LEN>().0 {
         let id = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let w_lo = u32::from(chunk[4]);
         let w_hi = u32::from(chunk[5]);
         let resvd2 = u16::from_ne_bytes([chunk[6], chunk[7]]);
-        if id == 0 || resvd2 != 0 {
-            return Err(KernelError::InvalidArgument);
+        if resvd2 != 0 {
+            return bad("Reserved field in nexthop_grp must be 0");
         }
         let weight = ((w_hi << 8) | w_lo) + 1;
+        if weight > u32::from(u16::MAX) {
+            return bad("Invalid value for weight");
+        }
+        if id == 0 {
+            return bad("Invalid nexthop id");
+        }
         out.push((id, weight));
     }
     Ok(out)
@@ -2636,7 +2646,7 @@ fn newnexthop(
             ext.msg("Unsupported nexthop group type");
             return Err(KernelError::OperationNotSupported);
         }
-        let members = parse_nh_group(grp_data)?;
+        let members = parse_nh_group(grp_data, ext)?;
         NhConfig {
             id,
             family: AF_UNSPEC,
@@ -2879,12 +2889,8 @@ fn fill_nexthop(
 
 /// Announce a nexthop change to `RTNLGRP_NEXTHOP` (Linux `nexthop_notify`).
 pub fn notify_nexthop(net: &NetNamespace, nh: &Nexthop, ty: u16, nl: NlInfo) {
-    let sz = nexthop_nlmsg_size(nh);
-    let Ok(mut v) = nlmsg_new(sz) else {
-        return;
-    };
-    let mut nb = NlBuf::new(&mut v, sz);
-    if fill_nexthop(&mut nb, nh, ty, 0, nl.seq, nl.portid).is_ok() {
-        rtnl_notify(net, v, RTNLGRP_NEXTHOP, nl);
-    }
+    let m = sized_msg(nexthop_nlmsg_size(nh), |nb| {
+        fill_nexthop(nb, nh, ty, 0, nl.seq, nl.portid)
+    });
+    rtnl_announce(net, m, RTNLGRP_NEXTHOP, nl);
 }
