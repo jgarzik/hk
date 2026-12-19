@@ -23,15 +23,15 @@ app_strace() {
     cd "$W"
     # Entry and exit stops told apart, arguments and results decoded,
     # children followed
-    strace -f -o t sh -c 'cat /etc/hostname /none 2> /dev/null; exit 3' > out || [ $? = 3 ]
+    strace -f -o t sh -c 'cat /etc/hostname /none 2> /dev/null; echo done; exit 3' > out || [ $? = 3 ]
     grep -qx hk-apps out
     grep -qE 'openat\(AT_FDCWD, "/etc/hostname", O_RDONLY\) = [0-9]+$' t
     grep -qE 'openat\(AT_FDCWD, "/none", O_RDONLY\) = -1 ENOENT' t
-    grep -qE 'write\(1, "hk-apps\\n", 8\) += 8$' t
+    grep -qE 'write\(1, "done\\n", 5\) += 5$' t
     grep -qE 'exit_group\(3\) += \?$' t
     grep -qF '+++ exited with 3 +++' t
-    strace -c -o c true
-    grep -q execve c
+    strace -c -o counts true
+    grep -q execve counts
     # A running program: attach and detach
     sleep 100 &
     timeout 1 strace -p $! 2> a || true
