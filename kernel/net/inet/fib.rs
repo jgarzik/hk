@@ -721,11 +721,17 @@ impl<'a> DefaultWalk<'a> {
     }
 }
 
+/// Where table `id` comes in a walk of them all: by the low 8 bits, the
+/// buckets of Linux's fib_table_hash, then by the others
+pub fn table_pos(id: u32) -> u32 {
+    id.rotate_right(8)
+}
+
 /// Per-namespace IPv4 FIB (Linux netns_ipv4's fib_table_hash and
 /// rules_ops)
 pub struct Fib {
-    /// Tables by descending id: local, main, then those created on
-    /// demand; never removed while the namespace lives
+    /// Tables by `table_pos`: main, local, and those created on demand;
+    /// never removed while the namespace lives
     tables: RcuList<TableLink>,
     /// The routing rules (Linux net->ipv4.rules_ops)
     pub rules: crate::net::fib_rules::FibRules,
@@ -734,8 +740,8 @@ pub struct Fib {
 impl Fib {
     pub fn new() -> Result<Self, KernelError> {
         let tables = RcuList::new();
-        tables.push_back(FibTable::new(RT_TABLE_LOCAL)?);
         tables.push_back(FibTable::new(RT_TABLE_MAIN)?);
+        tables.push_back(FibTable::new(RT_TABLE_LOCAL)?);
         let rules = crate::net::inet::fib_rules::fib4_rules_init()?;
         Ok(Self { tables, rules })
     }
@@ -756,7 +762,7 @@ impl Fib {
         self.tables.iter(g).find(|t| t.id == id)
     }
 
-    /// The tables (by descending id), while `g` is held
+    /// The tables (by `table_pos`), while `g` is held
     pub fn tables<'a>(&'a self, g: &'a RcuReadGuard) -> RcuIter<'a, TableLink> {
         self.tables.iter(g)
     }
@@ -772,7 +778,8 @@ impl Fib {
             return Ok(t);
         }
         let t = FibTable::new(id)?;
-        self.tables.insert_before(Arc::clone(&t), |x| x.id < id);
+        self.tables
+            .insert_before(Arc::clone(&t), |x| table_pos(x.id) > table_pos(id));
         Ok(t)
     }
 

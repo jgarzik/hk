@@ -236,6 +236,8 @@ Routing:
   neighbour's state instead (ipv4_good_nh: not a failed or incomplete
   one), keeps the hash ranges of the members it passes over, and falls
   back to the first good member.
+- A table's routes are listed longest prefix first (`FibTable.entries`),
+  in dumps and /proc/net/route; Linux lists them by address.
 
 Sockets and poll:
 - accept() at the system's file limit (ENFILE), or without memory for

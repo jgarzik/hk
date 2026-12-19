@@ -8,6 +8,7 @@
 //! - NL_DUMP_INTR: a part after a change of the addresses carries
 //!   NLM_F_DUMP_INTR; without one no part does
 //! - NL_DUMP_FILTER: dump parts pass the socket's filter
+//! - NL_DUMP_TABLES: routes come by table, main before local
 
 use hk_syscall::{sys_recvfrom, sys_setsockopt};
 
@@ -30,6 +31,7 @@ pub fn run_tests() {
     in_netns(b"NL_DUMP_KEYED", keyed);
     in_netns(b"NL_DUMP_INTR", intr);
     in_netns(b"NL_DUMP_FILTER", filter);
+    in_netns(b"NL_DUMP_TABLES", tables);
 }
 
 fn ip(i: usize) -> [u8; 4] {
@@ -193,6 +195,32 @@ fn intr(name: &'static [u8]) -> bool {
         t.eq(b"addresses", s.count(0..N, 1), N as i64);
         t.ok(b"interrupted", (s.intr > 0) == change, s.intr as i64);
     }
+    !t.failed()
+}
+
+fn tables(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    t.eq(b"up", i64::from(set_link_up(&mut nl, 1, true)), 0);
+    for table in [254, 100] {
+        let flags = NLM_F_CREATE | NLM_F_EXCL;
+        let mut r = Req::new(RTM_NEWROUTE, flags, &rtmsg(32, table, 4, 253, 1));
+        r.attr(RTA_DST, &ip(0)).u32(RTA_OIF, 1);
+        t.eq(b"route", nl.ack(&mut r).into(), 0);
+    }
+    // The tables in the order they come, each once
+    let (mut seen, mut n) = ([0u8; 8], 0);
+    let mut r = Req::new(RTM_GETROUTE, 0, &rtmsg(0, 0, 0, 0, 0));
+    nl.dump(&mut r, &mut |m| {
+        let table = m.body[4];
+        if n < seen.len() && (n == 0 || seen[n - 1] != table) {
+            seen[n] = table;
+            n += 1;
+        }
+    });
+    t.ok(b"order", seen[..n] == [100, 254, 255], n as i64);
     !t.failed()
 }
 

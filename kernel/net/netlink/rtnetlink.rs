@@ -372,9 +372,13 @@ struct RtDump {
 }
 
 /// The walk order of route `e` of table `table` (`FibTable.entries`):
-/// tables by descending id, prefixes longest first, then by address
+/// tables by `fib::table_pos`, prefixes longest first, then by address
 fn route_pos(table: u32, e: &FibEntry) -> [u32; 3] {
-    [!table, 32 - u32::from(e.dst_len.min(32)), e.dst.to_u32()]
+    [
+        fib::table_pos(table),
+        32 - u32::from(e.dst_len.min(32)),
+        e.dst.to_u32(),
+    ]
 }
 
 impl RtDump {
