@@ -217,14 +217,6 @@ allows one reference more than the todo list's, its owner's; a dummy or
 veth made over netlink has no owner, so one reference leaked to such a
 device goes unnoticed (Linux netdev_refcnt_read counts every one).
 
-## netns_cleanup selftest fails on many CPUs
-
-**Location**: `selftest.rs` (`netns_cleanup`)
-
-Failed once with QEMU_SMP=18 on a loaded host: the dead namespace's
-loopback still had a reference when the wait ended. Either the wait is
-too short for that many CPUs' grace periods, or the reference leaks.
-
 ## Networking differences from Linux, found by reading
 
 Compared side by side with Linux; none is reproduced yet. Each needs its

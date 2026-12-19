@@ -186,10 +186,14 @@ fn selftest_thread(_arg: usize) {
                 // Unregistered and freed: its neighbour entries, addresses
                 // and routes went with it, then its owner's reference
                 let done = || lo.strong_count() == 0;
-                for _ in 0..100 {
-                    if done() {
-                        break;
-                    }
+                // The teardown waits for several grace periods, each as long
+                // as the busiest CPU takes to switch, and between them
+                // for holders, up to 250 ms at a time: give it longer
+                // than the 10 s after which a device still held is
+                // reported (netdev_wait_allrefs_any), so that a leak
+                // is told with its count
+                let t0 = crate::time::monotonic_ns();
+                while !done() && crate::time::monotonic_ns() - t0 < NETNS_CLEANUP_NS {
                     sleep_ms(20);
                 }
                 check("netns_cleanup", done(), lo.strong_count() as u64);
@@ -261,6 +265,9 @@ fn selftest_thread(_arg: usize) {
         printkln!("\nKSELFTEST:OK");
     }
 }
+
+/// Longest wait for a dead network namespace's devices to go
+const NETNS_CLEANUP_NS: u64 = 30_000_000_000;
 
 /// `irq_stack_fire` ran on the IRQ stack (else 2: off it; 0: not run)
 const IRQ_ON_STACK: u64 = 1;
