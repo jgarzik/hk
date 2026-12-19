@@ -26,9 +26,10 @@
 //! - Hardware queue: one `IrqSpinlock` over the dispatch list and the
 //!   driver's queue state (for virtio-blk the virtqueue: Linux
 //!   `virtio_blk_vq.lock`), taken in thread context (dispatch) and in
-//!   the driver's IRQ handler (completion), leaf: a software queue is
+//!   the driver's IRQ handler (completion): a software queue is
 //!   never locked under it, and `queue_rq`/`complete` must not allocate,
-//!   sleep or take other locks (lock-free DMA map/unmap and MMIO only).
+//!   sleep or take other locks (MMIO and DMA map/unmap only, which take
+//!   at most a swiotlb area's lock).
 //! - `end_io` runs after the hardware queue lock is released.
 //!
 //! A bio the driver has no room for goes back to the dispatch list. A

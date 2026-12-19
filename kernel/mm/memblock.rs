@@ -294,9 +294,15 @@ impl Memblock {
     /// Allocate `size` bytes aligned to `align` (a power of two), top
     /// down below the limit, and reserve them (Linux memblock_phys_alloc)
     pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        self.alloc_below(size, align, u64::MAX)
+    }
+
+    /// `alloc` ending at or below `end` too (Linux memblock_alloc_low,
+    /// memblock_phys_alloc_range)
+    pub fn alloc_below(&mut self, size: u64, align: u64, end: u64) -> Option<u64> {
         // Free ranges come in address order: the last that fits is the
         // highest (no buffer of them on the boot stack)
-        let limit = self.limit;
+        let limit = self.limit.min(end);
         let mut found = None;
         self.for_each_free(|base, end| {
             if let Some(top) = end.min(limit).checked_sub(size).map(|t| t & !(align - 1))
@@ -481,9 +487,12 @@ mod tests {
         let b = m.alloc(0x1000, 0x10000).unwrap();
         assert_eq!(b, 0x2f0000);
         assert!(m.alloc(0x300000, 0x1000).is_none());
+        let c = m.alloc_below(0x1000, 0x1000, 0x180800).unwrap();
+        assert_eq!(c, 0x17f000);
+        assert!(m.alloc_below(0x1000, 0x1000, 0x100fff).is_none());
         let mut free = 0;
         m.for_each_free(|b, e| free += e - b);
-        assert_eq!(free, 0x400000 - 0x3000);
+        assert_eq!(free, 0x400000 - 0x4000);
     }
 
     #[test]

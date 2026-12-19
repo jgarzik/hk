@@ -569,6 +569,14 @@ pub extern "C" fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32) {
 }
 export_symbol!(hk_dma_unmap_single);
 
+/// Largest streaming mapping a device that addresses `dma_mask` is sure to
+/// get (Linux dma_max_mapping_size).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_dma_max_mapping_size(dma_mask: u64) -> usize {
+    dma::dma_max_mapping_size_raw(dma_mask)
+}
+export_symbol!(hk_dma_max_mapping_size);
+
 // ============================================================================
 // 3. Block major unregister & blk-mq C-ABI
 // ============================================================================

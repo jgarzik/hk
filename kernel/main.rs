@@ -146,6 +146,7 @@ pub(crate) fn kmain() -> ! {
     // DTB on arm), then every free range goes to the frame allocator
     CurrentArch::memblock_init();
     discover_boot_framebuffer();
+    hw::swiotlb::reserve();
     let (lo, hi) = mm::memblock::MEMBLOCK.lock().span();
     mm::page::vmemmap_init();
     FRAME_ALLOCATOR.init(lo, hi - lo);
@@ -254,6 +255,8 @@ pub(crate) fn kmain() -> ! {
         // No interrupt controller, timer or CPU list: nothing below works
         panic!("no usable ACPI tables or device tree");
     }
+    // An area per possible CPU
+    hw::swiotlb::init();
 
     // ACPI mode (Linux acpi_bus_init -> acpi_enable_subsystem), timed by
     // the timekeeper started above

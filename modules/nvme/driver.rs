@@ -16,7 +16,9 @@ use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use hk_mod::dev::DeviceRef;
-use hk_mod::dma::{DmaBox, DmaDirection, DmaMapping, DmaRing, IoMem, IoRemap, phys_to_virt};
+use hk_mod::dma::{
+    DmaBox, DmaDirection, DmaMapping, DmaRing, IoMem, IoRemap, dma_max_mapping_size, phys_to_virt,
+};
 use hk_mod::drv_abi::{
     HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice, HkDriverOps,
     HkMqOps, HkQueueLimits,
@@ -1421,7 +1423,8 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
             .unwrap_or(MAX_XFER_BYTES)
             .clamp(PRP_PAGE_SIZE, MAX_XFER_BYTES),
         None => MAX_XFER_BYTES,
-    };
+    }
+    .min(dma_max_mapping_size(u64::MAX));
 
     // 6. Negotiate I/O queue count via `SET_FEATURES` Number of Queues (`FID = 0x07`).
     let max_by_vecs = if nr_vecs > 1 { (nr_vecs - 1) as u32 } else { 1 };

@@ -1150,6 +1150,7 @@ unsafe extern "C" {
     pub fn hk_pci_free_irq_vectors(vecs: *mut HkPciIrqVectors);
     pub fn hk_dma_map_single(dma_mask: u64, cpu_addr: *const u8, size: usize, dir: u32) -> u64;
     pub fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32);
+    pub fn hk_dma_max_mapping_size(dma_mask: u64) -> usize;
 
     // Block major unregister & blk-mq
     pub fn hk_unregister_blkdev(major: u16, name: *const u8, name_len: usize);

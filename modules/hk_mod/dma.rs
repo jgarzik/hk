@@ -12,8 +12,8 @@ use crate::drv_abi::{
 };
 #[cfg(not(test))]
 use crate::drv_abi::{
-    hk_dma_alloc_coherent, hk_dma_free_coherent, hk_dma_map_single, hk_dma_sync_for_cpu,
-    hk_dma_sync_for_device, hk_dma_unmap_single,
+    hk_dma_alloc_coherent, hk_dma_free_coherent, hk_dma_map_single, hk_dma_max_mapping_size,
+    hk_dma_sync_for_cpu, hk_dma_sync_for_device, hk_dma_unmap_single,
 };
 #[cfg(target_os = "none")]
 use crate::drv_abi::{hk_dma_rmb, hk_dma_wmb, hk_wmb};
@@ -125,6 +125,22 @@ pub unsafe fn dma_map_single(
         let _ = dir;
         let addr = cpu_addr as u64;
         (addr != 0 && addr.checked_add((size - 1) as u64)? <= dma_mask).then_some(DmaAddr(addr))
+    }
+}
+
+/// Largest streaming mapping a device that addresses `dma_mask` is sure to
+/// get (Linux dma_max_mapping_size): a driver's largest segment. Larger ones
+/// may fail every time, as they do not fit a bounce buffer.
+pub fn dma_max_mapping_size(dma_mask: u64) -> usize {
+    #[cfg(not(test))]
+    {
+        // SAFETY: a lookup, no precondition.
+        unsafe { hk_dma_max_mapping_size(dma_mask) }
+    }
+    #[cfg(test)]
+    {
+        let _ = dma_mask;
+        usize::MAX
     }
 }
 

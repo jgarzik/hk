@@ -946,14 +946,6 @@ takes only the latter.
   `ttyUSB0`, but has no usb-serial bus, no baud rate or modem control
   requests, and the bulk IN endpoint is never read.
 
-## No streaming DMA to RAM a device cannot address
-
-**Location**: `kernel/hw/dma.rs`
-
-`DirectDmaOps::map_single` fails (`None`) for a buffer above the
-device's mask instead of bouncing it through memory below 4GB (Linux
-swiotlb). Coherent allocations are made within the mask.
-
 ## /proc/interrupts and /proc/cpuinfo
 
 **Location**: `kernel/irq.rs` (`proc_interrupts`),

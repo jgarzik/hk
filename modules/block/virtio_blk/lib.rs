@@ -18,7 +18,7 @@ use core::mem::{MaybeUninit, offset_of};
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use hk_mod::dev::DeviceRef;
-use hk_mod::dma::{DmaAddr, DmaDirection, DmaMapping, DmaRing, phys_to_virt};
+use hk_mod::dma::{DmaAddr, DmaDirection, DmaMapping, DmaRing, dma_max_mapping_size, phys_to_virt};
 use hk_mod::drv_abi::{
     HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice,
     HkHdGeometry, HkMqDiskCallbacks, HkMqOps, HkQueueLimits,
@@ -674,6 +674,9 @@ mod driver {
         if size_max < PAGE {
             return Err(EINVAL);
         }
+        // Linux virtio_max_dma_size
+        let size_max =
+            size_max.min(u32::try_from(dma_max_mapping_size(vdev.dma_mask())).unwrap_or(u32::MAX));
         let lbs_sectors = lbs >> SECTOR_SHIFT;
         Ok(HkQueueLimits {
             logical_block_size: lbs,

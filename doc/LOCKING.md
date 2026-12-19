@@ -5826,6 +5826,20 @@ without a lock, so the streaming calls (`dma_map_single`/`unmap`, sync)
 are IRQ-safe: blk-mq dispatch and completion run them in hardirq
 context. `dma_alloc_coherent` allocates frames (thread context only).
 
+A mapping the device cannot reach is made in a bounce buffer
+(`hw/swiotlb.rs`, Linux kernel/dma/swiotlb.c). The pool (`POOL`), its
+memory and the `swiotlb=` parameters are `spin::Once`s set at boot. Its
+slots are split into areas, one per possible CPU (a power of two), each
+under its own lock, `Pool.areas[i]` (`IrqSpinlock<Area>`, Linux
+io_tlb_area.lock): a leaf, taken in any context, under a hardware queue
+lock too, for a search or a release; one area at a time, so a CPU that
+finds its own full tries the next with none held. A slot's fields are
+written under the lock of its area; the copies between a slot and the
+buffer run with no lock held, since a mapping's slots belong to its owner
+from map to unmap (the DMA API's rule that the calls on one mapping do
+not race). A full pool fails the mapping, which drivers report as
+`HK_MQ_RESOURCE` (3.10, blk-mq).
+
 #### USB Subsystem
 
 **Location:** `modules/usb/` (`core/{lib,urb,hcd,message,hub,devio}.rs`:
@@ -5933,7 +5947,7 @@ thread context, the driver completes it from its interrupt handler and
 | blk-mq requests taken (`BlkMq.rqs[h]`, Linux tags in use) | `AtomicUsize` per hardware queue, lock-free (as Linux's sbitmap) | thread (`get_rq` at submission or plug time) and hardirq (completion, failed dispatch) | counts requests from `get_rq` to their end, wherever they are (software queue, parked for kblockd, dispatch list, driver); a NOWAIT bio takes one only below the driver's depth (compare-and-swap), else ends with EAGAIN; the dispatch itself stays under the hardware queue lock. With `BlkMq.dying` (set once by `start_drain`) the end that brings a count to 0 wakes `drained` (Linux q_usage_counter) |
 | Block plug (`Task.plug` -> a `BlkPlug` in a `blk_plug` frame, `block/plug.rs`; Linux current->plug) | none: task-private | thread, the owning task only (submission, and `schedule()` on the way to sleep: Linux sched_submit_work) | holds bios and merges into the last held request; going out takes the software then hardware queue locks as a submission does, never under a spin lock (`schedule` checks `might_sleep` first); from `schedule()` (the sleep state set) it takes only the software queue locks, then each reached hardware queue's `HctxRun.hold` and a kblockd queue (intrusive: no allocation), waking that kblockd: nothing is dispatched or ended there; flushes and FUA writes bypass it |
 | `HctxRun.hold` (per hardware queue: a hold on its `BlkMq` while its kblockd run is queued; Linux hctx->run_work) | spin `Mutex` | thread only (`schedule()` on the way to sleep, the kblockd worker) | leaf: set and the run queued (after unlocking) on the kblockd of the hardware queue's first CPU, always the same, by `run_async`; the work takes the hold, runs the queue and drops the hold unlocked, so the `BlkMq` outlives every queued run. `KBLOCKD` is per CPU (Linux kblockd: per-CPU, highpri pool), one worker each at nice -20; the only global is the static array of those per-CPU workqueues |
-| blk-mq hardware queue (`BlkMq.hctxs[i]`) | `IrqSpinlock` over the dispatch list, the driver queue (virtio-blk: one virtqueue and its tags; Linux virtio_blk_vq.lock), the in-flight count and the dying flag | thread (dispatch, drain, release) and hardirq (completion, restart) | leaf: `queue_rq`/`complete` only touch the ring, MMIO and the lock-free DMA API (`DMA_OPS` is a `Once`), never allocate or sleep (virtio-blk's descriptor tables are allocated with the queue: a small one per tag and a bounded set of full-size ones; a request that finds no full-size one free stays on the dispatch list until a completion puts one back); taken under its line's `IrqDesc.lock` in the ISR |
+| blk-mq hardware queue (`BlkMq.hctxs[i]`) | `IrqSpinlock` over the dispatch list, the driver queue (virtio-blk: one virtqueue and its tags; Linux virtio_blk_vq.lock), the in-flight count and the dying flag | thread (dispatch, drain, release) and hardirq (completion, restart) | -> swiotlb area lock: `queue_rq`/`complete` only touch the ring, MMIO and the DMA API (`DMA_OPS` is a `Once`; a bounced mapping takes a swiotlb area lock, the one lock under it), never allocate or sleep (virtio-blk's descriptor tables are allocated with the queue: a small one per tag and a bounded set of full-size ones; a request that finds no full-size one free stays on the dispatch list until a completion puts one back); taken under its line's `IrqDesc.lock` in the ISR |
 | `HctxRun.delayed` (per hardware queue: its kblockd run after `RESOURCE_DELAY`; Linux blk_mq_delay_run_hw_queue) | `IrqSpinlock<DelayedWork>` | any (queued after a dispatch that stopped for a resource the queue does not own, in the driver's ISR too, with the hardware queue lock dropped; run by kblockd) | the workqueue's order (`Workqueue.inner` -> the item); under `IrqDesc.lock` in the ISR. It holds a `Weak` of the `BlkMq` only, so a queued one keeps nothing alive |
 | `BlkMq.drained` | `WaitQueue` (Linux mq_freeze_wq) | woken from any context (the request end that empties a dying queue's count, after the queue locks are dropped); waited in thread context (`del_gendisk`, no lock held) | its head lock -> run-queue lock; the condition reads the counts only |
 | `Completion.done` | `IrqSpinlock<u32>` | any context | -> its wait queue head -> run-queue lock (the wakeup is issued under it, Linux complete()) |
@@ -6800,7 +6814,8 @@ is `SCHED:FAIL scheduling while atomic`).
   INTx): the blk-mq hardware queue lock
   (`IrqSpinlock`, leaf) to reap the virtqueue and restart dispatch, then
   `bio_endio` with no lock held; `end_io` completes a `Completion`
-  (`IrqSpinlock` -> wait queue wakeup); the lock-free DMA API unmaps
+  (`IrqSpinlock` -> wait queue wakeup); the DMA API unmaps, taking at
+  most a swiotlb area lock (`IrqSpinlock` leaf)
 - Buffer head completion (`fs/pageio/buffer.rs` bh_end_*): the buffer's bits,
   the ring's `b_uptodate_lock` (IrqSpinlock leaf), the page's flags,
   the buffer's and the page's wait queues, and on a write error, under

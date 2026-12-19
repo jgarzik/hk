@@ -13,12 +13,18 @@
 //! - dma_map_sg / dma_unmap_sg for scatter-gather lists
 //! - [`DmaBox`] and [`DmaRing`] for owned coherent buffers and descriptor rings
 //!   with bounds-checked volatile access
+//!
+//! A streaming mapping of a buffer the device does not reach goes through
+//! a bounce buffer (`hw::swiotlb`): what the device wrote is in the
+//! buffer only after the unmap or a sync for the CPU, and a mapping is at
+//! most `dma_max_mapping_size_raw` bytes.
 
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, align_of, size_of};
 use core::ptr::{NonNull, read_volatile, write_volatile};
 
+use super::swiotlb;
 use crate::arch::{CurrentArch, DmaSyncOps, barrier, phys_to_virt, virt_to_phys};
 use crate::mm::frame_alloc::{FRAME_SIZE, FrameAllocator};
 use crate::mm::page_alloc::Gfp;
@@ -404,7 +410,13 @@ pub trait DmaOps: Send + Sync {
     ///
     /// Creates a streaming mapping for existing CPU memory.
     /// The CPU should not access the memory until unmapped (or synced).
-    fn map_single(
+    /// None if the device cannot reach it and there is no bounce buffer
+    /// to be had now.
+    ///
+    /// # Safety
+    /// [cpu_addr, cpu_addr + size) is allocated memory, and stays so, not
+    /// accessed against `direction`, until `unmap_single`.
+    unsafe fn map_single(
         &self,
         config: &DmaConfig,
         cpu_addr: *const u8,
@@ -422,7 +434,10 @@ pub trait DmaOps: Send + Sync {
     );
 
     /// Map a scatter-gather list
-    fn map_sg(
+    ///
+    /// # Safety
+    /// As `map_single` for each segment, until `unmap_sg`.
+    unsafe fn map_sg(
         &self,
         config: &DmaConfig,
         sg: &[(*const u8, usize)],
@@ -453,6 +468,10 @@ pub trait DmaOps: Send + Sync {
         size: usize,
         direction: DmaDirection,
     );
+
+    /// Largest streaming mapping a device with this mask is sure to get
+    /// (Linux dma_max_mapping_size)
+    fn max_mapping_size(&self, config: &DmaConfig) -> usize;
 
     /// Backend name for debugging
     fn name(&self) -> &'static str;
@@ -560,7 +579,7 @@ impl DmaOps for DirectDmaOps {
         self.free_frames(alloc.dma_addr.0, alloc.size.div_ceil(FRAME_SIZE));
     }
 
-    fn map_single(
+    unsafe fn map_single(
         &self,
         config: &DmaConfig,
         cpu_addr: *const u8,
@@ -570,19 +589,18 @@ impl DmaOps for DirectDmaOps {
         if size == 0 {
             return None;
         }
-        let phys = self.cpu_to_phys(cpu_addr);
-
-        // Check that entire buffer fits in mask without wrap
-        let end_phys = phys.checked_add((size - 1) as u64)?;
-        if !self.check_mask(end_phys, config.dma_mask) {
-            return None;
-        }
-
-        // The device sees what the CPU wrote, the CPU no stale lines
-        CurrentArch::dma_map(cpu_addr, size, direction);
-
         // Direct mapping: DMA addr == physical addr
-        Some(DmaAddr(phys))
+        let phys = self.cpu_to_phys(cpu_addr);
+        let last = phys.checked_add((size - 1) as u64)?;
+        if !swiotlb::force_bounce() && self.check_mask(last, config.dma_mask) {
+            // The device sees what the CPU wrote, the CPU no stale lines
+            CurrentArch::dma_map(cpu_addr, size, direction);
+            return Some(DmaAddr(phys));
+        }
+        // SAFETY: the caller's
+        let addr = unsafe { swiotlb::map(phys, size, config.dma_mask) }?;
+        CurrentArch::dma_map(phys_to_virt(addr), size, direction);
+        Some(DmaAddr(addr))
     }
 
     fn unmap_single(
@@ -594,9 +612,10 @@ impl DmaOps for DirectDmaOps {
     ) {
         // The CPU sees what the device wrote
         CurrentArch::dma_unmap(phys_to_virt(dma_addr.0), size, direction);
+        swiotlb::unmap(dma_addr.0, size, direction);
     }
 
-    fn map_sg(
+    unsafe fn map_sg(
         &self,
         config: &DmaConfig,
         sg: &[(*const u8, usize)],
@@ -606,7 +625,9 @@ impl DmaOps for DirectDmaOps {
         let mut lengths: Vec<usize> = Vec::with_capacity(sg.len());
 
         for &(cpu_addr, len) in sg {
-            let Some(dma_addr) = self.map_single(config, cpu_addr, len, direction) else {
+            // SAFETY: the caller's
+            let Some(dma_addr) = (unsafe { self.map_single(config, cpu_addr, len, direction) })
+            else {
                 for (entry, &mapped_len) in entries.iter().zip(lengths.iter()) {
                     self.unmap_single(config, entry.dma_addr, mapped_len, direction);
                 }
@@ -640,6 +661,7 @@ impl DmaOps for DirectDmaOps {
         direction: DmaDirection,
     ) {
         CurrentArch::dma_sync_for_cpu(phys_to_virt(dma_addr.0), size, direction);
+        swiotlb::sync_for_cpu(dma_addr.0, size, direction);
     }
 
     fn sync_for_device(
@@ -649,7 +671,12 @@ impl DmaOps for DirectDmaOps {
         size: usize,
         direction: DmaDirection,
     ) {
+        swiotlb::sync_for_device(dma_addr.0, size, direction);
         CurrentArch::dma_sync_for_device(phys_to_virt(dma_addr.0), size, direction);
+    }
+
+    fn max_mapping_size(&self, config: &DmaConfig) -> usize {
+        swiotlb::max_mapping_size(config.dma_mask)
     }
 
     fn name(&self) -> &'static str {
@@ -678,7 +705,8 @@ pub fn dma_init(ops: &'static dyn DmaOps) {
 }
 
 /// A 32-bit device gets coherent memory below 4GB, one page and several,
-/// whatever RAM is free above: None, or what failed
+/// whatever RAM is free above, and its streaming mappings work: None, or
+/// what failed
 pub fn selftest() -> Option<&'static str> {
     const MASK: u64 = dma_mask::DMA_BIT_MASK_32;
     for size in [FRAME_SIZE, 5 * FRAME_SIZE] {
@@ -691,7 +719,53 @@ pub fn selftest() -> Option<&'static str> {
             return Some("dma32_coherent_mask");
         }
     }
-    None
+    let frame = crate::FRAME_ALLOCATOR.alloc()?;
+    let r = streaming_selftest(frame, MASK);
+    crate::FRAME_ALLOCATOR.free(frame);
+    r.err()
+}
+
+/// Map a part of `frame` (above 4GB if there is RAM there) for a device
+/// that addresses `mask`, play the device, and find what it wrote
+fn streaming_selftest(frame: u64, mask: u64) -> Result<(), &'static str> {
+    const LEN: usize = 3000;
+    let reachable = frame + FRAME_SIZE as u64 - 1 <= mask;
+    if !reachable && !swiotlb::active() {
+        // swiotlb=noforce
+        return Ok(());
+    }
+    let buf = phys_to_virt(frame);
+    let dir = DmaDirection::Bidirectional;
+    // SAFETY: the frame is the caller's, and so ours until it is unmapped
+    let addr = unsafe {
+        buf.write_bytes(0x5a, FRAME_SIZE);
+        dma_map_single_raw(mask, buf.add(100), LEN, dir)
+    }
+    .ok_or("dma32_map")?;
+    let dev = phys_to_virt(addr);
+    let bounced = addr != frame + 100;
+    // SAFETY: [addr, addr + LEN) is mapped: the buffer, or its bounce
+    // buffer, which nothing else uses
+    let seen = unsafe {
+        let seen = dev.read() == 0x5a && dev.add(LEN - 1).read() == 0x5a;
+        dev.add(10).write(0xa5);
+        seen
+    };
+    dma_sync_for_cpu_raw(addr, 11, dir);
+    // SAFETY: synced for the CPU
+    let synced = unsafe { buf.add(110).read() } == 0xa5;
+    // SAFETY: the device's again, as above
+    unsafe { dev.add(LEN - 1).write(0xa6) };
+    dma_unmap_single_raw(addr, LEN, dir);
+    // SAFETY: unmapped: the CPU's alone
+    let back = unsafe { [99, 100, 110, 3098, 3099, 3100].map(|i| buf.add(i).read()) };
+    if addr + LEN as u64 - 1 > mask || bounced == (reachable && !swiotlb::force_bounce()) {
+        Err("dma32_map_mask")
+    } else if !seen || !synced || back != [0x5a, 0x5a, 0xa5, 0x5a, 0xa6, 0x5a] {
+        Err("dma32_map_data")
+    } else {
+        Ok(())
+    }
 }
 
 /// Allocate coherent DMA memory
@@ -770,9 +844,18 @@ pub unsafe fn dma_map_single_raw(
         dma_mask,
         coherent_dma_mask: dma_mask,
     };
-    ops()?
-        .map_single(&cfg, cpu_addr, size, direction)
-        .map(DmaAddr::raw)
+    // SAFETY: the caller's
+    unsafe { ops()?.map_single(&cfg, cpu_addr, size, direction) }.map(DmaAddr::raw)
+}
+
+/// Largest streaming mapping a device that addresses `dma_mask` is sure
+/// to get (Linux dma_max_mapping_size): a driver's segment limit.
+pub fn dma_max_mapping_size_raw(dma_mask: u64) -> usize {
+    let cfg = DmaConfig {
+        dma_mask,
+        coherent_dma_mask: dma_mask,
+    };
+    ops().map_or(usize::MAX, |ops| ops.max_mapping_size(&cfg))
 }
 
 /// Unmap a streaming DMA mapping previously created by [`dma_map_single_raw`].
@@ -1204,7 +1287,8 @@ impl DmaMapping {
         size: usize,
         direction: DmaDirection,
     ) -> Option<Self> {
-        let dma_addr = ops.map_single(&config, cpu_addr, size, direction)?;
+        // SAFETY: the caller's
+        let dma_addr = unsafe { ops.map_single(&config, cpu_addr, size, direction) }?;
         // INVARIANT: mapped by `ops`, unmapped once in `Drop`.
         Some(Self {
             config,
@@ -1276,7 +1360,8 @@ pub unsafe fn dma_map_single<D: DmaDevice>(
     size: usize,
     direction: DmaDirection,
 ) -> Option<DmaAddr> {
-    ops()?.map_single(dev.dma_config(), cpu_addr, size, direction)
+    // SAFETY: the caller's
+    unsafe { ops()?.map_single(dev.dma_config(), cpu_addr, size, direction) }
 }
 
 /// Unmap a DMA buffer
@@ -1300,7 +1385,8 @@ pub unsafe fn dma_map_sg<D: DmaDevice>(
     sg: &[(*const u8, usize)],
     direction: DmaDirection,
 ) -> Option<DmaSgList> {
-    ops()?.map_sg(dev.dma_config(), sg, direction)
+    // SAFETY: the caller's
+    unsafe { ops()?.map_sg(dev.dma_config(), sg, direction) }
 }
 
 /// Unmap a scatter-gather list
@@ -1427,7 +1513,7 @@ mod tests {
             unsafe { alloc::alloc::dealloc(alloc.cpu_addr, layout) };
         }
 
-        fn map_single(
+        unsafe fn map_single(
             &self,
             cfg: &DmaConfig,
             cpu_addr: *const u8,
@@ -1449,7 +1535,7 @@ mod tests {
             self.unmaps.fetch_add(1, Ordering::Relaxed);
         }
 
-        fn map_sg(
+        unsafe fn map_sg(
             &self,
             _: &DmaConfig,
             _: &[(*const u8, usize)],
@@ -1466,6 +1552,10 @@ mod tests {
 
         fn sync_for_device(&self, _: &DmaConfig, _: DmaAddr, _: usize, _: DmaDirection) {
             self.syncs_dev.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn max_mapping_size(&self, _: &DmaConfig) -> usize {
+            usize::MAX
         }
 
         fn name(&self) -> &'static str {

@@ -220,6 +220,7 @@ const KERNEL_PARAMS: &[&str] = &[
     "earlycon",
     "earlyprintk",
     "keep_bootcon",
+    "swiotlb",
     "trace_event",
     "watchdog_thresh",
     "root",
@@ -303,6 +304,8 @@ pub fn parse_cmdline(cmdline: &str) {
             EARLYCON_REQUESTED.store(true, Ordering::Release);
         } else if option == "keep_bootcon" {
             KEEP_BOOTCON.store(true, Ordering::Release);
+        } else if let Some(arg) = option.strip_prefix("swiotlb=") {
+            crate::hw::swiotlb::setup(arg);
         } else if let Some(s) = option.strip_prefix("watchdog_thresh=")
             && let Ok(s) = s.parse()
         {
