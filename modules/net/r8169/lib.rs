@@ -141,8 +141,8 @@ mod driver {
             let mut rx = self.rx.lock();
             let Some(rx) = rx.as_mut() else { return 0 };
             let limit = budget.min(out.len());
-            let mut n = 0usize;
-            while n < limit {
+            let mut processed = 0usize;
+            while processed < limit {
                 let idx = rx.next;
                 match rx.peek() {
                     RxOutcome::Pending => break,
@@ -169,7 +169,6 @@ mod driver {
                                     }
                                     out[*out_n] = Some(skb);
                                     *out_n += 1;
-                                    n += 1;
                                 } else {
                                     dev.inc_rx_dropped();
                                 }
@@ -179,8 +178,9 @@ mod driver {
                         rx.advance_and_repost();
                     }
                 }
+                processed += 1;
             }
-            n
+            processed
         }
 
         fn update_carrier(&self, dev: &NetDevRef) {
@@ -328,6 +328,7 @@ mod driver {
             if let Some(napi) = self.napi_ref() {
                 napi.enable();
             }
+            self.pending_isr.store(0, Ordering::Release);
             io.write16(reg::IMR, self.irq_mask);
             Ok(())
         }
