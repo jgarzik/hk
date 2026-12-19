@@ -1376,6 +1376,74 @@ fn pmtu_shrinks_segments() {
     assert_eq!(p.a.wmem_queued, queued_truesize(&p.a));
 }
 
+/// After the MSS fell with data queued, the old skbs leave short rests
+/// ahead of the queue's tail: they go with the rest of the window
+/// (Linux tcp_write_xmit: TCP_NAGLE_PUSH for all but the tail), not one
+/// per round trip
+#[test]
+fn short_skb_ahead_of_tail_is_sent() {
+    let mut p = Pair::with_cap(1460, 1 << 20);
+    p.a.sndbuf = 1 << 20;
+    p.filter = drop_all;
+    p.send_a(&pattern(60 * 1460));
+    let una = p.a.snd_una;
+    assert_eq!(p.a.snd_nxt.wrapping_sub(una), 10 * p.a.live.mss.get());
+    // The flight arrived, then the path MTU fell
+    let ack = |p: &Pair, ack: u32| SegIn {
+        seq: p.a.rcv_nxt,
+        ack,
+        flags: flags::ACK,
+        wnd: 60_000,
+        ..Default::default()
+    };
+    let (nxt, now) = (p.a.snd_nxt, p.now);
+    p.a.pmtu(1040, now, &mut Out::default());
+    let mss = p.a.live.mss.get() as usize;
+    let mut out = Out::default();
+    p.a.feed(&ack(&p, nxt), now, &mut out);
+    let sent: Vec<usize> = wire(&out).iter().map(|s| s.data.len()).collect();
+    assert!(sent.iter().any(|&n| n < mss), "{sent:?}");
+    assert_eq!(p.a.in_flight(), p.a.cong.snd_cwnd(), "{sent:?}");
+}
+
+/// A segment the window does not hold whole stays (Linux
+/// tcp_snd_wnd_test), also with nothing in flight, until the probe
+/// timer sends what fits (tcp_write_wakeup), its FIN left behind
+#[test]
+fn partial_window_waits_for_probe() {
+    for fin in [false, true] {
+        let mut p = Pair::new(1000);
+        // A window of 384 bytes (3 units of 128)
+        let s = SegIn {
+            seq: p.a.rcv_nxt,
+            ack: p.a.snd_una,
+            flags: flags::ACK,
+            wnd: 3,
+            ..Default::default()
+        };
+        p.a.feed(&s, p.now, &mut Out::default());
+        assert_eq!(p.a.snd_wnd, 384);
+        let una = p.a.snd_una;
+        let mut out = Out::default();
+        if fin {
+            // The data fits, its FIN does not
+            p.a.send(&pattern(384));
+            p.a.shutdown_wr(p.now, &mut out);
+        } else {
+            p.a.send(&pattern(500));
+            p.a.output(p.now, &mut out);
+        }
+        assert!(wire(&out).is_empty());
+        let t = p.a.next_timer().expect("probe timer");
+        let mut out = Out::default();
+        p.a.on_timer(t, &mut out);
+        let w = wire(&out);
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].seq, w[0].data.len()), (una, 384));
+        assert!(!w[0].has(flags::FIN));
+    }
+}
+
 /// An skb of `len` bytes of `v` at `seq`
 fn piece(seq: u32, len: usize, v: u8) -> Box<SkBuff> {
     SegIn {

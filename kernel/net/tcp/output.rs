@@ -445,22 +445,26 @@ impl TcpCb {
         let avail = self.write_seq.wrapping_sub(self.snd_nxt);
         let room = self.room(push);
         let mss = self.cur_mss();
-        let head = self.wq.front().map_or(0, |s| s.len() as u32);
-        let n = head.min(mss).min(room);
-        let fin = self.fin_queued && self.snd_nxt.wrapping_add(n) == self.write_seq && room > n;
+        let mut n = self.wq.front().map_or(0, |s| s.len() as u32).min(mss);
+        let mut fin = self.fin_queued && n == avail;
+        if n + u32::from(fin) > room {
+            // Linux tcp_snd_wnd_test: the whole segment, its FIN
+            // included, or nothing; only the probe timer cuts one to
+            // the window (tcp_write_wakeup)
+            if push != Push::Force {
+                return None;
+            }
+            n = n.min(room);
+            fin = false;
+        }
         if n == 0 && !fin {
             return None;
         }
-        let in_flight = self.snd_nxt != self.snd_una;
-        if n < mss && !fin && !push.one() {
-            // Sender SWS avoidance (RFC 9293 3.8.6.2.1): with data in
-            // flight, wait for a full segment unless this ends the queue
-            if n < avail && in_flight && n < self.max_wnd / 2 {
-                return None;
-            }
-            if n == avail && self.nagle_hold(push) {
-                return None;
-            }
+        // Linux tcp_write_xmit: Nagle holds only the queue's tail; a
+        // short segment ahead of it has no more data to wait for
+        // (TCP_NAGLE_PUSH)
+        if n < mss && !fin && n == avail && self.nagle_hold(push) {
+            return None;
         }
         let seq = self.snd_nxt;
         let mut fl = flags::ACK;

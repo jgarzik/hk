@@ -668,8 +668,10 @@ fn send_memory_held_as_charged() {
     assert!(mss > 3 * 4096, "{mss}");
     assert_eq!(p.send_a(&pattern(mss)), mss);
     p.a.snd_wnd = 3000;
+    // Only the probe timer cuts to the window (tcp_write_wakeup)
+    p.now = p.a.next_timer().expect("probe timer");
     let mut out = Out::default();
-    p.a.output(p.now, &mut out);
+    p.a.on_timer(p.now, &mut out);
     assert_eq!(p.a.rtx.len(), 1);
     assert_eq!(p.a.wmem_queued, queued_truesize(&p.a));
     p.a.snd_wnd = wnd;

@@ -310,10 +310,6 @@ Sockets and poll:
   ignores them.
 
 TCP (`net/tcp/`):
-- **A short skb that is not the queue's tail waits for the whole
-  flight** (`output.rs next_seg`): after the MSS drops with data queued,
-  throughput falls to about one segment per round trip (Linux
-  tcp_write_xmit: TCP_NAGLE_PUSH for all but the tail).
 - A zero window sent for memory pressure is not recorded (`cb.rs
   select_window`), so draining the socket sends no window update and the
   peer waits for its probe.
