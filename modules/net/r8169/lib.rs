@@ -17,6 +17,9 @@ pub mod fw;
 pub mod phy;
 pub mod regs;
 
+#[cfg(test)]
+mod tests;
+
 #[cfg(not(test))]
 mod driver {
     use alloc::boxed::Box;
