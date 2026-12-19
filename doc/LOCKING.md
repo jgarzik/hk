@@ -5771,15 +5771,17 @@ __setup_irq clearing IRQS_SPURIOUS_DISABLED).
   comes from the host bridge DT `interrupt-map`/`interrupt-map-mask` parsed
   at boot (`arch/aarch64/pci_irq.rs`, matching in `hw/pci/intx.rs`), else
   the QEMU virt swizzle INTID 35 + (slot + pin - 1) % 4.
-- x86-64: legacy 8259 PIC with the firmware-assigned config-space Interrupt
-  Line (QEMU `pc`). Real hardware in APIC mode (Dell OptiPlex 3020 target)
-  needs IOAPIC + ACPI `_PRT` routing (not implemented). MSI lines (16 and
-  up) are one LAPIC vector of one CPU each (`msi_alloc`, an `MsiIrq` freed
+- x86-64: I/O APIC lines (`NR_GSI` of them, to the boot CPU), PCI INTx
+  routed by ACPI `_PRT`; the 8259 PIC with the firmware-assigned
+  config-space Interrupt Line only without a MADT I/O APIC. MSI lines
+  (`NR_GSI` and up) are one LAPIC vector of one CPU each (`msi_alloc`, an `MsiIrq` freed
   on drop); the chip's mask/unmask leave them alone, the device's MSI-X
   entry is their mask (`hw/pci/msix.rs`: unmasked after `request`,
   masked before the handler is dropped, under no lock). The entry acks
   the LAPIC, then runs `handle_irq` (edge).
-- aarch64 has no MSI (no GICv3 ITS driver): `msi_alloc` is None.
+- aarch64: MSI lines are GICv3 ITS LPIs (`arch/aarch64/gic_its.rs`);
+  without an ITS in the device tree `msi_alloc` is None and drivers fall
+  back to INTx.
 - Handlers run in IRQ context with their line's lock held: they must only ack
   the device, touch atomics/IrqSpinlocks and wake threads; they must not
   request or free IRQs. Once a registration's drop returns its handler is
@@ -6065,8 +6067,9 @@ and a deep task path (an exit closing TCP sockets over lo) does not
 carry the receive path's depth on its own stack. A received packet's namespace is its device's
 (`skb.net()`), never `current_net_ns()`; a socket's is `Sock.net`.
 
-Today all device IRQs are routed to CPU 0 (PIC / GIC IROUTER), so
-received traffic for eth0 runs on `softnet/0`; `lo` traffic goes to the
+Line interrupts (I/O APIC, GIC SPIs) are routed to CPU 0; an MSI goes to
+the CPU its driver chose, and received traffic for eth0 runs on that
+CPU's `softnet/N`; `lo` traffic goes to the
 backlog of the sending task's CPU, whichever that is. The locks below do
 not rely on either.
 

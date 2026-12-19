@@ -893,9 +893,8 @@ QEMU's xHCI hides all of them.
   (`configure_endpoints`): isochronous and non-default control
   endpoints are skipped.
 - Only 4 KiB controller pages and up to 512 scratchpad buffers.
-- INTx only (Linux tries MSI-X, then MSI): see "x86 has no IOAPIC or
-  MSI"; a controller without an INTx line is not started, as Linux
-  without any interrupt.
+- INTx only (Linux tries MSI-X, then MSI); a controller without an INTx
+  line is not started, as Linux without any interrupt.
 
 ## USB core gaps
 
@@ -940,20 +939,17 @@ default to a 32-bit mask, so with RAM above 4GB:
   scratchpads, command and event rings come straight from the frame
   allocator with no mask check.
 
-## x86 has no IOAPIC or MSI
+## x86 interrupt and PCI window gaps
 
-**Location**: `arch/x86_64/irq.rs`, `hw/pci/mod.rs`
+**Location**: `arch/x86_64/ioapic.rs`, `arch/x86_64/mod.rs` (`pci_mmio`)
 
-Device interrupts reach the CPUs only through the 8259 PIC, on the
-line firmware wrote into each function's Interrupt Line register (PIC
-mode, legacy BIOS boot), delivered to the boot CPU only. Real hardware
-in APIC mode (UEFI boot; Linux on the Dell uses IOAPIC 16-23 and MSI)
-needs IOAPIC with ACPI `_PRT` routing, or MSI/MSI-X, which xHCI, AHCI
-and r8169 all support: MSI-X exists (`hw/pci/msix.rs`, x86 vectors in
-`arch/x86_64/irq.rs`) but only virtio-blk uses it, and plain MSI (the
-MSI capability, which RTL8168g and some AHCI parts offer alone) is
-missing. The MADT parser skips IOAPIC entries (Linux
-acpi_parse_ioapic registers them).
+- Every I/O APIC line goes to the boot CPU (no affinity, no irqbalance
+  interface: no /proc/irq/N/smp_affinity).
+- MSI cannot name an APIC id above 255 (no interrupt remapping).
+- A BAR the firmware left unassigned gets an address from a fixed
+  window, not from the host bridge's `_CRS` less what is reserved (Linux
+  pci_assign_unassigned_resources): it can land on the ECAM region
+  (q35: 0xe0000000) or on another device's BAR.
 
 ## TLB gaps
 
@@ -1012,8 +1008,7 @@ its no-writeback skip, before it relies on sync.
   ENOTTY. HDIO_GETGEO is ENOTTY on sd disks (Linux sd_getgeo:
   scsicam_bios_param from the MBR, else a computed CHS).
 - virtio-blk: modern devices only (QEMU needs `disable-legacy=on`;
-  Linux also drives transitional devices), INTx on arm64 (no MSI: the
-  GICv3 ITS has no driver; Linux uses it on QEMU virt),
+  Linux also drives transitional devices),
   capacity changes (config interrupts) are ignored, no DISCARD,
   WRITE_ZEROES, GET_ID (serial) or secure erase. The disk's queues are
   fixed at probe.

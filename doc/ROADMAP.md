@@ -39,18 +39,18 @@ loading remains as a general prerequisite.
 
 ## 9. D — Dell OptiPlex 3020 bring-up
 
-In the Dell order: IOAPIC with ACPI _PRT routing, MSI and MSI-X (x86
-LAPIC messages; arm64 GICv3 ITS/GICv2m on QEMU virt), ACPI namespace
-enumeration enough for PNP devices; request_firmware (Linux
-firmware_class paths); xHCI on Lynx Point; AHCI (`libata.ko`, `libahci.ko`,
-`ahci.ko` with SAT-2/3 on `scsi_mod` implemented and QEMU ICH9-tested;
-Intel Lynx Point `8086:8c02` PCS quirk implemented, real-hardware
-verification pending on Dell OptiPlex 3020); UEFI boot; RTL8168g
-(`r8169.ko` implemented with GPHY OCP/ERI, `rtl_nic/*.fw` microcode
-loading, and mock-hardware unit tests; real-hardware verification pending
-on Dell OptiPlex 3020); Intel PCIe GbE (`e1000e.ko` for 82574L / 82571–82573
-/ I217–I219 with 3-vector MSI-X, MSI, and INTx fallback, QEMU `-device
-e1000e` verified on x86-64 and aarch64).
+Boot, interrupt routing, storage and network drivers are exercised in
+QEMU (`make check-uefi`: OVMF, q35, the Dell's CPU count and RAM size).
+Remaining, in the Dell order:
+
+- MSI for xHCI and AHCI, as Linux (both take INTx without MSI-X).
+- DMA for 32-bit devices with RAM above 4GB.
+- A diagnostic image for the Dell (it has no serial port): hardware
+  inventory on the framebuffer, then a shell; no writes to its disks.
+- On the machine itself: UEFI cold and warm boot, USB keyboard and
+  storage (Lynx Point xHCI, EHCI port routing), the AHCI `8086:8c02` PCS
+  quirk, RTL8168g firmware load, MSI and sustained TCP, Debian to a
+  login, clean shutdown.
 
 ## 10. M3 — rest of the bus/DT cleanup
 
@@ -61,7 +61,6 @@ e1000e` verified on x86-64 and aarch64).
 
 Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
 
-- NVMe uses the existing PCI/MSI-X, DMA and blk-mq module ABI.
 - Place new real-hardware graphics and peripheral drivers under `modules/`
   as they are implemented, leaving only arch support, core subsystems,
   generic class cores (`kernel/gfx/` DRM/fbcon core), early consoles, and
