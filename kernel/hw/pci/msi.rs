@@ -269,7 +269,7 @@ impl MsiVectors {
         handler: Arc<T>,
     ) -> Result<MsiHandler<T>, KernelError> {
         let irq = self.irqs.get(i).ok_or(KernelError::InvalidArgument)?;
-        let reg = request_irq(irq.irq(), handler)?;
+        let reg = request_irq(irq.irq(), &self.pci.irq_name(), handler)?;
         self.set_masked(i, false);
         Ok(MsiHandler {
             vecs: self.clone(),
@@ -305,7 +305,10 @@ pub enum PciIrqMode {
 enum VectorsInner {
     Msix(Arc<MsixVectors>),
     Msi(Arc<MsiVectors>),
-    Legacy { irq: u32 },
+    Legacy {
+        irq: u32,
+        name: alloc::string::String,
+    },
 }
 
 /// Unified PCI interrupt vector allocation (Linux `pci_alloc_irq_vectors` /
@@ -394,7 +397,10 @@ impl PciIrqVectors {
                     pci.cfg_write16(PCI_COMMAND, cmd & !command::INTERRUPT_DISABLE);
                 }
                 return try_arc(Self {
-                    inner: VectorsInner::Legacy { irq },
+                    inner: VectorsInner::Legacy {
+                        irq,
+                        name: pci.irq_name(),
+                    },
                 });
             }
             last_err = KernelError::NoDevice;
@@ -444,11 +450,11 @@ impl PciIrqVectors {
         match &self.inner {
             VectorsInner::Msix(v) => Ok(PciIrqHandler::Msix(v.request(index, handler)?)),
             VectorsInner::Msi(v) => Ok(PciIrqHandler::Msi(v.request(index, handler)?)),
-            VectorsInner::Legacy { irq } => {
+            VectorsInner::Legacy { irq, name } => {
                 if index != 0 {
                     return Err(KernelError::InvalidArgument);
                 }
-                Ok(PciIrqHandler::Legacy(request_irq(*irq, handler)?))
+                Ok(PciIrqHandler::Legacy(request_irq(*irq, name, handler)?))
             }
         }
     }

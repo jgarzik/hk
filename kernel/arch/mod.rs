@@ -550,6 +550,8 @@ pub trait IrqChipOps {
     }
     /// Free an MSI line of `msi_alloc` / `msi_alloc_dev` (its handlers are gone)
     fn msi_free(irq: u32);
+    /// Line `irq` as `/proc/interrupts` shows it. Any context
+    fn irq_chip(irq: u32) -> crate::irq::ChipInfo;
 }
 
 /// Task context and context switching operations

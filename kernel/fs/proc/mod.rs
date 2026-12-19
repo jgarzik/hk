@@ -3209,6 +3209,7 @@ fn procfs_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         file(crate::fs::superblock::proc_filesystems),
     )?;
     root.file(sb, "stat", ro, file(crate::task::percpu::proc_stat))?;
+    root.file(sb, "interrupts", ro, file(crate::irq::proc_interrupts))?;
     root.file(sb, "consoles", ro, file(crate::console::proc_consoles))?;
     root.file(sb, "modules", ro, file(crate::module::proc_modules))?;
     root.file(sb, "swaps", ro, file(crate::mm::swap::swapfile::proc_swaps))?;

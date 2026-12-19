@@ -163,7 +163,7 @@ impl MsixVectors {
         handler: Arc<T>,
     ) -> Result<MsixHandler<T>, KernelError> {
         let irq = self.irqs.get(i).ok_or(KernelError::InvalidArgument)?;
-        let reg = request_irq(irq.irq(), handler)?;
+        let reg = request_irq(irq.irq(), &self.pci.irq_name(), handler)?;
         self.table.write32(i * ENTRY + E_CTRL, 0);
         Ok(MsixHandler {
             vecs: self.clone(),

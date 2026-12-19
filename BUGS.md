@@ -946,6 +946,16 @@ default to a 32-bit mask, so with RAM above 4GB:
   scratchpads, command and event rings come straight from the frame
   allocator with no mask check.
 
+## /proc/interrupts and /proc/cpuinfo
+
+**Location**: `kernel/irq.rs` (`proc_interrupts`), `kernel/fs/proc/mod.rs`
+
+- `/proc/interrupts` has the device lines only: no architecture rows
+  (x86 NMI, LOC, RES, CAL, TLB, ERR; arm64 IPI0.., Err), and a PCI
+  interrupt is named by its function's address, not by the driver.
+  `/proc/stat`'s `intr` line stays 0.
+- There is no `/proc/cpuinfo`.
+
 ## x86 interrupt and PCI window gaps
 
 **Location**: `arch/x86_64/ioapic.rs`, `arch/x86_64/mod.rs` (`pci_mmio`)

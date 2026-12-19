@@ -58,4 +58,13 @@ impl IrqChipOps for Aarch64Arch {
     fn msi_free(irq: u32) {
         gic_its::free_msi(irq);
     }
+
+    fn irq_chip(irq: u32) -> crate::irq::ChipInfo {
+        // SPIs are level triggered (gic::enable_spi), LPIs edge
+        let (name, hwirq, flow) = match irq.checked_sub(gic_its::FIRST_LPI_IRQ) {
+            Some(i) => ("ITS-MSI", gic_its::LPI_BASE_INTID + i, " Edge"),
+            None => ("GICv3", irq, " Level"),
+        };
+        crate::irq::ChipInfo { name, hwirq, flow }
+    }
 }

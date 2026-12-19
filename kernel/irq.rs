@@ -30,8 +30,11 @@
 //! removed or refused one is freed after unlocking.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arch::{CurrentArch, IrqChipOps};
 use crate::sync::IrqSpinlock;
@@ -74,20 +77,104 @@ impl IrqHandler for IrqFn {
 /// The device lines
 static IRQ_TABLE: IrqTable<CurrentArch, { <CurrentArch as IrqChipOps>::NR_IRQS }> = IrqTable::new();
 
-/// Add `handler` to line `irq` and unmask the line if it is the first
+crate::percpu! {
+    /// Interrupts taken on each device line (Linux irq_desc kstat_irqs):
+    /// counted by the interrupted CPU, read by `/proc/interrupts`
+    static KSTAT: [AtomicU32; <CurrentArch as IrqChipOps>::NR_IRQS] =
+        [const { AtomicU32::new(0) }; <CurrentArch as IrqChipOps>::NR_IRQS];
+}
+
+/// How `/proc/interrupts` shows a line's controller: its name, its own
+/// number for the line, and the flow handler or trigger after that
+pub struct ChipInfo {
+    pub name: &'static str,
+    pub hwirq: u32,
+    pub flow: &'static str,
+}
+
+/// `/proc/interrupts` (Linux show_interrupts): the lines with a handler,
+/// their counts per CPU, controller and handlers
+pub fn proc_interrupts() -> Vec<u8> {
+    use core::fmt::Write;
+    const PREC: usize = 3;
+    let cpus = crate::cpu::nr_cpu_ids();
+    let mut out = String::new();
+    let _ = write!(out, "{:w$}", "", w = PREC + 8);
+    for cpu in 0..cpus {
+        let _ = write!(out, "CPU{cpu:<8}");
+    }
+    out.push('\n');
+    for (i, desc) in IRQ_TABLE.0.iter().enumerate() {
+        let names = desc.names();
+        if names.len == 0 {
+            continue;
+        }
+        let irq = CurrentArch::FIRST_IRQ + i as u32;
+        let _ = write!(out, "{irq:PREC$}: ");
+        for cpu in 0..cpus {
+            let _ = write!(out, "{:10} ", KSTAT.get(cpu)[i].load(Ordering::Relaxed));
+        }
+        let c = CurrentArch::irq_chip(irq);
+        let _ = writeln!(
+            out,
+            " {:>8} {:PREC$}{:<9}  {}",
+            c.name,
+            c.hwirq,
+            c.flow,
+            names.as_str()
+        );
+    }
+    out.into_bytes()
+}
+
+/// Short text in place: a handler's name, or a line's, joined
+#[derive(Clone, Copy)]
+struct Text<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Text<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    /// Append what fits of `s`
+    fn push(&mut self, s: &str) {
+        let n = s.floor_char_boundary(N - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+/// Add `handler`, shown as `name` in `/proc/interrupts`, to line `irq` and unmask the line if it is the first
 /// (Linux request_irq with IRQF_SHARED; the handler's address is its
 /// dev_id). EINVAL for a line the controller lacks, EBUSY if `handler`
 /// is on it already
 pub fn request_irq<T: IrqHandler + 'static>(
     irq: u32,
+    name: &str,
     handler: Arc<T>,
 ) -> KernelResult<IrqRegistration<T>> {
-    IRQ_TABLE.request(irq, handler)
+    IRQ_TABLE.request(irq, name, handler)
 }
 
 /// Run the handlers of device line `irq` (IRQ context; Linux
 /// generic_handle_irq). True if one claimed it
 pub fn handle_irq(irq: u32) -> bool {
+    let count = irq
+        .checked_sub(CurrentArch::FIRST_IRQ)
+        .and_then(|i| KSTAT.this().get(i as usize));
+    if let Some(count) = count {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
     let (handled, bad) = IRQ_TABLE.handle(irq, crate::time::monotonic_ns);
     if bad {
         report_nobody_cared(irq);
@@ -220,6 +307,7 @@ fn cookie<T: ?Sized>(h: &Arc<T>) -> *const () {
 /// line's lock is taken, so adding it never allocates under the lock
 struct IrqAction {
     link: Link,
+    name: Text<32>,
     handler: Arc<dyn IrqHandler>,
 }
 
@@ -265,6 +353,16 @@ struct IrqDesc<C> {
 }
 
 impl<C: IrqChipOps> IrqDesc<C> {
+    /// Its handlers' names, as `/proc/interrupts` lists them
+    fn names(&self) -> Text<128> {
+        let mut t = Text::new();
+        for a in self.lock.lock().actions.iter() {
+            t.push(if t.len == 0 { "" } else { ", " });
+            t.push(a.name.as_str());
+        }
+        t
+    }
+
     const fn new() -> Self {
         Self {
             lock: IrqSpinlock::new(Line {
@@ -341,11 +439,15 @@ impl<C: IrqChipOps + 'static, const N: usize> IrqTable<C, N> {
     fn request<T: IrqHandler + 'static>(
         &'static self,
         irq: u32,
+        name: &str,
         handler: Arc<T>,
     ) -> KernelResult<IrqRegistration<T, C>> {
         let desc = self.desc(irq)?;
+        let mut text = Text::new();
+        text.push(name);
         let a = try_box(IrqAction {
             link: Link::new(),
+            name: text,
             handler: handler.clone(),
         })?;
         // A refused node is freed here, unlocked
@@ -425,7 +527,6 @@ fn report_nobody_cared(irq: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicU32, Ordering};
 
     /// A controller with lines 8-15; bit n of `UNMASKED`: line n is on
     struct Mock;
@@ -448,6 +549,13 @@ mod tests {
             None
         }
         fn msi_free(_: u32) {}
+        fn irq_chip(irq: u32) -> ChipInfo {
+            ChipInfo {
+                name: "mock",
+                hwirq: irq,
+                flow: "",
+            }
+        }
     }
 
     /// Each test uses lines of its own
@@ -485,7 +593,7 @@ mod tests {
     #[test]
     fn out_of_range() {
         for irq in [0, 7, 16, u32::MAX] {
-            let r = TABLE.request(irq, dev(IrqReturn::Handled));
+            let r = TABLE.request(irq, "t", dev(IrqReturn::Handled));
             assert_eq!(r.err(), Some(KernelError::InvalidArgument));
             assert_eq!(TABLE.handle(irq, || 0), (false, false));
         }
@@ -495,11 +603,11 @@ mod tests {
     /// claims it; the first unmasks, the last one's drop masks
     #[test]
     fn shared_line() {
-        let a = TABLE.request(8, dev(IrqReturn::None)).unwrap();
+        let a = TABLE.request(8, "t", dev(IrqReturn::None)).unwrap();
         assert!(unmasked(8));
         assert_eq!(a.irq(), 8);
         assert_eq!(TABLE.handle(8, || 0), (false, false));
-        let b = TABLE.request(8, dev(IrqReturn::Handled)).unwrap();
+        let b = TABLE.request(8, "t", dev(IrqReturn::Handled)).unwrap();
         assert_eq!(TABLE.handle(8, || 0), (true, false));
         assert_eq!((calls(&a), calls(&b)), (2, 1));
         drop(b);
@@ -510,15 +618,32 @@ mod tests {
         assert!(!unmasked(8));
     }
 
+    /// A line lists its handlers' names; what does not fit is cut
+    #[test]
+    fn line_names() {
+        let a = TABLE.request(15, "ahci", dev(IrqReturn::None)).unwrap();
+        let long = "n".repeat(40);
+        let b = TABLE.request(15, &long, dev(IrqReturn::None)).unwrap();
+        let names = || TABLE.desc(15).unwrap().names();
+        assert_eq!(names().as_str(), alloc::format!("ahci, {}", &long[..32]));
+        drop(a);
+        assert_eq!(names().as_str(), &long[..32]);
+        drop(b);
+        assert_eq!(names().as_str(), "");
+    }
+
     /// One handler twice on a line: EBUSY; on another line it may be
     #[test]
     fn same_handler_busy() {
         let d = dev(IrqReturn::Handled);
-        let r = TABLE.request(9, d.clone()).unwrap();
-        assert_eq!(TABLE.request(9, d.clone()).err(), Some(KernelError::Busy));
+        let r = TABLE.request(9, "t", d.clone()).unwrap();
+        assert_eq!(
+            TABLE.request(9, "t", d.clone()).err(),
+            Some(KernelError::Busy)
+        );
         // The refused node and its reference are gone
         assert_eq!(Arc::strong_count(&d), 3);
-        let r2 = TABLE.request(10, d.clone()).unwrap();
+        let r2 = TABLE.request(10, "t", d.clone()).unwrap();
         drop((r, r2));
         assert!(!unmasked(9) && !unmasked(10));
     }
@@ -527,7 +652,7 @@ mod tests {
     #[test]
     fn drop_unregisters() {
         let d = dev(IrqReturn::Handled);
-        let r = TABLE.request(11, d.clone()).unwrap();
+        let r = TABLE.request(11, "t", d.clone()).unwrap();
         assert_eq!(Arc::strong_count(&d), 3);
         drop(r);
         assert_eq!(Arc::strong_count(&d), 1);
@@ -547,7 +672,7 @@ mod tests {
     /// handler restarts the count
     #[test]
     fn nobody_cared() {
-        let r = TABLE.request(13, dev(IrqReturn::None)).unwrap();
+        let r = TABLE.request(13, "t", dev(IrqReturn::None)).unwrap();
         for _ in 1..WINDOW {
             assert_eq!(TABLE.handle(13, || 0), (false, false));
         }
@@ -561,13 +686,13 @@ mod tests {
     /// with a fresh count; the drops mask it
     #[test]
     fn nobody_cared_reenabled() {
-        let a = TABLE.request(14, dev(IrqReturn::None)).unwrap();
+        let a = TABLE.request(14, "t", dev(IrqReturn::None)).unwrap();
         for _ in 1..WINDOW {
             TABLE.handle(14, || 0);
         }
         assert_eq!(TABLE.handle(14, || 0), (false, true));
         assert!(!unmasked(14));
-        let b = TABLE.request(14, dev(IrqReturn::Handled)).unwrap();
+        let b = TABLE.request(14, "t", dev(IrqReturn::Handled)).unwrap();
         assert!(unmasked(14));
         assert_eq!(TABLE.handle(14, || 0), (true, false));
         drop((a, b));

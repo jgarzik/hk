@@ -430,7 +430,7 @@ impl UartOps for SerialTty {
                 .find(|(d, _)| core::ptr::eq(*d, self))
                 .ok_or(KernelError::NoDevice)?;
             let h = try_arc(PortIrq(drv, tty))?;
-            let reg = crate::irq::request_irq(irq as u32, h)?;
+            let reg = crate::irq::request_irq(irq as u32, "ttyS", h)?;
             *self.irq.lock() = Some(reg);
             self.uart.set_irq(self, true);
             // Linux serial8250_do_startup: PC 8250 routes IRQs via MCR.OUT2

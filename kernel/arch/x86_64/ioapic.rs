@@ -318,6 +318,14 @@ pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
+/// The controller pin of logical IRQ `irq`, and whether it is level
+/// triggered
+pub fn pin_of(irq: u32) -> (u32, bool) {
+    let st = IOAPIC_LOCK.lock();
+    let (gsi, _, level) = st.resolve_irq(irq);
+    (st.find_chip(gsi).map_or(gsi, |(_, pin)| pin), level)
+}
+
 /// Program and unmask the I/O APIC redirection entry for logical IRQ `irq`
 /// (`0..NR_GSI`), routing it to IDT vector `FIRST_IOAPIC_VECTOR + irq` on BSP.
 pub fn unmask_irq(irq: u32) {

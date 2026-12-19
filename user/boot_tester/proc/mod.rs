@@ -5,6 +5,7 @@ pub mod basics;
 pub mod cgroup;
 pub mod cgroup_race;
 pub mod cpu_acct;
+pub mod interrupts;
 pub mod ioports;
 pub mod kmsg;
 pub mod proc_dcache;

@@ -829,6 +829,17 @@ impl PciDevice {
         )
     }
 
+    /// Its interrupts' name in `/proc/interrupts`: the address, as the
+    /// device's directory in sysfs
+    pub fn irq_name(&self) -> String {
+        alloc::format!(
+            "0000:{:02x}:{:02x}.{:x}",
+            self.bus,
+            self.device,
+            self.function
+        )
+    }
+
     /// Request this device's (shareable, level-triggered) INTx line for
     /// `handler` and enable INTx at the device (Linux request_irq on
     /// pdev->irq; INTx is enabled as pci_enable_device does). Dropping
@@ -845,7 +856,7 @@ impl PciDevice {
         handler: Arc<T>,
     ) -> Result<IrqRegistration<T>, KernelError> {
         let irq = self.intx_irq().ok_or(KernelError::NoDevice)?;
-        let reg = crate::irq::request_irq(irq, handler)?;
+        let reg = crate::irq::request_irq(irq, &self.irq_name(), handler)?;
         let cmd = pci_read16(self.bus, self.device, self.function, offset::COMMAND);
         pci_write16(
             self.bus,

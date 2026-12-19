@@ -2859,7 +2859,7 @@ pub unsafe extern "C" fn hk_request_irq(
             return core::ptr::null_mut();
         }
     };
-    match irq::request_irq(irq_num, h) {
+    match irq::request_irq(irq_num, "module", h) {
         Ok(reg) => match try_box(reg) {
             Ok(b) => Box::into_raw(b).cast::<HkIrqHandle>(),
             Err(e) => {
