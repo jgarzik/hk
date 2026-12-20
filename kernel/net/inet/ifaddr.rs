@@ -680,9 +680,10 @@ pub fn inet_insert_ifa(
     Ok(())
 }
 
-/// The addresses of `net` changed (Linux fib_inetaddr_event)
+/// The addresses of `net` changed (Linux fib_inetaddr_event; single writer under RTNL)
 fn addr_genid_bump(net: &NetNamespace) {
-    net.dev_addr_genid.fetch_add(1, Ordering::Release);
+    let next = net.dev_addr_genid.load(Ordering::Relaxed).wrapping_add(1);
+    net.dev_addr_genid.store(next, Ordering::Release);
 }
 
 /// The change count of `net`'s addresses and devices, never 0 (Linux
