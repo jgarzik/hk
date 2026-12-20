@@ -173,7 +173,8 @@ pub fn handle_irq(irq: u32) -> bool {
         .checked_sub(CurrentArch::FIRST_IRQ)
         .and_then(|i| KSTAT.this().get(i as usize));
     if let Some(count) = count {
-        count.fetch_add(1, Ordering::Relaxed);
+        // Per-CPU counter updated only on this CPU with IRQs masked.
+        crate::sync::Sole::sole_add(count, 1);
     }
     let (handled, bad) = IRQ_TABLE.handle(irq, crate::time::monotonic_ns);
     if bad {

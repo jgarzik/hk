@@ -137,9 +137,6 @@ static PERCPU_ARRAY: [PerCpu; MAX_CPUS] = [const { PerCpu::uninit() }; MAX_CPUS]
 /// Number of CPUs that have come online
 pub static CPU_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// BSP's APIC ID (set during init)
-static BSP_APIC_ID: AtomicU32 = AtomicU32::new(0);
-
 /// A CPU's per-CPU data by CPU id (panics past MAX_CPUS)
 pub fn get_percpu(cpu_id: u32) -> &'static PerCpu {
     &PERCPU_ARRAY[cpu_id as usize]
@@ -184,8 +181,6 @@ pub fn try_current_cpu() -> Option<&'static PerCpu> {
 ///
 /// This must be called early in boot, before any per-CPU access.
 pub fn init_bsp(apic_id: u8) {
-    BSP_APIC_ID.store(u32::from(apic_id), Ordering::SeqCst);
-
     let percpu = get_percpu(0);
     percpu.init(0, u32::from(apic_id), true);
 

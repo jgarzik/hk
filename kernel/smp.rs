@@ -30,7 +30,9 @@ use spin::Once;
 use crate::cpu::{nr_cpu_ids, this_id};
 use crate::util::cpumask::{CpuMask, CpuSet};
 
-/// One call (Linux call_single_data)
+/// One call (Linux call_single_data); cache-line aligned so broadcast IPIs
+/// to adjacent target CPUs do not false-share in `CFD`.
+#[repr(align(64))]
 struct Csd {
     /// Next queued call (the queue is a singly linked list)
     next: AtomicPtr<Csd>,
@@ -261,7 +263,11 @@ fn csd_wait(csd: &Csd, me: u32, cpu: u32) {
 fn poll(me: u32) {
     if !QUEUE.get(me).load(Ordering::Relaxed).is_null() {
         let irq = local_irq_save();
+        // Run callbacks under lockdep's IRQ context so a callback taking a
+        // non-IRQ spinlock cannot evade lockdep when serviced via `poll()`.
+        crate::sync::lockdep::irq_enter();
         run_queue(me);
+        crate::sync::lockdep::irq_exit();
         local_irq_restore(irq);
     }
 }

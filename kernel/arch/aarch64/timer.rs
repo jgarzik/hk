@@ -23,9 +23,6 @@ static TIMER_FREQ: AtomicU64 = AtomicU64::new(0);
 /// Timer ticks per millisecond
 static TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Timer interval in milliseconds
-static TIMER_INTERVAL_MS: AtomicU64 = AtomicU64::new(10);
-
 /// Read the counter frequency from CNTFRQ_EL0
 #[inline]
 pub fn read_frequency() -> u64 {
@@ -113,8 +110,6 @@ pub fn init() {
 pub fn start(interval_ms: u32) {
     let ticks_per_ms = TICKS_PER_MS.load(Ordering::Relaxed);
     let tval = ticks_per_ms * u64::from(interval_ms);
-
-    TIMER_INTERVAL_MS.store(u64::from(interval_ms), Ordering::Relaxed);
 
     // Set countdown value
     write_tval(tval);
