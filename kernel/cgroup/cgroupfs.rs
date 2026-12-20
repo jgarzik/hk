@@ -663,6 +663,9 @@ impl FileOps for CgroupfsFileOps {
         if rw.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
+        if from.is_empty() {
+            return Ok(0);
+        }
         let mut buf = crate::util::kmem::try_vec(from.len().min(WRITE_CHUNK), 0u8)?;
         // Whole or EFAULT (Linux kernfs_fop_write_iter)
         from.copy_from_full(&mut buf)?;

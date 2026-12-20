@@ -299,6 +299,9 @@ impl FileOps for DebugfsFops {
         if rw.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
+        if from.is_empty() {
+            return Ok(0);
+        }
         let f = fops(file).ok_or(KernelError::IsDirectory)?;
         let mut pos = at.unwrap_or_else(|| file.get_pos());
         let n = f.write(from, &mut pos)?;

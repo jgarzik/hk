@@ -497,6 +497,9 @@ impl FileOps for KernfsFops {
         if rw.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
+        if from.is_empty() {
+            return Ok(0);
+        }
         let off = at.unwrap_or_else(|| file.get_pos());
         let n = self.write_any(file, from, off)?;
         if at.is_none() {

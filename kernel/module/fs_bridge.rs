@@ -1125,21 +1125,17 @@ impl FileOps for ModuleFs {
         if flags.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let pos = at.unwrap_or_else(|| file.get_pos());
-        let n = if self.ops.can_odirect != 0
-            && flags.contains(RwFlags::DIRECT)
-            && from.pinnable()
-            && !from.is_empty()
-        {
-            fs_dio::write(self, &inode, from, pos)?
-        } else {
-            self.buffered_write(&inode, from, pos)?
-        };
-        if at.is_none() {
-            file.advance_pos(n as u64);
-        }
-        Ok(n)
+        crate::fs::file::generic_file_write_iter(file, from, at, flags, |inode, from, pos| {
+            if self.ops.can_odirect != 0
+                && flags.contains(RwFlags::DIRECT)
+                && from.pinnable()
+                && !from.is_empty()
+            {
+                fs_dio::write(self, inode, from, pos)
+            } else {
+                self.buffered_write(inode, from, pos)
+            }
+        })
     }
 
     fn fsync(&self, file: &File, start: u64, end: u64, datasync: bool) -> Result<(), KernelError> {

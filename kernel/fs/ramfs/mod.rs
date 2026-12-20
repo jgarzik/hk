@@ -1102,8 +1102,9 @@ impl FileOps for RamfsFileOps {
         Ok(n)
     }
 
-    /// Linux generic_perform_write; the VFS holds i_rwsem. Out of
-    /// memory after some bytes is a short write. No RWF_NOWAIT.
+    /// Linux generic_file_write_iter; takes i_rwsem via
+    /// `generic_file_write_iter`. Out of memory after some bytes is a
+    /// short write. No RWF_NOWAIT.
     fn write_iter(
         &self,
         file: &File,
@@ -1114,13 +1115,9 @@ impl FileOps for RamfsFileOps {
         if flags.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let pos = at.unwrap_or_else(|| file.get_pos());
-        let n = filemap::write_iter(&inode, from, pos).map_err(page_err)?;
-        if at.is_none() {
-            file.advance_pos(n as u64);
-        }
-        Ok(n)
+        crate::fs::file::generic_file_write_iter(file, from, at, flags, |inode, from, pos| {
+            filemap::write_iter(inode, from, pos).map_err(page_err)
+        })
     }
 
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {

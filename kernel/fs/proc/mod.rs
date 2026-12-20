@@ -2203,6 +2203,9 @@ impl FileOps for ProcfsFileOps {
         if rw.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
+        if from.is_empty() {
+            return Ok(0);
+        }
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         if let Some((p, kind)) = pid_rw_of(&inode) {
             let pos = at.unwrap_or_else(|| file.get_pos());
