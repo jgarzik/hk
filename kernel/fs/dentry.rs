@@ -768,6 +768,10 @@ impl Dentry {
     /// two dentries
     pub fn add(parent: &DentryRef, d: DentryRef, inode: Option<InodeRef>) -> DentryRef {
         let name = d.name();
+        // Hoist any replaced negative dentry & tree ref outside `al` (`i_lock`)
+        // and `p` (`parent.d_lock`) so `dentry_kill` never runs under spinlocks.
+        let mut drop_c: Option<DentryRef> = None;
+        let mut drop_old: Option<DentryRef> = None;
         // The inode's alias lock first (Linux d_add: i_lock, then d_lock)
         let i = inode.clone();
         let mut al = i.as_ref().map(|i| i.i_lock.lock());
@@ -795,7 +799,8 @@ impl Dentry {
             }
             let old = __d_drop(&mut p, &c, &mut ci);
             drop(ci);
-            drop(old);
+            drop_old = old;
+            drop_c = Some(c);
         }
         // Linux __d_add: the inode set inside a d_seq write section,
         // then hashed, under the dentry's d_lock
@@ -810,6 +815,10 @@ impl Dentry {
         d.set_parent(&dl, parent.clone());
         hash_in(parent, &mut p, &d, &name);
         drop(dl);
+        drop(p);
+        drop(al);
+        drop(drop_old);
+        drop(drop_c);
         d
     }
 

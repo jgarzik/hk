@@ -204,12 +204,16 @@ impl AutofsSbInfo {
     }
 
     fn set_catatonic(&self) {
-        self.catatonic.store(true, Ordering::Release);
-        let waiters = {
+        // Lock order: `state -> pipe`, keeping `catatonic` and `pipe`
+        // consistent with `AUTOFS_DEV_IOCTL_SETPIPEFD` and dropping the
+        // old `FileRef` after unlocking.
+        let (waiters, old_pipe) = {
             let mut st = self.state.lock();
-            core::mem::take(&mut st.waiters)
+            self.catatonic.store(true, Ordering::Release);
+            let old_pipe = self.pipe.lock().take();
+            (core::mem::take(&mut st.waiters), old_pipe)
         };
-        *self.pipe.lock() = None;
+        drop(old_pipe);
         for w in waiters {
             w.status
                 .store(-KernelError::NotFound.errno(), Ordering::Release);
@@ -1228,13 +1232,17 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             let sbi = sbi_of_file(&f)?;
             let new_pipefd = hdr.arg0 as i32;
             let new_pipe = fget(new_pipefd)?;
-            *sbi.pipe.lock() = Some(new_pipe);
-            {
+            // Serialize with `set_catatonic()` under `state -> pipe` and
+            // drop any replaced `FileRef` outside the locks.
+            let old_pipe = {
                 let mut st = sbi.state.lock();
                 st.pipefd = new_pipefd;
-            }
-            sbi.oz_pgrp.store(current_pgid_vnr(), Ordering::Release);
-            sbi.catatonic.store(false, Ordering::Release);
+                let old = sbi.pipe.lock().replace(new_pipe);
+                sbi.oz_pgrp.store(current_pgid_vnr(), Ordering::Release);
+                sbi.catatonic.store(false, Ordering::Release);
+                old
+            };
+            drop(old_pipe);
             0
         }
         AUTOFS_DEV_IOCTL_CATATONIC => {

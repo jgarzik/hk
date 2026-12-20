@@ -499,14 +499,15 @@ pub fn posix_setlkw(file: &File, flock: &Flock) -> Result<(u64, u64), KernelErro
     let range = resolve_range(flock, file)?;
     let me = current_owner();
     let pid = current_pid();
+    let tid = crate::task::percpu::current_tid();
     loop {
         let g = inode.i_flctx.generation();
         match set(&inode, me, pid, range, flock.l_type) {
             Ok(()) => return Ok(range),
             Err((KernelError::WouldBlock, Some(blocker))) => {
-                super::locks::block_on(me, blocker)?;
+                super::locks::block_on(tid, me, blocker)?;
                 let r = inode.i_flctx.wait_change(g);
-                super::locks::unblock(me);
+                super::locks::unblock(tid);
                 r?;
             }
             Err((e, _)) => return Err(e),

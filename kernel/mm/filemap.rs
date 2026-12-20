@@ -1169,6 +1169,12 @@ unsafe fn locked_mapping<'a>(phys: u64) -> Option<&'a AddressSpace> {
     Some(unsafe { &*(key as *const AddressSpace) })
 }
 
+/// The mapping's host inode borrowed directly (no `InodeRef` grab/drop;
+/// safe in atomic/RCU contexts such as `mark_buffer_dirty`).
+pub fn host_inode(m: &AddressSpace) -> Option<&Inode> {
+    m.host()
+}
+
 /// A reference on the mapping's inode, unless it has none or its last
 /// went
 pub fn host_igrab(m: &AddressSpace) -> Option<InodeRef> {

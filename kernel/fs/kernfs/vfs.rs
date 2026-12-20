@@ -81,7 +81,13 @@ pub fn inode(sb: &Arc<SuperBlock>, kn: &Arc<KNode>) -> Result<InodeRef, KernelEr
     let (mode, size) = match &kn.kind {
         Kind::Dir(_) => (InodeMode::directory(kn.mode), 0),
         Kind::Attr(_) => (InodeMode::regular(kn.mode), ATTR_MAX as u64),
-        Kind::Bin(b) => (InodeMode::regular(kn.mode), b.ops().map_or(0, |o| o.size())),
+        Kind::Bin(b) => {
+            let sz = kn
+                .get_active()
+                .and_then(|_act| b.ops().map(|o| o.size()))
+                .unwrap_or(0);
+            (InodeMode::regular(kn.mode), sz)
+        }
         Kind::Link(_) => (InodeMode::symlink(), 0),
     };
     let now = crate::time::TIMEKEEPER.current_time();
@@ -290,18 +296,12 @@ impl OpenAttr {
 
 pub struct KernfsFops;
 
-/// An open binary attribute: its node and operations
-type BinFile = (Arc<KNode>, Arc<dyn BinAttr>);
-
-/// The node of an open binary attribute and its operations (ENODEV
-/// once it is removed); None for any other file
-fn bin_of(file: &File) -> Option<Result<BinFile, KernelError>> {
+/// The node of an open binary attribute; None for any other file.
+/// Does NOT clone `Arc<dyn BinAttr>` outside `get_active()` so removal
+/// draining cannot be bypassed.
+fn bin_of(file: &File) -> Option<Arc<KNode>> {
     let kn = knode(&*file.get_inode()?)?;
-    let b = match &kn.kind {
-        Kind::Bin(b) => b.ops().ok_or(KernelError::NoDevice),
-        _ => return None,
-    };
-    Some(b.map(|b| (kn, b)))
+    matches!(&kn.kind, Kind::Bin(_)).then_some(kn)
 }
 
 /// Bytes of a `len`-byte access at `off` within an attribute of `size`
@@ -315,48 +315,42 @@ fn bin_len(size: u64, off: u64, len: usize) -> usize {
     }
 }
 
-/// Run a binary attribute access under an active reference
+/// Run a binary attribute access under an active reference, cloning and
+/// dropping `Arc<dyn BinAttr>` strictly inside `_act`.
 fn bin_io(
     kn: &KNode,
-    b: &dyn BinAttr,
     off: u64,
     len: usize,
-    io: impl FnOnce(usize) -> Result<usize, KernelError>,
+    io: impl FnOnce(&dyn BinAttr, usize) -> Result<usize, KernelError>,
 ) -> Result<usize, KernelError> {
     let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
+    let b = match &kn.kind {
+        Kind::Bin(bin) => bin.ops().ok_or(KernelError::NoDevice)?,
+        _ => return Err(KernelError::NoDevice),
+    };
     let size = b.size();
     if size != 0 && off >= size {
         return Ok(0);
     }
-    io(bin_len(size, off, len))
+    io(&*b, bin_len(size, off, len))
 }
 
 /// Linux kernfs_file_read_iter of a binary attribute: at most a page,
 /// read into a kernel buffer under an active reference, copied out
 /// after it
-fn bin_read(
-    kn: &KNode,
-    b: &dyn BinAttr,
-    to: &mut IovDest<'_>,
-    off: u64,
-) -> Result<usize, KernelError> {
+fn bin_read(kn: &KNode, to: &mut IovDest<'_>, off: u64) -> Result<usize, KernelError> {
     let mut buf = try_vec(to.len().min(PAGE_SIZE), 0u8)?;
-    let n = bin_io(kn, b, off, buf.len(), |n| b.read(off, &mut buf[..n]))?;
+    let n = bin_io(kn, off, buf.len(), |b, n| b.read(off, &mut buf[..n]))?;
     to.copy_to(&buf[..n])
 }
 
 /// Linux kernfs_fop_write_iter of a binary attribute: at most a page,
-/// copied in before the active reference is taken
-fn bin_write(
-    kn: &KNode,
-    b: &dyn BinAttr,
-    from: &mut IovSource<'_>,
-    off: u64,
-) -> Result<usize, KernelError> {
-    let mut buf = try_vec(bin_len(b.size(), off, from.len().min(PAGE_SIZE)), 0u8)?;
+/// copied in before the active reference is taken, clipped inside `_act`
+fn bin_write(kn: &KNode, from: &mut IovSource<'_>, off: u64) -> Result<usize, KernelError> {
+    let mut buf = try_vec(from.len().min(PAGE_SIZE), 0u8)?;
     // Whole or EFAULT (Linux kernfs_fop_write_iter)
     from.copy_from_full(&mut buf)?;
-    bin_io(kn, b, off, buf.len(), |n| b.write(off, &buf[..n]))
+    bin_io(kn, off, buf.len(), |b, n| b.write(off, &buf[..n]))
 }
 
 impl KernfsFops {
@@ -364,9 +358,8 @@ impl KernfsFops {
     /// unless this read continues the last; the copy runs under
     /// `OpenAttr.buf` (Linux seq_read_iter under m->lock)
     fn read_at(&self, file: &File, to: &mut IovDest<'_>, off: u64) -> Result<usize, KernelError> {
-        if let Some(r) = bin_of(file) {
-            let (kn, b) = r?;
-            return bin_read(&kn, &*b, to, off);
+        if let Some(kn) = bin_of(file) {
+            return bin_read(&kn, to, off);
         }
         let (kn, of) = attr_of(file)?;
         let a = attr_node(&kn);
@@ -399,9 +392,8 @@ impl KernfsFops {
         from: &mut IovSource<'_>,
         off: u64,
     ) -> Result<usize, KernelError> {
-        if let Some(r) = bin_of(file) {
-            let (kn, b) = r?;
-            return bin_write(&kn, &*b, from, off);
+        if let Some(kn) = bin_of(file) {
+            return bin_write(&kn, from, off);
         }
         let (kn, of) = attr_of(file)?;
         if from.len() > ATTR_MAX {

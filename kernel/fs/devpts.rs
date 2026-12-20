@@ -71,15 +71,18 @@ impl Default for PtsOpts {
     }
 }
 
-/// Per-superblock devpts state (Linux pts_fs_info)
-///
-/// `ida` (own `IrqSpinlock` leaf) and `count` (`AtomicU32`) are outside
-/// `opts` (`Mutex<PtsOpts>`) so `pty_free_index` (called from `PtyPair::drop`)
-/// never takes a sleeping lock.
-struct PtsFsInfo {
-    opts: Mutex<PtsOpts>,
+/// Atomic-context-safe devpts index pool (detached from `SuperBlock` so
+/// `pty_free_index` never upgrades/drops `Arc<SuperBlock>` or acquires
+/// `SB_LOCK`).
+pub struct PtsIda {
     ida: Ida,
     count: AtomicU32,
+}
+
+/// Per-superblock devpts state (Linux pts_fs_info)
+struct PtsFsInfo {
+    opts: Mutex<PtsOpts>,
+    pool: Arc<PtsIda>,
 }
 
 impl SuperBlockData for PtsFsInfo {}
@@ -137,50 +140,51 @@ pub fn resolve_sb(file: &File) -> Result<(MountRef, Arc<SuperBlock>), KernelErro
 }
 
 /// Allocate a new Unix98 pty index in `sb` (Linux `devpts_new_index`).
-/// The caller must release it via [`pty_free_index`] once both master and slave
-/// are gone.
-pub fn pty_alloc_index(sb: &Arc<SuperBlock>) -> Result<u32, KernelError> {
+/// Returns `(idx, Weak<PtsIda>)`; the caller releases `idx` via
+/// [`pty_free_index`] once both master and slave are gone.
+pub fn pty_alloc_index(sb: &Arc<SuperBlock>) -> Result<(u32, Weak<PtsIda>), KernelError> {
     let info = sb.fs_info::<PtsFsInfo>().ok_or(KernelError::NoDevice)?;
     let max = info.opts.lock().max;
     // Atomically reserve a count slot below `max`
-    let mut cur = info.count.load(Ordering::Acquire);
+    let mut cur = info.pool.count.load(Ordering::Acquire);
     loop {
         if cur >= max {
             return Err(KernelError::NoSpace);
         }
-        match info
-            .count
-            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-        {
+        match info.pool.count.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
             Ok(_) => break,
             Err(v) => cur = v,
         }
     }
-    let idx = match info.ida.try_alloc() {
+    let idx = match info.pool.ida.try_alloc() {
         Ok(i) if i < max => i,
         Ok(i) => {
-            info.ida.free(i);
-            info.count.fetch_sub(1, Ordering::AcqRel);
+            info.pool.ida.free(i);
+            info.pool.count.fetch_sub(1, Ordering::AcqRel);
             return Err(KernelError::NoSpace);
         }
         Err(e) => {
-            info.count.fetch_sub(1, Ordering::AcqRel);
+            info.pool.count.fetch_sub(1, Ordering::AcqRel);
             return Err(e);
         }
     };
-    Ok(idx)
+    Ok((idx, Arc::downgrade(&info.pool)))
 }
 
-/// Free a previously allocated pty index in `sb` (Linux `devpts_kill_index`).
-/// Atomic-context safe (takes only `Ida`'s `IrqSpinlock` leaf).
-pub fn pty_free_index(sb: &Weak<SuperBlock>, idx: u32) {
-    let Some(sb) = sb.upgrade() else {
+/// Free a previously allocated pty index (Linux `devpts_kill_index`).
+/// Atomic-context safe: takes only `Ida`'s `IrqSpinlock` leaf and never
+/// touches `SuperBlock` / `SB_LOCK`.
+pub fn pty_free_index(pool: &Weak<PtsIda>, idx: u32) {
+    let Some(pool) = pool.upgrade() else {
         return;
     };
-    with_fsi(&sb, |info| {
-        info.ida.free(idx);
-        info.count.fetch_sub(1, Ordering::AcqRel);
-    });
+    pool.ida.free(idx);
+    pool.count.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// Device ID for Unix98 pty slave index `idx`.
@@ -443,10 +447,13 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
         Ok(inode)
     })?;
 
-    let info = PtsFsInfo {
-        opts: Mutex::new(opts),
+    let pool = try_arc(PtsIda {
         ida: Ida::new(),
         count: AtomicU32::new(0),
+    })?;
+    let info = PtsFsInfo {
+        opts: Mutex::new(opts),
+        pool,
     };
     sb.set_fs_info(crate::fs::superblock::FsInfo::new(try_arc(info)?)?);
     Ok(())

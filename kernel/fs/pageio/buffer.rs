@@ -1296,17 +1296,15 @@ pub fn mark_buffer_dirty(bh: &BufferHead) {
         if filemap::test_set_page_dirty(phys) {
             return;
         }
-        let host = {
-            let g = crate::sync::rcu::read_lock();
-            filemap::folio_mapping(phys, &g).and_then(|m| {
-                filemap::account_dirtied(m, phys);
-                filemap::host_igrab(m)
-            })
-        };
-        // Outside the RCU read section: the reference's drop may be the
-        // inode's last
-        if let Some(i) = host {
-            crate::fs::pageio::fs_writeback::mark_inode_dirty_pages(&i);
+        // Dirty `&Inode` directly under RCU without taking/dropping an
+        // `InodeRef` (Linux `__mark_inode_dirty`) so `mark_buffer_dirty`
+        // truly never sleeps.
+        let g = crate::sync::rcu::read_lock();
+        if let Some(m) = filemap::folio_mapping(phys, &g) {
+            filemap::account_dirtied(m, phys);
+            if let Some(inode) = filemap::host_inode(m) {
+                crate::fs::pageio::fs_writeback::mark_inode_dirty_pages(inode);
+            }
         }
     }
 }
