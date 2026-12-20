@@ -479,6 +479,9 @@ static FNHE_LOCK: crate::sync::spin::Mutex<FnheLock> = crate::sync::spin::Mutex:
 /// so bounded per chain; it expires after 10 minutes, 5 for a redirect.
 pub struct FibNhException {
     daddr: Ipv4Addr,
+    /// Sequence counter written under `FNHE_LOCK` so lockless RCU readers
+    /// observe a tear-free snapshot of `(genid, gw, pmtu, mtu_locked, expires)`.
+    seq: crate::sync::SeqCount,
     /// Generation it was learned in (Linux fnhe_genid), under FNHE_LOCK
     genid: AtomicU32,
     /// Gateway a redirect named, 0 = none (Linux fnhe_gw)
@@ -489,8 +492,8 @@ pub struct FibNhException {
     mtu_locked: AtomicBool,
     /// Expiry, ms; 0 = never (fnhe_expires)
     expires: AtomicU64,
-    /// Last update, ms, to pick the oldest (fnhe_stamp)
-    stamp: AtomicU64,
+    /// Last update, ms, to pick the oldest (fnhe_stamp), only under FNHE_LOCK
+    stamp: crate::sync::LockedBy<u64, FnheLock>,
     /// On its chain (fnhe_next)
     link: HNode,
     rcu: RcuHead,
@@ -560,12 +563,20 @@ impl NhExceptions {
         {
             let g = crate::sync::rcu::read_lock();
             let e = chain.iter(&g).find(|e| e.daddr == daddr)?;
-            let exp = e.expires.load(Relaxed);
+            let (exp, e_genid, mtu, locked, gw_raw) = loop {
+                let s = e.seq.read_begin();
+                let exp = e.expires.load(Relaxed);
+                let e_genid = e.genid.load(Relaxed);
+                let mtu = e.pmtu.load(Relaxed);
+                let locked = e.mtu_locked.load(Relaxed);
+                let gw_raw = e.gw.load(Relaxed);
+                if !e.seq.read_retry(s) {
+                    break (exp, e_genid, mtu, locked, gw_raw);
+                }
+            };
             if exp == 0 || exp >= now {
-                if e.genid.load(Relaxed) == genid {
-                    let mtu = e.pmtu.load(Relaxed);
-                    let locked = e.mtu_locked.load(Relaxed);
-                    let gw = Ipv4Addr(e.gw.load(Relaxed));
+                if e_genid == genid {
+                    let gw = Ipv4Addr(gw_raw);
                     return Some(Learned {
                         gw: (!gw.is_unspecified()).then_some(gw),
                         pmtu: (mtu != 0).then_some(Pmtu { mtu, locked }),
@@ -591,11 +602,13 @@ impl NhExceptions {
         if let Some(e) = chain.iter_locked(&o).find(|e| e.daddr == daddr)
             && e.genid.load(Relaxed) != genid
         {
-            e.genid.store(genid, Relaxed);
+            // SAFETY: `FNHE_LOCK` (`o`) serializes all writers of `e`.
+            let _seq = unsafe { e.seq.write() };
             e.gw.store(0, Relaxed);
             e.pmtu.store(0, Relaxed);
             e.expires.store(0, Relaxed);
             e.mtu_locked.store(false, Relaxed);
+            e.genid.store(genid, Relaxed);
         }
     }
 
@@ -623,10 +636,14 @@ impl NhExceptions {
                 let pmtu = e.pmtu.load(Relaxed);
                 if e.mtu_locked.load(Relaxed) {
                     if new <= pmtu {
+                        // SAFETY: `FNHE_LOCK` (`o`) serializes all writers of `e`.
+                        let _seq = unsafe { e.seq.write() };
                         e.pmtu.store(new, Relaxed);
                         e.mtu_locked.store(false, Relaxed);
                     }
                 } else if new < pmtu || orig == pmtu {
+                    // SAFETY: `FNHE_LOCK` (`o`) serializes all writers of `e`.
+                    let _seq = unsafe { e.seq.write() };
                     e.pmtu.store(new, Relaxed);
                 }
             }
@@ -651,7 +668,8 @@ impl NhExceptions {
             .inspect(|_| depth += 1)
             .find(|e| e.daddr == daddr)
         {
-            e.genid.store(genid, Relaxed);
+            // SAFETY: `FNHE_LOCK` (`o`) serializes all writers of `e`.
+            let _seq = unsafe { e.seq.write() };
             if let Some(gw) = new.gw {
                 e.gw.store(gw.0, Relaxed);
             }
@@ -660,7 +678,11 @@ impl NhExceptions {
                 e.mtu_locked.store(p.locked, Relaxed);
             }
             e.expires.store(expires.max(1), Relaxed);
-            e.stamp.store(now, Relaxed);
+            e.genid.store(genid, Relaxed);
+            drop(_seq);
+            // SAFETY: `o` is a `MutexGuard<FnheLock>` (exclusive owner of
+            // `FnheLock`) and no other reference to `e.stamp` is live.
+            unsafe { *e.stamp.access_mut_unchecked(&o) = now };
             return;
         }
         // Randomized to avoid side channels (Linux)
@@ -672,12 +694,13 @@ impl NhExceptions {
         }
         let e = FibNhException {
             daddr,
+            seq: crate::sync::SeqCount::new(),
             genid: AtomicU32::new(genid),
             gw: AtomicU32::new(new.gw.unwrap_or_default().0),
             pmtu: AtomicU32::new(new.pmtu.map_or(0, |p| p.mtu)),
             mtu_locked: AtomicBool::new(new.pmtu.is_some_and(|p| p.locked)),
             expires: AtomicU64::new(expires.max(1)),
-            stamp: AtomicU64::new(now),
+            stamp: crate::sync::LockedBy::new(now),
             link: HNode::new(),
             rcu: RcuHead::new(),
         };
@@ -692,7 +715,7 @@ impl NhExceptions {
 fn fnhe_remove_oldest(chain: &FnheChain, o: &mut FnheLock) {
     let oldest = chain
         .iter_locked(o)
-        .min_by_key(|e| e.stamp.load(Relaxed))
+        .min_by_key(|e| *e.stamp.access(o))
         .map(|e| core::ptr::from_ref(e.item()));
     if let Some(p) = oldest
         && let Some(gone) = chain.remove_first(|e| core::ptr::eq(e, p), o)

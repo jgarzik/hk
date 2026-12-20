@@ -348,7 +348,9 @@ impl PacketSock {
     /// Hook the socket on the tap (Linux __register_prot_hook)
     fn register_hook(&self, _g: &BindGuard<'_>) {
         if !self.flag(pf::RUNNING) {
-            if let Some(f) = self.fanout.lock().clone() {
+            // Release `self.fanout` before `fanout_link` (`Fanout.arr.write()`).
+            let f = self.fanout.lock().clone();
+            if let Some(f) = f {
                 self.fanout_link(&f);
             }
             self.set_flag(pf::RUNNING, true);
@@ -357,10 +359,12 @@ impl PacketSock {
 
     /// Clear RUNNING, out of the fanout group if in one
     fn unhook(&self) {
-        if self.flag(pf::RUNNING)
-            && let Some(f) = self.fanout.lock().clone()
-        {
-            self.fanout_unlink(&f);
+        if self.flag(pf::RUNNING) {
+            // Release `self.fanout` before `fanout_unlink` (`Fanout.arr.write()`).
+            let f = self.fanout.lock().clone();
+            if let Some(f) = f {
+                self.fanout_unlink(&f);
+            }
         }
         self.set_flag(pf::RUNNING, false);
     }

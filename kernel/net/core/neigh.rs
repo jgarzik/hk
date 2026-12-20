@@ -1548,14 +1548,22 @@ impl NeighTable {
     /// timer stops; a user still holding it (`n` is the caller's own
     /// reference) finds it dead, its queue gone, NOARP if its address
     /// was valid, else NONE. RTM_DELNEIGH reports that state.
-    fn flush_one(&self, o: &mut TblLocked, nht: &NeighHash, n: &Arc<Neighbour>) {
+    /// Any drained queued `SkBuff`s are appended to `drop_q` so the caller
+    /// drops them outside `NeighTable.lock` and RCU.
+    fn flush_one(
+        &self,
+        o: &mut TblLocked,
+        nht: &NeighHash,
+        n: &Arc<Neighbour>,
+        drop_q: &mut SkbHead<Box<SkBuff>>,
+    ) {
         let mut i = n.inner.lock();
         // A pending timer holds a reference: off first (Linux
         // neigh_del_timer before the refcount check)
         n.timer.stop();
         i.st.timer = None;
         let stray = !Self::unused(o, n, 1);
-        let q = if stray {
+        let mut q = if stray {
             i.st.state = if i.st.state & nud::VALID != 0 {
                 nud::NOARP
             } else {
@@ -1567,7 +1575,9 @@ impl NeighTable {
         };
         self.unlink(o, nht, n, &mut i);
         drop(i);
-        drop(q);
+        while let Some(skb) = q.pop_front() {
+            drop_q.push_back(skb);
+        }
     }
 
     /// Forget every entry of a device going down, dropping queued
@@ -1603,26 +1613,30 @@ impl NeighTable {
     /// Flush `dev`'s entries, except permanent and externally validated
     /// ones if `skip_perm` (Linux neigh_flush_dev)
     fn flush_entries(&self, dev: &NetDevice, skip_perm: bool) {
-        let mut o = self.lock.lock();
-        let g = rcu::read_lock();
-        let nht = self.nht.read(&g);
-        // Each entry once: one that stays goes to the list's end
-        for _ in 0..dev.neighbours.access(&o).len() {
-            let Some(n) = dev.neighbours.access(&o).front() else {
-                break;
-            };
-            let stays = skip_perm && {
-                let st = &n.inner.lock().st;
-                st.state & nud::PERMANENT != 0 || st.flags & ntf::EXT_VALIDATED != 0
-            };
-            if stays {
-                let l = dev.neighbours.access_mut(&mut o);
-                drop(l.remove(&n));
-                l.push_back(n);
-            } else {
-                self.flush_one(&mut o, nht, &n);
+        let mut drop_q: SkbHead<Box<SkBuff>> = SkbHead::new();
+        {
+            let mut o = self.lock.lock();
+            let g = rcu::read_lock();
+            let nht = self.nht.read(&g);
+            // Each entry once: one that stays goes to the list's end
+            for _ in 0..dev.neighbours.access(&o).len() {
+                let Some(n) = dev.neighbours.access(&o).front() else {
+                    break;
+                };
+                let stays = skip_perm && {
+                    let st = &n.inner.lock().st;
+                    st.state & nud::PERMANENT != 0 || st.flags & ntf::EXT_VALIDATED != 0
+                };
+                if stays {
+                    let l = dev.neighbours.access_mut(&mut o);
+                    drop(l.remove(&n));
+                    l.push_back(n);
+                } else {
+                    self.flush_one(&mut o, nht, &n, &mut drop_q);
+                }
             }
         }
+        drop(drop_q);
     }
 
     /// Queue a proxied request to be answered after a random part of
