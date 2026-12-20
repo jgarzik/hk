@@ -48,7 +48,7 @@ use crate::net::inet::ifaddr::{
     IFA_F_NOPREFIXROUTE, InIfaddr, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE,
     RT_SCOPE_UNIVERSE, inet_make_mask,
 };
-use crate::net::inet::nexthop::{Nexthop, SelectedNh};
+use crate::net::inet::nexthop::{HashShare, Nexthop, SelectedNh};
 use crate::net::inet::route::NhExceptions;
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::NlInfo;
@@ -223,22 +223,17 @@ pub struct FibNhCfg {
     pub flags: u32,
 }
 
-/// Deterministic L3/L4 ECMP hash for multipath path selection (Linux
-/// `fib_multipath_hash` spirit).
+/// The hash that picks a path: of the addresses alone, so that every
+/// fragment and every connection of two hosts goes one way (Linux
+/// fib_multipath_hash, fib_multipath_hash_policy 0)
 fn ecmp_hash(key: &FlowKey, mix: u32) -> u32 {
     let mut h = mix ^ 0x9e37_79b9;
-    let mix_u32 = |h: &mut u32, v: u32| {
-        *h ^= v;
-        *h = h.wrapping_mul(0x85eb_ca6b);
-        *h ^= *h >> 13;
-        *h = h.wrapping_mul(0xc2b2_ae35);
-        *h ^= *h >> 16;
-    };
-    mix_u32(&mut h, key.saddr.0);
-    mix_u32(&mut h, key.daddr.0);
-    if key.proto != 0 || key.sport != 0 || key.dport != 0 {
-        let l4 = (u32::from(key.sport) << 16) | u32::from(key.dport);
-        mix_u32(&mut h, l4 ^ u32::from(key.proto));
+    for v in [key.saddr.0, key.daddr.0] {
+        h ^= v;
+        h = h.wrapping_mul(0x85eb_ca6b);
+        h ^= h >> 13;
+        h = h.wrapping_mul(0xc2b2_ae35);
+        h ^= h >> 16;
     }
     h
 }
@@ -383,45 +378,21 @@ impl FibEntry {
     pub fn select_nh(&self, key: &FlowKey, hash_mix: u32) -> Result<SelectedNh, KernelError> {
         let hash = ecmp_hash(key, hash_mix);
         if let Some(ref nh) = self.nh_obj {
-            return nh.select(hash, key.oif);
+            return nh.select(hash, key);
         }
-        if self.nexthops.is_empty() {
-            return Err(KernelError::NetworkUnreachable);
-        }
-        if self.nexthops.len() == 1 {
-            let nh = &self.nexthops[0];
-            if !nh.good(key) {
-                return Err(KernelError::NetworkUnreachable);
-            }
-            return Ok(SelectedNh {
-                dev: Arc::clone(&nh.dev),
-                gateway: nh.gateway,
-                exceptions: Arc::clone(&nh.exceptions),
-            });
-        }
-        // The weights of the usable hops share the hash range (Linux
-        // fib_rebalance, fib_select_multipath)
+        // The usable hops share the hashes by weight (Linux
+        // fib_rebalance, fib_select_multipath); with a device asked for
+        // it is the first out of it
         let usable = || self.nexthops.iter().filter(|nh| nh.good(key));
-        let total: u64 = usable().map(|nh| u64::from(nh.weight)).sum();
-        if total == 0 {
-            return Err(KernelError::NetworkUnreachable);
-        }
-        let target = u64::from(hash) % total;
-        let mut acc: u64 = 0;
-        let mut fallback: Option<SelectedNh> = None;
-        for nh in usable() {
-            let cand = SelectedNh {
+        let mut share = HashShare::new(usable().map(|nh| u32::from(nh.weight)));
+        usable()
+            .find(|nh| key.oif != 0 || share.takes(u32::from(nh.weight), hash))
+            .map(|nh| SelectedNh {
                 dev: Arc::clone(&nh.dev),
                 gateway: nh.gateway,
                 exceptions: Arc::clone(&nh.exceptions),
-            };
-            acc += u64::from(nh.weight);
-            if target < acc {
-                return Ok(cand);
-            }
-            fallback = Some(cand);
-        }
-        fallback.ok_or(KernelError::NetworkUnreachable)
+            })
+            .ok_or(KernelError::NetworkUnreachable)
     }
 
     fn matches(&self, addr: Ipv4Addr) -> bool {

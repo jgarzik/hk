@@ -22,7 +22,7 @@ use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
 
 const RTM_SETLINK: u16 = 19;
-const RTM_NEWNEXTHOP: u16 = 104;
+pub const RTM_NEWNEXTHOP: u16 = 104;
 const RTM_DELNEXTHOP: u16 = 105;
 const RTM_GETNEXTHOP: u16 = 106;
 
@@ -33,16 +33,16 @@ const IFF_UP: u32 = 1 << 0;
 
 const RTA_MULTIPATH: u16 = 9;
 const RTA_TABLE: u16 = 15;
-const RTA_NH_ID: u16 = 30;
-const RTA_SPORT: u16 = 28;
-const RTA_DPORT: u16 = 29;
+pub const RTA_NH_ID: u16 = 30;
+pub const RTA_SPORT: u16 = 28;
+pub const RTA_DPORT: u16 = 29;
 
-const NHA_ID: u16 = 1;
-const NHA_GROUP: u16 = 2;
+pub const NHA_ID: u16 = 1;
+pub const NHA_GROUP: u16 = 2;
 const NHA_GROUP_TYPE: u16 = 3;
 const NHA_BLACKHOLE: u16 = 4;
-const NHA_OIF: u16 = 5;
-const NHA_GATEWAY: u16 = 6;
+pub const NHA_OIF: u16 = 5;
+pub const NHA_GATEWAY: u16 = 6;
 const NHA_GROUPS: u16 = 9;
 
 const NLM_F_REPLACE: u16 = 0x100;

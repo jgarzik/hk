@@ -189,8 +189,7 @@ without SYN cookies (tcp_peer_is_proven), so it drops every new
 request there.
 Of the net.ipv4.conf.* attributes (`net/inet/devconf.rs`) these are kept
 and shown only: bootp_relay, tag, the IGMP knobs, disable_xfrm /
-disable_policy. Of the neighbour sysctls (`net/core/neigh_sysctl.rs`)
-interval_probe_time_ms is kept only (Linux: for NTF_MANAGED entries).
+disable_policy.
 IPv4 forwarding (`net/inet/forward.rs`) has no multicast routing
 (ip_mr_input; mc_forwarding reads 0) and no IP_ROUTER_ALERT sockets
 (ip_call_ra_chain: such packets are forwarded like others). Its limits are
@@ -242,13 +241,14 @@ Devices and interrupts:
   drops them (Linux virtnet_set_rx_mode).
 
 Routing:
-- A nexthop group picks among its members with a carrier
-  (`net/inet/nexthop.rs`). Linux nexthop_select_path_hthr goes by the
-  neighbour's state instead (ipv4_good_nh: not a failed or incomplete
-  one), keeps the hash ranges of the members it passes over, and falls
-  back to the first good member.
 - A table's routes are listed longest prefix first (`FibTable.entries`),
   in dumps and /proc/net/route; Linux lists them by address.
+- A multipath route picks its hop by the addresses' hash alone
+  (`net/inet/fib.rs`). Linux fib_select_multipath first looks for one
+  whose source address is the packet's (fib_nh_saddr), leaves out those
+  with a failed neighbour with fib_multipath_use_neigh, and hashes ports
+  or inner headers too with fib_multipath_hash_policy (hk has neither
+  sysctl).
 
 Sockets and poll:
 - accept() at the system's file limit (ENFILE), or without memory for

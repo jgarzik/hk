@@ -69,6 +69,82 @@ pub enum NhKind {
     Group(NhGroup),
 }
 
+impl NhEntry {
+    fn selected(&self, oif: u32) -> Result<SelectedNh, KernelError> {
+        if self.blackhole {
+            return Err(KernelError::InvalidArgument);
+        }
+        let dev = self.dev.as_ref().ok_or(KernelError::NetworkUnreachable)?;
+        if oif != 0 && dev.ifindex() != oif {
+            return Err(KernelError::NetworkUnreachable);
+        }
+        Ok(SelectedNh {
+            dev: Arc::clone(dev),
+            gateway: self.gateway,
+            exceptions: Arc::clone(&self.exceptions),
+        })
+    }
+}
+
+impl NhGroup {
+    /// The member for `hash` (Linux nexthop_select_path_hthr): each has
+    /// its share of the hashes. One whose neighbour is not good is
+    /// passed over, its share going to the next good one, or past the
+    /// last to the first; with none good the first member has all.
+    fn path(&self, hash: u32) -> Option<&NhGroupMember> {
+        // A dying member is about to be taken out (Linux
+        // remove_nh_grp_entry rebalances in the same step)
+        let live = || self.members.iter().filter(|m| !m.nh.is_dead());
+        let mut share = HashShare::new(live().map(|m| m.weight));
+        let mut first = None;
+        for m in live() {
+            let mine = share.takes(m.weight, hash);
+            if !m.nh.neigh_good() {
+                continue;
+            }
+            if mine {
+                return Some(m);
+            }
+            first = first.or(Some(m));
+        }
+        first.or_else(|| live().next())
+    }
+}
+
+/// The neighbour entry of `gw` on `dev` is usable, or there is none yet
+/// (Linux ipv4_good_nh)
+fn gw_good(dev: &Arc<NetDevice>, gw: Option<Ipv4Addr>) -> bool {
+    let key = crate::net::neigh::key4(gw.unwrap_or_default());
+    crate::net::arp::arp_tbl_get()
+        .and_then(|t| t.lookup(dev, &key))
+        .is_none_or(|n| n.state() & crate::net::neigh::nud::VALID != 0)
+}
+
+/// The 31-bit hashes divided among nexthops by weight (Linux
+/// fib_rebalance, nh_hthr_group_rebalance)
+pub struct HashShare {
+    total: u64,
+    sum: u64,
+}
+
+impl HashShare {
+    pub fn new(weights: impl Iterator<Item = u32>) -> Self {
+        Self {
+            total: weights.map(u64::from).sum(),
+            sum: 0,
+        }
+    }
+
+    /// Is `hash` in or before the share of the next nexthop, of weight
+    /// `weight`?
+    pub fn takes(&mut self, weight: u32, hash: u32) -> bool {
+        self.sum += u64::from(weight);
+        // One above Linux's upper bound: DIV_ROUND_CLOSEST_ULL
+        let end = ((self.sum << 31) + self.total / 2) / self.total.max(1);
+        u64::from(hash >> 1) < end
+    }
+}
+
 impl NhKind {
     pub fn is_group(&self) -> bool {
         matches!(self, Self::Group(_))
@@ -174,95 +250,35 @@ impl Nexthop {
         }
     }
 
-    /// Select a concrete nexthop for a flow hash (ECMP weighted selection for
-    /// groups; direct return for single; `Err(InvalidArgument)` for blackhole;
-    /// `Err(NetworkUnreachable)` if dead or no live path).
-    pub fn select(&self, hash: u32, oif: u32) -> Result<SelectedNh, KernelError> {
+    /// The nexthop for a flow with `hash` (Linux nexthop_select_path; with
+    /// a device asked for, the first member out of it, as
+    /// nexthop_get_nhc_lookup finds). `Err(InvalidArgument)` for a
+    /// blackhole, `Err(NetworkUnreachable)` if there is none.
+    pub fn select(&self, hash: u32, key: &fib::FlowKey) -> Result<SelectedNh, KernelError> {
         if self.is_dead() {
             return Err(KernelError::NetworkUnreachable);
         }
-        let kind = self.kind();
-        match kind.as_ref() {
-            NhKind::Single(e) => {
-                if e.blackhole {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let dev = e.dev.clone().ok_or(KernelError::NetworkUnreachable)?;
-                if oif != 0 && dev.ifindex() != oif {
-                    return Err(KernelError::NetworkUnreachable);
-                }
-                Ok(SelectedNh {
-                    dev,
-                    gateway: e.gateway,
-                    exceptions: Arc::clone(&e.exceptions),
-                })
-            }
+        match self.kind().as_ref() {
+            NhKind::Single(e) => e.selected(key.oif),
             NhKind::Group(g) => {
-                // First pass: sum weights of live matching members (prefer carrier-up).
-                let mut total_up: u64 = 0;
-                let mut total_any: u64 = 0;
-                for m in &g.members {
-                    if m.nh.is_dead() {
-                        continue;
-                    }
-                    let mk = m.nh.kind();
-                    let NhKind::Single(e) = mk.as_ref() else {
-                        continue;
-                    };
-                    if e.blackhole {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    let Some(dev) = e.dev.as_ref() else {
-                        continue;
-                    };
-                    if oif != 0 && dev.ifindex() != oif {
-                        continue;
-                    }
-                    total_any += u64::from(m.weight);
-                    if dev.is_up() && dev.carrier_ok() {
-                        total_up += u64::from(m.weight);
-                    }
-                }
-                let (use_up, total) = if total_up > 0 {
-                    (true, total_up)
-                } else if total_any > 0 {
-                    (false, total_any)
+                let m = if key.oif != 0 {
+                    g.members.iter().find(|m| m.nh.any_good(key))
                 } else {
-                    return Err(KernelError::NetworkUnreachable);
+                    g.path(hash)
                 };
-                let target = u64::from(hash) % total;
-                let mut acc: u64 = 0;
-                let mut fallback: Option<SelectedNh> = None;
-                for m in &g.members {
-                    if m.nh.is_dead() {
-                        continue;
-                    }
-                    let mk = m.nh.kind();
-                    let NhKind::Single(e) = mk.as_ref() else {
-                        continue;
-                    };
-                    let Some(dev) = e.dev.as_ref() else {
-                        continue;
-                    };
-                    if oif != 0 && dev.ifindex() != oif {
-                        continue;
-                    }
-                    if use_up && !(dev.is_up() && dev.carrier_ok()) {
-                        continue;
-                    }
-                    let cand = SelectedNh {
-                        dev: Arc::clone(dev),
-                        gateway: e.gateway,
-                        exceptions: Arc::clone(&e.exceptions),
-                    };
-                    acc += u64::from(m.weight);
-                    if target < acc {
-                        return Ok(cand);
-                    }
-                    fallback = Some(cand);
-                }
-                fallback.ok_or(KernelError::NetworkUnreachable)
+                m.ok_or(KernelError::NetworkUnreachable)?
+                    .nh
+                    .select(hash, key)
             }
+        }
+    }
+
+    /// Its gateway's neighbour entry is not a failed or an unfinished
+    /// one (Linux nexthop_is_good_nh)
+    fn neigh_good(&self) -> bool {
+        match self.kind().as_ref() {
+            NhKind::Single(e) => e.dev.as_ref().is_none_or(|d| gw_good(d, e.gateway)),
+            NhKind::Group(_) => false,
         }
     }
 

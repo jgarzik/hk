@@ -1,6 +1,9 @@
 //! Which route a lookup takes
 
 use super::*;
+use crate::net::multipath::{
+    NHA_GATEWAY, NHA_GROUP, NHA_ID, NHA_OIF, RTA_DPORT, RTA_NH_ID, RTA_SPORT, RTM_NEWNEXTHOP,
+};
 use crate::net::neigh_nl;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::sk;
@@ -10,6 +13,7 @@ use core::ffi::CStr;
 const RTM_DELLINK: u16 = 17;
 const RTA_MULTIPATH: u16 = 9;
 const RTA_TABLE: u16 = 15;
+const RTA_IP_PROTO: u16 = 27;
 const NLM_F_APPEND: u16 = 0x800;
 const NUD_FAILED: u16 = 0x20;
 
@@ -20,6 +24,8 @@ pub fn run_tests() {
     in_netns(b"FIB_LINKDOWN", linkdown);
     in_netns(b"FIB_LINKDOWN_LOCAL", linkdown_local);
     in_netns(b"FIB_MPATH_DEVDEL", mpath_devdel);
+    in_netns(b"FIB_MPATH_L3_HASH", l3_hash);
+    in_netns(b"NH_GROUP_NEIGH", group_neigh);
 }
 
 /// The last byte of the gateway of the route to `dst` with `tos`; 0
@@ -295,5 +301,117 @@ fn mpath_devdel(name: &'static [u8]) -> bool {
     let mut r = Req::new(RTM_DELLINK, 0, &ifinfo(d, 0, 0));
     t.eq(b"delete", i64::from(w.nl.ack(&mut r)), 0);
     t.eq(b"gone", flags_of(&mut w.nl, net), -1);
+    !t.failed()
+}
+
+/// The gateway (last byte) to 198.51.100.`i`, with ports
+fn path(nl: &mut Nl, i: u8, ports: Option<(u16, u16)>) -> i64 {
+    let mut r = Req::new(RTM_GETROUTE, 0, &rtmsg(32, 0, 0, 0, 0));
+    r.attr(RTA_DST, &[198, 51, 100, i]);
+    if let Some((s, d)) = ports {
+        r.attr(RTA_IP_PROTO, &[IPPROTO_UDP])
+            .attr(RTA_SPORT, &s.to_be_bytes())
+            .attr(RTA_DPORT, &d.to_be_bytes());
+    }
+    let seq = nl.send(&mut r);
+    let buf = rxbuf();
+    let n = usize::try_from(nl.recv(buf, 0)).unwrap_or(0);
+    let mut out = -10000;
+    each_msg(&buf[..n], &mut |m| {
+        if m.seq == seq && m.ty == NLMSG_ERROR {
+            out = i64::from(m.error());
+        } else if m.seq == seq && m.ty == RTM_NEWROUTE {
+            out = m.attr_ip(12, RTA_GATEWAY).map_or(0, |g| i64::from(g[3]));
+        }
+    });
+    out
+}
+
+/// Nexthop objects 1..=3 by way of 10.66.0.21..=23, all in group 10, and
+/// a route to 198.51.100.0/24 by it
+fn group(t: &mut T, w: &mut Wire) {
+    let nh = [2u8, 0, RTPROT_BOOT, 0, 0, 0, 0, 0];
+    for i in 1..=3u8 {
+        let mut r = Req::new(RTM_NEWNEXTHOP, NLM_F_CREATE | NLM_F_EXCL, &nh);
+        r.u32(NHA_ID, u32::from(i))
+            .u32(NHA_OIF, w.host)
+            .attr(NHA_GATEWAY, &[10, 66, 0, 20 + i]);
+        t.eq(b"nexthop", i64::from(w.nl.ack(&mut r)), 0);
+    }
+    let mut g = [0u8; 24];
+    for i in 0..3 {
+        g[i * 8] = i as u8 + 1;
+    }
+    let any = [0u8; 8];
+    let mut r = Req::new(RTM_NEWNEXTHOP, NLM_F_CREATE | NLM_F_EXCL, &any);
+    r.u32(NHA_ID, 10).attr(NHA_GROUP, &g);
+    t.eq(b"group", i64::from(w.nl.ack(&mut r)), 0);
+    let h = rtmsg(24, 0, RTPROT_BOOT, RT_SCOPE_UNIVERSE, RTN_UNICAST);
+    let mut r = Req::new(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &h);
+    r.attr(RTA_DST, &[198, 51, 100, 0]).u32(RTA_NH_ID, 10);
+    t.eq(b"route", i64::from(w.nl.ack(&mut r)), 0);
+}
+
+/// One path for all that two hosts send each other: ports do not count
+/// (Linux fib_multipath_hash_policy 0)
+fn l3_hash(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut w) = Wire::new(&mut t) else {
+        return false;
+    };
+    group(&mut t, &mut w);
+    let mut used = [false; 3];
+    for i in 1..=24 {
+        let one = path(&mut w.nl, i, None);
+        t.ok(b"a member", (21..=23).contains(&one), one);
+        if let Some(u) = used.get_mut((one - 21) as usize) {
+            *u = true;
+        }
+        for p in 0..8 {
+            let r = path(&mut w.nl, i, Some((1000 + p * 77, 2000 + p)));
+            t.eq(b"same path", r, one);
+        }
+    }
+    t.ok(b"all used", used == [true; 3], 0);
+    !t.failed()
+}
+
+/// A group passes a member over whose gateway does not answer: its
+/// flows go to the next good one, past the last to the first, and
+/// nobody else's move; with none good all use the first (Linux
+/// nexthop_select_path_hthr)
+fn group_neigh(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut w) = Wire::new(&mut t) else {
+        return false;
+    };
+    group(&mut t, &mut w);
+    let all: [i64; 32] = core::array::from_fn(|i| path(&mut w.nl, i as u8, None));
+    let set = |w: &mut Wire, gw: u8, up: bool| {
+        let (st, ll) = if up {
+            (0x80, Some(PEER_MAC))
+        } else {
+            (NUD_FAILED, None)
+        };
+        let f = NLM_F_CREATE | 0x100; // NLM_F_REPLACE
+        neigh_nl::add(&mut w.nl, w.host, f, (st, 0), [10, 66, 0, gw], ll, 0)
+    };
+    // (failed gateways, where the flows of each go)
+    for (bad, to) in [
+        ([false, true, false], [21, 23, 23]),
+        ([false, false, true], [21, 22, 21]),
+        ([true, false, false], [22, 22, 23]),
+        ([true, false, true], [22, 22, 22]),
+        ([true, true, true], [21, 21, 21]),
+        ([false; 3], [21, 22, 23]),
+    ] {
+        for (gw, b) in (21..).zip(bad) {
+            t.eq(b"neighbour", set(&mut w, gw, !b), 0);
+        }
+        for (i, was) in all.iter().enumerate() {
+            let want = to.get((was - 21) as usize).copied().unwrap_or(-1);
+            t.eq(b"goes to", path(&mut w.nl, i as u8, None), want);
+        }
+    }
     !t.failed()
 }
