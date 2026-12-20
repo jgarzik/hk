@@ -40,9 +40,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::sync::completion::Completion;
@@ -963,6 +961,9 @@ pub(super) struct OpenState {
     pub(super) total_openers: usize,
     /// Module reference held while `total_openers > 0`
     pub(super) mod_ref: Option<crate::module::ModuleRef>,
+    /// Per-partition opener counts indexed by `partno` (Linux `bd_openers`),
+    /// exclusively accessed under `Disk.open_mutex`.
+    pub(super) part_openers: Box<[u32]>,
     /// Its block devices by partition number, the whole disk at 0, one
     /// slot per minor (Linux disk->part_tbl); each holds a reference
     pub(super) part_tbl: Box<[Option<Arc<BlockDevice>>]>,
@@ -1109,7 +1110,9 @@ impl Disk {
         ro: bool,
     ) -> Result<Arc<Self>, KernelError> {
         let dev = DevId::new(major, first_minor);
-        let part_tbl = crate::util::kmem::try_vec(usize::from(minors.max(1)), None)?;
+        let slots = usize::from(minors.max(1));
+        let part_tbl = crate::util::kmem::try_vec(slots, None)?;
+        let part_openers = crate::util::kmem::try_vec(slots, 0u32)?;
         let claims = super::claim::Claims::new(usize::from(minors))?;
         let bdi = bdi_register(dev);
         let wb = bdi.clone();
@@ -1127,6 +1130,7 @@ impl Disk {
                 open_partitions: 0,
                 total_openers: 0,
                 mod_ref: None,
+                part_openers: part_openers.into_boxed_slice(),
                 part_tbl: part_tbl.into_boxed_slice(),
             }),
             claims: crate::sync::LockedBy::new(claims),
@@ -1193,9 +1197,6 @@ pub struct BlockDevice {
     pub part_uuid: Option<String>,
     /// GPT partition volume name (`PARTNAME`), if any.
     pub part_volname: Option<String>,
-    /// Open files (Linux bd_openers): changed only under the disk's
-    /// `open_mutex`, an atomic because it lives here, as in Linux
-    openers: AtomicU32,
     /// Removed (hot unplug or partition rescan): I/O fails
     dead: AtomicBool,
     /// A partition's BLKROSET flag (Linux BD_READ_ONLY; the whole
@@ -1247,7 +1248,6 @@ impl BlockDevice {
             name,
             part_uuid,
             part_volname,
-            openers: AtomicU32::new(0),
             dead: AtomicBool::new(false),
             read_only: AtomicBool::new(false),
             ro_warned: AtomicBool::new(false),
@@ -1399,7 +1399,10 @@ impl BlockDevice {
             }
         }
         st.total_openers += 1;
-        if self.openers.fetch_add(1, Ordering::Relaxed) == 0 {
+        let idx = usize::from(self.partno);
+        let prev = st.part_openers[idx];
+        st.part_openers[idx] = prev + 1;
+        if prev == 0 {
             self.init_block_size();
             if self.partno != 0 {
                 st.open_partitions += 1;
@@ -1436,7 +1439,10 @@ impl BlockDevice {
             if let Some(h) = holder {
                 claim::end(self, h);
             }
-            if self.openers.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let idx = usize::from(self.partno);
+            let prev = st.part_openers[idx];
+            st.part_openers[idx] = prev.saturating_sub(1);
+            if prev == 1 {
                 let _ = sync_blockdev(self);
                 kill_bdev(self);
                 if self.partno != 0 {
