@@ -1322,6 +1322,7 @@ unsafe extern "C" {
     pub fn hk_netdev_carrier_on(dev: *const HkNetDev);
     pub fn hk_netdev_carrier_off(dev: *const HkNetDev);
     pub fn hk_netdev_running(dev: *const HkNetDev) -> bool;
+    pub fn hk_netdev_restart(dev: *const HkNetDev);
     pub fn hk_netdev_rx_packet(dev: *const HkNetDev, len: usize);
     pub fn hk_netdev_tx_sent(dev: *const HkNetDev, packets: u64, bytes: u64);
     pub fn hk_netdev_inc_multicast(dev: *const HkNetDev);

@@ -14,6 +14,8 @@ use crate::net::KernelError;
 use crate::net::dev_addr::{HwAddr, HwAddrs, RxMode};
 use crate::net::inet::ifaddr::InDevice;
 use crate::net::skb::SkBuff;
+use crate::task::workqueue::{SYSTEM_WQ, Work};
+use crate::util::kalloc::try_arc;
 
 /// Interface flags (matches Linux IFF_* flags)
 pub mod flags {
@@ -410,6 +412,9 @@ pub struct NetDevice {
     /// Transmit was activated with the carrier on (Linux: the queue's
     /// qdisc is not noop); written under RTNL
     tx_active: AtomicBool,
+    /// Runs `rtnl::dev_restart`, for a driver that asked for it
+    /// (`schedule_restart`); made before the registration
+    restart_work: spin::Once<Arc<crate::sync::IrqSpinlock<Work>>>,
 
     /// RFC 2863 operational state (Linux dev->operstate); updated by
     /// `rfc2863_policy` and `set_operstate`.
@@ -508,6 +513,7 @@ impl NetDevice {
             linkwatch_pending: AtomicBool::new(false),
             link_watch_list: crate::util::list::Link::new(),
             tx_active: AtomicBool::new(false),
+            restart_work: spin::Once::new(),
             operstate: AtomicU8::new(operstate::IF_OPER_UNKNOWN),
             link_mode: AtomicU8::new(linkmode::IF_LINK_MODE_DEFAULT),
             running: AtomicBool::new(false),
@@ -973,6 +979,49 @@ impl NetDevice {
         self.set_tx_active(false);
         if let Some(ops) = self.ops() {
             let _ = ops.stop(self);
+        }
+    }
+
+    /// Stop the driver and open it again, the device staying up (RTNL
+    /// held; see `rtnl::dev_restart`). If it does not open, the device is
+    /// down.
+    pub(crate) fn restart(&self) -> Result<(), KernelError> {
+        let ops = self.ops().ok_or(KernelError::NoDevice)?;
+        self.running.store(false, Ordering::SeqCst);
+        let _ = ops.stop(self);
+        self.running.store(true, Ordering::SeqCst);
+        if let Err(e) = ops.open(self) {
+            self.flags.fetch_and(!flags::IFF_UP, Ordering::AcqRel);
+            self.running.store(false, Ordering::SeqCst);
+            self.set_tx_active(false);
+            return Err(e);
+        }
+        self.set_rx_mode();
+        Ok(())
+    }
+
+    /// Have the work that restarts a device ready, so that asking for it
+    /// allocates nothing (Linux INIT_WORK of a driver's reset_task)
+    pub(crate) fn init_restart(dev: &Arc<Self>) -> Result<(), KernelError> {
+        let weak = Arc::downgrade(dev);
+        // No reference to the device while RTNL is waited for: its
+        // unregistration waits for them
+        let work = Work::try_new(move || {
+            let r = crate::net::rtnl::lock();
+            if let Some(dev) = weak.upgrade() {
+                crate::net::rtnl::dev_restart(&r, &dev);
+            }
+        })?;
+        let work = try_arc(crate::sync::IrqSpinlock::new(work))?;
+        dev.restart_work.call_once(|| work);
+        Ok(())
+    }
+
+    /// Restart the device soon, from a work item (Linux
+    /// schedule_work(&adapter->reset_task)); any thread context
+    pub fn schedule_restart(&self) {
+        if let Some(w) = self.restart_work.get() {
+            SYSTEM_WQ.queue_work(Arc::clone(w));
         }
     }
 

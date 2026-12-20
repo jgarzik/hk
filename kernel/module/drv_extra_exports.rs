@@ -1674,6 +1674,10 @@ pub unsafe extern "C" fn hk_netdev_register(
             return core::ptr::null_mut();
         }
     }
+    if let Err(e) = NetDevice::init_restart(&dev) {
+        set_err(err_out, e);
+        return core::ptr::null_mut();
+    }
     let out = Arc::clone(&dev);
     crate::net::register_netdev(rtnl, dev);
     Arc::into_raw(out).cast_mut().cast::<HkNetDev>()
@@ -1828,6 +1832,22 @@ pub unsafe extern "C" fn hk_netdev_running(dev: *const HkNetDev) -> bool {
     unsafe { &*dev.cast::<NetDevice>() }.netif_running()
 }
 export_symbol!(hk_netdev_running);
+
+/// Have `dev` stopped and opened again under RTNL, if it is still up by
+/// then: the driver's `stop`, `open` and `set_rx_mode` run from a work
+/// item. For a driver whose device lost its link with frames in its ring
+/// (Linux e1000_reset_task). May not be called from an interrupt.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_restart(dev: *const HkNetDev) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*dev.cast::<NetDevice>() }.schedule_restart();
+    }
+}
+export_symbol!(hk_netdev_restart);
 
 /// Account a received packet of `len` bytes on `dev.stats`.
 ///

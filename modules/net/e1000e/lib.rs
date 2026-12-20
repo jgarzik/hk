@@ -35,7 +35,7 @@ mod driver {
         HK_NETIF_F_HW_CSUM, HK_NETIF_F_SG, HK_NETIF_F_TSO, HkDevice, HkDriverOps, HkEthtoolInfo,
         HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
     };
-    use hk_mod::err::{EIO, ENOBUFS, ENODEV, ENOMEM, ModResult};
+    use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
     use hk_mod::irq::IrqReturn;
     use hk_mod::net::{
         EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
@@ -143,9 +143,6 @@ mod driver {
             let mut done = [const { None }; TX_BATCH];
             let mut tx = self.tx.lock();
             let ring = tx.as_mut().ok_or(ENODEV)?;
-            if !ring.started {
-                return Err(ENOBUFS);
-            }
             ring.reclaim(&mut done);
             let tail = f.queue(ring)?;
             wmb();
@@ -171,6 +168,7 @@ mod driver {
         /// Free what the device, now reset, did not send (Linux
         /// e1000_clean_tx_ring), and count what it did
         fn purge_tx(&self, dev: NetDevBorrow) {
+            self.stop_tx();
             let sent = self.tx.lock().as_mut().map(TxRing::take_sent);
             dev.tx_sent(with_fcs(sent.unwrap_or_default()));
             loop {
@@ -232,21 +230,44 @@ mod driver {
             processed
         }
 
+        /// The link is `up` or not: the carrier, and whether frames are
+        /// taken for transmit. True if it was lost with frames in the
+        /// ring.
+        fn set_link(&self, dev: NetDevBorrow, up: bool) -> bool {
+            if up {
+                dev.carrier_on();
+            } else {
+                dev.carrier_off();
+            }
+            let mut tx = self.tx.lock();
+            tx.as_mut().is_some_and(|tx| tx.set_link(up))
+        }
+
+        /// No more frames are taken for transmit: the lock waits for one
+        /// being queued
+        fn stop_tx(&self) {
+            if let Some(tx) = self.tx.lock().as_mut() {
+                tx.stop();
+            }
+        }
+
         fn update_carrier(&self, dev: &NetDevRef) {
             let link = decode_status_link(self.io().read32(reg::STATUS));
-            if link.up != dev.carrier_ok() {
-                if link.up {
-                    dev.carrier_on();
-                    printkln!(
-                        "e1000e: {} link up ({} Mbps, {} duplex)",
-                        dev.name(),
-                        link.speed.unwrap_or(0),
-                        if link.full_duplex { "full" } else { "half" }
-                    );
-                } else {
-                    dev.carrier_off();
-                    printkln!("e1000e: {} link down", dev.name());
-                }
+            if link.up == dev.carrier_ok() {
+                return;
+            }
+            if link.up {
+                printkln!(
+                    "e1000e: {} link up ({} Mbps, {} duplex)",
+                    dev.name(),
+                    link.speed.unwrap_or(0),
+                    if link.full_duplex { "full" } else { "half" }
+                );
+            } else {
+                printkln!("e1000e: {} link down", dev.name());
+            }
+            if self.set_link(dev.borrow(), link.up) {
+                dev.borrow().restart();
             }
         }
 
@@ -400,15 +421,8 @@ mod driver {
                 let hw = self.hw.lock();
                 hw.hw_start(&io, rx_dma, rx_bytes, rx_slots, tx_dma, tx_bytes);
             }
-            if let Some(tx) = self.tx.lock().as_mut() {
-                tx.started = true;
-            }
-            let link = decode_status_link(io.read32(reg::STATUS));
-            if link.up {
-                nd.carrier_on();
-            } else {
-                nd.carrier_off();
-            }
+            // The ring is empty: nothing to restart for
+            let _ = self.set_link(nd, decode_status_link(io.read32(reg::STATUS)).up);
             // Look at the link again once polling (Linux
             // e1000e_trigger_lsc): a change after the read above may have
             // been acknowledged by a shared line's ISR before the NAPI could
@@ -430,9 +444,7 @@ mod driver {
             if let Some(rx) = self.rx.lock().as_mut() {
                 rx.napi_off = true;
             }
-            if let Some(tx) = self.tx.lock().as_mut() {
-                tx.started = false;
-            }
+            self.stop_tx();
             let io = self.io();
             self.hw.lock().hw_quiesce(&io);
             // Bus mastering goes off before the skbs do: the reset may have

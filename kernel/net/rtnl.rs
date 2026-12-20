@@ -153,6 +153,23 @@ pub fn dev_close(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     }
 }
 
+/// Stop and open the driver of a device that is up, to get rid of what
+/// its rings hold (Linux e1000_reset_task). One that does not open again
+/// is down, and announced so.
+pub(crate) fn dev_restart(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
+    if !dev.is_up() || dev.is_gone() {
+        return;
+    }
+    let Err(e) = dev.restart() else {
+        return;
+    };
+    crate::printkln!("net: {} does not restart ({:?})", dev.name(), e);
+    if let Some(net) = dev.net() {
+        rtnetlink::notify_link(&net, dev, flags::IFF_UP | flags::IFF_RUNNING);
+        netdev_down(rtnl, &net, dev);
+    }
+}
+
 /// Unregister `dev` (Linux unregister_netdevice_many_notify for one
 /// device, RTNL held): it closes; leaves the namespace's list (its
 /// ifindex is never reused); the driver is detached once no transmit
@@ -525,6 +542,7 @@ mod tests {
     use crate::util::kalloc::arc_nofail;
     use alloc::boxed::Box;
     use alloc::string::String;
+    use core::sync::atomic::Ordering::Relaxed;
 
     struct NoOps;
 
@@ -576,6 +594,70 @@ mod tests {
         let mut list = ArcList::<TodoList>::new();
         list.push_back(dev("c"));
         assert!(take_free(&mut list).is_some());
+    }
+
+    /// Opens as often as it is told, and counts
+    #[derive(Default)]
+    struct RestartOps {
+        opens_left: core::sync::atomic::AtomicU32,
+        stops: core::sync::atomic::AtomicU32,
+        modes: core::sync::atomic::AtomicU32,
+    }
+
+    impl NetDeviceOps for RestartOps {
+        fn xmit(&self, _skb: Box<SkBuff>) -> Result<(), KernelError> {
+            Ok(())
+        }
+
+        fn mac_address(&self) -> [u8; 6] {
+            [0; 6]
+        }
+
+        fn open(&self, dev: &NetDevice) -> Result<(), KernelError> {
+            assert!(dev.netif_running());
+            self.opens_left
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .map(drop)
+                .map_err(|_| KernelError::Io)
+        }
+
+        fn stop(&self, dev: &NetDevice) -> Result<(), KernelError> {
+            assert!(!dev.netif_running());
+            self.stops.fetch_add(1, Relaxed);
+            Ok(())
+        }
+
+        fn set_rx_mode(&self, _mode: &crate::net::dev_addr::RxMode<'_>) {
+            self.modes.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// A restart stops and opens the driver and gives it its filter
+    /// again, the device staying up; one that fails to open is down, and
+    /// one that is down is left alone
+    #[test]
+    fn restart() {
+        let ops = arc_nofail(RestartOps::default());
+        let told = || (ops.stops.load(Relaxed), ops.modes.load(Relaxed));
+        let d = arc_nofail(NetDevice::new(
+            String::from("r"),
+            [0; 6],
+            LinkInfo::ETHER,
+            Arc::clone(&ops) as Arc<dyn NetDeviceOps>,
+        ));
+        let r = lock();
+        dev_restart(&r, &d);
+        assert_eq!(told(), (0, 0));
+        ops.opens_left.store(2, Relaxed);
+        d.open().unwrap();
+        dev_restart(&r, &d);
+        assert_eq!(told(), (1, 2));
+        assert!(d.is_up() && d.netif_running());
+        dev_restart(&r, &d);
+        assert_eq!(told(), (2, 2));
+        assert!(!d.is_up() && !d.netif_running() && !d.tx_active());
+        dev_restart(&r, &d);
+        assert_eq!(told(), (2, 2));
     }
 
     /// Counts what the driver is told

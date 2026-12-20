@@ -252,8 +252,8 @@ pub struct TxRing {
     tail: usize,
     clean: usize,
     last_tso: bool,
-    /// Frames are taken (Linux netif_start_queue, netif_tx_disable)
-    pub started: bool,
+    /// Frames are taken: open, and with a link (`set_link`)
+    started: bool,
 }
 
 impl TxRing {
@@ -285,6 +285,22 @@ impl TxRing {
         (self.tail, self.clean, self.last_tso) = (0, 0, false);
         self.desc.clear();
         (self.desc.dma_addr(), self.desc.byte_len())
+    }
+
+    /// Take frames from now on, or no longer (Linux netif_wake_queue,
+    /// netif_tx_disable). True if the link is lost with frames in the
+    /// ring: the device sends them only once it has one again, so they
+    /// go by a reset ("we've got queued Tx work that's never going to get
+    /// done", Linux e1000_watchdog).
+    #[must_use]
+    pub fn set_link(&mut self, up: bool) -> bool {
+        self.started = up;
+        !up && self.clean != self.tail
+    }
+
+    /// Take no more frames (Linux netif_tx_disable)
+    pub fn stop(&mut self) {
+        self.started = false;
     }
 
     /// Any skb the device, reset, will not send
@@ -387,6 +403,9 @@ impl Frame {
 
     /// Put it in `ring`; the new tail
     pub fn queue(&mut self, ring: &mut TxRing) -> ModResult<usize> {
+        if !ring.started {
+            return Err(ENOBUFS);
+        }
         ring.add((&self.plan, self.sent), &mut self.skb)
     }
 }

@@ -12,11 +12,11 @@ use crate::drv_abi::{
     HkSkb, HkSkbTx, hk_napi_complete_done, hk_napi_create, hk_napi_destroy, hk_napi_disable,
     hk_napi_enable, hk_napi_polls, hk_napi_schedule, hk_netdev_carrier_off, hk_netdev_carrier_ok,
     hk_netdev_carrier_on, hk_netdev_downgrade, hk_netdev_inc_multicast, hk_netdev_inc_rx_dropped,
-    hk_netdev_inc_rx_errors, hk_netdev_name, hk_netdev_put, hk_netdev_register, hk_netdev_running,
-    hk_netdev_rx_packet, hk_netdev_tx_sent, hk_netdev_unregister, hk_netdev_weak_free,
-    hk_netdev_weak_upgrade, hk_netif_receive_skb, hk_skb_alloc, hk_skb_data, hk_skb_dma_map,
-    hk_skb_dma_unmap, hk_skb_free, hk_skb_head_mut, hk_skb_len, hk_skb_may_pull, hk_skb_pad_to,
-    hk_skb_put, hk_skb_tx_info,
+    hk_netdev_inc_rx_errors, hk_netdev_name, hk_netdev_put, hk_netdev_register, hk_netdev_restart,
+    hk_netdev_running, hk_netdev_rx_packet, hk_netdev_tx_sent, hk_netdev_unregister,
+    hk_netdev_weak_free, hk_netdev_weak_upgrade, hk_netif_receive_skb, hk_skb_alloc, hk_skb_data,
+    hk_skb_dma_map, hk_skb_dma_unmap, hk_skb_free, hk_skb_head_mut, hk_skb_len, hk_skb_may_pull,
+    hk_skb_pad_to, hk_skb_put, hk_skb_tx_info,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::try_box;
@@ -313,6 +313,12 @@ impl NetDevBorrow {
     pub fn is_running(&self) -> bool {
         // SAFETY: `self.raw` is live.
         unsafe { hk_netdev_running(self.raw) }
+    }
+
+    /// Have the device stopped and opened again, from a work item
+    pub fn restart(&self) {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_netdev_restart(self.raw) };
     }
 
     /// Count what was sent

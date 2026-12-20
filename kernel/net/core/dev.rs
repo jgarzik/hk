@@ -784,7 +784,7 @@ fn validate_xmit_skb(
 /// Transmit a frame on `skb.dev` (Linux `dev_queue_xmit`; no qdisc).
 /// `skb.data()` starts at the link-layer header. The taps see it as
 /// PACKET_OUTGOING, as the device gets it (Linux xmit_one's
-/// dev_queue_xmit_nit), if the device is up. The skb is gone either way:
+/// dev_queue_xmit_nit), if the device is up and has a carrier. The skb is gone either way:
 /// of a GSO skb sent as several frames, the rest still go out after one
 /// is dropped, and the last error is reported.
 pub fn dev_queue_xmit(skb: Box<SkBuff>) -> Result<(), KernelError> {
@@ -794,6 +794,14 @@ pub fn dev_queue_xmit(skb: Box<SkBuff>) -> Result<(), KernelError> {
         // its driver would get an skb that nobody validated
         dev.stats.inc_tx_dropped();
         return Err(KernelError::NetworkDown);
+    }
+    if !dev.tx_active() {
+        // The noop qdisc's, which every device has without a carrier,
+        // also one that has no queue (Linux linkwatch_do_dev): nobody
+        // sees the frame, and NET_XMIT_CN is no error to the sender
+        // (net_xmit_errno)
+        dev.stats.inc_tx_dropped();
+        return Ok(());
     }
     let mut q = validate_xmit_skb(skb, &dev).inspect_err(|_| dev.stats.inc_tx_dropped())?;
     let mut r = Ok(());

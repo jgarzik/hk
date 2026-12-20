@@ -23,7 +23,7 @@ use hk_mod::drv_abi::{
     HK_NETIF_F_HW_CSUM, HK_NETIF_F_SG, HK_NETIF_F_TSO, HkDevice, HkDriverOps, HkEthtoolInfo,
     HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
 };
-use hk_mod::err::{ENOBUFS, ENODEV, ENOMEM, ModResult};
+use hk_mod::err::{ENODEV, ENOMEM, ModResult};
 use hk_mod::irq::{IrqRegistration, IrqReturn};
 use hk_mod::net::{
     EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
@@ -296,11 +296,23 @@ impl E1000 {
         );
     }
 
-    /// Frames are taken for transmit from now on, or no longer: the lock
-    /// waits for one being queued
-    fn set_started(&self, on: bool) {
+    /// The link is `up` or not: the carrier, and whether frames are taken
+    /// for transmit. True if it was lost with frames in the ring.
+    fn set_link(&self, dev: NetDevBorrow, up: bool) -> bool {
+        if up {
+            dev.carrier_on();
+        } else {
+            dev.carrier_off();
+        }
+        let mut tx = self.tx.lock();
+        tx.as_mut().is_some_and(|tx| tx.set_link(up))
+    }
+
+    /// No more frames are taken for transmit: the lock waits for one
+    /// being queued
+    fn stop_tx(&self) {
         if let Some(tx) = self.tx.lock().as_mut() {
-            tx.started = on;
+            tx.stop();
         }
     }
 
@@ -308,15 +320,16 @@ impl E1000 {
     /// of now is delivered or sent after the next open (Linux e1000_down)
     fn down(&self, dev: NetDevBorrow) {
         self.write_reg(reg::RCTL, self.read_reg(reg::RCTL) & !rctl::EN);
-        self.set_started(false);
+        self.stop_tx();
         self.write_reg(reg::TCTL, self.read_reg(reg::TCTL) & !tctl::EN);
         // Flush both and let a frame under way finish
         let _ = self.read_reg(reg::STATUS);
         msleep(10);
-        dev.carrier_off();
         if let Some(napi) = self.napi_ref() {
             napi.disable();
         }
+        // After the last poll, which may have seen a link
+        dev.carrier_off();
         self.mask();
         self.reset();
         self.purge_tx(dev);
@@ -349,9 +362,6 @@ impl E1000 {
         let mut done = [const { None }; TX_BATCH];
         let mut tx = self.tx.lock();
         let ring = tx.as_mut().ok_or(ENODEV)?;
-        if !ring.started {
-            return Err(ENOBUFS);
-        }
         ring.reclaim(&mut done);
         let tail = f.queue(ring)?;
         wmb();
@@ -377,6 +387,7 @@ impl E1000 {
     /// Free what the device, now reset, did not send (Linux
     /// e1000_clean_tx_ring), and count what it did
     fn purge_tx(&self, dev: NetDevBorrow) {
+        self.stop_tx();
         let sent = self.tx.lock().as_mut().map(TxRing::take_sent);
         dev.tx_sent(sent.unwrap_or_default());
         loop {
@@ -445,17 +456,16 @@ impl E1000 {
     fn handle_link_change(&self) {
         let Some(dev) = self.netdev() else { return };
         let up = self.link_up();
-        if up != dev.carrier_ok() {
-            if up {
-                dev.carrier_on();
-            } else {
-                dev.carrier_off();
-            }
-            printkln!(
-                "e1000: {} link {}",
-                dev.name(),
-                if up { "up" } else { "down" }
-            );
+        if up == dev.carrier_ok() {
+            return;
+        }
+        printkln!(
+            "e1000: {} link {}",
+            dev.name(),
+            if up { "up" } else { "down" }
+        );
+        if self.set_link(dev.borrow(), up) {
+            dev.borrow().restart();
         }
     }
 
@@ -569,11 +579,8 @@ unsafe extern "C" fn e1000_open(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
     d.init_tx();
     d.init_rx();
     d.write_reg(reg::ITR, 0);
-    if d.link_up() {
-        nd.carrier_on();
-    } else {
-        nd.carrier_off();
-    }
+    // The ring is empty: nothing to restart for
+    let _ = d.set_link(nd, d.link_up());
     if let Some(napi) = d.napi_ref() {
         napi.enable();
     }
@@ -581,7 +588,6 @@ unsafe extern "C" fn e1000_open(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
         rx.napi_off = false;
     }
     d.write_reg(reg::IMS, int::ENABLE);
-    d.set_started(true);
     // Have the poll look at the link once more
     d.write_reg(reg::ICS, int::LSC);
     0
