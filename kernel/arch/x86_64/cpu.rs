@@ -8,7 +8,6 @@
 //! cpu_tss_rw): the TSS holds this CPU's RSP0 (the kernel stack an
 //! interrupt from user mode switches to) and its IST stacks, and a
 //! TSS is marked busy by `ltr` in the GDT that names it.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use ::core::cell::UnsafeCell;
 use ::core::mem::size_of;
@@ -268,6 +267,8 @@ pub fn alloc_ist<F: crate::arch::FrameAlloc<PhysAddr = u64>>(cpu: u32, fa: &mut 
             return false;
         };
         let base = super::paging::phys_to_virt(phys);
+        // SAFETY: `phys` is a freshly allocated contiguous `IST_STACK_SIZE`
+        // region mapped in the direct map with no other aliases.
         unsafe { core::ptr::write_bytes(base, 0, IST_STACK_SIZE) };
         tops[i] = base as u64 + IST_STACK_SIZE as u64;
     }
@@ -289,6 +290,8 @@ pub fn free_stack<F: crate::arch::FrameAlloc<PhysAddr = u64>>(fa: &mut F, base: 
 /// per-CPU base), then `ltr`
 pub fn load_tables(cpu: u32) {
     let t = tables(cpu);
+    // SAFETY: `t` is this CPU's dedicated GDT/TSS slot initialized before use;
+    // loading its GDT and TSS selector activates valid ring-0 descriptors.
     unsafe {
         let tss_addr = &raw const (*t).tss as u64;
         let (tss_low, tss_high) = create_tss_descriptor(tss_addr);
@@ -317,6 +320,8 @@ pub fn init_gdt() {
     load_tables(0);
     // FS and GS hold the kernel data selector (their bases are set by
     // MSR later: GS is the per-CPU base, FS the user TLS)
+    // SAFETY: `KERNEL_DATA_SELECTOR` is a valid ring-0 data segment in the
+    // GDT just loaded by `load_tables(0)`.
     unsafe {
         ::core::arch::asm!(
             "mov fs, {ds:x}",
@@ -359,6 +364,8 @@ unsafe fn load_gdt_raw(limit: u16, base: u64) {
     }
 
     let ptr = GdtPtr { limit, base };
+    // SAFETY: caller guarantees `base`/`limit` describe a valid GDT containing
+    // `KERNEL_CODE_SELECTOR` and `KERNEL_DATA_SELECTOR`.
     unsafe {
         ::core::arch::asm!(
             "lgdt [{}]",

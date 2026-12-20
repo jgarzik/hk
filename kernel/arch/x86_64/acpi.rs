@@ -10,7 +10,6 @@
 //! NOTE: ACPI tables can be located anywhere in physical memory, including
 //! above the identity-mapped region. We use ioremap to map tables before
 //! accessing them.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::arch::PowerInfo;
 use crate::hw::acpi::aml::{self, SleepType};
@@ -301,6 +300,8 @@ fn scan_rsdp(area: &[u8]) -> Option<RootTable> {
 fn checksum_valid(ptr: *const u8, len: usize) -> bool {
     let mut sum: u8 = 0;
     for i in 0..len {
+        // SAFETY: caller mapped `[ptr, ptr + len)` as an ACPI table via
+        // `map_acpi_table` / `ioremap`.
         sum = sum.wrapping_add(unsafe { core::ptr::read_volatile(ptr.add(i)) });
     }
     sum == 0
@@ -353,6 +354,8 @@ fn for_each_table(
     signature: &[u8; 4],
     mut f: impl FnMut(u64) -> bool,
 ) -> Result<(), KernelError> {
+    // SAFETY: `map_acpi_table` maps the RSDT/XSDT header and full table length;
+    // all reads use unaligned loads within the validated `total_length`.
     unsafe {
         // Map the RSDT/XSDT
         let sdt_ptr = map_acpi_table(sdt_phys)?;
@@ -972,6 +975,8 @@ fn parse_srat(t: &[u8]) -> Result<(), KernelError> {
 fn parse_slit_mapped(slit_phys: u64) -> Result<(), KernelError> {
     use crate::mm::numa::NUMA_TOPOLOGY;
 
+    // SAFETY: `map_acpi_table` maps the SLIT table for its full declared
+    // length; all reads are unaligned and bounds-checked against `slit_length`.
     unsafe {
         // Map the SLIT
         let slit_ptr = map_acpi_table(slit_phys)?;

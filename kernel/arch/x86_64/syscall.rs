@@ -7,7 +7,6 @@
 //!
 //! The SYS_* constants are x86-64 Linux ABI specific. Other architectures
 //! (e.g., aarch64) have different syscall numbers.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::syscall::Sys;
 use crate::uaccess::UserPtr;
@@ -768,6 +767,7 @@ const SYSCALL_FLAG_MASK: u64 = 0x25_7fd5;
 /// Initialize syscall/sysret mechanism
 pub fn init() {
     // Enable SYSCALL instruction by setting EFER.SCE
+    // SAFETY: x86-64 supports `MSR_EFER`; setting `EFER_SCE` enables `syscall`/`sysret`.
     unsafe {
         let efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, efer | EFER_SCE);
@@ -788,6 +788,8 @@ pub fn init() {
     // SFMASK: flags to clear on syscall
     let sfmask = SYSCALL_FLAG_MASK;
 
+    // SAFETY: `star`, `lstar`, and `sfmask` hold valid GDT selectors, the
+    // kernel `syscall_entry` symbol, and architectural RFLAGS mask bits.
     unsafe {
         wrmsr(MSR_STAR, star);
         wrmsr(MSR_LSTAR, lstar);

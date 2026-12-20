@@ -7,7 +7,6 @@
 //! - Interrupt handling (PIC, PIT)
 //! - SMP support (ACPI, LAPIC, per-CPU data)
 //! - Platform drivers (PIC, PIT, Serial)
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 pub mod acpi;
 pub mod barrier;
@@ -61,6 +60,8 @@ pub struct X86_64Arch;
 impl CpuOps for X86_64Arch {
     #[inline]
     fn enable_interrupts() {
+        // SAFETY: `sti` enables maskable interrupts in ring 0; omitting `nomem`
+        // acts as a compiler barrier.
         unsafe {
             core::arch::asm!("sti", options(nostack));
         }
@@ -68,6 +69,8 @@ impl CpuOps for X86_64Arch {
 
     #[inline]
     fn disable_interrupts() {
+        // SAFETY: `cli` masks interrupts in ring 0; omitting `nomem` acts as a
+        // compiler barrier.
         unsafe {
             core::arch::asm!("cli", options(nostack));
         }
@@ -75,6 +78,7 @@ impl CpuOps for X86_64Arch {
 
     #[inline]
     fn halt() {
+        // SAFETY: `hlt` halts this CPU in ring 0 until an interrupt arrives.
         unsafe {
             core::arch::asm!("hlt", options(nostack, preserves_flags));
         }
@@ -85,6 +89,7 @@ impl CpuOps for X86_64Arch {
         // STI;HLT is a special pattern - interrupts are enabled only after
         // HLT completes, preventing the race where an interrupt fires between
         // STI and HLT leaving the CPU spinning.
+        // SAFETY: `sti; hlt` atomically enables interrupts and halts in ring 0.
         unsafe {
             core::arch::asm!("sti", "hlt", options(nostack));
         }
@@ -217,6 +222,7 @@ impl Arch for X86_64Arch {
 
 impl UserModeOps for X86_64Arch {
     unsafe fn jump_to_user(entry: u64, user_stack: u64, kernel_stack: u64, syscall_nr: u64) -> ! {
+        // SAFETY: caller upholds `UserModeOps::jump_to_user` invariants.
         unsafe { entry::enter_user(entry, user_stack, kernel_stack, syscall_nr) }
     }
 }
@@ -274,11 +280,13 @@ impl HaltOps for X86_64Arch {
     }
 
     fn halt_loop() -> ! {
+        // SAFETY: `cli` masks interrupts before halting permanently.
         unsafe {
             // Disable interrupts first to prevent waking from halt
             core::arch::asm!("cli", options(nostack));
         }
         loop {
+            // SAFETY: `hlt` halts this CPU permanently.
             unsafe {
                 core::arch::asm!("hlt", options(nostack, preserves_flags));
             }
@@ -343,6 +351,7 @@ impl LocalTimerOps for X86_64Arch {
     const TIMER_VECTOR: u8 = interrupts::LAPIC_TIMER_VECTOR;
 
     unsafe fn init_local_interrupt_controller(base_virt: u64) {
+        // SAFETY: caller guarantees `base_virt` is the mapped LAPIC MMIO page.
         unsafe {
             lapic::LocalApic::new(base_virt);
         }

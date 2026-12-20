@@ -1,11 +1,11 @@
 //! x86-64 I/O port access
 //!
 //! Provides safe wrappers around the x86 IN and OUT instructions.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 /// Write a byte to an I/O port
 #[inline]
 pub fn outb(port: u16, value: u8) {
+    // SAFETY: ring-0 port I/O write of one byte to `port`.
     unsafe {
         ::core::arch::asm!(
             "out dx, al",
@@ -20,6 +20,7 @@ pub fn outb(port: u16, value: u8) {
 #[inline]
 pub fn inb(port: u16) -> u8 {
     let value: u8;
+    // SAFETY: ring-0 port I/O read of one byte from `port`.
     unsafe {
         ::core::arch::asm!(
             "in al, dx",
@@ -34,6 +35,7 @@ pub fn inb(port: u16) -> u8 {
 /// Write a 16-bit word to an I/O port
 #[inline]
 pub fn outw(port: u16, value: u16) {
+    // SAFETY: ring-0 port I/O write of 16 bits to `port`.
     unsafe {
         ::core::arch::asm!(
             "out dx, ax",
@@ -48,6 +50,7 @@ pub fn outw(port: u16, value: u16) {
 #[inline]
 pub fn inw(port: u16) -> u16 {
     let value: u16;
+    // SAFETY: ring-0 port I/O read of 16 bits from `port`.
     unsafe {
         ::core::arch::asm!(
             "in ax, dx",
@@ -62,6 +65,7 @@ pub fn inw(port: u16) -> u16 {
 /// Write a 32-bit dword to an I/O port
 #[inline]
 pub fn outl(port: u16, value: u32) {
+    // SAFETY: ring-0 port I/O write of 32 bits to `port`.
     unsafe {
         ::core::arch::asm!(
             "out dx, eax",
@@ -76,6 +80,7 @@ pub fn outl(port: u16, value: u32) {
 #[inline]
 pub fn inl(port: u16) -> u32 {
     let value: u32;
+    // SAFETY: ring-0 port I/O read of 32 bits from `port`.
     unsafe {
         ::core::arch::asm!(
             "in eax, dx",

@@ -18,7 +18,6 @@
 //! On x86_64, valid user addresses are in the range [0, 0x0000_7FFF_FFFF_FFFF].
 //! The "canonical hole" (0x0000_8000_0000_0000 to 0xFFFF_7FFF_FFFF_FFFF) is invalid.
 //! Kernel addresses are in [0xFFFF_8000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF].
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::uaccess::UaccessArch;
 
@@ -49,8 +48,10 @@ impl UaccessArch for X86_64Uaccess {
         // when the instruction is available, and the kernel checks for SMAP support
         // at boot time.
         if smap_enabled() {
+            // SAFETY: SMAP is enabled in CR4; `stac` sets RFLAGS.AC until the
+            // paired `user_access_end` executes `clac`.
             unsafe {
-                ::core::arch::asm!("stac", options(nostack, preserves_flags));
+                ::core::arch::asm!("stac", options(nostack));
             }
         }
     }
@@ -58,12 +59,16 @@ impl UaccessArch for X86_64Uaccess {
     /// Fault-tolerant copy; returns the number of bytes NOT copied
     #[inline(always)]
     unsafe fn copy_user_raw(dst: *mut u8, src: *const u8, len: usize) -> usize {
+        // SAFETY: caller upholds `UaccessArch::copy_user_raw` (user pointer
+        // validated, kernel buffer valid for `len` bytes, SMAP opened).
         unsafe { hk_copy_user(dst, src, len) }
     }
 
     /// `lock cmpxchg` on the user word (Linux futex_atomic_cmpxchg_inatomic)
     #[inline(always)]
     unsafe fn cmpxchg_user_raw(uaddr: *mut u32, old: u32, new: u32, cur: *mut u32) -> i32 {
+        // SAFETY: caller upholds `UaccessArch::cmpxchg_user_raw` (`uaddr`
+        // validated and 4-byte aligned, `cur` valid writable `u32`, SMAP opened).
         unsafe { hk_cmpxchg_user(uaddr, old, new, cur) }
     }
 
@@ -73,8 +78,10 @@ impl UaccessArch for X86_64Uaccess {
     #[inline(always)]
     unsafe fn user_access_end() {
         if smap_enabled() {
+            // SAFETY: SMAP is enabled in CR4; `clac` clears RFLAGS.AC to
+            // re-arm SMAP protection.
             unsafe {
-                ::core::arch::asm!("clac", options(nostack, preserves_flags));
+                ::core::arch::asm!("clac", options(nostack));
             }
         }
     }
@@ -324,6 +331,7 @@ pub fn uaccess_fixup(rip: u64) -> Option<u64> {
 fn smap_enabled() -> bool {
     // Read CR4 and check SMAP bit
     let cr4: u64;
+    // SAFETY: reading CR4 in ring 0 has no side effects.
     unsafe {
         ::core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
     }
@@ -355,6 +363,8 @@ pub fn enable_smap() {
     if cpu_has_smap() {
         SMAP_ON.store(true, core::sync::atomic::Ordering::Relaxed);
         let mut cr4: u64;
+        // SAFETY: CPUID confirmed SMAP support; setting CR4.SMAP enables
+        // supervisor-mode access prevention on this CPU.
         unsafe {
             ::core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
             cr4 |= CR4_SMAP;
@@ -370,6 +380,8 @@ pub fn enable_smap() {
 pub fn enable_smep() {
     if cpu_has_smep() {
         let mut cr4: u64;
+        // SAFETY: CPUID confirmed SMEP support; setting CR4.SMEP enables
+        // supervisor-mode execution prevention on this CPU.
         unsafe {
             ::core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
             cr4 |= CR4_SMEP;
