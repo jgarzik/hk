@@ -3,8 +3,9 @@
 //! for user space: it runs in a child, with a time limit.
 //!
 //! - DEV_GONE_UDP, DEV_GONE_RAW: a datagram corked (MSG_MORE) through a
-//!   dummy that is deleted; the send that ends it succeeds, the packet
-//!   dropped, and the next one has no route.
+//!   dummy that is deleted; then there is no route, and with another
+//!   such dummy the send that ends the datagram succeeds, but only the
+//!   next one goes out.
 //! - DEV_GONE_HOLDERS: one veth with a corked datagram, one waiting for
 //!   its neighbour, a connected socket, a TCP socket in SYN_SENT and a
 //!   bound packet socket.
@@ -24,6 +25,8 @@ use crate::net::sk::*;
 use crate::net::vdev::{create_dummy_req, create_veth_req, ensure_vdev_modules, get_link_by_name};
 
 const AF_PACKET: i32 = 17;
+const ETH_P_ALL: u16 = 3;
+const ETH_P_IP: u16 = 0x0800;
 const WNOHANG: i32 = 1;
 const MSG_MORE: i32 = 0x8000;
 const RTM_DELLINK: u16 = 17;
@@ -99,12 +102,41 @@ fn corked(name: &'static [u8], s: i32) -> bool {
     let to = [10, 77, 0, 2];
     t.eq(b"cork", send_to(s, b"ab", to, 9, MSG_MORE), 2);
     if deleted(&mut t, idx, &[s]) {
+        let other = udp();
+        t.eq(b"no route", send_to(other, b"x", to, 9, 0), ENETUNREACH);
+        close(other);
+        // Raw sends look for a route even to append
+        t.eq(b"again", create_dummy_req(&mut nl, b"dg0\0"), 0);
+        let Some(idx) = configure(&mut t, &mut nl, b"dg0\0", [10, 77, 0, 1]) else {
+            return false;
+        };
+        let wire = packet(idx, ETH_P_ALL);
         t.eq(b"append", send_to(s, b"cd", to, 9, MSG_MORE), 2);
         t.eq(b"the last", send_to(s, b"e", to, 9, 0), 1);
-        t.eq(b"a new one", send_to(s, b"f", to, 9, 0), ENETUNREACH);
+        t.eq(b"dropped", sent(wire, 50), 0);
+        t.eq(b"a new one", send_to(s, b"f", to, 9, 0), 1);
+        t.eq(b"goes out", sent(wire, 1000), 1);
+        close(wire);
         close(s);
     }
     !t.failed()
+}
+
+/// How many IPv4 packets the packet socket `fd` has, waiting up to `ms`
+/// for the first
+fn sent(fd: i32, ms: u64) -> i64 {
+    let (t0, mut n, mut b) = (now_ms(), 0, [0u8; 64]);
+    loop {
+        let left = (t0 + ms).saturating_sub(now_ms());
+        let wait = if n == 0 { left as i32 } else { 0 };
+        if poll1(fd, 1, wait).0 != 1 {
+            return n;
+        }
+        // IPv6 may have something to say too
+        if recv(fd, &mut b, MSG_DONTWAIT) > 0 && b[0] == 0x45 {
+            n += 1;
+        }
+    }
 }
 
 fn holders(name: &'static [u8]) -> bool {
@@ -126,7 +158,7 @@ fn holders(name: &'static [u8]) -> bool {
         );
     }
     let to = [10, 77, 1, 2];
-    let (u, w, c, p) = (udp(), raw(), udp(), packet(idx));
+    let (u, w, c, p) = (udp(), raw(), udp(), packet(idx, ETH_P_IP));
     let s = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
     t.eq(b"cork UDP", send_to(u, b"ab", to, 9, MSG_MORE), 2);
     t.eq(b"cork raw", send_to(w, b"ab", to, 0, MSG_MORE), 2);
@@ -143,9 +175,9 @@ fn holders(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
-/// A packet socket bound to link `idx`
-fn packet(idx: u32) -> i32 {
-    let proto = 0x0800u16.to_be();
+/// A packet socket for `proto` bound to link `idx`
+fn packet(idx: u32, proto: u16) -> i32 {
+    let proto = proto.to_be();
     let fd = sys_socket(AF_PACKET, SOCK_DGRAM, i32::from(proto)) as i32;
     let mut sll = [0u8; 20];
     sll[..2].copy_from_slice(&(AF_PACKET as u16).to_ne_bytes());
