@@ -7,6 +7,11 @@
 //! The RTC is accessed via CMOS ports 0x70 (address) and 0x71 (data).
 
 use super::io;
+use crate::sync::IrqSpinlock;
+
+/// Serializes CMOS index/data port (`0x70`/`0x71`) pairs across CPUs
+/// (Linux `rtc_lock`). Leaf lock.
+static RTC_LOCK: IrqSpinlock<()> = IrqSpinlock::new(());
 
 /// CMOS port addresses
 const CMOS_ADDR: u16 = 0x70;
@@ -43,38 +48,42 @@ fn bcd_to_bin(bcd: u8) -> u8 {
 ///
 /// Returns seconds since Unix epoch (1970-01-01 00:00:00 UTC)
 pub fn read_rtc() -> i64 {
-    // Wait for update-in-progress to clear
-    // The RTC may be updating its registers, so we need to wait
-    while update_in_progress() {
-        core::hint::spin_loop();
-    }
+    let (mut sec, mut min, mut hour, day, month, mut year, status_b) = {
+        let _g = RTC_LOCK.lock();
+        // Wait for update-in-progress to clear
+        // The RTC may be updating its registers, so we need to wait
+        while update_in_progress() {
+            core::hint::spin_loop();
+        }
 
-    // Read all time registers
-    let mut sec = cmos_read(RTC_SECONDS);
-    let mut min = cmos_read(RTC_MINUTES);
-    let mut hour = cmos_read(RTC_HOURS);
-    let day = cmos_read(RTC_DAY);
-    let month = cmos_read(RTC_MONTH);
-    let mut year = cmos_read(RTC_YEAR);
+        // Read all time registers
+        let mut sec = cmos_read(RTC_SECONDS);
+        let mut min = cmos_read(RTC_MINUTES);
+        let mut hour = cmos_read(RTC_HOURS);
+        let day = cmos_read(RTC_DAY);
+        let month = cmos_read(RTC_MONTH);
+        let year = cmos_read(RTC_YEAR);
 
-    // Read again and verify (in case update started during read)
-    while update_in_progress() {
-        core::hint::spin_loop();
-    }
+        // Read again and verify (in case update started during read)
+        while update_in_progress() {
+            core::hint::spin_loop();
+        }
 
-    let sec2 = cmos_read(RTC_SECONDS);
-    let min2 = cmos_read(RTC_MINUTES);
-    let hour2 = cmos_read(RTC_HOURS);
+        let sec2 = cmos_read(RTC_SECONDS);
+        let min2 = cmos_read(RTC_MINUTES);
+        let hour2 = cmos_read(RTC_HOURS);
 
-    // If values changed, read again
-    if sec != sec2 || min != min2 || hour != hour2 {
-        sec = cmos_read(RTC_SECONDS);
-        min = cmos_read(RTC_MINUTES);
-        hour = cmos_read(RTC_HOURS);
-    }
+        // If values changed, read again
+        if sec != sec2 || min != min2 || hour != hour2 {
+            sec = cmos_read(RTC_SECONDS);
+            min = cmos_read(RTC_MINUTES);
+            hour = cmos_read(RTC_HOURS);
+        }
 
-    // Check if BCD mode (bit 2 of status B = 0 means BCD)
-    let status_b = cmos_read(RTC_STATUS_B);
+        // Check if BCD mode (bit 2 of status B = 0 means BCD)
+        let status_b = cmos_read(RTC_STATUS_B);
+        (sec, min, hour, day, month, year, status_b)
+    };
     let is_bcd = status_b & 0x04 == 0;
     let is_24hour = status_b & 0x02 != 0;
 
