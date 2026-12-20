@@ -2673,7 +2673,8 @@ fn tw_reopens_with_newer_timestamp() {
 #[test]
 fn syncookie_handshake() {
     use super::output::Tuple;
-    use super::syncookies::{Req, Synack, check, init_sequence, request, synack, timestamp_decode};
+    use super::req::{Limits, Request};
+    use super::syncookies::{check, init_sequence, init_timestamp, request, timestamp_decode};
     use crate::net::ipv4::Ipv4Addr;
     let t = Tuple {
         laddr: Ipv4Addr(0x0a00_0001),
@@ -2691,15 +2692,12 @@ fn syncookie_handshake() {
     assert_eq!(mss, 1452);
     let (isn, m) = init_sequence(&t, syn.seq, mss, p.now);
     assert_eq!(m, 1440);
-    let lim = Synack {
+    let lim = Limits {
         rcvbuf: 128 * 1024,
-        rcvbuf_locked: false,
-        window_clamp: 0,
-        user_mss: 0,
-        adv_mss: 1460,
-        ts_off: 0,
+        ..Limits::default()
     };
-    let sa = synack(&syn, &r, isn, &c, &lim, p.now);
+    let req = Request::with(&syn, r, mss, &open(isn, 1460), &c, &lim, None);
+    let sa = req.synack(init_timestamp(&r, p.now).wrapping_add(req.ts_off), None);
     assert!(sa.ws.is_some() && sa.sack_perm && sa.ts.is_some());
     assert_eq!(sa.ack, syn.seq.wrapping_add(1));
     p.now += 10;
@@ -2711,20 +2709,17 @@ fn syncookie_handshake() {
     let ah = seg_in(&ack).hdr();
     let mss = check(&t, ah.seq, ah.ack, p.now);
     assert_eq!(mss, 1440);
-    let req = Req {
-        r: timestamp_decode(ah.ts, &c).unwrap(),
-        mss,
-        tsoff: 0,
-    };
-    assert_eq!(req.r, r);
+    let off = req.ts_off;
+    let ts = ah.ts.map(|(v, e)| (v, e.wrapping_sub(off)));
+    let r2 = timestamp_decode(ts, &c).unwrap();
+    assert_eq!(r2, r);
     p.b.rcvbuf = 128 * 1024;
-    let o = Open {
-        iss: ah.ack.wrapping_sub(1),
-        ts_off: 0,
-        mss: 1460,
-        ..Open::default()
-    };
-    p.b.cookie_open(&req.syn(&ah), o, p.now);
+    let o = open(ah.ack.wrapping_sub(1), 1460);
+    let o = Open { ts_off: off, ..o };
+    let mut syn = ah.clone();
+    syn.seq = ah.seq.wrapping_sub(1);
+    let req = Request::with(&syn, r2, mss, &o, &c, &lim, Some(1440));
+    p.b.cookie_open(&req, o, ah.wnd, p.now);
     let mut out = Out::default();
     p.b.feed(&seg_in(&ack), p.now, &mut out);
     assert_eq!(p.b.state, TcpState::Established);

@@ -170,31 +170,29 @@ impl TcpCb {
     /// `rcv_ssthresh` starts at
     pub(super) fn select_initial_window(&mut self, space: i64, mss: u32, wscale_ok: bool) {
         let w = initial_window(space, mss, wscale_ok, self.window_clamp, self.cfg.rmem_max);
-        let rcv_wnd = w.rcv_wnd;
-        self.rcv_wscale = w.wscale;
-        self.window_clamp = w.clamp;
+        self.set_initial_window(w.rcv_wnd, w.wscale, w.clamp);
+    }
+
+    /// Offer `wnd` first, scaled by `wscale`, at most `clamp`
+    pub(super) fn set_initial_window(&mut self, wnd: u32, wscale: u8, clamp: u32) {
+        self.rcv_wscale = wscale;
+        self.window_clamp = clamp;
         self.rcv_wup = 0;
-        self.rcv_adv = rcv_wnd;
-        self.rcv_mwnd_seq = rcv_wnd;
-        self.rcv_ssthresh = rcv_wnd;
+        self.rcv_adv = wnd;
+        self.rcv_mwnd_seq = wnd;
+        self.rcv_ssthresh = wnd;
     }
 
-    /// The initial window of an opening connection (Linux
-    /// tcp_connect_init, tcp_openreq_init_rwin): a fixed SO_RCVBUF
-    /// bounds the clamp; our MSS less the timestamp option bytes
+    /// The initial window of a connecting socket (Linux
+    /// tcp_connect_init): a fixed SO_RCVBUF bounds the clamp; our MSS
     /// rounds it
-    pub(super) fn init_rwin(&mut self, ts: bool) {
-        self.init_rwin_mss(self.adv_mss - if ts { super::cb::TS_LEN } else { 0 });
-    }
-
-    /// `init_rwin` rounded to `mss` (cookie_v4_check: the request's)
-    pub(super) fn init_rwin_mss(&mut self, mss: u32) {
+    pub(super) fn init_rwin(&mut self) {
         let full = self.full_space();
         if self.userlocks & RCVBUF_LOCK != 0 && (self.window_clamp > full || self.window_clamp == 0)
         {
             self.window_clamp = full;
         }
-        self.select_initial_window(i64::from(full), mss, self.wscale_ok);
+        self.select_initial_window(i64::from(full), self.adv_mss, self.wscale_ok);
     }
 
     /// Linux tcp_init_buffer_space (from tcp_init_transfer): the clamp

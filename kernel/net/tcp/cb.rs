@@ -36,6 +36,7 @@ use super::ack::Dack;
 use super::cong::Cong;
 use super::mem;
 use super::recovery::{CaState, Rack};
+use super::req::{Limits, Request};
 use super::sack::Dsack;
 use crate::mm::page_alloc::Gfp;
 use crate::mm::page_frag::PageFrag;
@@ -323,6 +324,17 @@ pub struct Opts {
     /// set (Linux icsk_ca_setsockopt)
     pub ca: usize,
     pub ca_set: bool,
+}
+
+/// The MSS we advertise on a route whose own is `mss` (Linux
+/// tcp_mss_clamp): no more than TCP_MAXSEG's `user_mss`, if set
+pub(super) fn adv_mss(mss: u32, user_mss: u32) -> u32 {
+    let mss = mss.clamp(64, 65495);
+    if user_mss != 0 {
+        mss.min(user_mss)
+    } else {
+        mss
+    }
 }
 
 /// Per-connection values for opening (ISN, timestamp offset, our MSS)
@@ -1530,7 +1542,7 @@ impl TcpCb {
         self.wscale_ok = self.cfg.wscale;
         // Linux tcp_connect_init: no TS.Recent yet, the whole MSS
         self.window_clamp = self.opts.window_clamp;
-        self.init_rwin(false);
+        self.init_rwin();
         self.ts_ok = self.cfg.ts != 0;
         self.sack_ok = if self.cfg.sack { SACK_SEEN } else { 0 };
         self.set_state(TcpState::SynSent);
@@ -1601,7 +1613,8 @@ impl TcpCb {
     /// tcp_create_openreq_child); options are those of the SYN that the
     /// sysctls allow
     pub fn passive(&mut self, syn: &SegIn, o: Open, now: u64, out: &mut Out) {
-        self.passive_open(syn, o, now, None);
+        let r = self.request(syn, &o);
+        self.open_req(&r, &o, syn.wnd, now);
         self.synack_send(now, out);
     }
 
@@ -1613,27 +1626,45 @@ impl TcpCb {
         self.arm_rtx(now);
     }
 
-    /// A request for `syn` in SYN_RECEIVED, nothing sent (Linux
-    /// tcp_openreq_init with tcp_create_openreq_child's setup)
-    /// `rwin_mss`: the MSS the initial window rounds to, when not our
-    /// own less the timestamp option (a cookie's request: its MSS)
-    fn passive_open(&mut self, syn: &SegIn, o: Open, now: u64, rwin_mss: Option<u32>) {
-        self.open(&o, now);
-        self.wscale_ok = self.cfg.wscale && syn.ws.is_some();
-        self.ts_ok = self.cfg.ts != 0 && syn.ts.is_some();
-        self.sack_ok = if self.cfg.sack && syn.sack_perm {
-            SACK_SEEN
-        } else {
-            0
-        };
-        // Linux tcp_openreq_init_rwin with the listener's buffer and
-        // clamp, then tcp_create_openreq_child
-        self.window_clamp = self.opts.window_clamp;
-        match rwin_mss {
-            Some(m) => self.init_rwin_mss(m),
-            None => self.init_rwin(self.ts_ok),
+    /// The request `syn` makes of a listener with this block's options
+    /// and buffer
+    fn request(&self, syn: &SegIn, o: &Open) -> Request {
+        Request::new(syn, o, &self.cfg, &self.limits())
+    }
+
+    /// What bounds a listener's requests
+    fn limits(&self) -> Limits {
+        Limits {
+            rcvbuf: self.rcvbuf,
+            userlocks: self.userlocks,
+            window_clamp: self.opts.window_clamp,
+            user_mss: self.opts.user_mss,
         }
-        self.syn_rcvd(syn, now);
+    }
+
+    /// Become the child of the request `r` in SYN_RECEIVED, nothing
+    /// sent (Linux tcp_create_openreq_child); `o` holds what its route
+    /// says now, `wnd` the window of the segment that makes it
+    fn open_req(&mut self, r: &Request, o: &Open, wnd: u16, now: u64) {
+        let iss = r.snt_isn;
+        self.open(&Open { iss, ..*o }, now);
+        self.ts_off = r.ts_off;
+        self.wscale_ok = r.opts.wscale.is_some();
+        self.ts_ok = r.opts.ts;
+        self.sack_ok = if r.opts.sack { SACK_SEEN } else { 0 };
+        self.set_initial_window(r.rcv_wnd, r.rcv_wscale, r.window_clamp);
+        let mut syn = SegIn {
+            seq: r.rcv_isn,
+            flags: flags::SYN,
+            wnd,
+            mss: Some(r.mss),
+            ws: r.opts.wscale,
+            ts: r.opts.ts.then_some((r.ts_recent, 0)),
+            sack_perm: r.opts.sack,
+            ..SegIn::default()
+        };
+        syn.set_len(0);
+        self.syn_rcvd(&syn, now);
         self.set_state(TcpState::SynReceived);
         self.passive = true;
     }
@@ -1650,7 +1681,8 @@ impl TcpCb {
         now: u64,
         out: &mut Out,
     ) {
-        self.passive_open(syn, o, now, None);
+        let r = self.request(syn, &o);
+        self.open_req(&r, &o, syn.wnd, now);
         self.tfo = true;
         self.req_full = true;
         self.init_transfer();
@@ -1679,17 +1711,13 @@ impl TcpCb {
         self.synack_send(now, out);
     }
 
-    /// A SYN cookie's request becomes the child (Linux cookie_v4_check
-    /// -> tcp_get_cookie_sock -> tcp_create_openreq_child): `syn` is the
-    /// SYN rebuilt from the cookie ACK (its sequence number less one, the
-    /// cookie's MSS, the options its timestamp carried), `o.iss` the
-    /// cookie. SYN_RECEIVED with the initial window cookie_v4_check
-    /// selects (rounded to the cookie's MSS) and no SYN-ACK timing
-    /// (snt_synack 0), already a full socket: its ACK is processed next,
-    /// as tcp_child_process does
-    pub fn cookie_open(&mut self, syn: &SegIn, o: Open, now: u64) {
-        let mss = syn.mss.map_or(MSS_DEFAULT, u32::from);
-        self.passive_open(syn, o, now, Some(mss));
+    /// A SYN cookie's request `r` becomes the child (Linux
+    /// cookie_v4_check -> tcp_get_cookie_sock ->
+    /// tcp_create_openreq_child) for the ACK whose window is `wnd`: no
+    /// SYN-ACK timing (snt_synack 0), already a full socket; its ACK is
+    /// processed next, as tcp_child_process does
+    pub fn cookie_open(&mut self, r: &Request, o: Open, wnd: u16, now: u64) {
+        self.open_req(r, &o, wnd, now);
         self.syn_rtx = true;
         self.req_full = true;
     }
@@ -1738,11 +1766,8 @@ impl TcpCb {
 
     /// Our MSS from the route (device MTU - 40); also the path limit
     fn set_adv_mss(&mut self, mss: u32) {
-        self.path_mss = mss.clamp(64, 65495);
-        self.adv_mss = self.path_mss;
-        if self.opts.user_mss != 0 {
-            self.adv_mss = self.adv_mss.min(self.opts.user_mss);
-        }
+        self.path_mss = adv_mss(mss, 0);
+        self.adv_mss = adv_mss(mss, self.opts.user_mss);
         self.update_mss();
     }
 

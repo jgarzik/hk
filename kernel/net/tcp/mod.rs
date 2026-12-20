@@ -61,6 +61,7 @@ pub mod metrics;
 pub mod netns;
 pub mod output;
 pub mod recovery;
+pub mod req;
 pub mod sack;
 pub mod syncookies;
 pub mod table;
@@ -82,6 +83,7 @@ use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
 use self::cb::{Cfg, Open, Out, Seg, SegIn, TcpCb, TxErr, flags};
 use self::output::Tuple;
+use self::req::{Limits, Request};
 use self::table::Ent;
 use self::timer::now_ms;
 use self::timewait::{TimeWait, TwCb};
@@ -547,6 +549,17 @@ fn route_open(net: &NetNamespace, daddr: Ipv4Addr, saddr: Ipv4Addr, oif: u32) ->
             mss: cb::MSS_DEFAULT,
             ..Open::default()
         },
+    }
+}
+
+/// What bounds the requests of a listener with options `o` and buffers
+/// `caps` (`TcpSock::child_caps`)
+fn limits(o: &cb::Opts, caps: (u32, u32, u8)) -> Limits {
+    Limits {
+        rcvbuf: caps.0,
+        userlocks: caps.2,
+        window_clamp: o.window_clamp,
+        user_mss: o.user_mss,
     }
 }
 
@@ -1529,15 +1542,14 @@ impl TcpSock {
         net.mib.net.inc(LINUX_MIB_SYNCOOKIESSENT);
         let (isn, _) = syncookies::init_sequence(&t, s.seq, mss, now);
         let oif = self.oif();
-        let a = syncookies::Synack {
-            rcvbuf: caps.0,
-            rcvbuf_locked: caps.2 & buf::RCVBUF_LOCK != 0,
-            window_clamp: opts.window_clamp,
-            user_mss: opts.user_mss,
-            adv_mss: route_open(net, t.raddr, t.laddr, oif).mss,
-            ts_off: if c.ts == 1 { ts_off(&t) } else { 0 },
+        let o = Open {
+            iss: isn,
+            ts_off: ts_off(&t),
+            ..route_open(net, t.raddr, t.laddr, oif)
         };
-        let h = syncookies::synack(s, &r, isn, &c, &a, now);
+        let req = Request::with(s, r, mss, &o, &c, &limits(opts, caps), None);
+        let ts = syncookies::init_timestamp(&r, now).wrapping_add(req.ts_off);
+        let h = req.synack(ts, None);
         let mut p = self.inet.params();
         p.opt = ipv4::TxOpt::of(syn_opt, t.raddr);
         xmit(net, &t, &h, p, oif);
@@ -1590,8 +1602,21 @@ impl TcpSock {
             self.listen_overflow();
             return None;
         }
-        let req = syncookies::Req { r, mss, tsoff };
-        self.cookie_child(s, skb, t, &req, now);
+        // cookie_tcp_reqsk_alloc, cookie_v4_check: the SYN came a
+        // sequence number before the ACK, whose TSval becomes ts_recent
+        let o = Open {
+            iss: s.ack.wrapping_sub(1),
+            ts_off: tsoff,
+            ..route_open(net, t.raddr, t.laddr, self.oif())
+        };
+        let syn = SegIn {
+            seq: s.seq.wrapping_sub(1),
+            ..*s
+        };
+        let opts = *self.listen_opts.lock();
+        let lim = limits(&opts, self.child_caps());
+        let req = Request::with(&syn, r, mss, &o, &c, &lim, Some(u32::from(mss)));
+        self.cookie_child(s, skb, t, &req, o, now);
         None
     }
 
@@ -1601,13 +1626,15 @@ impl TcpSock {
     /// it, then tcp_child_process feeds it the ACK, which completes the
     /// handshake and wakes the listener). A tuple already in ehash drops
     /// it silently (inet_ehash_nolisten's found_dup_sk)
-    fn cookie_child(&self, s: &SegIn, skb: Box<SkBuff>, t: Tuple, req: &syncookies::Req, now: u64) {
-        let syn = req.syn(s);
-        let o = Open {
-            iss: s.ack.wrapping_sub(1),
-            ts_off: req.tsoff,
-            ..route_open(&self.sk.net, t.raddr, t.laddr, self.oif())
-        };
+    fn cookie_child(
+        &self,
+        s: &SegIn,
+        skb: Box<SkBuff>,
+        t: Tuple,
+        req: &Request,
+        o: Open,
+        now: u64,
+    ) {
         let opts = *self.listen_opts.lock();
         let caps = self.child_caps();
         let ack_opt = save_ip_opts(&self.sk.net, &skb);
@@ -1625,7 +1652,7 @@ impl TcpSock {
         };
         self.init_child_cb(&mut g.cb, opts, caps);
         g.cb.ext_hdr_len = ack_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
-        g.cb.cookie_open(&syn, o, now);
+        g.cb.cookie_open(req, o, s.wnd, now);
         if !self.sk.net.tcp.hash(t, &eh) {
             return;
         }
