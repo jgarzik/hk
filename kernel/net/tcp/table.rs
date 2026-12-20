@@ -13,7 +13,9 @@
 //!   namespace, tuple and owner; a socket entering TIME_WAIT is
 //!   replaced by its entry under the bucket's one lock.
 //! - `lhash`: listeners by (namespace, local port), an hlist_nulls RCU
-//!   chain per bucket (Linux lhash2; address and device scored).
+//!   chain per bucket (Linux lhash2; address and device scored). Those
+//!   with SO_REUSEPORT at one address form a group (`TcpSock.reuse`),
+//!   whose member a flow hash picks.
 //! - `bhash`: bind buckets (Linux inet_bind_bucket) by (namespace,
 //!   local port) holding the port's owners (bound, listening, connected
 //!   and TIME_WAIT sockets; a listener's child from its handshake's
@@ -38,7 +40,8 @@
 //! thread context; Linux inet_ehash_lockp, ilb2->lock). Order: bhash
 //! chain -> bind bucket owners -> ehash bucket; `Inet.addr`
 //! of candidates is read under the bhash locks and under RCU, and a
-//! TIME_WAIT entry's `inner` under a bhash chain (`check_established`).
+//! TIME_WAIT entry's `inner` under a bhash chain (`check_established`);
+//! lhash bucket -> `REUSEPORT_LOCK`.
 //! Socket locks (`TcpSock.lock`, owner or slock) are never taken under a
 //! table lock (callers may hold their own).
 
@@ -57,6 +60,8 @@ use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::inet::port::{self, BindInfo, Flow, Parity};
 use crate::net::ipv4::{IPPROTO_TCP, Ipv4Addr};
+use crate::net::sock::sf;
+use crate::net::sock_reuseport;
 use crate::sync::rcu::RcuPuts;
 use crate::util::error::KernelError;
 use crate::util::hlist_nulls::{NullsGuard, NullsHead, NullsLink};
@@ -779,54 +784,100 @@ impl TcpTables {
 
     // --- listeners -------------------------------------------------------------
 
-    /// Hash a listener on `port` (Linux __inet_hash into lhash2)
-    pub fn listen_add(&self, port: u16, s: Arc<TcpSock>) {
-        tcp_inuse(&s, true);
-        self.lhead(port).lock().add_head_rcu(s);
+    /// Hash the listener `s`, joining or starting a group if it has
+    /// SO_REUSEPORT (Linux inet_hash into lhash2); fails if the group
+    /// has no memory
+    pub fn listen_add(&self, s: &Arc<TcpSock>) -> Result<(), KernelError> {
+        let mut g = self.lhead(s.inet.get().sport).lock();
+        if s.sk.flag(sf::REUSEPORT) {
+            self.reuseport_add(&g, s)?;
+        }
+        g.add_head_rcu(s.clone());
+        tcp_inuse(s, true);
+        Ok(())
     }
 
-    /// Unhash a listener (Linux inet_unhash)
+    /// Join the group of a listener with the same owner, device, address
+    /// and port, or start one (Linux inet_reuseport_add_sock)
+    fn reuseport_add(
+        &self,
+        g: &NullsGuard<'_, SkLhash>,
+        s: &Arc<TcpSock>,
+    ) -> Result<(), KernelError> {
+        let a = s.inet.get();
+        let peer = g.find(|o| {
+            let b = o.inet.get();
+            self.mine_sk(o)
+                && (b.sport, b.rcv_saddr) == (a.sport, a.rcv_saddr)
+                && o.sk.flag(sf::REUSEPORT)
+                && o.sk.cred.euid == s.sk.cred.euid
+                && o.sk.bound_dev_if() == s.sk.bound_dev_if()
+        });
+        let mut o = sock_reuseport::lock();
+        match peer {
+            Some(p) => s.reuse.add(s, &p.reuse, &mut o),
+            None => s.reuse.alloc(s, &mut o),
+        }
+    }
+
+    /// Unhash a listener (Linux inet_unhash), out of its group first
     pub fn listen_del(&self, port: u16, s: &Arc<TcpSock>) {
         let mut g: NullsGuard<'_, SkLhash> = self.lhead(port).lock();
+        if !s.reuse.is_none() {
+            s.reuse.detach(s, &mut sock_reuseport::lock());
+        }
         if let Some(u) = g.del_rcu(s) {
             u.defer();
             tcp_inuse(s, false);
         }
     }
 
-    /// Listener for a segment to `daddr:port` received on `dif` (Linux
-    /// __inet_lookup_listener under RCU: the bound address must match or
-    /// be the wildcard, exact matches win; a bound device must match)
-    pub fn listener(&self, daddr: Ipv4Addr, port: u16, dif: u32) -> Option<Arc<TcpSock>> {
+    /// Listener for a segment of `t`, received on `dif` (Linux
+    /// __inet_lookup_listener under RCU): one bound to the address wins
+    /// over any wildcard one
+    pub fn listener(&self, t: &Tuple, dif: u32) -> Option<Arc<TcpSock>> {
+        self.listener_at(t, t.laddr, dif)
+            .or_else(|| self.listener_at(t, Ipv4Addr::default(), dif))
+    }
+
+    /// The best listener bound to `addr`, or the member of its
+    /// SO_REUSEPORT group that the flow hash picks (Linux
+    /// inet_lhash2_lookup, inet_lookup_reuseport)
+    fn listener_at(&self, t: &Tuple, addr: Ipv4Addr, dif: u32) -> Option<Arc<TcpSock>> {
+        // Linux compute_score
         let score = |s: &TcpSock| -> i32 {
             let a = s.inet.get();
             let dev = s.sk.bound_dev_if();
             if !self.mine_sk(s)
-                || a.sport != port
-                || (!a.rcv_saddr.is_unspecified() && a.rcv_saddr != daddr)
+                || (a.sport, a.rcv_saddr) != (t.lport, addr)
                 || (dev != 0 && dev != dif)
             {
-                return -1;
+                return 0;
             }
-            // Linux compute_score: the address's hash chain is searched
-            // before INADDR_ANY's, then the device and the CPU count
-            i32::from(!a.rcv_saddr.is_unspecified()) * 4
-                + i32::from(dev != 0)
-                + i32::from(s.sk.on_incoming_cpu())
+            1 + i32::from(dev != 0) + i32::from(s.sk.on_incoming_cpu())
         };
-        let head = self.lhead(port);
+        let head = self.lhead(t.lport);
         let g = crate::sync::rcu::read_lock();
         loop {
             // One pass, each listener scored once: a bind or
             // SO_BINDTODEVICE racing this lookup cannot make a second
-            // look miss the winner (Linux inet_lhash2_lookup)
+            // look miss the winner
             let mut best: Option<(i32, Arc<TcpSock>)> = None;
             let mut it = head.iter_rcu(&g);
             for e in it.by_ref() {
-                let sc = score(e.get());
-                if sc >= 0 && best.as_ref().is_none_or(|b| sc > b.0) {
-                    best = Some((sc, e.arc()));
+                let s = e.get();
+                let sc = score(s);
+                if sc <= best.as_ref().map_or(0, |b| b.0) {
+                    continue;
                 }
+                // A listener leaves its group before it can connect
+                let hash = || ehashfn(self.id(), t) as u32;
+                if s.sk.flag(sf::REUSEPORT)
+                    && let Some((r, _)) = s.reuse.select(hash(), &g, |_| false)
+                {
+                    return Some(r.arc());
+                }
+                best = Some((sc, e.arc()));
             }
             if it.ended_at() == Some(head.nulls()) {
                 return best.map(|b| b.1);

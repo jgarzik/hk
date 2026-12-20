@@ -14,7 +14,8 @@
 //!
 //! `REUSEPORT_LOCK` (spin, Linux reuseport_lock, one for every group)
 //! orders all joins, leaves and has_conns updates, inside the
-//! protocol's table lock (Linux: hslot lock -> reuseport_lock). A
+//! protocol's table lock (UDP's port slot, a TCP listener's lhash
+//! bucket; Linux: hslot or ilb2 lock -> reuseport_lock). A
 //! bigger array is allocated under it with GFP_ATOMIC, as Linux
 //! reuseport_grow does; a leave never allocates. Readers pick a member
 //! under `rcu::read_lock` (a slot read mid-leave may be empty or hold

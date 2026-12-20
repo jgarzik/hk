@@ -121,7 +121,11 @@ made, or from its last timer (`cfg`, `run_timers` in `net/tcp/mod.rs`);
 Linux reads them at each use, on the send and ACK paths too.
 There is no tcp_abort_on_overflow sysctl (tcp_check_req: a completed
 handshake that finds the accept queue full is reset instead of dropped),
-and no reuseport migration of requests (net.ipv4.tcp_migrate_req).
+and no reuseport migration of requests (net.ipv4.tcp_migrate_req): a
+listener that closes takes its requests and unaccepted connections
+along. SO_REUSEPORT groups, UDP's and TCP's, pick by flow hash or
+SO_INCOMING_CPU only: there is no SO_ATTACH_REUSEPORT_CBPF or _EBPF
+(Linux reuseport_attach_prog).
 
 r8169 takes linear skbs only, each checksummed by the stack (Linux
 rtl8169_tso_csum_v2 and rtl8169_xmit_frags, with their per-chip quirks).

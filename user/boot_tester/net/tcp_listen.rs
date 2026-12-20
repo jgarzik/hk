@@ -45,14 +45,23 @@
 //!   is dropped without an answer, and the write then connects (Linux
 //!   DEFER_CONNECT in tcp_rcv_state_process; CVE-2026-143199: 6.8 takes
 //!   the SYN, so it may)
+//! - TCP_REUSEPORT: listeners sharing an address and port with
+//!   SO_REUSEPORT each get some of many connections, and one that
+//!   closes gets no more; one bound to the address wins over a wildcard
+//!   group (Linux inet_lhash2_lookup, inet_lookup_reuseport)
+//! - TCP_REUSEPORT_CPU: of such listeners the one whose SO_INCOMING_CPU
+//!   is the receiving CPU gets the connection (Linux
+//!   reuseport_select_sock_by_hash)
 
 use core::ffi::CStr;
 use hk_syscall::{
-    AF_INET, IPPROTO_TCP, SO_LINGER, SO_RCVTIMEO, SO_SNDBUF, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM,
-    TCP_DEFER_ACCEPT, TCP_FASTOPEN, TCP_FASTOPEN_CONNECT, TCP_FASTOPEN_KEY, TCP_INFO, TCP_MAXSEG,
-    sys_accept, sys_getsockopt, sys_listen, sys_setsockopt, sys_socket,
+    AF_INET, IPPROTO_TCP, SO_INCOMING_CPU, SO_LINGER, SO_RCVTIMEO, SO_REUSEPORT, SO_SNDBUF,
+    SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, TCP_DEFER_ACCEPT, TCP_FASTOPEN, TCP_FASTOPEN_CONNECT,
+    TCP_FASTOPEN_KEY, TCP_INFO, TCP_MAXSEG, sys_accept, sys_getsockopt, sys_listen, sys_setsockopt,
+    sys_socket,
 };
 
+use crate::arch::fpu::{cpus, pin};
 use crate::harness::T;
 use crate::helpers::{host_mode, skip};
 use crate::net::sk::*;
@@ -73,6 +82,8 @@ pub fn run_tests() {
     test_fastopen_keys();
     test_fastopen_client();
     test_fastopen_deferred();
+    test_reuseport();
+    test_reuseport_cpu();
 }
 
 /// SYN options: MSS 1460, SACK permitted, timestamps (`tsval`, 0),
@@ -676,5 +687,99 @@ fn test_fastopen_deferred() {
     close(c);
     close(l);
     write_file(TFO, &old[..n as usize - 1]);
+    t.done();
+}
+
+/// A nonblocking listener on `ip`:`p` (0: any port) with SO_REUSEPORT
+fn shared(t: &mut T, ip: [u8; 4], p: u16) -> i32 {
+    let l = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
+    t.eq(b"reuseport", setint(l, SO_REUSEPORT, 1), 0);
+    t.eq(b"bind", bind(l, ip, p), 0);
+    t.eq(b"listen", sys_listen(l, 128), 0);
+    l
+}
+
+/// Open and drop `n` connections to 127.0.0.1:`p`: how many each of
+/// `ls` gets
+fn spread<const N: usize>(ls: [i32; N], p: u16, n: i64) -> [i64; N] {
+    let mut c = [-1i32; 64];
+    for fd in c.iter_mut().take(n as usize) {
+        *fd = tcp();
+        connect(*fd, LO, p);
+    }
+    let mut got = [0i64; N];
+    let t0 = now_ms();
+    while got.iter().sum::<i64>() < n && now_ms() - t0 < 5000 {
+        for (k, &l) in ls.iter().enumerate() {
+            poll1(l, 1, 10);
+            loop {
+                let a = sys_accept(l) as i32;
+                if a < 0 {
+                    break;
+                }
+                got[k] += 1;
+                abort(a);
+            }
+        }
+    }
+    for fd in c.into_iter().take(n as usize) {
+        abort(fd);
+    }
+    got
+}
+
+fn test_reuseport() {
+    let mut t = T::new(b"TCP_REUSEPORT");
+    let a = shared(&mut t, LO, 0);
+    let p = port(a);
+    let [b, c, d] = [p; 3].map(|p| shared(&mut t, LO, p));
+    let got = spread([a, b, c, d], p, 64);
+    t.eq(b"all came", got.iter().sum(), 64);
+    let least = got.into_iter().min().unwrap_or(0);
+    t.ok(b"each got some", least > 0, least);
+    close(b);
+    let got = spread([a, c, d], p, 64);
+    t.eq(b"all came to the others", got.iter().sum(), 64);
+    let least = got.into_iter().min().unwrap_or(0);
+    t.ok(b"each other got some", least > 0, least);
+    // The last to listen, which a lookup meets first
+    let w = shared(&mut t, ANY, p);
+    let x = shared(&mut t, ANY, p);
+    let got = spread([a, c, d, w, x], p, 32);
+    t.eq(b"none to a wildcard", got[3] + got[4], 0);
+    for fd in [a, c, d] {
+        close(fd);
+    }
+    let got = spread([w, x], p, 64);
+    t.eq(b"all came to the wildcards", got.iter().sum(), 64);
+    t.ok(b"both got some", got[0] > 0 && got[1] > 0, got[0]);
+    close(w);
+    close(x);
+    t.done();
+}
+
+/// Loopback receives on the sender's CPU
+fn test_reuseport_cpu() {
+    let mut t = T::new(b"TCP_REUSEPORT_CPU");
+    let all = cpus();
+    let a = shared(&mut t, LO, 0);
+    let p = port(a);
+    let b = shared(&mut t, LO, p);
+    let cpu = all.trailing_zeros() as i32;
+    t.ok(b"pin", pin(1 << cpu), 0);
+    for (on, off) in [(a, b), (b, a)] {
+        t.eq(b"name this CPU", setint(on, SO_INCOMING_CPU, cpu), 0);
+        t.eq(b"name another", setint(off, SO_INCOMING_CPU, cpu + 1), 0);
+        let got = spread([on, off], p, 16);
+        t.eq(b"its listener", got[0], 16);
+    }
+    for fd in [a, b] {
+        t.eq(b"name none", setint(fd, SO_INCOMING_CPU, -1), 0);
+    }
+    let got = spread([a, b], p, 64);
+    t.ok(b"spread", got[0] > 0 && got[1] > 0, got[0]);
+    pin(all);
+    close(a);
+    close(b);
     t.done();
 }

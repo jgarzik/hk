@@ -202,6 +202,6 @@ pub(crate) fn one(
     let e = net
         .tcp
         .lookup(t)
-        .or_else(|| net.tcp.listener(t.laddr, t.lport, dif).map(Ent::Sk))?;
+        .or_else(|| net.tcp.listener(t, dif).map(Ent::Sk))?;
     Some(f(&entry(&e)))
 }

@@ -113,6 +113,7 @@ use crate::net::msg::{
 };
 use crate::net::skb::SkBuff;
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
+use crate::net::sock_reuseport::{self, ReuseCb};
 use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SO_KEEPALIVE, SO_RCVLOWAT,
     SOCK_STREAM, SOL_SOCKET, shut_bits,
@@ -354,6 +355,9 @@ pub struct TcpSock {
     /// Its own Fast Open keys (TCP_FASTOPEN_KEY; Linux fastopenq.ctx);
     /// leaf
     fastopen_ctx: Mutex<Option<fastopen::Ctx>>,
+    /// A listener's SO_REUSEPORT group (Linux sk_reuseport_cb): joined
+    /// and left under the socket lock and its lhash bucket's
+    reuse: ReuseCb<TcpSock>,
     me: Weak<TcpSock>,
 }
 
@@ -649,6 +653,7 @@ impl TcpSock {
             synq_overflow_ts: AtomicU32::new(0),
             synflood_warned: AtomicBool::new(false),
             fastopen_ctx: Mutex::new(None),
+            reuse: ReuseCb::new(),
             me: me.clone(),
         })
     }
@@ -2344,7 +2349,7 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
             // listener takes the tuple over, else the entry ACKs it
             // (Linux do_time_wait TCP_TW_SYN)
             Some(Ent::Tw(tw)) => match tw.rcv(skb, now) {
-                Some(skb) => match net.tcp.listener(daddr, t.lport, dif) {
+                Some(skb) => match net.tcp.listener(&t, dif) {
                     Some(l) => {
                         tw.kill();
                         return l.listen_rcv(skb, t, dev.as_ref());
@@ -2359,7 +2364,7 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
             None => break skb,
         }
     };
-    if let Some(l) = net.tcp.listener(daddr, t.lport, dif) {
+    if let Some(l) = net.tcp.listener(&t, dif) {
         return l.listen_rcv(skb, t, dev.as_ref());
     }
     // No socket: reset (never answer a RST)
@@ -3077,7 +3082,13 @@ impl ProtoOps for TcpSock {
         // (Linux tcp_conn_request reads the listener itself)
         *self.listen_opts.lock() = g.cb.opts;
         let port = self.inet.get().sport;
-        self.sk.net.tcp.listen_add(port, me);
+        if let Err(e) = self.sk.net.tcp.listen_add(&me) {
+            // Linux inet_csk_listen_start: closed, its port kept
+            g.cb.state = TcpState::Closed;
+            self.sk.set_flag(sf::ACCEPTCONN, false);
+            drop(self.take_queue());
+            return Err(e);
+        }
         // Debug and LOCKDEP builds: a listener owns its port in bhash.
         // Checked here, as the owner (a close cannot race it), not on
         // the lockless SYN path, where one can
@@ -3292,6 +3303,15 @@ impl ProtoOps for TcpSock {
 
     fn has_set_peek_off(&self) -> bool {
         true
+    }
+
+    fn set_incoming_cpu(&self, val: i32) {
+        let _g = self.lock_sock();
+        if self.reuse.is_none() {
+            return self.sk.set_incoming_cpu(val);
+        }
+        self.reuse
+            .set_incoming_cpu(self, val, &sock_reuseport::lock());
     }
 }
 
