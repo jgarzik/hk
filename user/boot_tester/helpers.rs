@@ -2,6 +2,7 @@
 
 use crate::path::Path;
 use core::ffi::CStr;
+use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use hk_syscall::{
@@ -401,6 +402,18 @@ pub fn print(s: &[u8]) {
 pub fn println(s: &[u8]) {
     print(s);
     print(b"\n");
+}
+
+/// Say where a panic was: as a failure, since the tests that would have
+/// followed in the process print nothing
+pub fn print_panic(info: &PanicInfo<'_>) {
+    print(b"PANIC:FAIL at ");
+    if let Some(l) = info.location() {
+        print(l.file().as_bytes());
+        print(b":");
+        print_num(i64::from(l.line()));
+    }
+    println(b"");
 }
 
 /// Print a number in decimal

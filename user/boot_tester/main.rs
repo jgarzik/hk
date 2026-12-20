@@ -109,8 +109,8 @@ extern "C" fn rust_start() -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    print(b"PANIC!");
+fn panic(info: &PanicInfo) -> ! {
+    helpers::print_panic(info);
     sys_exit(1);
 }
 
