@@ -45,7 +45,7 @@
 //!   thread context only (sendmsg, recvmsg, release); held while the
 //!   cursor reads table snapshots and while its part is queued.
 //!   `NlSock.running` (Linux cb_running) mirrors whether a dump is set,
-//!   written under it, read lock-free by poll.
+//!   written under it, read lock-free by readers.
 //! - `NlSock.rxq`: an `SkbQueue` (spin), thread context only, leaf.
 //!   Senders (notifications under RTNL, requests, peers, dump steps)
 //!   build the skb and its `Arc` before it, push, and wake `wq` after
@@ -899,14 +899,11 @@ impl NlSock {
         (r == 0 || r + ts <= self.sk.rcvbuf() as usize) && !self.congested.load(Ordering::Acquire)
     }
 
-    /// Something to read (or an error to report)
-    /// (a pending dump part counts: recv produces it)
+    /// Something to read, or an error to report (Linux datagram_poll). A
+    /// running dump does not count: it goes on only after a message was
+    /// read.
     pub fn readable(&self) -> bool {
-        // Separate statements: never hold rxq while taking dump (order
-        // is dump -> rxq)
-        let queued = !self.rxq.is_empty();
-        let dumping = self.running.load(Ordering::Acquire);
-        queued || dumping || self.sk.has_err()
+        !self.rxq.is_empty() || self.sk.has_err()
     }
 
     pub fn has_error(&self) -> bool {
@@ -945,11 +942,6 @@ impl NlSock {
                 self.dump_more();
                 return Ok(skb);
             }
-            // Never wait on an empty queue while a dump is pending: its
-            // next part always fits an empty buffer
-            if self.dump_step()? {
-                continue;
-            }
             timeo = self.sk.wait(timeo, || self.readable())?;
         }
     }
@@ -965,7 +957,8 @@ impl NlSock {
 
     /// Start a dump (Linux netlink_dump_start): EBUSY while one runs;
     /// the first part is queued now, the rest as the reader drains.
-    /// Without memory for it the dump does not start.
+    /// ENOBUFS without room or memory for it; the dump runs all the same
+    /// and goes on after the next message read.
     pub fn dump_start(&self, cb: Box<dyn DumpCb>, seq: u32) -> Result<(), KernelError> {
         {
             let mut d = self.dump.lock();
@@ -980,10 +973,10 @@ impl NlSock {
             });
             self.running.store(true, Ordering::Release);
         }
-        self.dump_step().map(drop).inspect_err(|_| self.dump_end())
+        self.dump_step()
     }
 
-    /// Forget the running dump
+    /// Forget the running dump (release)
     fn dump_end(&self) {
         let dump = {
             let mut d = self.dump.lock();
@@ -993,9 +986,9 @@ impl NlSock {
         drop(dump);
     }
 
-    /// Continue a running dump once at most half the buffer is used; no
-    /// memory for a part is the next read's ENOBUFS, and the dump goes
-    /// on after it
+    /// Continue a running dump after a message was read, once at most
+    /// half the buffer is used (Linux netlink_recvmsg); no room or
+    /// memory for a part is the next read's ENOBUFS
     fn dump_more(&self) {
         let half = self.sk.rcvbuf() as usize / 2;
         if self.rmem.load(Ordering::Acquire) <= half
@@ -1026,15 +1019,14 @@ impl NlSock {
     /// Queue the next part of the running dump if it fits; ends with
     /// NLMSG_DONE carrying 0 or the dump's error (Linux netlink_dump)
     ///
-    /// Always makes progress when it runs: a part holds at least one
-    /// object (even one larger than rcvbuf, admitted into an empty
-    /// buffer like Linux's first skb) or ends the dump, and the cursor
-    /// only moves forward, so objects removed mid-dump cannot stall it.
-    /// Returns whether a part was made; ENOBUFS, the dump unchanged, if
-    /// there is no memory for one.
-    fn dump_step(&self) -> Result<bool, KernelError> {
+    /// A part holds at least one object (even one larger than rcvbuf,
+    /// admitted while any room is left, like Linux) or ends the dump,
+    /// and the cursor only moves forward, so objects removed mid-dump
+    /// cannot stall it. ENOBUFS, the dump unchanged, if there is no room
+    /// in the receive buffer or no memory for one.
+    fn dump_step(&self) -> Result<(), KernelError> {
         if !self.running.load(Ordering::Acquire) {
-            return Ok(false);
+            return Ok(());
         }
         // All memory before the cursor moves: nothing filled is lost
         let no_room = |_| KernelError::NoBufferSpace;
@@ -1042,11 +1034,10 @@ impl NlSock {
         let mut arc = try_arc_gfp(kernel_skb(Vec::new(), 0), Gfp::KERNEL).map_err(no_room)?;
         let mut d = self.dump.lock();
         let Some(st) = d.as_mut() else {
-            return Ok(false);
+            return Ok(());
         };
-        let r = self.rmem.load(Ordering::Acquire);
-        if r != 0 && r >= self.sk.rcvbuf() as usize {
-            return Ok(false);
+        if self.rmem.load(Ordering::Acquire) >= self.sk.rcvbuf() as usize {
+            return Err(KernelError::NoBufferSpace);
         }
         if st.part(self, &mut NlBuf::new(&mut buf, size)) {
             *d = None;
@@ -1066,7 +1057,7 @@ impl NlSock {
         }
         drop(d);
         self.sk.data_ready();
-        Ok(true)
+        Ok(())
     }
 
     /// Send `data` to `dst` from this socket with the sender's `creds`

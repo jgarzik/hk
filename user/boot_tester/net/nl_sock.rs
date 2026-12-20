@@ -14,6 +14,9 @@
 //! - NL_ACK_CONTROL: control messages that ask get an ACK
 //! - NL_GENL_GROUP: a generic netlink group no family owns is ENOENT to
 //!   join and left out of a bind
+//! - NL_DUMP_STALL: a dump that finds no room in the receive buffer
+//!   waits for a message to be read; meanwhile reads of the empty queue
+//!   fail or sleep, poll reports nothing, and SIGKILL ends a reader
 
 use core::ffi::CStr;
 use hk_syscall::Opt;
@@ -21,10 +24,10 @@ use hk_syscall::{IoIn, MsgOut};
 
 use hk_syscall::{
     MqAttr, NETLINK_ADD_MEMBERSHIP, NETLINK_LIST_MEMBERSHIPS, NETLINK_LISTEN_ALL_NSID,
-    NETLINK_NO_ENOBUFS, SO_RCVBUF, SOCK_RAW, SigEvent, SigVal, sys_bind, sys_close, sys_connect,
-    sys_exit, sys_fork, sys_getsockname, sys_getsockopt, sys_kill, sys_mq_notify, sys_mq_open,
-    sys_mq_unlink, sys_recv, sys_recvfrom, sys_sendmsg, sys_sendto, sys_setsockopt, sys_socket,
-    sys_wait4,
+    NETLINK_NO_ENOBUFS, POLLIN, SO_RCVBUF, SOCK_RAW, SigEvent, SigVal, sys_bind, sys_close,
+    sys_connect, sys_exit, sys_fork, sys_getsockname, sys_getsockopt, sys_kill, sys_mq_notify,
+    sys_mq_open, sys_mq_unlink, sys_recv, sys_recvfrom, sys_sendmsg, sys_sendto, sys_setsockopt,
+    sys_socket, sys_wait4,
 };
 
 use crate::harness::{T, fail_why};
@@ -56,6 +59,7 @@ pub fn run_tests() {
     mcast_port();
     ack_control();
     genl_group();
+    dump_stall();
 }
 
 fn sock(proto: i32) -> i32 {
@@ -351,5 +355,102 @@ fn genl_group() {
     t.eq(b"bind", sys_bind(fd, &a), 0);
     t.eq(b"members", i64::from(members(fd)), i64::from(ctrl));
     sys_close(fd as u64);
+    t.done();
+}
+
+/// Reap `pid`: its exit code, or None if it still runs after 2 s
+fn reap(pid: i64) -> Option<i64> {
+    const WNOHANG: i32 = 1;
+    let mut st = 0i32;
+    for _ in 0..200 {
+        if sys_wait4(pid, Some(&mut st), WNOHANG, None) == pid {
+            return Some(i64::from(st >> 8 & 0xff));
+        }
+        msleep(10);
+    }
+    None
+}
+
+/// Ask for a dump of the links as request `seq`
+fn ask_links(fd: i32, seq: u32) -> i64 {
+    let mut m = [0u8; 32];
+    m[0] = 32;
+    m[4..6].copy_from_slice(&RTM_GETLINK.to_ne_bytes());
+    m[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+    m[8..12].copy_from_slice(&seq.to_ne_bytes());
+    send(fd, &m, 0, 0)
+}
+
+/// Reads of `rx`, full but with an empty queue: the first check that
+/// failed, or 0
+fn stalled_reads(rx: i32) -> u64 {
+    let read = || recv(rx, &mut [0u8; 64]);
+    let quiet = || crate::net::sk::poll1(rx, POLLIN, 0).0 == 0;
+    let steps: [&dyn Fn() -> bool; 9] = [
+        &|| ask_links(rx, 1) == 32,
+        // The dump's ENOBUFS does not fit either: an overrun
+        &|| read() == ENOBUFS,
+        &|| read() == EAGAIN,
+        &|| read() == EAGAIN,
+        &quiet,
+        // The dump still runs: EBUSY, which does not fit
+        &|| ask_links(rx, 2) == 32,
+        &|| read() == ENOBUFS,
+        &|| read() == EAGAIN,
+        &quiet,
+    ];
+    let bad = steps.into_iter().position(|f| !f());
+    bad.map_or(0, |i| i as u64 + 1)
+}
+
+/// The cookies of `charger` come back as messages when it dies; reading
+/// them makes room and the first dump goes on. True if its links came.
+fn dump_resumes(rx: i32) -> bool {
+    let buf = &mut *rxbuf();
+    for _ in 0..200 {
+        let n = recv(rx, buf);
+        if n < 0 {
+            return false;
+        }
+        let mut link = false;
+        if n > 32 {
+            each_msg(&buf[..n as usize], &mut |m| {
+                link |= m.ty == RTM_NEWLINK && m.seq == 1;
+            });
+        }
+        if link {
+            return true;
+        }
+    }
+    false
+}
+
+fn dump_stall() {
+    let mut t = T::new(b"NL_DUMP_STALL");
+    let rx = bound(NETLINK_ROUTE);
+    let pid = charger(rx);
+    msleep(300);
+    rcvbuf(rx, 0);
+    // In children: a read that never ends must not take the tests along
+    let reader = sys_fork();
+    if reader == 0 {
+        sys_exit(stalled_reads(rx));
+    }
+    let step = reap(reader);
+    if !t.eq(b"stalled reads", step.unwrap_or(-1), 0) && step.is_none() {
+        sys_kill(reader, SIGKILL);
+        return;
+    }
+    let sleeper = sys_fork();
+    if sleeper == 0 {
+        sys_exit(sys_recv(rx, &mut [0u8; 64], 0).unsigned_abs());
+    }
+    msleep(100);
+    t.eq(b"kill", sys_kill(sleeper, SIGKILL), 0);
+    // Killed, not exited
+    t.eq(b"killed", reap(sleeper).unwrap_or(-1), 0);
+    kill(pid);
+    t.ok(b"resumes", dump_resumes(rx), 0);
+    sys_close(rx as u64);
     t.done();
 }
