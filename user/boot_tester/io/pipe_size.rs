@@ -18,12 +18,10 @@ use crate::harness::{R, check, report_r};
 use crate::proc::sysctl::{read_file, write_file};
 use core::ffi::CStr;
 use hk_syscall::{
-    CapUserData, CapUserHeader, O_RDONLY, sys_capget, sys_capset, sys_close, sys_exit, sys_fcntl,
-    sys_fork, sys_open, sys_pipe2, sys_read, sys_wait4, sys_write,
+    CapUserData, CapUserHeader, F_GETPIPE_SZ, F_SETPIPE_SZ, O_RDONLY, sys_capget, sys_capset,
+    sys_close, sys_exit, sys_fcntl, sys_fork, sys_open, sys_pipe2, sys_read, sys_wait4, sys_write,
 };
 
-const F_SETPIPE_SZ: i32 = 1031;
-const F_GETPIPE_SZ: i32 = 1032;
 const O_NONBLOCK: u32 = 0o4000;
 const EAGAIN: i64 = -11;
 const EBADF: i64 = -9;

@@ -7,15 +7,15 @@ use crate::harness::verdict;
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, Timespec, sys_close, sys_execve, sys_exit, sys_fork,
-    sys_kill, sys_nanosleep, sys_open, sys_openat, sys_pipe2, sys_prctl, sys_pread64, sys_read,
-    sys_readlink, sys_readlinkat, sys_setresuid, sys_setuid, sys_wait4, sys_write,
+    O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, PR_SET_DUMPABLE, Timespec, sys_close, sys_execve,
+    sys_exit, sys_fork, sys_kill, sys_nanosleep, sys_open, sys_openat, sys_pipe2, sys_prctl,
+    sys_pread64, sys_read, sys_readlink, sys_readlinkat, sys_setresuid, sys_setuid, sys_wait4,
+    sys_write,
 };
 
 const EACCES: i64 = -13;
 const ESRCH: i64 = -3;
 const NOBODY: u64 = 65534;
-const PR_SET_DUMPABLE: i32 = 4;
 const SIGKILL: u32 = 9;
 
 pub fn run_tests() {

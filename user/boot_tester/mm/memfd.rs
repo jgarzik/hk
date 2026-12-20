@@ -19,9 +19,10 @@ use crate::harness::T;
 use crate::helpers::read_file;
 use crate::path::Path;
 use hk_syscall::{
-    MAP_PRIVATE, MAP_SHARED, O_RDONLY, PROT_READ, PROT_WRITE, Stat, sys_close, sys_exit,
-    sys_fallocate, sys_fchmod, sys_fcntl, sys_fork, sys_fstat, sys_ftruncate, sys_memfd_create,
-    sys_mmap, sys_mprotect, sys_munmap, sys_open, sys_pwrite64, sys_readlink, sys_wait4, sys_write,
+    F_ADD_SEALS, F_GET_SEALS, F_GETFD, F_GETFL, MAP_PRIVATE, MAP_SHARED, O_RDONLY, PROT_READ,
+    PROT_WRITE, Stat, sys_close, sys_exit, sys_fallocate, sys_fchmod, sys_fcntl, sys_fork,
+    sys_fstat, sys_ftruncate, sys_memfd_create, sys_mmap, sys_mprotect, sys_munmap, sys_open,
+    sys_pwrite64, sys_readlink, sys_wait4, sys_write,
 };
 
 const MFD_CLOEXEC: u32 = 1;
@@ -29,10 +30,6 @@ const MFD_ALLOW_SEALING: u32 = 2;
 const MFD_HUGETLB: u32 = 4;
 const MFD_NOEXEC_SEAL: u32 = 8;
 const MFD_EXEC: u32 = 0x10;
-const F_ADD_SEALS: i32 = 1033;
-const F_GET_SEALS: i32 = 1034;
-const F_GETFD: i32 = 1;
-const F_GETFL: i32 = 3;
 const SEAL: u64 = 1;
 const SHRINK: u64 = 2;
 const GROW: u64 = 4;

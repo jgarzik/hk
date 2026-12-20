@@ -13,6 +13,7 @@ use crate::harness::verdict_detail;
 use core::ffi::CStr;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
+    PR_GET_DUMPABLE, PR_SET_DUMPABLE, PR_SET_KEEPCAPS, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG,
     RLimit, sys_capget, sys_capset, sys_chmod, sys_chown, sys_clone, sys_close, sys_execve,
     sys_execveat, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_personality, sys_pipe2,
     sys_prctl, sys_ptrace, sys_read, sys_rmdir, sys_setresgid, sys_setresuid, sys_setrlimit,
@@ -23,11 +24,6 @@ const UID: u32 = 1000;
 const GID: u32 = 1000;
 const SGID: u32 = 1234;
 const NONROOT_UID: u32 = 2000;
-const PR_SET_PDEATHSIG: i32 = 1;
-const PR_GET_DUMPABLE: i32 = 3;
-const PR_SET_DUMPABLE: i32 = 4;
-const PR_SET_KEEPCAPS: i32 = 8;
-const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const MS_NOSUID: u64 = 2;
 const CLONE_FS: u64 = 0x200;
 const CLONE_NEWNS: u64 = 0x2_0000;

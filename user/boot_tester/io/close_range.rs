@@ -4,10 +4,10 @@
 
 use crate::harness::verdict;
 use hk_syscall::{
-    O_RDONLY, sys_clone, sys_close_range, sys_dup3, sys_exit, sys_fcntl, sys_open, sys_wait4,
+    F_GETFD, O_RDONLY, sys_clone, sys_close_range, sys_dup3, sys_exit, sys_fcntl, sys_open,
+    sys_wait4,
 };
 
-const F_GETFD: i32 = 1;
 const FD_CLOEXEC: i64 = 1;
 const CLONE_FILES: u64 = 0x400;
 const SIGCHLD: u64 = 17;

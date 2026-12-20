@@ -15,8 +15,9 @@ use crate::harness::verdict;
 use crate::mm::fork_mm::{join, spawn_thread, spawn_thread_ptid};
 use crate::path::Path;
 use hk_syscall::{
-    sys_close, sys_dup3, sys_execve, sys_exit, sys_exit_group, sys_faccessat, sys_fork, sys_getpid,
-    sys_getppid, sys_gettid, sys_pipe2, sys_prctl, sys_read, sys_wait4, sys_write,
+    PR_SET_CHILD_SUBREAPER, PR_SET_NAME, sys_close, sys_dup3, sys_execve, sys_exit, sys_exit_group,
+    sys_faccessat, sys_fork, sys_getpid, sys_getppid, sys_gettid, sys_pipe2, sys_prctl, sys_read,
+    sys_wait4, sys_write,
 };
 
 const AT_FDCWD: i32 = -100;
@@ -69,8 +70,7 @@ static mut GO: u32 = 0;
 /// The thread names itself, records its own tid and stays until the
 /// test is done
 extern "C" fn record(_: u64) -> ! {
-    const PR_SET_NAME: i32 = 15;
-    sys_prctl(PR_SET_NAME, b"bt-thread\0".as_ptr() as u64, 0, 0, 0);
+    sys_prctl(PR_SET_NAME, c"bt-thread", 0, 0, 0);
     unsafe { core::ptr::write_volatile(&raw mut SEEN, sys_gettid()) };
     while unsafe { core::ptr::read_volatile(&raw const GO) } == 0 {
         hk_syscall::sys_sched_yield();
@@ -180,7 +180,6 @@ fn exec_thread() {
 /// A child forks a grandchild and exits: the grandchild's parent is now
 /// this (subreaper) process, which can wait for it
 fn reparent() {
-    const PR_SET_CHILD_SUBREAPER: i32 = 36;
     let me = sys_getpid();
     sys_prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     let mut p = [0i32; 2];
@@ -239,7 +238,6 @@ extern "C" fn report_ppid(arg: u64) -> ! {
 /// leader, sees this (subreaper) process as its parent (Linux
 /// forget_original_parent reparents every thread)
 fn reparent_thread() {
-    const PR_SET_CHILD_SUBREAPER: i32 = 36;
     let me = sys_getpid();
     sys_prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     let (mut p, mut go, mut cx) = ([0i32; 2], [0i32; 2], [0i32; 2]);

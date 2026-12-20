@@ -11,9 +11,9 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_TIMERSLACK, PR_SET_DUMPABLE,
-    PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_TIMERSLACK, SUID_DUMP_DISABLE, SUID_DUMP_ROOT,
-    SUID_DUMP_USER, sys_prctl,
+    Cmd, Int, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_TIMERSLACK,
+    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_TIMERSLACK, SUID_DUMP_DISABLE,
+    SUID_DUMP_ROOT, SUID_DUMP_USER, sys_prctl,
 };
 
 /// Run all prctl tests
@@ -29,8 +29,8 @@ pub fn run_tests() {
 /// Test prctl set and get name
 fn test_prctl_set_get_name() {
     // Set thread name
-    let name = b"testthread\0";
-    let ret = sys_prctl(PR_SET_NAME, name.as_ptr() as u64, 0, 0, 0);
+    let name = c"testthread";
+    let ret = sys_prctl(PR_SET_NAME, name, 0, 0, 0);
     if ret != 0 {
         print(b"PRCTL_NAME:FAIL: set returned ");
         print_num(ret);
@@ -39,7 +39,7 @@ fn test_prctl_set_get_name() {
 
     // Get thread name
     let mut buf = [0u8; 16];
-    let ret = sys_prctl(PR_GET_NAME, buf.as_mut_ptr() as u64, 0, 0, 0);
+    let ret = sys_prctl(PR_GET_NAME, &mut buf, 0, 0, 0);
     if ret != 0 {
         print(b"PRCTL_NAME:FAIL: get returned ");
         print_num(ret);
@@ -68,8 +68,8 @@ fn test_prctl_set_get_name() {
 fn test_prctl_name_truncation() {
     // Set a name longer than 16 bytes (including null)
     // The kernel should truncate to 15 chars + null
-    let name = b"verylongnamehere123\0"; // 19 chars + null
-    let ret = sys_prctl(PR_SET_NAME, name.as_ptr() as u64, 0, 0, 0);
+    let name = c"verylongnamehere123"; // 19 chars + null
+    let ret = sys_prctl(PR_SET_NAME, name, 0, 0, 0);
     if ret != 0 {
         print(b"PRCTL_TRUNCATE:FAIL: set returned ");
         print_num(ret);
@@ -78,7 +78,7 @@ fn test_prctl_name_truncation() {
 
     // Get thread name
     let mut buf = [0u8; 16];
-    let ret = sys_prctl(PR_GET_NAME, buf.as_mut_ptr() as u64, 0, 0, 0);
+    let ret = sys_prctl(PR_GET_NAME, &mut buf, 0, 0, 0);
     if ret != 0 {
         print(b"PRCTL_TRUNCATE:FAIL: get returned ");
         print_num(ret);
@@ -242,7 +242,9 @@ fn test_prctl_timerslack() {
 /// Test prctl with invalid option returns EINVAL
 fn test_prctl_einval() {
     // Use an invalid/unsupported option
-    let ret = sys_prctl(99999, 0, 0, 0, 0);
+    // SAFETY: Linux has no such option
+    let unknown: Cmd<Int> = unsafe { Cmd::new(99999) };
+    let ret = sys_prctl(unknown, 0, 0, 0, 0);
     if ret != -22 {
         // EINVAL
         print(b"PRCTL_EINVAL:FAIL: expected -22 (EINVAL), got ");

@@ -30,8 +30,8 @@
 
 use crate::harness::T;
 use hk_syscall::{
-    IoIn, IoOut, Remote, sys_exit, sys_fork, sys_getpid, sys_getppid, sys_kill, sys_prctl,
-    sys_ptrace, sys_setresgid, sys_setresuid, sys_wait4,
+    IoIn, IoOut, PR_SET_DUMPABLE, Remote, sys_exit, sys_fork, sys_getpid, sys_getppid, sys_kill,
+    sys_prctl, sys_ptrace, sys_setresgid, sys_setresuid, sys_wait4,
 };
 
 const PTRACE_TRACEME: i64 = 0;
@@ -561,7 +561,6 @@ static MAGIC: u64 = 0x1234_5678_9abc_def0;
 /// non-dumpable peek not EIO
 fn peek_tracer() -> ! {
     const PTRACE_PEEKDATA: i64 = 2;
-    const PR_SET_DUMPABLE: i32 = 4;
     sys_setresgid(1000, 1000, 1000);
     sys_setresuid(1000, 1000, 1000);
     let mut bad = 0;

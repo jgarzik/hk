@@ -12,6 +12,7 @@
 mod arg;
 mod arch;
 mod buf;
+mod cmd;
 mod types;
 
 mod fs;
@@ -28,6 +29,7 @@ mod time;
 
 pub use arch::*;
 pub use buf::*;
+pub use cmd::*;
 pub use types::*;
 
 pub use fs::*;

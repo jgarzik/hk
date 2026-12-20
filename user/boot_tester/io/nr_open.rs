@@ -24,8 +24,9 @@ use crate::harness::report_step;
 use crate::proc::sysctl::{read_file, write_file};
 use core::ffi::CStr;
 use hk_syscall::{
-    O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE, RLimit, sys_close, sys_dup3, sys_exit, sys_fcntl,
-    sys_fork, sys_getrlimit, sys_open, sys_prlimit64, sys_setrlimit, sys_wait4,
+    F_DUPFD, F_GETFD, O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE, RLimit, sys_close, sys_dup3,
+    sys_exit, sys_fcntl, sys_fork, sys_getrlimit, sys_open, sys_prlimit64, sys_setrlimit,
+    sys_wait4,
 };
 
 const PATH: &CStr = c"/proc/sys/fs/nr_open";
@@ -34,8 +35,6 @@ const EBADF: i64 = -9;
 const EINVAL: i64 = -22;
 const EMFILE: i64 = -24;
 const EPERM: i64 = -1;
-const F_DUPFD: i32 = 0;
-const F_GETFD: i32 = 1;
 
 pub fn run_tests() {
     report_step(b"NR_OPEN_DEFAULT", default());

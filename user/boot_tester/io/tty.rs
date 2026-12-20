@@ -66,10 +66,10 @@ use crate::helpers::{host_mode, print, println, skip};
 use crate::io::nonblock::{on_sig, sigaction};
 use core::ffi::CStr;
 use hk_syscall::{
-    CLOCK_MONOTONIC, ITimerVal, O_NONBLOCK, O_RDWR, O_WRONLY, POLLIN, PollFd, SIG_DFL, Span,
-    Timespec, Timeval, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_ioctl, sys_kill,
-    sys_open, sys_poll, sys_read, sys_rt_sigpending, sys_rt_sigprocmask, sys_setitimer, sys_setsid,
-    sys_vhangup, sys_wait4, sys_write,
+    CLOCK_MONOTONIC, F_GETFL, F_SETFL, F_SETOWN, F_SETSIG, ITimerVal, O_NONBLOCK, O_RDWR, O_WRONLY,
+    POLLIN, PollFd, SIG_DFL, Span, Timespec, Timeval, sys_clock_gettime, sys_close, sys_exit,
+    sys_fork, sys_ioctl, sys_kill, sys_open, sys_poll, sys_read, sys_rt_sigpending,
+    sys_rt_sigprocmask, sys_setitimer, sys_setsid, sys_vhangup, sys_wait4, sys_write,
 };
 use hk_syscall::{SigInfo, Zeroable, sys_fcntl, sys_getpid, sys_rt_sigtimedwait};
 use hk_syscall::{sys_getppid, sys_pipe};
@@ -89,10 +89,6 @@ const TCION: u64 = 3;
 const EINVAL: i64 = -22;
 const TCFLSH: u64 = 0x540B;
 const TCOFLUSH: u64 = 1;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
-const F_SETOWN: i32 = 8;
-const F_SETSIG: i32 = 10;
 const O_ASYNC: u64 = 0o20000;
 const SIGRT: u32 = 41;
 const POLL_OUT: i32 = 2;

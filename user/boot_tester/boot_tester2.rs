@@ -28,10 +28,11 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 
 use hk_syscall::{
-    _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, RLimit, sys_capget, sys_exit,
-    sys_fcntl, sys_getegid, sys_geteuid, sys_getgid, sys_getpid, sys_getppid, sys_getresgid,
-    sys_getresuid, sys_getrlimit, sys_getuid, sys_pause, sys_personality, sys_prctl, sys_readlink,
-    sys_write,
+    _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, F_GETFD, PR_CAP_AMBIENT,
+    PR_CAPBSET_READ, PR_GET_DUMPABLE, PR_GET_KEEPCAPS, PR_GET_NAME, PR_GET_PDEATHSIG, RLimit,
+    sys_capget, sys_exit, sys_fcntl, sys_getegid, sys_geteuid, sys_getgid, sys_getpid, sys_getppid,
+    sys_getresgid, sys_getresuid, sys_getrlimit, sys_getuid, sys_pause, sys_personality, sys_prctl,
+    sys_readlink, sys_write,
 };
 
 /// Print a string to stdout
@@ -133,7 +134,6 @@ fn arg1(sp: *const u64) -> &'static [u8] {
 
 /// fdcheck mode: fd 10 must be gone after exec, fd 11 must remain
 fn fdcheck() -> ! {
-    const F_GETFD: i32 = 1;
     const EBADF: i64 = -9;
     if sys_fcntl(10, F_GETFD, 0) != EBADF {
         sys_exit(1);
@@ -281,7 +281,6 @@ fn id_check(
     want_dumpable: i64,
     want_caps: bool,
 ) -> ! {
-    const PR_GET_DUMPABLE: i32 = 3;
     const AT_UID: u64 = 11;
     const AT_EUID: u64 = 12;
     const AT_GID: u64 = 13;
@@ -330,8 +329,6 @@ fn id_check(
 /// cleared, RLIMIT_STACK clamped to 8 MiB, pdeath_signal cleared,
 /// PR_GET_KEEPCAPS cleared, plus standard idroot invariants
 fn id_hardened_check(sp: *const u64) -> ! {
-    const PR_GET_PDEATHSIG: i32 = 2;
-    const PR_GET_KEEPCAPS: i32 = 7;
     const RLIMIT_STACK: u32 = 3;
     const STK_LIM: u64 = 8 << 20;
     const PER_CLEAR_ON_SETID: u32 = 0x0040_0000 | 0x0004_0000 | 0x0020_0000 | 0x0010_0000;
@@ -345,7 +342,7 @@ fn id_hardened_check(sp: *const u64) -> ! {
         sys_exit(11);
     }
     let mut pdeath: i32 = -1;
-    if sys_prctl(PR_GET_PDEATHSIG, &mut pdeath as *mut i32 as u64, 0, 0, 0) != 0 || pdeath != 0 {
+    if sys_prctl(PR_GET_PDEATHSIG, &mut pdeath, 0, 0, 0) != 0 || pdeath != 0 {
         sys_exit(12);
     }
     if sys_prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 0 {
@@ -374,7 +371,6 @@ fn id_root_nnp_check() -> ! {
 
 /// Plain exec verifying PR_GET_KEEPCAPS was cleared
 fn id_keepcaps_check(sp: *const u64) -> ! {
-    const PR_GET_KEEPCAPS: i32 = 7;
     if sys_prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 0 {
         sys_exit(13);
     }
@@ -385,7 +381,6 @@ fn id_keepcaps_check(sp: *const u64) -> ! {
 /// (bit 13) preserved in effective, permitted, inheritable and ambient
 fn cap_amb_check(sp: *const u64) -> ! {
     const AT_SECURE: u64 = 23;
-    const PR_CAP_AMBIENT: i32 = 47;
     const PR_CAP_AMBIENT_IS_SET: u64 = 1;
     const CAP_NET_RAW: u64 = 13;
     const MASK: u32 = 1 << 13;
@@ -439,7 +434,6 @@ fn cap_noroot_check() -> ! {
 /// File-capability exec check: checks uid/euid, AT_SECURE=1, dumpable=0,
 /// and exact effective/permitted low capability masks
 fn fcap_check(sp: *const u64, want_euid: u32, want_eff: u32, want_perm: u32) -> ! {
-    const PR_GET_DUMPABLE: i32 = 3;
     const AT_SECURE: u64 = 23;
     let mut u = [0u32; 3];
     let [ur, ue, us] = &mut u;
@@ -477,7 +471,6 @@ fn fcap_check(sp: *const u64, want_euid: u32, want_eff: u32, want_perm: u32) -> 
 /// absent from bounding, permitted and effective while CAP_SYS_ADMIN
 /// (21) is granted
 fn cap_bsetdrop_check() -> ! {
-    const PR_CAPBSET_READ: i32 = 23;
     const CAP_NET_RAW: u64 = 13;
     const CAP_NET_RAW_BIT: u32 = 1 << 13;
     const CAP_SYS_ADMIN_BIT: u32 = 1 << 21;
@@ -589,9 +582,8 @@ fn exe_check() -> ! {
 
 /// comm mode: exec named the task after the file
 fn comm_check() -> ! {
-    const PR_GET_NAME: i32 = 16;
     let mut name = [0u8; 16];
-    sys_prctl(PR_GET_NAME, name.as_mut_ptr() as u64, 0, 0, 0);
+    sys_prctl(PR_GET_NAME, &mut name, 0, 0, 0);
     sys_exit(if cstr_is(name.as_ptr() as u64, b"boot_tester2") {
         0
     } else {
@@ -694,7 +686,6 @@ fn fpzero() -> ! {
 }
 
 extern "C" fn rust_start(sp: *const u64) -> ! {
-    const PR_GET_DUMPABLE: i32 = 3;
     // An exec with no arguments still passes argv[0] "" (Linux
     // do_execveat_common)
     if unsafe { *sp } == 0 {

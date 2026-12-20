@@ -29,7 +29,8 @@
 
 use crate::harness::verdict;
 use hk_syscall::{
-    sys_clone, sys_exit, sys_fork, sys_getpid, sys_kill, sys_ptrace, sys_vfork, sys_wait4,
+    PR_SET_NO_NEW_PRIVS, sys_clone, sys_exit, sys_fork, sys_getpid, sys_kill, sys_ptrace,
+    sys_vfork, sys_wait4,
 };
 
 const PTRACE_TRACEME: i64 = 0;
@@ -85,7 +86,6 @@ pub fn run_tests() {
 /// getppid under a filter that traces it: the syscall still runs once
 /// the tracer resumes
 fn seccomp_kid() -> ! {
-    const PR_SET_NO_NEW_PRIVS: i32 = 38;
     const RET_TRACE: u32 = 0x7ff0_0000;
     let parent = hk_syscall::sys_getppid();
     if hk_syscall::sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
@@ -324,7 +324,6 @@ fn seccomp_skip() -> i64 {
     const PTRACE_GETREGS: i64 = 12;
     const PTRACE_SETREGS: i64 = 13;
     let c = traced_child(PTRACE_O_TRACESECCOMP, || {
-        const PR_SET_NO_NEW_PRIVS: i32 = 38;
         const RET_TRACE: u32 = 0x7ff0_0000;
         if hk_syscall::sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
             || super::seccomp::install(RET_TRACE, 0) != 0

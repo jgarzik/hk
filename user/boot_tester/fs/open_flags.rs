@@ -10,11 +10,10 @@ use crate::mount::mountinfo::{field, octal, slurp_pub};
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    O_CLOEXEC, O_CREAT, O_EXCL, O_LARGEFILE, O_RDWR, O_TRUNC, O_WRONLY, sys_close, sys_fcntl,
-    sys_open, sys_unlink,
+    F_GETFL, O_CLOEXEC, O_CREAT, O_EXCL, O_LARGEFILE, O_RDWR, O_TRUNC, O_WRONLY, sys_close,
+    sys_fcntl, sys_open, sys_unlink,
 };
 
-const F_GETFL: i32 = 3;
 const O_NOCTTY: u32 = 0o400;
 const O_DSYNC: u32 = 0o10000;
 const __O_SYNC: u32 = 0o4000000;

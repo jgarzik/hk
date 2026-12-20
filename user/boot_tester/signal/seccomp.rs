@@ -44,11 +44,10 @@ use crate::mm::fork_mm::{join, spawn_thread};
 use crate::signal::signals::restorer_addr;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hk_syscall::{
-    SA_RESTORER, SYS_GETPPID, sys_exit, sys_fork, sys_getppid, sys_prctl, sys_rt_sigaction,
-    sys_seccomp, sys_wait4,
+    PR_SET_NO_NEW_PRIVS, SA_RESTORER, SYS_GETPPID, sys_exit, sys_fork, sys_getppid, sys_prctl,
+    sys_rt_sigaction, sys_seccomp, sys_wait4,
 };
 
-const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const SECCOMP_SET_MODE_STRICT: u32 = 0;
 const SECCOMP_SET_MODE_FILTER: u32 = 1;
 const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1;

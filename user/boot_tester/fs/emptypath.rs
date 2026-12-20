@@ -11,9 +11,9 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::linux_at_least;
 use core::ffi::CStr;
 use hk_syscall::{
-    O_CREAT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW, O_PATH, O_RDONLY, O_WRONLY, sys_close, sys_exit,
-    sys_fcntl, sys_fork, sys_mkdir, sys_mount, sys_open, sys_openat, sys_openat2, sys_read,
-    sys_rmdir, sys_setuid, sys_symlink, sys_umount2, sys_unlink, sys_wait4, sys_write,
+    F_GETFL, O_CREAT, O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW, O_PATH, O_RDONLY, O_WRONLY, sys_close,
+    sys_exit, sys_fcntl, sys_fork, sys_mkdir, sys_mount, sys_open, sys_openat, sys_openat2,
+    sys_read, sys_rmdir, sys_setuid, sys_symlink, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 const ENOENT: i64 = -2;
@@ -22,7 +22,6 @@ const ENOTDIR: i64 = -20;
 const EINVAL: i64 = -22;
 const ELOOP: i64 = -40;
 const O_EMPTYPATH: u32 = 1 << 26;
-const F_GETFL: i32 = 3;
 
 const DIR: &CStr = c"/tmp/ep";
 const F: &CStr = c"/tmp/ep/f";

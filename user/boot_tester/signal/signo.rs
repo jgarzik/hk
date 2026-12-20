@@ -19,8 +19,9 @@
 
 use crate::harness::T;
 use hk_syscall::{
-    sys_close, sys_getpid, sys_gettid, sys_getuid, sys_kill, sys_pidfd_open, sys_pidfd_send_signal,
-    sys_rt_sigaction, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo, sys_tgkill, sys_tkill,
+    PR_GET_PDEATHSIG, PR_SET_PDEATHSIG, sys_close, sys_getpid, sys_gettid, sys_getuid, sys_kill,
+    sys_pidfd_open, sys_pidfd_send_signal, sys_rt_sigaction, sys_rt_sigqueueinfo,
+    sys_rt_tgsigqueueinfo, sys_tgkill, sys_tkill,
 };
 
 const ESRCH: i64 = -3;
@@ -112,12 +113,10 @@ fn test_pidfd() {
 
 fn test_pdeathsig() {
     use hk_syscall::sys_prctl;
-    const PR_SET_PDEATHSIG: i32 = 1;
-    const PR_GET_PDEATHSIG: i32 = 2;
     let mut t = T::new(b"SIGNO_PDEATHSIG");
     let get = || {
         let mut v = -1i32;
-        let r = sys_prctl(PR_GET_PDEATHSIG, &mut v as *mut i32 as u64, 0, 0, 0);
+        let r = sys_prctl(PR_GET_PDEATHSIG, &mut v, 0, 0, 0);
         if r == 0 { i64::from(v) } else { r }
     };
     t.eq(

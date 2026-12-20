@@ -6,11 +6,11 @@
 //! into a previous ordinary buffer it fits in whole.
 
 use crate::harness::{R, check, report_r};
-use hk_syscall::{O_DIRECT, O_NONBLOCK, sys_close, sys_fcntl, sys_pipe2, sys_read, sys_write};
+use hk_syscall::{
+    F_GETFL, F_SETFL, O_DIRECT, O_NONBLOCK, sys_close, sys_fcntl, sys_pipe2, sys_read, sys_write,
+};
 
 const EAGAIN: i64 = -11;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
 
 pub fn run_tests() {
     report_r(b"PIPE_PACKET", packets());

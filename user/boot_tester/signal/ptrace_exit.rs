@@ -24,13 +24,12 @@
 use crate::harness::verdict;
 use crate::helpers::{read_file, sleep_ms};
 use hk_syscall::{
-    SigInfo, Zeroable, sys_close, sys_exit, sys_exit_group, sys_fork, sys_kill, sys_pipe2,
-    sys_prctl, sys_ptrace, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_tgkill,
-    sys_wait4, sys_write,
+    PR_SET_CHILD_SUBREAPER, SigInfo, Zeroable, sys_close, sys_exit, sys_exit_group, sys_fork,
+    sys_kill, sys_pipe2, sys_prctl, sys_ptrace, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait,
+    sys_tgkill, sys_wait4, sys_write,
 };
 
 const PTRACE_SEIZE: i64 = 0x4206;
-const PR_SET_CHILD_SUBREAPER: i32 = 36;
 const SIGKILL: u32 = 9;
 const SIGCHLD: u32 = 17;
 const WNOHANG: i32 = 1;

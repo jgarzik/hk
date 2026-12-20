@@ -34,9 +34,10 @@ use crate::helpers::linux_at_least;
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, O_CREAT, O_RDONLY,
-    O_WRONLY, UtsName, sys_close, sys_exit, sys_fork, sys_getpid, sys_mkdir, sys_mount, sys_open,
-    sys_pipe, sys_read, sys_sethostname, sys_setns, sys_uname, sys_unshare, sys_wait4, sys_write,
+    CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, F_GETFD, O_CREAT,
+    O_RDONLY, O_WRONLY, UtsName, sys_close, sys_exit, sys_fork, sys_getpid, sys_mkdir, sys_mount,
+    sys_open, sys_pipe, sys_read, sys_sethostname, sys_setns, sys_uname, sys_unshare, sys_wait4,
+    sys_write,
 };
 
 const EINVAL: i64 = -22;
@@ -287,7 +288,7 @@ fn ioctl_child() -> u8 {
         user != 0 && uts >= 0 && pid >= 0,
         nsio(uts, NS_GET_NSTYPE) == CLONE_NEWUTS as i64,
         u >= 0 && ino(u) == user,
-        hk_syscall::sys_fcntl(u as i32, 1, 0) == 1,
+        hk_syscall::sys_fcntl(u as i32, F_GETFD, 0) == 1,
         nsio(u, NS_GET_NSTYPE) == CLONE_NEWUSER as i64,
         // The initial namespaces have no owner or parent to give
         nsio(u, NS_GET_USERNS) == EPERM,

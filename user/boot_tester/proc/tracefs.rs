@@ -36,10 +36,10 @@ use crate::helpers::{host_mode, linux_at_least, msleep, read_file, skip};
 use crate::proc::sysfs::each_entry;
 use core::ffi::CStr;
 use hk_syscall::{
-    LinuxStatFs, O_DIRECT, O_DIRECTORY, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY, Stat, sys_chown,
-    sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_openat2, sys_prctl,
-    sys_pread64, sys_setresgid, sys_setresuid, sys_stat, sys_statfs, sys_umount2, sys_wait4,
-    sys_write,
+    Cmd, Int, LinuxStatFs, O_DIRECT, O_DIRECTORY, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY, Stat,
+    sys_chown, sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_openat2,
+    sys_prctl, sys_pread64, sys_setresgid, sys_setresuid, sys_stat, sys_statfs, sys_umount2,
+    sys_wait4, sys_write,
 };
 
 const MP: &CStr = c"/sys/kernel/tracing";
@@ -333,7 +333,9 @@ fn compat_events() -> R {
     check(b"enable compat", w == 1, w)?;
     check(b"compat reads 1", reads(COMPAT, b"1\n"), 1)?;
     truncate();
-    let _ = sys_prctl(0x7fff_0001, 0, 0, 0, 0);
+    // SAFETY: Linux has no such option
+    let unknown: Cmd<Int> = unsafe { Cmd::new(0x7fff_0001) };
+    let _ = sys_prctl(unknown, 0, 0, 0, 0);
     let _ = sys_open(c"/proc/no_such_compat_probe", O_RDONLY, 0);
     let _ = sys_mount(Some(c"none"), c"/tmp", Some(c"no_such_compat_fs"), 0, 0);
     let mut buf = [0u8; 4096];

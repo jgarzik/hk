@@ -2,6 +2,7 @@
 
 use crate::arch::*;
 use crate::arg::{list_mut, list_ref};
+use crate::cmd::{Cmd, Kind};
 use crate::types::*;
 use core::ffi::{CStr, c_char};
 use core::ptr;
@@ -210,8 +211,15 @@ pub fn sys_setfsgid(gid: u32) -> i64 {
 
 /// prctl(option, arg2, arg3, arg4, arg5) - process/thread control
 #[inline(always)]
-pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
-    unsafe { syscall!(SYS_PRCTL, option, arg2, arg3, arg4, arg5) }
+pub fn sys_prctl<K: Kind>(
+    option: Cmd<K>,
+    arg2: K::Arg<'_>,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+) -> i64 {
+    // SAFETY: the argument the option takes (`Cmd::new`)
+    unsafe { syscall!(SYS_PRCTL, option.nr(), K::reg(arg2), arg3, arg4, arg5) }
 }
 
 /// ptrace(request, pid, addr, data)

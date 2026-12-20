@@ -7,8 +7,9 @@ use crate::helpers::{print, print_num, println};
 use crate::mm::fork_mm::{join, spawn_thread};
 use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{
-    IoIn, IoOut, Remote, SYS_PROCESS_VM_READV, Span, sys_exit, sys_fork, sys_getpid, sys_prctl,
-    sys_process_vm_readv, sys_process_vm_writev, sys_setresgid, sys_setresuid, sys_wait4, syscall6,
+    IoIn, IoOut, PR_SET_DUMPABLE, Remote, SYS_PROCESS_VM_READV, Span, sys_exit, sys_fork,
+    sys_getpid, sys_prctl, sys_process_vm_readv, sys_process_vm_writev, sys_setresgid,
+    sys_setresuid, sys_wait4, syscall6,
 };
 
 const ESRCH: i64 = -3;
@@ -53,7 +54,6 @@ extern "C" fn sib_reader(_: u64) -> ! {
 /// reads its own process by pid (Linux mm_access exempts the caller's
 /// own mm, whatever the thread)
 fn test_process_vm_sibling() {
-    const PR_SET_DUMPABLE: i32 = 4;
     let pid = sys_fork();
     if pid == 0 {
         if sys_setresgid(1000, 1000, 1000) != 0 || sys_setresuid(1000, 1000, 1000) != 0 {

@@ -10,15 +10,12 @@ use crate::helpers::{print, println};
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, sys_chmod, sys_close, sys_dup3, sys_execve, sys_exit,
-    sys_fork, sys_kill, sys_open, sys_pipe2, sys_prctl, sys_ptrace, sys_read, sys_setresgid,
-    sys_setresuid, sys_unlink, sys_wait4, sys_write,
+    O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PR_GET_DUMPABLE, PR_GET_NAME, PR_SET_DUMPABLE,
+    PR_SET_NAME, sys_chmod, sys_close, sys_dup3, sys_execve, sys_exit, sys_fork, sys_kill,
+    sys_open, sys_pipe2, sys_prctl, sys_ptrace, sys_read, sys_setresgid, sys_setresuid, sys_unlink,
+    sys_wait4, sys_write,
 };
 
-const PR_SET_DUMPABLE: i32 = 4;
-const PR_GET_DUMPABLE: i32 = 3;
-const PR_SET_NAME: i32 = 15;
-const PR_GET_NAME: i32 = 16;
 const UID: u32 = 1000;
 
 pub fn run_tests() {
@@ -68,7 +65,7 @@ fn write_bad_elf() -> bool {
 /// leave both, then a good exec reports its dumpability (1); exit 2/3
 /// if the failed exec changed the dumpability or the name
 fn fail_then_exec() -> ! {
-    sys_prctl(PR_SET_NAME, b"hk_keep\0".as_ptr() as u64, 0, 0, 0);
+    sys_prctl(PR_SET_NAME, c"hk_keep", 0, 0, 0);
     sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
     let argv = [BAD];
     let r = sys_execve(BAD, &argv, &[]);
@@ -76,7 +73,7 @@ fn fail_then_exec() -> ! {
         sys_exit(2);
     }
     let mut name = [0u8; 16];
-    sys_prctl(PR_GET_NAME, name.as_mut_ptr() as u64, 0, 0, 0);
+    sys_prctl(PR_GET_NAME, &mut name, 0, 0, 0);
     if name[..8] != *b"hk_keep\0" {
         sys_exit(3);
     }
@@ -186,11 +183,11 @@ fn exec(mode: &CStr) -> ! {
 
 /// A child keeps its parent's name
 fn comm_fork() -> ! {
-    sys_prctl(PR_SET_NAME, b"hk_comm\0".as_ptr() as u64, 0, 0, 0);
+    sys_prctl(PR_SET_NAME, c"hk_comm", 0, 0, 0);
     let pid = sys_fork();
     if pid == 0 {
         let mut name = [0u8; 16];
-        sys_prctl(PR_GET_NAME, name.as_mut_ptr() as u64, 0, 0, 0);
+        sys_prctl(PR_GET_NAME, &mut name, 0, 0, 0);
         let ok = name[..8] == *b"hk_comm\0";
         sys_exit(if ok { 0 } else { 1 });
     }

@@ -46,24 +46,18 @@ use core::sync::atomic::{AtomicI64, Ordering};
 use crate::helpers::{msleep, print, print_num, println};
 use crate::io::nonblock::{on_sig, sigaction};
 use hk_syscall::{
-    AF_INET, AF_UNIX, FIOASYNC, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIG_DFL, SIGUSR1,
-    SOCK_STREAM, SigInfo, SockAddrIn, Zeroable, htonl, make_ipv4, sys_accept, sys_bind, sys_close,
-    sys_connect, sys_dup, sys_exit, sys_fanotify_init, sys_fcntl, sys_fork, sys_getpid,
-    sys_getppid, sys_getsockname, sys_gettid, sys_inotify_init1, sys_ioctl, sys_listen, sys_mknod,
-    sys_open, sys_pipe2, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid,
-    sys_setresuid, sys_setsid, sys_socket, sys_socketpair, sys_splice, sys_tkill, sys_unlink,
-    sys_wait4, sys_write,
+    AF_INET, AF_UNIX, F_GETFL, F_GETOWN, F_GETOWN_EX, F_SETFL, F_SETOWN, F_SETOWN_EX, F_SETSIG,
+    FIOASYNC, FOwnerEx, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIG_DFL, SIGUSR1, SOCK_STREAM,
+    SigInfo, SockAddrIn, Zeroable, htonl, make_ipv4, sys_accept, sys_bind, sys_close, sys_connect,
+    sys_dup, sys_exit, sys_fanotify_init, sys_fcntl, sys_fork, sys_getpid, sys_getppid,
+    sys_getsockname, sys_gettid, sys_inotify_init1, sys_ioctl, sys_listen, sys_mknod, sys_open,
+    sys_pipe2, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid, sys_setresuid,
+    sys_setsid, sys_socket, sys_socketpair, sys_splice, sys_tkill, sys_unlink, sys_wait4,
+    sys_write,
 };
 use hk_syscall::{SHUT_RD, sys_getsockopt, sys_shutdown};
 use hk_syscall::{sys_kill, sys_ptrace};
 
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
-const F_SETOWN: i32 = 8;
-const F_GETOWN: i32 = 9;
-const F_SETSIG: i32 = 10;
-const F_SETOWN_EX: i32 = 15;
-const F_GETOWN_EX: i32 = 16;
 const F_OWNER_TID: i32 = 0;
 const O_ASYNC: u64 = 0o20000;
 const O_NOCTTY: u32 = 0o400;
@@ -913,12 +907,6 @@ fn test_no_fasync() {
     );
 }
 
-#[repr(C)]
-struct FOwnerEx {
-    kind: i32,
-    pid: i32,
-}
-
 fn test_owner_ex() {
     let p = pipe();
     let tid = sys_gettid() as i32;
@@ -926,9 +914,9 @@ fn test_owner_ex() {
         kind: F_OWNER_TID,
         pid: tid,
     };
-    let r = sys_fcntl(p[0], F_SETOWN_EX, &set as *const FOwnerEx as u64);
+    let r = sys_fcntl(p[0], F_SETOWN_EX, &set);
     let mut get = FOwnerEx { kind: -1, pid: -1 };
-    let g = sys_fcntl(p[0], F_GETOWN_EX, &mut get as *mut FOwnerEx as u64);
+    let g = sys_fcntl(p[0], F_GETOWN_EX, &mut get);
     close2(p);
     let ok = r == 0 && g == 0 && get.kind == F_OWNER_TID && get.pid == tid;
     report(

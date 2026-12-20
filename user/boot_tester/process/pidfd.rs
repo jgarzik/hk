@@ -34,11 +34,11 @@ use crate::helpers::{linux_at_least, msleep, print, print_num, println};
 use crate::mm::fork_mm::{join, spawn_thread};
 use crate::path::Path;
 use hk_syscall::{
-    CloneArgs, O_NONBLOCK, P_PIDFD, POLLHUP, POLLIN, PollFd, RLIMIT_NOFILE, RLimit, SIGKILL,
-    SigInfo, WEXITED, Zeroable, sys_clone, sys_clone3, sys_close, sys_exit, sys_exit_group,
-    sys_fcntl, sys_fork, sys_getpid, sys_getrlimit, sys_kill, sys_open, sys_pidfd_getfd,
-    sys_pidfd_open, sys_pidfd_send_signal, sys_pipe2, sys_poll, sys_ptrace, sys_read,
-    sys_rt_sigaction, sys_setrlimit, sys_wait4, sys_waitid, sys_write,
+    CloneArgs, F_DUPFD, F_GETFD, O_NONBLOCK, P_PIDFD, POLLHUP, POLLIN, PollFd, RLIMIT_NOFILE,
+    RLimit, SIGKILL, SigInfo, WEXITED, Zeroable, sys_clone, sys_clone3, sys_close, sys_exit,
+    sys_exit_group, sys_fcntl, sys_fork, sys_getpid, sys_getrlimit, sys_kill, sys_open,
+    sys_pidfd_getfd, sys_pidfd_open, sys_pidfd_send_signal, sys_pipe2, sys_poll, sys_ptrace,
+    sys_read, sys_rt_sigaction, sys_setrlimit, sys_wait4, sys_waitid, sys_write,
 };
 
 /// Run all pidfd tests
@@ -195,7 +195,6 @@ fn test_pidfd_open_thread() {
 /// PIDFD_OPEN_CLOEXEC: pidfd_open's descriptor is close-on-exec
 /// (Linux pidfd_prepare: get_unused_fd_flags(O_CLOEXEC))
 fn test_pidfd_open_cloexec() {
-    const F_GETFD: i32 = 1;
     let fd = sys_pidfd_open(sys_getpid() as i32, 0);
     let fl = if fd >= 0 {
         sys_fcntl(fd as i32, F_GETFD, 0)
@@ -602,7 +601,6 @@ fn test_clone_pidfd_legacy() {
     const CLONE_PIDFD: u64 = 0x1000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
     const SIGCHLD: u64 = 17;
-    const F_GETFD: i32 = 1;
     const FD_CLOEXEC: i64 = 1;
     let mut both: i32 = -1;
     let flags = CLONE_PIDFD | CLONE_PARENT_SETTID | SIGCHLD;
@@ -680,7 +678,6 @@ fn test_clone_pidfd_efault() {
 fn clone_pidfd_efault() -> i32 {
     const CLONE_PIDFD: u64 = 0x1000;
     const SIGCHLD: u64 = 17;
-    const F_DUPFD: i32 = 0;
     const WNOHANG: i32 = 1;
     const EFAULT: i64 = -14;
     const ECHILD: i64 = -10;

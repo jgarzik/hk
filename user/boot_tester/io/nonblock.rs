@@ -8,20 +8,17 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
-    AF_INET, O_NONBLOCK, SA_RESTART, SA_RESTORER, SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SIGUSR1,
-    SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, sys_accept, sys_accept4, sys_exit,
-    sys_fcntl, sys_fork, sys_getppid, sys_ioctl, sys_kill, sys_listen, sys_pipe, sys_read,
-    sys_rt_sigaction, sys_setsockopt, sys_shutdown, sys_socket, sys_socketpair, sys_wait4,
-    sys_write,
+    AF_INET, F_GETFD, F_GETFL, F_SETFL, O_NONBLOCK, SA_RESTART, SA_RESTORER, SHUT_WR, SIG_DFL,
+    SIG_IGN, SIGPIPE, SIGUSR1, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, sys_accept,
+    sys_accept4, sys_exit, sys_fcntl, sys_fork, sys_getppid, sys_ioctl, sys_kill, sys_listen,
+    sys_pipe, sys_read, sys_rt_sigaction, sys_setsockopt, sys_shutdown, sys_socket, sys_socketpair,
+    sys_wait4, sys_write,
 };
 
 use crate::harness::T;
 use crate::helpers::msleep;
 use crate::net::sk::*;
 
-const F_GETFD: i32 = 1;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
 const FIONBIO: u64 = 0x5421;
 const FIONREAD: u64 = 0x541B;
 const SIOCOUTQ: u64 = 0x5411;

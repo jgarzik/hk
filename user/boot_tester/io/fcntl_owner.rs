@@ -8,15 +8,12 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println, reap};
 use hk_syscall::{
-    O_CREAT, O_RDWR, sys_close, sys_exit, sys_fcntl, sys_fork, sys_getpgid, sys_getpid, sys_mkdir,
-    sys_open, sys_pause, sys_pipe2, sys_read, sys_setpgid, sys_setsid, sys_wait4, sys_write,
+    F_GETOWN, F_GETSIG, F_SETOWN, F_SETSIG, O_CREAT, O_RDWR, sys_close, sys_exit, sys_fcntl,
+    sys_fork, sys_getpgid, sys_getpid, sys_mkdir, sys_open, sys_pause, sys_pipe2, sys_read,
+    sys_setpgid, sys_setsid, sys_wait4, sys_write,
 };
 
 // fcntl commands
-const F_SETOWN: i32 = 8;
-const F_GETOWN: i32 = 9;
-const F_SETSIG: i32 = 10;
-const F_GETSIG: i32 = 11;
 
 // Error codes
 const EBADF: i64 = -9;

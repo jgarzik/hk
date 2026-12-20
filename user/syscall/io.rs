@@ -3,6 +3,7 @@
 use crate::arch::*;
 use crate::arg::{list_mut, words};
 use crate::buf::{Dst, IoIn, IoOut, Src};
+use crate::cmd::{Cmd, Kind};
 use crate::types::*;
 
 #[inline(always)]
@@ -120,8 +121,9 @@ pub fn sys_getdents64(fd: u64, dirp: impl Dst) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> i64 {
-    unsafe { syscall!(SYS_FCNTL, fd, cmd, arg) }
+pub fn sys_fcntl<K: Kind>(fd: i32, cmd: Cmd<K>, arg: K::Arg<'_>) -> i64 {
+    // SAFETY: the argument the command takes (`Cmd::new`)
+    unsafe { syscall!(SYS_FCNTL, fd, cmd.nr(), K::reg(arg)) }
 }
 
 #[inline(always)]

@@ -1112,24 +1112,6 @@ pub const FIONREAD: u32 = 0x541B;
 // prctl constants (Section 10.4)
 // ============================================================================
 
-/// prctl operation codes
-pub const PR_GET_DUMPABLE: i32 = 3;
-pub const PR_SET_DUMPABLE: i32 = 4;
-pub const PR_GET_KEEPCAPS: i32 = 7;
-pub const PR_SET_KEEPCAPS: i32 = 8;
-pub const PR_SET_NAME: i32 = 15;
-pub const PR_GET_NAME: i32 = 16;
-pub const PR_SET_TIMERSLACK: i32 = 29;
-pub const PR_GET_TIMERSLACK: i32 = 30;
-pub const PR_SET_CHILD_SUBREAPER: i32 = 36;
-pub const PR_GET_CHILD_SUBREAPER: i32 = 37;
-pub const PR_SET_NO_NEW_PRIVS: i32 = 38;
-pub const PR_GET_NO_NEW_PRIVS: i32 = 39;
-pub const PR_SET_THP_DISABLE: i32 = 41;
-pub const PR_GET_THP_DISABLE: i32 = 42;
-pub const PR_SET_IO_FLUSHER: i32 = 57;
-pub const PR_GET_IO_FLUSHER: i32 = 58;
-
 /// Dumpable flag values
 pub const SUID_DUMP_DISABLE: i32 = 0;
 pub const SUID_DUMP_USER: i32 = 1;
@@ -2326,22 +2308,8 @@ pub const F_WRLCK: i16 = 1;
 pub const F_UNLCK: i16 = 2;
 
 // fcntl command constants for POSIX advisory locks
-/// Get lock info - test if a lock would block
-pub const F_GETLK: i32 = 5;
-/// Set lock (non-blocking) - returns EAGAIN if would block
-pub const F_SETLK: i32 = 6;
-/// Set lock (blocking) - waits until lock available
-pub const F_SETLKW: i32 = 7;
 
 // fcntl command constants for async I/O owner (signal-driven I/O)
-/// Set owner PID/PGID for SIGIO signals
-pub const F_SETOWN: i32 = 8;
-/// Get owner PID/PGID for SIGIO signals
-pub const F_GETOWN: i32 = 9;
-/// Set signal number for async I/O (0 = use SIGIO)
-pub const F_SETSIG: i32 = 10;
-/// Get signal number for async I/O
-pub const F_GETSIG: i32 = 11;
 
 /// `struct file_handle` with room for MAX_HANDLE_SZ bytes
 #[repr(C)]
@@ -2370,4 +2338,11 @@ pub struct MntIdReq {
     pub spare: u32,
     pub mnt_id: u64,
     pub param: u64,
+}
+
+/// `struct f_owner_ex`
+#[repr(C)]
+pub struct FOwnerEx {
+    pub kind: i32,
+    pub pid: i32,
 }

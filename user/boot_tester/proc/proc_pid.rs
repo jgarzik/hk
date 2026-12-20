@@ -22,15 +22,15 @@ use crate::harness::verdict;
 use crate::helpers::reap;
 use core::ffi::CStr;
 use hk_syscall::{
-    O_RDONLY, P_PID, SigInfo, Timespec, WEXITED, Zeroable, sys_clock_gettime, sys_close, sys_dup3,
-    sys_execve, sys_exit, sys_fork, sys_getpgid, sys_getpid, sys_getppid, sys_getsid, sys_getuid,
-    sys_kill, sys_open, sys_pipe2, sys_prctl, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
-    sys_setresgid, sys_setresuid, sys_wait4, sys_waitid,
+    O_RDONLY, P_PID, PR_GET_NAME, PR_SET_NAME, SigInfo, Timespec, WEXITED, Zeroable,
+    sys_clock_gettime, sys_close, sys_dup3, sys_execve, sys_exit, sys_fork, sys_getpgid,
+    sys_getpid, sys_getppid, sys_getsid, sys_getuid, sys_kill, sys_open, sys_pipe2, sys_prctl,
+    sys_read, sys_rt_sigaction, sys_rt_sigprocmask, sys_setresgid, sys_setresuid, sys_wait4,
+    sys_waitid,
 };
 
 const WNOWAIT: i32 = 0x0100_0000;
 
-const PR_GET_NAME: i32 = 16;
 const CLOCK_MONOTONIC: i32 = 1;
 const EACCES: i64 = -13;
 const UID: u32 = 1000;
@@ -118,11 +118,10 @@ fn hex(s: &[u8]) -> u64 {
 /// In a child: name it "\xe9x", then find the raw bytes in stat and
 /// status; exit status is the failed step
 fn comm_raw() {
-    const PR_SET_NAME: i32 = 15;
     let pid = sys_fork();
     if pid == 0 {
-        let name = b"\xe9x\0";
-        sys_prctl(PR_SET_NAME, name.as_ptr() as u64, 0, 0, 0);
+        let name = c"\xe9x";
+        sys_prctl(PR_SET_NAME, name, 0, 0, 0);
         let mut buf = [0u8; 2048];
         let n = slurp(c"/proc/self/stat", &mut buf);
         if n <= 0 || !buf[..n as usize].windows(4).any(|w| w == b"(\xe9x)") {
@@ -176,7 +175,7 @@ fn num(s: &[u8]) -> i64 {
 
 /// This task's name (PR_GET_NAME), without the NUL
 fn my_comm(out: &mut [u8; 16]) -> usize {
-    sys_prctl(PR_GET_NAME, out.as_mut_ptr() as u64, 0, 0, 0);
+    sys_prctl(PR_GET_NAME, out, 0, 0, 0);
     out.iter().position(|&b| b == 0).unwrap_or(16)
 }
 

@@ -6,7 +6,8 @@
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use hk_syscall::{
-    sys_clone, sys_close, sys_exit, sys_fcntl, sys_fork, sys_listen, sys_pipe, sys_read, sys_write,
+    F_DUPFD, sys_clone, sys_close, sys_exit, sys_fcntl, sys_fork, sys_listen, sys_pipe, sys_read,
+    sys_write,
 };
 
 use crate::harness::T;
@@ -16,7 +17,6 @@ use crate::net::tcp_xfer::{accept, set_timeo, wait_child};
 
 const CLONE_FILES: u64 = 0x400;
 const SIGCHLD: u64 = 17;
-const F_DUPFD: i32 = 0;
 /// SO_LINGER {1, LINGER_S}
 const LINGER_S: i32 = 5;
 

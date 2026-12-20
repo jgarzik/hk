@@ -12,18 +12,12 @@ use crate::harness::verdict_detail;
 use core::ffi::CStr;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
-    sys_capget, sys_capset, sys_chmod, sys_chown, sys_close, sys_execve, sys_exit, sys_fork,
-    sys_mkdir, sys_mount, sys_open, sys_prctl, sys_read, sys_rmdir, sys_setresgid, sys_setresuid,
-    sys_umount2, sys_unlink, sys_wait4, sys_write,
+    PR_CAP_AMBIENT, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_KEEPCAPS, PR_GET_SECUREBITS,
+    PR_SET_KEEPCAPS, PR_SET_SECUREBITS, sys_capget, sys_capset, sys_chmod, sys_chown, sys_close,
+    sys_execve, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_prctl, sys_read, sys_rmdir,
+    sys_setresgid, sys_setresuid, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
-const PR_GET_KEEPCAPS: i32 = 7;
-const PR_SET_KEEPCAPS: i32 = 8;
-const PR_CAPBSET_READ: i32 = 23;
-const PR_CAPBSET_DROP: i32 = 24;
-const PR_GET_SECUREBITS: i32 = 27;
-const PR_SET_SECUREBITS: i32 = 28;
-const PR_CAP_AMBIENT: i32 = 47;
 const PR_CAP_AMBIENT_IS_SET: u64 = 1;
 const PR_CAP_AMBIENT_RAISE: u64 = 2;
 const PR_CAP_AMBIENT_LOWER: u64 = 3;

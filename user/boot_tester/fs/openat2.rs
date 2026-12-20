@@ -10,9 +10,9 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::linux_at_least;
 use core::ffi::CStr;
 use hk_syscall::{
-    __O_TMPFILE, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOFOLLOW,
-    O_PATH, O_RDONLY, O_RDWR, O_TRUNC, sys_close, sys_fcntl, sys_mkdir, sys_mknod, sys_mount,
-    sys_open, sys_openat, sys_openat2, sys_rmdir, sys_symlink, sys_umount2, sys_unlink,
+    __O_TMPFILE, F_GETFD, F_GETFL, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_EXCL, O_LARGEFILE,
+    O_NOFOLLOW, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, sys_close, sys_fcntl, sys_mkdir, sys_mknod,
+    sys_mount, sys_open, sys_openat, sys_openat2, sys_rmdir, sys_symlink, sys_umount2, sys_unlink,
 };
 
 const EINVAL: i64 = -22;
@@ -21,8 +21,6 @@ const EAGAIN: i64 = -11;
 const EFTYPE: i64 = -134;
 const O_NOCTTY: u32 = 0o400;
 const O_TMPFILE: u64 = (__O_TMPFILE | O_DIRECTORY) as u64;
-const F_GETFL: i32 = 3;
-const F_GETFD: i32 = 1;
 const S_IFIFO: u32 = 0o010000;
 const RESOLVE_BENEATH: u64 = 0x08;
 const RESOLVE_IN_ROOT: u64 = 0x10;

@@ -36,11 +36,11 @@
 use crate::harness::T;
 use core::ffi::CStr;
 use hk_syscall::{
-    IoIn, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIG_DFL, SIG_IGN, SIGPIPE, SYS_VMSPLICE,
-    Span, Timespec, sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork, sys_lseek,
-    sys_nanosleep, sys_open, sys_pipe2, sys_pread64, sys_pwrite64, sys_read, sys_rt_sigaction,
-    sys_sendfile, sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice, sys_wait4,
-    sys_write, syscall6,
+    F_SETFL, IoIn, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIG_DFL, SIG_IGN, SIGPIPE,
+    SYS_VMSPLICE, Span, Timespec, sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork,
+    sys_lseek, sys_nanosleep, sys_open, sys_pipe2, sys_pread64, sys_pwrite64, sys_read,
+    sys_rt_sigaction, sys_sendfile, sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice,
+    sys_wait4, sys_write, syscall6,
 };
 
 const SRC: &CStr = c"/splice_src";
@@ -51,7 +51,6 @@ const ESPIPE: i64 = -29;
 const EAGAIN: i64 = -11;
 const EPIPE: i64 = -32;
 const SPLICE_F_NONBLOCK: u32 = 2;
-const F_SETFL: i32 = 4;
 
 pub fn run_tests() {
     pipe_file_short();

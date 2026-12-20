@@ -14,14 +14,16 @@ use crate::net::unix::{got_fds, send_fds};
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    __O_TMPFILE, AF_UNIX, AT_FDCWD, EpollEvent, Flock, LinuxStatFs, O_CLOEXEC, O_CREAT,
-    O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PollFd, SOCK_STREAM,
-    Stat, sys_close, sys_dup, sys_epoll_create1, sys_epoll_ctl, sys_execveat, sys_exit, sys_fchdir,
-    sys_fchmod, sys_fchmodat2, sys_fchown, sys_fchownat, sys_fcntl, sys_fgetxattr, sys_flock,
-    sys_fork, sys_fstat, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_getdents64,
-    sys_ioctl, sys_linkat, sys_lseek, sys_lstat, sys_mkdir, sys_mknod, sys_mmap, sys_mount,
-    sys_open, sys_openat, sys_poll, sys_read, sys_readlinkat, sys_rmdir, sys_setuid,
-    sys_socketpair, sys_stat, sys_symlink, sys_umount2, sys_unlink, sys_wait4, sys_write,
+    __O_TMPFILE, AF_UNIX, AT_FDCWD, Cmd, EpollEvent, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS,
+    F_GETFD, F_GETFL, F_GETLK, F_GETOWN, F_GETSIG, F_SETFD, F_SETFL, F_SETLK, F_SETOWN, Flock, Int,
+    LinuxStatFs, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, O_RDWR, O_TRUNC,
+    O_WRONLY, PollFd, SOCK_STREAM, Stat, sys_close, sys_dup, sys_epoll_create1, sys_epoll_ctl,
+    sys_execveat, sys_exit, sys_fchdir, sys_fchmod, sys_fchmodat2, sys_fchown, sys_fchownat,
+    sys_fcntl, sys_fgetxattr, sys_flock, sys_fork, sys_fstat, sys_fstatat, sys_fstatfs, sys_fsync,
+    sys_ftruncate, sys_getdents64, sys_ioctl, sys_linkat, sys_lseek, sys_lstat, sys_mkdir,
+    sys_mknod, sys_mmap, sys_mount, sys_open, sys_openat, sys_poll, sys_read, sys_readlinkat,
+    sys_rmdir, sys_setuid, sys_socketpair, sys_stat, sys_symlink, sys_umount2, sys_unlink,
+    sys_wait4, sys_write,
 };
 
 const EBADF: i64 = -9;
@@ -35,18 +37,6 @@ const S_IFLNK: u32 = 0o120000;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFIFO: u32 = 0o010000;
-const F_DUPFD: i32 = 0;
-const F_GETFD: i32 = 1;
-const F_SETFD: i32 = 2;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
-const F_GETLK: i32 = 5;
-const F_SETLK: i32 = 6;
-const F_SETOWN: i32 = 8;
-const F_GETOWN: i32 = 9;
-const F_GETSIG: i32 = 11;
-const F_DUPFD_CLOEXEC: i32 = 1030;
-const F_GET_SEALS: i32 = 1034;
 const F_WRLCK: i16 = 1;
 const FIONREAD: u64 = 0x541B;
 const POLLNVAL: i16 = 0x20;
@@ -185,19 +175,19 @@ fn fcntl_steps(fd: i32) -> R {
     let r = sys_fcntl(fd, F_SETFD, 1);
     check(b"F_SETFD", r == 0, r)?;
     let mut fl = Flock::default();
-    let lk = &mut fl as *mut Flock as u64;
-    for (cmd, arg) in [
-        (F_SETFL, 0),
-        (F_GETLK, lk),
-        (F_SETLK, lk),
-        (F_SETOWN, 0),
-        (F_GETOWN, 0),
-        (F_GETSIG, 0),
-        (F_GET_SEALS, 0),
-        (9999, 0),
+    // SAFETY: Linux has no such command
+    let unknown: Cmd<Int> = unsafe { Cmd::new(9999) };
+    for (cmd, r) in [
+        (F_SETFL.nr(), sys_fcntl(fd, F_SETFL, 0)),
+        (F_GETLK.nr(), sys_fcntl(fd, F_GETLK, &mut fl)),
+        (F_SETLK.nr(), sys_fcntl(fd, F_SETLK, &fl)),
+        (F_SETOWN.nr(), sys_fcntl(fd, F_SETOWN, 0)),
+        (F_GETOWN.nr(), sys_fcntl(fd, F_GETOWN, 0)),
+        (F_GETSIG.nr(), sys_fcntl(fd, F_GETSIG, 0)),
+        (F_GET_SEALS.nr(), sys_fcntl(fd, F_GET_SEALS, 0)),
+        (unknown.nr(), sys_fcntl(fd, unknown, 0)),
     ] {
-        let r = sys_fcntl(fd, cmd, arg);
-        check(b"other cmd EBADF", r == EBADF, i64::from(cmd) * 1000 + r)?;
+        check(b"other cmd EBADF", r == EBADF, cmd as i64 * 1000 + r)?;
     }
     Ok(())
 }
@@ -459,11 +449,11 @@ fn pass() -> R {
 fn posix_lock() -> R {
     let fd = sys_open(F, O_RDWR, 0);
     check(b"open", fd >= 0, fd)?;
-    let mut fl = Flock {
+    let fl = Flock {
         l_type: F_WRLCK,
         ..Flock::default()
     };
-    let r = sys_fcntl(fd as i32, F_SETLK, &mut fl as *mut Flock as u64);
+    let r = sys_fcntl(fd as i32, F_SETLK, &fl);
     check(b"F_SETLK", r == 0, r)?;
     let p = sys_open(F, O_PATH, 0);
     close(p as i32);
@@ -480,7 +470,7 @@ fn lock_held() -> u64 {
         l_type: F_WRLCK,
         ..Flock::default()
     };
-    if fd < 0 || sys_fcntl(fd as i32, F_GETLK, &mut fl as *mut Flock as u64) != 0 {
+    if fd < 0 || sys_fcntl(fd as i32, F_GETLK, &mut fl) != 0 {
         return 1;
     }
     u64::from(fl.l_type != F_WRLCK) * 2

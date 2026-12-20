@@ -12,18 +12,16 @@ use crate::harness::verdict_detail;
 use core::ffi::CStr;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC,
-    O_WRONLY, sys_capget, sys_capset, sys_chmod, sys_chown, sys_close, sys_execve, sys_exit,
-    sys_fork, sys_getxattr, sys_listxattr, sys_mkdir, sys_mount, sys_open, sys_prctl, sys_read,
-    sys_removexattr, sys_rmdir, sys_setresgid, sys_setresuid, sys_setxattr, sys_umount2,
-    sys_unlink, sys_wait4, sys_write,
+    O_WRONLY, PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS, sys_capget, sys_capset, sys_chmod, sys_chown,
+    sys_close, sys_execve, sys_exit, sys_fork, sys_getxattr, sys_listxattr, sys_mkdir, sys_mount,
+    sys_open, sys_prctl, sys_read, sys_removexattr, sys_rmdir, sys_setresgid, sys_setresuid,
+    sys_setxattr, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 const UID: u32 = 1000;
 const GID: u32 = 1000;
 const CAP_NET_RAW: u32 = 13;
 const CAP_NET_RAW_BIT: u32 = 1 << CAP_NET_RAW;
-const PR_CAPBSET_DROP: i32 = 24;
-const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const MS_NOSUID: u64 = 2;
 
 const VFS_CAP_REVISION_2: u32 = 0x0200_0000;

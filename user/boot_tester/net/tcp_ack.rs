@@ -9,8 +9,8 @@
 //!   tcp_rcv_synsent_state_process: "Save one ACK")
 
 use hk_syscall::{
-    AF_INET, SOCK_NONBLOCK, SOCK_STREAM, sys_accept, sys_exit, sys_fcntl, sys_fork, sys_listen,
-    sys_setsockopt, sys_socket, sys_wait4,
+    AF_INET, F_SETFL, SOCK_NONBLOCK, SOCK_STREAM, sys_accept, sys_exit, sys_fcntl, sys_fork,
+    sys_listen, sys_setsockopt, sys_socket, sys_wait4,
 };
 
 use crate::harness::T;
@@ -70,7 +70,6 @@ fn test_fin_delack() {
 
 fn test_write_pending() {
     const S: u32 = 0x7c00_0000;
-    const F_SETFL: i32 = 4;
     let mut t = T::new(b"TCP_WRITE_PENDING");
     let Some(peer) = Peer::new(&mut t) else {
         return t.done();

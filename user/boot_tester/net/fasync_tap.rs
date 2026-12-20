@@ -16,15 +16,12 @@
 use crate::harness::T;
 use crate::net::sk::{LO, bind, close, connect, port, send, tcp};
 use hk_syscall::{
-    SOCK_RAW, SigInfo, Zeroable, sys_bind, sys_close, sys_exit, sys_fcntl, sys_fork, sys_getpid,
-    sys_ioctl, sys_listen, sys_pipe2, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait,
-    sys_setpgid, sys_socket, sys_wait4, sys_write,
+    F_GETFL, F_SETFL, F_SETOWN, SOCK_RAW, SigInfo, Zeroable, sys_bind, sys_close, sys_exit,
+    sys_fcntl, sys_fork, sys_getpid, sys_ioctl, sys_listen, sys_pipe2, sys_read,
+    sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid, sys_socket, sys_wait4, sys_write,
 };
 
 const SIGIO: u32 = 29;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
-const F_SETOWN: i32 = 8;
 const O_ASYNC: u64 = 0o20000;
 const AF_PACKET: i32 = 17;
 const ETH_P_ALL: u16 = 0x0003;

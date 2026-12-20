@@ -11,14 +11,12 @@ use crate::helpers::find_blkdev;
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    AF_UNIX, O_CREAT, O_DIRECT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR, SOCK_STREAM, Stat,
-    sys_close, sys_fcntl, sys_memfd_create, sys_mkdir, sys_mknod, sys_mount, sys_open, sys_rmdir,
-    sys_socket, sys_stat, sys_umount2, sys_unlink,
+    AF_UNIX, F_GETFL, F_SETFL, O_CREAT, O_DIRECT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR,
+    SOCK_STREAM, Stat, sys_close, sys_fcntl, sys_memfd_create, sys_mkdir, sys_mknod, sys_mount,
+    sys_open, sys_rmdir, sys_socket, sys_stat, sys_umount2, sys_unlink,
 };
 
 const EINVAL: i64 = -22;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
 const S_IFIFO: u32 = 0o010000;
 const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
 

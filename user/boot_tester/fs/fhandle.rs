@@ -41,9 +41,9 @@ use crate::helpers::linux_at_least;
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, FileHandle, O_CREAT, O_DIRECTORY,
-    O_EXCL, O_PATH, O_RDONLY, O_RDWR, O_WRONLY, Stat, Statx, sys_capget, sys_capset, sys_chdir,
-    sys_close, sys_exit, sys_fcntl, sys_fork, sys_fstat, sys_mkdir, sys_mount,
+    _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, F_GETFD, FileHandle, O_CREAT,
+    O_DIRECTORY, O_EXCL, O_PATH, O_RDONLY, O_RDWR, O_WRONLY, Stat, Statx, sys_capget, sys_capset,
+    sys_chdir, sys_close, sys_exit, sys_fcntl, sys_fork, sys_fstat, sys_mkdir, sys_mount,
     sys_name_to_handle_at, sys_open, sys_open_by_handle_at, sys_pipe2, sys_read, sys_readlink,
     sys_rmdir, sys_statx, sys_symlink, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
@@ -72,7 +72,6 @@ const STATX_MNT_ID: u32 = 0x1000;
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 const O_CLOEXEC: u32 = 0o2000000;
 const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
-const F_GETFD: i32 = 1;
 const MS_BIND: u64 = 4096;
 const CAP_DAC_READ_SEARCH: u32 = 2;
 const MAX_HANDLE_SZ: u32 = 128;

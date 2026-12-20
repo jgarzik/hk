@@ -60,8 +60,9 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println, read_file, skip};
 use hk_syscall::{
-    MqAttr, O_CREAT, O_RDWR, SigEvent, SigVal, Zeroable, sys_mq_notify, sys_mq_open,
-    sys_mq_timedsend, sys_mq_unlink, sys_ptrace,
+    F_SETFL, F_SETOWN, F_SETSIG, MqAttr, O_CREAT, O_RDWR, PR_SET_CHILD_SUBREAPER, PR_SET_PDEATHSIG,
+    SigEvent, SigVal, Zeroable, sys_mq_notify, sys_mq_open, sys_mq_timedsend, sys_mq_unlink,
+    sys_ptrace,
 };
 use hk_syscall::{
     RLIMIT_SIGPENDING, RLimit, SA_RESTORER, SA_SIGINFO, SFD_NONBLOCK, SIG_DFL, SigInfo, sys_close,
@@ -994,9 +995,6 @@ fn test_timer_unignore() {
 /// A pipe whose writes send SIGCONT to this process (O_ASYNC,
 /// F_SETOWN, F_SETSIG): its fds
 fn sigcont_pipe() -> [i32; 2] {
-    const F_SETFL: i32 = 4;
-    const F_SETOWN: i32 = 8;
-    const F_SETSIG: i32 = 10;
     const O_ASYNC: u64 = 0o20000;
     let mut p = [-1i32; 2];
     hk_syscall::sys_pipe2(&mut p, 0);
@@ -1153,7 +1151,6 @@ fn test_autoreap() {
 /// A grandchild with PR_SET_PDEATHSIG SIGUSR1 gets it, from its parent's
 /// pid, when that parent exits; it is then this (init) process's child
 fn test_pdeath() {
-    const PR_SET_PDEATHSIG: i32 = 1;
     let mut fds = [0i32; 2];
     hk_syscall::sys_pipe(&mut fds);
     let old = block(bit(SIGUSR1));
@@ -1669,7 +1666,6 @@ fn stat_state(pid: i64) -> u8 {
 /// own, and the subreaper then waits for the grandchild (Linux
 /// reparent_leader: only an untraced zombie is reported)
 fn test_reparent_traced_zombie() {
-    const PR_SET_CHILD_SUBREAPER: i32 = 36;
     const PTRACE_SEIZE: i64 = 0x4206;
     const WALL: i32 = 0x4000_0000;
     const WNOHANG: i32 = 1;

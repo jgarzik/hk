@@ -355,9 +355,6 @@ pub const SYS_STATMOUNT: u64 = 457;
 pub const SYS_LISTMOUNT: u64 = 458;
 pub const SYS_LISTNS: u64 = 470;
 
-/// prctl operations that only x86-64 has, and the TSC modes
-pub const PR_GET_TSC: i32 = 25;
-pub const PR_SET_TSC: i32 = 26;
 pub const PR_TSC_ENABLE: i32 = 1;
 pub const PR_TSC_SIGSEGV: i32 = 2;
 

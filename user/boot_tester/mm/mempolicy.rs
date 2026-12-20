@@ -7,8 +7,8 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{linux_at_least, print, print_num, println};
 #[allow(unused_imports)]
 use hk_syscall::{
-    sys_brk, sys_get_mempolicy, sys_mbind, sys_migrate_pages, sys_mmap, sys_move_pages, sys_munmap,
-    sys_set_mempolicy,
+    PR_SET_DUMPABLE, sys_brk, sys_get_mempolicy, sys_mbind, sys_migrate_pages, sys_mmap,
+    sys_move_pages, sys_munmap, sys_set_mempolicy,
 };
 
 // Policy modes
@@ -397,7 +397,7 @@ fn test_migrate_pages_perm() {
             sys_exit(1);
         }
         // The id change made it non-dumpable (Linux commit_creds)
-        sys_prctl(4, 1, 0, 0, 0); // PR_SET_DUMPABLE
+        sys_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0); // PR_SET_DUMPABLE
         let child = sys_fork();
         if child == 0 {
             sys_pause();

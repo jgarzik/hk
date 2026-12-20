@@ -6,11 +6,10 @@
 
 use crate::harness::verdict;
 use hk_syscall::{
-    O_CLOEXEC, O_RDONLY, sys_clone, sys_close, sys_dup3, sys_execve, sys_exit, sys_fcntl, sys_fork,
-    sys_open, sys_wait4,
+    F_GETFD, O_CLOEXEC, O_RDONLY, sys_clone, sys_close, sys_dup3, sys_execve, sys_exit, sys_fcntl,
+    sys_fork, sys_open, sys_wait4,
 };
 
-const F_GETFD: i32 = 1;
 const FD_CLOEXEC: i64 = 1;
 const CLONE_FILES: u64 = 0x400;
 const SIGCHLD: u64 = 17;

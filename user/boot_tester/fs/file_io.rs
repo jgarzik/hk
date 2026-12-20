@@ -40,13 +40,13 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    AT_EMPTY_PATH, AT_FDCWD, FIOCLEX, FIONBIO, FIONCLEX, IoIn, IoOut, LinuxStatFs, MAP_ANONYMOUS,
-    MAP_PRIVATE, MAP_SHARED, O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, PROC_SUPER_MAGIC,
-    PROT_READ, STATX_BASIC_STATS, SYS_FSTAT, SYS_FSTATFS, SYS_READV, Span, Statx, sys_close,
-    sys_fcntl, sys_fstatfs, sys_ftruncate, sys_getrandom, sys_ioctl, sys_lseek, sys_mmap,
-    sys_munmap, sys_open, sys_pipe2, sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64,
-    sys_pwritev, sys_pwritev2, sys_read, sys_readv, sys_statfs, sys_statx, sys_unlink, sys_write,
-    sys_writev, syscall6,
+    AT_EMPTY_PATH, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FIOCLEX, FIONBIO,
+    FIONCLEX, IoIn, IoOut, LinuxStatFs, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT,
+    O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, PROC_SUPER_MAGIC, PROT_READ, STATX_BASIC_STATS,
+    SYS_FSTAT, SYS_FSTATFS, SYS_READV, Span, Statx, sys_close, sys_fcntl, sys_fstatfs,
+    sys_ftruncate, sys_getrandom, sys_ioctl, sys_lseek, sys_mmap, sys_munmap, sys_open, sys_pipe2,
+    sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64, sys_pwritev, sys_pwritev2, sys_read,
+    sys_readv, sys_statfs, sys_statx, sys_unlink, sys_write, sys_writev, syscall6,
 };
 
 // RWF flags for preadv2/pwritev2
@@ -55,10 +55,6 @@ const TMPFS_MAGIC: i64 = 0x0102_1994;
 const RWF_APPEND: i32 = 0x10;
 
 // fcntl commands
-const F_DUPFD: i32 = 0;
-const F_GETFD: i32 = 1;
-const F_SETFD: i32 = 2;
-const F_DUPFD_CLOEXEC: i32 = 1030;
 
 // fd flags
 const FD_CLOEXEC: u64 = 1;
@@ -1373,7 +1369,7 @@ fn test_ioctl_fionbio() {
     }
 
     // Get initial flags
-    let flags = sys_fcntl(pipefd[0], 3, 0); // F_GETFL = 3
+    let flags = sys_fcntl(pipefd[0], F_GETFL, 0); // F_GETFL = 3
     if flags < 0 {
         sys_close(pipefd[0] as u64);
         sys_close(pipefd[1] as u64);
@@ -1392,7 +1388,7 @@ fn test_ioctl_fionbio() {
     }
 
     // Verify via fcntl that O_NONBLOCK is set
-    let new_flags = sys_fcntl(pipefd[0], 3, 0); // F_GETFL = 3
+    let new_flags = sys_fcntl(pipefd[0], F_GETFL, 0); // F_GETFL = 3
     let has_nonblock = (new_flags as u32 & O_NONBLOCK) != 0;
 
     // Clear non-blocking mode
@@ -1400,7 +1396,7 @@ fn test_ioctl_fionbio() {
     let ret = sys_ioctl(pipefd[0], FIONBIO as u64, &disable as *const i32 as u64);
 
     // Verify O_NONBLOCK is cleared
-    let final_flags = sys_fcntl(pipefd[0], 3, 0); // F_GETFL = 3
+    let final_flags = sys_fcntl(pipefd[0], F_GETFL, 0); // F_GETFL = 3
     let still_has_nonblock = (final_flags as u32 & O_NONBLOCK) != 0;
 
     sys_close(pipefd[0] as u64);
