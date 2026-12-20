@@ -43,8 +43,16 @@ fn new_slock() -> Mutex<Slock> {
         owned: false,
         backlog: SkbHead::new(),
         len: 0,
-        deferred: 0,
+        deferred: Deferred::default(),
     })
+}
+
+/// Deferred work snapshot passed to [`SockHooks::release_cb`] under `slock`.
+#[derive(Clone, Copy, Default)]
+pub struct Deferred {
+    pub flags: u32,
+    pub mtu_info: u32,
+    pub err_soft: i32,
 }
 
 /// What a protocol does when its socket is released
@@ -52,10 +60,10 @@ pub trait SockHooks<T> {
     /// An skb that waited in the backlog (Linux sk_backlog_rcv); the
     /// socket is owned, `slock` dropped
     fn backlog_rcv(&self, t: &mut T, skb: Box<SkBuff>);
-    /// Work deferred while owned, `flags` (Linux sk_prot->release_cb;
+    /// Work deferred while owned (`d`, Linux sk_prot->release_cb;
     /// called on every release, also with no flags); owned, under
     /// `slock`
-    fn release_cb(&self, t: &mut T, flags: u32);
+    fn release_cb(&self, t: &mut T, d: Deferred);
 }
 
 /// What `slock` protects
@@ -67,8 +75,9 @@ struct Slock {
     /// Truesize queued since the backlog was last empty (Linux
     /// sk_backlog.len: zeroed only once a release found it empty)
     len: usize,
-    /// Linux sk_tsq_flags TCP_*_DEFERRED
-    deferred: u32,
+    /// Deferred work flags and associated ICMP payload (Linux sk_tsq_flags,
+    /// tp->mtu_info, sk_err_soft), written and consumed under `slock`.
+    deferred: Deferred,
 }
 
 /// A socket lock over the protocol state `T`
@@ -169,10 +178,10 @@ impl<T> SockLock<T> {
         // Zeroed only here: a flooding producer cannot keep the owner
         // looping (Linux __release_sock)
         s.len = 0;
-        let flags = core::mem::take(&mut s.deferred);
+        let deferred = core::mem::take(&mut s.deferred);
         // SAFETY: as above; `slock` held, so no input, timer or error
         // adds work until the caller lets it go
-        hooks.release_cb(unsafe { &mut *self.data.get() }, flags);
+        hooks.release_cb(unsafe { &mut *self.data.get() }, deferred);
         s
     }
 
@@ -325,6 +334,18 @@ impl<T> BhGuard<'_, T> {
     /// Leave `flag` for the owner's release (Linux test_and_set_bit on
     /// sk_tsq_flags)
     pub fn defer(&mut self, flag: u32) {
-        self.s.deferred |= flag;
+        self.s.deferred.flags |= flag;
+    }
+
+    /// Record deferred PMTU value under `slock` alongside `flag`.
+    pub fn defer_mtu(&mut self, flag: u32, info: u32) {
+        self.s.deferred.mtu_info = info;
+        self.s.deferred.flags |= flag;
+    }
+
+    /// Record deferred ICMP soft error under `slock` alongside `flag`.
+    pub fn defer_err(&mut self, flag: u32, err: i32) {
+        self.s.deferred.err_soft = err;
+        self.s.deferred.flags |= flag;
     }
 }

@@ -61,7 +61,6 @@ pub mod sf {
     pub const DEBUG: u32 = 1 << 10;
     pub const NO_CHECK: u32 = 1 << 11;
     pub const PASSSEC: u32 = 1 << 12;
-    pub const LINGER: u32 = 1 << 13;
     /// Listening (SO_ACCEPTCONN)
     pub const ACCEPTCONN: u32 = 1 << 14;
     /// SO_RCVBUF was set (Linux SOCK_RCVBUF_LOCK in sk_userlocks)
@@ -461,6 +460,21 @@ impl Sock {
         self.flags.load(Ordering::Acquire) & f != 0
     }
 
+    /// Atomically update `SO_TIMESTAMP` / `SO_TIMESTAMPNS` flags in one CAS
+    /// (switching either off clears both, switching one on sets it and clears
+    /// the other).
+    pub fn set_timestamp_flag(&self, ns: bool, on: bool) {
+        let _ = self
+            .flags
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let mut next = cur & !(sf::TIMESTAMP | sf::TIMESTAMPNS);
+                if on {
+                    next |= if ns { sf::TIMESTAMPNS } else { sf::TIMESTAMP };
+                }
+                Some(next)
+            });
+    }
+
     pub fn set_flag(&self, f: u32, on: bool) {
         if on {
             self.flags.fetch_or(f, Ordering::AcqRel);
@@ -731,7 +745,6 @@ impl Sock {
         } else {
             self.linger.fetch_and(!LINGER_ON, Ordering::AcqRel);
         }
-        self.set_flag(sf::LINGER, on);
     }
 
     pub fn bound_dev_if(&self) -> u32 {
@@ -740,6 +753,19 @@ impl Sock {
 
     pub fn set_bound_dev_if(&self, i: u32) {
         self.bound_dev_if.store(i, Ordering::Release);
+    }
+
+    /// Atomically bind `bound_dev_if` when `privileged` (`CAP_NET_RAW`) or
+    /// currently unbound (`0`), closing the check-then-act race on unprivileged
+    /// concurrent `SO_BINDTODEVICE`.
+    pub fn try_set_bound_dev_if(&self, i: u32, privileged: bool) -> bool {
+        if privileged {
+            self.bound_dev_if.store(i, Ordering::Release);
+            return true;
+        }
+        self.bound_dev_if
+            .compare_exchange(0, i, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     // --- timeouts --------------------------------------------------------

@@ -318,10 +318,6 @@ pub struct TcpSock {
     /// Its small queue state (`tsq`; Linux sk_tsq_flags, tsq_node)
     tsq_flags: AtomicU32,
     tsq_link: Link,
-    /// MTU of an ICMP frag needed met while owned (Linux tp->mtu_info)
-    mtu_info: AtomicU32,
-    /// errno of another ICMP error met while owned (Linux sk_err_soft)
-    err_soft: AtomicI32,
     /// The retransmit, delayed ACK, keepalive and compressed ACK timers
     /// (`timer::RTX`, `DELACK`, `KEEPALIVE`, `COMPRESSED`; Linux icsk_retransmit_timer,
     /// icsk_delack_timer, sk_timer), armed by `sync_timers` under the
@@ -633,8 +629,6 @@ impl TcpSock {
             live,
             tsq_flags: AtomicU32::new(0),
             tsq_link: Link::new(),
-            mtu_info: AtomicU32::new(0),
-            err_soft: AtomicI32::new(0),
             timers: [
                 ArcTimer::new(TcpSock::rtx_timer),
                 ArcTimer::new(TcpSock::delack_timer),
@@ -1295,8 +1289,11 @@ impl TcpSock {
         let Some(f) = s.foc else {
             return (false, false, None);
         };
-        // The listener's keys, else its namespace's (tcp_fastopen_get_ctx)
-        let ctx = (*self.fastopen_ctx.lock()).or_else(|| net.tcp.fastopen_ctx());
+        // The listener's keys, else its namespace's (tcp_fastopen_get_ctx).
+        // Bind `sk_ctx` before `.or_else(...)` so `self.fastopen_ctx` drops
+        // before locking `net.tcp.fastopen_ctx`.
+        let sk_ctx = *self.fastopen_ctx.lock();
+        let ctx = sk_ctx.or_else(|| net.tcp.fastopen_ctx());
         let valid = ctx.map(|c| cb::Foc {
             exp: f.exp,
             ..fastopen::cookie(&c.key[0], t)
@@ -2242,22 +2239,22 @@ impl SockHooks<Inner> for TcpSock {
     /// listen() and TCP_CONGESTION, rely on this one). Wakeups made
     /// while still owned are Linux's too (release_sock runs the backlog
     /// and release_cb before sock_release_ownership).
-    fn release_cb(&self, g: &mut Inner, flags: u32) {
+    fn release_cb(&self, g: &mut Inner, d: crate::net::sock_lock::Deferred) {
         // The release emptied the backlog and zeroed its length
         self.live.backlog_len.store(0, Ordering::Relaxed);
         let mut out = self.out();
         let now = now_ms();
-        if flags & deferred::TSQ != 0 {
+        if d.flags & deferred::TSQ != 0 {
             g.cb.tsq_write(now, &mut out);
         }
-        if flags & deferred::TIMER != 0 {
+        if d.flags & deferred::TIMER != 0 {
             self.run_timers(g, now, &mut out);
         }
-        if flags & deferred::MTU != 0 {
-            self.mtu_reduced(g, self.mtu_info.load(Ordering::Relaxed), now, &mut out);
+        if d.flags & deferred::MTU != 0 {
+            self.mtu_reduced(g, d.mtu_info, now, &mut out);
         }
-        if flags & deferred::ERR != 0 {
-            g.cb.soft_err = KernelError::from_errno(self.err_soft.load(Ordering::Relaxed));
+        if d.flags & deferred::ERR != 0 {
+            g.cb.soft_err = KernelError::from_errno(d.err_soft);
         }
         self.finish(g, &mut out);
     }
@@ -2529,13 +2526,11 @@ impl TcpSock {
         }
         if err == KernelError::MessageTooLong {
             if state != TcpState::Listen && self.inet.accept_pmtu() {
-                self.mtu_info.store(info, Ordering::Relaxed);
-                b.defer(deferred::MTU);
+                b.defer_mtu(deferred::MTU, info);
             }
             return false;
         }
-        self.err_soft.store(err as i32, Ordering::Relaxed);
-        b.defer(deferred::ERR);
+        b.defer_err(deferred::ERR, err as i32);
         matches!(state, TcpState::SynSent | TcpState::SynReceived)
     }
 }

@@ -222,12 +222,13 @@ fn port_taken(
 /// grow
 pub(super) fn get_port(
     s: &Arc<UdpSock>,
+    op: &mut super::UdpOp,
     info: &BindInfo,
     port: u16,
     flow: Flow,
 ) -> Result<u16, KernelError> {
     let net = &*s.sk.net;
-    let take = |p: u16| -> Option<Result<u16, KernelError>> {
+    let mut take = |p: u16| -> Option<Result<u16, KernelError>> {
         let hs = hslot(net, p);
         let mut g = hs.head.lock();
         if port_taken(s, &g, hs, p, info) {
@@ -238,7 +239,7 @@ pub(super) fn get_port(
         }
         s.inet.addr.lock().sport = p;
         let h2 = portaddr_hash(net, info.addr, p);
-        s.portaddr_hash.store(h2, Ordering::Relaxed);
+        op.portaddr_hash = h2;
         g.add_head_rcu(s.clone());
         hs.count_add(&g, 1);
         let s2 = hslot2(h2);
@@ -286,7 +287,7 @@ fn reuseport_add(
 /// Linux udp_lib_unhash: off both slots and out of its group, the port
 /// cleared; the tables' references go after a grace period. False if it
 /// was not hashed.
-pub(super) fn unhash(s: &UdpSock) -> bool {
+pub(super) fn unhash(s: &UdpSock, op: &mut super::UdpOp) -> bool {
     let net = &*s.sk.net;
     let hs = hslot(net, s.inet.get().sport);
     let mut g = hs.head.lock();
@@ -298,8 +299,8 @@ pub(super) fn unhash(s: &UdpSock) -> bool {
     };
     hs.count_add(&g, -1);
     s.inet.addr.lock().sport = 0;
-    unhash4(s, &g);
-    let s2 = hslot2(s.portaddr_hash.load(Ordering::Relaxed));
+    unhash4(s, op, &g);
+    let s2 = hslot2(op.portaddr_hash);
     let mut g2 = s2.head.lock();
     let u2 = g2.del_rcu(s);
     if u2.is_some() {
@@ -317,14 +318,14 @@ pub(super) fn unhash(s: &UdpSock) -> bool {
 /// Linux udp_lib_rehash via udp_v4_rehash: the bound address changed
 /// (connect, disconnect), so move to its new hash2 slot, leaving any
 /// reuseport group; the socket lock held
-pub(super) fn rehash(s: &UdpSock) {
+pub(super) fn rehash(s: &UdpSock, op: &mut super::UdpOp) {
     if !s.link.is_hashed() {
         return;
     }
     let net = &*s.sk.net;
     let a = s.inet.get();
     let new = portaddr_hash(net, a.rcv_saddr, a.sport);
-    let old = s.portaddr_hash.load(Ordering::Relaxed);
+    let old = op.portaddr_hash;
     let (s2, n2) = (hslot2(old), hslot2(new));
     if !core::ptr::eq(s2, n2) || !s.reuse.is_none() {
         let hs = hslot(net, a.sport);
@@ -346,15 +347,15 @@ pub(super) fn rehash(s: &UdpSock) {
             }
         }
     }
-    s.portaddr_hash.store(new, Ordering::Relaxed);
+    op.portaddr_hash = new;
 }
 
 /// Off hash4, if on it, the port slot locked (Linux udp_unhash4)
-fn unhash4(s: &UdpSock, _g: &NullsGuard<'_, UdpHash>) {
+fn unhash4(s: &UdpSock, op: &mut super::UdpOp, _g: &NullsGuard<'_, UdpHash>) {
     if !s.link4.is_hashed() {
         return;
     }
-    let s4 = hslot4(s.lrpa_hash.load(Ordering::Relaxed));
+    let s4 = hslot4(op.lrpa_hash);
     let mut g4 = s4.head.lock();
     let u = g4.del_rcu(s);
     if u.is_some() {
@@ -362,7 +363,7 @@ fn unhash4(s: &UdpSock, _g: &NullsGuard<'_, UdpHash>) {
     }
     drop(g4);
     if let Some(u) = u {
-        hslot2(s.portaddr_hash.load(Ordering::Relaxed)).hash4_add(-1);
+        hslot2(op.portaddr_hash).hash4_add(-1);
         u.defer();
     }
 }
@@ -370,10 +371,10 @@ fn unhash4(s: &UdpSock, _g: &NullsGuard<'_, UdpHash>) {
 /// A connected socket loses its peer: off hash4 while its addresses
 /// still name it (Linux udp_unhash4_on_disconnect); the socket lock
 /// held
-pub(super) fn unhash4_on_disconnect(s: &UdpSock) {
+pub(super) fn unhash4_on_disconnect(s: &UdpSock, op: &mut super::UdpOp) {
     if s.link4.is_hashed() {
         let g = hslot(&s.sk.net, s.inet.get().sport).head.lock();
-        unhash4(s, &g);
+        unhash4(s, op, &g);
     }
 }
 
@@ -382,7 +383,7 @@ pub(super) fn unhash4_on_disconnect(s: &UdpSock) {
 /// the socket lock held. Its hash2 slot is current: `rehash` ran if
 /// its address changed, which only an unspecified one does, so never
 /// while on hash4.
-pub(super) fn hash4(s: &UdpSock) {
+pub(super) fn hash4(s: &UdpSock, op: &mut super::UdpOp) {
     let net = &*s.sk.net;
     let a = s.inet.get();
     if !s.link.is_hashed() || a.rcv_saddr.is_unspecified() {
@@ -399,13 +400,13 @@ pub(super) fn hash4(s: &UdpSock) {
             dif: 0,
         },
     );
-    let old = s.lrpa_hash.load(Ordering::Relaxed);
+    let old = op.lrpa_hash;
     let moved = s.link4.is_hashed();
     if moved && old == new {
         return;
     }
     let _g = hslot(net, a.sport).head.lock();
-    s.lrpa_hash.store(new, Ordering::Relaxed);
+    op.lrpa_hash = new;
     let (s4, n4) = (hslot4(old), hslot4(new));
     if moved {
         if !core::ptr::eq(s4, n4) {
@@ -420,7 +421,7 @@ pub(super) fn hash4(s: &UdpSock) {
     g4.add_head_rcu(s.arc());
     n4.count_add(&g4, 1);
     drop(g4);
-    hslot2(s.portaddr_hash.load(Ordering::Relaxed)).hash4_add(1);
+    hslot2(op.portaddr_hash).hash4_add(1);
 }
 
 /// From hash4 slot `from` to `to`, its port slot locked (Linux

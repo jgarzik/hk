@@ -787,11 +787,9 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
                 .unwrap_or(Err(KernelError::OperationNotSupported));
         }
         // One state in two units (Linux sock_set_timestamp); switching
-        // either off ends both
+        // either off ends both atomically in one `fetch_update`.
         SO_TIMESTAMP_OLD | SO_TIMESTAMPNS_OLD => {
-            let ns = opt == SO_TIMESTAMPNS_OLD;
-            sk.set_flag(sf::TIMESTAMPNS, val != 0 && ns);
-            sk.set_flag(sf::TIMESTAMP, val != 0 && !ns);
+            sk.set_timestamp_flag(opt == SO_TIMESTAMPNS_OLD, val != 0);
         }
         o => {
             let f = bool_opt(o).ok_or(KernelError::NoProtocolOption)?;
@@ -857,16 +855,16 @@ fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
 }
 
 fn bind_ifindex(sk: &Sock, idx: i32) -> Result<(), KernelError> {
-    if sk.bound_dev_if() != 0 && !cap(crate::task::CAP_NET_RAW) {
-        return Err(KernelError::NotPermitted);
-    }
     if idx < 0 {
         return Err(KernelError::InvalidArgument);
     }
     if idx != 0 && sk.net.dev_get_by_index(idx as u32).is_none() {
         return Err(KernelError::NoDevice);
     }
-    sk.set_bound_dev_if(idx as u32);
+    let privileged = cap(crate::task::CAP_NET_RAW);
+    if !sk.try_set_bound_dev_if(idx as u32, privileged) {
+        return Err(KernelError::NotPermitted);
+    }
     Ok(())
 }
 

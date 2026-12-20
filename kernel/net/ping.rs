@@ -26,7 +26,7 @@ use crate::util::kalloc::try_arc_cyclic;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sync::UniqueOwner;
 use crate::sync::rcu::RcuPuts;
@@ -51,14 +51,18 @@ use crate::util::error::KernelError;
 /// ICMP header length (struct icmphdr)
 const HDR: usize = 8;
 
+/// Per-socket state protected by [`PingSock::op`] (Linux `lock_sock`).
+struct PingOp {
+    hashed: bool,
+}
+
 /// A ping socket
 pub struct PingSock {
     sk: Sock,
     pub inet: Inet,
     /// Socket lock (Linux lock_sock, which sleeps)
-    op: crate::sync::Mutex<()>,
+    op: crate::sync::Mutex<PingOp>,
     connected: AtomicBool,
-    hashed: AtomicBool,
     rxq: RxQueue,
     me: Weak<PingSock>,
     /// Link on its identifier chain (Linux sk_node)
@@ -90,9 +94,8 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
     Ok(try_arc_cyclic(|me| PingSock {
         sk,
         inet: Inet::default(),
-        op: crate::sync::Mutex::new(()),
+        op: crate::sync::Mutex::new(PingOp { hashed: false }),
         connected: AtomicBool::new(false),
-        hashed: AtomicBool::new(false),
         rxq: RxQueue::default(),
         me: me.clone(),
         node: HNode::new(),
@@ -106,37 +109,37 @@ impl PingSock {
     }
 
     /// Claim echo identifier `ident` (0 = pick); caller holds `op`
-    fn get_port(&self, ident: u16) -> Result<u16, KernelError> {
+    fn get_port(&self, op: &mut PingOp, ident: u16) -> Result<u16, KernelError> {
         let id = ping_get_port(&self.arc(), ident)?;
-        self.hashed.store(true, Ordering::Release);
+        op.hashed = true;
         Ok(id)
     }
 
     /// Linux inet_autobind (EAGAIN when no identifier is free)
     fn autobind(&self) -> Result<(), KernelError> {
-        let _g = self.op.lock();
-        self.autobind_locked()
+        let mut g = self.op.lock();
+        self.autobind_locked(&mut g)
     }
 
     /// `autobind` with `op` held
-    fn autobind_locked(&self) -> Result<(), KernelError> {
+    fn autobind_locked(&self, op: &mut PingOp) -> Result<(), KernelError> {
         if self.inet.get().sport != 0 {
             return Ok(());
         }
-        let id = self.get_port(0).map_err(|_| KernelError::WouldBlock)?;
+        let id = self.get_port(op, 0).map_err(|_| KernelError::WouldBlock)?;
         self.inet.addr.lock().sport = id;
         Ok(())
     }
 
-    fn unhash(&self) {
-        if self.hashed.swap(false, Ordering::AcqRel) {
+    fn unhash_locked(&self, op: &mut PingOp) {
+        if core::mem::take(&mut op.hashed) {
             ping_unhash(self, self.inet.get().sport);
         }
     }
 
     /// Linux __udp_disconnect (ping uses it too)
     fn disconnect(&self) {
-        let _g = self.op.lock();
+        let mut g = self.op.lock();
         self.connected.store(false, Ordering::Release);
         self.sk.set_bound_dev_if(0);
         let unhash = {
@@ -150,7 +153,7 @@ impl PingSock {
             !a.port_lock
         };
         if unhash {
-            self.unhash();
+            self.unhash_locked(&mut g);
             self.inet.addr.lock().sport = 0;
         }
     }
@@ -236,7 +239,10 @@ impl ProtoOps for PingSock {
     }
 
     fn release(&self) {
-        self.unhash();
+        {
+            let mut g = self.op.lock();
+            self.unhash_locked(&mut g);
+        }
         self.sk.set_shutdown(SHUTDOWN_MASK);
         self.rxq.clear();
         self.sk.purge_err();
@@ -247,13 +253,13 @@ impl ProtoOps for PingSock {
     /// Linux ping_bind
     fn bind(&self, a: &[u8]) -> Result<(), KernelError> {
         let (addr, ident) = check_bind_addr(&self.sk, &self.inet, a)?;
-        let _g = self.op.lock();
+        let mut g = self.op.lock();
         if self.inet.get().sport != 0 {
             return Err(KernelError::InvalidArgument);
         }
         // Address before the identifier table entry (Linux inet_bind)
         self.inet.set_saddrs(addr, addr);
-        let id = match self.get_port(ident) {
+        let id = match self.get_port(&mut g, ident) {
             Ok(id) => id,
             Err(e) => {
                 self.inet
@@ -279,8 +285,8 @@ impl ProtoOps for PingSock {
             return Ok(());
         }
         let (daddr, dport) = af_inet::sin_parse(a, false)?;
-        let _g = self.op.lock();
-        self.autobind_locked()?;
+        let mut g = self.op.lock();
+        self.autobind_locked(&mut g)?;
         let rt = self.route(
             daddr,
             self.inet.get().saddr,
@@ -303,14 +309,19 @@ impl ProtoOps for PingSock {
     }
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
-        let a = self.inet.get();
         if peer {
-            // Linux inet_getname: a peer without a port is none
-            if a.dport == 0 || !self.connected.load(Ordering::Acquire) {
+            // Load `connected` (Acquire) BEFORE `inet.get()` so peer address
+            // fields stored before `connected.store(true, Release)` are visible.
+            if !self.connected.load(Ordering::Acquire) {
+                return Err(KernelError::NotConnected);
+            }
+            let a = self.inet.get();
+            if a.dport == 0 {
                 return Err(KernelError::NotConnected);
             }
             return Ok(af_inet::sin_bytes(a.daddr, a.dport));
         }
+        let a = self.inet.get();
         let addr = if a.rcv_saddr.is_unspecified() {
             a.saddr
         } else {
@@ -472,10 +483,17 @@ static PING_TABLE: PingTable = PingTable {
 };
 
 /// A namespace's part of the ping table (Linux net->ipv4.ping_port_rover)
-#[derive(Default)]
 pub struct PingNet {
-    /// Last identifier handed out
-    rover: AtomicU16,
+    /// Last identifier handed out, protected by `PING_TABLE.lock`
+    rover: crate::sync::LockedBy<u16, PingLocked>,
+}
+
+impl Default for PingNet {
+    fn default() -> Self {
+        Self {
+            rover: crate::sync::LockedBy::new(0),
+        }
+    }
 }
 
 /// `/proc/net/icmp` of `net` (Linux ping_v4_seq_show /
@@ -554,12 +572,12 @@ fn ping_get_port(s: &Arc<PingSock>, ident: u16) -> Result<u16, KernelError> {
     let net = &*s.sk.net;
     let mut o = PING_TABLE.lock.lock();
     let id = if ident == 0 {
-        let start = net.ping.rover.load(Ordering::Relaxed);
+        let start = *net.ping.rover.access(&o);
         let id = (1..=u16::MAX)
             .map(|i| start.wrapping_add(i))
             .find(|&p| p != 0 && !busy(&o, net, p, None))
             .ok_or(KernelError::AddressInUse)?;
-        net.ping.rover.store(id, Ordering::Relaxed);
+        *net.ping.rover.access_mut(&mut o) = id;
         id
     } else {
         if busy(&o, net, ident, Some(s)) {

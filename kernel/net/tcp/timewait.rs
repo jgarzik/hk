@@ -336,9 +336,8 @@ pub struct TimeWait {
     net: Arc<NetNamespace>,
     params: IpParams,
     oif: u32,
-    /// The connection's fields and the deadline (ms) `timer` is armed
-    /// for
-    inner: Mutex<(TwCb, Option<u64>)>,
+    /// The connection's fields, armed deadline (ms), and `killed` latch
+    inner: Mutex<(TwCb, Option<u64>, bool)>,
     /// 2MSL (Linux tw_timer)
     timer: ArcTimer<TimeWait>,
     /// Its ehash entry while hashed (a leaf: set before the hand-over,
@@ -347,10 +346,6 @@ pub struct TimeWait {
     eh: Mutex<Option<Arc<super::table::Eh>>>,
     pub(super) bind_link: Link,
     pub(super) by_bind: bool,
-    /// Ended early (`kill`): the timer
-    /// is never armed again (Linux timer_shutdown in
-    /// inet_twsk_deschedule_put); set under `inner`
-    killed: AtomicBool,
     /// Counted in its namespace's TIME_WAIT entries (from allocation to
     /// `uncount`)
     counted: AtomicBool,
@@ -393,12 +388,11 @@ impl TimeWait {
             net,
             params,
             oif,
-            inner: Mutex::new((cb, None)),
+            inner: Mutex::new((cb, None, false)),
             timer: ArcTimer::new(TimeWait::tw_timer),
             eh: Mutex::new(None),
             bind_link: Link::new(),
             by_bind,
-            killed: AtomicBool::new(false),
             counted: AtomicBool::new(true),
             rcu_puts: RcuPuts::new(),
             me: me.clone(),
@@ -483,8 +477,8 @@ impl TimeWait {
 
     /// Arm the timer for the entry's deadline, or stop it once the
     /// entry is `done` (the timer's reference goes)
-    fn sync(&self, g: &mut (TwCb, Option<u64>), done: bool) {
-        let want = if done || self.killed.load(Ordering::Relaxed) {
+    fn sync(&self, g: &mut (TwCb, Option<u64>, bool), done: bool) {
+        let want = if done || g.2 {
             None
         } else {
             Some(g.0.expires())
@@ -564,7 +558,7 @@ impl TimeWait {
     /// the timer stops, and the entry leaves the tables
     pub fn kill(self: &Arc<Self>) {
         let mut g = self.inner.lock();
-        self.killed.store(true, Ordering::Relaxed);
+        g.2 = true;
         self.sync(&mut g, true);
         drop(g);
         self.unhash();

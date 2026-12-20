@@ -147,14 +147,25 @@ struct Cork {
     opt: Option<ipv4::TxOpt>,
 }
 
+/// Socket state protected by [`UdpSock::op`] (Linux `lock_sock`).
+#[derive(Default)]
+pub(super) struct UdpOp {
+    cork: Option<Cork>,
+    /// Its hash2 hash (Linux `udp_portaddr_hash`): set when hashed and on
+    /// rehash under the socket lock.
+    pub(super) portaddr_hash: u32,
+    /// Its hash4 hash (Linux `udp_lrpa_hash`): set when hashed there under
+    /// the socket lock.
+    pub(super) lrpa_hash: u32,
+}
+
 /// A UDP socket
 pub struct UdpSock {
     sk: Sock,
     pub inet: Inet,
     /// Socket lock (Linux lock_sock, which sleeps): bind, connect,
-    /// disconnect, autobind, and the datagram being corked (Linux
-    /// up->pending with inet->cork and sk_write_queue)
-    op: crate::sync::Mutex<Option<Cork>>,
+    /// disconnect, autobind, hash slot indices, and the datagram being corked
+    op: crate::sync::Mutex<UdpOp>,
     /// A datagram is corked (Linux up->pending): set and cleared under
     /// `op`, read without it by sends choosing a path
     pending: AtomicBool,
@@ -171,15 +182,9 @@ pub struct UdpSock {
     link: NullsLink,
     /// Link on its (address, port) hash2 slot (Linux udp_portaddr_node)
     link2: NullsLink,
-    /// Its hash2 hash (Linux udp_portaddr_hash): set when hashed and
-    /// on rehash, under the socket lock
-    portaddr_hash: AtomicU32,
     /// Link on its four-tuple's hash4 slot while connected (Linux
     /// udp_lrpa_node)
     link4: NullsLink,
-    /// Its hash4 hash (Linux udp_lrpa_hash): set when hashed there,
-    /// under the socket lock
-    lrpa_hash: AtomicU32,
     /// Its SO_REUSEPORT group (Linux sk_reuseport_cb)
     reuse: ReuseCb<UdpSock>,
     /// The table reference's deferred release (Linux SOCK_RCU_FREE)
@@ -193,7 +198,7 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
     Ok(try_arc_cyclic(|me| UdpSock {
         sk: Sock::new(net, AF_INET, SOCK_DGRAM, IPPROTO_UDP),
         inet: Inet::default(),
-        op: crate::sync::Mutex::new(None),
+        op: crate::sync::Mutex::new(UdpOp::default()),
         pending: AtomicBool::new(false),
         uflags: AtomicU32::new(0),
         gso_size: AtomicU16::new(0),
@@ -202,9 +207,7 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
         rxq: UdpRxq::default(),
         link: NullsLink::new(),
         link2: NullsLink::new(),
-        portaddr_hash: AtomicU32::new(0),
         link4: NullsLink::new(),
-        lrpa_hash: AtomicU32::new(0),
         reuse: ReuseCb::new(),
         rcu: RcuPuts::new(),
         me: me.clone(),
@@ -230,7 +233,7 @@ impl UdpSock {
 
     /// Claim `port` (0 = ephemeral) for receive address `addr`; caller
     /// holds `op`. Returns the port.
-    fn get_port(&self, addr: Ipv4Addr, port: u16) -> Result<u16, KernelError> {
+    fn get_port(&self, op: &mut UdpOp, addr: Ipv4Addr, port: u16) -> Result<u16, KernelError> {
         let me = self.arc();
         let info = self.bind_info(addr);
         let flow = Flow {
@@ -238,7 +241,7 @@ impl UdpSock {
             saddr: addr,
             ..Default::default()
         };
-        let p = table::get_port(&me, &info, port, flow)?;
+        let p = table::get_port(&me, op, &info, port, flow)?;
         // Linux udp_lib_get_port
         self.sk.net.mib.inuse_add(INUSE_UDP, true);
         Ok(p)
@@ -246,26 +249,26 @@ impl UdpSock {
 
     /// Linux inet_autobind: an ephemeral port on the bound address
     fn autobind(&self) -> Result<(), KernelError> {
-        let _g = self.op.lock();
-        self.autobind_locked()
+        let mut g = self.op.lock();
+        self.autobind_locked(&mut g)
     }
 
     /// `autobind` with `op` held
-    fn autobind_locked(&self) -> Result<(), KernelError> {
+    fn autobind_locked(&self, op: &mut UdpOp) -> Result<(), KernelError> {
         let a = self.inet.get();
         if a.sport != 0 {
             return Ok(());
         }
         let p = self
-            .get_port(a.rcv_saddr, 0)
+            .get_port(op, a.rcv_saddr, 0)
             .map_err(|_| KernelError::WouldBlock)?;
         self.inet.addr.lock().sport = p;
         Ok(())
     }
 
     /// Linux udp_lib_unhash
-    fn unhash(&self) {
-        if table::unhash(self) {
+    fn unhash(&self, op: &mut UdpOp) {
+        if table::unhash(self, op) {
             self.sk.net.mib.inuse_add(INUSE_UDP, false);
         }
     }
@@ -274,11 +277,11 @@ impl UdpSock {
     /// address bind() did not fix reset (rehashed if the port stays),
     /// a port it did not fix released
     fn disconnect(&self) {
-        let _g = self.op.lock();
+        let mut g = self.op.lock();
         // Before the peer is cleared, and whatever is bound: neither
         // `rehash` nor `unhash` runs for a socket bound to an address
         // and a port (Linux udp_unhash4_on_disconnect)
-        table::unhash4_on_disconnect(self);
+        table::unhash4_on_disconnect(self, &mut g);
         self.connected.store(false, Ordering::Release);
         self.sk.set_bound_dev_if(0);
         let (addr_lock, port_lock) = {
@@ -292,10 +295,10 @@ impl UdpSock {
             (a.addr_lock, a.port_lock)
         };
         if !addr_lock && port_lock {
-            table::rehash(self);
+            table::rehash(self, &mut g);
         }
         if !port_lock {
-            self.unhash();
+            self.unhash(&mut g);
         }
     }
 
@@ -579,7 +582,7 @@ impl UdpSock {
                 if val == 0 {
                     let mut g = self.op.lock();
                     // Linux ignores udp_push_pending_frames' result here
-                    let _ = self.push(&mut g);
+                    let _ = self.push(&mut g.cork);
                 }
             }
             UDP_ENCAP => match val {
@@ -778,9 +781,12 @@ impl ProtoOps for UdpSock {
     }
 
     fn release(&self) {
-        // Linux udp_destroy_sock: udp_flush_pending_frames
-        self.flush(&mut self.op.lock());
-        self.unhash();
+        // Linux udp_destroy_sock: udp_flush_pending_frames + unhash
+        {
+            let mut g = self.op.lock();
+            self.flush(&mut g.cork);
+            self.unhash(&mut g);
+        }
         self.sk.set_shutdown(SHUTDOWN_MASK);
         self.rxq.clear();
         self.sk.purge_err();
@@ -791,7 +797,7 @@ impl ProtoOps for UdpSock {
     /// Linux inet_bind for UDP
     fn bind(&self, a: &[u8]) -> Result<(), KernelError> {
         let (addr, port, ty) = af_inet::bind_check(&self.sk, &self.inet, a)?;
-        let _g = self.op.lock();
+        let mut g = self.op.lock();
         if self.inet.get().sport != 0 {
             return Err(KernelError::InvalidArgument);
         }
@@ -808,7 +814,7 @@ impl ProtoOps for UdpSock {
         let p = if no_port {
             0
         } else {
-            match self.get_port(addr, port) {
+            match self.get_port(&mut g, addr, port) {
                 Ok(p) => p,
                 Err(e) => {
                     self.inet
@@ -833,8 +839,8 @@ impl ProtoOps for UdpSock {
         let (daddr, dport) = af_inet::sin_parse(a, false)?;
         // One socket-lock hold for autobind and the connect (Linux
         // lock_sock around both)
-        let _g = self.op.lock();
-        self.autobind_locked()?;
+        let mut g = self.op.lock();
+        self.autobind_locked(&mut g)?;
         let cur = self.inet.get();
         let rt = self.route(
             daddr,
@@ -857,26 +863,31 @@ impl ProtoOps for UdpSock {
         }
         drop(s);
         if rehash {
-            table::rehash(self);
+            table::rehash(self, &mut g);
         }
         self.connected.store(true, Ordering::Release);
         // Linux __ip4_datagram_connect: reuseport_has_conns_set
         if !self.reuse.is_none() {
             self.reuse.set_conns(&sock_reuseport::lock());
         }
-        table::hash4(self);
+        table::hash4(self, &mut g);
         Ok(())
     }
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
-        let a = self.inet.get();
         if peer {
-            // Linux inet_getname: a peer without a port is none
-            if a.dport == 0 || !self.connected.load(Ordering::Acquire) {
+            // Load `connected` (Acquire) BEFORE `inet.get()` so peer address
+            // fields stored before `connected.store(true, Release)` are visible.
+            if !self.connected.load(Ordering::Acquire) {
+                return Err(KernelError::NotConnected);
+            }
+            let a = self.inet.get();
+            if a.dport == 0 {
                 return Err(KernelError::NotConnected);
             }
             return Ok(af_inet::sin_bytes(a.daddr, a.dport));
         }
+        let a = self.inet.get();
         let addr = if a.rcv_saddr.is_unspecified() {
             a.saddr
         } else {
@@ -955,11 +966,11 @@ impl ProtoOps for UdpSock {
         let corkreq = self.uflag(uf::CORK) || flags & MSG_MORE != 0;
         if self.pending.load(Ordering::Relaxed) {
             let mut g = self.op.lock();
-            if g.is_some() {
+            if g.cork.is_some() {
                 // Linux ip_append_data: a probe appends nothing (and
                 // pushes the cork unless more is to come)
                 if flags & MSG_PROBE != 0 {
-                    self.append(&mut g, &[], 0, corkreq)?;
+                    self.append(&mut g.cork, &[], 0, corkreq)?;
                     return Ok(len);
                 }
                 // Linux do_append_data: any ip_append_data error (a
@@ -967,11 +978,11 @@ impl ProtoOps for UdpSock {
                 let data = match m.data.take(len) {
                     Ok(d) => d,
                     Err(e) => {
-                        self.flush(&mut g);
+                        self.flush(&mut g.cork);
                         return Err(e);
                     }
                 };
-                self.append(&mut g, &data, len, corkreq)?;
+                self.append(&mut g.cork, &data, len, corkreq)?;
                 return Ok(len);
             }
         }
@@ -1041,11 +1052,11 @@ impl ProtoOps for UdpSock {
             ..Default::default()
         };
         let mut g = self.op.lock();
-        if g.is_some() {
+        if g.cork.is_some() {
             // Linux: "socket already corked" by a racing send
             return Err(KernelError::InvalidArgument);
         }
-        *g = Some(Cork {
+        g.cork = Some(Cork {
             fragsize: now.mtu(&rt),
             rt: rt.hold(),
             dport,
@@ -1060,7 +1071,7 @@ impl ProtoOps for UdpSock {
             opt,
         });
         self.pending.store(true, Ordering::Relaxed);
-        self.append(&mut g, &data, len + UDP_HLEN, corkreq)?;
+        self.append(&mut g.cork, &data, len + UDP_HLEN, corkreq)?;
         Ok(len)
     }
 
