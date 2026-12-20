@@ -451,6 +451,7 @@ pub fn add(s: &PacketSock, id: u16, type_flags: u16, max: u32) -> Result<(), Ker
             let refs = f.sk_ref.load(Ordering::Relaxed);
             if refs < f.max_num_members {
                 *s.fanout.lock() = Some(f.clone());
+                s.set_flag(pf::FANOUT, true);
                 *s.rollover.lock() = rollover;
                 f.sk_ref.store(refs + 1, Ordering::Relaxed);
                 if s.flag(pf::RUNNING) {
@@ -523,6 +524,7 @@ pub fn release(s: &PacketSock) {
     let Some(f) = s.fanout.lock().take() else {
         return;
     };
+    s.set_flag(pf::FANOUT, false);
     if f.sk_ref.fetch_sub(1, Ordering::Relaxed) == 1 {
         s.sk.net
             .packet

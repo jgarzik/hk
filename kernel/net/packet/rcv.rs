@@ -368,7 +368,7 @@ impl PacketSock {
     /// only go to ptype_all, never back to their sender)
     fn wants(&self, t: &Tap<'_>, proto: u16) -> bool {
         // A fanout member's frames come through its group
-        if !self.flag(pf::RUNNING) || self.fanout.lock().is_some() {
+        if !self.flag(pf::RUNNING) || self.flag(pf::FANOUT) {
             return false;
         }
         let (num, ifindex) = self.bound();

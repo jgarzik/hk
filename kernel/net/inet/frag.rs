@@ -400,6 +400,9 @@ impl FragTable {
             pkt_type: skb.pkt_type,
             ip_bcast: skb.ip_bcast,
         };
+        // Declared before `st` so any old fragments from `reinit` drop after
+        // `q.st` is released.
+        let mut _reinit_old: Option<Frags> = None;
         let mut st = q.st.lock();
         if st.complete {
             // Lost a race with its completion or expiry (Linux
@@ -408,13 +411,18 @@ impl FragTable {
             ip.inc(IPSTATS_MIB_REASMFAILS);
             return Defrag::Pending;
         }
-        if self.too_far(net, &q, &mut st) && !self.reinit(net, &q, &mut st) {
-            // Linux ip_frag_queue: the timer already fired
-            let dead = self.kill(&q, &mut st);
-            drop(st);
-            drop(dead);
-            ip.inc(IPSTATS_MIB_REASMFAILS);
-            return Defrag::Pending;
+        if self.too_far(net, &q, &mut st) {
+            match self.reinit(net, &q, &mut st) {
+                Some(old) => _reinit_old = Some(old),
+                None => {
+                    // Linux ip_frag_queue: the timer already fired
+                    let dead = self.kill(&q, &mut st);
+                    drop(st);
+                    drop(dead);
+                    ip.inc(IPSTATS_MIB_REASMFAILS);
+                    return Defrag::Pending;
+                }
+            }
         }
         let before = st.mem;
         st.iif = meta.dev.as_ref().map_or(0, |d| d.ifindex());
@@ -463,12 +471,12 @@ impl FragTable {
         far
     }
 
-    /// Start `q` over: its fragments dropped, a full timeout again;
-    /// false if its timer already fired (Linux ip_frag_reinit:
-    /// mod_timer_pending)
-    fn reinit(&self, net: &NetNamespace, q: &Arc<FragQueue>, st: &mut Frags) -> bool {
+    /// Start `q` over: return its previous fragments for the caller to drop
+    /// after releasing `q.st`, and arm a full timeout again; `None` if its
+    /// timer already fired (Linux ip_frag_reinit: mod_timer_pending).
+    fn reinit(&self, net: &NetNamespace, q: &Arc<FragQueue>, st: &mut Frags) -> Option<Frags> {
         if !q.timer.pending() {
-            return false;
+            return None;
         }
         let secs = net.sysctl.frag_time.load(Ordering::Relaxed).max(1) as u64;
         let at = crate::net::neigh::now_ms().saturating_add(secs * 1000);
@@ -482,10 +490,7 @@ impl FragTable {
                 ..Default::default()
             },
         );
-        // Freed under the queue's lock, as Linux's
-        // inet_frag_queue_flush; no allocation
-        drop(old);
-        true
+        Some(old)
     }
 
     /// The queue for `key`, made if there is none and memory allows

@@ -554,7 +554,8 @@ impl NetDevice {
 
     /// Move the device into `net` with index `ifindex` (registration)
     pub fn set_net(&self, net: &Arc<crate::net::NetNamespace>, ifindex: u32) {
-        *self.net.write() = Arc::downgrade(net);
+        let old = core::mem::replace(&mut *self.net.write(), Arc::downgrade(net));
+        drop(old);
         self.ifindex.store(ifindex, Ordering::Release);
     }
 

@@ -1259,17 +1259,25 @@ impl NeighTable {
     }
 
     /// Unhash `n` and take it off its device's list (Linux
-    /// hlist_del_rcu of hash and dev_list), mark it dead, announce
-    /// RTM_DELNEIGH; the hash's reference goes a grace period later
-    /// (neigh_cleanup_and_release)
-    fn unlink(&self, o: &mut TblLocked, nht: &NeighHash, n: &Neighbour, i: &mut Inner) {
+    /// hlist_del_rcu of hash and dev_list), mark it dead, and return
+    /// `(dev, info)` so the caller announces `RTM_DELNEIGH` after
+    /// dropping `NeighTable.lock`, `Neighbour.inner`, and RCU; the
+    /// hash's reference goes a grace period later
+    /// (neigh_cleanup_and_release).
+    fn unlink(
+        &self,
+        o: &mut TblLocked,
+        nht: &NeighHash,
+        n: &Neighbour,
+        i: &mut Inner,
+    ) -> (Arc<NetDevice>, NeighInfo) {
         let b = nht.bucket(self.ops, &n.key, &n.dev);
         if let Some(u) = b.del_init(n, o) {
             u.defer();
         }
         drop(n.dev.neighbours.access_mut(o).remove(n));
         self.mark_dead(o, n, i);
-        n.notify(i, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+        (n.dev.clone(), n.info_locked(i, now_ms()))
     }
 
     /// Free unused entries from the front of the gc list, down to
@@ -1280,31 +1288,54 @@ impl NeighTable {
         let tmax = crate::time::monotonic_ns() + 1_000_000;
         let now = now_ms();
         let (mut shrunk, mut loops) = (0usize, 0);
-        let mut o = self.lock.lock();
-        let g = rcu::read_lock();
-        let nht = self.nht.read(&g);
-        let mut cur = o.gc_list.front();
-        while let Some(n) = cur {
-            cur = o.gc_list.next(&n);
-            // `n` is one reference of ours
-            if !Self::unused(&o, &n, 1) {
-                continue;
+        let mut timed_out = false;
+        let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
+        loop {
+            let mut n_notes = 0usize;
+            {
+                let mut o = self.lock.lock();
+                let g = rcu::read_lock();
+                let nht = self.nht.read(&g);
+                let mut cur = o.gc_list.front();
+                while let Some(n) = cur {
+                    cur = o.gc_list.next(&n);
+                    // `n` is one reference of ours
+                    if !Self::unused(&o, &n, 1) {
+                        continue;
+                    }
+                    let mut i = n.inner.lock();
+                    if i.st.forced_gc(now) {
+                        notes[n_notes] = Some(self.unlink(&mut o, nht, &n, &mut i));
+                        n_notes += 1;
+                        shrunk += 1;
+                    }
+                    drop(i);
+                    if shrunk as i64 >= max_clean || n_notes == notes.len() {
+                        break;
+                    }
+                    loops += 1;
+                    if loops == 16 {
+                        if crate::time::monotonic_ns() > tmax {
+                            timed_out = true;
+                            break;
+                        }
+                        loops = 0;
+                    }
+                }
             }
-            let mut i = n.inner.lock();
-            if i.st.forced_gc(now) {
-                self.unlink(&mut o, nht, &n, &mut i);
-                shrunk += 1;
+            for slot in &mut notes[..n_notes] {
+                if let Some((dev, info)) = slot.take() {
+                    notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+                }
             }
-            drop(i);
-            if shrunk as i64 >= max_clean {
+            if timed_out {
+                return shrunk;
+            }
+            if shrunk as i64 >= max_clean || n_notes < notes.len() {
                 break;
             }
-            loops += 1;
-            if loops == 16 {
-                if crate::time::monotonic_ns() > tmax {
-                    return shrunk;
-                }
-                loops = 0;
+            if crate::time::monotonic_ns() > tmax {
+                return shrunk;
             }
         }
         self.last_flush.store(now, Relaxed);
@@ -1316,31 +1347,49 @@ impl NeighTable {
     /// one chain per lock hold; then run again in BASE_REACHABLE/2
     fn periodic_work(&'static self) {
         let now = now_ms();
+        let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
         let mut o = self.lock.lock();
         if self.len() >= self.gc_thresh(0) {
             let mut b = 0;
             loop {
+                let mut n_notes = 0usize;
+                let mut done = false;
                 {
                     let g = rcu::read_lock();
                     let nht = self.nht.read(&g);
-                    let Some(head) = nht.heads.get(b) else {
-                        break;
-                    };
-                    while let Some(n) = self.stale(&o, head, now) {
-                        let mut i = n.inner.lock();
-                        // Rechecked under its lock: a user may have come
-                        let p = self.nparms(&n, now);
-                        if !Self::unused(&o, &n, 1) || !i.st.stale_gc(&p, now) {
-                            break;
+                    if let Some(head) = nht.heads.get(b) {
+                        while n_notes < notes.len() {
+                            let Some(n) = self.stale(&o, head, now) else {
+                                break;
+                            };
+                            let mut i = n.inner.lock();
+                            // Rechecked under its lock: a user may have come
+                            let p = self.nparms(&n, now);
+                            if !Self::unused(&o, &n, 1) || !i.st.stale_gc(&p, now) {
+                                break;
+                            }
+                            notes[n_notes] = Some(self.unlink(&mut o, nht, &n, &mut i));
+                            n_notes += 1;
                         }
-                        self.unlink(&mut o, nht, &n, &mut i);
+                    } else {
+                        done = true;
                     }
                 }
-                // The lock may go between chains even if the hash grows
-                // meanwhile (Linux's cond_resched there)
+                if done {
+                    break;
+                }
+                // Drop `o` before emitting netlink notifications and between
+                // chains even if the hash grows meanwhile (Linux's cond_resched)
                 drop(o);
+                for slot in &mut notes[..n_notes] {
+                    if let Some((dev, info)) = slot.take() {
+                        notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
+                    }
+                }
                 o = self.lock.lock();
-                b += 1;
+                if n_notes < notes.len() {
+                    b += 1;
+                }
             }
         }
         if let Some(w) = self.gc_work.get() {
@@ -1448,7 +1497,7 @@ impl NeighTable {
         flags: u32,
         pid: u32,
     ) -> Result<(), KernelError> {
-        let (act, changed) = {
+        let (act, changed, note) = {
             let mut i = n.inner.lock();
             if i.dead {
                 return Err(KernelError::NotPermitted);
@@ -1458,11 +1507,12 @@ impl NeighTable {
             let now = now_ms();
             let (act, notify) = i.st.update(&self.nparms(n, now), ll, new, flags, now);
             sync_timer(n, &i.st);
-            if notify {
-                n.notify(&i, crate::net::neigh_nl::RTM_NEWNEIGH, pid);
-            }
-            (act, lists(&i.st) != old)
+            let note = notify.then(|| (n.dev.clone(), n.info_locked(&i, now)));
+            (act, lists(&i.st) != old, note)
         };
+        if let Some((dev, info)) = note {
+            notify_dev(&dev, &info, crate::net::neigh_nl::RTM_NEWNEIGH, pid);
+        }
         if changed {
             self.update_lists(n);
         }
@@ -1556,7 +1606,7 @@ impl NeighTable {
         nht: &NeighHash,
         n: &Arc<Neighbour>,
         drop_q: &mut SkbHead<Box<SkBuff>>,
-    ) {
+    ) -> (Arc<NetDevice>, NeighInfo) {
         let mut i = n.inner.lock();
         // A pending timer holds a reference: off first (Linux
         // neigh_del_timer before the refcount check)
@@ -1573,11 +1623,12 @@ impl NeighTable {
         } else {
             SkbHead::new()
         };
-        self.unlink(o, nht, n, &mut i);
+        let note = self.unlink(o, nht, n, &mut i);
         drop(i);
         while let Some(skb) = q.pop_front() {
             drop_q.push_back(skb);
         }
+        note
     }
 
     /// Forget every entry of a device going down, dropping queued
@@ -1614,25 +1665,41 @@ impl NeighTable {
     /// ones if `skip_perm` (Linux neigh_flush_dev)
     fn flush_entries(&self, dev: &NetDevice, skip_perm: bool) {
         let mut drop_q: SkbHead<Box<SkBuff>> = SkbHead::new();
-        {
-            let mut o = self.lock.lock();
-            let g = rcu::read_lock();
-            let nht = self.nht.read(&g);
-            // Each entry once: one that stays goes to the list's end
-            for _ in 0..dev.neighbours.access(&o).len() {
-                let Some(n) = dev.neighbours.access(&o).front() else {
-                    break;
-                };
-                let stays = skip_perm && {
-                    let st = &n.inner.lock().st;
-                    st.state & nud::PERMANENT != 0 || st.flags & ntf::EXT_VALIDATED != 0
-                };
-                if stays {
-                    let l = dev.neighbours.access_mut(&mut o);
-                    drop(l.remove(&n));
-                    l.push_back(n);
-                } else {
-                    self.flush_one(&mut o, nht, &n, &mut drop_q);
+        let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
+        let mut remaining = {
+            let o = self.lock.lock();
+            dev.neighbours.access(&o).len()
+        };
+        while remaining > 0 {
+            let mut n_notes = 0usize;
+            {
+                let mut o = self.lock.lock();
+                let g = rcu::read_lock();
+                let nht = self.nht.read(&g);
+                // Each entry once: one that stays goes to the list's end
+                while remaining > 0 && n_notes < notes.len() {
+                    remaining -= 1;
+                    let Some(n) = dev.neighbours.access(&o).front() else {
+                        remaining = 0;
+                        break;
+                    };
+                    let stays = skip_perm && {
+                        let st = &n.inner.lock().st;
+                        st.state & nud::PERMANENT != 0 || st.flags & ntf::EXT_VALIDATED != 0
+                    };
+                    if stays {
+                        let l = dev.neighbours.access_mut(&mut o);
+                        drop(l.remove(&n));
+                        l.push_back(n);
+                    } else {
+                        notes[n_notes] = Some(self.flush_one(&mut o, nht, &n, &mut drop_q));
+                        n_notes += 1;
+                    }
+                }
+            }
+            for slot in &mut notes[..n_notes] {
+                if let Some((d, info)) = slot.take() {
+                    notify_dev(&d, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
                 }
             }
         }
@@ -1650,14 +1717,16 @@ impl NeighTable {
         } else {
             now
         };
-        if p.qlen.load(Relaxed) > p.get(var::PROXY_QLEN) {
-            return;
-        }
         skb.cb = crate::net::skb::SkbCb::Neigh(NeighCb {
             sched_next,
             locally_enqueued: true,
         });
         let mut q = self.proxy.lock();
+        if p.qlen.load(Relaxed) > p.get(var::PROXY_QLEN) {
+            drop(q);
+            drop(skb);
+            return;
+        }
         q.push_back(skb);
         p.qlen.fetch_add(1, Relaxed);
         drop(q);
@@ -1718,12 +1787,15 @@ impl NeighTable {
     /// reference hold it (Linux neigh_release + neigh_remove_one under
     /// tbl->lock); RTM_DELNEIGH announces it
     pub fn remove_one(&self, n: &Arc<Neighbour>) {
-        let mut o = self.lock.lock();
-        let g = rcu::read_lock();
-        let nht = self.nht.read(&g);
-        let mut i = n.inner.lock();
-        if !i.dead && Self::unused(&o, n, 1) {
-            self.unlink(&mut o, nht, n, &mut i);
+        let note = {
+            let mut o = self.lock.lock();
+            let g = rcu::read_lock();
+            let nht = self.nht.read(&g);
+            let mut i = n.inner.lock();
+            (!i.dead && Self::unused(&o, n, 1)).then(|| self.unlink(&mut o, nht, n, &mut i))
+        };
+        if let Some((dev, info)) = note {
+            notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
         }
     }
 
@@ -1757,19 +1829,20 @@ impl NeighTable {
 /// the probe or failure report after it
 fn neigh_timer_handler(n: Arc<Neighbour>) {
     let tbl = n.tbl;
-    let act = {
+    let (act, note) = {
         let mut i = n.inner.lock();
         if i.dead {
             return;
         }
         let now = now_ms();
         let (act, notify) = i.st.timer(&tbl.nparms(&n, now), now);
-        if notify {
-            n.notify(&i, crate::net::neigh_nl::RTM_NEWNEIGH, 0);
-        }
+        let note = notify.then(|| (n.dev.clone(), n.info_locked(&i, now)));
         sync_timer(&n, &i.st);
-        act
+        (act, note)
     };
+    if let Some((dev, info)) = note {
+        notify_dev(&dev, &info, crate::net::neigh_nl::RTM_NEWNEIGH, 0);
+    }
     tbl.after(&n, act);
 }
 
@@ -1806,15 +1879,6 @@ impl Neighbour {
         }
     }
 
-    /// Announce it to RTNLGRP_NEIGH (Linux __neigh_notify, under
-    /// neigh->lock)
-    fn notify(&self, i: &Inner, ty: u16, pid: u32) {
-        let Some(net) = self.dev.net() else {
-            return;
-        };
-        crate::net::neigh_nl::notify(&net, &self.info_locked(i, now_ms()), ty, pid);
-    }
-
     /// Record who added it (NDA_PROTOCOL; Linux neigh_add's
     /// neigh->protocol)
     pub fn set_protocol(&self, p: u8) {
@@ -1825,6 +1889,15 @@ impl Neighbour {
     pub fn key4(&self) -> crate::net::Ipv4Addr {
         crate::net::Ipv4Addr::from_be_bytes([self.key[0], self.key[1], self.key[2], self.key[3]])
     }
+}
+
+/// Announce a neighbour state change to `RTNLGRP_NEIGH` with no table or
+/// entry locks held.
+fn notify_dev(dev: &NetDevice, info: &NeighInfo, ty: u16, pid: u32) {
+    let Some(net) = dev.net() else {
+        return;
+    };
+    crate::net::neigh_nl::notify(&net, info, ty, pid);
 }
 
 /// Key of an IPv4 address
