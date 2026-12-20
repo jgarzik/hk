@@ -964,6 +964,7 @@ unsafe extern "C" {
         delay_ms: u64,
     ) -> bool;
     pub fn hk_delayed_work_cancel(wq: *mut HkWorkqueue, dw: *const HkDelayedWork) -> bool;
+    pub fn hk_delayed_work_cancel_sync(wq: *mut HkWorkqueue, dw: *const HkDelayedWork) -> bool;
     pub fn hk_delayed_work_free(dw: *mut HkDelayedWork);
 
     pub fn hk_timer_new(

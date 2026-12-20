@@ -804,6 +804,34 @@ pub unsafe extern "C" fn hk_delayed_work_cancel(
 }
 export_symbol!(hk_delayed_work_cancel);
 
+/// Cancel `dw` on `wq` (or `SYSTEM_WQ` when null) and wait for any active
+/// callback execution to finish (`cancel_delayed_work_sync`).
+///
+/// # Safety
+/// `wq` must be null or a valid `*mut HkWorkqueue`; `dw` must be valid;
+/// must be called in sleepable thread context outside `wq`'s own worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_delayed_work_cancel_sync(
+    wq: *mut HkWorkqueue,
+    dw: *const HkDelayedWork,
+) -> bool {
+    if dw.is_null() {
+        return false;
+    }
+    let q: &'static Workqueue = if wq.is_null() {
+        &SYSTEM_WQ
+    } else {
+        // SAFETY: caller contract.
+        unsafe { &*wq.cast::<Workqueue>() }
+    };
+    // SAFETY: borrow `Arc` without altering refcount.
+    let borrowed = core::mem::ManuallyDrop::new(unsafe {
+        Arc::from_raw(dw.cast::<IrqSpinlock<DelayedWork>>())
+    });
+    q.cancel_delayed_work_sync(&borrowed)
+}
+export_symbol!(hk_delayed_work_cancel_sync);
+
 /// Release a `DelayedWork` handle returned by `hk_delayed_work_new`.
 ///
 /// # Safety

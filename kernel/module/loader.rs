@@ -47,11 +47,11 @@ pub fn init() {
 }
 
 pub fn modules_disabled() -> bool {
-    MODULES_DISABLED.load(Ordering::Acquire)
+    MODULES_DISABLED.load(Ordering::Relaxed)
 }
 
 pub fn set_modules_disabled() {
-    MODULES_DISABLED.store(true, Ordering::Release);
+    MODULES_DISABLED.store(true, Ordering::Relaxed);
 }
 
 /// Result of resolving an exported symbol from kernel or a loaded module.

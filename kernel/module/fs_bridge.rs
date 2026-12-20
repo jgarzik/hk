@@ -81,7 +81,8 @@ pub(crate) fn inode_into_raw(inode: InodeRef) -> *mut HkInode {
 pub(crate) struct ModuleSbData {
     pub(crate) fs: &'static ModuleFs,
     pub(crate) sb: Weak<SuperBlock>,
-    data: SpinMutex<(*mut c_void, Option<extern "C" fn(*mut c_void)>)>,
+    /// Set once during `fill_super`, read lock-free on every VFS op.
+    data: spin::Once<(*mut c_void, Option<extern "C" fn(*mut c_void)>)>,
     /// Pins the owning `.ko` module so `delete_module` returns `EWOULDBLOCK`
     /// while any superblock of this filesystem is mounted.
     _mod_ref: Option<ModuleRef>,
@@ -103,19 +104,20 @@ impl SuperBlockData for ModuleSbData {}
 
 impl ModuleSbData {
     pub(crate) fn set_data(&self, ptr: *mut c_void, drop_fn: Option<extern "C" fn(*mut c_void)>) {
-        let mut g = self.data.lock();
-        *g = (ptr, drop_fn);
+        self.data.call_once(|| (ptr, drop_fn));
     }
 
     pub(crate) fn get_data(&self) -> *mut c_void {
-        self.data.lock().0
+        self.data
+            .get()
+            .map_or(core::ptr::null_mut(), |&(ptr, _)| ptr)
     }
 }
 
 impl Drop for ModuleSbData {
     fn drop(&mut self) {
-        let (ptr, drop_fn) = *self.data.get_mut();
-        if !ptr.is_null()
+        if let Some(&(ptr, drop_fn)) = self.data.get()
+            && !ptr.is_null()
             && let Some(f) = drop_fn
         {
             f(ptr);
@@ -1200,7 +1202,7 @@ fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
         let sb_data = try_arc(ModuleSbData {
             fs,
             sb: Arc::downgrade(sb),
-            data: SpinMutex::new((core::ptr::null_mut(), None)),
+            data: spin::Once::new(),
             _mod_ref: mod_ref_opt.take(),
         })?;
         sb.set_fs_info(FsInfo::new(sb_data)?);

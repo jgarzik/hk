@@ -662,6 +662,20 @@ impl Workqueue {
         true
     }
 
+    /// Cancel delayed work and wait for any in-flight callback on `self` to
+    /// finish (Linux `cancel_delayed_work_sync`).
+    ///
+    /// Sleeps; caller must not hold spinlocks or run on `self`'s own worker.
+    /// Returns `true` if the work was pending before cancellation.
+    pub fn cancel_delayed_work_sync(&'static self, work: &Arc<IrqSpinlock<DelayedWork>>) -> bool {
+        crate::sync::might_sleep();
+        let was_pending = self.cancel_delayed_work(work);
+        if work.lock().work.is_running() {
+            flush_workqueue_sync(self);
+        }
+        was_pending
+    }
+
     /// Move expired delayed work to the pending queue (worker thread;
     /// Linux delayed_work_timer_fn queues the item itself).
     ///
