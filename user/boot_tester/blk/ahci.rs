@@ -33,12 +33,12 @@ cmds! {
         SG_IO = 0x2285 => Deep<SgIoHdr>;
     }
 }
-const SG_DXFER_NONE: i32 = -1;
-const SG_DXFER_FROM_DEV: i32 = -3;
+pub const SG_DXFER_NONE: i32 = -1;
+pub const SG_DXFER_FROM_DEV: i32 = -3;
 
 #[repr(C)]
 #[derive(Default)]
-struct SgIoHdr {
+pub struct SgIoHdr {
     interface_id: i32,
     dxfer_direction: i32,
     cmd_len: u8,
@@ -53,7 +53,7 @@ struct SgIoHdr {
     pack_id: i32,
     _pad0: u32,
     usr_ptr: u64,
-    status: u8,
+    pub status: u8,
     masked_status: u8,
     msg_status: u8,
     sb_len_wr: u8,
@@ -140,7 +140,8 @@ fn find_sg_for_blk(blk: &[u8]) -> Option<Path> {
     Some(Path::new().with(b"/dev/").with(base))
 }
 
-fn sg_exec(
+/// SG_IO of `cdb` on `fd`
+pub fn sg_exec(
     fd: i32,
     cdb: &[u8],
     dir: i32,

@@ -171,6 +171,7 @@ pub const S_IFCHR: u16 = 0o020000;
 pub const S_IFIFO: u16 = 0o010000;
 
 /// Capability constants.
+pub const CAP_SYS_RAWIO: u32 = 17;
 pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_SYS_RESOURCE: u32 = 24;
 

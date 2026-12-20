@@ -11,7 +11,7 @@ use alloc::sync::{Arc, Weak};
 use core::ffi::c_void;
 
 use crate::block::blk_mq::{BlkMq, MqOps, Queued};
-use crate::block::blkdev::{self, Bio, BioList, Disk, HdGeometry, RequestQueue};
+use crate::block::blkdev::{self, BdevOpen, Bio, BioList, Disk, HdGeometry, RequestQueue};
 use crate::block::genhd::add_disk;
 use crate::export_symbol;
 use crate::hw::dma::{self, DmaDirection};
@@ -1013,7 +1013,7 @@ fn mod_mq_disk_getgeo(disk: &Disk, geo: &mut HdGeometry) -> Result<(), KernelErr
     }
 }
 
-fn mod_mq_disk_ioctl(disk: &Disk, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+fn mod_mq_disk_ioctl(disk: &Disk, from: BdevOpen, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     let st = disk
         .private
         .get()
@@ -1024,7 +1024,7 @@ fn mod_mq_disk_ioctl(disk: &Disk, cmd: u32, arg: u64) -> Result<i64, KernelError
     };
     let mut ret = 0i64;
     // SAFETY: `ret` is valid; `disk.private` keeps `cbs.ctx` alive.
-    let rc = unsafe { f(st.cbs.ctx, cmd, arg, &raw mut ret) };
+    let rc = unsafe { f(st.cbs.ctx, from, cmd, arg, &raw mut ret) };
     if rc == 0 {
         Ok(ret)
     } else {

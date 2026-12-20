@@ -4,7 +4,9 @@
 #[cfg(not(test))]
 use alloc::vec::Vec;
 #[cfg(not(test))]
-use hk_mod::err::{EFAULT, EINVAL, ENODEV, ENOMEM, ENOTTY, ModResult};
+use hk_mod::drv_abi::Access;
+#[cfg(not(test))]
+use hk_mod::err::{EFAULT, EINVAL, EMSGSIZE, ENODEV, ENOMEM, ENOTTY, EPERM, ModResult};
 #[cfg(not(test))]
 use hk_mod::sync::monotonic_ns;
 #[cfg(not(test))]
@@ -23,6 +25,28 @@ use hk_scsi_abi::{
 use crate::cmd::ScsiCmd;
 #[cfg(not(test))]
 use crate::device::ScsiDevice;
+#[cfg(not(test))]
+use crate::perm::allowed;
+
+/// Which commands SG_IO sends
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+pub(crate) enum Filter {
+    /// All: the open of the device itself was the permission
+    Any,
+    /// Those that the caller may send through a file with this access
+    By(Access),
+}
+
+#[cfg(not(test))]
+impl Filter {
+    fn passes(self, cdb: &[u8; 16]) -> bool {
+        match self {
+            Self::Any => true,
+            Self::By(access) => allowed(cdb, access),
+        }
+    }
+}
 
 pub const SG_INTERFACE_ID_ORIG: i32 = b'S' as i32;
 pub const SG_DXFER_NONE: i32 = -1;
@@ -115,9 +139,9 @@ unsafe impl Pod for SgIoHdr {}
 unsafe impl Pod for SgScsiId {}
 
 #[cfg(not(test))]
-pub(crate) fn scsi_ioctl(sdev: &ScsiDevice, cmd: u32, arg: u64) -> ModResult<i64> {
+pub(crate) fn scsi_ioctl(sdev: &ScsiDevice, filter: Filter, cmd: u32, arg: u64) -> ModResult<i64> {
     match cmd {
-        ioc::SG_IO => do_sg_io(sdev, arg),
+        ioc::SG_IO => do_sg_io(sdev, filter, arg),
         ioc::SG_GET_VERSION_NUM => ioctl_read(arg, || Ok(SG_VERSION_NUM)),
         ioc::SG_GET_SCSI_ID => ioctl_read(arg, || Ok(fill_scsi_id(sdev))),
         ioc::SG_GET_SG_TABLESIZE => ioctl_read(arg, || Ok(i32::from(sdev.host().sg_tablesize()))),
@@ -144,14 +168,17 @@ fn fill_scsi_id(sdev: &ScsiDevice) -> SgScsiId {
 }
 
 #[cfg(not(test))]
-fn do_sg_io(sdev: &ScsiDevice, arg: u64) -> ModResult<i64> {
+fn do_sg_io(sdev: &ScsiDevice, filter: Filter, arg: u64) -> ModResult<i64> {
     let mut hdr: SgIoHdr = copy_val_from_user(arg)?;
 
     if hdr.interface_id != SG_INTERFACE_ID_ORIG {
         return Err(EINVAL);
     }
-    if hdr.cmd_len == 0 || hdr.cmd_len > 16 {
+    if hdr.cmd_len > 16 {
         return Err(EINVAL);
+    }
+    if hdr.cmd_len < 6 {
+        return Err(EMSGSIZE);
     }
     if hdr.cmdp == 0 {
         return Err(EFAULT);
@@ -167,6 +194,9 @@ fn do_sg_io(sdev: &ScsiDevice, arg: u64) -> ModResult<i64> {
 
     let mut raw_cdb = [0u8; 16];
     copy_from_user(&mut raw_cdb[..usize::from(hdr.cmd_len)], hdr.cmdp)?;
+    if !filter.passes(&raw_cdb) {
+        return Err(EPERM);
+    }
     let cdb = Cdb::from_slice(&raw_cdb[..usize::from(hdr.cmd_len)]).ok_or(EINVAL)?;
 
     let dxfer_len = hdr.dxfer_len as usize;

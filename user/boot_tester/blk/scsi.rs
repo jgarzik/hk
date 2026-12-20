@@ -3,14 +3,17 @@
 //! no other test has at the same time:
 //! - SCSI_DELETE_RACE: stores to `delete` that run at once, also with the
 //!   transport's module on its way out, all end
+//! - SCSI_CMD_ALLOWED: what SG_IO lets a user without CAP_SYS_RAWIO send
+//!   through a disk, a partition and an sg node, by how each was opened
 
 use core::ffi::CStr;
 use hk_syscall::{
-    O_WRONLY, sys_close, sys_delete_module, sys_exit, sys_fork, sys_open, sys_pipe, sys_read,
+    BLKRRPART, O_RDONLY, O_RDWR, O_WRONLY, sys_close, sys_delete_module, sys_exit, sys_fork,
+    sys_fsync, sys_ioctl, sys_open, sys_pipe, sys_pread64, sys_pwrite64, sys_read, sys_setresuid,
     sys_wait4, sys_write,
 };
 
-use super::ahci::{ahci_disk, load_ahci, path, unload_ahci};
+use super::ahci::{SG_DXFER_NONE, ahci_disk, load_ahci, path, sg_exec, unload_ahci};
 use crate::harness::{R, check, fail_why, report_r};
 use crate::helpers::{host_mode, msleep, skip};
 use crate::path::Path;
@@ -132,10 +135,126 @@ fn delete_race() -> R {
     Ok(())
 }
 
+const EPERM: i64 = -1;
+const ENOTTY: i64 = -25;
+const EMSGSIZE: i64 = -90;
+
+const TEST_UNIT_READY: [u8; 6] = [0; 6];
+/// Of no sector: nothing is written
+const WRITE_10: [u8; 10] = [0x2a, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+/// CHECK POWER MODE, which changes nothing, but could be any ATA command
+const ATA_PASS_THROUGH: [u8; 16] = [0x85, 3 << 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xe5, 0];
+
+/// SG_IO of a command without data: 0 if it was sent, however it ended
+fn send(fd: i64, cdb: &[u8]) -> i64 {
+    sg_exec(fd as i32, cdb, SG_DXFER_NONE, &mut [], &mut [0u8; 32]).map_or_else(|e| e, |_| 0)
+}
+
+/// What TEST UNIT READY, WRITE (10) and ATA PASS-THROUGH (16) get on `fd`
+fn sends(fd: i64) -> [i64; 3] {
+    [
+        send(fd, &TEST_UNIT_READY),
+        send(fd, &WRITE_10),
+        send(fd, &ATA_PASS_THROUGH),
+    ]
+}
+
+/// The status of a child that is nobody and checks what each of `fds` lets
+/// through: 0, or 1 + the number of the first that is wrong; 100 if it
+/// could not become nobody
+fn as_nobody(fds: &[(i64, [i64; 3])]) -> i64 {
+    let pid = sys_fork();
+    if pid == 0 {
+        if sys_setresuid(65534, 65534, 65534) != 0 {
+            sys_exit(100);
+        }
+        let bad = fds.iter().position(|&(fd, want)| sends(fd) != want);
+        sys_exit(bad.map_or(0, |i| i as u64 + 1));
+    }
+    let mut st = 0i32;
+    if sys_wait4(pid, Some(&mut st), 0, None) != pid {
+        return -1;
+    }
+    i64::from(st >> 8)
+}
+
+fn cmd_allowed() -> R {
+    let d = ahci_disk().ok_or((&b"no ahci disk"[..], 0))?;
+    let dev = path(&[b"/dev/", d.sd.bytes()]);
+    let ro = sys_open(&dev, O_RDONLY, 0);
+    let rw = sys_open(&dev, O_RDWR, 0);
+    let sg_ro = sys_open(&d.sg, O_RDONLY, 0);
+    let sg_rw = sys_open(&d.sg, O_RDWR, 0);
+    let fds = [ro, rw, sg_ro, sg_rw];
+    let r = (|| {
+        check(b"open", fds.iter().all(|&f| f >= 0), fds[0])?;
+        for (i, fd) in fds.into_iter().enumerate() {
+            check(b"root sends all", sends(fd) == [0; 3], i as i64)?;
+        }
+        let short = send(ro, &TEST_UNIT_READY[..5]);
+        check(b"5 byte command", short == EMSGSIZE, short)?;
+        let bad = as_nobody(&[
+            (ro, [0, EPERM, EPERM]),
+            (rw, [0, 0, EPERM]),
+            (sg_ro, [0, EPERM, EPERM]),
+            // An sg node open for both is not filtered
+            (sg_rw, [0, 0, 0]),
+        ]);
+        check(b"nobody: ro 1, rw 2, sg ro 3, sg rw 4", bad == 0, bad)
+    })();
+    for fd in fds {
+        sys_close(fd as u64);
+    }
+    r?;
+    partition_allowed(&dev)
+}
+
+/// A partition lets only CAP_SYS_RAWIO send: a command is to the whole
+/// disk. The disk has none, so it gets an MBR with one for the while; its
+/// medium goes with the virtual machine, and is put back all the same
+fn partition_allowed(dev: &CStr) -> R {
+    let mut old = [0u8; 512];
+    let fd = sys_open(dev, O_RDWR, 0);
+    let n = sys_pread64(fd as i32, &mut old, 0);
+    check(b"read sector 0", n == 512, n)?;
+    let mut mbr = [0u8; 512];
+    // Type 0x83, 64 sectors from sector 64
+    mbr[446 + 4] = 0x83;
+    mbr[446 + 8] = 64;
+    mbr[446 + 12] = 64;
+    mbr[510..].copy_from_slice(&[0x55, 0xaa]);
+    let r = put_mbr(fd, &mbr).and_then(|()| {
+        let part = Path::<256>::new().with(dev).with(b"1");
+        let p = sys_open(&part, O_RDWR, 0);
+        check(b"open the partition", p >= 0, p)?;
+        let root = sends(p);
+        let bad = as_nobody(&[(p, [ENOTTY; 3])]);
+        sys_close(p as u64);
+        check(b"root on the partition", root == [0; 3], root[0])?;
+        check(b"nobody on the partition", bad == 0, bad)
+    });
+    let back = put_mbr(fd, &old);
+    sys_close(fd as u64);
+    r.and(back)
+}
+
+/// Write sector 0 and read the partitions again
+fn put_mbr(fd: i64, sector: &[u8; 512]) -> R {
+    let n = sys_pwrite64(fd as i32, sector, 0);
+    check(b"write sector 0", n == 512, n)?;
+    let r = sys_fsync(fd as i32);
+    check(b"fsync", r == 0, r)?;
+    let r = sys_ioctl(fd as i32, BLKRRPART, 0);
+    check(b"BLKRRPART", r == 0, r)
+}
+
 /// A test's name, and what it does with ahci loaded
 type Test = (&'static [u8], fn() -> R);
 
-const TESTS: [Test; 1] = [(b"SCSI_DELETE_RACE", delete_race)];
+const TESTS: [Test; 2] = [
+    (b"SCSI_DELETE_RACE", delete_race),
+    (b"SCSI_CMD_ALLOWED", cmd_allowed),
+];
 
 pub fn run_tests() {
     for (name, f) in TESTS {

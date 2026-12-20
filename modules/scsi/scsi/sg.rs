@@ -21,17 +21,18 @@ pub(crate) mod ko {
     use core::sync::atomic::{AtomicI32, Ordering};
 
     use hk_mod::abi::HkFile;
-    use hk_mod::chardev::{CharDevRegistration, major};
+    use hk_mod::chardev::{CharDevRegistration, FileRef, O_ACCMODE, O_RDWR, major};
     use hk_mod::dev::{Class, DeviceRef, device_args_named, device_create_raw, device_name_raw};
     use hk_mod::drv_abi::{HkCharDevOps, HkClassOps, HkDevice, HkIovDest, HkIovSource};
     use hk_mod::err::{EINVAL, ENODEV, EOPNOTSUPP, ModResult};
     use hk_mod::sync::Ida;
     use hk_mod::uaccess::ioctl_write;
     use hk_mod::{try_arc, try_box};
+    use hk_scsi_abi::device_type;
 
     use super::{SG_DEFAULT_TIMEOUT_USER_HZ, SG_GET_TIMEOUT, SG_SET_TIMEOUT};
     use crate::device::ScsiDevice;
-    use crate::ioctl::scsi_ioctl;
+    use crate::ioctl::{Filter, scsi_ioctl};
     use crate::{Index, globals};
 
     const SG_MAX_DEVS: u32 = 256;
@@ -67,17 +68,30 @@ pub(crate) mod ko {
         EOPNOTSUPP
     }
 
+    /// What `file` may send: an open for reading and writing anything, as
+    /// in Linux (sg_new_write's read_only, sg_allow_access), where the
+    /// device node's mode is all that keeps users out
+    fn filter(sdev: &ScsiDevice, file: &FileRef) -> Filter {
+        if file.flags() & O_ACCMODE == O_RDWR || sdev.dev_type == device_type::SCANNER {
+            Filter::Any
+        } else {
+            Filter::By(file.access())
+        }
+    }
+
     /// # Safety
     /// Invoked by kernel chardev VFS on `ioctl(/dev/sgN, cmd, arg)`.
     unsafe extern "C" fn sg_ioctl(
         ctx: *mut c_void,
-        _file: *const HkFile,
+        file: *const HkFile,
         cmd: u32,
         arg: u64,
         ret_out: *mut i64,
     ) -> i32 {
         // SAFETY: `ctx` is a live `SgCharState` owned by the registered `ModCharDev`.
         let st = unsafe { &*ctx.cast::<SgCharState>() };
+        // SAFETY: the file is live during the call.
+        let file = unsafe { FileRef::from_raw(file) };
         if !st.sdev.accepts_io() {
             return ENODEV;
         }
@@ -101,7 +115,7 @@ pub(crate) mod ko {
                 }
                 Err(e) => e,
             },
-            _ => match scsi_ioctl(&st.sdev, cmd, arg) {
+            _ => match scsi_ioctl(&st.sdev, filter(&st.sdev, &file), cmd, arg) {
                 Ok(v) => {
                     // SAFETY: `ret_out` is writable.
                     unsafe { *ret_out = v };

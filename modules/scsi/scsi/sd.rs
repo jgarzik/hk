@@ -147,17 +147,20 @@ pub(crate) mod ko {
     use core::fmt::Write as _;
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    use hk_mod::abi::CAP_SYS_RAWIO;
     use hk_mod::dev::{
         Bus, Class, DeviceRef, Driver, dev_create_file_show, device_args_named, device_create_raw,
     };
     use hk_mod::dma::phys_to_virt;
-    use hk_mod::drv_abi::{HkBio, HkDevice, HkDiskOps, HkDriverOps, HkQueueLimits};
-    use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEDIUM, ENXIO, ModResult};
+    use hk_mod::drv_abi::{
+        BdevOpen, Extent, HkBio, HkDevice, HkDiskOps, HkDriverOps, HkQueueLimits,
+    };
+    use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEDIUM, ENOTTY, ENXIO, ModResult};
     use hk_mod::gendisk::{
         BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, disk_name, major, register_blkdev,
         unregister_blkdev,
     };
-    use hk_mod::sync::{Ida, SleepMutex, monotonic_ns, msleep, with_memalloc_noio};
+    use hk_mod::sync::{Ida, SleepMutex, capable, monotonic_ns, msleep, with_memalloc_noio};
     use hk_mod::{try_arc, try_box};
     use hk_scsi_abi::{Capacity, Cdb, capacity_10, capacity_16, device_type};
 
@@ -169,7 +172,7 @@ pub(crate) mod ko {
     use crate::bus::sdev_from_hk_device;
     use crate::cmd::ScsiCmd;
     use crate::device::ScsiDevice;
-    use crate::ioctl::scsi_ioctl;
+    use crate::ioctl::{Filter, scsi_ioctl};
 
     /// Minors per disk: whole disk + 15 partitions (Linux `SD_MINORS`).
     const SD_MINORS: u16 = 16;
@@ -468,10 +471,24 @@ pub(crate) mod ko {
 
     /// # Safety
     /// Invoked by kernel block ioctl path with live `ctx` and writable `ret_out`.
-    unsafe extern "C" fn sd_ioctl(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32 {
+    unsafe extern "C" fn sd_ioctl(
+        ctx: *mut c_void,
+        from: BdevOpen,
+        cmd: u32,
+        arg: u64,
+        ret_out: *mut i64,
+    ) -> i32 {
         // SAFETY: `ctx` is a live `DiskCtx`.
         let dctx = unsafe { &*ctx.cast::<DiskCtx>() };
-        match scsi_ioctl(&dctx.disk.sdev, cmd, arg) {
+        let sdev = &dctx.disk.sdev;
+        // A command reaches all of the disk, not the partition alone
+        if from.extent == Extent::Partition && !capable(CAP_SYS_RAWIO) {
+            return ENOTTY;
+        }
+        if !sdev.state().online() {
+            return ENODEV;
+        }
+        match scsi_ioctl(sdev, Filter::By(from.access), cmd, arg) {
             Ok(v) => {
                 // SAFETY: `ret_out` is writable.
                 unsafe { *ret_out = v };

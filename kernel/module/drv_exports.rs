@@ -33,7 +33,8 @@ use crate::base::core::{DevNode, Device, DeviceInfo, device_create};
 use crate::base::dd;
 use crate::base::driver::{Bound, Driver};
 use crate::block::blkdev::{
-    self, Bio, BioOp, BlockDevice, BlockDriver, Disk, QueueLimits, RequestQueue, bio_endio,
+    self, BdevOpen, Bio, BioOp, BlockDevice, BlockDriver, Disk, QueueLimits, RequestQueue,
+    bio_endio,
 };
 use crate::block::genhd::{add_disk, del_gendisk, disk_name};
 use crate::console::{self, ConsoleDriver, ConsoleFlags};
@@ -3601,14 +3602,14 @@ fn mod_disk_check_media(disk: &Disk) -> Result<Option<u64>, KernelError> {
     }
 }
 
-fn mod_disk_ioctl(disk: &Disk, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+fn mod_disk_ioctl(disk: &Disk, from: BdevOpen, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     let st = mod_disk_state(disk).ok_or(KernelError::NotTty)?;
     let Some(ioctl_fn) = st.drv.ops.ioctl else {
         return Err(KernelError::NotTty);
     };
     let mut ret = 0i64;
     // SAFETY: `ret` is valid; `st.drv` keeps `ops.ctx` alive.
-    let rc = unsafe { ioctl_fn(st.drv.ops.ctx, cmd, arg, &raw mut ret) };
+    let rc = unsafe { ioctl_fn(st.drv.ops.ctx, from, cmd, arg, &raw mut ret) };
     if rc == 0 {
         Ok(ret)
     } else {

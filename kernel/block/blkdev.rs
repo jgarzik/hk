@@ -906,7 +906,32 @@ pub type GetGeo = fn(&Disk, &mut HdGeometry) -> Result<(), KernelError>;
 
 /// A driver's custom block device ioctl handler (Linux
 /// `block_device_operations.ioctl`, e.g. `sd_ioctl` for `SG_IO`).
-pub type DiskIoctl = fn(&Disk, u32, u64) -> Result<i64, KernelError>;
+pub type DiskIoctl = fn(&Disk, BdevOpen, u32, u64) -> Result<i64, KernelError>;
+
+/// Whether the file an ioctl came through may write (Linux BLK_OPEN_WRITE)
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read = 0,
+    Write = 1,
+}
+
+/// What of the disk the file has open (Linux bdev_is_partition)
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extent {
+    Disk = 0,
+    Partition = 1,
+}
+
+/// The open block device an ioctl came through, for a driver that must not
+/// let it do more than the file can: part of the module ABI (`drv_abi`)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BdevOpen {
+    pub access: Access,
+    pub extent: Extent,
+}
 
 /// A removable disk's check at the first open (Linux sd_open's
 /// disk_check_media_change and sd_revalidate_disk): the size in sectors

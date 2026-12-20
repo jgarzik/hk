@@ -72,6 +72,11 @@ impl ScsiDeviceState {
         matches!(self, Self::Running)
     }
 
+    /// Neither gone nor given up (Linux scsi_device_online)
+    pub fn online(self) -> bool {
+        !matches!(self, Self::Offline | Self::TransportOffline | Self::Del)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Created => "created",

@@ -11,6 +11,7 @@
 use core::ffi::c_void;
 
 use super::fs_abi::HkFile;
+use crate::block::blkdev::BdevOpen;
 
 // ============================================================================
 // Opaque kernel handles
@@ -581,7 +582,13 @@ pub struct HkMqDiskCallbacks {
     pub ctx: *mut c_void,
     pub getgeo: Option<unsafe extern "C" fn(ctx: *mut c_void, geo_out: *mut HkHdGeometry) -> i32>,
     pub ioctl: Option<
-        unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            from: BdevOpen,
+            cmd: u32,
+            arg: u64,
+            ret_out: *mut i64,
+        ) -> i32,
     >,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
@@ -736,7 +743,13 @@ pub struct HkDiskOps {
     pub ctx: *mut c_void,
     pub submit_bio: unsafe extern "C" fn(ctx: *mut c_void, bio: *mut HkBio),
     pub ioctl: Option<
-        unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            from: BdevOpen,
+            cmd: u32,
+            arg: u64,
+            ret_out: *mut i64,
+        ) -> i32,
     >,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     /// A removable disk's check for another medium, at the first open: 1
@@ -943,6 +956,7 @@ mod tests {
         assert_eq!(size_of::<HkRxMode>(), 40);
         assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
         assert_eq!(size_of::<HkDiskOps>(), 40);
+        assert_eq!(size_of::<BdevOpen>(), 2);
         assert_eq!(size_of::<HkTtyOps>(), 104);
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);

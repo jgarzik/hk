@@ -21,6 +21,7 @@ mod device;
 #[cfg(not(test))]
 mod host;
 pub mod ioctl;
+mod perm;
 #[cfg(not(test))]
 mod scan;
 mod sd;
