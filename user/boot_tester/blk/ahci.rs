@@ -65,7 +65,7 @@ struct SgIoHdr {
     _pad1: u32,
 }
 
-fn path(parts: &[&[u8]]) -> Path<256> {
+pub fn path(parts: &[&[u8]]) -> Path<256> {
     parts.iter().fold(Path::new(), |p, part| p.with(*part))
 }
 
@@ -506,7 +506,7 @@ fn unload_ahci_stack() -> Result<(), (&'static [u8], i64)> {
 }
 
 /// Load `ahci`: on Linux from the files that its boot script stages
-fn load_ahci() -> bool {
+pub fn load_ahci() -> bool {
     if !host_mode() {
         return run_modprobe(c"ahci");
     }
@@ -524,7 +524,7 @@ fn load_ahci() -> bool {
     load(c"/lib/modules/ahci.ko")
 }
 
-fn unload_ahci() {
+pub fn unload_ahci() {
     if !host_mode() {
         let _ = unload_ahci_stack();
         return;
@@ -533,19 +533,30 @@ fn unload_ahci() {
     let _ = sys_delete_module(c"libahci", 0);
 }
 
-/// The sg node of the AHCI disk; Linux looks for disks in the background,
-/// so wait for it, 5 seconds at most
-fn wait_ahci_sg() -> Option<Path> {
+/// The AHCI disk: its host's name, its own, and its sg node
+pub struct AhciDisk {
+    pub host: Path,
+    pub sd: Path,
+    pub sg: Path,
+}
+
+/// The AHCI disk; Linux looks for disks in the background, so wait for it,
+/// 5 seconds at most
+pub fn ahci_disk() -> Option<AhciDisk> {
     let tick = Timespec {
         tv_sec: 0,
         tv_nsec: 20_000_000,
     };
     let (mut host, mut sd) = ([0u8; 32], [0u8; 32]);
     for _ in 0..250 {
-        if let Some((_, n)) = find_ahci_disk(&mut host, &mut sd)
+        if let Some((h, n)) = find_ahci_disk(&mut host, &mut sd)
             && let Some(sg) = find_sg_for_blk(&sd[..n])
         {
-            return Some(sg);
+            return Some(AhciDisk {
+                host: Path::new().with(&host[..h]),
+                sd: Path::new().with(&sd[..n]),
+                sg,
+            });
         }
         sys_nanosleep(&tick, None);
     }
@@ -618,8 +629,8 @@ fn test_passthru_short() {
             fail_why(N, b"modprobe ahci", -1)
         };
     }
-    let r = match wait_ahci_sg() {
-        Some(p) => check_passthru_short(&p),
+    let r = match ahci_disk() {
+        Some(d) => check_passthru_short(&d.sg),
         None => Err((&b"no sgN for ahci disk"[..], 0)),
     };
     unload_ahci();

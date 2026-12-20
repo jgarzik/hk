@@ -6,7 +6,7 @@ use core::ffi::c_void;
 use core::fmt::Write;
 use core::sync::atomic::Ordering;
 
-use hk_mod::dev::{dev_create_bin_ro, dev_create_file_rw, dev_create_file_show};
+use hk_mod::dev::{DeviceRef, dev_create_bin_ro, dev_create_file_rw, dev_create_file_show};
 use hk_mod::drv_abi::HkDevice;
 use hk_mod::err::{EINVAL, EIO, ENODEV, ModResult};
 
@@ -269,6 +269,9 @@ pub(crate) fn sdev_attrs(dev: *const HkDevice) -> ModResult<()> {
         )?;
 
         let w_del = Arc::downgrade(&sdev);
+        // The device itself, not the slot in `sdev`, which a removal
+        // empties first. Goes with the attribute
+        let own = DeviceRef::from_borrowed_raw(dev).ok_or(ENODEV)?;
         dev_create_file_rw(
             dev,
             "delete",
@@ -276,7 +279,10 @@ pub(crate) fn sdev_attrs(dev: *const HkDevice) -> ModResult<()> {
             |_| Err(EIO),
             move |data| {
                 let s = w_del.upgrade().ok_or(ENODEV)?;
-                let _brk = s.gendev().and_then(|d| d.break_active_protection("delete"));
+                // Another store, or the host's removal, may wait for this
+                // one with the host's `scan` held: not a step without it
+                let _pin = s.get()?;
+                let _brk = own.break_active_protection("delete").ok_or(ENODEV)?;
                 scsi_remove_device(&s);
                 Ok(data.len())
             },

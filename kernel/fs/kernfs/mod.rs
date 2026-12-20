@@ -255,6 +255,20 @@ impl Drop for ActiveBreak<'_> {
 /// modules that return an opaque break guard across the C ABI).
 pub struct OwnedActiveBreak(Arc<KNode>);
 
+impl OwnedActiveBreak {
+    /// The break as a pointer, for `from_raw`; allocates nothing
+    pub fn into_raw(self) -> *const KNode {
+        Arc::as_ptr(&core::mem::ManuallyDrop::new(self).0)
+    }
+
+    /// # Safety
+    /// `raw` came from `into_raw` and was not given back yet.
+    pub unsafe fn from_raw(raw: *const KNode) -> Self {
+        // SAFETY: `into_raw` kept the reference, as the caller warrants
+        Self(unsafe { Arc::from_raw(raw) })
+    }
+}
+
 impl Drop for OwnedActiveBreak {
     fn drop(&mut self) {
         self.0.active.fetch_add(1, Ordering::AcqRel);
@@ -743,5 +757,24 @@ mod tests {
             Kind::Bin(b) => assert!(b.ops().is_none()),
             _ => panic!("not a bin attribute"),
         }
+    }
+
+    /// A break that went through a pointer lets a remover by, then counts
+    /// again, and keeps no reference to the node
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn break_as_a_pointer() {
+        let root = KNode::new_root();
+        let kn = root.create_bin(b"delete", 0o200, Arc::new(Probe)).unwrap();
+        let refs = Arc::strong_count(&kn);
+        let active = kn.get_active().unwrap();
+        let raw = kn.break_active_protection_owned().into_raw();
+        kn.remove();
+        // SAFETY: from `into_raw`, given back once
+        drop(unsafe { OwnedActiveBreak::from_raw(raw) });
+        assert!(kn.get_active().is_none());
+        drop(active);
+        assert_eq!(kn.active.load(Ordering::Acquire), DEACTIVATED);
+        assert!(Arc::strong_count(&kn) < refs);
     }
 }

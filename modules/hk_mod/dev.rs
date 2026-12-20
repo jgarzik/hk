@@ -213,6 +213,9 @@ impl DeviceRef {
         unsafe { hk_dev_remove_child(self.raw, name.as_ptr(), name.len()) };
     }
 
+    /// Let the attribute whose store runs be removed by it, until the
+    /// result drops. None, and nothing is let go, if a removal has taken
+    /// the attribute away (Linux sysfs_break_active_protection)
     pub fn break_active_protection(&self, attr_name: &str) -> Option<ActiveBreakGuard> {
         // SAFETY: `self.raw` and `attr_name` are live.
         let raw = unsafe {

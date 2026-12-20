@@ -138,6 +138,18 @@ impl ModuleRef {
     pub fn module(&self) -> &Arc<Module> {
         &self.0
     }
+
+    /// The reference as a pointer, for `from_raw`; allocates nothing
+    pub fn into_raw(self) -> *const Module {
+        Arc::as_ptr(&core::mem::ManuallyDrop::new(self).0)
+    }
+
+    /// # Safety
+    /// `raw` came from `into_raw` and was not given back yet.
+    pub unsafe fn from_raw(raw: *const Module) -> Self {
+        // SAFETY: `into_raw` kept the reference, as the caller warrants
+        Self(unsafe { Arc::from_raw(raw) })
+    }
 }
 
 impl Drop for ModuleRef {

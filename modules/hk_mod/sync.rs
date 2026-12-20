@@ -194,15 +194,16 @@ pub fn capable(cap: u32) -> bool {
 use core::ffi::c_void;
 
 use crate::drv_abi::{
-    HkCompletion, HkIda, HkIrqSpinLock, HkModWeak, HkRwSem, HkWaitQueue, hk_comp_complete,
-    hk_comp_complete_all, hk_comp_free, hk_comp_is_done, hk_comp_new, hk_comp_reinit, hk_comp_wait,
-    hk_comp_wait_timeout_ms, hk_ida_alloc, hk_ida_destroy, hk_ida_free_id, hk_ida_new,
-    hk_irq_lock_acquire, hk_irq_lock_free, hk_irq_lock_new, hk_irq_lock_release, hk_mdelay,
-    hk_might_sleep, hk_module_weak_clone, hk_module_weak_free, hk_monotonic_ns, hk_msleep,
-    hk_rwsem_down_read, hk_rwsem_down_write, hk_rwsem_free, hk_rwsem_new, hk_rwsem_up_read,
-    hk_rwsem_up_write, hk_this_module_weak, hk_udelay, hk_with_gfp_atomic, hk_with_memalloc_noio,
-    hk_wq_free, hk_wq_new, hk_wq_wait_event, hk_wq_wait_event_interruptible,
-    hk_wq_wait_event_timeout_ms, hk_wq_wake_all, hk_wq_wake_one,
+    HkCompletion, HkIda, HkIrqSpinLock, HkModRef, HkModWeak, HkRwSem, HkWaitQueue,
+    hk_comp_complete, hk_comp_complete_all, hk_comp_free, hk_comp_is_done, hk_comp_new,
+    hk_comp_reinit, hk_comp_wait, hk_comp_wait_timeout_ms, hk_ida_alloc, hk_ida_destroy,
+    hk_ida_free_id, hk_ida_new, hk_irq_lock_acquire, hk_irq_lock_free, hk_irq_lock_new,
+    hk_irq_lock_release, hk_mdelay, hk_might_sleep, hk_module_put, hk_module_try_get,
+    hk_module_weak_clone, hk_module_weak_free, hk_monotonic_ns, hk_msleep, hk_rwsem_down_read,
+    hk_rwsem_down_write, hk_rwsem_free, hk_rwsem_new, hk_rwsem_up_read, hk_rwsem_up_write,
+    hk_this_module_weak, hk_udelay, hk_with_gfp_atomic, hk_with_memalloc_noio, hk_wq_free,
+    hk_wq_new, hk_wq_wait_event, hk_wq_wait_event_interruptible, hk_wq_wait_event_timeout_ms,
+    hk_wq_wake_all, hk_wq_wake_one,
 };
 
 /// Weak handle to the owning `.ko` module, captured during `mod_init()` and
@@ -242,6 +243,27 @@ impl ModuleOwner {
     #[inline]
     pub fn as_ptr(&self) -> *const HkModWeak {
         self.raw.cast_const()
+    }
+
+    /// Keep the module loaded until the result drops; none if it is
+    /// unloading (Linux try_module_get, also of no module)
+    pub fn try_get(&self) -> Option<ModulePin> {
+        // SAFETY: `self.raw` is null or live.
+        let raw = unsafe { hk_module_try_get(self.raw) };
+        (!raw.is_null() || self.raw.is_null()).then_some(ModulePin { raw })
+    }
+}
+
+/// A module that stays loaded (Linux module_put at the end)
+pub struct ModulePin {
+    /// Null: there is no module to keep
+    raw: *mut HkModRef,
+}
+
+impl Drop for ModulePin {
+    fn drop(&mut self) {
+        // SAFETY: null or from `hk_module_try_get`, put once.
+        unsafe { hk_module_put(self.raw) };
     }
 }
 

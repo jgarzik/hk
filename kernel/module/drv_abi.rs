@@ -23,6 +23,12 @@ pub struct HkModWeak {
     _opaque: [u8; 0],
 }
 
+/// Opaque counted reference to a loadable module (`ModuleRef`).
+#[repr(C)]
+pub struct HkModRef {
+    _opaque: [u8; 0],
+}
+
 /// Opaque kernel IRQ-safe spinlock (`sync::IrqSpinlock<()>`).
 #[repr(C)]
 pub struct HkIrqSpinLock {
@@ -125,7 +131,7 @@ pub struct HkUeventEnv {
     _opaque: [u8; 0],
 }
 
-/// Opaque kernfs active-protection break guard (`ActiveBreak`).
+/// Opaque kernfs active-protection break guard (`OwnedActiveBreak`).
 #[repr(C)]
 pub struct HkActiveBreak {
     _opaque: [u8; 0],

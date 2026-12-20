@@ -18,6 +18,11 @@ pub struct HkModWeak {
 }
 
 #[repr(C)]
+pub struct HkModRef {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub struct HkIrqSpinLock {
     _opaque: [u8; 0],
 }
@@ -829,6 +834,8 @@ unsafe extern "C" {
     pub fn hk_this_module_weak() -> *mut HkModWeak;
     pub fn hk_module_weak_clone(w: *const HkModWeak) -> *mut HkModWeak;
     pub fn hk_module_weak_free(w: *mut HkModWeak);
+    pub fn hk_module_try_get(w: *const HkModWeak) -> *mut HkModRef;
+    pub fn hk_module_put(r: *mut HkModRef);
 
     // Sync, wait queues, completions
     pub fn hk_irq_lock_new(class_id: u32) -> *mut HkIrqSpinLock;

@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use hk_mod::dev::DeviceRef;
 use hk_mod::err::{EINVAL, EIO, ENODEV, ETIMEDOUT, ModResult};
-use hk_mod::sync::SpinLock;
+use hk_mod::sync::{ModulePin, SpinLock};
 use hk_scsi_abi::HkScsiCompletion;
 
 use crate::cmd::ScsiCmd;
@@ -84,6 +84,16 @@ impl ScsiDevice {
         }
         *st = new;
         Ok(())
+    }
+
+    /// Keep the device usable: its transport's module stays loaded, and
+    /// through it this one. ENODEV if it is being removed (Linux
+    /// scsi_device_get)
+    pub fn get(&self) -> ModResult<ModulePin> {
+        if matches!(self.state(), ScsiDeviceState::Cancel | ScsiDeviceState::Del) {
+            return Err(ENODEV);
+        }
+        self.host.owner.try_get().ok_or(ENODEV)
     }
 
     pub fn cancel(&self) -> bool {

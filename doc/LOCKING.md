@@ -3946,7 +3946,13 @@ show()/store() run under an active reference (`KNode::get_active`),
 not a lock. `KNode::remove` deactivates the subtree and sleeps until
 active references drain (Linux kernfs_drain), with no lock held: a
 caller must not hold a lock that a show()/store() of the removed nodes
-takes (Linux lockdep's kernfs active "lock").
+takes (Linux lockdep's kernfs active "lock"). The one attribute whose
+store removes its own device, a SCSI device's `delete`, gives its active
+reference up first (`break_active_protection`, Linux
+sysfs_break_active_protection), then takes `ScsiHostDev.scan`, which a
+removal holds while it drains the reference. It breaks the protection of
+the device it was called for, which needs no memory, and fails with
+ENODEV, no lock taken, if the attribute is already gone.
 
 #### Mount Namespace & Mount Objects
 

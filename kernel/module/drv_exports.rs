@@ -219,6 +219,34 @@ pub unsafe extern "C" fn hk_module_weak_free(w: *mut HkModWeak) {
 }
 export_symbol!(hk_module_weak_free);
 
+/// Pin the module `w` refers to, until `hk_module_put` (Linux
+/// try_module_get); null if it is gone or unloading. Allocates nothing.
+///
+/// # Safety
+/// `w` must be null or a live pointer returned by `hk_this_module_weak` or
+/// `hk_module_weak_clone`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_module_try_get(w: *const HkModWeak) -> *mut HkModRef {
+    // SAFETY: caller contract.
+    unsafe { owner_upgrade(w) }
+        .and_then(|m| module::try_module_get(&m))
+        .map_or(core::ptr::null_mut(), |r| r.into_raw().cast_mut().cast())
+}
+export_symbol!(hk_module_try_get);
+
+/// Undo `hk_module_try_get` (Linux module_put).
+///
+/// # Safety
+/// `r` must be null or a pointer returned by `hk_module_try_get` not yet put.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_module_put(r: *mut HkModRef) {
+    if !r.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { module::ModuleRef::from_raw(r.cast_const().cast()) });
+    }
+}
+export_symbol!(hk_module_put);
+
 // ============================================================================
 // 2. Sync, wait queues, completions, workqueues, timers, time, alloc, IDA
 // ============================================================================
@@ -2198,7 +2226,8 @@ export_symbol!(hk_dev_remove_child);
 
 /// Break kernfs active protection on `dev`'s child attribute `attr_name` so a
 /// sysfs `store` callback (such as SCSI `delete`) can synchronously delete its
-/// own device. Must be paired with `hk_active_break_drop`.
+/// own device. Must be paired with `hk_active_break_drop`. Null only if there
+/// is no such attribute: nothing is allocated.
 ///
 /// # Safety
 /// Must be called while holding an active kernfs reference on `attr_name`.
@@ -2218,11 +2247,10 @@ pub unsafe extern "C" fn hk_dev_break_active_protection(
     let Some(kn) = d.kobj().find(n) else {
         return core::ptr::null_mut();
     };
-    let brk = kn.break_active_protection_owned();
-    match try_box(brk) {
-        Ok(b) => Box::into_raw(b).cast::<HkActiveBreak>(),
-        Err(_) => core::ptr::null_mut(),
-    }
+    kn.break_active_protection_owned()
+        .into_raw()
+        .cast_mut()
+        .cast::<HkActiveBreak>()
 }
 export_symbol!(hk_dev_break_active_protection);
 
@@ -2234,7 +2262,7 @@ export_symbol!(hk_dev_break_active_protection);
 pub unsafe extern "C" fn hk_active_break_drop(guard: *mut HkActiveBreak) {
     if !guard.is_null() {
         // SAFETY: caller contract.
-        unsafe { drop(Box::from_raw(guard.cast::<OwnedActiveBreak>())) };
+        drop(unsafe { OwnedActiveBreak::from_raw(guard.cast_const().cast()) });
     }
 }
 export_symbol!(hk_active_break_drop);
