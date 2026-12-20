@@ -11,8 +11,9 @@ pub(super) fn run_tests() {
     dev_gone::run_tests();
     vdev::run_tests();
     link::run_tests();
-    link::rx_mode::run_eth_tests();
+    // Check the unconfigured interface before netdev and RX tests bring it up.
     netdev_ioctl::run_tests();
     ethtool::run_tests();
     netdev::run_tests();
+    link::rx_mode::run_eth_tests();
 }

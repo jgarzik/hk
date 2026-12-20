@@ -20,11 +20,11 @@ pub fn run_tests() {
     unix::run_tests();
     udp::run_tests();
     device::run_tests();
-    tcp::run_tests();
     netlink::run_tests();
     routing::run_tests();
     ipv4::run_tests();
     packet::run_tests();
+    tcp::run_tests();
     net_stress::run_tests();
     bench::run_tests();
     bpf::run_tests();

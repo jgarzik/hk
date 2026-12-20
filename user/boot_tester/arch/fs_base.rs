@@ -4,8 +4,6 @@ use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{ARCH_GET_FS, ARCH_SET_FS, sys_arch_prctl, sys_arch_prctl_base};
 
-/// arch_prctl syscall (x86_64 only) - set/get FS base
-
 #[inline(never)]
 pub fn run_tests() {
     // Set FS base to a test value (must be canonical address - upper bits match bit 47)

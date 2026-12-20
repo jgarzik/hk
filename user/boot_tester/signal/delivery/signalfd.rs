@@ -17,11 +17,7 @@ use hk_syscall::{
     sys_read, sys_rt_sigprocmask, sys_tgkill,
 };
 
-#[cfg(target_arch = "x86_64")]
-use hk_syscall::sys_signalfd4;
-
 use crate::harness::pass;
-#[cfg(target_arch = "aarch64")]
 use hk_syscall::sys_signalfd4;
 
 /// Run all signalfd tests

@@ -17,5 +17,6 @@ pub(super) fn run_tests() {
     sigmask::run_tests();
     fault_signals::run_tests();
     crate::harness::isolated(b"SIGALTSTACK", sigaltstack::run_tests);
-    signalfd::run_tests();
+    // The signalfd cases block SIGUSR1. Keep the mask and pending signals local.
+    crate::harness::isolated(b"SIGNALFD", signalfd::run_tests);
 }
