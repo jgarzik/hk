@@ -820,6 +820,8 @@ impl TcpCb {
         if self.in_cwnd_reduction() {
             self.prr_out += segs;
         }
+        // All before it was SACKed: the SACKs to come begin here
+        self.highest_sack.get_or_insert(self.snd_nxt);
         self.snd_nxt = next;
         self.snd_max = next;
     }

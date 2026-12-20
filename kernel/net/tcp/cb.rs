@@ -2367,6 +2367,7 @@ impl TcpCb {
         // Linux tcp_write_queue_purge + tcp_clear_all_retrans_hints
         self.packets_out = 0;
         self.rtx_hint = None;
+        self.highest_sack = None;
         if after(self.write_seq, self.snd_una) {
             self.write_seq = self.snd_una;
         }

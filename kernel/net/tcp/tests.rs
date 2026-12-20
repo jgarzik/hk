@@ -3724,6 +3724,42 @@ fn reordering_seen_by_timestamps() {
     assert_eq!(m.net.fold(LINUX_MIB_TCPTSREORDER), 1);
 }
 
+/// New data sent once all that is out but the lost head was SACKed lies
+/// past the highest SACK: its SACKs in order are no reordering (Linux
+/// tcp_event_new_data_sent sets highest_sack)
+#[test]
+fn new_data_after_all_is_sacked_is_not_reordered() {
+    use crate::net::mib::*;
+    let (mut p, m) = sack_pair(1000);
+    p.a.cong.set_cwnd(20);
+    p.send_a(&pattern(5 * 988));
+    let segs = take_to_b(&mut p);
+    for s in &segs[1..] {
+        for a in feed_b(&mut p, s) {
+            p.a.feed(&seg_in(&a), p.now, &mut Out::default());
+        }
+    }
+    assert_eq!((p.a.packets_out, p.a.sacked_out), (5, 4));
+    assert_eq!(p.a.highest_sack, None);
+    p.a.cong.set_cwnd(20);
+    p.send_a(&pattern(6 * 988));
+    let new: Vec<Seg> = take_to_b(&mut p)
+        .into_iter()
+        .filter(|s| !super::cb::before(s.seq, segs[4].seq.wrapping_add(988)))
+        .collect();
+    assert!(new.len() >= 4);
+    assert_eq!(p.a.highest_sack, Some(new[0].seq));
+    // One ACK for all of them: a burst is SACKed at once
+    let mut last = None;
+    for s in &new {
+        last = feed_b(&mut p, s).pop().or(last);
+    }
+    p.a.feed(&seg_in(&last.unwrap()), p.now, &mut Out::default());
+    assert_eq!(p.a.sacked_out, 4 + new.len() as u32);
+    assert_eq!(m.net.fold(LINUX_MIB_TCPSACKREORDER), 0);
+    assert_eq!((p.a.reordering, p.a.reord_seen), (3, 0));
+}
+
 /// SACKed small segments join the SACKed skb before them when its
 /// buffer has room (Linux tcp_shift_skb_data / tcp_shifted_skb:
 /// SACKMerged; the first one has no SACKed skb before it:
