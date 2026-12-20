@@ -29,6 +29,7 @@ use hk_syscall::{
     sys_exit_group, sys_fork, sys_kill, sys_pipe2, sys_prctl, sys_ptrace, sys_read,
     sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_tgkill, sys_wait4, sys_write,
 };
+use hk_syscall::{SigAction, Timespec};
 
 const SIGKILL: u32 = 9;
 const SIGCHLD: u32 = 17;
@@ -66,10 +67,10 @@ fn exit_keeps(waited: bool) -> i32 {
     let c = sys_fork();
     if c == 0 {
         HFD.store(h[1], core::sync::atomic::Ordering::Relaxed);
-        crate::io::nonblock::sigaction(SIGUSR1, note_usr1 as *const () as u64, 0);
+        crate::io::nonblock::sigaction(SIGUSR1, SigAction::new(note_usr1, 0));
         // Unblocked whatever the mask this test was started with
         let m: u64 = 1 << (SIGUSR1 - 1);
-        sys_rt_sigprocmask(1, &m as *const u64 as u64, 0, 8);
+        sys_rt_sigprocmask(1, Some(&m), None);
         go(ready[1]);
         loop {
             sleep_ms(1000);
@@ -226,20 +227,18 @@ fn wait_go(fd: i32) {
 
 fn block_chld() {
     let m: u64 = 1 << (SIGCHLD - 1);
-    sys_rt_sigprocmask(0, &m as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(0, Some(&m), None);
 }
 
 /// A SIGCHLD taken within `ms` (0: only one already pending); its si_pid
 fn take_chld(ms: i64) -> Option<i64> {
     let m: u64 = 1 << (SIGCHLD - 1);
-    let ts = [ms / 1000, (ms % 1000) * 1_000_000];
+    let ts = Timespec {
+        tv_sec: ms / 1000,
+        tv_nsec: (ms % 1000) * 1_000_000,
+    };
     let mut i = SigInfo::zeroed();
-    let r = sys_rt_sigtimedwait(
-        &m as *const u64 as u64,
-        &mut i as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    );
+    let r = sys_rt_sigtimedwait(&m, Some(&mut i), Some(&ts));
     (r == SIGCHLD as i64).then_some(i.si_pid as i64)
 }
 
@@ -319,7 +318,7 @@ fn kill_reap(pid: i64) {
 /// fork, the child's exit sending no signal (exit signal 0: its parent
 /// waits with __WALL); a parent's SIGCHLD then is another child's
 fn quiet_fork() -> i64 {
-    hk_syscall::sys_clone(0, 0, 0, 0, 0)
+    hk_syscall::sys_clone(0, None, None)
 }
 
 /// Run `f` in a child, SIGCHLD blocked; NAME:OK if it returns 0, else
@@ -547,13 +546,12 @@ fn tracer(c: i64, exits: bool, cmd: [i32; 2], up: [i32; 2]) -> i32 {
 fn exit_ignored_zombie() -> i32 {
     use hk_syscall::{P_PID, WEXITED, sys_rt_sigaction, sys_waitid};
     const WNOWAIT: i32 = 0x0100_0000;
-    const SIG_IGN: u64 = 1;
     const ECHILD: i64 = -10;
     sys_prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     let tracer = sys_fork();
     if tracer == 0 {
-        let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
-        sys_rt_sigaction(SIGCHLD, ign.as_ptr() as u64, 0, 8);
+        let ign = SigAction::IGN;
+        sys_rt_sigaction(SIGCHLD, Some(&ign), None);
         let child = sys_fork();
         if child == 0 {
             sys_ptrace(PTRACE_TRACEME, 0, 0, 0);

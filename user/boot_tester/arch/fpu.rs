@@ -26,10 +26,10 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
-use hk_syscall::{
-    SA_RESTORER, SA_SIGINFO, SIG_DFL, SIGUSR1, sys_close, sys_exit, sys_getpid, sys_pipe,
-    sys_rt_sigaction, sys_wait4,
-};
+use crate::thread::Words;
+use core::sync::atomic::{AtomicU64, Ordering};
+use hk_syscall::{SIGUSR1, sys_close, sys_exit, sys_getpid, sys_pipe, sys_rt_sigaction, sys_wait4};
+use hk_syscall::{SigAction, SigInfo};
 
 /// Number of SIMD registers tested
 #[cfg(target_arch = "x86_64")]
@@ -737,13 +737,13 @@ fn test_fpu_fork() {
 /// Value the handler writes into the last vector register of the frame
 const EDITED: [u64; 2] = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
 
-static mut SIG_SEEN: u64 = 0;
+static SIG_SEEN: AtomicU64 = AtomicU64::new(0);
 /// 0 = frame FP record ok, else an error code from the handler
-static mut SIG_FRAME_ERR: u64 = 0;
+static SIG_FRAME_ERR: AtomicU64 = AtomicU64::new(0);
 /// MXCSR (x86) / FPCR (arm64) observed on handler entry
-static mut SIG_HANDLER_CTRL: u64 = 0;
+static SIG_HANDLER_CTRL: AtomicU64 = AtomicU64::new(0);
 /// Expected value of vector register 0 in the frame
-static mut SIG_EXPECT_V0: [u64; 2] = [0; 2];
+static SIG_EXPECT_V0: Words<2> = Words::new();
 
 /// Overwrite every SIMD register and the FP control state
 #[inline(never)]
@@ -786,7 +786,7 @@ unsafe fn frame_fp_check_edit(uc: *mut u8) -> u64 {
         return 2;
     }
     let xmm = fpstate.wrapping_add(160) as *mut [u64; 2];
-    if unsafe { *xmm } != unsafe { SIG_EXPECT_V0 } {
+    if unsafe { *xmm } != SIG_EXPECT_V0.get() {
         return 3;
     }
     unsafe { *xmm.add(NREGS - 1) = EDITED };
@@ -808,31 +808,29 @@ unsafe fn frame_fp_check_edit(uc: *mut u8) -> u64 {
         return 2;
     }
     let vregs = rec.wrapping_add(16) as *mut [u64; 2];
-    if unsafe { *vregs } != unsafe { SIG_EXPECT_V0 } {
+    if unsafe { *vregs } != SIG_EXPECT_V0.get() {
         return 3;
     }
     unsafe { *vregs.add(NREGS - 1) = EDITED };
     0
 }
 
-extern "C" fn fpu_sig_handler(_signo: i32, _info: *mut u8, uc: *mut u8) {
+extern "C" fn fpu_sig_handler(_signo: i32, _info: &SigInfo, uc: *mut u8) {
     let ctrl = read_fp_ctrl();
     let err = unsafe { frame_fp_check_edit(uc) };
     clobber_fp();
     // The clobbered values are saved by the switch, rt_sigreturn's frame
     // replaces them
     hk_syscall::sys_sched_yield();
-    unsafe {
-        core::ptr::write_volatile(&raw mut SIG_HANDLER_CTRL, ctrl);
-        core::ptr::write_volatile(&raw mut SIG_FRAME_ERR, err);
-        core::ptr::write_volatile(&raw mut SIG_SEEN, 1);
-    }
+    SIG_HANDLER_CTRL.store(ctrl, Ordering::Relaxed);
+    SIG_FRAME_ERR.store(err, Ordering::Relaxed);
+    SIG_SEEN.store(1, Ordering::Relaxed);
 }
 
 /// Sets a reserved byte of the frame's XSAVE header (bytes 16..64 of
 /// it must be 0 for XRSTOR); exit 77 without an XSAVE image
 #[cfg(target_arch = "x86_64")]
-extern "C" fn badhdr_handler(_signo: i32, _info: *mut u8, uc: *mut u8) {
+extern "C" fn badhdr_handler(_signo: i32, _info: &SigInfo, uc: *mut u8) {
     // uc_mcontext at 40; sigcontext.fpstate at +184
     let fpstate = unsafe { *(uc.add(40 + 184) as *const u64) } as *mut u8;
     // _fpx_sw_bytes.magic1 at 464: FP_XSTATE_MAGIC1 for an XSAVE image
@@ -848,13 +846,8 @@ extern "C" fn badhdr_handler(_signo: i32, _info: *mut u8, uc: *mut u8) {
 fn test_fpu_signal_badframe() {
     let pid = hk_syscall::sys_fork();
     if pid == 0 {
-        let action: [u64; 4] = [
-            badhdr_handler as *const () as u64,
-            SA_SIGINFO | SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        if sys_rt_sigaction(SIGUSR1, action.as_ptr() as u64, 0, 8) != 0 {
+        let action = SigAction::info(badhdr_handler, 0);
+        if sys_rt_sigaction(SIGUSR1, Some(&action), None) != 0 {
             sys_exit(2);
         }
         hk_syscall::sys_kill(sys_getpid(), SIGUSR1);
@@ -878,22 +871,15 @@ fn test_fpu_signal_badframe() {
 
 /// Test: a signal handler's FP use does not leak into the interrupted code
 fn test_fpu_signal() {
-    let action: [u64; 4] = [
-        fpu_sig_handler as *const () as u64,
-        SA_SIGINFO | SA_RESTORER,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    if sys_rt_sigaction(SIGUSR1, action.as_ptr() as u64, 0, 8) != 0 {
+    let action = SigAction::info(fpu_sig_handler, 0);
+    if sys_rt_sigaction(SIGUSR1, Some(&action), None) != 0 {
         println(b"FPU_SIGNAL:FAIL: sigaction");
         return;
     }
     let inp = FpImage::pattern(0x31, 3);
-    unsafe {
-        SIG_SEEN = 0;
-        SIG_FRAME_ERR = 99;
-        SIG_EXPECT_V0 = inp.v[0];
-    }
+    SIG_SEEN.store(0, Ordering::Relaxed);
+    SIG_FRAME_ERR.store(99, Ordering::Relaxed);
+    SIG_EXPECT_V0.set(inp.v[0]);
     let mut out = FpImage::zero();
     let pid = sys_getpid() as u64;
     // getpid, then kill(pid, SIGUSR1): the handler runs on the kill's way out
@@ -906,14 +892,14 @@ fn test_fpu_signal() {
         &mut out,
         &calls(nr1, 0, SYS_KILL, pid, SIGUSR1 as u64),
     );
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
-    sys_rt_sigaction(SIGUSR1, dfl.as_ptr() as u64, 0, 8);
+    let dfl = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR1, Some(&dfl), None);
 
     let mut expect = inp;
     expect.v[NREGS - 1] = EDITED;
-    let seen = unsafe { core::ptr::read_volatile(&raw const SIG_SEEN) };
-    let ferr = unsafe { core::ptr::read_volatile(&raw const SIG_FRAME_ERR) };
-    let hctrl = unsafe { core::ptr::read_volatile(&raw const SIG_HANDLER_CTRL) };
+    let seen = SIG_SEEN.load(Ordering::Relaxed);
+    let ferr = SIG_FRAME_ERR.load(Ordering::Relaxed);
+    let hctrl = SIG_HANDLER_CTRL.load(Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     let ctrl_ok = hctrl & 0xffff == 0x1f80; // handler starts with init FP state
     #[cfg(target_arch = "aarch64")]

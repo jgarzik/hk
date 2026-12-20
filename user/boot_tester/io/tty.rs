@@ -67,11 +67,12 @@ use crate::io::nonblock::{on_sig, sigaction};
 use core::ffi::CStr;
 use hk_syscall::{
     CLOCK_MONOTONIC, F_GETFL, F_SETFL, F_SETOWN, F_SETSIG, ITimerVal, In, Int, O_NONBLOCK, O_RDWR,
-    O_WRONLY, Out, POLLIN, PollFd, SIG_DFL, SYS_IOCTL, Span, TCFLSH, TCSBRK, TIOCNOTTY, Timespec,
-    Timeval, cmds, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_ioctl, sys_kill, sys_open,
+    O_WRONLY, Out, POLLIN, PollFd, SYS_IOCTL, Span, TCFLSH, TCSBRK, TIOCNOTTY, Timespec, Timeval,
+    cmds, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_ioctl, sys_kill, sys_open,
     sys_poll, sys_read, sys_rt_sigpending, sys_rt_sigprocmask, sys_setitimer, sys_setsid,
     sys_vhangup, sys_wait4, sys_write, syscall6,
 };
+use hk_syscall::{SA_RESTORER, SigAction};
 use hk_syscall::{SigInfo, Zeroable, sys_fcntl, sys_getpid, sys_rt_sigtimedwait};
 use hk_syscall::{sys_getppid, sys_pipe};
 
@@ -217,13 +218,11 @@ fn test_tcxonc() {
 /// SIGRT within `secs` seconds (0: pending now): the signal or -errno
 fn wait_rt(secs: i64, info: &mut SigInfo) -> i64 {
     let mask = 1u64 << (SIGRT - 1);
-    let ts = [secs, 0i64];
-    sys_rt_sigtimedwait(
-        &mask as *const u64 as u64,
-        info as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    )
+    let ts = Timespec {
+        tv_sec: secs,
+        tv_nsec: 0,
+    };
+    sys_rt_sigtimedwait(&mask, Some(info), Some(&ts))
 }
 
 /// SIGIO POLL_OUT for a short tty write (Linux n_tty_write sets
@@ -238,12 +237,7 @@ fn test_sigio_out() {
     let fd = fd as i32;
     let mask = 1u64 << (SIGRT - 1);
     let mut old = 0u64;
-    sys_rt_sigprocmask(
-        0,
-        &mask as *const u64 as u64,
-        &mut old as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(0, Some(&mask), Some(&mut old));
     sys_ioctl(fd, TCSBRK, 1);
     let fl = sys_fcntl(fd, F_GETFL, 0) as u64;
     let armed = sys_fcntl(fd, F_SETFL, fl | O_ASYNC);
@@ -271,7 +265,7 @@ fn test_sigio_out() {
     sys_ioctl(fd, TCXONC, TCOON);
     sys_fcntl(fd, F_SETFL, fl);
     sys_close(fd as u64);
-    sys_rt_sigprocmask(2, &old as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(2, Some(&old), None);
     // struct _sigpoll: si_band at 16 (si_pid's place), si_fd at 24
     let band = info.si_pid as i64;
     let r = check(b"armed", armed == 0, armed)
@@ -640,13 +634,13 @@ const SIG_BLOCK: i32 = 0;
 /// Block SIGHUP and SIGCONT; the pending set
 fn pending_sigs() -> u64 {
     let mut p = 0u64;
-    sys_rt_sigpending(&mut p as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut p);
     p
 }
 
 pub(super) fn block_hup_cont() {
     let m: u64 = 1 << (SIGHUP - 1) | 1 << (SIGCONT - 1);
-    sys_rt_sigprocmask(SIG_BLOCK, &m as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&m), None);
 }
 
 /// The hangup test's tty, made the controlling tty of a new session
@@ -1039,7 +1033,7 @@ fn test_sigwinch() {
         let fd = fd as i32;
         let set: u64 = 1 << (SIGWINCH - 1);
         let block = set | 1 << (SIGHUP - 1) | 1 << (SIGCONT - 1);
-        sys_rt_sigprocmask(0, &block as *const u64 as u64, 0, 8);
+        sys_rt_sigprocmask(0, Some(&block), None);
         let mut ws = [0u16; 4];
         if sys_ioctl(fd, TIOCGWINSZ, &mut ws) != 0 {
             return 3;
@@ -1048,7 +1042,7 @@ fn test_sigwinch() {
         ws[0] = ws[0].wrapping_add(1);
         let r = sys_ioctl(fd, TIOCSWINSZ, &ws);
         let mut pending: u64 = 0;
-        sys_rt_sigpending(&mut pending as *mut u64 as u64, 8);
+        sys_rt_sigpending(&mut pending);
         sys_ioctl(fd, TIOCSWINSZ, &old);
         sys_ioctl(fd, TIOCNOTTY, 0);
         if r != 0 {
@@ -1110,12 +1104,12 @@ fn test_read_eintr() {
     if fd < 0 {
         return skip(b"TTY_READ_EINTR", b"no serial tty");
     }
-    sigaction(SIGALRM, on_sig as *const () as u64, 0);
+    sigaction(SIGALRM, SigAction::new(on_sig, 0));
     alarm(1);
     let mut b = [0u8; 16];
     let r = sys_read(fd as u64, &mut b);
     alarm(0);
-    sigaction(SIGALRM, SIG_DFL, 0);
+    sigaction(SIGALRM, SigAction::DFL.with(SA_RESTORER));
     sys_close(fd as u64);
     if host_io_error(r) {
         return skip(b"TTY_READ_EINTR", b"host serial tty I/O error");

@@ -43,14 +43,15 @@ use crate::path::Path;
 use crate::thread::Thread;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicI64, Ordering};
+use hk_syscall::{SA_RESTORER, SigAction, Timespec};
 
 use crate::helpers::{msleep, print, print_num, println};
 use crate::io::nonblock::{on_sig, sigaction};
 use hk_syscall::{
     AF_INET, AF_UNIX, F_GETFL, F_GETOWN, F_GETOWN_EX, F_SETFL, F_SETOWN, F_SETOWN_EX, F_SETSIG,
-    FIOASYNC, FOwnerEx, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, PTRACE_TRACEME, SIG_DFL, SIGUSR1,
-    SO_ERROR, SOCK_STREAM, SigInfo, SockAddrIn, Zeroable, htonl, make_ipv4, sys_accept, sys_bind,
-    sys_close, sys_connect, sys_dup, sys_exit, sys_fanotify_init, sys_fcntl, sys_fork, sys_getpid,
+    FIOASYNC, FOwnerEx, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, PTRACE_TRACEME, SIGUSR1, SO_ERROR,
+    SOCK_STREAM, SigInfo, SockAddrIn, Zeroable, htonl, make_ipv4, sys_accept, sys_bind, sys_close,
+    sys_connect, sys_dup, sys_exit, sys_fanotify_init, sys_fcntl, sys_fork, sys_getpid,
     sys_getppid, sys_getsockname, sys_gettid, sys_inotify_init1, sys_ioctl, sys_listen, sys_mknod,
     sys_open, sys_pipe2, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid,
     sys_setresuid, sys_setsid, sys_socket, sys_socketpair, sys_splice, sys_tkill, sys_unlink,
@@ -102,28 +103,21 @@ fn bit(sig: u32) -> u64 {
 
 fn block(mask: u64) -> u64 {
     let mut old = 0u64;
-    sys_rt_sigprocmask(
-        SIG_BLOCK,
-        &mask as *const u64 as u64,
-        &mut old as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), Some(&mut old));
     old
 }
 
 fn setmask(mask: u64) {
-    sys_rt_sigprocmask(SIG_SETMASK, &mask as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&mask), None);
 }
 
 /// sigtimedwait with a timeout in seconds; the signal or -errno
 fn wait_sig(mask: u64, secs: i64, info: &mut SigInfo) -> i64 {
-    let ts = [secs, 0i64];
-    sys_rt_sigtimedwait(
-        &mask as *const u64 as u64,
-        info as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    )
+    let ts = Timespec {
+        tv_sec: secs,
+        tv_nsec: 0,
+    };
+    sys_rt_sigtimedwait(&mask, Some(info), Some(&ts))
 }
 
 /// `sig` within `secs` seconds: the signal or -errno
@@ -363,7 +357,7 @@ fn test_read_eintr() {
     setmask((old | bit(SIGIO)) & !bit(SIGUSR1));
     let p = pipe();
     arm(p[1]);
-    sigaction(SIGUSR1, on_sig as *const () as u64, 0);
+    sigaction(SIGUSR1, SigAction::new(on_sig, 0));
     READER.store(sys_gettid(), Ordering::Relaxed);
     let pid = sys_fork();
     if pid == 0 {
@@ -379,7 +373,7 @@ fn test_read_eintr() {
     } else {
         -1
     };
-    sigaction(SIGUSR1, SIG_DFL, 0);
+    sigaction(SIGUSR1, SigAction::DFL.with(SA_RESTORER));
     let after = take(SIGIO);
     let fl = sys_fcntl(p[0], F_GETFL, 0) as u64;
     sys_fcntl(p[0], F_SETFL, fl | O_NONBLOCK as u64);
@@ -660,14 +654,12 @@ fn test_sock_out() {
 fn wait_from(fd: i32, code: i32) -> bool {
     for _ in 0..8 {
         let mut info = SigInfo::zeroed();
-        let ts = [0i64, 250_000_000];
+        let ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 250_000_000,
+        };
         let m = bit(SIGRT);
-        let r = sys_rt_sigtimedwait(
-            &m as *const u64 as u64,
-            &mut info as *mut SigInfo as u64,
-            ts.as_ptr() as u64,
-            8,
-        );
+        let r = sys_rt_sigtimedwait(&m, Some(&mut info), Some(&ts));
         if r == SIGRT as i64 && info.si_status == fd && info.si_code == code {
             return true;
         }
@@ -700,14 +692,12 @@ fn test_tcp() {
     let mut conn = false;
     for _ in 0..16 {
         let mut info = SigInfo::zeroed();
-        let ts = [0i64, 250_000_000];
+        let ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 250_000_000,
+        };
         let m = bit(SIGRT);
-        let r = sys_rt_sigtimedwait(
-            &m as *const u64 as u64,
-            &mut info as *mut SigInfo as u64,
-            ts.as_ptr() as u64,
-            8,
-        );
+        let r = sys_rt_sigtimedwait(&m, Some(&mut info), Some(&ts));
         if r == SIGRT as i64 {
             lis |= info.si_status == l && info.si_code == POLL_IN;
             conn |= info.si_status == c && info.si_code == POLL_OUT;

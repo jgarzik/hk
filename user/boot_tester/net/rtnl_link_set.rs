@@ -55,7 +55,7 @@ pub fn add_dummy(nl: &mut Nl) -> Option<u32> {
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
     r.attr(IFLA_IFNAME, b"d0\0");
     nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0).max(0) as usize;
     let mut idx = None;
     each_msg(&buf[..n], &mut |m| {
@@ -140,7 +140,7 @@ fn get_attr(nl: &mut Nl, ty: u16, out: &mut [u8; 32]) -> i64 {
 fn get_attr_of(nl: &mut Nl, idx: u32, ty: u16, out: &mut [u8; 32]) -> i64 {
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(idx, 0, 0));
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut len = -1;
     if n > 0 {

@@ -105,7 +105,7 @@ fn test_acct_pidns() {
         println(b"ACCT_PIDNS:FAIL acct on");
         return;
     }
-    let y = hk_syscall::sys_clone(CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+    let y = hk_syscall::sys_clone(CLONE_NEWPID | SIGCHLD, None, None);
     if y == 0 {
         sys_exit_group(acct_ns_init());
     }

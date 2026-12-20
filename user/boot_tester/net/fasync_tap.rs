@@ -15,6 +15,7 @@
 
 use crate::harness::T;
 use crate::net::sk::{LO, bind, close, connect, port, send, tcp};
+use hk_syscall::Timespec;
 use hk_syscall::{
     F_GETFL, F_SETFL, F_SETOWN, SIOCGIFINDEX, SOCK_RAW, SigInfo, Zeroable, sys_bind, sys_close,
     sys_exit, sys_fcntl, sys_fork, sys_getpid, sys_ioctl, sys_listen, sys_pipe2, sys_read,
@@ -86,30 +87,23 @@ fn tcp_traffic() -> (i64, i64) {
 fn block_sigio() -> u64 {
     let mask = 1u64 << (SIGIO - 1);
     let mut old = 0u64;
-    sys_rt_sigprocmask(
-        SIG_BLOCK,
-        &mask as *const u64 as u64,
-        &mut old as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), Some(&mut old));
     old
 }
 
 fn set_mask(m: u64) {
-    sys_rt_sigprocmask(SIG_SETMASK, &m as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&m), None);
 }
 
 /// SIGIO pending or arriving within `secs`: the signal or -errno
 fn take_sigio(secs: i64) -> i64 {
     let mask = 1u64 << (SIGIO - 1);
     let mut info = SigInfo::zeroed();
-    let ts = [secs, 0i64];
-    sys_rt_sigtimedwait(
-        &mask as *const u64 as u64,
-        &mut info as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    )
+    let ts = Timespec {
+        tv_sec: secs,
+        tv_nsec: 0,
+    };
+    sys_rt_sigtimedwait(&mask, Some(&mut info), Some(&ts))
 }
 
 /// Every SIGIO pending, taken (later frames may raise more)

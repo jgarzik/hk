@@ -225,7 +225,7 @@ fn route_get_flags(nl: &mut Nl, dst: [u8; 4], src: Option<[u8; 4]>, flags: u32) 
         r.attr(RTA_SRC, &s);
     }
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut out = -10000;
     if n > 0 {
@@ -259,7 +259,7 @@ fn rule_event(sub: &Nl) -> (u16, u32) {
     if !wait_readable(sub.fd, 1000) {
         return (0, 0);
     }
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = sub.recv(buf, 0);
     let mut out = (0, 0);
     if n > 0 {

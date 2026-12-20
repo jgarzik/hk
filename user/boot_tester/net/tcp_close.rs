@@ -67,7 +67,7 @@ fn test_reset_poll_err() {
     let l = tcp();
     bind(l, LO, 0);
     sys_listen(l, 4);
-    let pid = sys_clone(CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    let pid = sys_clone(CLONE_FILES | SIGCHLD, None, None);
     if pid == 0 {
         reset_poller(sh, ROUNDS);
     }
@@ -142,7 +142,7 @@ fn stuck_conn() -> (i32, i32, i32) {
 /// 300 ms (the parent is in its blocking close by then), then times 50
 /// dup/close rounds; exit 0 if they took under 1.5 s
 fn sibling(go: i32) -> i64 {
-    let pid = sys_clone(CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    let pid = sys_clone(CLONE_FILES | SIGCHLD, None, None);
     if pid != 0 {
         return pid;
     }

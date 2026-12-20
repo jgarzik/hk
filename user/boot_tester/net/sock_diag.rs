@@ -65,7 +65,7 @@ fn nl_send_req(fd: i32, ty: u16, flags: u16, seq: u32, payload: &[u8]) -> i64 {
 /// for each non-control message payload. Returns Ok(count) or Err(errno).
 fn nl_read_dump(fd: i32, mut on_msg: impl FnMut(u16, &[u8])) -> Result<usize, i32> {
     let mut count = 0usize;
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     loop {
         let n = sys_recv(fd, &mut *buf, 0);
         if n <= 0 {

@@ -37,7 +37,7 @@ use crate::helpers::println;
 use crate::net::sk::{cmsg_find, recv_msg, send, setint};
 use crate::net::unix::send_cmsg;
 use crate::thread::Thread;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use hk_syscall::{
     AF_UNIX, CLONE_CHILD_SETTID, CLONE_NEWPID, CLONE_PARENT_SETTID, CloneArgs, P_PID, SO_PASSCRED,
     SO_PEERCRED, SOCK_DGRAM, SOL_SOCKET, SigInfo, Timespec, WEXITED, Zeroable, sys_clone,
@@ -99,7 +99,7 @@ pub(super) fn status(pid: i64) -> i64 {
 /// A child Y in a new pid namespace running `f`; its pid as the caller
 /// sees it
 pub(super) fn ns_child(f: fn() -> i32) -> i64 {
-    let pid = sys_clone(CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+    let pid = sys_clone(CLONE_NEWPID | SIGCHLD, None, None);
     if pid == 0 {
         sys_exit(f() as u64);
     }
@@ -118,7 +118,7 @@ pub(super) fn child(f: fn() -> i32) -> i64 {
 /// Block `sig` (one bit)
 fn block(sig: u32) {
     let set: u64 = 1 << (sig - 1);
-    sys_rt_sigprocmask(SIG_BLOCK, &set as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&set), None);
 }
 
 /// Take blocked `sig` within 5 s: (return, info)
@@ -129,12 +129,7 @@ fn take(sig: u32) -> (i64, SigInfo) {
         tv_sec: 5,
         tv_nsec: 0,
     };
-    let r = sys_rt_sigtimedwait(
-        &set as *const u64 as u64,
-        &mut info as *mut SigInfo as u64,
-        &ts as *const Timespec as u64,
-        8,
-    );
+    let r = sys_rt_sigtimedwait(&set, Some(&mut info), Some(&ts));
     (r, info)
 }
 
@@ -164,28 +159,22 @@ fn child_numbers() -> i32 {
     let mut ptid: i32 = 0;
     let mut ctid: i32 = 0;
     let flags = CLONE_NEWPID | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | SIGCHLD;
-    let p = sys_clone(flags, 0, &raw mut ptid as u64, &raw mut ctid as u64, 0);
+    let p = sys_clone(flags, Some(&mut ptid), Some(&mut ctid));
     if p == 0 {
-        // SAFETY: a local, written by the kernel at the child's start
-        let own = unsafe { core::ptr::read_volatile(&raw const ctid) };
         let g = child(|| i32::from(sys_getpid() != 2 || sys_getppid() != 1));
         let gs = status(g);
         let mut c2: i32 = 0;
-        let g2 = sys_clone(CLONE_CHILD_SETTID | SIGCHLD, 0, 0, &raw mut c2 as u64, 0);
+        let g2 = sys_clone(CLONE_CHILD_SETTID | SIGCHLD, None, Some(&mut c2));
         if g2 == 0 {
-            // SAFETY: as above
-            sys_exit(u64::from(
-                unsafe { core::ptr::read_volatile(&raw const c2) } != 3,
-            ));
+            sys_exit(u64::from(c2 != 3));
         }
-        let ok = [own == 1, g == 2, gs == 0, g2 == 3, status(g2) == 0];
+        let ok = [ctid == 1, g == 2, gs == 0, g2 == 3, status(g2) == 0];
         sys_exit(first_fail(&ok) as u64);
     }
     if p <= 1 || p == me {
         return 20;
     }
-    // SAFETY: written by the kernel before clone returned
-    if unsafe { core::ptr::read_volatile(&raw const ptid) } as i64 != p {
+    if i64::from(ptid) != p {
         return 21;
     }
     status(p) as i32
@@ -193,13 +182,7 @@ fn child_numbers() -> i32 {
 
 fn set_tid() -> i32 {
     let mut tids: [i32; 3] = [1, 0, 0];
-    let mut args = CloneArgs {
-        flags: CLONE_NEWPID,
-        exit_signal: SIGCHLD,
-        set_tid: tids.as_ptr() as u64,
-        set_tid_size: 2,
-        ..CloneArgs::default()
-    };
+    let args = CloneArgs::new(CLONE_NEWPID, SIGCHLD);
     let size = core::mem::size_of::<CloneArgs>();
     // An outer number nothing holds (skip ones in use)
     let mut p = EEXIST;
@@ -207,23 +190,20 @@ fn set_tid() -> i32 {
     while p == EEXIST && n < 30000 {
         n += 7;
         tids[1] = n;
-        p = sys_clone3(&args, size);
+        p = sys_clone3(&args.set_tid(&tids[..2]), size);
         if p == 0 {
             sys_exit(u64::from(sys_getpid() != 1));
         }
     }
-    let again = sys_clone3(&args, size);
+    let again = sys_clone3(&args.set_tid(&tids[..2]), size);
     if again == 0 {
         sys_exit(0);
     }
-    args.set_tid_size = 3;
-    let deep = sys_clone3(&args, size);
+    let deep = sys_clone3(&args.set_tid(&tids), size);
     if deep == 0 {
         sys_exit(0);
     }
-    args.set_tid_size = 1;
-    args.set_tid = 0;
-    let null = sys_clone3(&args, size);
+    let null = sys_clone3(&args.null_tids(1), size);
     if null == 0 {
         sys_exit(0);
     }
@@ -238,16 +218,14 @@ fn set_tid() -> i32 {
 }
 
 /// X's pid, for its children to name
-static mut OUTER: i64 = 0;
+static OUTER: AtomicI64 = AtomicI64::new(0);
 
 fn outer_pid() -> i64 {
-    // SAFETY: written once by X before its children exist
-    unsafe { core::ptr::read_volatile(&raw const OUTER) }
+    OUTER.load(Ordering::Relaxed)
 }
 
 fn set_outer() {
-    // SAFETY: X alone, before any child
-    unsafe { core::ptr::write_volatile(&raw mut OUTER, sys_getpid()) };
+    OUTER.store(sys_getpid(), Ordering::Relaxed);
 }
 
 fn kill() -> i32 {
@@ -404,18 +382,20 @@ fn peer_pid(fd: i32) -> i64 {
 }
 
 /// X's socket pair: X uses [0], Y [1]
-static mut PAIR: [i32; 2] = [-1, -1];
+static PAIR: [AtomicI32; 2] = [const { AtomicI32::new(-1) }; 2];
 
 fn pair_fd(i: usize) -> i32 {
-    // SAFETY: written by X before its child exists
-    unsafe { core::ptr::read_volatile(&raw const PAIR)[i] }
+    PAIR[i].load(Ordering::Relaxed)
 }
 
 fn scm() -> i32 {
     let me = sys_getpid();
-    // SAFETY: X alone, before any child
-    if sys_socketpair(AF_UNIX, SOCK_DGRAM, 0, unsafe { &mut *(&raw mut PAIR) }) != 0 {
+    let mut pair = [0i32; 2];
+    if sys_socketpair(AF_UNIX, SOCK_DGRAM, 0, &mut pair) != 0 {
         return 20;
+    }
+    for (s, fd) in PAIR.iter().zip(pair) {
+        s.store(fd, Ordering::Relaxed);
     }
     setint(pair_fd(0), SO_PASSCRED, 1);
     setint(pair_fd(1), SO_PASSCRED, 1);
@@ -495,11 +475,7 @@ fn init_retry() -> i32 {
     if sys_unshare(CLONE_NEWPID) != 0 {
         return 1;
     }
-    let args = CloneArgs {
-        flags: CLONE_PIDFD,
-        exit_signal: SIGCHLD,
-        ..CloneArgs::default()
-    };
+    let args = CloneArgs::new(CLONE_PIDFD, SIGCHLD);
     let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
     if r == 0 {
         sys_exit(0);

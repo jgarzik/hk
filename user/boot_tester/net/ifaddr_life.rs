@@ -67,7 +67,7 @@ fn create_dummy_up(nl: &mut Nl, name_nul: &[u8]) -> Option<u32> {
     let mut g = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
     g.attr(IFLA_IFNAME, name_nul);
     let seq = nl.send(&mut g);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut idx = 0u32;
     if n > 0 {
@@ -157,7 +157,7 @@ fn get_route_prefsrc(nl: &mut Nl, dst: [u8; 4]) -> Option<[u8; 4]> {
     let mut r = Req::new(RTM_GETROUTE, 0, &rt);
     r.attr(RTA_DST, &dst);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut out = None;
     if n > 0 {

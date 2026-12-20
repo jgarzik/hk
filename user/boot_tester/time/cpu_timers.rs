@@ -26,11 +26,11 @@
 //!   EOPNOTSUPP (Linux: thread CPU clocks have no nsleep)
 
 use crate::harness::verdict;
-use crate::signal::signals::restorer_addr;
 use crate::thread::Thread;
 use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::SigAction;
 use hk_syscall::{
-    ITimerSpec, ITimerVal, SA_RESTORER, SigEvent, Timespec, Timeval, Zeroable, sys_clock_gettime,
+    ITimerSpec, ITimerVal, SigEvent, Timespec, Timeval, Zeroable, sys_clock_gettime,
     sys_clock_nanosleep, sys_exit, sys_fork, sys_getitimer, sys_rt_sigaction, sys_setitimer,
     sys_timer_create, sys_timer_delete, sys_timer_settime, sys_wait4,
 };
@@ -56,22 +56,9 @@ extern "C" fn on_signal(_: i32) {
     HITS.store(HITS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
 }
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
 fn catch(sig: u32) {
-    let a = SigAction {
-        handler: on_signal as *const () as u64,
-        flags: SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
-    };
-    sys_rt_sigaction(sig, &a as *const SigAction as u64, 0, 8);
+    let a = SigAction::new(on_signal, 0);
+    sys_rt_sigaction(sig, Some(&a), None);
 }
 
 fn clock_ms(clock: i32) -> i64 {

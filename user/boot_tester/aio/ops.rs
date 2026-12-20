@@ -20,17 +20,16 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::{AioSigset, SYS_IO_CANCEL, syscall6};
 use hk_syscall::{IoIn, IoOut};
+use hk_syscall::{SigAction, SigInfo};
 
 use super::*;
 use crate::harness::{R, check, report_r};
 use crate::helpers::find_blkdev;
-use crate::signal::signals::restorer_addr;
 use crate::uring::dio::{Buf, open};
 use crate::uring::wait::now_ms;
 use hk_syscall::{
-    ITIMER_REAL, ITimerVal, O_RDONLY, SA_RESTORER, SA_SIGINFO, SIG_DFL, SIGALRM, Timeval,
-    sys_io_cancel, sys_io_pgetevents, sys_pipe2, sys_read, sys_rt_sigaction, sys_setitimer,
-    sys_unlink, sys_write,
+    ITIMER_REAL, ITimerVal, O_RDONLY, SA_RESTORER, SA_SIGINFO, SIGALRM, Timeval, sys_io_cancel,
+    sys_io_pgetevents, sys_pipe2, sys_read, sys_rt_sigaction, sys_setitimer, sys_unlink, sys_write,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -223,31 +222,18 @@ fn poll_cancel(p: &[i32; 2]) -> R {
 
 static CAUGHT: AtomicU32 = AtomicU32::new(0);
 
-extern "C" fn on_alrm(_s: i32, _i: *const u8, _u: *const u8) {
+extern "C" fn on_alrm(_s: i32, _i: &SigInfo, _u: *mut u8) {
     CAUGHT.store(CAUGHT.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-}
-
-#[repr(C)]
-struct SigAct {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
 }
 
 fn catch(on: bool) {
     CAUGHT.store(0, Ordering::Relaxed);
-    let act = SigAct {
-        handler: if on {
-            on_alrm as *const () as u64
-        } else {
-            SIG_DFL
-        },
-        flags: SA_SIGINFO | SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
+    let act = if on {
+        SigAction::info(on_alrm, 0)
+    } else {
+        SigAction::DFL.with(SA_SIGINFO | SA_RESTORER)
     };
-    sys_rt_sigaction(SIGALRM, &act as *const SigAct as u64, 0, 8);
+    sys_rt_sigaction(SIGALRM, Some(&act), None);
 }
 
 /// io_pgetevents for one event, `ms` timeout, signal mask `mask` (size

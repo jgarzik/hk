@@ -22,7 +22,8 @@
 use super::pidns::{child, first_fail, ns_child, outer, status};
 use crate::helpers::{msleep, println};
 use crate::process::pidns::ForkPipe;
-use crate::signal::signals::restorer_addr;
+use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::SigAction;
 use hk_syscall::{
     CLONE_NEWPID, CloneArgs, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
     O_NONBLOCK, SA_RESTART, SA_RESTORER, SIGKILL, SIGTERM, sys_clone3, sys_close, sys_exit,
@@ -127,40 +128,25 @@ fn fork_dead_ns() -> i64 {
     p
 }
 
-#[repr(C)]
-struct SigAct {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
 /// Times the SIGTERM handler ran
-static mut TERMS: u32 = 0;
+static TERMS: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn on_term(_: i32) {
-    // SAFETY: this process's counter, the handler its only writer
-    unsafe { core::ptr::write_volatile(&raw mut TERMS, terms() + 1) };
+    TERMS.store(terms() + 1, Ordering::Relaxed);
 }
 
 fn terms() -> u32 {
-    // SAFETY: as above
-    unsafe { core::ptr::read_volatile(&raw const TERMS) }
+    TERMS.load(Ordering::Relaxed)
 }
 
 /// SIGTERM's action: `on_term`, or SIG_DFL
 fn set_term(handled: bool) {
-    let act = SigAct {
-        handler: if handled {
-            on_term as *const () as u64
-        } else {
-            0
-        },
-        flags: SA_RESTART | SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
+    let act = if handled {
+        SigAction::new(on_term, SA_RESTART)
+    } else {
+        SigAction::DFL.with(SA_RESTART | SA_RESTORER)
     };
-    sys_rt_sigaction(SIGTERM, &act as *const SigAct as u64, 0, 8);
+    sys_rt_sigaction(SIGTERM, Some(&act), None);
 }
 
 /// Y to X, X to Y
@@ -181,7 +167,7 @@ fn signalled_init() -> i32 {
     let c1 = child(|| i32::from(sys_kill(1, SIGTERM) != 0 || sys_kill(1, SIGKILL) != 0));
     let s1 = status(c1);
     let mut pending: u64 = 0;
-    sys_rt_sigpending(&mut pending as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut pending);
     // A handler: delivered
     set_term(true);
     let c2 = child(|| i32::from(sys_kill(1, SIGTERM) != 0));
@@ -230,13 +216,7 @@ fn init_signal() -> i32 {
 /// clone3 with `flags` and the one set_tid number `nr`
 fn clone_tid(flags: u64, nr: i32) -> i64 {
     let tids = [nr];
-    let args = CloneArgs {
-        flags,
-        exit_signal: SIGCHLD,
-        set_tid: tids.as_ptr() as u64,
-        set_tid_size: 1,
-        ..CloneArgs::default()
-    };
+    let args = CloneArgs::new(flags, SIGCHLD).set_tid(&tids);
     let p = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
     if p == 0 {
         sys_exit(u64::from(sys_getpid() != i64::from(nr)));

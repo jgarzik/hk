@@ -135,7 +135,7 @@ fn inet_id(
 /// A request without NLM_F_DUMP: `f` on its answer; 0 or the error
 fn one(nl: &mut Nl, r: &mut Req, f: &mut dyn FnMut(&Msg)) -> i32 {
     let seq = nl.send(r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut code = -10000;
     each_msg(&buf[..n.max(0) as usize], &mut |m| {

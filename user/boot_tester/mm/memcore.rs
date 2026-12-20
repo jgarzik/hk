@@ -30,6 +30,7 @@ use crate::net::sk::{bind, close, connect, now_ms, port, tcp};
 use crate::net::tcp_xfer::accept;
 use crate::proc::sysctl::{read_file, write_file};
 use core::ffi::CStr;
+use hk_syscall::Anon;
 use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, sys_bind, sys_close, sys_exit,
@@ -158,8 +159,8 @@ fn time_wait_count(ports: core::ops::Range<u16>) -> i64 {
     // One read for the whole table (~150 bytes a line): the file is
     // generated per read, so between small reads entries expiring at
     // its head shift the text and lines are skipped
-    static mut BUF: [u8; 1 << 19] = [0; 1 << 19];
-    let buf = unsafe { &mut *(&raw mut BUF) };
+    let mut mem = Anon::new(1 << 19).expect("mmap");
+    let buf = mem.bytes_mut(0, 1 << 19);
     let mut line = [0u8; 64];
     let (mut ll, mut n) = (0usize, 0i64);
     loop {

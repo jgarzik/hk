@@ -407,7 +407,7 @@ fn undo_exit_child(id: i32) -> u64 {
 /// The middle process: its CLONE_SYSVSEM child's +3 stays after that
 /// child exits (the shared list lives on in this process)
 fn undo_sysvsem_child(id: i32) -> u64 {
-    let pid = sys_clone(SIGCHLD | CLONE_SYSVSEM, 0, 0, 0, 0);
+    let pid = sys_clone(SIGCHLD | CLONE_SYSVSEM, None, None);
     if pid == 0 {
         let op = [Sembuf::new(0, 3, UNDO)];
         sys_exit((sys_semop(id, &op) != 0) as u64);
@@ -453,7 +453,7 @@ fn sem_undo_unshare_ipc() -> R {
 }
 
 fn sem_clone_newipc_sysvsem() -> R {
-    let r = sys_clone(SIGCHLD | CLONE_NEWIPC | CLONE_SYSVSEM, 0, 0, 0, 0);
+    let r = sys_clone(SIGCHLD | CLONE_NEWIPC | CLONE_SYSVSEM, None, None);
     if r == 0 {
         sys_exit(0);
     }

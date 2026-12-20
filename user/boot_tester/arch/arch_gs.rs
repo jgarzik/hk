@@ -21,7 +21,7 @@ const MAGIC: u64 = 0x6873_5f67_735f_6f6b; // "ko_sg_sh"
 #[repr(C, align(64))]
 struct GsArea([u64; 8]);
 
-static mut AREA: GsArea = GsArea([MAGIC, 1, 2, 3, 4, 5, 6, 7]);
+static AREA: GsArea = GsArea([MAGIC, 1, 2, 3, 4, 5, 6, 7]);
 
 /// Read the quadword at gs:0
 fn gs0() -> u64 {

@@ -2,6 +2,7 @@
 //! what it has in place of the legacy calls it lacks
 
 use crate::buf::Dst;
+use crate::process::sys_clone;
 use crate::*;
 use core::ffi::CStr;
 
@@ -35,6 +36,16 @@ pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
         );
     }
     ret
+}
+
+/// Where a signal handler returns to (SA_RESTORER): rt_sigreturn
+///
+/// # Safety
+/// Not to be called: the stack pointer is at the frame the kernel built for
+/// the handler.
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn restorer() -> ! {
+    core::arch::naked_asm!("mov x8, {nr}", "svc 0", "brk 0", nr = const SYS_RT_SIGRETURN)
 }
 
 /// clone(2) of a task that starts on a stack of its own and calls `f(arg)`
@@ -436,14 +447,23 @@ pub fn sys_getpgrp() -> i64 {
 ///
 /// arm64 selects CONFIG_CLONE_BACKWARDS, so the raw syscall order is
 /// (flags, newsp, parent_tidptr, tls, child_tidptr).
+///
+/// # Safety
+/// - The addresses are what `flags` takes: writable, or ones the kernel
+///   refuses; `child_tidptr` until the child's exit with CLONE_CHILD_CLEARTID.
+/// - With CLONE_VM the child neither returns from the caller's frame nor
+///   runs beside the parent on one stack (CLONE_VFORK, or `child_stack` and
+///   no use of the frame), and shares memory only as `Sync` types do.
+/// - With CLONE_SETTLS, `tls` is one the child can run with, or refused.
 #[inline(always)]
-pub fn sys_clone(
+pub unsafe fn clone_raw(
     flags: u64,
     child_stack: u64,
     parent_tidptr: u64,
     child_tidptr: u64,
     tls: u64,
 ) -> i64 {
+    // SAFETY: the caller's
     unsafe {
         syscall!(
             SYS_CLONE,
@@ -460,16 +480,20 @@ pub fn sys_clone(
 #[inline(always)]
 pub fn sys_fork() -> i64 {
     // SIGCHLD (17) as flags for fork semantics
-    sys_clone(17, 0, 0, 0, 0)
+    sys_clone(17, None, None)
 }
 
 /// vfork() - compatibility wrapper using clone with CLONE_VFORK | CLONE_VM
+///
+/// # Safety
+/// The child, which runs on the caller's frame, only execs or exits.
 #[inline(always)]
-pub fn sys_vfork() -> i64 {
+pub unsafe fn sys_vfork() -> i64 {
     const CLONE_VFORK: u64 = 0x00004000;
     const CLONE_VM: u64 = 0x00000100;
     const SIGCHLD: u64 = 17;
-    sys_clone(CLONE_VFORK | CLONE_VM | SIGCHLD, 0, 0, 0, 0)
+    // SAFETY: the caller's
+    unsafe { clone_raw(CLONE_VFORK | CLONE_VM | SIGCHLD, 0, 0, 0, 0) }
 }
 
 /// pause() - arm64 has no pause syscall; glibc uses ppoll(NULL, 0, NULL, NULL)

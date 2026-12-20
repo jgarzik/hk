@@ -45,11 +45,17 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::sleep_ms;
 use crate::helpers::{print, print_num, println};
+#[cfg(target_arch = "aarch64")]
+use core::sync::atomic::AtomicPtr;
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::Ordering;
+use hk_syscall::SigAction;
 use hk_syscall::Space;
 use hk_syscall::{
-    CLOCK_MONOTONIC, MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE, SA_RESTORER, SIG_DFL,
-    SIGKILL, SIGUSR1, Timespec, sys_clock_gettime, sys_exit, sys_fork, sys_getcpu, sys_kill,
-    sys_rt_sigaction, sys_sched_getaffinity, sys_sched_setaffinity, sys_wait4,
+    CLOCK_MONOTONIC, MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE, SIGKILL, SIGUSR1, Timespec,
+    sys_clock_gettime, sys_exit, sys_fork, sys_getcpu, sys_kill, sys_rt_sigaction,
+    sys_sched_getaffinity, sys_sched_setaffinity, sys_wait4,
 };
 
 const WNOHANG: i32 = 1;
@@ -834,23 +840,20 @@ static PATTERNS: [u64; NREG] = {
 
 /// Set by the SIGUSR1 handler (x86: the spin loop tests it in memory)
 #[cfg(target_arch = "x86_64")]
-static mut SIG_FLAG: u8 = 0;
+static SIG_FLAG: AtomicU8 = AtomicU8::new(0);
 
 /// The spin loop's flag slot on its stack (arm64: a load needs a base
 /// register, only SP is free; the loop compares the slot as an f64)
 #[cfg(target_arch = "aarch64")]
-static mut SIG_FLAG_PTR: *mut f64 = core::ptr::null_mut();
+static SIG_FLAG_PTR: AtomicPtr<f64> = AtomicPtr::new(core::ptr::null_mut());
 
 extern "C" fn sig_regs_handler(_sig: i32) {
-    // SAFETY: the child's own flag; the spin loop only reads it
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::ptr::write_volatile(&raw mut SIG_FLAG, 1)
-    };
+    SIG_FLAG.store(1, Ordering::Relaxed);
     // SAFETY: the slot of the spin loop this handler interrupted
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        core::ptr::write_volatile(SIG_FLAG_PTR, 1.0)
+        SIG_FLAG_PTR.load(Ordering::Relaxed).write_volatile(1.0)
     };
 }
 
@@ -1015,13 +1018,8 @@ fn spin_with_patterns(out: &mut [u64; NOUT]) {
 fn test_async_sig_regs() {
     let pid = sys_fork();
     if pid == 0 {
-        let action: [u64; 4] = [
-            sig_regs_handler as *const () as u64,
-            SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        if sys_rt_sigaction(SIGUSR1, action.as_ptr() as u64, 0, 8) != 0 {
+        let action = SigAction::new(sig_regs_handler, 0);
+        if sys_rt_sigaction(SIGUSR1, Some(&action), None) != 0 {
             sys_exit(100);
         }
         let mut out = [0u64; NOUT];
@@ -1048,6 +1046,6 @@ fn test_async_sig_regs() {
             reap(pid);
         }
     }
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
-    sys_rt_sigaction(SIGUSR1, dfl.as_ptr() as u64, 0, 8);
+    let dfl = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR1, Some(&dfl), None);
 }

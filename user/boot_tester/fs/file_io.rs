@@ -39,6 +39,7 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Anon;
 use hk_syscall::Space;
 use hk_syscall::{
     AT_EMPTY_PATH, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FIOCLEX, FIONBIO,
@@ -776,9 +777,8 @@ fn test_getrandom_einval() {
 fn test_getrandom_stream() {
     const GRND_RANDOM: u32 = 2;
     const GRND_INSECURE: u32 = 4;
-    static mut BUF: [u8; 65536] = [0; 65536];
-    // SAFETY: the boot tester is single-threaded here
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let mut mem = Anon::new(65536).expect("mmap");
+    let buf = mem.bytes_mut(0, 65536);
     let mut a = [0u8; 32];
     let mut b = [0u8; 32];
     let n = sys_getrandom(&mut *buf, 0);

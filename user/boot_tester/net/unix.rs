@@ -6,16 +6,17 @@
 //! EPIPE/SIGPIPE, poll states, /proc/net/unix.
 
 use crate::path::Path;
+use hk_syscall::SigAction;
 use hk_syscall::{
     AF_UNIX, EPOLL_CTL_ADD, EPOLLET, EPOLLOUT, EpollEvent, F_GETFD, FIONREAD, Ioctl, O_RDONLY, Out,
-    SHUT_RD, SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SIOCOUTQ, SO_DOMAIN, SO_PASSCRED, SO_PEERCRED,
-    SO_PEERGROUPS, SO_SNDBUF, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM,
-    SOL_SOCKET, Stat, sys_accept, sys_bind, sys_chmod, sys_connect, sys_epoll_create1,
-    sys_epoll_ctl, sys_epoll_wait, sys_exit, sys_fcntl, sys_fork, sys_getpeername, sys_getpid,
-    sys_getsockname, sys_ioctl, sys_listen, sys_mkdir, sys_mknod, sys_mount, sys_open, sys_pipe,
-    sys_read, sys_recvfrom, sys_rmdir, sys_rt_sigaction, sys_sendmsg, sys_sendto, sys_setgroups,
-    sys_setresgid, sys_setresuid, sys_shutdown, sys_socket, sys_socketpair, sys_stat, sys_umask,
-    sys_umount2, sys_unlink, sys_wait4, sys_write,
+    SHUT_RD, SHUT_WR, SIGPIPE, SIOCOUTQ, SO_DOMAIN, SO_PASSCRED, SO_PEERCRED, SO_PEERGROUPS,
+    SO_SNDBUF, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, Stat,
+    sys_accept, sys_bind, sys_chmod, sys_connect, sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait,
+    sys_exit, sys_fcntl, sys_fork, sys_getpeername, sys_getpid, sys_getsockname, sys_ioctl,
+    sys_listen, sys_mkdir, sys_mknod, sys_mount, sys_open, sys_pipe, sys_read, sys_recvfrom,
+    sys_rmdir, sys_rt_sigaction, sys_sendmsg, sys_sendto, sys_setgroups, sys_setresgid,
+    sys_setresuid, sys_shutdown, sys_socket, sys_socketpair, sys_stat, sys_umask, sys_umount2,
+    sys_unlink, sys_wait4, sys_write,
 };
 use hk_syscall::{IoIn, MsgOut};
 
@@ -216,22 +217,8 @@ fn wait_status(pid: i64) -> i32 {
     st
 }
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-fn sigpipe(handler: u64) {
-    let a = SigAction {
-        handler,
-        flags: 0,
-        restorer: 0,
-        mask: 0,
-    };
-    sys_rt_sigaction(SIGPIPE, &a as *const SigAction as u64, 0, 8);
+fn sigpipe(a: SigAction) {
+    sys_rt_sigaction(SIGPIPE, Some(&a), None);
 }
 
 /// ucred of SO_PEERCRED: (return, pid, uid, gid)
@@ -1144,11 +1131,11 @@ fn test_epipe() {
     t.eq(b"seqpacket no SIGPIPE", wait_status(pid) as i64, 0);
     let pid = sys_fork();
     if pid == 0 {
-        sigpipe(SIG_IGN);
+        sigpipe(SigAction::IGN);
         let (a, b) = pair(SOCK_STREAM);
         close(b);
         let r = send(a, b"x", 0);
-        sigpipe(SIG_DFL);
+        sigpipe(SigAction::DFL);
         sys_exit(if r == EPIPE { 0 } else { 1 });
     }
     t.eq(b"ignored", wait_status(pid) as i64, 0);
@@ -1243,7 +1230,7 @@ fn test_ctrunc() {
     let mut t = T::new(b"UNIX_CTRUNC");
     let pid = sys_fork();
     if pid == 0 {
-        sigpipe(SIG_IGN);
+        sigpipe(SigAction::IGN);
         let (a, b) = pair(SOCK_STREAM);
         let mut p = [0i32; 2];
         sys_pipe(&mut p);

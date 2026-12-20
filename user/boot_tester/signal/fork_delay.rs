@@ -48,20 +48,18 @@ fn sleep_us(us: i64) {
 
 fn pending() -> u64 {
     let mut set = 0u64;
-    sys_rt_sigpending(&mut set as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut set);
     set
 }
 
 /// sigtimedwait for `mask` up to `secs`: the signal or -errno
 fn wait_sig(mask: u64, secs: i64) -> i64 {
-    let ts = [secs, 0i64];
+    let ts = Timespec {
+        tv_sec: secs,
+        tv_nsec: 0,
+    };
     let mut i = SigInfo::zeroed();
-    sys_rt_sigtimedwait(
-        &mask as *const u64 as u64,
-        &mut i as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    )
+    sys_rt_sigtimedwait(&mask, Some(&mut i), Some(&ts))
 }
 
 /// In a process group of its own, SIGUSR1 and SIGUSR2 blocked: 0 if
@@ -71,7 +69,7 @@ fn run() -> i32 {
     let mut vm = Space::new();
     sys_setpgid(0, 0);
     let m = bit(SIGUSR1) | bit(SIGUSR2);
-    sys_rt_sigprocmask(SIG_BLOCK, &m as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&m), None);
     // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
     let a = vm.mmap(0, MAP_BYTES, 3, 0x22, -1, 0);
     if a < 0 {

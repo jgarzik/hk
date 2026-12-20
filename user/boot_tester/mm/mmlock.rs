@@ -9,6 +9,7 @@
 
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicU64, Ordering};
+use hk_syscall::SigAction;
 
 use crate::harness::verdict;
 use crate::helpers::sleep_ms;
@@ -18,10 +19,10 @@ use hk_syscall::Space;
 use hk_syscall::load;
 use hk_syscall::{
     CLOCK_MONOTONIC, IoIn, MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR,
-    O_TRUNC, PROT_EXEC, PROT_READ, PROT_WRITE, Remote, SA_RESTART, SA_RESTORER, Timespec,
-    sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_getpid, sys_kill, sys_open, sys_pipe2,
-    sys_pread64, sys_process_vm_writev, sys_pwrite64, sys_read, sys_rt_sigaction, sys_sched_yield,
-    sys_tgkill, sys_times, sys_unlink, sys_wait4, sys_write,
+    O_TRUNC, PROT_EXEC, PROT_READ, PROT_WRITE, Remote, SA_RESTART, Timespec, sys_clock_gettime,
+    sys_close, sys_exit, sys_fork, sys_getpid, sys_kill, sys_open, sys_pipe2, sys_pread64,
+    sys_process_vm_writev, sys_pwrite64, sys_read, sys_rt_sigaction, sys_sched_yield, sys_tgkill,
+    sys_times, sys_unlink, sys_wait4, sys_write,
 };
 
 const PAGE: u64 = 4096;
@@ -678,7 +679,7 @@ fn regs_loop(pat: u64, n: u64) -> u64 {
 extern "C" fn reg_worker(idx: u64) -> ! {
     // The boot tester may run with SIGUSR1 blocked
     let set = 1u64 << (SIGUSR1 - 1);
-    hk_syscall::sys_rt_sigprocmask(SIG_UNBLOCK, &raw const set as u64, 0, 8);
+    hk_syscall::sys_rt_sigprocmask(SIG_UNBLOCK, Some(&set), None);
     REG_TIDS[idx as usize].store(hk_syscall::sys_gettid() as u64, Ordering::Release);
     // Wait until the disturber thread has actually entered its loop so fast
     // sched_yield() loops on another CPU cannot finish before any signal fires.
@@ -732,14 +733,9 @@ extern "C" fn reg_disturber(_: u64) -> ! {
 /// preserves (and their stack pointer) through sched_yield loops while
 /// a third signals them and unmaps memory: no register changes
 fn test_regs_survive() {
-    let act: [u64; 4] = [
-        count_signal as *const () as u64,
-        SA_RESTORER | SA_RESTART,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    let mut old = [0u64; 4];
-    sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, old.as_mut_ptr() as u64, 8);
+    let act = SigAction::new(count_signal, SA_RESTART);
+    let mut old = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR1, Some(&act), Some(&mut old));
     REG_BAD.store(0, Ordering::Relaxed);
     REG_READY.store(0, Ordering::Relaxed);
     REG_STOP.store(0, Ordering::Relaxed);
@@ -753,7 +749,7 @@ fn test_regs_survive() {
     ok &= wait_thread(0) && wait_thread(1);
     REG_STOP.store(1, Ordering::Relaxed);
     ok &= wait_thread(2);
-    sys_rt_sigaction(SIGUSR1, old.as_ptr() as u64, 0, 8);
+    sys_rt_sigaction(SIGUSR1, Some(&old), None);
     let bad = REG_BAD.load(Ordering::Relaxed);
     let sigs = SIGNALS.load(Ordering::Relaxed);
     verdict(

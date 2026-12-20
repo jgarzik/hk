@@ -253,7 +253,7 @@ fn clone_fs_suppresses_setid() -> i32 {
         if sys_setresgid(GID, GID, GID) != 0 || sys_setresuid(UID, UID, UID) != 0 {
             sys_exit(90);
         }
-        let child = sys_clone(CLONE_FS | SIGCHLD, 0, 0, 0, 0);
+        let child = sys_clone(CLONE_FS | SIGCHLD, None, None);
         if child < 0 {
             sys_exit(91);
         }
@@ -429,7 +429,8 @@ fn vfork_preserves_parent_dumpable() -> i32 {
             sys_exit(91);
         }
         let argv = [c"boot_tester2", c"idroot"];
-        let v = sys_vfork();
+        // SAFETY: the child execs or exits
+        let v = unsafe { sys_vfork() };
         if v == 0 {
             let r = sys_execve(SUID, &argv, &[]);
             sys_exit(0x80 | (-r) as u64 & 0x7f);

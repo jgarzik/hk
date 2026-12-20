@@ -207,7 +207,7 @@ fn fork_kid() -> ! {
 
 /// A clone with no exit signal (a CLONE event, not a FORK)
 fn clone_kid() -> ! {
-    let g = sys_clone(0, 0, 0, 0, 0);
+    let g = sys_clone(0, None, None);
     if g == 0 {
         sys_exit(5);
     }
@@ -249,7 +249,8 @@ fn event_fork(opt: u64, event: i32, kid: fn() -> !) -> i64 {
 }
 
 fn vfork_kid() -> ! {
-    let g = sys_vfork();
+    // SAFETY: the child only exits
+    let g = unsafe { sys_vfork() };
     if g == 0 {
         sys_exit(5);
     }

@@ -21,6 +21,7 @@ use crate::exec::exec_identity::proc_path;
 use crate::harness::verdict;
 use crate::helpers::reap;
 use core::ffi::CStr;
+use hk_syscall::SigAction;
 use hk_syscall::{
     O_RDONLY, P_PID, PR_GET_NAME, PR_SET_NAME, SigInfo, Timespec, WEXITED, Zeroable,
     sys_clock_gettime, sys_close, sys_dup3, sys_execve, sys_exit, sys_fork, sys_getpgid,
@@ -53,7 +54,7 @@ fn zombie_sigblk() {
     let pid = sys_fork();
     if pid == 0 {
         let set: u64 = 1 << (SIGUSR2 - 1);
-        sys_rt_sigprocmask(SIG_BLOCK, &set as *const u64 as u64, 0, 8);
+        sys_rt_sigprocmask(SIG_BLOCK, Some(&set), None);
         sys_kill(sys_getpid() as i64, SIGUSR2);
         sys_exit(0);
     }
@@ -84,8 +85,8 @@ fn zombie_sigign() {
     const SIGUSR2: u32 = 12;
     let pid = sys_fork();
     if pid == 0 {
-        let sa: [u64; 4] = [1, 0, 0, 0]; // SIG_IGN
-        sys_rt_sigaction(SIGUSR2, sa.as_ptr() as u64, 0, 8);
+        let sa = SigAction::IGN; // SIG_IGN
+        sys_rt_sigaction(SIGUSR2, Some(&sa), None);
         sys_exit(0);
     }
     // Zombie: waitid WNOWAIT leaves it unreaped
@@ -356,17 +357,13 @@ fn exec_child() {
 /// 1001; its cmdline is readable by both
 fn environ_perm() {
     let pid = spawn_sleeper(Some(UID));
-    static mut PID: i64 = 0;
-    unsafe { PID = pid };
     let as_uid = |uid: u32, what: &'static [u8]| -> i32 {
-        static mut WHAT: &[u8] = b"";
-        unsafe { WHAT = what };
         let c = sys_fork();
         if c == 0 {
             sys_setresgid(uid, uid, uid);
             sys_setresuid(uid, uid, uid);
             let mut buf = [0u8; 256];
-            let n = slurp(&proc_path(unsafe { PID }, unsafe { WHAT }), &mut buf);
+            let n = slurp(&proc_path(pid, what), &mut buf);
             sys_exit(match n {
                 EACCES => 1,
                 n if n > 0 => 0,

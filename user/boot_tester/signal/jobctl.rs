@@ -34,6 +34,7 @@ use crate::helpers::sleep_ms;
 use crate::path::Path;
 use crate::signal::ptrace_exit::stat_state;
 use crate::thread::Thread;
+use hk_syscall::Timespec;
 use hk_syscall::{
     P_PID, PTRACE_ATTACH, PTRACE_CONT, PTRACE_GETSIGINFO, PTRACE_SEIZE, PTRACE_TRACEME, RUsage,
     SigInfo, Zeroable, sys_close, sys_exit, sys_exit_group, sys_fork, sys_kill, sys_pipe2,
@@ -73,7 +74,7 @@ pub(crate) fn in_child(name: &[u8], f: fn() -> i32) {
     let s = sys_fork();
     if s == 0 {
         let m: u64 = 1 << (SIGCHLD - 1);
-        sys_rt_sigprocmask(0, &m as *const u64 as u64, 0, 8);
+        sys_rt_sigprocmask(0, Some(&m), None);
         sys_exit_group(f() as u64);
     }
     let mut st = 0i32;
@@ -157,14 +158,12 @@ fn all_threads(pid: i64, tids: &[i64], stopped: bool) -> bool {
 /// A SIGCHLD within 5 s: (si_code, si_status, si_pid)
 fn take_chld() -> Option<(i32, i32, i64)> {
     let m: u64 = 1 << (SIGCHLD - 1);
-    let ts = [5i64, 0];
+    let ts = Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    };
     let mut i = SigInfo::zeroed();
-    let r = sys_rt_sigtimedwait(
-        &m as *const u64 as u64,
-        &mut i as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    );
+    let r = sys_rt_sigtimedwait(&m, Some(&mut i), Some(&ts));
     (r == SIGCHLD as i64).then_some((i.si_code, i.si_status, i.si_pid as i64))
 }
 
@@ -492,7 +491,7 @@ fn ptrace_gstop(seize: bool) -> i32 {
 /// untraced, takes the SIGSTOP and stops for its group
 fn attach_exit() -> i32 {
     let (c, tids) = spawn_three();
-    let t = hk_syscall::sys_clone(0, 0, 0, 0, 0);
+    let t = hk_syscall::sys_clone(0, None, None);
     if t == 0 {
         if sys_ptrace(PTRACE_ATTACH, c, 0, 0) != 0 {
             sys_exit_group(1);
@@ -527,7 +526,7 @@ fn ptrace_ignored() -> i32 {
     let c = sys_fork();
     if c == 0 {
         let none = 0u64;
-        sys_rt_sigprocmask(2, &none as *const u64 as u64, 0, 8);
+        sys_rt_sigprocmask(2, Some(&none), None);
         loop {
             sleep_ms(5);
         }

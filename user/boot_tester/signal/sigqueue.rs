@@ -60,6 +60,8 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println, read_file, skip};
 use crate::thread::Thread;
+use crate::thread::Words;
+use core::sync::atomic::Ordering;
 use hk_syscall::{
     F_SETFL, F_SETOWN, F_SETSIG, MqAttr, O_CREAT, O_RDWR, PR_SET_CHILD_SUBREAPER, PR_SET_PDEATHSIG,
     PTRACE_CONT, PTRACE_GETSIGINFO, PTRACE_SEIZE, PTRACE_SETSIGINFO, PTRACE_TRACEME, SigEvent,
@@ -67,11 +69,12 @@ use hk_syscall::{
     sys_ptrace_raw,
 };
 use hk_syscall::{
-    RLIMIT_SIGPENDING, RLimit, SA_RESTORER, SA_SIGINFO, SFD_NONBLOCK, SIG_DFL, SigInfo, sys_close,
-    sys_exit, sys_fork, sys_getpid, sys_getrlimit, sys_kill, sys_pause, sys_read, sys_rt_sigaction,
-    sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigqueueinfo, sys_rt_sigtimedwait, sys_setrlimit,
-    sys_signalfd4, sys_wait4,
+    RLIMIT_SIGPENDING, RLimit, SFD_NONBLOCK, SigInfo, sys_close, sys_exit, sys_fork, sys_getpid,
+    sys_getrlimit, sys_kill, sys_pause, sys_read, sys_rt_sigaction, sys_rt_sigpending,
+    sys_rt_sigprocmask, sys_rt_sigqueueinfo, sys_rt_sigtimedwait, sys_setrlimit, sys_signalfd4,
+    sys_wait4,
 };
+use hk_syscall::{SigAction, SigStack, Timespec};
 
 const SIG_BLOCK: i32 = 0;
 const SIG_SETMASK: i32 = 2;
@@ -126,28 +129,21 @@ fn bit(sig: u32) -> u64 {
 /// Block `mask`, returning the old mask
 fn block(mask: u64) -> u64 {
     let mut old = 0u64;
-    sys_rt_sigprocmask(
-        SIG_BLOCK,
-        &mask as *const u64 as u64,
-        &mut old as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), Some(&mut old));
     old
 }
 
 fn setmask(mask: u64) {
-    sys_rt_sigprocmask(SIG_SETMASK, &mask as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&mask), None);
 }
 
 /// sigtimedwait for `mask` with a timeout in seconds; the signal or -errno
 fn wait_sig(mask: u64, secs: i64, info: &mut SigInfo) -> i64 {
-    let ts = [secs, 0i64];
-    sys_rt_sigtimedwait(
-        &mask as *const u64 as u64,
-        info as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    )
+    let ts = Timespec {
+        tv_sec: secs,
+        tv_nsec: 0,
+    };
+    sys_rt_sigtimedwait(&mask, Some(info), Some(&ts))
 }
 
 /// rt_sigqueueinfo to self with si_value = `val` (SI_QUEUE)
@@ -158,7 +154,7 @@ fn queue_self(sig: u32, val: i32) -> i64 {
     info.si_pid = sys_getpid() as i32;
     // sigval_t follows si_pid/si_uid in _rt (si_status's slot)
     info.si_status = val;
-    sys_rt_sigqueueinfo(sys_getpid(), sig, &info as *const SigInfo as u64)
+    sys_rt_sigqueueinfo(sys_getpid(), sig, &info)
 }
 
 /// How many `sig` are pending (taken by sigtimedwait until EAGAIN)
@@ -447,39 +443,26 @@ fn test_signalfd_info() {
 }
 
 /// What the SA_SIGINFO handler saw: si_code, si_pid, si_value, calls
-static mut SEEN: [i32; 4] = [0; 4];
+static SEEN: Words<4> = Words::new();
 
-extern "C" fn info_handler(_sig: i32, info: *const SigInfo, _uc: *const u8) {
-    // SAFETY: the kernel passes a valid siginfo; SEEN is only touched
-    // by this thread, the handler running between its own statements
-    unsafe {
-        let i = &*info;
-        let seen = &raw mut SEEN;
-        (*seen)[0] = i.si_code;
-        (*seen)[1] = i.si_pid;
-        (*seen)[2] = i.si_status;
-        (*seen)[3] += 1;
-    }
+extern "C" fn info_handler(_sig: i32, info: &SigInfo, _uc: *mut u8) {
+    let calls = SEEN.get()[3] + 1;
+    let w = |v: i32| v.cast_unsigned().into();
+    SEEN.set([w(info.si_code), w(info.si_pid), w(info.si_status), calls]);
 }
 
 /// An SA_SIGINFO handler of a queued RT signal gets its info
 fn test_handler_info() {
     let sig = SIGRT + 1;
-    let act: [u64; 4] = [
-        info_handler as *const () as u64,
-        SA_SIGINFO | SA_RESTORER,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
+    let act = SigAction::info(info_handler, 0);
+    let dfl = SigAction::DFL;
     let old = block(bit(sig));
-    let r = sys_rt_sigaction(sig, act.as_ptr() as u64, 0, 8);
+    let r = sys_rt_sigaction(sig, Some(&act), None);
     queue_self(sig, 1234);
     // Unblocked, it is delivered on the way out of this syscall
     setmask(old);
-    sys_rt_sigaction(sig, dfl.as_ptr() as u64, 0, 8);
-    // SAFETY: the handler has run (or not); nothing else writes SEEN
-    let seen = unsafe { core::ptr::read_volatile(&raw const SEEN) };
+    sys_rt_sigaction(sig, Some(&dfl), None);
+    let seen = SEEN.get().map(|v| v as i32);
     let me = sys_getpid() as i32;
     if r == 0 && seen == [SI_QUEUE, me, 1234, 1] {
         pass(b"SIGQUEUE_HANDLER_INFO");
@@ -635,7 +618,7 @@ fn test_sigchld_at_reap() {
 
 fn pending() -> u64 {
     let mut set = 0u64;
-    sys_rt_sigpending(&mut set as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut set);
     set
 }
 
@@ -643,7 +626,6 @@ fn pending() -> u64 {
 /// and SIG_DFL on SIGCHLD discard both (SigQ drops by the two), the
 /// blocked SIGUSR1 stays
 fn test_ignore_flush() {
-    const SIG_IGN: u64 = 1;
     let mask = bit(SIGRT) | bit(SIGUSR1) | bit(SIGCHLD);
     let old = block(mask);
     let (q0, _) = sigq();
@@ -652,11 +634,11 @@ fn test_ignore_flush() {
     sys_kill(sys_getpid(), SIGUSR1);
     sys_kill(sys_getpid(), SIGCHLD);
     let before = pending() & mask;
-    let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
-    sys_rt_sigaction(SIGRT, ign.as_ptr() as u64, 0, 8);
-    sys_rt_sigaction(SIGRT, dfl.as_ptr() as u64, 0, 8);
-    sys_rt_sigaction(SIGCHLD, dfl.as_ptr() as u64, 0, 8);
+    let ign = SigAction::IGN;
+    let dfl = SigAction::DFL;
+    sys_rt_sigaction(SIGRT, Some(&ign), None);
+    sys_rt_sigaction(SIGRT, Some(&dfl), None);
+    sys_rt_sigaction(SIGCHLD, Some(&dfl), None);
     let after = pending() & mask;
     let q = sigq().0 - q0;
     let usr1 = drain(SIGUSR1);
@@ -677,13 +659,12 @@ fn test_ignore_flush() {
 /// The second thread once the main thread has exited: a blocked
 /// process-directed SIGUSR1 is pending, SIG_IGN discards it
 extern "C" fn ign_after_leader(_: u64) -> ! {
-    const SIG_IGN: u64 = 1;
     sleep_ms(100);
     block(bit(SIGUSR1));
     sys_kill(sys_getpid(), SIGUSR1);
     let before = pending() & bit(SIGUSR1);
-    let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
-    sys_rt_sigaction(SIGUSR1, ign.as_ptr() as u64, 0, 8);
+    let ign = SigAction::IGN;
+    sys_rt_sigaction(SIGUSR1, Some(&ign), None);
     let after = pending() & bit(SIGUSR1);
     let code = match (before != 0, after == 0) {
         (true, true) => 0,
@@ -726,7 +707,6 @@ extern "C" fn group_handler(_: i32) {
 /// ran. Not sigsuspend: the signal may land between the check and the
 /// call (it is unblocked), and the thread would then sleep for good.
 extern "C" fn group_waiter(_: u64) -> ! {
-    use core::sync::atomic::Ordering;
     GROUP_UP.store(hk_syscall::sys_gettid(), Ordering::Release);
     while GROUP_GOT.load(Ordering::Acquire) == 0 {
         let ts = hk_syscall::Timespec {
@@ -741,16 +721,10 @@ extern "C" fn group_waiter(_: u64) -> ! {
 /// In a child: the leader blocks SIGUSR1, a second thread does not;
 /// kill() of the process runs the handler on that thread
 fn test_group_thread() {
-    use core::sync::atomic::Ordering;
     let child = sys_fork();
     if child == 0 {
-        let act: [u64; 4] = [
-            group_handler as *const () as u64,
-            SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
+        let act = SigAction::new(group_handler, 0);
+        sys_rt_sigaction(SIGUSR1, Some(&act), None);
         let tid = GROUP_THREAD.start(group_waiter, 0);
         block(bit(SIGUSR1));
         while GROUP_UP.load(Ordering::Acquire) == 0 {
@@ -948,18 +922,17 @@ fn test_timer_drop() {
 /// posixtimer_sig_unignore queues it with its old it_sigqueue_seq and
 /// the dequeue drops it; before, settime cancelled the ignored timer)
 fn test_timer_unignore() {
-    const SIG_IGN: u64 = 1;
-    let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
+    let ign = SigAction::IGN;
+    let dfl = SigAction::DFL;
     let old = block(0);
     setmask(old & !bit(SIGRT));
-    sys_rt_sigaction(SIGRT, ign.as_ptr() as u64, 0, 8);
+    sys_rt_sigaction(SIGRT, Some(&ign), None);
     let id = timer(SIGRT, 1, 0, 0);
     arm(id, 5, 5);
     sleep_ms(30);
     arm(id, 0, 0);
     block(bit(SIGRT));
-    sys_rt_sigaction(SIGRT, dfl.as_ptr() as u64, 0, 8);
+    sys_rt_sigaction(SIGRT, Some(&dfl), None);
     let mut i = SigInfo::zeroed();
     let r = wait_sig(bit(SIGRT), 0, &mut i);
     hk_syscall::sys_timer_delete(id);
@@ -1091,25 +1064,19 @@ fn child_exits_wait() -> (i64, i64) {
 /// SA_NOCLDWAIT and a handler, SIGCHLD (CLD_EXITED) still comes and the
 /// child is reaped too
 fn test_autoreap() {
-    const SIG_IGN: u64 = 1;
     const SA_NOCLDWAIT: u64 = 2;
     const ECHILD: i64 = -10;
-    let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
-    sys_rt_sigaction(SIGCHLD, ign.as_ptr() as u64, 0, 8);
+    let ign = SigAction::IGN;
+    let dfl = SigAction::DFL;
+    sys_rt_sigaction(SIGCHLD, Some(&ign), None);
     let (_, w1) = child_exits_wait();
     let old = block(bit(SIGCHLD));
-    let nowait: [u64; 4] = [
-        group_handler as *const () as u64,
-        SA_RESTORER | SA_NOCLDWAIT,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    sys_rt_sigaction(SIGCHLD, nowait.as_ptr() as u64, 0, 8);
+    let nowait = SigAction::new(group_handler, SA_NOCLDWAIT);
+    sys_rt_sigaction(SIGCHLD, Some(&nowait), None);
     let (c2, w2) = child_exits_wait();
     let mut info = SigInfo::zeroed();
     let r = wait_sig(bit(SIGCHLD), 2, &mut info);
-    sys_rt_sigaction(SIGCHLD, dfl.as_ptr() as u64, 0, 8);
+    sys_rt_sigaction(SIGCHLD, Some(&dfl), None);
     setmask(old);
     if w1 == ECHILD
         && w2 == ECHILD
@@ -1183,7 +1150,6 @@ static NR_HIT: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::ne
 
 #[cfg(target_arch = "aarch64")]
 extern "C" fn nr_handler(_: i32) {
-    use core::sync::atomic::Ordering;
     // load+store: RMW atomics on aarch64 need libc's getauxval
     NR_HIT.store(NR_HIT.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
 }
@@ -1192,11 +1158,10 @@ extern "C" fn nr_handler(_: i32) {
 /// and returns to the code it interrupted
 #[cfg(target_arch = "aarch64")]
 fn test_no_restorer() {
-    use core::sync::atomic::Ordering;
     let c = sys_fork();
     if c == 0 {
-        let act: [u64; 4] = [nr_handler as *const () as u64, 0, 0, 0];
-        sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
+        let act = SigAction::new(nr_handler, 0).no_restorer();
+        sys_rt_sigaction(SIGUSR1, Some(&act), None);
         sys_kill(sys_getpid(), SIGUSR1);
         sys_kill(sys_getpid(), SIGUSR1);
         // The trampoline's mapping: hk's [sigpage], Linux's [vdso]
@@ -1263,7 +1228,7 @@ fn test_timer_gone() {
 /// clone(SIGUSR1): a child whose exit signal is SIGUSR1; it exits after
 /// `ms`
 fn usr1_child(ms: i64) -> i64 {
-    let c = hk_syscall::sys_clone(SIGUSR1 as u64, 0, 0, 0, 0);
+    let c = hk_syscall::sys_clone(SIGUSR1 as u64, None, None);
     if c == 0 {
         sleep_ms(ms);
         sys_exit(0);
@@ -1372,7 +1337,7 @@ fn exit_signal_traced() -> i32 {
     let mut go = [0i32; 2];
     hk_syscall::sys_pipe2(&mut seized, 0);
     hk_syscall::sys_pipe2(&mut go, 0);
-    let c = hk_syscall::sys_clone(SIGUSR1 as u64, 0, 0, 0, 0);
+    let c = hk_syscall::sys_clone(SIGUSR1 as u64, None, None);
     if c == 0 {
         let mut b = [0u8; 1];
         sys_read(seized[0] as u64, &mut b);
@@ -1409,10 +1374,11 @@ fn exit_signal_traced() -> i32 {
 
 static PT_SEEN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 
-extern "C" fn pt_handler(_: i32, info: *const SigInfo, _: *const u8) {
-    // SAFETY: the kernel's siginfo for this handler
-    let v = unsafe { (*info).si_status };
-    PT_SEEN.store(i64::from(v), core::sync::atomic::Ordering::Relaxed);
+extern "C" fn pt_handler(_: i32, info: &SigInfo, _: *mut u8) {
+    PT_SEEN.store(
+        i64::from(info.si_status),
+        core::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// A traced child queues two SIGRT (blocked, the group's) and SIGUSR1
@@ -1420,17 +1386,11 @@ extern "C" fn pt_handler(_: i32, info: *const SigInfo, _: *const u8) {
 /// info, peeks the two SIGRT, sets the value to 99 and resumes with
 /// SIGUSR1; the child's handler sees 99
 fn test_ptrace_siginfo() {
-    use core::sync::atomic::Ordering;
     const PTRACE_PEEKSIGINFO: i64 = 0x4209;
     let c = sys_fork();
     if c == 0 {
-        let act: [u64; 4] = [
-            pt_handler as *const () as u64,
-            SA_SIGINFO | SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
+        let act = SigAction::info(pt_handler, 0);
+        sys_rt_sigaction(SIGUSR1, Some(&act), None);
         block(bit(SIGRT));
         sys_ptrace(PTRACE_TRACEME, 0, 0, 0);
         queue_self(SIGRT, 1);
@@ -1488,8 +1448,6 @@ fn test_ptrace_siginfo() {
     }
 }
 
-static mut EXEC_ALTSTACK: [u8; 16384] = [0; 16384];
-
 /// In a child: a handler for SIGUSR1, SIGUSR2 ignored, an SS_AUTODISARM
 /// alternate stack, SIGRT and SIGRT + 1 blocked with SIGRT pending (kill) and a
 /// timer's SIGRT + 1 pending, ITIMER_REAL armed; then exec
@@ -1497,18 +1455,15 @@ static mut EXEC_ALTSTACK: [u8; 16384] = [0; 16384];
 fn test_exec_signals() {
     let c = sys_fork();
     if c == 0 {
-        let act: [u64; 4] = [
-            pt_handler as *const () as u64,
-            SA_SIGINFO | SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
-        let ign: [u64; 4] = [1, 0, 0, 0];
-        sys_rt_sigaction(12, ign.as_ptr() as u64, 0, 8);
+        let act = SigAction::info(pt_handler, 0);
+        sys_rt_sigaction(SIGUSR1, Some(&act), None);
+        let ign = SigAction::IGN;
+        sys_rt_sigaction(12, Some(&ign), None);
         // SS_AUTODISARM: exec keeps the flags, not the stack
-        let ss: [u64; 3] = [(&raw mut EXEC_ALTSTACK) as u64, 1 << 31, 16384];
-        hk_syscall::sys_sigaltstack(ss.as_ptr() as u64, 0);
+        let mut ss = [0u64; 2048];
+        let ss = SigStack::new((&raw mut ss) as u64, 1 << 31, 16384);
+        // SAFETY: lives as long as this process; no handler asks for it
+        unsafe { hk_syscall::sys_sigaltstack(&ss) };
         block(bit(SIGRT) | bit(SIGRT + 1));
         sys_kill(sys_getpid(), SIGRT);
         let id = timer(SIGRT + 1, 1, 0, 0);
@@ -1550,7 +1505,7 @@ fn test_queue_layout() {
     u[0..4].copy_from_slice(&11i32.to_ne_bytes()); // si_signo SIGSEGV
     u[8..12].copy_from_slice(&7i32.to_ne_bytes()); // si_code
     u[100] = 1;
-    let r = sys_rt_sigqueueinfo(sys_getpid(), SIGRT, u.as_ptr() as u64);
+    let r = sys_rt_sigqueueinfo(sys_getpid(), SIGRT, &u);
     let n = drain(SIGRT);
     setmask(old);
     if r == E2BIG && n == 0 {
@@ -1571,34 +1526,26 @@ fn test_exec_shared_sighand() {
     const CLONE_VM: u64 = 0x100;
     const CLONE_SIGHAND: u64 = 0x800;
     const CLONE_VFORK: u64 = 0x4000;
-    let act: [u64; 4] = [
-        group_handler as *const () as u64,
-        SA_RESTORER,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    let mut old = [0u64; 4];
-    sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, old.as_mut_ptr() as u64, 8);
+    let act = SigAction::new(group_handler, 0);
+    let mut old = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR1, Some(&act), Some(&mut old));
     let flags = CLONE_VM | CLONE_SIGHAND | CLONE_VFORK | SIGCHLD as u64;
-    let c = hk_syscall::sys_clone(flags, 0, 0, 0, 0);
+    // SAFETY: the caller sleeps until this child, which only execs, has its
+    // own address space
+    let c = unsafe { hk_syscall::clone_raw(flags, 0, 0, 0, 0) };
     if c == 0 {
         let argv = [c"true"];
         hk_syscall::sys_execve(c"/bin/busybox", &argv, &[]);
         sys_exit(127);
     }
-    let mut now = [0u64; 4];
-    sys_rt_sigaction(
-        SIGUSR1,
-        core::ptr::null::<u64>() as u64,
-        now.as_mut_ptr() as u64,
-        8,
-    );
+    let mut now = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR1, None, Some(&mut now));
     let mut st = -1i32;
     if c > 0 {
         sys_wait4(c, Some(&mut st), 0, None);
     }
-    sys_rt_sigaction(SIGUSR1, old.as_ptr() as u64, 0, 8);
-    if c > 0 && st == 0 && now[0] == act[0] {
+    sys_rt_sigaction(SIGUSR1, Some(&old), None);
+    if c > 0 && st == 0 && now.handler() == act.handler() {
         pass(b"SIGQUEUE_EXEC_SHARED_SIGHAND");
     } else {
         print(b"SIGQUEUE_EXEC_SHARED_SIGHAND:FAIL c=");
@@ -1606,7 +1553,7 @@ fn test_exec_shared_sighand() {
         print(b" status=");
         print_num(st as i64);
         print(b" handler_kept=");
-        print_num((now[0] == act[0]) as i64);
+        print_num((now.handler() == act.handler()) as i64);
         println(b"");
     }
 }

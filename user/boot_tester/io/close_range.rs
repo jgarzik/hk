@@ -100,7 +100,7 @@ fn cloexec(base: i32) {
 /// copy, without it in the shared table too
 fn unshare(base: i32, private: bool) {
     dups(base, &[120]);
-    let pid = sys_clone(CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    let pid = sys_clone(CLONE_FILES | SIGCHLD, None, None);
     if pid == 0 {
         let flags = if private { UNSHARE } else { 0 };
         let r = sys_close_range(120, 120, flags);

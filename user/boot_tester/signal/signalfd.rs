@@ -38,7 +38,7 @@ fn test_signalfd_fork() {
     use hk_syscall::{sys_exit, sys_fork, sys_wait4};
     const EAGAIN: i64 = -11;
     let mask: u64 = 1 << (SIGUSR1 - 1);
-    sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), None);
     let fd = sys_signalfd4(-1, &mask, 8, SFD_NONBLOCK);
     if fd < 0 {
         println(b"SIGNALFD_FORK:FAIL signalfd4");
@@ -76,12 +76,7 @@ fn test_signalfd_create() {
     // Block SIGUSR1 first (signalfd requires signals to be blocked)
     let mask: u64 = 1 << (SIGUSR1 - 1);
     let mut old_mask: u64 = 0;
-    let ret = sys_rt_sigprocmask(
-        SIG_BLOCK,
-        &mask as *const u64 as u64,
-        &mut old_mask as *mut u64 as u64,
-        8,
-    );
+    let ret = sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), Some(&mut old_mask));
     if ret != 0 {
         print(b"SIGNALFD_CREATE:FAIL: sigprocmask returned ");
         print_num(ret);
@@ -110,7 +105,7 @@ fn test_signalfd_create() {
 fn test_signalfd_nonblock() {
     // Block SIGUSR1
     let mask: u64 = 1 << (SIGUSR1 - 1);
-    let ret = sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
+    let ret = sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), None);
     if ret != 0 {
         print(b"SIGNALFD_NONBLOCK:FAIL: sigprocmask returned ");
         print_num(ret);
@@ -143,7 +138,7 @@ fn test_signalfd_nonblock() {
 fn test_signalfd_read() {
     // Block SIGUSR1
     let mask: u64 = 1 << (SIGUSR1 - 1);
-    let ret = sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
+    let ret = sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), None);
     if ret != 0 {
         print(b"SIGNALFD_READ:FAIL: sigprocmask returned ");
         print_num(ret);
@@ -197,7 +192,7 @@ fn test_signalfd_read() {
 fn test_signalfd_poll() {
     // Block SIGUSR1
     let mask: u64 = 1 << (SIGUSR1 - 1);
-    let ret = sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
+    let ret = sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), None);
     if ret != 0 {
         print(b"SIGNALFD_POLL:FAIL: sigprocmask returned ");
         print_num(ret);
@@ -268,7 +263,7 @@ fn test_signalfd_poll() {
 fn test_signalfd_mask_update() {
     // Block SIGUSR1
     let mask1: u64 = 1 << (SIGUSR1 - 1);
-    let ret = sys_rt_sigprocmask(SIG_BLOCK, &mask1 as *const u64 as u64, 0, 8);
+    let ret = sys_rt_sigprocmask(SIG_BLOCK, Some(&mask1), None);
     if ret != 0 {
         print(b"SIGNALFD_MASK_UPDATE:FAIL: sigprocmask returned ");
         print_num(ret);

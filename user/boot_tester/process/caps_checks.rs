@@ -556,9 +556,6 @@ fn add_keyring(desc: &CStr) -> i64 {
     hk_syscall::sys_add_key(c"keyring", desc, None::<&[u8]>, KEY_SPEC_PROCESS_KEYRING)
 }
 
-/// Serial of a key the parent creates, read by the forked child
-static mut VICTIM_KEY: i64 = 0;
-
 const EDQUOT: i64 = -122;
 
 /// "<pre>NNN0": three decimal digits of `i`, then a '0'
@@ -733,8 +730,6 @@ fn key_link_perm() -> u64 {
     if victim <= 0 {
         return 1;
     }
-    // SAFETY: written before the fork; the child reads its own copy
-    unsafe { core::ptr::write_volatile(&raw mut VICTIM_KEY, victim) };
     let pid = sys_fork();
     if pid == 0 {
         const CAP_SETUID: u32 = 7;
@@ -746,9 +741,7 @@ fn key_link_perm() -> u64 {
         if ring <= 0 {
             sys_exit(3);
         }
-        // SAFETY: the parent's value, copied by fork
-        let v = unsafe { core::ptr::read_volatile(&raw const VICTIM_KEY) };
-        let r = keyctl(KEYCTL_LINK, v as u64, ring as u64, 0);
+        let r = keyctl(KEYCTL_LINK, victim as u64, ring as u64, 0);
         sys_exit(if r == EACCES { 0 } else { 4 });
     }
     let mut st = 0i32;
@@ -810,12 +803,7 @@ fn clone3_error_no_leak() -> u64 {
     if fd < 0 {
         return 1;
     }
-    let mut args = hk_syscall::CloneArgs {
-        flags: CLONE_INTO_CGROUP,
-        exit_signal: SIGCHLD,
-        cgroup: fd as u64,
-        ..Default::default()
-    };
+    let mut args = hk_syscall::CloneArgs::new(CLONE_INTO_CGROUP, SIGCHLD).cgroup(fd as u64);
     let size = core::mem::size_of::<hk_syscall::CloneArgs>();
     let r = hk_syscall::sys_clone3(&args, size);
     if r == 0 {

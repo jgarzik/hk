@@ -1,11 +1,12 @@
 //! Processes, credentials, namespaces and tracing
 
 use crate::arch::*;
-use crate::arg::{list_mut, list_ref};
+use crate::arg::{Arg, list_mut, list_ref};
 use crate::cmd::{Kind, Prctl, Ptrace, Seccomp};
 use crate::types::*;
 use core::ffi::{CStr, c_char};
 use core::ptr;
+use core::sync::atomic::AtomicI32;
 
 #[inline(always)]
 pub fn sys_getpid() -> i64 {
@@ -265,8 +266,9 @@ pub fn sys_listns(req: &NsIdReq, ids: &mut [u64], flags: u32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_set_tid_address(tidptr: *mut i32) -> i64 {
-    unsafe { syscall!(SYS_SET_TID_ADDRESS, tidptr) }
+pub fn sys_set_tid_address(word: &'static AtomicI32) -> i64 {
+    // SAFETY: the kernel stores 0 in the word at the thread's exit
+    unsafe { syscall!(SYS_SET_TID_ADDRESS, word.as_ptr()) }
 }
 
 /// capget - get capabilities of a process
@@ -293,9 +295,30 @@ pub fn sys_capset(hdrp: &CapUserHeader, datap: &[CapUserData; 2]) -> i64 {
     unsafe { syscall!(SYS_CAPSET, hdrp, datap) }
 }
 
-/// clone3(uargs, size) - create a new process with extended arguments
+/// Panic unless a child with `flags` has its own copy of the caller's memory
+fn own_memory(flags: u64) {
+    assert!(flags & (CLONE_VM | CLONE_SETTLS | CLONE_CHILD_CLEARTID) == 0);
+}
+
+/// clone(2) without a stack, memory or TLS for the child: a fork
+///
+/// The kernel stores the child's tid (or pidfd) in `ptid` here and in the
+/// child's copy of `ctid`, as `flags` say.
 #[inline(always)]
-pub fn sys_clone3(args: *const CloneArgs, size: usize) -> i64 {
+pub fn sys_clone(flags: u64, ptid: Option<&mut i32>, ctid: Option<&mut i32>) -> i64 {
+    own_memory(flags);
+    // SAFETY: the child has its own copy of everything; live references
+    unsafe { clone_raw(flags, 0, ptid.reg(), ctid.reg(), 0) }
+}
+
+/// clone3(uargs, size) - create a new process with extended arguments: a
+/// fork, as [`sys_clone`]
+#[inline(always)]
+pub fn sys_clone3(args: &CloneArgs, size: usize) -> i64 {
+    own_memory(args.flags);
+    assert!(size <= size_of::<CloneArgs>());
+    // SAFETY: the child has its own copy of everything; `CloneArgs` holds
+    // live addresses
     unsafe { syscall!(SYS_CLONE3, args, size) }
 }
 

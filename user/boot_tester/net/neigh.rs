@@ -16,6 +16,7 @@ use crate::net::nl::{
 use crate::net::sk::*;
 use crate::path::Path;
 use crate::proc::sysctl::read_file;
+use hk_syscall::Anon;
 
 const RTM_DELNEIGH: u16 = 29;
 const NLM_F_REPLACE: u16 = 0x100;
@@ -212,7 +213,7 @@ fn test_admin(idx: u32) {
     let mut r = Req::new(RTM_GETNEIGH, 0, &ndmsg(AF_INET, idx, 0));
     r.attr(NDA_DST, &ip);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut got = 0u16;
     if n > 0 {
@@ -247,7 +248,7 @@ fn neigh_info(nl: &mut Nl, ifindex: u32, ip: [u8; 4]) -> Option<(u16, u8, u8, u3
     let mut r = Req::new(RTM_GETNEIGH, 0, &ndmsg(AF_INET, ifindex, 0));
     r.attr(NDA_DST, &ip);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0).max(0) as usize;
     let mut out = None;
     each_msg(&buf[..n], &mut |m| {
@@ -559,12 +560,10 @@ fn many_ip(i: u32) -> [u8; 4] {
 }
 
 const ARP_LEN: usize = 65536;
-static mut ARP: [u8; ARP_LEN] = [0; ARP_LEN];
-
 /// /proc/net/arp's length and how many PERMANENT 10.123. lines it has
 fn proc_many() -> (i64, u32) {
-    // SAFETY: single-threaded test program; no other user of the buffer
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(ARP) };
+    let mut mem = Anon::new(ARP_LEN).expect("mmap");
+    let buf = mem.bytes_mut(0, ARP_LEN);
     let n = read_file(c"/proc/net/arp", buf);
     if n <= 0 {
         return (n, 0);

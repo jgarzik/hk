@@ -174,9 +174,9 @@ fn own_child(dumpable: u64) -> u64 {
 /// Probe, as uid 1000, a process of uid 1001
 fn other_uid() -> i32 {
     let t = target(UID + 1, 1);
-    static mut T: i64 = 0;
-    unsafe { T = t };
-    let st = in_prober(|_| attempt(unsafe { T }), 0);
+    static T: AtomicI64 = AtomicI64::new(0);
+    T.store(t, Ordering::Relaxed);
+    let st = in_prober(|_| attempt(T.load(Ordering::Relaxed)), 0);
     reap(t);
     st
 }

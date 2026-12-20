@@ -40,7 +40,6 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
-use crate::signal::signals::restorer_addr;
 use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hk_syscall::{
@@ -48,6 +47,7 @@ use hk_syscall::{
     SECCOMP_SET_MODE_STRICT, SYS_GETPPID, SYS_SECCOMP, SockFilter, sys_exit, sys_fork, sys_getppid,
     sys_prctl, sys_rt_sigaction, sys_seccomp, sys_seccomp_filter, sys_wait4, syscall6,
 };
+use hk_syscall::{SigAction, SigInfo};
 const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1;
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_KILL_THREAD: u32 = 0;
@@ -57,7 +57,6 @@ const RET_TRACE: u32 = 0x7ff0_0000;
 const RET_ALLOW: u32 = 0x7fff_0000;
 const SIGKILL: i32 = 9;
 const SIGSYS: u32 = 31;
-const SIG_IGN: u64 = 1;
 
 const fn ins(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
     SockFilter { code, jt, jf, k }
@@ -325,27 +324,9 @@ extern "C" fn on_sigsys(_: i32) {
     TRAPPED.store(1, Ordering::Release);
 }
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-fn sigaction(sig: u32, handler: u64) {
-    let a = SigAction {
-        handler,
-        flags: SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
-    };
-    sys_rt_sigaction(sig, &a as *const SigAction as u64, 0, 8);
-}
-
 fn trap() {
     let handled = child(|| {
-        sigaction(SIGSYS, on_sigsys as *const () as u64);
+        sys_rt_sigaction(SIGSYS, Some(&SigAction::new(on_sigsys, 0)), None);
         if install(RET_TRAP, 0) != 0 {
             return 1;
         }
@@ -357,7 +338,8 @@ fn trap() {
         }
     });
     let ignored = child(|| {
-        sigaction(SIGSYS, SIG_IGN);
+        let ign = SigAction::IGN.with(SA_RESTORER);
+        sys_rt_sigaction(SIGSYS, Some(&ign), None);
         if install(RET_TRAP, 0) != 0 {
             return 1;
         }
@@ -379,17 +361,15 @@ fn trap() {
 /// si_syscall, si_arch, si_call_addr != 0
 static SEEN: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
-extern "C" fn on_sigsys_info(_: i32, info: *const u8, _: *const u8) {
-    // SAFETY: the kernel passes a 128-byte siginfo_t
-    let b = unsafe { core::slice::from_raw_parts(info, 128) };
-    let u = |at: usize| u32::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-    // si_errno 4, si_code 8, si_call_addr 16, si_syscall 24, si_arch 28
+extern "C" fn on_sigsys_info(_: i32, info: &SigInfo, _: *mut u8) {
+    // si_call_addr is where si_addr is, si_syscall and si_arch follow it
+    let arch = [info._pad[0], info._pad[1], info._pad[2], info._pad[3]];
     let vals = [
-        u(8),
-        u(4),
-        u(24),
-        u(28),
-        u32::from(u(16) != 0 || u(20) != 0),
+        info.si_code.cast_unsigned(),
+        info.si_errno.cast_unsigned(),
+        info.si_status.cast_unsigned(),
+        u32::from_ne_bytes(arch),
+        u32::from(info.si_addr() != 0),
     ];
     for (s, v) in SEEN.iter().zip(vals) {
         s.store(v, Ordering::Release);
@@ -398,13 +378,8 @@ extern "C" fn on_sigsys_info(_: i32, info: *const u8, _: *const u8) {
 
 fn trap_info() {
     let st = child(|| {
-        let a = SigAction {
-            handler: on_sigsys_info as *const () as u64,
-            flags: SA_RESTORER | 4, // SA_SIGINFO
-            restorer: restorer_addr(),
-            mask: 0,
-        };
-        sys_rt_sigaction(SIGSYS, &a as *const SigAction as u64, 0, 8);
+        let a = SigAction::info(on_sigsys_info, 0);
+        sys_rt_sigaction(SIGSYS, Some(&a), None);
         if install(RET_TRAP | 0x42, 0) != 0 {
             return 1;
         }

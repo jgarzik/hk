@@ -21,6 +21,7 @@
 //!   in some node (printed after the CPUs came up)
 
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Anon;
 use hk_syscall::{
     O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, sys_close, sys_exit, sys_fork, sys_lseek, sys_open,
     sys_read, sys_setresuid, sys_syslog, sys_wait4, sys_write,
@@ -58,9 +59,8 @@ pub fn run_tests() {
 
 fn syslog_partial() {
     let n = b"KMSG_SYSLOG_PARTIAL";
-    static mut BIG: [u8; 1 << 17] = [0; 1 << 17];
-    // SAFETY: the boot tester is single-threaded here
-    let big = unsafe { &mut *core::ptr::addr_of_mut!(BIG) };
+    let mut mem = Anon::new(1 << 17).expect("mmap");
+    let big = mem.bytes_mut(0, 1 << 17);
     // Read what is unread (READ waits only when nothing is)
     while sys_syslog(SYSLOG_ACTION_SIZE_UNREAD, None::<&mut [u8]>) > 0 {
         if sys_syslog(SYSLOG_ACTION_READ, &mut *big) <= 0 {
@@ -219,9 +219,8 @@ fn seek(fd: i32) {
 
 fn syslog() {
     let n = b"KMSG_SYSLOG";
-    static mut BUF: [u8; 1 << 17] = [0; 1 << 17];
-    // SAFETY: the boot tester is single-threaded here
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let mut mem = Anon::new(1 << 17).expect("mmap");
+    let buf = mem.bytes_mut(0, 1 << 17);
     let size = sys_syslog(SYSLOG_ACTION_SIZE_BUFFER, None::<&mut [u8]>);
     if size <= 0 {
         return report(n, b"size buffer", size);

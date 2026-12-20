@@ -121,7 +121,7 @@ fn test_linkdown() {
 fn delroutes(mon: &Nl) -> i32 {
     let mut n = 0;
     while wait_readable(mon.fd, 500) {
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let len = mon.recv(buf, 0);
         if len <= 0 {
             break;

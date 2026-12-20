@@ -588,7 +588,7 @@ fn test_lock_clone_files() {
     let path = c"/tmp/posix_clone_files";
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     let mut ok = wrlock(fd) == 0;
-    let pid = sys_clone(CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    let pid = sys_clone(CLONE_FILES | SIGCHLD, None, None);
     if pid == 0 {
         sys_exit(if wrlock(fd) == 0 { 0 } else { 1 });
     }

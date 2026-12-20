@@ -9,8 +9,11 @@
 use crate::harness::{R, check, fail_num, pass, report_r};
 use crate::helpers::{print, print_num, println};
 use crate::path::Path;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicI32, Ordering};
 use hk_syscall::Heap;
 use hk_syscall::Zeroable;
+use hk_syscall::clone_on;
 #[cfg(target_arch = "x86_64")]
 use hk_syscall::sys_time;
 #[cfg(target_arch = "x86_64")]
@@ -252,37 +255,34 @@ fn test_clone() {
     const WNOHANG: i32 = 1;
     const WALL: i32 = 0x4000_0000; // __WALL
 
-    // Static child stack (must be outside function stack frame)
     #[repr(C, align(16))]
-    struct ChildStack([u8; 4096]);
-    static mut CHILD_STACK: ChildStack = ChildStack([0; 4096]);
-    let stack_base = core::ptr::addr_of_mut!(CHILD_STACK) as *mut u8;
-    let stack_top = unsafe { stack_base.add(4096) as u64 };
+    struct Stack(UnsafeCell<[u8; 4096]>);
+    // SAFETY: used by the one child of this test only
+    unsafe impl Sync for Stack {}
+    static STACK: Stack = Stack(UnsafeCell::new([0; 4096]));
+    static CHILD_DONE: AtomicI32 = AtomicI32::new(0);
 
-    // Static variable for child to signal completion
-    static mut CHILD_DONE: i32 = 0;
-    let child_done_ptr = core::ptr::addr_of_mut!(CHILD_DONE);
+    extern "C" fn child(_: u64) -> ! {
+        println(b"CHILD: Hello from child thread!");
+        let child_tid = sys_gettid();
+        print(b"CHILD: My TID is ");
+        print_num(child_tid);
+        CHILD_DONE.store(42, Ordering::Release);
+        sys_exit(42);
+    }
 
     let parent_tid = sys_gettid();
     print(b"Parent TID: ");
     print_num(parent_tid);
 
-    let clone_ret = sys_clone(CLONE_VM, stack_top, 0, 0, 0);
+    let (top, null) = (STACK.0.get().wrapping_add(1) as u64, core::ptr::null_mut());
+    // SAFETY: the test's own stack, which its child, waited for below, has
+    // alone; no tid is stored
+    let clone_ret = unsafe { clone_on(CLONE_VM, top, null, null, child, 0) };
     if clone_ret < 0 {
         print(b"clone() failed: ");
         print_num(clone_ret);
         println(b"CLONE:FAIL");
-    } else if clone_ret == 0 {
-        // Child thread
-        println(b"CHILD: Hello from child thread!");
-        let child_tid = sys_gettid();
-        print(b"CHILD: My TID is ");
-        print_num(child_tid);
-
-        unsafe {
-            core::ptr::write_volatile(child_done_ptr, 42);
-        }
-        sys_exit(42);
     } else {
         // Parent
         print(b"Parent: clone() returned child TID=");
@@ -300,7 +300,7 @@ fn test_clone() {
         print(b", wstatus=");
         print_num(wstatus as i64);
 
-        let child_done = unsafe { core::ptr::read_volatile(child_done_ptr) };
+        let child_done = CHILD_DONE.load(Ordering::Acquire);
         print(b"Parent: CHILD_DONE = ");
         print_num(child_done as i64);
 
@@ -320,31 +320,20 @@ fn test_clone() {
 /// (flags, newsp, ptid, tls, ctid). The sys_clone wrapper keeps the
 /// glibc-style (flags, stack, ptid, ctid, tls) signature on both arches.
 fn test_clone_settid() {
-    static mut PTID: i32 = 0;
-    static mut CTID: i32 = 0;
-    let ptid_ptr = core::ptr::addr_of_mut!(PTID);
-    let ctid_ptr = core::ptr::addr_of_mut!(CTID);
-    // Pre-fault the (demand-paged) static pages from user mode.
-    unsafe {
-        core::ptr::write_volatile(ptid_ptr, 0);
-        core::ptr::write_volatile(ctid_ptr, 0);
-    }
-
+    let (mut ptid, mut ctid) = (0i32, 0i32);
     let flags = CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | 17; // SIGCHLD
-    let ret = sys_clone(flags, 0, ptid_ptr as u64, ctid_ptr as u64, 0);
+    let ret = sys_clone(flags, Some(&mut ptid), Some(&mut ctid));
     if ret < 0 {
         fail_num(b"CLONE_SETTID:FAIL: clone returned ", ret);
         return;
     }
     if ret == 0 {
-        // Child: CLONE_CHILD_SETTID wrote our TID into our copy of CTID
-        let ctid = unsafe { core::ptr::read_volatile(ctid_ptr) };
+        // Child: CLONE_CHILD_SETTID wrote our TID into our copy of ctid
         sys_exit(if ctid as i64 == sys_gettid() { 0 } else { 1 });
     }
 
     let mut wstatus: i32 = 0;
     let wait_ret = sys_wait4(ret, Some(&mut wstatus), 0, None);
-    let ptid = unsafe { core::ptr::read_volatile(ptid_ptr) };
     let child_code = (wstatus >> 8) & 0xff;
     if wait_ret != ret {
         fail_num(b"CLONE_SETTID:FAIL: wait4 returned ", wait_ret);
@@ -400,8 +389,7 @@ fn test_fork() {
 
 /// fork() memory isolation
 fn test_fork_memory_isolation() {
-    static mut FORK_TEST_VAR: i32 = 100;
-    let fork_test_var_ptr = core::ptr::addr_of_mut!(FORK_TEST_VAR);
+    static FORK_TEST_VAR: AtomicI32 = AtomicI32::new(100);
 
     let fork_ret2 = sys_fork();
     if fork_ret2 < 0 {
@@ -410,10 +398,8 @@ fn test_fork_memory_isolation() {
         println(b"FORK_MEMORY_ISOLATION_FAILED");
     } else if fork_ret2 == 0 {
         // Child process - modify memory
-        unsafe {
-            core::ptr::write_volatile(fork_test_var_ptr, 200);
-        }
-        let val = unsafe { core::ptr::read_volatile(fork_test_var_ptr) };
+        FORK_TEST_VAR.store(200, Ordering::Relaxed);
+        let val = FORK_TEST_VAR.load(Ordering::Relaxed);
         print_num(val as i64);
         sys_exit(0);
     } else {
@@ -421,7 +407,7 @@ fn test_fork_memory_isolation() {
         let mut wstatus: i32 = 0;
         sys_wait4(fork_ret2, Some(&mut wstatus), 0, None);
 
-        let parent_val = unsafe { core::ptr::read_volatile(fork_test_var_ptr) };
+        let parent_val = FORK_TEST_VAR.load(Ordering::Relaxed);
         print(b"Parent: FORK_TEST_VAR = ");
         print_num(parent_val as i64);
 
@@ -435,7 +421,8 @@ fn test_fork_memory_isolation() {
 
 /// vfork() - process creation with shared address space until exec/exit
 fn test_vfork() {
-    let vfork_ret = sys_vfork();
+    // SAFETY: the child only exits
+    let vfork_ret = unsafe { sys_vfork() };
     if vfork_ret < 0 {
         print(b"vfork() failed: ");
         print_num(vfork_ret);
@@ -1740,8 +1727,8 @@ fn test_arch_prctl() {
 /// and returns the caller's TID.
 #[inline(never)]
 fn test_set_tid_address() {
-    let mut tid_storage: i32 = -1;
-    let ret = sys_set_tid_address(&mut tid_storage as *mut i32);
+    static WORD: AtomicI32 = AtomicI32::new(-1);
+    let ret = sys_set_tid_address(&WORD);
 
     // set_tid_address returns the current TID
     // For init (PID 1), TID should also be 1

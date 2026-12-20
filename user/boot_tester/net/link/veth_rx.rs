@@ -27,7 +27,7 @@ pub fn run_tests() {
 /// rtnl_link_stats.tx_dropped of link `idx`
 fn tx_dropped(nl: &mut Nl, idx: u32) -> i64 {
     let seq = nl.send(&mut Req::new(RTM_GETLINK, 0, &ifinfo(idx, 0, 0)));
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut v = -1;
     if n > 0 {

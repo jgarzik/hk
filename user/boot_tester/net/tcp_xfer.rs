@@ -4,6 +4,7 @@
 //! queued, 50 concurrent connections, and both ends of one connection
 //! sending, receiving and asking for TCP_INFO / SIOCINQ all at once.
 
+use hk_syscall::Anon;
 use hk_syscall::{
     FIONREAD, POLLIN, SHUT_WR, SO_RCVBUF, SO_RCVTIMEO, SO_SNDTIMEO, TCP_INFO, sys_accept, sys_exit,
     sys_fork, sys_getsockopt, sys_ioctl, sys_listen, sys_pipe, sys_setsockopt, sys_shutdown,
@@ -221,8 +222,8 @@ fn test_waitall() {
     set_timeo(s, 30_000);
     // 150000 bytes in one call (a static buffer: too big for the stack
     // of a forked child is not an issue here, the parent has 1 MB)
-    static mut BIG: [u8; 150_000] = [0; 150_000];
-    let big = unsafe { &mut *core::ptr::addr_of_mut!(BIG) };
+    let mut mem = Anon::new(150_000).expect("mmap");
+    let big = mem.bytes_mut(0, 150_000);
     let n = recv(s, big, MSG_WAITALL);
     t.eq(b"waitall", n, 150_000);
     let bad = (0..150_000).find(|&i| big[i] != pat(4, i));

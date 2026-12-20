@@ -24,8 +24,10 @@
 #![no_std]
 #![no_main]
 
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::panic::PanicInfo;
+use hk_syscall::{SigAction, Timespec};
 
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, F_GETFD, PR_CAP_AMBIENT,
@@ -522,9 +524,8 @@ fn stack_check(sp: *const u64) -> ! {
 /// stackvma mode: the [stack] VMA in /proc/self/maps is no larger than
 /// RLIMIT_STACK (exit 0), 1-3 if it cannot be read or found, 4 if larger
 fn stackvma_check() -> ! {
-    static mut MAPS: [u8; 16384] = [0; 16384];
-    // SAFETY: single-threaded; only this function touches MAPS
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(MAPS) };
+    let mut mem = hk_syscall::Anon::new(16384).expect("mmap");
+    let buf = mem.bytes_mut(0, 16384);
     let fd = hk_syscall::sys_open(c"/proc/self/maps", 0, 0);
     if fd < 0 {
         sys_exit(1);
@@ -599,38 +600,39 @@ fn sigexec() -> ! {
     const SS_DISABLE: i32 = 2;
     const SS_AUTODISARM: i32 = 1 << 31;
     let mut bad = 0u64;
-    let mut act = [0u64; 4];
+    let mut act = SigAction::DFL;
     // A caught signal is SIG_DFL now, an ignored one still SIG_IGN
-    hk_syscall::sys_rt_sigaction(SIGUSR1 as u32, 0, act.as_mut_ptr() as u64, 8);
-    if act[0] != 0 {
+    hk_syscall::sys_rt_sigaction(SIGUSR1 as u32, None, Some(&mut act));
+    if act.handler() != 0 {
         bad |= 1;
     }
-    hk_syscall::sys_rt_sigaction(SIGUSR2 as u32, 0, act.as_mut_ptr() as u64, 8);
-    if act[0] != 1 {
+    hk_syscall::sys_rt_sigaction(SIGUSR2 as u32, None, Some(&mut act));
+    if act.handler() != 1 {
         bad |= 2;
     }
     // No alternate stack, its SS_AUTODISARM kept (Linux begin_new_exec
     // zeroes sas_ss_sp and sas_ss_size only): setting that state again
     // is no change, so no ENOMEM for its size
-    let mut ss = [0u64; 3];
-    hk_syscall::sys_sigaltstack(0, ss.as_mut_ptr() as u64);
-    if ss[0] != 0 || ss[2] != 0 || ss[1] as i32 != SS_DISABLE | SS_AUTODISARM {
+    let mut ss = hk_syscall::SigStack::default();
+    hk_syscall::sys_sigaltstack_get(&mut ss);
+    if ss.ss_sp != 0 || ss.ss_size != 0 || ss.ss_flags != SS_DISABLE | SS_AUTODISARM {
         bad |= 4;
     }
-    let same: [u64; 3] = [0, SS_AUTODISARM as u32 as u64, 0];
-    if hk_syscall::sys_sigaltstack(same.as_ptr() as u64, 0) != 0 {
+    let same = hk_syscall::SigStack::new(0, SS_AUTODISARM, 0);
+    // SAFETY: no stack
+    if unsafe { hk_syscall::sys_sigaltstack(&same) } != 0 {
         bad |= 128;
     }
     // The blocked mask stays (SIGRT 40 and 41 blocked)
     let mut old = 0u64;
-    hk_syscall::sys_rt_sigprocmask(0, 0, &mut old as *mut u64 as u64, 8);
+    hk_syscall::sys_rt_sigprocmask(0, None, Some(&mut old));
     if old & (3 << 39) != 3 << 39 {
         bad |= 8;
     }
     // The timer and its pending signal (41) are gone, kill()'s SIGRT
     // (40) is still pending
     let mut pend = 0u64;
-    hk_syscall::sys_rt_sigpending(&mut pend as *mut u64 as u64, 8);
+    hk_syscall::sys_rt_sigpending(&mut pend);
     if pend & (1 << 40) != 0 || pend & (1 << 39) == 0 {
         bad |= 16;
     }
@@ -650,8 +652,11 @@ fn sigexec() -> ! {
 /// signal a child made before the exec sends at its exit; exit with it
 fn chldsig() -> ! {
     let mask: u64 = (1 << (17 - 1)) | (1 << (10 - 1));
-    let ts = [10i64, 0];
-    let r = hk_syscall::sys_rt_sigtimedwait(&mask as *const u64 as u64, 0, ts.as_ptr() as u64, 8);
+    let ts = Timespec {
+        tv_sec: 10,
+        tv_nsec: 0,
+    };
+    let r = hk_syscall::sys_rt_sigtimedwait(&mask, None, Some(&ts));
     let mut st = 0i32;
     // __WALL: a non-SIGCHLD child too
     hk_syscall::sys_wait4(-1, Some(&mut st), 0x4000_0000, None);
@@ -661,16 +666,19 @@ fn chldsig() -> ! {
 /// The FP/SIMD registers at `_start`: x86 an FXSAVE image, arm64
 /// v0-v31 then FPCR and FPSR
 #[repr(C, align(16))]
-struct FpSnap([u64; 66]);
+struct FpSnap(UnsafeCell<[u64; 66]>);
 
-static mut FP_SNAP: FpSnap = FpSnap([0; 66]);
+// SAFETY: written by `_start` alone, before anything can read it
+unsafe impl Sync for FpSnap {}
+
+static FP_SNAP: FpSnap = FpSnap(UnsafeCell::new([0; 66]));
 
 /// fpzero mode: exit 0 if the program started with the initial FP state
 /// (Linux fpsimd_flush_thread: all zero on arm64; x86 fpstate_init: zero
 /// XMM registers, FCW 0x37f, MXCSR 0x1f80), else 1 + the first bad word
 fn fpzero() -> ! {
     // SAFETY: written once by _start, before any Rust code
-    let s = unsafe { &(*(&raw const FP_SNAP)).0 };
+    let s = unsafe { &*FP_SNAP.0.get() };
     #[cfg(target_arch = "aarch64")]
     let bad = (0..66).find(|&i| s[i] != 0);
     #[cfg(target_arch = "x86_64")]

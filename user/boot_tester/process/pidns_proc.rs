@@ -21,6 +21,7 @@ use super::pidns::{child, first_fail, outer, status};
 use crate::helpers::{msleep, println, read_file};
 use crate::path::Path;
 use core::ffi::CStr;
+use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{
     CLONE_NEWNS, CLONE_NEWPID, O_DIRECTORY, O_RDONLY, SIGKILL, sys_clone, sys_close, sys_exit,
     sys_getdents64, sys_getpid, sys_kill, sys_mkdir, sys_mount, sys_open, sys_pidfd_open,
@@ -46,11 +47,10 @@ pub fn run_tests() {
 }
 
 /// X's pid, for Y to check (set by X before Y exists)
-static mut X_PID: i64 = 0;
+static X_PID: AtomicI64 = AtomicI64::new(0);
 
 fn x_pid() -> i64 {
-    // SAFETY: written by X before Y is made
-    unsafe { core::ptr::read_volatile(&raw const X_PID) }
+    X_PID.load(Ordering::Relaxed)
 }
 
 /// X: Y in new pid and mount namespaces runs `f` with the namespace's
@@ -60,23 +60,17 @@ fn in_ns(f: fn(i64) -> i32) -> i32 {
     if sys_setsid() < 0 {
         return 60;
     }
-    // SAFETY: X is single-threaded and Y does not exist yet
-    unsafe { core::ptr::write_volatile(&raw mut X_PID, sys_getpid()) };
-    // SAFETY: F is read by Y only, set before the clone
-    unsafe { core::ptr::write_volatile(&raw mut F, Some(f)) };
-    let y = sys_clone(CLONE_NEWPID | CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0);
+    X_PID.store(sys_getpid(), Ordering::Relaxed);
+    let y = sys_clone(CLONE_NEWPID | CLONE_NEWNS | SIGCHLD, None, None);
     if y == 0 {
-        sys_exit(ns_init() as u64);
+        sys_exit(ns_init(f) as u64);
     }
     status(y) as i32
 }
 
-/// The test Y runs
-static mut F: Option<fn(i64) -> i32> = None;
-
-/// Y: private mounts, procfs at MP, a child; the test's result (50+ if
+/// Y: private mounts, procfs at MP, a child; `f`'s result (50+ if
 /// the setup failed)
-fn ns_init() -> i32 {
+fn ns_init(f: fn(i64) -> i32) -> i32 {
     let none = None;
     if sys_mount(Some(c"none"), c"/", none, MS_REC | MS_PRIVATE, None) != 0 {
         return 50;
@@ -89,9 +83,7 @@ fn ns_init() -> i32 {
             msleep(1000);
         }
     });
-    // SAFETY: set by X before the clone
-    let f = unsafe { core::ptr::read_volatile(&raw const F) };
-    let r = f.map_or(52, |f| f(z));
+    let r = f(z);
     sys_kill(z, SIGKILL);
     status(z);
     sys_umount2(MP, MNT_DETACH);

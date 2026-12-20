@@ -12,11 +12,11 @@
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
 use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::SigAction;
 use hk_syscall::{
     Timespec, sys_exit, sys_fork, sys_kill, sys_nanosleep, sys_rt_sigaction, sys_wait4,
 };
 
-const SA_RESTORER: u64 = 0x0400_0000;
 const SA_RESTART: u64 = 0x1000_0000;
 
 const SIGINT: u32 = 2;
@@ -43,9 +43,9 @@ fn blocked_dfl() {
     const SIG_UNBLOCK: i32 = 1;
     const SIGSEGV: u32 = 11;
     let set: u64 = (1 << (SIGSEGV - 1)) | (1 << (SIGTERM - 1));
-    hk_syscall::sys_rt_sigprocmask(SIG_BLOCK, &set as *const u64 as u64, 0, 8);
+    hk_syscall::sys_rt_sigprocmask(SIG_BLOCK, Some(&set), None);
     let st = send_to_init(&[SIGSEGV, SIGTERM]);
-    hk_syscall::sys_rt_sigprocmask(SIG_UNBLOCK, &set as *const u64 as u64, 0, 8);
+    hk_syscall::sys_rt_sigprocmask(SIG_UNBLOCK, Some(&set), None);
     settle();
     // Still running: we print
     print(b"INIT_BLOCKED_DFL");
@@ -94,19 +94,14 @@ fn unkillable() {
 }
 
 fn handled() {
-    let act: [u64; 4] = [
-        on_usr2 as *const () as u64,
-        SA_RESTORER | SA_RESTART,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    let mut old = [0u64; 4];
-    sys_rt_sigaction(SIGUSR2, act.as_ptr() as u64, old.as_mut_ptr() as u64, 8);
+    let act = SigAction::new(on_usr2, SA_RESTART);
+    let mut old = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR2, Some(&act), Some(&mut old));
     GOT.store(0, Ordering::Relaxed);
     let st = send_to_init(&[SIGUSR2]);
     settle();
     let got = GOT.load(Ordering::Relaxed);
-    sys_rt_sigaction(SIGUSR2, old.as_ptr() as u64, 0, 8);
+    sys_rt_sigaction(SIGUSR2, Some(&old), None);
     print(b"INIT_HANDLED");
     if st == 0 && got == 1 {
         println(b":OK");

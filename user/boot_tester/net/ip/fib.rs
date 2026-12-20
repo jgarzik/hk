@@ -44,7 +44,7 @@ fn get_route(nl: &mut Nl, dst: [u8; 4], tos: u8, f: &dyn Fn(&Msg) -> i64) -> i64
     let mut r = Req::new(RTM_GETROUTE, 0, &h);
     r.attr(RTA_DST, &dst);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut out = -10000;
     if n > 0 {
@@ -315,7 +315,7 @@ fn path(nl: &mut Nl, i: u8, ports: Option<(u16, u16)>) -> i64 {
             .attr(RTA_DPORT, &d.to_be_bytes());
     }
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = usize::try_from(nl.recv(buf, 0)).unwrap_or(0);
     let mut out = -10000;
     each_msg(&buf[..n], &mut |m| {

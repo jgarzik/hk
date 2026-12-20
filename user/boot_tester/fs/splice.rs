@@ -35,12 +35,13 @@
 
 use crate::harness::T;
 use core::ffi::CStr;
+use hk_syscall::SigAction;
 use hk_syscall::{
-    F_SETFL, IoIn, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIG_DFL, SIG_IGN, SIGPIPE,
-    SYS_VMSPLICE, Span, Timespec, sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork,
-    sys_lseek, sys_nanosleep, sys_open, sys_pipe2, sys_pread64, sys_pwrite64, sys_read,
-    sys_rt_sigaction, sys_sendfile, sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice,
-    sys_wait4, sys_write, syscall6,
+    F_SETFL, IoIn, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIGPIPE, SYS_VMSPLICE, Span,
+    Timespec, sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork, sys_lseek,
+    sys_nanosleep, sys_open, sys_pipe2, sys_pread64, sys_pwrite64, sys_read, sys_rt_sigaction,
+    sys_sendfile, sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice, sys_wait4,
+    sys_write, syscall6,
 };
 
 const SRC: &CStr = c"/splice_src";
@@ -327,11 +328,9 @@ fn full_pipe() -> [i32; 2] {
     p
 }
 
-/// SIGPIPE's disposition (kernel sigaction: handler, flags, restorer,
-/// mask)
-fn sigpipe(handler: u64) {
-    let a = [handler, 0, 0, 0];
-    sys_rt_sigaction(SIGPIPE, a.as_ptr() as u64, 0, 8);
+/// Set SIGPIPE's disposition
+fn sigpipe(a: SigAction) {
+    sys_rt_sigaction(SIGPIPE, Some(&a), None);
 }
 
 fn splice_wait() {
@@ -374,7 +373,7 @@ fn splice_wait() {
     reap(pid);
     // No reader: EPIPE
     close(f[0]);
-    sigpipe(SIG_IGN);
+    sigpipe(SigAction::IGN);
     let mut off = 0i64;
     t.eq(
         b"file->pipe epipe",
@@ -387,7 +386,7 @@ fn splice_wait() {
         sys_splice(p[0], None, f[1], None, 16, SPLICE_F_NONBLOCK),
         EPIPE,
     );
-    sigpipe(SIG_DFL);
+    sigpipe(SigAction::DFL);
     for fd in [p[0], p[1], f[1], out, src] {
         close(fd);
     }
@@ -414,9 +413,9 @@ fn vmsplice_wait() {
     sys_read(f[0] as u64, &mut page);
     t.eq(b"straddle", sys_vmsplice(f[1], &iov_at(4088, 16), 0), 8);
     close(f[0]);
-    sigpipe(SIG_IGN);
+    sigpipe(SigAction::IGN);
     t.eq(b"epipe", sys_vmsplice(f[1], &iov(16), 0), EPIPE);
-    sigpipe(SIG_DFL);
+    sigpipe(SigAction::DFL);
     close(f[1]);
     let p = pipe();
     t.eq(b"two pages", sys_vmsplice(p[1], &iov(8192), 0), 8192);

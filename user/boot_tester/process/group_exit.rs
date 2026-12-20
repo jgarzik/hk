@@ -14,6 +14,7 @@ use crate::harness::verdict;
 use crate::helpers::{linux_at_least, sleep_ms};
 use crate::thread::Thread;
 use core::ffi::CStr;
+use hk_syscall::Timespec;
 use hk_syscall::{
     P_PID, PTRACE_SEIZE, SigInfo, WEXITED, Zeroable, sys_close, sys_execve, sys_exit,
     sys_exit_group, sys_fork, sys_kill, sys_pipe2, sys_read, sys_tgkill, sys_wait4, sys_waitid,
@@ -306,20 +307,18 @@ fn notice_steps() -> u64 {
     const SIGCHLD: u32 = 17;
     const CLD_EXITED: i32 = 1;
     let m: u64 = 1 << (SIGCHLD - 1);
-    sys_rt_sigprocmask(0, &m as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(0, Some(&m), None);
     let pid = sys_fork();
     if pid == 0 {
         start(0, thread_exit5, 0);
         sys_exit(3);
     }
-    let ts = [5i64, 0];
+    let ts = Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    };
     let mut i = SigInfo::zeroed();
-    let r = sys_rt_sigtimedwait(
-        &m as *const u64 as u64,
-        &mut i as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    );
+    let r = sys_rt_sigtimedwait(&m, Some(&mut i), Some(&ts));
     let mut st = 0i32;
     let w = sys_wait4(pid, Some(&mut st), 0, None);
     if r != SIGCHLD as i64 {
@@ -499,16 +498,17 @@ fn nstart(i: usize, f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
 
 /// Block (`how` 0) or unblock (1) SIGRTMIN+6 in this thread
 fn rt_mask(how: i32) {
-    hk_syscall::sys_rt_sigprocmask(how, &RTMASK as *const u64 as u64, 0, 8);
+    hk_syscall::sys_rt_sigprocmask(how, Some(&RTMASK), None);
 }
 
 /// Pending SIGRTMIN+6 instances taken now
 fn rt_drain() -> i64 {
-    let ts = [0i64, 0];
+    let ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     let mut n = 0;
-    while hk_syscall::sys_rt_sigtimedwait(&RTMASK as *const u64 as u64, 0, ts.as_ptr() as u64, 8)
-        == SIGRT as i64
-    {
+    while hk_syscall::sys_rt_sigtimedwait(&RTMASK, None, Some(&ts)) == SIGRT as i64 {
         n += 1;
     }
     n
@@ -590,7 +590,7 @@ fn notice_loop() -> u64 {
     nstart(5, window, 0);
     let mut code = 0;
     for i in 0..N {
-        let c = hk_syscall::sys_clone(SIGRT as u64, 0, 0, 0, 0);
+        let c = hk_syscall::sys_clone(SIGRT as u64, None, None);
         if c == 0 {
             notice_child(i);
         }

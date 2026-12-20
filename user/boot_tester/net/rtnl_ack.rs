@@ -99,7 +99,7 @@ fn collect(nl: &Nl, seq: u32, want: u16) -> Reply {
     };
     let mut acked = false;
     for _ in 0..8 {
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let n = nl.recv(buf, 0);
         if n <= 0 {
             break;
@@ -130,7 +130,7 @@ fn collect(nl: &Nl, seq: u32, want: u16) -> Reply {
 fn pending(nl: &Nl, seq: u32, want: u16) -> u32 {
     let mut n = 0;
     while wait_readable(nl.fd, 100) {
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let len = nl.recv(buf, 0);
         if len <= 0 {
             break;
@@ -266,7 +266,7 @@ fn send_err(nl: &mut Nl, r: &mut Req) -> ErrMsg {
         offs: None,
         len: 0,
     };
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     if n <= 0 {
         return e;
@@ -301,7 +301,7 @@ fn bad_dump(nl: &mut Nl) -> (i64, u16, [u8; 64], usize) {
     let mut r = Req::new(RTM_GETADDR, NLM_F_DUMP, &ifaddr(AF_INET, 8, 0));
     let seq = nl.send(&mut r);
     let mut out = (-10000i64, 0u16, [0u8; 64], 0usize);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     if n <= 0 {
         return out;

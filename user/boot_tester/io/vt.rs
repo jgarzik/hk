@@ -5,11 +5,12 @@
 use core::ffi::CStr;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::SigAction;
 
 use hk_syscall::Space;
 use hk_syscall::{
     Deep, In, Int, KDGKBMODE, MAP_PRIVATE, MAP_SHARED, O_NONBLOCK, O_RDONLY, O_RDWR, Out, POLLIN,
-    POLLPRI, PROT_READ, PROT_WRITE, PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, Stat, Timespec,
+    POLLPRI, PROT_READ, PROT_WRITE, PollFd, SIG_SETMASK, SIG_UNBLOCK, Stat, Timespec,
     UI_DEV_CREATE, UI_DEV_DESTROY, UI_SET_EVBIT, VT_ACTIVATE, VT_WAITACTIVE, cmds, sys_close,
     sys_delete_module, sys_exit, sys_fork, sys_ioctl, sys_ioctl_deep, sys_lseek, sys_nanosleep,
     sys_open, sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask, sys_stat, sys_wait4,
@@ -19,7 +20,6 @@ use hk_syscall::{
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, run_modprobe};
 use crate::net::sk::EINTR;
-use crate::signal::signals::restorer_addr;
 
 const O_NOCTTY: u32 = 0o400;
 const SEEK_SET: i32 = 0;
@@ -372,14 +372,6 @@ struct VtSizes {
     v_scrollsize: u16,
 }
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
 static VT_REL_HITS: AtomicU32 = AtomicU32::new(0);
 static VT_ACQ_HITS: AtomicU32 = AtomicU32::new(0);
 
@@ -392,13 +384,8 @@ extern "C" fn on_vt_acq(_: i32) {
 }
 
 fn install_vt_sig(sig: u32, handler: extern "C" fn(i32)) {
-    let a = SigAction {
-        handler: handler as *const () as u64,
-        flags: SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
-    };
-    let _ = sys_rt_sigaction(sig, &a as *const SigAction as u64, 0, 8);
+    let a = SigAction::new(handler, 0);
+    let _ = sys_rt_sigaction(sig, Some(&a), None);
 }
 
 fn sleep_ms(ms: i64) {
@@ -960,12 +947,7 @@ fn test_vt_switch() -> R {
         VT_ACQ_HITS.store(0, Ordering::Relaxed);
         let unblock_mask: u64 = (1u64 << (SIGUSR1 - 1)) | (1u64 << (SIGUSR2 - 1));
         let mut saved_mask: u64 = 0;
-        let _ = sys_rt_sigprocmask(
-            SIG_UNBLOCK,
-            (&raw const unblock_mask) as u64,
-            (&raw mut saved_mask) as u64,
-            8,
-        );
+        let _ = sys_rt_sigprocmask(SIG_UNBLOCK, Some(&unblock_mask), Some(&mut saved_mask));
         install_vt_sig(SIGUSR1, on_vt_rel);
         install_vt_sig(SIGUSR2, on_vt_acq);
 
@@ -1062,15 +1044,10 @@ fn test_vt_switch() -> R {
             ..VtMode::default()
         };
         let r = sys_ioctl(fd1 as i32, VT_SETMODE, &mode_auto);
-        let dfl = SigAction {
-            handler: 0,
-            flags: 0,
-            restorer: 0,
-            mask: 0,
-        };
-        let _ = sys_rt_sigaction(SIGUSR1, &dfl as *const SigAction as u64, 0, 8);
-        let _ = sys_rt_sigaction(SIGUSR2, &dfl as *const SigAction as u64, 0, 8);
-        let _ = sys_rt_sigprocmask(SIG_SETMASK, (&raw const saved_mask) as u64, 0, 8);
+        let dfl = SigAction::DFL;
+        let _ = sys_rt_sigaction(SIGUSR1, Some(&dfl), None);
+        let _ = sys_rt_sigaction(SIGUSR2, Some(&dfl), None);
+        let _ = sys_rt_sigprocmask(SIG_SETMASK, Some(&saved_mask), None);
         check(b"sw_setmode_auto", r == 0, r)?;
 
         // 6. Dead-pid VT_PROCESS fallback resets tty2 to VT_AUTO + KD_TEXT on switch

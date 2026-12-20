@@ -58,7 +58,7 @@ fn spawn(spin: bool) -> i64 {
     if c == 0 {
         // Nothing blocked: a signal sent stops it for its tracer
         let none = 0u64;
-        sys_rt_sigprocmask(SIG_SETMASK, &none as *const u64 as u64, 0, 8);
+        sys_rt_sigprocmask(SIG_SETMASK, Some(&none), None);
         loop {
             if spin {
                 core::hint::spin_loop();

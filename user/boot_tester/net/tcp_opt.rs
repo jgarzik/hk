@@ -7,6 +7,7 @@
 //! namespace).
 
 use core::ffi::CStr;
+use hk_syscall::Anon;
 use hk_syscall::{
     CLONE_NEWNET, SHUT_WR, SO_KEEPALIVE, TCP_CONGESTION, TCP_CORK, TCP_DEFER_ACCEPT, TCP_FASTOPEN,
     TCP_INFO, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT,
@@ -427,8 +428,6 @@ fn test_cork_more() {
 
 /// /proc/net/tcp at this point of the suite: about 3200 TIME_WAIT
 /// entries of the earlier tests (as on Linux), 150 bytes each
-static mut PROC: [u8; 2 << 20] = [0; 2 << 20];
-
 /// Hex digits of `v` (`w` wide) into `out`
 fn hex(v: u32, w: usize, out: &mut [u8]) {
     for i in 0..w {
@@ -452,7 +451,8 @@ fn test_proc_net_tcp() {
     t.eq(b"connect", connect(c, LO, p), 0);
     let s = accept(l);
     let cp = port(c);
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(PROC) };
+    let mut mem = Anon::new(2 << 20).expect("mmap");
+    let buf = mem.bytes_mut(0, 2 << 20);
     let n = read_file(c"/proc/net/tcp", buf);
     t.ok(b"read", n > 0, n);
     let text = &buf[..n.max(0) as usize];

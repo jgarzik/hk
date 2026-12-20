@@ -8,7 +8,8 @@
 //! sock_fprog at 2^64 - 8
 
 use crate::harness::T;
-use hk_syscall::{FUTEX_PRIVATE_FLAG, FUTEX_WAIT, SYS_SECCOMP, sys_rt_sigtimedwait, syscall6};
+use hk_syscall::SYS_RT_SIGTIMEDWAIT;
+use hk_syscall::{FUTEX_PRIVATE_FLAG, FUTEX_WAIT, SYS_SECCOMP, syscall6};
 use hk_syscall::{SYS_FUTEX, SYS_FUTEX_WAITV, SYS_GET_ROBUST_LIST};
 
 const EFAULT: i64 = -14;
@@ -28,7 +29,9 @@ pub fn run_tests() {
     let r = unsafe { syscall6(SYS_FUTEX, word_at, op, 0, TOP, 0, 0) };
     t.eq(b"futex timeout", r, EFAULT);
     let set = 1u64 << 9; // SIGUSR1's bit, never sent here
-    let r = sys_rt_sigtimedwait(&set as *const u64 as u64, 0, TOP, 8);
+    let set_at = &raw const set as u64;
+    // SAFETY: the set is live, and the kernel refuses TOP
+    let r = unsafe { syscall6(SYS_RT_SIGTIMEDWAIT, set_at, 0, TOP, 8, 0, 0) };
     t.eq(b"rt_sigtimedwait timeout", r, EFAULT);
     // SAFETY: an address the kernel refuses
     let r = unsafe { syscall6(SYS_FUTEX_WAITV, TOP - 16, 1, 0, 0, CLOCK_MONOTONIC, 0) };

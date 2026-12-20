@@ -3,6 +3,7 @@
 //! SO_OOBINLINE, POLLPRI and SIGURG to the owner (Linux selftests
 //! af_unix/msg_oob.c, the cases where v6.8 and current Linux agree).
 
+use hk_syscall::SigAction;
 use hk_syscall::{
     F_SETOWN, Out, SO_OOBINLINE, SOCK_DGRAM, SOCK_STREAM, cmds, sys_fcntl, sys_getpid, sys_ioctl,
     sys_recvmsg, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask,
@@ -23,8 +24,6 @@ const POLLPRI: i16 = 0x2;
 const SIGURG: i32 = 23;
 const SIG_BLOCK: i32 = 0;
 const SIG_UNBLOCK: i32 = 1;
-const SIG_IGN: u64 = 1;
-const SIG_DFL: u64 = 0;
 
 pub fn run_tests() {
     crate::helpers::println(b"=== AF_UNIX OOB Tests ===");
@@ -147,27 +146,13 @@ fn test_oob_inline() {
     t.done();
 }
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-fn sigurg_action(handler: u64) {
-    let a = SigAction {
-        handler,
-        flags: 0,
-        restorer: 0,
-        mask: 0,
-    };
-    sys_rt_sigaction(SIGURG as u32, &a as *const SigAction as u64, 0, 8);
+fn sigurg_action(a: SigAction) {
+    sys_rt_sigaction(SIGURG as u32, Some(&a), None);
 }
 
 fn urg_pending() -> bool {
     let mut set: u64 = 0;
-    sys_rt_sigpending(&mut set as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut set);
     set & (1 << (SIGURG - 1)) != 0
 }
 
@@ -176,7 +161,7 @@ fn urg_pending() -> bool {
 fn test_oob_sigurg() {
     let mut t = T::new(b"UNIX_OOB_SIGURG");
     let mask: u64 = 1 << (SIGURG - 1);
-    sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), None);
     let (a, b) = pair(SOCK_STREAM);
     send(a, b"x", MSG_OOB);
     t.ok(b"no owner", !urg_pending(), 0);
@@ -184,10 +169,10 @@ fn test_oob_sigurg() {
     send(a, b"y", MSG_OOB);
     t.ok(b"SIGURG", urg_pending(), 0);
     // Discard it: ignoring a pending signal drops it
-    sigurg_action(SIG_IGN);
-    sigurg_action(SIG_DFL);
+    sigurg_action(SigAction::IGN);
+    sigurg_action(SigAction::DFL);
     t.ok(b"discarded", !urg_pending(), 0);
-    sys_rt_sigprocmask(SIG_UNBLOCK, &mask as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_UNBLOCK, Some(&mask), None);
     close(a);
     close(b);
     t.done();

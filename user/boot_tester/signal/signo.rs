@@ -23,6 +23,7 @@ use hk_syscall::{
     sys_pidfd_open, sys_pidfd_send_signal, sys_rt_sigaction, sys_rt_sigqueueinfo,
     sys_rt_tgsigqueueinfo, sys_tgkill, sys_tkill,
 };
+use hk_syscall::{SYS_RT_SIGACTION, SYS_RT_SIGQUEUEINFO, SYS_RT_TGSIGQUEUEINFO, syscall6};
 
 const ESRCH: i64 = -3;
 const EBADF: i64 = -9;
@@ -67,29 +68,53 @@ fn queue_info(sig: u32) -> [i32; 32] {
     i
 }
 
+/// A call with an address the kernel refuses
+fn raw(nr: u64, a: [u64; 4]) -> i64 {
+    // SAFETY: the address is UNMAPPED, and only read from
+    unsafe { syscall6(nr, a[0], a[1], a[2], a[3], 0, 0) }
+}
+
 fn test_sigqueue() {
     let mut t = T::new(b"SIGNO_SIGQUEUE");
     let (me, tid) = (sys_getpid(), sys_gettid());
     let probe = queue_info(0);
     let bad = queue_info(BAD);
-    let at = |i: &[i32; 32]| i.as_ptr() as u64;
-    t.eq(b"probe", sys_rt_sigqueueinfo(me, 0, at(&probe)), 0);
-    t.eq(b"nobody", sys_rt_sigqueueinfo(NOBODY, BAD, at(&bad)), ESRCH);
-    t.eq(b"efault", sys_rt_sigqueueinfo(me, BAD, UNMAPPED), EFAULT);
-    t.eq(b"einval", sys_rt_sigqueueinfo(me, BAD, at(&bad)), EINVAL);
-    let tg = |tgid, tid, sig, info| sys_rt_tgsigqueueinfo(tgid, tid, sig, info);
-    t.eq(b"tg probe", tg(me, tid, 0, at(&probe)), 0);
-    t.eq(b"tg nobody", tg(me, NOBODY, BAD, at(&bad)), ESRCH);
-    t.eq(b"tg efault first", tg(0, 0, BAD, UNMAPPED), EFAULT);
-    t.eq(b"tg einval", tg(me, tid, BAD, at(&bad)), EINVAL);
+    t.eq(b"probe", sys_rt_sigqueueinfo(me, 0, &probe), 0);
+    t.eq(b"nobody", sys_rt_sigqueueinfo(NOBODY, BAD, &bad), ESRCH);
+    t.eq(
+        b"efault",
+        raw(SYS_RT_SIGQUEUEINFO, [me as u64, BAD.into(), UNMAPPED, 0]),
+        EFAULT,
+    );
+    t.eq(b"einval", sys_rt_sigqueueinfo(me, BAD, &bad), EINVAL);
+    t.eq(b"tg probe", sys_rt_tgsigqueueinfo(me, tid, 0, &probe), 0);
+    t.eq(
+        b"tg nobody",
+        sys_rt_tgsigqueueinfo(me, NOBODY, BAD, &bad),
+        ESRCH,
+    );
+    t.eq(
+        b"tg efault first",
+        raw(SYS_RT_TGSIGQUEUEINFO, [0, 0, BAD.into(), UNMAPPED]),
+        EFAULT,
+    );
+    t.eq(
+        b"tg einval",
+        sys_rt_tgsigqueueinfo(me, tid, BAD, &bad),
+        EINVAL,
+    );
     t.done();
 }
 
 fn test_sigaction() {
     let mut t = T::new(b"SIGNO_SIGACTION");
-    t.eq(b"efault", sys_rt_sigaction(BAD, UNMAPPED, 0, 8), EFAULT);
-    t.eq(b"einval", sys_rt_sigaction(BAD, 0, 0, 8), EINVAL);
-    t.eq(b"zero", sys_rt_sigaction(0, 0, 0, 8), EINVAL);
+    t.eq(
+        b"efault",
+        raw(SYS_RT_SIGACTION, [BAD.into(), UNMAPPED, 0, 8]),
+        EFAULT,
+    );
+    t.eq(b"einval", sys_rt_sigaction(BAD, None, None), EINVAL);
+    t.eq(b"zero", sys_rt_sigaction(0, None, None), EINVAL);
     t.done();
 }
 

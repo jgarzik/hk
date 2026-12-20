@@ -327,7 +327,8 @@ fn fork_exec() -> bool {
 /// vfork child: shares the parent's address space until its exec
 fn vfork_exec() -> bool {
     let argv = [BB, c"true"];
-    let pid = sys_vfork();
+    // SAFETY: the child execs or exits
+    let pid = unsafe { sys_vfork() };
     if pid == 0 {
         sys_execve(BB, &argv, &[]);
         sys_exit(127);

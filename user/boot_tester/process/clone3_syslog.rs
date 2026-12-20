@@ -14,9 +14,10 @@ use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
     CLONE_SIGHAND, PER_LINUX, PERSONALITY_QUERY, SYSLOG_ACTION_CLOSE, SYSLOG_ACTION_CONSOLE_LEVEL,
-    SYSLOG_ACTION_OPEN, SYSLOG_ACTION_SIZE_BUFFER, Span, sys_clone, sys_clone3, sys_exit,
-    sys_personality, sys_syslog, sys_wait4,
+    SYSLOG_ACTION_OPEN, SYSLOG_ACTION_SIZE_BUFFER, Span, sys_clone, sys_exit, sys_personality,
+    sys_syslog, sys_wait4,
 };
+use hk_syscall::{SYS_CLONE3, syscall6};
 
 /// Run all clone3/personality/syslog tests
 pub fn run_tests() {
@@ -33,7 +34,7 @@ pub fn run_tests() {
 /// clone with `flags`: the child (if the kernel made one) exits at once
 /// and is reaped; the result
 fn clone_try(flags: u64) -> i64 {
-    let r = sys_clone(flags, 0, 0, 0, 0);
+    let r = sys_clone(flags, None, None);
     if r == 0 {
         sys_exit(0);
     }
@@ -166,19 +167,21 @@ fn test_clone3_big_struct() {
     // 13 words: 104 bytes, past every clone_args version
     let mut a = [0u64; 13];
     a[4] = SIGCHLD; // exit_signal
-    let p = a.as_ptr().cast();
-    let pid = sys_clone3(p, 104);
+    // SAFETY: a fork; the kernel reads 104 bytes of `a`, or refuses the size
+    let clone3 =
+        |a: &[u64; 13], size| unsafe { syscall6(SYS_CLONE3, a.as_ptr() as u64, size, 0, 0, 0, 0) };
+    let pid = clone3(&a, 104);
     if pid == 0 {
         sys_exit(0);
     }
     let mut st = 0i32;
     let zero_tail_ok = pid > 0 && sys_wait4(pid, Some(&mut st), 0, None) == pid;
     a[12] = 1;
-    let tail = sys_clone3(a.as_ptr().cast(), 104);
+    let tail = clone3(&a, 104);
     if tail == 0 {
         sys_exit(0);
     }
-    let big = sys_clone3(a.as_ptr().cast(), 4097);
+    let big = clone3(&a, 4097);
     if big == 0 {
         sys_exit(0);
     }

@@ -39,6 +39,16 @@ pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
     ret
 }
 
+/// Where a signal handler returns to (SA_RESTORER): rt_sigreturn
+///
+/// # Safety
+/// Not to be called: the stack pointer is at the frame the kernel built for
+/// the handler.
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn restorer() -> ! {
+    core::arch::naked_asm!("mov rax, {nr}", "syscall", "ud2", nr = const SYS_RT_SIGRETURN)
+}
+
 /// clone(2) of a task that starts on a stack of its own and calls `f(arg)`
 /// there; the parent's result
 ///
@@ -577,14 +587,24 @@ pub fn sys_getpgrp() -> i64 {
     unsafe { syscall!(SYS_GETPGRP) }
 }
 
+/// clone(flags, child_stack, parent_tidptr, child_tidptr, tls)
+///
+/// # Safety
+/// - The addresses are what `flags` takes: writable, or ones the kernel
+///   refuses; `child_tidptr` until the child's exit with CLONE_CHILD_CLEARTID.
+/// - With CLONE_VM the child neither returns from the caller's frame nor
+///   runs beside the parent on one stack (CLONE_VFORK, or `child_stack` and
+///   no use of the frame), and shares memory only as `Sync` types do.
+/// - With CLONE_SETTLS, `tls` is one the child can run with, or refused.
 #[inline(always)]
-pub fn sys_clone(
+pub unsafe fn clone_raw(
     flags: u64,
     child_stack: u64,
     parent_tidptr: u64,
     child_tidptr: u64,
     tls: u64,
 ) -> i64 {
+    // SAFETY: the caller's
     unsafe {
         syscall!(
             SYS_CLONE,
@@ -599,11 +619,17 @@ pub fn sys_clone(
 
 #[inline(always)]
 pub fn sys_fork() -> i64 {
+    // SAFETY: the child has its own copy of everything
     unsafe { syscall!(SYS_FORK) }
 }
 
+/// vfork()
+///
+/// # Safety
+/// The child, which runs on the caller's frame, only execs or exits.
 #[inline(always)]
-pub fn sys_vfork() -> i64 {
+pub unsafe fn sys_vfork() -> i64 {
+    // SAFETY: the caller's
     unsafe { syscall!(SYS_VFORK) }
 }
 

@@ -6,9 +6,10 @@
 use crate::harness::verdict;
 #[cfg(target_arch = "x86_64")]
 use crate::helpers::{host_mode, print_num};
+use hk_syscall::clone_raw;
 #[cfg(target_arch = "x86_64")]
 use hk_syscall::{PTRACE_GETREGS, PTRACE_SETREGS, PTRACE_TRACEME};
-use hk_syscall::{sys_clone, sys_exit, sys_wait4};
+use hk_syscall::{sys_exit, sys_wait4};
 
 const SIGCHLD: u64 = 17;
 const CLONE_SETTLS: u64 = 0x0008_0000;
@@ -105,7 +106,8 @@ fn test_clone_settls() {
     {
         let mut bad = 0;
         for &v in bad_bases() {
-            let pid = sys_clone(SIGCHLD | CLONE_SETTLS, 0, 0, 0, v);
+            // SAFETY: its own memory; the base is refused
+            let pid = unsafe { clone_raw(SIGCHLD | CLONE_SETTLS, 0, 0, 0, v) };
             if pid == 0 {
                 sys_exit(1);
             }
@@ -122,7 +124,8 @@ fn test_clone_settls() {
     #[cfg(target_arch = "aarch64")]
     {
         const V: u64 = 0x8000_0000_0000_0000;
-        let pid = sys_clone(SIGCHLD | CLONE_SETTLS, 0, 0, 0, V);
+        // SAFETY: its own memory; nothing here uses the TLS register
+        let pid = unsafe { clone_raw(SIGCHLD | CLONE_SETTLS, 0, 0, 0, V) };
         if pid == 0 {
             let t: u64;
             unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) t) };

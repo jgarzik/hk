@@ -11,15 +11,16 @@
 //! shows up as FAIL instead of hanging the whole boot test.
 
 use crate::thread::Thread;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use hk_syscall::SigAction;
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    CLOCK_MONOTONIC, CLONE_VM, FUTEX_WAIT, FUTEX_WAKE, P_PID, PollFd, SA_RESTART, SA_RESTORER,
-    SIG_DFL, SIG_SETMASK, SIG_UNBLOCK, SIGALRM, SIGCHLD, SIGKILL, SIGUSR1, SigInfo, Span, Timespec,
-    Zeroable, msg, sem, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_futex, sys_kill,
-    sys_nanosleep, sys_pause, sys_pipe, sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
+    CLOCK_MONOTONIC, CLONE_VM, FUTEX_WAIT, FUTEX_WAKE, P_PID, PollFd, SA_RESTART, SIG_SETMASK,
+    SIG_UNBLOCK, SIGALRM, SIGCHLD, SIGKILL, SIGUSR1, SigInfo, Span, Timespec, Zeroable, msg, sem,
+    sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_futex, sys_kill, sys_nanosleep,
+    sys_pause, sys_pipe, sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
     sys_rt_sigsuspend, sys_wait4, sys_waitid, sys_write,
 };
 use hk_syscall::{
@@ -46,12 +47,7 @@ pub fn run_tests() {
     set_handler(SIGALRM, 0);
     let ours: u64 = (1 << (SIGUSR1 - 1)) | (1 << (SIGALRM - 1));
     let mut saved: u64 = 0;
-    sys_rt_sigprocmask(
-        SIG_UNBLOCK,
-        &ours as *const u64 as u64,
-        &mut saved as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(SIG_UNBLOCK, Some(&ours), Some(&mut saved));
     reset_handler(SIGUSR1);
     reset_handler(SIGALRM);
     test_poll_timeout();
@@ -75,32 +71,12 @@ pub fn run_tests() {
     test_mq_timeout();
     test_msgrcv_block();
     test_semop_block();
-    sys_rt_sigprocmask(SIG_SETMASK, &saved as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&saved), None);
 }
 
 // ============================================================================
 // Helpers
 // ============================================================================
-
-#[repr(C)]
-struct SigActionData {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "C" fn restorer() -> ! {
-    core::arch::naked_asm!("mov rax, 15", "syscall", "ud2")
-}
-
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-unsafe extern "C" fn restorer() -> ! {
-    core::arch::naked_asm!("mov x8, 139", "svc 0", "brk 0")
-}
 
 /// CLOCK_MONOTONIC in milliseconds
 fn now_ms() -> u64 {
@@ -130,23 +106,13 @@ extern "C" fn record_handler(_sig: i32) {
 }
 
 pub fn set_handler(sig: u32, flags: u64) {
-    let act = SigActionData {
-        handler: record_handler as *const () as u64,
-        flags: flags | SA_RESTORER,
-        restorer: restorer as *const () as u64,
-        mask: 0,
-    };
-    sys_rt_sigaction(sig, &act as *const SigActionData as u64, 0, 8);
+    let act = SigAction::new(record_handler, flags);
+    sys_rt_sigaction(sig, Some(&act), None);
 }
 
 pub fn reset_handler(sig: u32) {
-    let act = SigActionData {
-        handler: SIG_DFL,
-        flags: 0,
-        restorer: 0,
-        mask: 0,
-    };
-    sys_rt_sigaction(sig, &act as *const SigActionData as u64, 0, 8);
+    let act = SigAction::DFL;
+    sys_rt_sigaction(sig, Some(&act), None);
 }
 
 /// Reap `pid`, giving up after `ms` (returns the wait status)
@@ -405,7 +371,7 @@ fn test_sigsuspend_sigkill() {
     let pid = sys_fork();
     if pid == 0 {
         let mask: u64 = 0;
-        sys_rt_sigsuspend(&mask as *const u64 as u64, 8);
+        sys_rt_sigsuspend(&mask);
         sys_exit(7);
     }
     sleep_ms(150);
@@ -428,7 +394,7 @@ fn test_waitid_cld_killed() {
     let pid = sys_fork();
     if pid == 0 {
         let mask: u64 = 0;
-        sys_rt_sigsuspend(&mask as *const u64 as u64, 8);
+        sys_rt_sigsuspend(&mask);
         sys_exit(7);
     }
     sleep_ms(150);
@@ -941,11 +907,11 @@ fn later(ms: u64, f: fn()) -> i64 {
     pid
 }
 
-static mut WAKE_FD: i32 = -1;
-static mut WAKE_ID: i32 = -1;
+static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static WAKE_ID: AtomicI32 = AtomicI32::new(-1);
 
 fn write_wake_fd() {
-    sys_write(unsafe { WAKE_FD } as u64, b"x");
+    sys_write(WAKE_FD.load(Ordering::Relaxed) as u64, b"x");
 }
 
 /// epoll_wait(-1) sleeps until another process makes a fd readable
@@ -956,7 +922,7 @@ fn test_epoll_block() {
     let ep = sys_epoll_create1(0) as i32;
     let ev = EpollEvent::new(EPOLLIN, 7);
     sys_epoll_ctl(ep, EPOLL_CTL_ADD, p[0], Some(&ev));
-    unsafe { WAKE_FD = p[1] };
+    WAKE_FD.store(p[1], Ordering::Relaxed);
     let pid = later(100, write_wake_fd);
     let mut out = [EpollEvent::empty(); 2];
     let r = sys_epoll_wait(ep, &mut out, -1);
@@ -981,28 +947,18 @@ fn kill_parent_usr1() {
 fn test_sigtimedwait_block() {
     let set: u64 = 1 << (SIGUSR1 - 1);
     let mut old: u64 = 0;
-    sys_rt_sigprocmask(
-        0, /* SIG_BLOCK */
-        &set as *const u64 as u64,
-        &mut old as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(0, Some(&set), Some(&mut old));
     let ts = Timespec {
         tv_sec: 0,
         tv_nsec: 300_000_000,
     };
     let t0 = now_ms();
-    let r = sys_rt_sigtimedwait(
-        &set as *const u64 as u64,
-        0,
-        &ts as *const Timespec as u64,
-        8,
-    );
+    let r = sys_rt_sigtimedwait(&set, None, Some(&ts));
     check_elapsed(b"TIMING_SIGTIMEDWAIT_TIMEOUT", r, -11, now_ms() - t0);
     let pid = later(100, kill_parent_usr1);
-    let r = sys_rt_sigtimedwait(&set as *const u64 as u64, 0, 0, 8);
+    let r = sys_rt_sigtimedwait(&set, None, None);
     let _ = reap_within(pid, 5000);
-    sys_rt_sigprocmask(SIG_SETMASK, &old as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&old), None);
     print(b"TIMING_SIGTIMEDWAIT_BLOCK");
     if r == SIGUSR1 as i64 {
         println(b":OK");
@@ -1043,13 +999,13 @@ fn test_mq_timeout() {
 
 fn send_wake_msg() {
     let m: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, b'h', b'i', 0, 0, 0, 0, 0, 0];
-    sys_msgsnd(unsafe { WAKE_ID }, &m, 2, 0);
+    sys_msgsnd(WAKE_ID.load(Ordering::Relaxed), &m, 2, 0);
 }
 
 /// msgrcv sleeps until another process sends
 fn test_msgrcv_block() {
     let id = sys_msgget(IPC_PRIVATE, IPC_CREAT | 0o600) as i32;
-    unsafe { WAKE_ID = id };
+    WAKE_ID.store(id, Ordering::Relaxed);
     let pid = later(100, send_wake_msg);
     let mut m = [0u8; 16];
     let r = sys_msgrcv(id, &mut m, 8, 0, 0);
@@ -1069,13 +1025,13 @@ fn sem_post() {
         sem_op: 1,
         sem_flg: 0,
     };
-    sys_semop(unsafe { WAKE_ID }, core::slice::from_ref(&op));
+    sys_semop(WAKE_ID.load(Ordering::Relaxed), core::slice::from_ref(&op));
 }
 
 /// semop(-1) sleeps until another process increments
 fn test_semop_block() {
     let id = sys_semget(IPC_PRIVATE, 1, IPC_CREAT | 0o600) as i32;
-    unsafe { WAKE_ID = id };
+    WAKE_ID.store(id, Ordering::Relaxed);
     let pid = later(100, sem_post);
     let op = Sembuf {
         sem_num: 0,

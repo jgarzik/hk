@@ -46,7 +46,7 @@ pub fn run_tests() {
 fn pipe_alone() -> u64 {
     let mut p = [0i32; 2];
     let blocked = 1u64 << (SIGPIPE - 1);
-    sys_rt_sigprocmask(SIG_BLOCK, &raw const blocked as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&blocked), None);
     let mut it = ITimerVal::default();
     it.it_value.tv_sec = 5;
     if sys_setitimer(0, Some(&it), None) != 0 || sys_pipe2(&mut p, 0) != 0 {

@@ -30,6 +30,7 @@
 
 use crate::harness::T;
 use crate::thread::Thread;
+use hk_syscall::SigAction;
 use hk_syscall::Space;
 use hk_syscall::load;
 use hk_syscall::{
@@ -425,12 +426,9 @@ static SIPID: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new
 
 static TRACER_THREAD: Thread = Thread::new();
 
-extern "C" fn on_usr1_info(_sig: i32, info: *const i32, _ctx: u64) {
-    // siginfo: si_pid after si_signo, si_errno, si_code and padding
-    // SAFETY: the kernel's siginfo for this delivery
-    let pid = unsafe { core::ptr::read_volatile(info.add(4)) };
+extern "C" fn on_usr1_info(_sig: i32, info: &SigInfo, _ctx: *mut u8) {
     SIPID.store(
-        i64::from(pid as u32) | 1 << 32,
+        i64::from(info.si_pid.cast_unsigned()) | 1 << 32,
         core::sync::atomic::Ordering::SeqCst,
     );
 }
@@ -438,24 +436,11 @@ extern "C" fn on_usr1_info(_sig: i32, info: *const i32, _ctx: u64) {
 /// The tracee: a SA_SIGINFO SIGUSR1 handler, a byte on `ready`, then
 /// sleep until the handler ran; its si_pid goes out on `ready` too
 fn sipid_tracee(ready: i32) -> ! {
-    const SA_SIGINFO: u64 = 4;
-    #[repr(C)]
-    struct SigAction {
-        handler: u64,
-        flags: u64,
-        restorer: u64,
-        mask: u64,
-    }
-    let act = SigAction {
-        handler: on_usr1_info as *const () as u64,
-        flags: SA_SIGINFO | hk_syscall::SA_RESTORER,
-        restorer: crate::signal::signals::restorer_addr(),
-        mask: 0,
-    };
-    hk_syscall::sys_rt_sigaction(10, &act as *const SigAction as u64, 0, 8);
+    let act = SigAction::info(on_usr1_info, 0);
+    hk_syscall::sys_rt_sigaction(10, Some(&act), None);
     // Unblocked (an earlier test may leave it blocked)
     let usr1 = 1u64 << 9;
-    hk_syscall::sys_rt_sigprocmask(1, &usr1 as *const u64 as u64, 0, 8);
+    hk_syscall::sys_rt_sigprocmask(1, Some(&usr1), None);
     let b = 1u8;
     hk_syscall::sys_write(ready as u64, &b);
     while SIPID.load(core::sync::atomic::Ordering::SeqCst) == 0 {

@@ -70,7 +70,7 @@ fn test_exec_stack_rlimit() {
 /// The value the TLS register is set to before forking
 const TLS_MAGIC: u64 = 0x5eed_7150_c0de_0001;
 
-static mut TLS_BLOCK: [u64; 2] = [TLS_MAGIC, 0];
+static TLS_BLOCK: [u64; 2] = [TLS_MAGIC, 0];
 
 /// Set the TLS register (FS base / TPIDR_EL0) to `v`
 fn set_tls(v: u64) {
@@ -116,7 +116,7 @@ fn test_fork_tls() {
     verdict(b"FORK_INHERITS_TLS", st == 0, (st >> 8) as i64);
 }
 
-static mut TLS_B: [u64; 2] = [TLS_MAGIC ^ 1, 0];
+static TLS_B: [u64; 2] = [TLS_MAGIC ^ 1, 0];
 
 /// TLS register value as seen by user code (fs:[0] on x86, the register
 /// itself on arm64): what each task must keep across context switches
@@ -184,17 +184,12 @@ fn alrm_arrives() -> bool {
         tv_sec: 2,
         tv_nsec: 0,
     };
-    sys_rt_sigtimedwait(
-        &set as *const u64 as u64,
-        0,
-        &ts as *const Timespec as u64,
-        8,
-    ) == SIGALRM as i64
+    sys_rt_sigtimedwait(&set, None, Some(&ts)) == SIGALRM as i64
 }
 
 fn block_alrm(how: i32) {
     let set: u64 = 1 << (SIGALRM - 1);
-    sys_rt_sigprocmask(how, &set as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(how, Some(&set), None);
 }
 
 /// setitimer(ITIMER_REAL) fires SIGALRM once; getitimer reports the

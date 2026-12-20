@@ -17,6 +17,7 @@
 //!   many times, leave none of them local in the initial namespace
 
 use crate::net::sk::no_opt;
+use hk_syscall::Anon;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, NETLINK_ADD_MEMBERSHIP,
     NETLINK_CAP_ACK, NETLINK_DROP_MEMBERSHIP, NETLINK_EXT_ACK, NETLINK_GET_STRICT_CHK,
@@ -137,7 +138,7 @@ fn test_autobind_pidns() {
     const CLONE_NEWPID: u64 = 0x2000_0000;
     const CLONE_NEWNET: u64 = 0x4000_0000;
     const SIGCHLD: u64 = 17;
-    let y = hk_syscall::sys_clone(CLONE_NEWPID | CLONE_NEWNET | SIGCHLD, 0, 0, 0, 0);
+    let y = hk_syscall::sys_clone(CLONE_NEWPID | CLONE_NEWNET | SIGCHLD, None, None);
     if y == 0 {
         let fd = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) as i32;
         let any = nladdr(0, 0);
@@ -442,7 +443,7 @@ fn test_getlink() {
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
     r.attr(IFLA_IFNAME, b"lo\0");
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut idx = 0;
     if n > 0 {
@@ -473,7 +474,7 @@ fn test_ack() {
     // Success ACK: error 0, capped, our seq and portid
     let mut r = Req::new(RTM_NEWLINK, NLM_F_ACK, &ifinfo(1, 0, 0));
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut good = false;
     if n > 0 {
@@ -626,7 +627,7 @@ fn route_get(nl: &mut Nl, dst: [u8; 4]) -> Result<(u32, [u8; 4], [u8; 4], u8), i
     let mut r = Req::new(RTM_GETROUTE, 0, &rtmsg(32, 0, 0, 0, 0));
     r.attr(RTA_DST, &dst);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut out = Err(-10000);
     if n > 0 {
@@ -800,7 +801,7 @@ fn wait_notify(mon: &Nl, ty: u16, index: u32) -> bool {
         if !wait_readable(mon.fd, 2000) {
             return false;
         }
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let n = mon.recv(buf, 0);
         if n <= 0 {
             return false;
@@ -845,7 +846,7 @@ fn test_peek_trunc() {
     if full <= 16 || f1 & MSG_TRUNC == 0 {
         return fail_why(N, b"peek|trunc size", full);
     }
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let (got, f2) = recvmsg(nl.fd, &mut buf[..full as usize], 0);
     if got != full || f2 & MSG_TRUNC != 0 {
         return fail_why(N, b"full read", got);
@@ -873,7 +874,8 @@ fn test_peek_dump() {
     if !wait_readable(nl.fd, 5000) {
         return fail_why(N, b"no reply", 0);
     }
-    let (peek, read) = rxbuf().split_at_mut(16384);
+    let buf = &mut *rxbuf();
+    let (peek, read) = buf.split_at_mut(16384);
     let (n1, _) = recvmsg(nl.fd, peek, MSG_PEEK);
     let mut first = (0u16, 0u16);
     each_msg(&peek[..n1.max(0) as usize], &mut |m| {
@@ -1080,7 +1082,7 @@ fn test_overflow() {
     let Some(nl) = Nl::open() else {
         return fail_why(N, b"open", 0);
     };
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let p = buf.as_mut_ptr();
     // SAFETY: the kernel refuses the length before it reads there
     let long = |len| unsafe { Span::new(p, len) };
@@ -1129,7 +1131,7 @@ fn route_dump(nl: &mut Nl, second: bool) -> (u32, bool, i32, i64) {
     }
     let (mut seen, mut done, mut busy, mut parts) = (0u32, false, 0, 0);
     while !(done && (busy != 0 || !second)) && parts < 200 {
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let n = nl.recv(buf, 0);
         if n <= 0 {
             return (seen, done, n as i32, parts);
@@ -1207,14 +1209,12 @@ fn test_dump_resume() {
 }
 
 const PROC_ROUTE_LEN: usize = 65536;
-static mut PROC_ROUTE: [u8; PROC_ROUTE_LEN] = [0; PROC_ROUTE_LEN];
-
 /// /proc/net/route (more than a page with our routes): its length and
 /// how many of our 10.99/16 routes it lists (Destination is the raw
 /// network-order word in hex: little-endian "....630A")
 fn proc_routes() -> (i64, u32) {
-    // SAFETY: single-threaded test program; no other user of the buffer
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(PROC_ROUTE) };
+    let mut mem = Anon::new(PROC_ROUTE_LEN).expect("mmap");
+    let buf = mem.bytes_mut(0, PROC_ROUTE_LEN);
     let n = crate::helpers::read_file(c"/proc/net/route", buf);
     if n <= 0 {
         return (n, 0);
@@ -1241,7 +1241,7 @@ fn lo_mtu(nl: &mut Nl, mtu: u32) -> i32 {
 
 /// Read a monitor without blocking: (ENOBUFS seen first, messages)
 fn drain(fd: i32) -> (bool, i32) {
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let mut first = true;
     let (mut enobufs, mut msgs) = (false, 0);
     loop {
@@ -1474,7 +1474,7 @@ fn test_passcred() {
     }
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(1, 0, 0));
     a.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let (n, c) = recv_creds(a.fd, buf);
     if n <= 0 || c != Some((0, 0, 0)) {
         let pid = c.map_or(-1, |c| c.0 as i64);

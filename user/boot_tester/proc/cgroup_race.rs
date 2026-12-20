@@ -281,12 +281,7 @@ fn clone_into(name: &[u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let args = CloneArgs {
-        flags: 0x2_0000_0000, // CLONE_INTO_CGROUP
-        exit_signal: 17,
-        cgroup: fd as u64,
-        ..CloneArgs::default()
-    };
+    let args = CloneArgs::new(0x2_0000_0000, 17).cgroup(fd as u64);
     let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
     if r == 0 {
         sys_exit(0);
@@ -547,12 +542,7 @@ fn pids_into_cgroup() -> i64 {
         remove_cgroup(cg);
         return 91;
     }
-    let args = CloneArgs {
-        flags: 0x2_0000_0000, // CLONE_INTO_CGROUP
-        exit_signal: 17,
-        cgroup: fd as u64,
-        ..CloneArgs::default()
-    };
+    let args = CloneArgs::new(0x2_0000_0000, 17).cgroup(fd as u64);
     let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
     if r == 0 {
         sys_exit(0);
@@ -690,12 +680,7 @@ fn pids_exit_reap() -> i64 {
 }
 
 fn clone3_into(fd: i64) -> i64 {
-    let args = CloneArgs {
-        flags: 0x2_0000_0000, // CLONE_INTO_CGROUP
-        exit_signal: 17,
-        cgroup: fd as u64,
-        ..CloneArgs::default()
-    };
+    let args = CloneArgs::new(0x2_0000_0000, 17).cgroup(fd as u64);
     let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
     if r == 0 {
         sys_exit(0);

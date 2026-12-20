@@ -13,14 +13,13 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
-use crate::signal::signals::restorer_addr;
 use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use hk_syscall::SigAction;
 use hk_syscall::{
-    SA_RESTORER, sys_close, sys_exit, sys_fork, sys_getpgid, sys_getpgrp, sys_getpid,
-    sys_getpriority, sys_getsid, sys_gettid, sys_kill, sys_pipe2, sys_read, sys_rt_sigaction,
-    sys_rt_sigprocmask, sys_sched_yield, sys_setpgid, sys_setpriority, sys_setsid, sys_wait4,
-    sys_write,
+    sys_close, sys_exit, sys_fork, sys_getpgid, sys_getpgrp, sys_getpid, sys_getpriority,
+    sys_getsid, sys_gettid, sys_kill, sys_pipe2, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
+    sys_sched_yield, sys_setpgid, sys_setpriority, sys_setsid, sys_wait4, sys_write,
 };
 
 const SIGUSR1: u32 = 10;
@@ -41,14 +40,6 @@ const CHECKS: [&[u8]; 6] = [
     b"PGRP_LINKS_SETSID_THREADS",
     b"PGRP_LINKS_PRIO_PGRP",
 ];
-
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
 
 static THREAD: Thread = Thread::new();
 
@@ -116,15 +107,10 @@ fn wait_ready() -> bool {
 /// SIGUSR1 counted by `on_usr1`, unblocked (an earlier test may leave
 /// it blocked; the thread inherits the mask)
 fn catch_usr1() -> bool {
-    let act = SigAction {
-        handler: on_usr1 as *const () as u64,
-        flags: SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
-    };
+    let act = SigAction::new(on_usr1, 0);
     let usr1 = 1u64 << (SIGUSR1 - 1);
-    sys_rt_sigaction(SIGUSR1, &act as *const SigAction as u64, 0, 8) == 0
-        && sys_rt_sigprocmask(SIG_UNBLOCK, &usr1 as *const u64 as u64, 0, 8) == 0
+    sys_rt_sigaction(SIGUSR1, Some(&act), None) == 0
+        && sys_rt_sigprocmask(SIG_UNBLOCK, Some(&usr1), None) == 0
 }
 
 /// The forked child: the failed checks as a bit mask

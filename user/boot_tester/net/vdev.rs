@@ -128,7 +128,7 @@ pub fn get_link_by_name(nl: &mut Nl, name_nul: &[u8]) -> Result<LinkQuery, i32> 
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
     r.attr(IFLA_IFNAME, name_nul);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut err = -19;
     let mut out: Option<LinkQuery> = None;
@@ -1253,7 +1253,7 @@ fn test_operstate_sysfs() {
 fn get_link_by_index(nl: &mut Nl, idx: u32) -> Result<LinkQuery, i32> {
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(idx, 0, 0));
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut err = -19;
     let mut out: Option<LinkQuery> = None;

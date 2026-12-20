@@ -316,7 +316,7 @@ fn test_creds_long() {
     setint(a, SO_SNDBUF, 32768);
     setint(b, SO_PASSCRED, 1);
     // 65536 / 2 - 64 bytes go in the first buffer
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let mut cred = [0u8; 12];
     cred[..4].copy_from_slice(&(sys_getpid() as i32).to_ne_bytes());
     cred[4..8].copy_from_slice(&1234u32.to_ne_bytes());
@@ -348,7 +348,7 @@ fn test_sndtimeo() {
     let tv: [i64; 2] = [1, 0];
     sys_setsockopt(a, SO_SNDTIMEO, &tv);
     // What fits without a reader
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let mut fit = 0;
     loop {
         let r = send(a, &buf[..4096 - 64], MSG_DONTWAIT);

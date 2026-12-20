@@ -102,7 +102,7 @@ fn val64(m: &Msg, ty: u16) -> i64 {
 fn err(nl: &mut Nl, r: &mut Req, f: &mut dyn FnMut(&Msg)) -> (i64, i64) {
     r.set_flags(r.flags() | NLM_F_ACK);
     let seq = nl.send(r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0).max(0) as usize;
     let mut out = (-10000, -1);
     each_msg(&buf[..n], &mut |m| {
@@ -204,7 +204,7 @@ fn getlink_strict(name: &'static [u8]) -> bool {
     };
     let mut get = |r: &mut Req| {
         let seq = nl.send(r);
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let n = nl.recv(buf, 0).max(0) as usize;
         let mut e = -10000;
         each_msg(&buf[..n], &mut |m| {
@@ -248,7 +248,7 @@ fn family(nl: &mut Nl, name: &[u8]) -> u16 {
     let mut r = greq(CTRL, GETFAMILY);
     r.attr(FAMILY_NAME, name);
     nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0).max(0) as usize;
     let mut id = 0;
     each_msg(&buf[..n], &mut |m| {
@@ -335,7 +335,7 @@ fn genl_policy(name: &'static [u8]) -> bool {
     let mut r = greq(CTRL, GETFAMILY);
     r.attr(FAMILY_ID, &CTRL.to_ne_bytes());
     nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0).max(0) as usize;
     each_msg(&buf[..n], &mut |m| {
         let ops = inner(m.attr(4, CTRL_OPS));

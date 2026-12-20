@@ -6,6 +6,8 @@
 //! parity), nonblocking connect with SO_ERROR.
 
 use crate::path::Path;
+use core::sync::atomic::{AtomicU16, Ordering};
+use hk_syscall::Anon;
 use hk_syscall::SYS_SOCKETPAIR;
 use hk_syscall::{
     AF_INET, SO_ERROR, SO_REUSEADDR, SO_REUSEPORT, SO_TYPE, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM,
@@ -320,7 +322,7 @@ fn test_privileged_port() {
     t.done();
 }
 
-static mut SHARED_PORT: u16 = 0;
+static SHARED_PORT: AtomicU16 = AtomicU16::new(0);
 
 /// SO_REUSEPORT shares a port only between sockets of the same owner
 fn test_reuseport_owner() {
@@ -338,9 +340,9 @@ fn test_reuseport_owner() {
     t.eq(b"same uid udp", bind(v, LO, p), 0);
     close(b);
     close(v);
-    unsafe { SHARED_PORT = p };
+    SHARED_PORT.store(p, Ordering::Relaxed);
     fn child() -> u64 {
-        let p = unsafe { SHARED_PORT };
+        let p = SHARED_PORT.load(Ordering::Relaxed);
         let (x, y) = (tcp(), udp());
         setint(x, SO_REUSEPORT, 1);
         setint(y, SO_REUSEPORT, 1);
@@ -468,7 +470,8 @@ fn refused_diag(fd: i32, dead: u16, ev: i16) {
         num(n);
     }
     println(b"");
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(DIAG) };
+    let mut mem = Anon::new(512 * 1024).expect("mmap");
+    let buf = mem.bytes_mut(0, 512 * 1024);
     let n = read_file(c"/proc/sys/net/ipv4/ip_local_port_range", buf);
     print(b"  range: ");
     println(&buf[..n.max(0) as usize]);
@@ -487,8 +490,6 @@ fn refused_diag(fd: i32, dead: u16, ev: i16) {
         }
     }
 }
-
-static mut DIAG: [u8; 512 * 1024] = [0; 512 * 1024];
 
 /// Ports and table entries are released on every close path: a fixed
 /// local port is reusable after (a) a refused connect + close, (b)

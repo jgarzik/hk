@@ -74,7 +74,7 @@ fn create_dummy(nl: &mut Nl, name_nul: &[u8]) -> Option<u32> {
     let mut g = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
     g.attr(IFLA_IFNAME, name_nul);
     let seq = nl.send(&mut g);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut idx = 0u32;
     if n > 0 {
@@ -107,7 +107,7 @@ fn getroute_flow(
         .attr(RTA_SPORT, &sport.to_be_bytes())
         .attr(RTA_DPORT, &dport.to_be_bytes());
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut err = -22;
     let mut out = None;
@@ -346,7 +346,7 @@ fn get_nexthop_req(
     let mut r = Req::new(RTM_GETNEXTHOP, 0, &nhmsg(AF_UNSPEC, 0, 0));
     r.u32(NHA_ID, id);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut err = -22;
     let mut out = None;
@@ -766,7 +766,7 @@ fn create_veth_pair(nl: &mut Nl, name_a: &[u8], name_b: &[u8]) -> Option<(u32, u
         let mut g = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
         g.attr(IFLA_IFNAME, nm);
         let seq = nl.send(&mut g);
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let n = nl.recv(buf, 0);
         let mut idx = 0u32;
         if n > 0 {

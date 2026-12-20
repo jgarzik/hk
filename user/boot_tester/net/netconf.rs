@@ -53,7 +53,7 @@ fn get_one(nl: &mut Nl, i: i32) -> i64 {
     let mut r = Req::new(RTM_GETNETCONF, 0, &family());
     r.attr(IFINDEX, &i.to_ne_bytes());
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0).max(0) as usize;
     let mut out = 0;
     each_msg(&buf[..n], &mut |m| {
@@ -107,7 +107,7 @@ fn event(nl: &Nl, attr: u16) -> Option<(u16, u32, Option<u32>, usize)> {
     if !wait_readable(nl.fd, 200) {
         return None;
     }
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0).max(0) as usize;
     let mut out = None;
     each_msg(&buf[..n], &mut |m| {

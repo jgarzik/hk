@@ -171,7 +171,28 @@ pub struct SigInfo {
     pub _pad: [u8; 128 - 28], // Padding to match Linux size
 }
 
+crate::pod!(SigInfo {
+    si_signo,
+    si_errno,
+    si_code,
+    _pad0,
+    si_pid,
+    si_uid,
+    si_status,
+    _pad
+});
+
 impl SigInfo {
+    pub fn new(signo: u32, code: i32, pid: i32, uid: u32) -> Self {
+        Self {
+            si_signo: signo.cast_signed(),
+            si_code: code,
+            si_pid: pid,
+            si_uid: uid,
+            ..Self::zeroed()
+        }
+    }
+
     /// `si_addr`, which a fault has in place of `si_pid` and `si_uid`
     pub fn si_addr(&self) -> u64 {
         u64::from(self.si_pid.cast_unsigned()) | u64::from(self.si_uid) << 32
@@ -1547,31 +1568,62 @@ pub struct InotifyEvent {
 /// clone_args structure for clone3 syscall (matches Linux struct clone_args)
 ///
 /// The structure is versioned by size, allowing future extensions.
+///
+/// The addresses in it are 0 but for `set_tid`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct CloneArgs {
+pub struct CloneArgs<'a> {
     /// Clone flags (CLONE_* constants)
     pub flags: u64,
-    /// File descriptor for pidfd (CLONE_PIDFD)
-    pub pidfd: u64,
-    /// Address to store child TID in child's memory (CLONE_CHILD_SETTID)
-    pub child_tid: u64,
-    /// Address to store child TID in parent's memory (CLONE_PARENT_SETTID)
-    pub parent_tid: u64,
+    /// CLONE_PIDFD: stays 0
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
     /// Exit signal for child
     pub exit_signal: u64,
-    /// Lowest address of the stack
-    pub stack: u64,
-    /// Size of the stack in bytes
-    pub stack_size: u64,
-    /// TLS pointer for child (CLONE_SETTLS)
-    pub tls: u64,
-    /// Array of PIDs for set_tid feature (not implemented)
-    pub set_tid: u64,
-    /// Size of set_tid array
-    pub set_tid_size: u64,
-    /// Cgroup file descriptor (not implemented)
-    pub cgroup: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+    mem: PhantomData<&'a [i32]>,
+}
+
+impl<'a> CloneArgs<'a> {
+    pub fn new(flags: u64, exit_signal: u64) -> Self {
+        Self {
+            flags,
+            exit_signal,
+            ..Self::default()
+        }
+    }
+
+    /// With these numbers for the child, innermost PID namespace first
+    #[must_use]
+    pub fn set_tid(self, tids: &'a [i32]) -> Self {
+        Self {
+            set_tid: tids.as_ptr() as u64,
+            set_tid_size: tids.len() as u64,
+            ..self
+        }
+    }
+
+    /// Into the cgroup of this descriptor (CLONE_INTO_CGROUP)
+    #[must_use]
+    pub fn cgroup(self, fd: u64) -> Self {
+        Self { cgroup: fd, ..self }
+    }
+
+    /// With NULL for an array of `n` numbers
+    #[must_use]
+    pub fn null_tids(self, n: u64) -> Self {
+        Self {
+            set_tid: 0,
+            set_tid_size: n,
+            ..self
+        }
+    }
 }
 
 /// Size of clone_args version 0 (flags through tls)

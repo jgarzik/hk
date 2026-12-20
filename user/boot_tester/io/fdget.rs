@@ -44,7 +44,7 @@ fn round() -> i64 {
     if dir < 0 {
         return 1;
     }
-    let pid = sys_clone(CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    let pid = sys_clone(CLONE_FILES | SIGCHLD, None, None);
     if pid == 0 {
         sys_exit(grow(dir));
     }

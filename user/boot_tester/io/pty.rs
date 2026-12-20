@@ -17,6 +17,7 @@
 
 use crate::path::Path;
 use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::SigAction;
 
 use crate::harness::{R, check, report_r};
 use crate::io::nonblock::sigaction;
@@ -452,7 +453,7 @@ fn test_ntty_isig() -> R {
             sys_exit(11);
         }
         SIG_COUNT.store(0, Ordering::Relaxed);
-        sigaction(SIGINT, sig_inc as *const () as usize as u64, 0);
+        sigaction(SIGINT, SigAction::new(sig_inc, 0));
         let _ = sys_write(pfd[1] as u64, b"R");
         sys_close(pfd[1] as u64);
 
@@ -525,7 +526,7 @@ fn test_winsz_close() -> R {
                 sys_exit(21);
             }
             SIG_COUNT.store(0, Ordering::Relaxed);
-            sigaction(SIGWINCH, sig_inc as *const () as usize as u64, 0);
+            sigaction(SIGWINCH, SigAction::new(sig_inc, 0));
             let _ = sys_write(pfd[1] as u64, b"R");
             sys_close(pfd[1] as u64);
 

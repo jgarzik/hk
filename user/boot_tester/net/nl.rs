@@ -3,7 +3,8 @@
 //! Ethernet link like `ip link set up; ip addr add 10.0.2.15/24; ip route
 //! add default via 10.0.2.2` on both hk and Linux.
 
-use core::ptr::addr_of_mut;
+use core::ops::{Deref, DerefMut};
+use hk_syscall::Anon;
 use hk_syscall::{IoOut, MsgIn};
 
 use hk_syscall::{
@@ -73,12 +74,27 @@ pub const RTN_UNICAST: u8 = 1;
 pub const RTN_LOCAL: u8 = 2;
 pub const RTN_BROADCAST: u8 = 3;
 
-const RXBUF_LEN: usize = 32768;
-static mut RXBUF: [u8; RXBUF_LEN] = [0; RXBUF_LEN];
+pub const RXBUF_LEN: usize = 32768;
 
-/// The shared receive buffer (single-threaded test program)
-pub fn rxbuf() -> &'static mut [u8] {
-    unsafe { &mut *addr_of_mut!(RXBUF) }
+/// A receive buffer
+pub struct RxBuf(Anon);
+
+impl Deref for RxBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.bytes(0, RXBUF_LEN)
+    }
+}
+
+impl DerefMut for RxBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.0.bytes_mut(0, RXBUF_LEN)
+    }
+}
+
+pub fn rxbuf() -> RxBuf {
+    RxBuf(Anon::new(RXBUF_LEN).expect("mmap"))
 }
 
 /// A request under construction
@@ -301,7 +317,7 @@ impl Nl {
     /// Read until the NLMSG_ERROR for `seq`
     pub fn wait_ack(&mut self, seq: u32) -> i32 {
         for _ in 0..16 {
-            let buf = rxbuf();
+            let buf = &mut *rxbuf();
             let n = self.recv(buf, 0);
             if n <= 0 {
                 return -10000;
@@ -326,7 +342,7 @@ impl Nl {
         let seq = self.send(req);
         let mut count = 0;
         for _ in 0..64 {
-            let buf = rxbuf();
+            let buf = &mut *rxbuf();
             let n = self.recv(buf, 0);
             if n <= 0 {
                 return -10000;
@@ -424,7 +440,7 @@ pub fn first_ether(nl: &mut Nl) -> Option<Link> {
 pub fn get_link(nl: &mut Nl, index: u32) -> Option<Link> {
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(index, 0, 0));
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut out = None;
     if n > 0 {

@@ -39,7 +39,7 @@ fn listener(groups: &[i32]) -> Option<Nl> {
 /// Call `f` for each message on `nl` until none came for `quiet` ms
 fn drain(nl: &Nl, quiet: i32, f: &mut dyn FnMut(&Msg)) {
     while wait_readable(nl.fd, quiet) {
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let n = sys_recv(nl.fd, &mut *buf, MSG_DONTWAIT);
         if n <= 0 {
             return;
@@ -51,7 +51,7 @@ fn drain(nl: &Nl, quiet: i32, f: &mut dyn FnMut(&Msg)) {
 /// u32 attribute `ty` of link `idx`, or -1
 fn link_u32(nl: &mut Nl, idx: u32, ty: u16) -> i64 {
     let seq = nl.send(&mut Req::new(RTM_GETLINK, 0, &ifinfo(idx, 0, 0)));
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut v = -1;
     if n > 0 {

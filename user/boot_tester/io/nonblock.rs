@@ -6,11 +6,12 @@
 //! data written ahead of a close read before EOF.
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::SigAction;
 
 use hk_syscall::{
     AF_INET, F_GETFD, F_GETFL, F_SETFL, FIONBIO, FIONREAD, O_NONBLOCK, SA_RESTART, SA_RESTORER,
-    SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SIGUSR1, SIOCOUTQ, SO_ERROR, SO_RCVTIMEO, SOCK_CLOEXEC,
-    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, sys_accept, sys_accept4, sys_exit, sys_fcntl, sys_fork,
+    SHUT_WR, SIGPIPE, SIGUSR1, SIOCOUTQ, SO_ERROR, SO_RCVTIMEO, SOCK_CLOEXEC, SOCK_DGRAM,
+    SOCK_NONBLOCK, SOCK_STREAM, sys_accept, sys_accept4, sys_exit, sys_fcntl, sys_fork,
     sys_getppid, sys_ioctl, sys_kill, sys_listen, sys_pipe, sys_read, sys_rt_sigaction,
     sys_setsockopt, sys_shutdown, sys_socket, sys_socketpair, sys_wait4, sys_write,
 };
@@ -109,51 +110,23 @@ fn test_rcvtimeo() {
     t.done();
 }
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "C" fn restorer() -> ! {
-    core::arch::naked_asm!("mov rax, 15", "syscall", "ud2")
-}
-
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-unsafe extern "C" fn restorer() -> ! {
-    core::arch::naked_asm!("mov x8, 139", "svc 0", "brk 0")
-}
-
 static HITS: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) extern "C" fn on_sig(_s: i32) {
     HITS.store(HITS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
 }
 
-pub(crate) fn sigaction(sig: u32, handler: u64, flags: u64) {
-    let a = SigAction {
-        handler,
-        flags: flags | SA_RESTORER,
-        restorer: restorer as *const () as u64,
-        mask: 0,
-    };
-    sys_rt_sigaction(sig, &a as *const SigAction as u64, 0, 8);
+pub(crate) fn sigaction(sig: u32, act: SigAction) {
+    sys_rt_sigaction(sig, Some(&act), None);
 }
 
-static mut DEST_PORT: u16 = 0;
-
 /// Child: after 150 ms signal the parent; after 300 ms send it a datagram
-fn signal_then_send() -> ! {
+fn signal_then_send(port: u16) -> ! {
     msleep(150);
     sys_kill(sys_getppid(), SIGUSR1);
     msleep(150);
     let fd = udp();
-    send_to(fd, b"late", LO, unsafe { DEST_PORT }, 0);
+    send_to(fd, b"late", LO, port, 0);
     sys_exit(0)
 }
 
@@ -163,17 +136,16 @@ fn recv_with_signal(flags: u64, timeo_ms: u64) -> i64 {
     if timeo_ms != 0 {
         set_timeo(fd, timeo_ms);
     }
-    unsafe { DEST_PORT = p };
-    sigaction(SIGUSR1, on_sig as *const () as u64, flags);
+    sigaction(SIGUSR1, SigAction::new(on_sig, flags));
     let pid = sys_fork();
     if pid == 0 {
-        signal_then_send();
+        signal_then_send(p);
     }
     let mut buf = [0u8; 8];
     let r = recv(fd, &mut buf, 0);
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    sigaction(SIGUSR1, SIG_DFL, 0);
+    sigaction(SIGUSR1, SigAction::DFL.with(SA_RESTORER));
     close(fd);
     r
 }
@@ -243,11 +215,11 @@ fn test_epipe() {
         if send(c, b"x", MSG_NOSIGNAL) != EPIPE {
             sys_exit(1);
         }
-        sigaction(SIGPIPE, SIG_IGN, 0);
+        sigaction(SIGPIPE, SigAction::IGN.with(SA_RESTORER));
         if send(c, b"x", 0) != EPIPE {
             sys_exit(2);
         }
-        sigaction(SIGPIPE, SIG_DFL, 0);
+        sigaction(SIGPIPE, SigAction::DFL.with(SA_RESTORER));
         send(c, b"x", 0);
         sys_exit(3);
     }
@@ -285,8 +257,6 @@ fn test_tcp_accept() {
     t.done();
 }
 
-static mut PEER_FD: i32 = -1;
-
 /// TCP receive flags: MSG_PEEK leaves data queued; MSG_WAITALL waits
 /// for the whole request across several sends (from a child)
 fn test_tcp_recv_flags() {
@@ -297,12 +267,11 @@ fn test_tcp_recv_flags() {
     let mut buf = [0u8; 16];
     t.eq(b"peek", recv(s, &mut buf, MSG_PEEK), 4);
     t.eq(b"after peek", recv(s, &mut buf, 0), 4);
-    unsafe { PEER_FD = c };
     let pid = sys_fork();
     if pid == 0 {
         for chunk in [b"0123", b"4567", b"89ab"] {
             msleep(50);
-            send(unsafe { PEER_FD }, chunk, 0);
+            send(c, chunk, 0);
         }
         sys_exit(0);
     }

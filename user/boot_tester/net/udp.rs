@@ -3,6 +3,7 @@
 //! rules, receive buffer bounds, control messages, broadcast permission,
 //! poll/epoll readiness. The eth0 DNS exchange is in netdev.rs.
 
+use hk_syscall::Anon;
 use hk_syscall::{
     EPOLL_CTL_ADD, EPOLLIN, EpollEvent, IP_PKTINFO, IP_RECVTOS, IP_RECVTTL, IP_TOS, IP_TTL, POLLIN,
     SHUT_RD, SO_BROADCAST, SO_PEEK_OFF, SO_RCVBUF, SO_REUSEADDR, SO_REUSEPORT, SO_RXQ_OVFL,
@@ -173,12 +174,12 @@ fn test_dontwait() {
     t.done();
 }
 
-static mut BIG: [u8; 65600] = [0x5a; 65600];
-
 /// The largest datagram (65507) goes through lo; one byte more EMSGSIZE
 fn test_sizes() {
     let mut t = T::new(b"UDP_SIZES");
-    let big = unsafe { &mut *core::ptr::addr_of_mut!(BIG) };
+    let mut mem = Anon::new(65600).expect("mmap");
+    let big = mem.bytes_mut(0, 65600);
+    big.fill(0x5a);
     let (a, _) = udp_lo();
     let (b, pb) = udp_lo();
     t.eq(b"65508", send_to(a, &big[..65508], LO, pb, 0), EMSGSIZE);

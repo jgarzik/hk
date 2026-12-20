@@ -20,12 +20,12 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{linux_at_least, msleep, print, println, skip};
-use crate::signal::signals::restorer_addr;
 use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use hk_syscall::SigAction;
 use hk_syscall::{
-    O_EXCL, P_PIDFD, POLLIN, PollFd, SA_RESTORER, WEXITED, sys_close, sys_exit, sys_fork,
-    sys_getpid, sys_gettid, sys_pidfd_open, sys_pidfd_send_signal, sys_pipe2, sys_poll, sys_read,
+    O_EXCL, P_PIDFD, POLLIN, PollFd, WEXITED, sys_close, sys_exit, sys_fork, sys_getpid,
+    sys_gettid, sys_pidfd_open, sys_pidfd_send_signal, sys_pipe2, sys_poll, sys_read,
     sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_sched_yield, sys_setpgid,
     sys_wait4, sys_waitid, sys_write,
 };
@@ -52,14 +52,6 @@ const CHECKS: [&[u8]; 6] = [
     b"PIDFD_THREAD_SIGNAL_PGRP",
     b"PIDFD_THREAD_WAITID",
 ];
-
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
 
 static THREAD: Thread = Thread::new();
 
@@ -105,12 +97,12 @@ extern "C" fn on_usr1(_sig: i32) {
 /// The second thread: SIGUSR1 blocked, sleep until the main thread's
 /// byte, then record what is pending and exit
 extern "C" fn thread(fd: u64) -> ! {
-    sys_rt_sigprocmask(SIG_BLOCK, &USR1 as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&USR1), None);
     READY.store(1, Ordering::SeqCst);
     let mut b = 0u8;
     while sys_read(fd, &mut b) != 1 {}
     let mut set = 0u64;
-    sys_rt_sigpending(&mut set as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut set);
     T_PENDING.store(set as i64, Ordering::SeqCst);
     sys_exit(0)
 }
@@ -146,14 +138,9 @@ fn reaped(fd: i64) -> i64 {
 
 /// SIGUSR1 caught by `on_usr1` and unblocked in the calling thread
 fn catch_usr1() -> bool {
-    let act = SigAction {
-        handler: on_usr1 as *const () as u64,
-        flags: SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
-    };
-    sys_rt_sigaction(SIGUSR1, &act as *const SigAction as u64, 0, 8) == 0
-        && sys_rt_sigprocmask(SIG_UNBLOCK, &USR1 as *const u64 as u64, 0, 8) == 0
+    let act = SigAction::new(on_usr1, 0);
+    sys_rt_sigaction(SIGUSR1, Some(&act), None) == 0
+        && sys_rt_sigprocmask(SIG_UNBLOCK, Some(&USR1), None) == 0
 }
 
 /// pidfd_send_signal(fd, SIGUSR1, flags)

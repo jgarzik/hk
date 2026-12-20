@@ -40,6 +40,7 @@ use hk_syscall::{
     sys_pidfd_getfd, sys_pidfd_open, sys_pidfd_send_signal, sys_pipe2, sys_poll, sys_ptrace,
     sys_read, sys_rt_sigaction, sys_setrlimit, sys_wait4, sys_waitid, sys_write,
 };
+use hk_syscall::{SigAction, clone_raw};
 
 /// Run all pidfd tests
 pub fn run_tests() {
@@ -385,9 +386,8 @@ fn test_pidfd_poll_autoreap() {
 /// reaped at its exit, is readable within 2 s; else a code
 fn autoreap_poll() -> i32 {
     const SIGCHLD: u32 = 17;
-    const SIG_IGN: u64 = 1;
-    let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
-    sys_rt_sigaction(SIGCHLD, ign.as_ptr() as u64, 0, 8);
+    let ign = SigAction::IGN;
+    sys_rt_sigaction(SIGCHLD, Some(&ign), None);
     let mut go = [0i32; 2];
     sys_pipe2(&mut go, 0);
     let c = sys_fork();
@@ -598,7 +598,7 @@ fn test_clone_pidfd_legacy() {
     const FD_CLOEXEC: i64 = 1;
     let mut both: i32 = -1;
     let flags = CLONE_PIDFD | CLONE_PARENT_SETTID | SIGCHLD;
-    let r = sys_clone(flags, 0, (&raw mut both) as u64, 0, 0);
+    let r = sys_clone(flags, Some(&mut both), None);
     if r == 0 {
         sys_exit(0);
     }
@@ -606,7 +606,7 @@ fn test_clone_pidfd_legacy() {
         sys_wait4(r, None, 0, None);
     }
     let mut pidfd: i32 = -1;
-    let pid = sys_clone(CLONE_PIDFD | SIGCHLD, 0, (&raw mut pidfd) as u64, 0, 0);
+    let pid = sys_clone(CLONE_PIDFD | SIGCHLD, Some(&mut pidfd), None);
     if pid == 0 {
         sys_exit(7);
     }
@@ -682,15 +682,12 @@ fn clone_pidfd_efault() -> i32 {
     };
     let free = lowest();
     // An address no mapping covers
-    let bad = sys_clone(CLONE_PIDFD | SIGCHLD, 0, 8, 0, 0);
+    // SAFETY: its own memory; the kernel refuses the address
+    let bad = unsafe { clone_raw(CLONE_PIDFD | SIGCHLD, 0, 8, 0, 0) };
     if bad == 0 {
         sys_exit(0);
     }
-    let args = CloneArgs {
-        flags: CLONE_PIDFD,
-        exit_signal: SIGCHLD,
-        ..CloneArgs::default()
-    };
+    let args = CloneArgs::new(CLONE_PIDFD, SIGCHLD);
     let null = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
     if null == 0 {
         sys_exit(0);

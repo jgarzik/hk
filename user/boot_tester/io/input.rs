@@ -5,10 +5,11 @@
 use crate::path::Path;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::SigAction;
 
 use hk_syscall::{
     Deep, In, Int, Ioctl, KDGKBMODE, Name, O_NONBLOCK, O_RDWR, Out, POLLERR, POLLHUP, POLLIN,
-    PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, TCFLSH, Timespec, UI_DEV_CREATE, UI_DEV_DESTROY,
+    PollFd, SIG_SETMASK, SIG_UNBLOCK, TCFLSH, Timespec, UI_DEV_CREATE, UI_DEV_DESTROY,
     UI_SET_EVBIT, VT_ACTIVATE, VT_WAITACTIVE, cmds, sys_close, sys_delete_module, sys_ioctl,
     sys_ioctl_deep, sys_nanosleep, sys_open, sys_poll, sys_read, sys_reboot_ret, sys_rt_sigaction,
     sys_rt_sigprocmask, sys_write,
@@ -16,7 +17,6 @@ use hk_syscall::{
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, print, println, run_modprobe};
-use crate::signal::signals::restorer_addr;
 
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
@@ -823,15 +823,6 @@ struct KbdRepeat {
     period: i32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
 static CAD_SIGINT_HITS: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn on_cad_sigint(_: i32) {
@@ -1303,30 +1294,10 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         // 6. Ctrl+Alt+Del with CAD_OFF delivers SIGINT to PID 1
         let mut old_mask: u64 = 0;
         let unblock: u64 = 1u64 << (SIGINT - 1);
-        let _ = sys_rt_sigprocmask(
-            SIG_UNBLOCK,
-            &unblock as *const u64 as u64,
-            &mut old_mask as *mut u64 as u64,
-            8,
-        );
-        let mut old_act = SigAction {
-            handler: 0,
-            flags: 0,
-            restorer: 0,
-            mask: 0,
-        };
-        let new_act = SigAction {
-            handler: on_cad_sigint as *const () as u64,
-            flags: SA_RESTORER,
-            restorer: restorer_addr(),
-            mask: 0,
-        };
-        let _ = sys_rt_sigaction(
-            SIGINT,
-            &new_act as *const SigAction as u64,
-            &mut old_act as *mut SigAction as u64,
-            8,
-        );
+        let _ = sys_rt_sigprocmask(SIG_UNBLOCK, Some(&unblock), Some(&mut old_mask));
+        let mut old_act = SigAction::DFL;
+        let new_act = SigAction::new(on_cad_sigint, 0);
+        let _ = sys_rt_sigaction(SIGINT, Some(&new_act), Some(&mut old_act));
         CAD_SIGINT_HITS.store(0, Ordering::Relaxed);
 
         let cad_r = sys_reboot_ret(
@@ -1363,8 +1334,8 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             LINUX_REBOOT_MAGIC2,
             LINUX_REBOOT_CMD_CAD_ON,
         );
-        let _ = sys_rt_sigaction(SIGINT, &old_act as *const SigAction as u64, 0, 8);
-        let _ = sys_rt_sigprocmask(SIG_SETMASK, &old_mask as *const u64 as u64, 0, 8);
+        let _ = sys_rt_sigaction(SIGINT, Some(&old_act), None);
+        let _ = sys_rt_sigprocmask(SIG_SETMASK, Some(&old_mask), None);
         cad_res
     })();
 

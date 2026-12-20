@@ -12,6 +12,7 @@
 //! - NL_DUMP_TOOBIG: an object larger than a part ends the dump with
 //!   EMSGSIZE in NLMSG_DONE; a reader with a larger buffer gets it all
 
+use hk_syscall::Anon;
 use hk_syscall::{BPF_K, BPF_RET, bpf_stmt, sys_attach_filter};
 use hk_syscall::{NETLINK_ADD_MEMBERSHIP, sys_recv, sys_sendto, sys_setsockopt};
 
@@ -140,7 +141,7 @@ fn parts(name: &'static [u8]) -> bool {
     for _ in 0..2 {
         dump_routes(&mut nl);
         s = Seen::new();
-        let max = s.rest(&nl, rxbuf().len());
+        let max = s.rest(&nl, crate::net::nl::RXBUF_LEN);
         t.ok(b"parts grow", max > PAGE as i64, max);
         t.eq(b"all again", s.count(0..COUNT, 1), COUNT as i64);
     }
@@ -238,7 +239,7 @@ fn filter(name: &'static [u8]) -> bool {
     let r = sys_attach_filter(nl.fd, &prog);
     t.eq(b"attach", r, 0);
     nl.send(&mut Req::new(RTM_GETLINK, NLM_F_DUMP, &ifinfo(0, 0, 0)));
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = sys_recv(nl.fd, &mut *buf, MSG_DONTWAIT);
     t.eq(b"nothing passes", n, EAGAIN);
     !t.failed()
@@ -264,9 +265,8 @@ const GROUP: u32 = 10000;
 /// Send `head` with an attribute `ty` of `n` 8-byte records `rec` makes,
 /// too long for a `Req`: the kernel's answer
 fn big_req(nl: &mut Nl, head: &mut Req, ty: u16, n: u32, rec: &dyn Fn(u32) -> [u8; 8]) -> i64 {
-    static mut BIG: [u8; 40 * 1024] = [0; 40 * 1024];
-    // SAFETY: single-threaded test program; no other user of the buffer
-    let buf = unsafe { &mut *(&raw mut BIG) };
+    let mut mem = Anon::new(40 * 1024).expect("mmap");
+    let buf = mem.bytes_mut(0, 40 * 1024);
     head.set_flags(head.flags() | NLM_F_ACK);
     let h = head.bytes(1);
     let at = h.len();
@@ -382,7 +382,7 @@ fn big_route_dumps(t: &mut T, cfg: &mut Nl) {
     t.eq(b"route does not fit", end, EMSGSIZE);
     t.ok(b"what came before", n == 1 && size == 0, n);
     // The buffer is now known to be large only after the first read
-    let (end, n, size) = dump(&mut nl, rxbuf().len());
+    let (end, n, size) = dump(&mut nl, crate::net::nl::RXBUF_LEN);
     t.eq(b"all routes", end, 0);
     t.ok(b"its hops", n > 1 && size == BYTES, size);
 
@@ -396,9 +396,9 @@ fn big_route_dumps(t: &mut T, cfg: &mut Nl) {
         t.ok(b"open", false, 0);
         return;
     };
-    let (end, n, _) = dump(&mut nl, rxbuf().len());
+    let (end, n, _) = dump(&mut nl, crate::net::nl::RXBUF_LEN);
     t.ok(b"first part", end == EMSGSIZE && n == 0, end);
-    let (end, _, size) = dump(&mut nl, rxbuf().len());
+    let (end, _, size) = dump(&mut nl, crate::net::nl::RXBUF_LEN);
     t.ok(b"then all", end == 0 && size == BYTES, end);
 }
 
@@ -436,10 +436,16 @@ fn no_attribute_holds(t: &mut T, cfg: &mut Nl) {
     let mut r = big_route();
     r.u32(RTA_NH_ID, GROUP + 1);
     t.eq(b"largest route", cfg.ack(&mut r).into(), 0);
-    t.eq(b"listener told", nl.recv(rxbuf(), 0), EMSGSIZE);
+    t.eq(b"listener told", nl.recv(&mut rxbuf(), 0), EMSGSIZE);
     for _ in 0..2 {
         let mut r = Req::new(RTM_GETROUTE, 0, &rtmsg(0, 0, 0, 0, 0));
-        let (end, ..) = dump_big(&mut nl, &mut r, rxbuf().len(), 12, RTA_MULTIPATH);
+        let (end, ..) = dump_big(
+            &mut nl,
+            &mut r,
+            crate::net::nl::RXBUF_LEN,
+            12,
+            RTA_MULTIPATH,
+        );
         t.eq(b"largest dumped", end, EMSGSIZE);
     }
 }
@@ -465,7 +471,7 @@ fn too_big(name: &'static [u8]) -> bool {
     let (end, n, _) = dump(&mut nl, PAGE);
     t.eq(b"group does not fit", end, EMSGSIZE);
     t.eq(b"nexthops before it", n, HOPS.into());
-    let (end, n, size) = dump(&mut nl, rxbuf().len());
+    let (end, n, size) = dump(&mut nl, crate::net::nl::RXBUF_LEN);
     t.eq(b"all nexthops", end, 0);
     t.eq(b"and the group", n, i64::from(HOPS) + 1);
     t.eq(b"its members", size, i64::from(HOPS) * 8);

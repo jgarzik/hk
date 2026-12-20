@@ -131,7 +131,7 @@ pub fn for_each_attr(b: &[u8], mut f: impl FnMut(u16, &[u8])) {
 
 /// Read single unicast reply or NLMSG_ERROR
 pub fn genl_recv_one(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<bool, i32> {
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = sys_recv(fd, &mut *buf, 0);
     if n <= 0 {
         return Err(n as i32);
@@ -161,7 +161,7 @@ pub fn genl_recv_one(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<bool,
 
 pub fn genl_recv_dump(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<usize, i32> {
     let mut count = 0usize;
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     loop {
         let n = sys_recv(fd, &mut *buf, 0);
         if n <= 0 {

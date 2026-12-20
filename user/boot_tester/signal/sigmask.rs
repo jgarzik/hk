@@ -13,40 +13,29 @@
 
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
-use crate::signal::signals::restorer_addr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use hk_syscall::{
-    EpollEvent, PollFd, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIG_DFL, SIG_SETMASK, SIGUSR1, SIGUSR2,
-    Timespec, sys_close, sys_epoll_create1, sys_epoll_pwait, sys_getpid, sys_gettid, sys_pipe,
-    sys_ppoll, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigsuspend,
-    sys_tgkill,
+    EpollEvent, PollFd, SIG_BLOCK, SIG_SETMASK, SIGUSR1, SIGUSR2, Timespec, sys_close,
+    sys_epoll_create1, sys_epoll_pwait, sys_getpid, sys_gettid, sys_pipe, sys_ppoll,
+    sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigsuspend, sys_tgkill,
 };
+use hk_syscall::{SigAction, SigInfo};
 
 const EINTR: i64 = -4;
 const EINVAL: i64 = -22;
 const USR1: u64 = 1 << (SIGUSR1 - 1);
 const USR2: u64 = 1 << (SIGUSR2 - 1);
 
-#[repr(C)]
-struct SigAct {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
 /// Bit per signal whose handler ran
-static mut HANDLED: u64 = 0;
+static HANDLED: AtomicU64 = AtomicU64::new(0);
 /// The blocked mask the last handler ran under
-static mut HANDLER_MASK: u64 = 0;
+static HANDLER_MASK: AtomicU64 = AtomicU64::new(0);
 
-extern "C" fn handler(signo: i32, _info: *const u8, _uc: *const u8) {
+extern "C" fn handler(signo: i32, _info: &SigInfo, _uc: *mut u8) {
     let mut mask: u64 = 0;
-    sys_rt_sigprocmask(SIG_BLOCK, 0, &mut mask as *mut u64 as u64, 8);
-    unsafe {
-        let h = core::ptr::read_volatile(&raw const HANDLED);
-        core::ptr::write_volatile(&raw mut HANDLED, h | 1 << (signo - 1));
-        core::ptr::write_volatile(&raw mut HANDLER_MASK, mask);
-    }
+    sys_rt_sigprocmask(SIG_BLOCK, None, Some(&mut mask));
+    HANDLED.store(handled() | 1 << (signo - 1), Ordering::Relaxed);
+    HANDLER_MASK.store(mask, Ordering::Relaxed);
 }
 
 pub fn run_tests() {
@@ -66,17 +55,10 @@ fn test_sigkill_unblockable() {
     const T: &[u8] = b"SIGKILL_UNBLOCKABLE";
     const SIGKILL: u32 = 9;
     const SIGSTOP: u32 = 19;
-    unsafe {
-        core::ptr::write_volatile(&raw mut HANDLED, 0);
-        core::ptr::write_volatile(&raw mut HANDLER_MASK, 0);
-    }
-    let act = SigAct {
-        handler: handler as *const () as u64,
-        flags: SA_SIGINFO | SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: u64::MAX, // ask to block everything, including KILL/STOP
-    };
-    sys_rt_sigaction(SIGUSR1, &act as *const SigAct as u64, 0, 8);
+    HANDLED.store(0, Ordering::Relaxed);
+    HANDLER_MASK.store(0, Ordering::Relaxed);
+    let act = SigAction::info(handler, 0).mask(u64::MAX);
+    sys_rt_sigaction(SIGUSR1, Some(&act), None);
     raise(SIGUSR1);
     let m = handler_mask();
     uncatch();
@@ -91,61 +73,44 @@ fn test_sigkill_unblockable() {
 }
 
 fn handled() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const HANDLED) }
+    HANDLED.load(Ordering::Relaxed)
 }
 
 fn handler_mask() -> u64 {
-    unsafe { core::ptr::read_volatile(&raw const HANDLER_MASK) }
+    HANDLER_MASK.load(Ordering::Relaxed)
 }
 
 /// Install the handler for SIGUSR1/SIGUSR2 and clear the record
 fn catch() {
-    unsafe {
-        core::ptr::write_volatile(&raw mut HANDLED, 0);
-        core::ptr::write_volatile(&raw mut HANDLER_MASK, 0);
-    }
-    let act = SigAct {
-        handler: handler as *const () as u64,
-        flags: SA_SIGINFO | SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
-    };
-    sys_rt_sigaction(SIGUSR1, &act as *const SigAct as u64, 0, 8);
-    sys_rt_sigaction(SIGUSR2, &act as *const SigAct as u64, 0, 8);
+    HANDLED.store(0, Ordering::Relaxed);
+    HANDLER_MASK.store(0, Ordering::Relaxed);
+    let act = SigAction::info(handler, 0);
+    sys_rt_sigaction(SIGUSR1, Some(&act), None);
+    sys_rt_sigaction(SIGUSR2, Some(&act), None);
 }
 
 /// Back to SIG_DFL for SIGUSR1/SIGUSR2
 fn uncatch() {
-    let act = SigAct {
-        handler: SIG_DFL,
-        flags: 0,
-        restorer: 0,
-        mask: 0,
-    };
-    sys_rt_sigaction(SIGUSR1, &act as *const SigAct as u64, 0, 8);
-    sys_rt_sigaction(SIGUSR2, &act as *const SigAct as u64, 0, 8);
+    let act = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR1, Some(&act), None);
+    sys_rt_sigaction(SIGUSR2, Some(&act), None);
 }
 
 fn set_mask(mask: u64) -> u64 {
     let mut old: u64 = 0;
-    sys_rt_sigprocmask(
-        SIG_SETMASK,
-        &mask as *const u64 as u64,
-        &mut old as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&mask), Some(&mut old));
     old
 }
 
 fn get_mask() -> u64 {
     let mut cur: u64 = 0;
-    sys_rt_sigprocmask(SIG_BLOCK, 0, &mut cur as *mut u64 as u64, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, None, Some(&mut cur));
     cur
 }
 
 fn pending() -> u64 {
     let mut set: u64 = 0;
-    sys_rt_sigpending(&mut set as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut set);
     set
 }
 
@@ -263,7 +228,7 @@ fn test_sigsuspend_restore() {
     let orig = set_mask(USR1 | USR2);
     raise(SIGUSR1);
     // Suspend with only USR2 blocked: USR1 runs its handler at once
-    let r = sys_rt_sigsuspend(&USR2 as *const u64 as u64, 8);
+    let r = sys_rt_sigsuspend(&USR2);
     let got = handled();
     let hmask = handler_mask();
     let after = get_mask();

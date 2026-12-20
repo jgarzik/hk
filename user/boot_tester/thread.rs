@@ -1,7 +1,7 @@
 //! Threads and other tasks that share this process's memory
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::helpers::cas;
 use crate::net::sk::now_ms;
@@ -160,3 +160,22 @@ pub const THREAD_FLAGS: u64 = CLONE_VM
     | CLONE_THREAD
     | CLONE_SYSVSEM
     | CLONE_CHILD_CLEARTID;
+
+/// Words a signal handler or another task leaves for the test
+pub struct Words<const N: usize>([AtomicU64; N]);
+
+impl<const N: usize> Words<N> {
+    pub const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; N])
+    }
+
+    pub fn set(&self, v: [u64; N]) {
+        for (w, v) in self.0.iter().zip(v) {
+            w.store(v, Ordering::Release);
+        }
+    }
+
+    pub fn get(&self) -> [u64; N] {
+        core::array::from_fn(|i| self.0[i].load(Ordering::Acquire))
+    }
+}

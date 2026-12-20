@@ -108,7 +108,7 @@ fn next_about(nl: &Nl, ip: [u8; 4], ms: i32) -> Option<Nd> {
             left -= 100;
             continue;
         }
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let n = nl.recv(buf, 0);
         if n <= 0 {
             return None;
@@ -172,7 +172,7 @@ pub fn get(nl: &mut Nl, ifindex: u32, ntf: u8, ip: [u8; 4]) -> Result<Nd, i64> {
     let mut r = Req::new(RTM_GETNEIGH, 0, &ndmsg(ifindex, 0, ntf));
     r.attr(NDA_DST, &ip);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut out = Err(-10000);
     if n > 0 {

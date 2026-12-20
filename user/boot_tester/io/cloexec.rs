@@ -56,7 +56,7 @@ fn exec_fdcheck() -> ! {
 fn test_exec(name: &[u8], shared: bool) {
     let pid = if shared {
         setup_fds();
-        sys_clone(CLONE_FILES | SIGCHLD, 0, 0, 0, 0)
+        sys_clone(CLONE_FILES | SIGCHLD, None, None)
     } else {
         sys_fork()
     };
