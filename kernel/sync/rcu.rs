@@ -222,6 +222,10 @@ pub fn synchronize() {
         STARTED.load(Ordering::Acquire),
         "synchronize_rcu before rcu_gp"
     );
+    // The caller's unlink must be visible before sampling GP_SEQ so a
+    // grace period already in flight cannot finish without ordering
+    // readers against the unlink (Linux smp_mb in synchronize_rcu).
+    fence(Ordering::SeqCst);
     let want = snap(GP_SEQ.load(Ordering::Acquire));
     GP_REQ.fetch_max(want, Ordering::SeqCst);
     GP_KICK.wake_all();
