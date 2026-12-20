@@ -84,10 +84,9 @@ static GLOBAL_MUTEX: Mutex<()> = Mutex::new(());
 /// The expedited commands make the CPUs that matter run a full barrier
 /// (an IPI, waited for), as in Linux: PRIVATE the CPUs running the
 /// caller's address space, GLOBAL_EXPEDITED those running a registered
-/// one. MEMBARRIER_CMD_GLOBAL is Linux's synchronize_rcu; hk has no
-/// RCU, so it interrupts every CPU running a user address space and
-/// then sleeps a tick under its own pacing mutex, which keeps it as slow
-/// as a grace period and bounds the IPIs any caller can cause.
+/// one. MEMBARRIER_CMD_GLOBAL interrupts every CPU running a user
+/// address space and sleeps a tick under its own pacing mutex, bounding
+/// the IPIs any caller can cause.
 pub fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> KernelResult<i64> {
     let flags_ok = match cmd {
         MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ => flags == 0 || flags == MEMBARRIER_CMD_FLAG_CPU,

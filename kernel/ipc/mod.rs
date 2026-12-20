@@ -16,9 +16,10 @@
 //!
 //! Lock ordering (outermost to innermost):
 //! ```text
-//! IpcIds.inner (RwLock) - protects ID table
-//!   └─ KernIpcPerm.lock (Mutex) - protects object state
-//!       └─ Per-object data locks (e.g., message queues)
+//! IpcIds.rwsem (RwSem) - serializes ipcget, IPC_RMID, IPC_SET
+//!   └─ IpcIds.inner (RwLock) - protects ID and key tables
+//!       └─ Per-object locks (MsgQueue.q, ShmidKernel.state, SemArray.global)
+//!           └─ KernIpcPerm.lock (Mutex leaf) - protects permissions/ownership
 //! ```
 //!
 //! ## References
