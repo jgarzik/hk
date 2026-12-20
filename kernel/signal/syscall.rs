@@ -630,7 +630,12 @@ fn sas_new(alt: &AltStack, new: &UserStack, user_sp: u64) -> KernelResult<AltSta
 
 /// signalfd4(fd, mask, sizemask, flags): a new signalfd (`fd` -1) or a
 /// new mask for the signalfd `fd`; the descriptor
-pub fn sys_signalfd4(fd: i32, mask: UserPtr<u64>, sizemask: u64, flags: i32) -> KernelResult<i32> {
+pub fn sys_signalfd4(
+    fd: i32,
+    mask: UserPtr<u64>,
+    sizemask: u64,
+    flags: i32,
+) -> KernelResult<crate::task::Fd> {
     use crate::io::signalfd::{create_signalfd, get_signalfd, sfd_flags};
     if sizemask != 8 {
         return Err(KernelError::InvalidArgument);
@@ -646,6 +651,7 @@ pub fn sys_signalfd4(fd: i32, mask: UserPtr<u64>, sizemask: u64, flags: i32) -> 
             crate::time::time_syscall::cloexec(flags & sfd_flags::SFD_CLOEXEC != 0),
         );
     }
+    let fd = crate::task::Fd::from_raw(fd);
     let file = crate::fs::io::fget(fd)?;
     let signalfd = get_signalfd(&file).ok_or(KernelError::InvalidArgument)?; // not a signalfd
     signalfd.update_mask(mask);
@@ -654,6 +660,6 @@ pub fn sys_signalfd4(fd: i32, mask: UserPtr<u64>, sizemask: u64, flags: i32) -> 
 
 /// signalfd(fd, mask, flags): signalfd4 with an 8-byte mask (x86-64
 /// only)
-pub fn sys_signalfd(fd: i32, mask: UserPtr<u64>, flags: i32) -> KernelResult<i32> {
+pub fn sys_signalfd(fd: i32, mask: UserPtr<u64>, flags: i32) -> KernelResult<crate::task::Fd> {
     sys_signalfd4(fd, mask, 8, flags)
 }

@@ -738,7 +738,7 @@ pub fn sys_mq_open(
     oflag: i32,
     mode: u32,
     attr_ptr: UserPtr<MqAttr>,
-) -> KernelResult<i32> {
+) -> KernelResult<crate::task::Fd> {
     // Longer than NAME_MAX: ENAMETOOLONG (Linux: the lookup of the
     // name in the mqueue root)
     let name = strncpy_from_user(name_ptr.addr(), NAME_MAX + 1)?;
@@ -844,7 +844,7 @@ fn mq_deadline(abs: UserPtr<[i64; 2]>) -> KernelResult<Option<u64>> {
 
 /// mq_timedsend - send a message to a queue
 pub fn sys_mq_timedsend(
-    mqdes: i32,
+    mqdes: crate::task::Fd,
     msg_ptr: UserPtr<u8>,
     msg_len: usize,
     msg_prio: u32,
@@ -886,7 +886,7 @@ pub fn sys_mq_timedsend(
 
 /// mq_timedreceive - receive a message from a queue
 pub fn sys_mq_timedreceive(
-    mqdes: i32,
+    mqdes: crate::task::Fd,
     msg_ptr: UserPtr<u8>,
     msg_len: usize,
     prio_ptr: UserPtr<u32>,
@@ -924,7 +924,7 @@ pub fn sys_mq_timedreceive(
 }
 
 /// mq_notify - register for notification
-pub fn sys_mq_notify(mqdes: i32, sevp_ptr: UserPtr<SigEvent>) -> KernelResult<()> {
+pub fn sys_mq_notify(mqdes: crate::task::Fd, sevp_ptr: UserPtr<SigEvent>) -> KernelResult<()> {
     // The sigevent is read and checked before the descriptor is looked
     // up (Linux sys_mq_notify, do_mq_notify)
     let kind = if sevp_ptr.is_null() {
@@ -1010,7 +1010,7 @@ fn notify_event(sev: SigEvent) -> KernelResult<MqNotifyKind> {
 
 /// mq_getsetattr - get/set message queue attributes
 pub fn sys_mq_getsetattr(
-    mqdes: i32,
+    mqdes: crate::task::Fd,
     newattr_ptr: UserPtr<MqAttr>,
     oldattr_ptr: UserPtr<MqAttr>,
 ) -> KernelResult<()> {

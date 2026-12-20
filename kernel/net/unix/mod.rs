@@ -1034,7 +1034,7 @@ impl UnixSock {
         let p = self.path.lock().clone();
         let p = p.ok_or(KernelError::NotFound)?;
         let f = crate::fs::open::file_open_root(&p, crate::fs::flags::O_PATH)?;
-        crate::net::syscall::fd_install(f, true)
+        crate::net::syscall::fd_install(f, true).map(crate::task::Fd::raw)
     }
 
     /// Linux unix_inq_len: EINVAL on a listener; a stream's unread

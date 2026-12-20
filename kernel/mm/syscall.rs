@@ -167,7 +167,7 @@ pub fn sys_mmap(
 
     // Get file if not anonymous
     let file: Option<FileRef> = if !is_anonymous {
-        Some(crate::fs::io::fget(fd)?)
+        Some(crate::fs::io::fget(crate::task::Fd::from_raw(fd))?)
     } else {
         None
     };

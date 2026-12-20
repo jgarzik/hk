@@ -99,7 +99,7 @@ fn alloc_name(uname: UserPtr<u8>) -> Result<Vec<u8>, KernelError> {
 /// memfd_create(name, flags): a new memfd's descriptor (Linux
 /// SYSCALL_DEFINE2(memfd_create)); MFD_HUGETLB is ENOSYS (no hugetlbfs,
 /// as Linux hugetlb_file_setup without CONFIG_HUGETLBFS)
-pub fn sys_memfd_create(uname: UserPtr<u8>, flags: u32) -> KernelResult<i32> {
+pub fn sys_memfd_create(uname: UserPtr<u8>, flags: u32) -> KernelResult<crate::task::Fd> {
     let flags = sanitize(flags)?;
     let name = alloc_name(uname)?;
     if flags & MFD_HUGETLB != 0 {

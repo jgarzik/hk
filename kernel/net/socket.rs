@@ -706,7 +706,8 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             if sk.filter_locked() {
                 return Err(KernelError::NotPermitted);
             }
-            let (prog, prog_type) = crate::bpf::fd::get_bpf_prog_info_from_fd(val)?;
+            let (prog, prog_type) =
+                crate::bpf::fd::get_bpf_prog_info_from_fd(crate::task::Fd::from_raw(val))?;
             if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
                 return Err(KernelError::InvalidArgument);
             }
@@ -988,7 +989,7 @@ pub fn put_opt(
 ) -> Result<(), KernelError> {
     let b = match out {
         OptOut::Fd(fd, file) => {
-            put_opt(OptOut::Int(fd.fd()), val, lenp, len)?;
+            put_opt(OptOut::Int(fd.fd().raw()), val, lenp, len)?;
             fd.install(file);
             return Ok(());
         }

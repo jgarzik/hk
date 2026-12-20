@@ -815,7 +815,7 @@ pub fn get_eventpoll(file: &File) -> Option<Arc<Eventpoll>> {
 // ============================================================================
 
 /// sys_epoll_create(size): size is ignored but must be positive
-pub fn sys_epoll_create(size: i32) -> KernelResult<i32> {
+pub fn sys_epoll_create(size: i32) -> KernelResult<Fd> {
     if size <= 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -823,7 +823,7 @@ pub fn sys_epoll_create(size: i32) -> KernelResult<i32> {
 }
 
 /// sys_epoll_create1(flags): EPOLL_CLOEXEC or 0
-pub fn sys_epoll_create1(eflags: i32) -> KernelResult<i32> {
+pub fn sys_epoll_create1(eflags: i32) -> KernelResult<Fd> {
     if eflags & !EPOLL_CLOEXEC != 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -838,9 +838,9 @@ pub fn sys_epoll_create1(eflags: i32) -> KernelResult<i32> {
 
 /// sys_epoll_ctl(epfd, op, fd, event) (Linux do_epoll_ctl)
 pub fn sys_epoll_ctl(
-    epfd: i32,
+    epfd: Fd,
     op: i32,
-    fd: i32,
+    fd: Fd,
     event_ptr: UserPtr<EpollEvent>,
 ) -> KernelResult<()> {
     // The event is read first (Linux copy_from_user before fdget)
@@ -893,16 +893,16 @@ pub fn sys_epoll_ctl(
     // The operation under ep->mtx (Linux do_epoll_ctl)
     let mut items = ep.mtx.lock();
     match op {
-        EPOLL_CTL_ADD => ep.insert(&mut items, fd as Fd, &tf, &ev),
-        EPOLL_CTL_MOD => ep.modify(&items, fd as Fd, &tf, &ev),
-        EPOLL_CTL_DEL => ep.delete(&mut items, fd as Fd, &tf),
+        EPOLL_CTL_ADD => ep.insert(&mut items, fd, &tf, &ev),
+        EPOLL_CTL_MOD => ep.modify(&items, fd, &tf, &ev),
+        EPOLL_CTL_DEL => ep.delete(&mut items, fd, &tf),
         _ => Err(KernelError::InvalidArgument),
     }
 }
 
 /// sys_epoll_wait(epfd, events, maxevents, timeout)
 pub fn sys_epoll_wait(
-    epfd: i32,
+    epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
     timeout: i32,
@@ -914,7 +914,7 @@ pub fn sys_epoll_wait(
 /// the wait, kept for the delivery of a signal that ends it with EINTR
 /// (Linux do_epoll_pwait)
 pub fn sys_epoll_pwait(
-    epfd: i32,
+    epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
     timeout: i32,
@@ -926,7 +926,7 @@ pub fn sys_epoll_pwait(
 }
 
 fn do_epoll_pwait(
-    epfd: i32,
+    epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
     deadline: Deadline,
@@ -942,7 +942,7 @@ fn do_epoll_pwait(
 /// Wait on `epfd` and copy the events out as they are found (Linux
 /// do_epoll_wait / ep_send_events): no kernel buffer of maxevents
 fn do_epoll_wait(
-    epfd: i32,
+    epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
     deadline: Deadline,
@@ -965,7 +965,7 @@ fn do_epoll_wait(
 /// sys_epoll_pwait2: as epoll_pwait with a struct timespec timeout
 /// (NULL waits forever; ns precision, Linux ep_timeout_to_timespec)
 pub fn sys_epoll_pwait2(
-    epfd: i32,
+    epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
     timeout_ptr: UserPtr<crate::time::time_syscall::LinuxTimespec>,

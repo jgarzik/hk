@@ -642,7 +642,7 @@ pub fn sys_fspick(dfd: i32, path_ptr: UserPtr<u8>, flags: u32) -> KernelResult<i
 
 /// `fsconfig(int fd, unsigned int cmd, const char *key, const void *value, int aux)` (syscall 431).
 pub fn sys_fsconfig(
-    fd: i32,
+    fd: crate::task::Fd,
     cmd: u32,
     key_ptr: UserPtr<u8>,
     val_ptr: UserPtr<u8>,
@@ -776,7 +776,7 @@ pub fn sys_fsconfig(
                 return Err(KernelError::InvalidArgument);
             }
             // Verify the supplied fd exists (EBADF if invalid) and pin its FileRef.
-            let fd_file = fget(aux)?;
+            let fd_file = fget(crate::task::Fd::from_raw(aux))?;
             let mut st = fc.state.lock();
             if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
                 return Err(KernelError::Busy);
@@ -869,7 +869,7 @@ pub fn sys_fsconfig(
 }
 
 /// `fsmount(int fs_fd, unsigned int flags, unsigned int attr_flags)` (syscall 432).
-pub fn sys_fsmount(fs_fd: i32, flags: u32, attr_flags: u32) -> KernelResult<i64> {
+pub fn sys_fsmount(fs_fd: crate::task::Fd, flags: u32, attr_flags: u32) -> KernelResult<i64> {
     if flags & !FSMOUNT_CLOEXEC != 0 {
         return Err(KernelError::InvalidArgument);
     }

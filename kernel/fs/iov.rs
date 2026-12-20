@@ -90,7 +90,7 @@ pub fn import_iovec(uvec: UserPtr<IoVec>, iovcnt: i32) -> KernelResult<Vec<IoVec
 }
 
 /// sys_readv - scatter read at the file position
-pub fn sys_readv(fd: i32, iov: UserPtr<IoVec>, iovcnt: i32) -> KernelResult<usize> {
+pub fn sys_readv(fd: crate::task::Fd, iov: UserPtr<IoVec>, iovcnt: i32) -> KernelResult<usize> {
     do_readv(
         fd,
         &import_iovec(iov, iovcnt)?,
@@ -102,7 +102,7 @@ pub fn sys_readv(fd: i32, iov: UserPtr<IoVec>, iovcnt: i32) -> KernelResult<usiz
 
 /// sys_writev - gather write at the file position (one write: atomic
 /// for regular files like Linux)
-pub fn sys_writev(fd: i32, iov: UserPtr<IoVec>, iovcnt: i32) -> KernelResult<usize> {
+pub fn sys_writev(fd: crate::task::Fd, iov: UserPtr<IoVec>, iovcnt: i32) -> KernelResult<usize> {
     do_writev(
         fd,
         &import_iovec(iov, iovcnt)?,
@@ -114,7 +114,12 @@ pub fn sys_writev(fd: i32, iov: UserPtr<IoVec>, iovcnt: i32) -> KernelResult<usi
 }
 
 /// sys_preadv - scatter read at an offset
-pub fn sys_preadv(fd: i32, iov: UserPtr<IoVec>, iovcnt: i32, offset: i64) -> KernelResult<usize> {
+pub fn sys_preadv(
+    fd: crate::task::Fd,
+    iov: UserPtr<IoVec>,
+    iovcnt: i32,
+    offset: i64,
+) -> KernelResult<usize> {
     let at = pos_arg(offset)?;
     do_readv(
         fd,
@@ -126,7 +131,12 @@ pub fn sys_preadv(fd: i32, iov: UserPtr<IoVec>, iovcnt: i32, offset: i64) -> Ker
 }
 
 /// sys_pwritev - gather write at an offset (O_APPEND still appends)
-pub fn sys_pwritev(fd: i32, iov: UserPtr<IoVec>, iovcnt: i32, offset: i64) -> KernelResult<usize> {
+pub fn sys_pwritev(
+    fd: crate::task::Fd,
+    iov: UserPtr<IoVec>,
+    iovcnt: i32,
+    offset: i64,
+) -> KernelResult<usize> {
     let at = pos_arg(offset)?;
     do_writev(
         fd,
@@ -199,7 +209,7 @@ fn pos2(offset: i64) -> KernelResult<Option<u64>> {
 
 /// sys_preadv2 - preadv with RWF_* flags (offset -1: file position)
 pub fn sys_preadv2(
-    fd: i32,
+    fd: crate::task::Fd,
     iov: UserPtr<IoVec>,
     iovcnt: i32,
     offset: i64,
@@ -221,7 +231,7 @@ pub fn sys_preadv2(
 /// RWF_APPEND / RWF_NOAPPEND override O_APPEND; RWF_SYNC/DSYNC make the
 /// write synchronous where O_DSYNC would)
 pub fn sys_pwritev2(
-    fd: i32,
+    fd: crate::task::Fd,
     iov: UserPtr<IoVec>,
     iovcnt: i32,
     offset: i64,

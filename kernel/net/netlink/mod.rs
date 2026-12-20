@@ -1412,7 +1412,7 @@ impl Drop for AttachedCookie {
 /// (Linux `netlink_getsockbyfd`): `-EBADF` if bad fd, `-ENOTSOCK` if not
 /// a socket, `-EINVAL` if not `AF_NETLINK`.
 pub fn getsockbyfd(fd: i32) -> Result<Arc<NlSock>, KernelError> {
-    let file = crate::fs::io::fget(fd)?;
+    let file = crate::fs::io::fget(crate::task::Fd::from_raw(fd))?;
     let sock = crate::net::socket::sock_of(&file).ok_or(KernelError::NotSocket)?;
     let nl = sock
         .as_any()

@@ -96,7 +96,7 @@ fn stat_path(
 /// sys_fstat - get file status by file descriptor
 ///
 /// The fd first, the copy last (Linux newfstat: vfs_fstat, cp_new_stat)
-pub fn sys_fstat(fd: i32, statbuf: UserPtr<Stat>) -> KernelResult<()> {
+pub fn sys_fstat(fd: crate::task::Fd, statbuf: UserPtr<Stat>) -> KernelResult<()> {
     let inode = fget_raw(fd)?.get_inode().ok_or(KernelError::BadFd)?;
     Ok(statbuf.write(&fill_stat(&inode)?)?)
 }
@@ -342,7 +342,7 @@ fn st_flags(mnt_flags: u32, sb: &super::SuperBlock) -> u64 {
 /// * `buf` - User pointer to statfs structure to fill
 ///
 /// The fd first, the copy last (Linux fstatfs: fd_statfs, copy_to_user)
-pub fn sys_fstatfs(fd: i32, buf: UserPtr<LinuxStatFs>) -> KernelResult<()> {
+pub fn sys_fstatfs(fd: crate::task::Fd, buf: UserPtr<LinuxStatFs>) -> KernelResult<()> {
     let file = fget_raw(fd)?;
     let sb = file.dentry.superblock().ok_or(KernelError::BadFd)?;
 

@@ -584,7 +584,7 @@ pub fn set_data(s: &PacketSock, v: OptIn) -> Result<(), KernelError> {
             if v.len != 4 {
                 return Err(KernelError::InvalidArgument);
             }
-            let fd = v.int()?;
+            let fd = crate::task::Fd::from_raw(v.int()?);
             let (prog, prog_type) = crate::bpf::fd::get_bpf_prog_info_from_fd(fd)?;
             if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
                 return Err(KernelError::InvalidArgument);

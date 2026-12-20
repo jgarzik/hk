@@ -1619,7 +1619,7 @@ pub fn sys_execveat(
     let inaccessible = via_fd
         && crate::fs::syscall::current_fd_table()
             .lock()
-            .get_fd_flags(dirfd)
+            .get_fd_flags(super::Fd::from_raw(dirfd))
             & crate::io::pipe::FD_CLOEXEC
             != 0;
     let mut open = |_: &[u8]| exec_lookup(dirfd, &path, flags).and_then(crate::fs::open_exec);

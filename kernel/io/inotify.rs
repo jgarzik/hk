@@ -857,12 +857,12 @@ pub fn generate_cookie() -> u32 {
 // =============================================================================
 
 /// sys_inotify_init() - create inotify instance (legacy, no flags)
-pub fn sys_inotify_init() -> KernelResult<i32> {
+pub fn sys_inotify_init() -> KernelResult<crate::task::Fd> {
     sys_inotify_init1(0)
 }
 
 /// sys_inotify_init1(flags) - create inotify instance
-pub fn sys_inotify_init1(in_flags: i32) -> KernelResult<i32> {
+pub fn sys_inotify_init1(in_flags: i32) -> KernelResult<crate::task::Fd> {
     use crate::io::pipe::FD_CLOEXEC;
 
     // Validate flags
@@ -881,13 +881,17 @@ pub fn sys_inotify_init1(in_flags: i32) -> KernelResult<i32> {
 }
 
 /// The inotify instance open at `fd`: EBADF, or EINVAL for another file
-fn inotify_of(fd: i32) -> KernelResult<Arc<Inotify>> {
+fn inotify_of(fd: crate::task::Fd) -> KernelResult<Arc<Inotify>> {
     let file = crate::fs::io::fget(fd)?;
     get_inotify(&file).ok_or(KernelError::InvalidArgument)
 }
 
 /// sys_inotify_add_watch(fd, pathname, mask) - add watch to inotify instance
-pub fn sys_inotify_add_watch(fd: i32, pathname_ptr: UserPtr<u8>, mask: u32) -> KernelResult<i32> {
+pub fn sys_inotify_add_watch(
+    fd: crate::task::Fd,
+    pathname_ptr: UserPtr<u8>,
+    mask: u32,
+) -> KernelResult<i32> {
     // Validate mask
     if mask == 0 {
         return Err(KernelError::InvalidArgument);
@@ -913,7 +917,7 @@ pub fn sys_inotify_add_watch(fd: i32, pathname_ptr: UserPtr<u8>, mask: u32) -> K
 }
 
 /// sys_inotify_rm_watch(fd, wd) - remove watch from inotify instance
-pub fn sys_inotify_rm_watch(fd: i32, wd: i32) -> KernelResult<()> {
+pub fn sys_inotify_rm_watch(fd: crate::task::Fd, wd: i32) -> KernelResult<()> {
     inotify_of(fd)?.rm_watch(wd)
 }
 

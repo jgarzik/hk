@@ -298,7 +298,7 @@ impl Scm {
             .files()
             .ok_or(KernelError::BadFd)?;
         for c in data[..n * 4].as_chunks::<4>().0 {
-            let fd = i32::from_ne_bytes(*c);
+            let fd = crate::task::Fd::from_raw(i32::from_ne_bytes(*c));
             let f = table.lock().get(fd).ok_or(KernelError::BadFd)?;
             if crate::io::io_uring::is_uring(&f) {
                 return Err(KernelError::InvalidArgument);

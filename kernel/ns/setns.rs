@@ -226,7 +226,7 @@ fn check_setns_flags(flags: u64) -> KernelResult<()> {
 /// nonzero `flags` must name its type), or the namespaces `flags`
 /// names of the task the pidfd `fd` refers to. EBADF for a bad fd,
 /// EINVAL for any other file.
-pub fn sys_setns(fd: i32, flags: i32) -> KernelResult<()> {
+pub fn sys_setns(fd: crate::task::Fd, flags: i32) -> KernelResult<()> {
     use crate::fs::pseudo::nsfs;
     let file = crate::fs::io::fget(fd)?;
     let flags = u64::from(flags as u32);

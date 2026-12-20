@@ -362,19 +362,19 @@ pub fn sys_bpf(cmd: i32, attr: UserPtr<u8>, size: u32) -> KernelResult<i32> {
     copy_from_user(&mut attr_buf[..n], attr.addr(), n)?;
     let done = |r: KernelResult<()>| r.map(|()| 0);
     match cmd {
-        BPF_MAP_CREATE => bpf_map_create(&attr_buf),
+        BPF_MAP_CREATE => bpf_map_create(&attr_buf).map(crate::task::Fd::raw),
         BPF_MAP_LOOKUP_ELEM => done(bpf_map_lookup_elem(&attr_buf)),
         BPF_MAP_UPDATE_ELEM => done(bpf_map_update_elem(&attr_buf)),
         BPF_MAP_DELETE_ELEM => done(bpf_map_delete_elem(&attr_buf)),
         BPF_MAP_GET_NEXT_KEY => done(bpf_map_get_next_key(&attr_buf)),
-        BPF_PROG_LOAD => bpf_prog_load(&attr_buf),
+        BPF_PROG_LOAD => bpf_prog_load(&attr_buf).map(crate::task::Fd::raw),
         BPF_OBJ_GET_INFO_BY_FD => done(bpf_obj_get_info_by_fd(&attr_buf, attr.addr())),
         _ => Err(KernelError::InvalidArgument),
     }
 }
 
 /// Create a BPF map: its descriptor
-fn bpf_map_create(attr_buf: &[u8]) -> KernelResult<i32> {
+fn bpf_map_create(attr_buf: &[u8]) -> KernelResult<crate::task::Fd> {
     unpriv_ok()?;
     let attr = MapCreateAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
     match attr.map_type {
@@ -401,7 +401,7 @@ fn user_bytes(at: u64, len: usize) -> KernelResult<Vec<u8>> {
 /// Look up an element in a map
 fn bpf_map_lookup_elem(attr_buf: &[u8]) -> KernelResult<()> {
     let attr = MapElemAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
-    let map = get_bpf_map_from_fd(attr.map_fd as i32)?;
+    let map = get_bpf_map_from_fd(crate::task::Fd::from_raw(attr.map_fd as i32))?;
     let key = user_bytes(attr.key, map.key_size() as usize)?;
     // Allocated before the map is locked (Linux bpf_map_copy_value)
     let mut value = crate::util::kmem::try_vec(map.value_size() as usize, 0u8)?;
@@ -415,7 +415,7 @@ fn bpf_map_lookup_elem(attr_buf: &[u8]) -> KernelResult<()> {
 /// Update an element in a map
 fn bpf_map_update_elem(attr_buf: &[u8]) -> KernelResult<()> {
     let attr = MapElemAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
-    let map = get_bpf_map_from_fd(attr.map_fd as i32)?;
+    let map = get_bpf_map_from_fd(crate::task::Fd::from_raw(attr.map_fd as i32))?;
     op_flags_ok(attr.flags)?;
     let key = user_bytes(attr.key, map.key_size() as usize)?;
     let value = user_bytes(attr.value, map.value_size() as usize)?;
@@ -436,7 +436,7 @@ fn op_flags_ok(flags: u64) -> KernelResult<()> {
 /// Delete an element from a map
 fn bpf_map_delete_elem(attr_buf: &[u8]) -> KernelResult<()> {
     let attr = MapElemAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
-    let map = get_bpf_map_from_fd(attr.map_fd as i32)?;
+    let map = get_bpf_map_from_fd(crate::task::Fd::from_raw(attr.map_fd as i32))?;
     let key = user_bytes(attr.key, map.key_size() as usize)?;
     map.delete(&key)
 }
@@ -445,7 +445,7 @@ fn bpf_map_delete_elem(attr_buf: &[u8]) -> KernelResult<()> {
 /// value pointer
 fn bpf_map_get_next_key(attr_buf: &[u8]) -> KernelResult<()> {
     let attr = MapElemAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
-    let map = get_bpf_map_from_fd(attr.map_fd as i32)?;
+    let map = get_bpf_map_from_fd(crate::task::Fd::from_raw(attr.map_fd as i32))?;
     let current_key = if attr.key == 0 {
         None
     } else {
@@ -544,10 +544,10 @@ fn resolve_map_fds(insns: &mut [BpfInsn]) -> KernelResult<(Vec<Arc<BpfMap>>, Vec
                 if insns[pc + 1].imm != 0 {
                     return Err(KernelError::InvalidArgument);
                 }
-                get_bpf_map_from_fd(insns[pc].imm)?
+                get_bpf_map_from_fd(crate::task::Fd::from_raw(insns[pc].imm))?
             }
             BPF_PSEUDO_MAP_VALUE => {
-                let m = get_bpf_map_from_fd(insns[pc].imm)?;
+                let m = get_bpf_map_from_fd(crate::task::Fd::from_raw(insns[pc].imm))?;
                 if m.map_type() != BPF_MAP_TYPE_ARRAY {
                     return Err(KernelError::InvalidArgument);
                 }
@@ -588,7 +588,7 @@ fn resolve_map_fds(insns: &mut [BpfInsn]) -> KernelResult<(Vec<Arc<BpfMap>>, Vec
 }
 
 /// Load a BPF program: its descriptor
-fn bpf_prog_load(attr_buf: &[u8]) -> KernelResult<i32> {
+fn bpf_prog_load(attr_buf: &[u8]) -> KernelResult<crate::task::Fd> {
     let attr = ProgLoadAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
     unpriv_ok()?;
     let max = if bpf_capable() {
@@ -735,11 +735,12 @@ fn prog_info(
 /// `EINVAL` if open fd is neither a BPF map nor a BPF program).
 fn bpf_obj_get_info_by_fd(attr_buf: &[u8], uattr: u64) -> KernelResult<()> {
     let attr = ObjGetInfoAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
-    match get_bpf_map_from_fd(attr.bpf_fd as i32) {
+    let bpf_fd = crate::task::Fd::from_raw(attr.bpf_fd as i32);
+    match get_bpf_map_from_fd(bpf_fd) {
         Ok(map) => map_info(&map, &attr, uattr),
         Err(KernelError::BadFd) => Err(KernelError::BadFd),
         Err(_) => {
-            let (prog, prog_type) = get_bpf_prog_info_from_fd(attr.bpf_fd as i32)?;
+            let (prog, prog_type) = get_bpf_prog_info_from_fd(bpf_fd)?;
             prog_info(&prog, prog_type, &attr, uattr)
         }
     }

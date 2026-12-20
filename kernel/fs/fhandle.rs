@@ -159,7 +159,9 @@ fn handle_type(dentry: &DentryRef, ty: u8, fh_flags: u32) -> i32 {
 /// EBADF otherwise. FD_PIDFS_ROOT is EBADF: hk has no pidfs (BUGS.md).
 fn path_anchor(fd: i32) -> Result<Path, KernelError> {
     if fd >= 0 {
-        return super::io::fget(fd)?.f_path().ok_or(KernelError::BadFd);
+        return super::io::fget(crate::task::Fd::from_raw(fd))?
+            .f_path()
+            .ok_or(KernelError::BadFd);
     }
     match fd {
         AT_FDCWD => crate::task::percpu::current_cwd().ok_or(KernelError::NotFound),
@@ -282,7 +284,11 @@ fn handle_to_path(mountdirfd: i32, ufh: u64, o_flags: u32) -> Result<Path, Kerne
 /// names on `mountdirfd`'s filesystem, with open(2) `flags` (O_LARGEFILE
 /// added on 64-bit, Linux force_o_largefile); the descriptor is
 /// reserved after the decode (Linux FD_ADD)
-pub fn sys_open_by_handle_at(mountdirfd: i32, ufh: u64, flags: i32) -> KernelResult<i32> {
+pub fn sys_open_by_handle_at(
+    mountdirfd: i32,
+    ufh: u64,
+    flags: i32,
+) -> KernelResult<crate::task::Fd> {
     // The open(2) flag word, bits as given
     let flags = flags as u32 | O_LARGEFILE;
     let path = handle_to_path(mountdirfd, ufh, flags)?;

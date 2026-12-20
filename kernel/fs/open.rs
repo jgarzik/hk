@@ -22,7 +22,7 @@ use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
 /// sys_open - open a file: sys_openat with AT_FDCWD
-pub fn sys_open(path: UserPtr<u8>, flags: u32, mode: u32) -> KernelResult<i32> {
+pub fn sys_open(path: UserPtr<u8>, flags: u32, mode: u32) -> KernelResult<crate::task::Fd> {
     sys_openat(AT_FDCWD, path, flags, mode)
 }
 
@@ -322,7 +322,12 @@ fn creat_existing(d: Path, flags: u32) -> Result<(Path, bool), KernelError> {
 ///
 /// # Returns
 /// The new file descriptor
-pub fn sys_openat(dirfd: i32, path_ptr: UserPtr<u8>, flags: u32, mode: u32) -> KernelResult<i32> {
+pub fn sys_openat(
+    dirfd: i32,
+    path_ptr: UserPtr<u8>,
+    flags: u32,
+    mode: u32,
+) -> KernelResult<crate::task::Fd> {
     do_sys_openat2(dirfd, path_ptr, &build_open_how(flags | O_LARGEFILE, mode))
 }
 
@@ -330,7 +335,12 @@ pub fn sys_openat(dirfd: i32, path_ptr: UserPtr<u8>, flags: u32, mode: u32) -> K
 /// openat2): every field checked (EINVAL), a struct shorter than the
 /// first version EINVAL, one over a page or with unknown nonzero
 /// fields E2BIG; O_LARGEFILE unless O_PATH
-pub fn sys_openat2(dirfd: i32, path_ptr: UserPtr<u8>, how: u64, usize: usize) -> KernelResult<i32> {
+pub fn sys_openat2(
+    dirfd: i32,
+    path_ptr: UserPtr<u8>,
+    how: u64,
+    usize: usize,
+) -> KernelResult<crate::task::Fd> {
     // Linux openat2: EINVAL below the first version (copy_open_how), then
     // E2BIG past a page
     if usize as u64 > crate::mm::PAGE_SIZE {
@@ -374,7 +384,12 @@ pub fn open_file(dirfd: i32, name: &[u8], how: &OpenHow) -> KernelResult<FileRef
 /// FD_ADD: get_unused_fd_flags, then do_file_open; EMFILE first, the
 /// descriptor released if the open fails; io_openat2 passes the prep's
 /// RLIMIT_NOFILE); the descriptor
-pub fn open_install(dirfd: i32, name: &[u8], how: &OpenHow, nofile: u64) -> KernelResult<i32> {
+pub fn open_install(
+    dirfd: i32,
+    name: &[u8],
+    how: &OpenHow,
+    nofile: u64,
+) -> KernelResult<crate::task::Fd> {
     let op = build_open_flags(how)?;
     let fd_flags = if how.flags & u64::from(O_CLOEXEC) != 0 {
         FD_CLOEXEC
@@ -388,7 +403,11 @@ pub fn open_install(dirfd: i32, name: &[u8], how: &OpenHow, nofile: u64) -> Kern
 
 /// Open as `how` asks and install the file (Linux do_sys_openat2): the
 /// request is checked before the name is copied in
-fn do_sys_openat2(dirfd: i32, path_ptr: UserPtr<u8>, how: &OpenHow) -> KernelResult<i32> {
+fn do_sys_openat2(
+    dirfd: i32,
+    path_ptr: UserPtr<u8>,
+    how: &OpenHow,
+) -> KernelResult<crate::task::Fd> {
     let op = build_open_flags(how)?;
     // O_EMPTYPATH: an empty name is dirfd itself (Linux LOOKUP_EMPTY)
     let path = getname(path_ptr, op.flags & O_EMPTYPATH != 0)?;
@@ -637,7 +656,7 @@ pub(crate) fn attach_dev_null() {
 /// lock; after it the file is flushed, the caller's POSIX locks on it
 /// go, and the last reference releases it before the call returns
 /// (`fput_close_sync`)
-pub fn sys_close(fd: i32) -> KernelResult<()> {
+pub fn sys_close(fd: crate::task::Fd) -> KernelResult<()> {
     let files = current_fd_table();
     let file = files.close_fd(fd).ok_or(KernelError::BadFd)?;
     crate::fs::file::filp_flush(&file, files.id());
@@ -647,7 +666,7 @@ pub fn sys_close(fd: i32) -> KernelResult<()> {
 
 /// Close `fd` with deferred `fput` (safe when the caller holds a lock such
 /// as `IoRing.submit` where `fput_close_sync` is forbidden).
-pub fn close_deferred(fd: i32) -> KernelResult<()> {
+pub fn close_deferred(fd: crate::task::Fd) -> KernelResult<()> {
     let files = current_fd_table();
     let file = files.close_fd(fd).ok_or(KernelError::BadFd)?;
     crate::fs::file::filp_flush(&file, files.id());

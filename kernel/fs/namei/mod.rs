@@ -1458,7 +1458,8 @@ pub fn path_start(dirfd: i32, path: &[u8], f: LookupFlags) -> Result<Dfd, Kernel
     // SAFETY: a walk closes no descriptor and neither shares nor
     // changes the table; the `Dfd` is the calling syscall's, dropped
     // when its lookup is done
-    let file = unsafe { crate::task::fdtable::fdget_raw(dirfd) }.ok_or(KernelError::BadFd)?;
+    let file = unsafe { crate::task::fdtable::fdget_raw(crate::task::Fd::from_raw(dirfd)) }
+        .ok_or(KernelError::BadFd)?;
     if f.linkat_empty && !may_linkat_empty(&file) {
         return Err(KernelError::NotFound);
     }

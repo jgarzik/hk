@@ -517,7 +517,7 @@ impl Cmsg {
     /// Install `file` at `fd` once the control data is copied out
     /// (room reserved with `reserve_fds`); its number
     pub fn defer_install(&mut self, fd: UnusedFd, file: FileRef) -> i32 {
-        let n = fd.fd();
+        let n = fd.fd().raw();
         self.fds.push((fd, file));
         n
     }

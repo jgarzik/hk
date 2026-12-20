@@ -698,7 +698,7 @@ impl IoRing {
             let fixed = s.files.as_ref().and_then(|f| f.get(sqe.fd as u32 as usize));
             return fixed.cloned().flatten().ok_or(KernelError::BadFd);
         }
-        crate::fs::io::fget(sqe.fd).map_err(|_| KernelError::BadFd)
+        crate::fs::io::fget(crate::task::Fd::from_raw(sqe.fd)).map_err(|_| KernelError::BadFd)
     }
 
     /// Post a CQE (Linux io_post_aux_cqe / io_req_complete_post): into
@@ -815,7 +815,7 @@ impl IoRing {
                 let slot = if fd == -1 {
                     None
                 } else {
-                    Some(reg_file(t.get(fd))?)
+                    Some(reg_file(t.get(crate::task::Fd::from_raw(fd)))?)
                 };
                 // Capacity is reserved; this cannot fail
                 let _ = files.try_push(slot);
@@ -894,7 +894,7 @@ impl IoRing {
             }
             let _ = old.try_push(gone);
             if fd != -1 {
-                match reg_file(t.get(fd)) {
+                match reg_file(t.get(crate::task::Fd::from_raw(fd))) {
                     Ok(f) => {
                         reg[offset + i] = Some(f);
                         // Linux io_file_bitmap_set
@@ -1096,7 +1096,10 @@ fn ring_sizes(entries: u32, p: &IoUringParams) -> KernelResult<(u32, u32)> {
 
 /// io_uring_setup(entries, params): a new io_uring's fd, its sizes,
 /// features and ring offsets written to `params` (Linux io_uring_setup)
-pub fn sys_io_uring_setup(entries: u32, params_ptr: UserPtr<IoUringParams>) -> KernelResult<i32> {
+pub fn sys_io_uring_setup(
+    entries: u32,
+    params_ptr: UserPtr<IoUringParams>,
+) -> KernelResult<crate::task::Fd> {
     let mut p = params_ptr.read()?;
     if p.resv.iter().any(|&r| r != 0) || p.flags & !SETUP_FLAGS != 0 {
         return Err(KernelError::InvalidArgument);
@@ -1160,7 +1163,7 @@ pub fn sys_io_uring_enter(
 /// The io_uring open at `fd`: EBADF for no file, EOPNOTSUPP for another
 /// kind (Linux io_uring_ctx_get_file)
 fn ring_of(fd: u32) -> KernelResult<Arc<IoRing>> {
-    let file = crate::fs::io::fget(fd as i32)?;
+    let file = crate::fs::io::fget(crate::task::Fd::from_raw(fd as i32))?;
     get_io_uring(&file).ok_or(KernelError::OperationNotSupported)
 }
 

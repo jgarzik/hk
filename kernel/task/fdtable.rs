@@ -177,7 +177,7 @@ impl Files {
     /// __fget_files_rcu): taken unless the file is going, kept if the
     /// slot and the table are still the same, else looked up again
     pub fn fget(&self, fd: Fd) -> Option<FileRef> {
-        let i = usize::try_from(fd).ok()?;
+        let i = fd.index()?;
         let g = rcu::read_lock();
         loop {
             let s = self.slots.read(&g);
@@ -195,7 +195,7 @@ impl Files {
     /// The file at `fd` with no reference, for a table only the caller
     /// uses (Linux files_lookup_fd_raw)
     fn lookup_raw(&self, fd: Fd) -> Option<NonNull<File>> {
-        let i = usize::try_from(fd).ok()?;
+        let i = fd.index()?;
         let g = rcu::read_lock();
         NonNull::new(self.slots.read(&g).as_ptr(i).cast_mut())
     }

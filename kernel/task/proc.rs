@@ -442,7 +442,7 @@ pub fn sys_waitid(
         }
         P_PIDFD => {
             // id is a file descriptor - get the PID from the pidfd
-            let file = crate::fs::io::fget(id as i32)?;
+            let file = crate::fs::io::fget(super::Fd::from_raw(id as i32))?;
             // not a pidfd: EBADF
             let pid = crate::task::pidfd::get_pidfd_pid(&file).ok_or(KernelError::BadFd)?;
             nohang |= file.get_flags() & crate::fs::file::flags::O_NONBLOCK != 0;
