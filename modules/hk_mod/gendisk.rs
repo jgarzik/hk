@@ -5,11 +5,11 @@ use alloc::string::String;
 use crate::dev::DeviceRef;
 use crate::drv_abi::{
     HK_BIO_FLUSH, HK_BIO_READ, HK_BIO_WRITE, HkBio, HkBioList, HkBioSeg, HkBlkMq, HkDiskHandle,
-    HkDiskOps, HkMqDiskCallbacks, HkMqOps, HkQueueLimits, hk_bio_endio, hk_bio_list_push,
-    hk_bio_op, hk_bio_rq_fill_segs, hk_bio_rq_nr_segs, hk_bio_rq_seg, hk_bio_sector, hk_bio_seg,
-    hk_bio_seg_count, hk_bio_set_status, hk_blkmq_complete, hk_blkmq_create, hk_blkmq_free,
-    hk_blkmq_poll_all, hk_blkmq_release, hk_disk_add, hk_disk_add_mq, hk_disk_del, hk_disk_name,
-    hk_register_blkdev, hk_unregister_blkdev,
+    HkDiskOps, HkMqDiskCallbacks, HkMqOps, HkQueueLimits, WriteCache, hk_bio_endio, hk_bio_fua,
+    hk_bio_list_push, hk_bio_op, hk_bio_rq_fill_segs, hk_bio_rq_nr_segs, hk_bio_rq_seg,
+    hk_bio_sector, hk_bio_seg, hk_bio_seg_count, hk_bio_set_status, hk_blkmq_complete,
+    hk_blkmq_create, hk_blkmq_free, hk_blkmq_poll_all, hk_blkmq_release, hk_disk_add,
+    hk_disk_add_mq, hk_disk_del, hk_disk_name, hk_register_blkdev, hk_unregister_blkdev,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::sync::ModuleOwner;
@@ -68,6 +68,13 @@ impl BioRef {
             HK_BIO_FLUSH => BioOp::Flush,
             _ => BioOp::Read,
         }
+    }
+
+    /// A write that is to be on the medium when it ends: only for a disk
+    /// with `WriteCache::BackFua`
+    pub fn fua(&self) -> bool {
+        // SAFETY: `self.raw` is live until `finish`.
+        unsafe { hk_bio_fua(self.raw) }
     }
 
     pub fn sector(&self) -> u64 {
@@ -288,7 +295,7 @@ impl DiskRegistration {
         name: &str,
         sectors: u64,
         limits: HkQueueLimits,
-        volatile_cache: bool,
+        cache: WriteCache,
         read_only: bool,
         parent: Option<&DeviceRef>,
         owner: Option<&ModuleOwner>,
@@ -307,7 +314,7 @@ impl DiskRegistration {
                 name.len(),
                 sectors,
                 &raw const limits,
-                volatile_cache,
+                cache,
                 read_only,
                 parent_ptr,
                 owner_ptr,
@@ -333,7 +340,7 @@ impl DiskRegistration {
         name: &str,
         sectors: u64,
         limits: HkQueueLimits,
-        volatile_cache: bool,
+        cache: WriteCache,
         read_only: bool,
         parent: Option<&DeviceRef>,
         owner: Option<&ModuleOwner>,
@@ -354,7 +361,7 @@ impl DiskRegistration {
                 name.len(),
                 sectors,
                 &raw const limits,
-                volatile_cache,
+                cache,
                 read_only,
                 parent_ptr,
                 owner_ptr,

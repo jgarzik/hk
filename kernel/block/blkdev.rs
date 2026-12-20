@@ -40,7 +40,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::sync::completion::Completion;
@@ -516,47 +516,85 @@ enum QueueKind {
     Mq(Arc<BlkMq>),
 }
 
+/// The volatile write cache of a disk, if any (Linux BLK_FEAT_WRITE_CACHE,
+/// BLK_FEAT_FUA)
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteCache {
+    /// None: what is written is on the medium
+    Through = 0,
+    /// Written data is safe after a flush
+    Back = 1,
+    /// The same, and the disk takes writes that bypass it (FUA)
+    BackFua = 2,
+}
+
+impl WriteCache {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Through,
+            1 => Self::Back,
+            _ => Self::BackFua,
+        }
+    }
+}
+
+/// What a removable disk has in it now
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Medium {
+    /// Its size in 512-byte sectors
+    pub sectors: u64,
+    pub cache: WriteCache,
+}
+
 /// Request queue of a disk (Linux struct request_queue)
 pub struct RequestQueue {
     pub limits: QueueLimits,
     kind: QueueKind,
-    /// The device has a volatile write cache: flushes reach the driver
-    /// (Linux QUEUE_FLAG_WC); without one they complete at once
-    write_cache: bool,
-    /// The device takes FUA writes (Linux BLK_FEAT_FUA); no driver does
-    /// yet, so a FUA write to a cache is followed by a flush
-    fua: bool,
+    /// A `WriteCache`: with one, flushes reach the driver, else they
+    /// complete at once; FUA writes do if it takes them, else a flush
+    /// follows them. Another medium may have another (`set_cache`)
+    cache: AtomicU8,
     /// Post-flush state per hardware queue
     fqs: Vec<FlushQueue>,
 }
 
 impl RequestQueue {
     /// Queue of a bio-based driver
-    pub fn new_bio(driver: Arc<dyn BlockDriver>, limits: QueueLimits, write_cache: bool) -> Self {
+    pub fn new_bio(driver: Arc<dyn BlockDriver>, limits: QueueLimits, cache: WriteCache) -> Self {
         Self {
             limits,
             kind: QueueKind::Bio(driver),
-            write_cache,
-            fua: false,
+            cache: AtomicU8::new(cache as u8),
             fqs: flush_queues(1),
         }
     }
 
     /// Queue of a blk-mq driver
-    pub fn new_mq(mq: BlkMq, limits: QueueLimits, write_cache: bool) -> Self {
-        Self::new_mq_arc(arc_nofail(mq), limits, write_cache)
+    pub fn new_mq(mq: BlkMq, limits: QueueLimits, cache: WriteCache) -> Self {
+        Self::new_mq_arc(arc_nofail(mq), limits, cache)
     }
 
     /// Queue of a blk-mq driver sharing an existing `Arc<BlkMq>`
-    pub fn new_mq_arc(mq: Arc<BlkMq>, limits: QueueLimits, write_cache: bool) -> Self {
+    pub fn new_mq_arc(mq: Arc<BlkMq>, limits: QueueLimits, cache: WriteCache) -> Self {
         let fqs = flush_queues(mq.nr_hw_queues());
         Self {
             limits,
             kind: QueueKind::Mq(mq),
-            write_cache,
-            fua: false,
+            cache: AtomicU8::new(cache as u8),
             fqs,
         }
+    }
+
+    /// Its disk's write cache
+    pub fn cache(&self) -> WriteCache {
+        WriteCache::from_u8(self.cache.load(Ordering::Relaxed))
+    }
+
+    /// Another medium is in the disk: no I/O runs, its `open_mutex` is held
+    fn set_cache(&self, c: WriteCache) {
+        self.cache.store(c as u8, Ordering::Relaxed);
     }
 
     /// It takes NOWAIT bios (Linux bdev_nowait: BLK_FEAT_NOWAIT, which
@@ -606,7 +644,8 @@ impl RequestQueue {
     /// becomes a flush after the write (Linux submit_bio_noacct,
     /// blk_insert_flush)
     fn submit(&self, mut bio: Box<Bio>) {
-        if bio.op == BioOp::Flush && !self.write_cache {
+        let cache = self.cache();
+        if bio.op == BioOp::Flush && cache == WriteCache::Through {
             return bio_endio(bio);
         }
         // A queue that cannot honor NOWAIT refuses it (Linux
@@ -618,15 +657,15 @@ impl RequestQueue {
             match self.mq().filter(|m| m.can_poll()) {
                 None => return bio_io_error(bio, KernelError::OperationNotSupported),
                 // A write needing a post-flush ends by interrupt
-                Some(_) if bio.flags.contains(BioFlags::FUA) && !self.fua => {
+                Some(_) if bio.flags.contains(BioFlags::FUA) && cache != WriteCache::BackFua => {
                     bio.flags.remove(BioFlags::POLLED);
                 }
                 Some(m) => return m.submit_polled(bio),
             }
         }
-        if bio.flags.contains(BioFlags::FUA) && !self.fua {
+        if bio.flags.contains(BioFlags::FUA) && cache != WriteCache::BackFua {
             bio.flags.remove(BioFlags::FUA);
-            if self.write_cache {
+            if cache == WriteCache::Back {
                 return self.postflush(bio);
             }
         }
@@ -936,7 +975,7 @@ pub struct BdevOpen {
 /// A removable disk's check at the first open (Linux sd_open's
 /// disk_check_media_change and sd_revalidate_disk): the size in sectors
 /// of a medium that is not the last one seen; ENOMEDIUM without one
-pub type CheckMedia = fn(&Disk) -> Result<Option<u64>, KernelError>;
+pub type CheckMedia = fn(&Disk) -> Result<Option<Medium>, KernelError>;
 
 /// Next disk sequence number (Linux diskseq: an atomic64 counter; only
 /// uniqueness matters)
@@ -1040,10 +1079,11 @@ impl Disk {
         self.seq.load(Ordering::Relaxed)
     }
 
-    /// Another medium of `sectors` is in the disk (Linux set_capacity,
-    /// inc_diskseq), under `open_mutex`
-    pub(super) fn set_medium(&self, sectors: u64) {
-        self.capacity.store(sectors, Ordering::Relaxed);
+    /// Medium `m` is in the disk (Linux set_capacity, inc_diskseq,
+    /// sd_set_flush_flag), under `open_mutex`
+    pub(super) fn set_medium(&self, m: Medium) {
+        self.capacity.store(m.sectors, Ordering::Relaxed);
+        self.queue.set_cache(m.cache);
         let seq = DISKSEQ.fetch_add(1, Ordering::Relaxed);
         self.seq.store(seq, Ordering::Relaxed);
     }
@@ -1891,7 +1931,7 @@ mod tests {
     /// One FUA write through a queue: what the driver saw and what the
     /// owner got
     fn fua_write(
-        write_cache: bool,
+        cache: WriteCache,
         fail: Vec<BioOp>,
     ) -> (
         Vec<(BioOp, BioFlags)>,
@@ -1901,7 +1941,7 @@ mod tests {
             log: Mutex::new(Vec::new()),
             fail,
         });
-        let q = RequestQueue::new_bio(drv.clone(), QueueLimits::default(), write_cache);
+        let q = RequestQueue::new_bio(drv.clone(), QueueLimits::default(), cache);
         *DONE.lock() = (0, None);
         let mut b = Bio::new(BioOp::Write, 8);
         b.flags = BioFlags::FUA;
@@ -1917,18 +1957,22 @@ mod tests {
         let w = (BioOp::Write, BioFlags::empty());
         let f = (BioOp::Flush, BioFlags::empty());
         // A cache without FUA: the write, then a flush, then the owner
-        let (log, done) = fua_write(true, Vec::new());
+        let (log, done) = fua_write(WriteCache::Back, Vec::new());
         assert_eq!(log, [w, f]);
         assert_eq!(done, (1, Some(Ok(()))));
         // No cache: FUA means nothing
-        let (log, done) = fua_write(false, Vec::new());
+        let (log, done) = fua_write(WriteCache::Through, Vec::new());
         assert_eq!(log, [w]);
         assert_eq!(done, (1, Some(Ok(()))));
+        // A cache with FUA: the driver gets it
+        let (log, done) = fua_write(WriteCache::BackFua, Vec::new());
+        assert_eq!(log, [(BioOp::Write, BioFlags::FUA)]);
+        assert_eq!(done, (1, Some(Ok(()))));
         // A failed write is not flushed; a failed flush fails the write
-        let (log, done) = fua_write(true, alloc::vec![BioOp::Write]);
+        let (log, done) = fua_write(WriteCache::Back, alloc::vec![BioOp::Write]);
         assert_eq!(log, [w]);
         assert_eq!(done, (1, Some(Err(KernelError::Io))));
-        let (log, done) = fua_write(true, alloc::vec![BioOp::Flush]);
+        let (log, done) = fua_write(WriteCache::Back, alloc::vec![BioOp::Flush]);
         assert_eq!(log, [w, f]);
         assert_eq!(done, (1, Some(Err(KernelError::Io))));
     }
@@ -1960,7 +2004,7 @@ mod tests {
             held: Mutex::new(Vec::new()),
             log: Mutex::new(Vec::new()),
         });
-        let q = RequestQueue::new_bio(drv.clone(), QueueLimits::default(), true);
+        let q = RequestQueue::new_bio(drv.clone(), QueueLimits::default(), WriteCache::Back);
         let write = |sector| {
             let mut b = Bio::new(BioOp::Write, sector);
             b.flags = BioFlags::FUA;

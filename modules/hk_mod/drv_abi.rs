@@ -525,6 +525,28 @@ pub struct HkMqOps {
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
 
+/// The volatile write cache of a disk, if any (Linux BLK_FEAT_WRITE_CACHE,
+/// BLK_FEAT_FUA)
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteCache {
+    /// None: what is written is on the medium
+    Through = 0,
+    /// Written data is safe after a flush
+    Back = 1,
+    /// The same, and the disk takes writes that bypass it (FUA)
+    BackFua = 2,
+}
+
+/// What a removable disk has in it now
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Medium {
+    /// Its size in 512-byte sectors
+    pub sectors: u64,
+    pub cache: WriteCache,
+}
+
 /// Whether the file an ioctl came through may write (Linux BLK_OPEN_WRITE)
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -722,9 +744,9 @@ pub struct HkDiskOps {
     >,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     /// A removable disk's check for another medium, at the first open: 1
-    /// if it changed, its size in `*sectors`; 0 if not; -ENOMEDIUM
+    /// if it changed, what it is in `*medium`; 0 if not; -ENOMEDIUM
     /// without one
-    pub check_media: Option<unsafe extern "C" fn(ctx: *mut c_void, sectors: *mut u64) -> i32>,
+    pub check_media: Option<unsafe extern "C" fn(ctx: *mut c_void, medium: *mut Medium) -> i32>,
 }
 
 #[repr(C)]
@@ -1169,7 +1191,7 @@ unsafe extern "C" {
         name_len: usize,
         sectors: u64,
         limits: *const HkQueueLimits,
-        volatile_cache: bool,
+        cache: WriteCache,
         read_only: bool,
         parent: *const HkDevice,
         owner: *const HkModWeak,
@@ -1178,6 +1200,7 @@ unsafe extern "C" {
     ) -> *mut HkDiskHandle;
     pub fn hk_disk_del(handle: *mut HkDiskHandle) -> u64;
     pub fn hk_bio_op(bio: *const HkBio) -> u32;
+    pub fn hk_bio_fua(bio: *const HkBio) -> bool;
     pub fn hk_bio_sector(bio: *const HkBio) -> u64;
     pub fn hk_bio_seg_count(bio: *const HkBio) -> usize;
     pub fn hk_bio_seg(
@@ -1318,7 +1341,7 @@ unsafe extern "C" {
         name_len: usize,
         sectors: u64,
         limits: *const HkQueueLimits,
-        volatile_cache: bool,
+        cache: WriteCache,
         read_only: bool,
         parent: *const HkDevice,
         owner: *const HkModWeak,
@@ -1489,6 +1512,7 @@ mod tests {
         assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
         assert_eq!(size_of::<HkDiskOps>(), 40);
         assert_eq!(size_of::<BdevOpen>(), 2);
+        assert_eq!(size_of::<Medium>(), 16);
         assert_eq!(size_of::<HkTtyOps>(), 104);
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);

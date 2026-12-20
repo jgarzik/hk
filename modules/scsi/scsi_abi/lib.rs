@@ -33,6 +33,8 @@ pub mod opcode {
     pub const SERVICE_ACTION_IN_16: u8 = 0x9E;
     pub const SAI_READ_CAPACITY_16: u8 = 0x10;
     pub const REPORT_LUNS: u8 = 0xA0;
+    pub const MODE_SENSE_6: u8 = 0x1A;
+    pub const MODE_SENSE_10: u8 = 0x5A;
 }
 
 pub mod device_type {
@@ -221,6 +223,32 @@ impl Cdb {
         } else {
             Self::read_10(lba as u32, count as u16)
         }
+    }
+
+    /// Write to the medium itself: for a WRITE (10) or (16)
+    #[must_use]
+    pub fn with_fua(mut self) -> Self {
+        self.bytes[1] |= 0x08;
+        self
+    }
+
+    /// MODE SENSE for the current values of `page`, in its 10 byte form if
+    /// `long` (else `len` is below 256); `dbd`: without block descriptors
+    pub fn mode_sense(page: u8, dbd: bool, long: bool, len: u16) -> Self {
+        let mut c = if long {
+            let mut c = Self::new(10);
+            c.bytes[0] = opcode::MODE_SENSE_10;
+            c.bytes[7..9].copy_from_slice(&len.to_be_bytes());
+            c
+        } else {
+            let mut c = Self::new(6);
+            c.bytes[0] = opcode::MODE_SENSE_6;
+            c.bytes[4] = len as u8;
+            c
+        };
+        c.bytes[1] = u8::from(dbd) << 3;
+        c.bytes[2] = page;
+        c
     }
 
     pub fn synchronize_cache_10() -> Self {
@@ -438,6 +466,19 @@ impl HkScsiCompletion {
     }
 }
 
+/// Which form of MODE SENSE the host's disks take (Linux sdev->use_10_for_ms,
+/// skip_ms_page_8, use_192_bytes_for_3f)
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeSense {
+    Six = 0,
+    Ten = 1,
+    /// As USB mass storage needs it: a disk is asked by MODE SENSE (6) for
+    /// 192 bytes of all pages, as Windows does, after a first read; others
+    /// as `Ten`
+    Usb = 2,
+}
+
 /// Transport ops table passed to `hk_scsi_host_alloc`.
 ///
 /// `execute` returns `-EIO` or `-ETIMEDOUT` after it failed a command and
@@ -458,7 +499,8 @@ pub struct HkScsiHostOps {
     ) -> i32,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     pub num_targets: u8,
-    pub _pad0: [u8; 3],
+    pub mode_sense: ModeSense,
+    pub _pad0: [u8; 2],
     pub max_channel: u32,
     pub max_lun: u64,
     pub can_queue: i32,

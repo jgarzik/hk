@@ -21,7 +21,7 @@ use hk_mod::dma::{
 };
 use hk_mod::drv_abi::{
     HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice, HkDriverOps,
-    HkMqOps, HkQueueLimits,
+    HkMqOps, HkQueueLimits, WriteCache,
 };
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ETIMEDOUT, ModResult};
 use hk_mod::gendisk::{
@@ -1548,7 +1548,11 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
                 &name,
                 ns_info.sectors_512,
                 limits,
-                vwc,
+                if vwc {
+                    WriteCache::Back
+                } else {
+                    WriteCache::Through
+                },
                 ns_info.read_only,
                 Some(&bound._dev_ref),
                 Some(&g.owner),

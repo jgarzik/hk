@@ -11,7 +11,9 @@ use alloc::sync::{Arc, Weak};
 use core::ffi::c_void;
 
 use crate::block::blk_mq::{BlkMq, MqOps, Queued};
-use crate::block::blkdev::{self, BdevOpen, Bio, BioList, Disk, HdGeometry, RequestQueue};
+use crate::block::blkdev::{
+    self, BdevOpen, Bio, BioList, Disk, HdGeometry, RequestQueue, WriteCache,
+};
 use crate::block::genhd::add_disk;
 use crate::export_symbol;
 use crate::hw::dma::{self, DmaDirection};
@@ -1048,7 +1050,7 @@ pub unsafe extern "C" fn hk_disk_add_mq(
     name_len: usize,
     sectors: u64,
     limits: *const HkQueueLimits,
-    volatile_cache: bool,
+    cache: WriteCache,
     read_only: bool,
     parent: *const HkDevice,
     owner: *const HkModWeak,
@@ -1085,7 +1087,7 @@ pub unsafe extern "C" fn hk_disk_add_mq(
     let ql = queue_limits_from_abi(unsafe { *limits });
     // SAFETY: `mq` is a live `Arc<BlkMq>`; borrow and clone a new ref.
     let mq_borrow = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(mq.cast::<BlkMq>()) });
-    let q = RequestQueue::new_mq_arc(Arc::clone(&mq_borrow), ql, volatile_cache);
+    let q = RequestQueue::new_mq_arc(Arc::clone(&mq_borrow), ql, cache);
     let disk = match Disk::new(major, first_minor, minors, dname, sectors, q, read_only) {
         Ok(d) => d,
         Err(e) => {

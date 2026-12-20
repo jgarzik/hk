@@ -23,8 +23,8 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
 use super::blkdev::{
-    BioOp, BlockDevice, Disk, OpenState, bdev_add, bdev_del, bdev_rw_bytes, disk_release,
-    for_each_bdev,
+    BioOp, BlockDevice, Disk, Medium, OpenState, WriteCache, bdev_add, bdev_del, bdev_rw_bytes,
+    disk_release, for_each_bdev,
 };
 use super::part;
 
@@ -142,7 +142,7 @@ fn disk_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
         battr(dev, d, n, f)?;
     }
     let q = d.create_dir(b"queue", 0o755)?;
-    let qattrs: [BAttr; 11] = [
+    let qattrs: [BAttr; 13] = [
         (b"logical_block_size", |b| {
             format!("{}\n", b.logical_block_size())
         }),
@@ -170,6 +170,18 @@ fn disk_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
             format!("{}\n", b.disk.queue.limits.max_segment_size)
         }),
         (b"read_ahead_kb", |_| String::from("128\n")),
+        (b"write_cache", |b| {
+            let through = b.disk.queue.cache() == WriteCache::Through;
+            String::from(if through {
+                "write through\n"
+            } else {
+                "write back\n"
+            })
+        }),
+        (b"fua", |b| {
+            let fua = b.disk.queue.cache() == WriteCache::BackFua;
+            format!("{}\n", u8::from(fua))
+        }),
     ];
     for (n, f) in qattrs {
         battr(dev, &q, n, f)?;
@@ -298,12 +310,19 @@ pub(super) fn check_media(st: &mut OpenState, disk: &Disk) -> Result<(), KernelE
     let Some(check) = disk.check_media.get() else {
         return Ok(());
     };
-    let (sectors, r) = match check(disk) {
+    let (medium, r) = match check(disk) {
         Ok(None) => return Ok(()),
-        Ok(Some(n)) => (n, Ok(())),
-        Err(KernelError::NoMedium) => (0, Err(KernelError::NoMedium)),
+        Ok(Some(m)) => (m, Ok(())),
+        Err(KernelError::NoMedium) => {
+            let none = Medium {
+                sectors: 0,
+                cache: disk.queue.cache(),
+            };
+            (none, Err(KernelError::NoMedium))
+        }
         Err(e) => return Err(e),
     };
+    let sectors = medium.sectors;
     let Some(whole) = st.part_tbl.first().cloned().flatten() else {
         return Err(KernelError::NoDeviceOrAddress);
     };
@@ -314,7 +333,7 @@ pub(super) fn check_media(st: &mut OpenState, disk: &Disk) -> Result<(), KernelE
         drop_bdevs(st, 1);
     }
     super::blkdev::kill_bdev(&whole);
-    disk.set_medium(sectors);
+    disk.set_medium(medium);
     whole
         .bd_inode
         .set_size(sectors << super::blkdev::SECTOR_SHIFT);

@@ -14,6 +14,7 @@ extern crate alloc;
 
 #[cfg(not(test))]
 mod bus;
+mod cache;
 #[cfg(not(test))]
 mod cmd;
 #[cfg(not(test))]

@@ -33,8 +33,8 @@ use crate::base::core::{DevNode, Device, DeviceInfo, device_create};
 use crate::base::dd;
 use crate::base::driver::{Bound, Driver};
 use crate::block::blkdev::{
-    self, BdevOpen, Bio, BioOp, BlockDevice, BlockDriver, Disk, QueueLimits, RequestQueue,
-    bio_endio,
+    self, BdevOpen, Bio, BioFlags, BioOp, BlockDevice, BlockDriver, Disk, Medium, QueueLimits,
+    RequestQueue, WriteCache, bio_endio,
 };
 use crate::block::genhd::{add_disk, del_gendisk, disk_name};
 use crate::console::{self, ConsoleDriver, ConsoleFlags};
@@ -3586,18 +3586,21 @@ fn mod_disk_state(disk: &Disk) -> Option<&ModDiskState> {
     disk.private.get()?.downcast_ref::<ModDiskState>()
 }
 
-fn mod_disk_check_media(disk: &Disk) -> Result<Option<u64>, KernelError> {
+fn mod_disk_check_media(disk: &Disk) -> Result<Option<Medium>, KernelError> {
     let Some(st) = mod_disk_state(disk) else {
         return Ok(None);
     };
     let Some(check) = st.drv.ops.check_media else {
         return Ok(None);
     };
-    let mut sectors = 0u64;
-    // SAFETY: `sectors` is valid; `st.drv` keeps `ops.ctx` alive.
-    match unsafe { check(st.drv.ops.ctx, &raw mut sectors) } {
+    let mut medium = Medium {
+        sectors: 0,
+        cache: WriteCache::Through,
+    };
+    // SAFETY: `medium` is valid; `st.drv` keeps `ops.ctx` alive.
+    match unsafe { check(st.drv.ops.ctx, &raw mut medium) } {
         0 => Ok(None),
-        rc if rc > 0 => Ok(Some(sectors)),
+        rc if rc > 0 => Ok(Some(medium)),
         rc => Err(errno_to_err(rc)),
     }
 }
@@ -3680,7 +3683,7 @@ pub unsafe extern "C" fn hk_disk_add(
     name_len: usize,
     sectors: u64,
     limits: *const HkQueueLimits,
-    volatile_cache: bool,
+    cache: WriteCache,
     read_only: bool,
     parent: *const HkDevice,
     owner: *const HkModWeak,
@@ -3719,7 +3722,7 @@ pub unsafe extern "C" fn hk_disk_add(
             return core::ptr::null_mut();
         }
     };
-    let q = RequestQueue::new_bio(drv.clone(), ql, volatile_cache);
+    let q = RequestQueue::new_bio(drv.clone(), ql, cache);
     let disk = match Disk::new(major, first_minor, minors, dname, sectors, q, read_only) {
         Ok(d) => d,
         Err(e) => {
@@ -3805,6 +3808,19 @@ pub unsafe extern "C" fn hk_bio_op(bio: *const HkBio) -> u32 {
     }
 }
 export_symbol!(hk_bio_op);
+
+/// The written data is durable when `bio` completes: only a queue with
+/// `WriteCache::BackFua` gets such a bio.
+///
+/// # Safety
+/// `bio` must be a valid `*const HkBio`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_bio_fua(bio: *const HkBio) -> bool {
+    // SAFETY: caller contract.
+    let b = unsafe { &*bio.cast::<Bio>() };
+    b.flags.contains(BioFlags::FUA)
+}
+export_symbol!(hk_bio_fua);
 
 /// Starting 512-byte sector of `bio`.
 ///

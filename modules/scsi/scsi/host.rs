@@ -14,7 +14,7 @@ use hk_mod::drv_abi::HkDevice;
 use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
 use hk_mod::sync::{ModuleOwner, SleepMutex, SpinLock};
 use hk_mod::{try_arc, try_box};
-use hk_scsi_abi::{HkScsiCompletion, HkScsiHost, HkScsiHostOps};
+use hk_scsi_abi::{HkScsiCompletion, HkScsiHost, HkScsiHostOps, ModeSense};
 
 use crate::bus::{ScsiBusData, drop_bus_data};
 use crate::cmd::ScsiCmd;
@@ -117,6 +117,8 @@ pub(crate) struct ScsiHostDev {
     pub(crate) cmd_per_lun: i16,
     pub(crate) sg_tablesize: u16,
     pub(crate) unique_id: u32,
+    /// How its disks are asked for their mode pages
+    pub(crate) mode_sense: ModeSense,
     pub(crate) max_channel: u32,
     pub(crate) max_id: u32,
     pub(crate) max_lun: u64,
@@ -223,6 +225,7 @@ pub unsafe extern "C" fn hk_scsi_host_alloc(
             cmd_per_lun,
             sg_tablesize,
             unique_id,
+            mode_sense: ops_val.mode_sense,
             max_channel,
             max_id,
             max_lun,

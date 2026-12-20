@@ -5,6 +5,8 @@
 //!   transport's module on its way out, all end
 //! - SCSI_CMD_ALLOWED: what SG_IO lets a user without CAP_SYS_RAWIO send
 //!   through a disk, a partition and an sg node, by how each was opened
+//! - SCSI_CACHE_TYPE: what the disks' caching mode pages say is what sysfs
+//!   shows and what the block layer goes by (the USB disks too)
 
 use core::ffi::CStr;
 use hk_syscall::{
@@ -15,8 +17,9 @@ use hk_syscall::{
 
 use super::ahci::{SG_DXFER_NONE, ahci_disk, load_ahci, path, sg_exec, unload_ahci};
 use crate::harness::{R, check, fail_why, report_r};
-use crate::helpers::{host_mode, msleep, skip};
+use crate::helpers::{host_mode, msleep, read_file, skip};
 use crate::path::Path;
+use crate::proc::sysfs::each_entry;
 
 const WNOHANG: i32 = 1;
 const ENODEV: i64 = -19;
@@ -248,12 +251,47 @@ fn put_mbr(fd: i64, sector: &[u8; 512]) -> R {
     check(b"BLKRRPART", r == 0, r)
 }
 
+/// `p` reads `want`, and the first byte of what it read if not
+fn reads(what: &'static [u8], p: &CStr, want: &[u8]) -> R {
+    let mut b = [0u8; 64];
+    let n = read_file(p, &mut b).max(0) as usize;
+    check(what, &b[..n] == want, i64::from(b[0]))
+}
+
+/// QEMU's disks all have a volatile write cache and no FUA
+fn cache_type() -> R {
+    ahci_disk().ok_or((&b"no ahci disk"[..], 0))?;
+    let (mut r, mut disks) = (Ok(()), 0);
+    each_entry(c"/sys/class/scsi_disk", &mut |name, _| {
+        if r.is_ok() && !name.starts_with(b".") {
+            let file = |f| path(&[b"/sys/class/scsi_disk/", name, f]);
+            disks += 1;
+            r = reads(b"cache_type", &file(b"/cache_type"), b"write back\n")
+                .and_then(|()| reads(b"FUA", &file(b"/FUA"), b"0\n"));
+        }
+    });
+    r?;
+    check(b"scsi_disk devices", disks > 0, disks)?;
+    let (mut r, mut queues) = (Ok(()), 0);
+    each_entry(c"/sys/block", &mut |name, _| {
+        if r.is_ok() && name.starts_with(b"sd") {
+            let file = |f| path(&[b"/sys/block/", name, b"/queue/", f]);
+            queues += 1;
+            r = reads(b"write_cache", &file(b"write_cache"), b"write back\n")
+                .and_then(|()| reads(b"fua", &file(b"fua"), b"0\n"));
+        }
+    });
+    r?;
+    check(b"as many disks", queues == disks, queues)
+}
+
 /// A test's name, and what it does with ahci loaded
 type Test = (&'static [u8], fn() -> R);
 
-const TESTS: [Test; 2] = [
+const TESTS: [Test; 3] = [
     (b"SCSI_DELETE_RACE", delete_race),
     (b"SCSI_CMD_ALLOWED", cmd_allowed),
+    (b"SCSI_CACHE_TYPE", cache_type),
 ];
 
 pub fn run_tests() {

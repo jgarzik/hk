@@ -21,9 +21,9 @@ use hk_mod::sync::{SleepMutex, with_memalloc_noio};
 use hk_mod::work::Work;
 use hk_mod::{try_arc, try_box};
 use hk_scsi_abi::{
-    HkScsiCmd, HkScsiCompletion, HkScsiHost, HkScsiHostOps, SCSI_DIR_FROM_DEV, SCSI_DIR_NONE,
-    hk_scsi_host_add, hk_scsi_host_alloc, hk_scsi_host_put, hk_scsi_host_remove, hk_scsi_host_scan,
-    host_status, sam_status,
+    HkScsiCmd, HkScsiCompletion, HkScsiHost, HkScsiHostOps, ModeSense, SCSI_DIR_FROM_DEV,
+    SCSI_DIR_NONE, hk_scsi_host_add, hk_scsi_host_alloc, hk_scsi_host_put, hk_scsi_host_remove,
+    hk_scsi_host_scan, host_status, sam_status,
 };
 
 use crate::{build_atapi_packet_tf, translate_ata_result, translate_atapi_result};
@@ -502,7 +502,8 @@ fn register_host_inner(
         execute: ata_scsi_execute,
         drop_ctx: Some(ata_scsi_drop_ctx),
         num_targets: n_ports as u8,
-        _pad0: [0; 3],
+        mode_sense: ModeSense::Ten,
+        _pad0: [0; 2],
         max_channel: 0,
         max_lun: 1,
         can_queue: inner.ops.can_queue.max(1),

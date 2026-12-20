@@ -297,6 +297,7 @@ fn sat_translations_and_sense() {
             assert_eq!(transferred, 24);
             assert_eq!(ms[4], 0x08); // Caching page
             assert_eq!(ms[6] & 0x04, 0x04); // WCE=1
+            assert_eq!(ms[2], 0); // DPOFUA=0, though the disk has FUA
         }
         other => panic!("unexpected: {other:?}"),
     }

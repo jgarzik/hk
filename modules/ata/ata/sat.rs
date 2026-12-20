@@ -518,13 +518,12 @@ fn sat_mode_sense(id: &AtaIdentify, cdb: &[u8], data: &mut [u8], six_byte: bool)
         _ => return invalid_cdb(),
     }
 
-    let dpofua: u8 = if id.has_fua { 1 << 4 } else { 0 };
+    // DPOFUA stays clear even if the disk has FUA writes: many handle them
+    // badly (Linux: libata.fua is 0 by default)
     if six_byte {
         rbuf[0] = (pos - 1) as u8;
-        rbuf[2] |= dpofua;
     } else {
         rbuf[0..2].copy_from_slice(&((pos - 2) as u16).to_be_bytes());
-        rbuf[3] |= dpofua;
     }
 
     let transferred = copy_response(&rbuf[..pos], data, alloc_len);

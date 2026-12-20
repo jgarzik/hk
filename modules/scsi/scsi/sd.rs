@@ -6,6 +6,7 @@
 //! 8, 16 minors each). The ioctls that are not a disk's own (`SG_IO`,
 //! `SG_GET_SCSI_ID`, ...) are `ioctl.rs`'s.
 
+use crate::cache::Answer;
 use hk_scsi_abi::{HkScsiCompletion, host_status, parse_sense_hdr, sam_status, sense_key};
 
 /// The transport's errors (errno values)
@@ -42,6 +43,8 @@ fn media_changed(r: &Outcome) -> bool {
 enum Kind {
     /// A probe command
     Probe,
+    /// A question the disk need not know the answer to
+    Query,
     /// A read, write or cache flush of a fixed disk
     Io,
     /// The same of a removable disk
@@ -67,9 +70,10 @@ const QUEUE_DELAY_MS: u64 = 3;
 /// Whether a command that ended in `r` is sent again (Linux
 /// scsi_decide_disposition and scsi_io_completion_action with
 /// SD_MAX_RETRIES; a probe: sd_spinup_disk's and read_capacity_10's
-/// failure_definitions). Never to what may be another medium
+/// failure_definitions; a query: scsi_mode_sense's). Never to what may be
+/// another medium
 fn retry(r: &Outcome, kind: Kind) -> Retry {
-    let io = kind != Kind::Probe;
+    let io = matches!(kind, Kind::Io | Kind::RemovableIo);
     use Retry::{Later, Times};
     const PROBE: u32 = 3;
     const ON_RESET: u32 = 10;
@@ -97,6 +101,8 @@ fn retry(r: &Outcome, kind: Kind) -> Retry {
     }
     let (key, asc, ascq) = parse_sense_hdr(&c.sense, c.sense_len as usize);
     match (key, asc, ascq) {
+        (sense_key::UNIT_ATTENTION, ..) if kind == Kind::Query => Times(SD_MAX_RETRIES),
+        _ if kind == Kind::Query => Times(0),
         (sense_key::UNIT_ATTENTION, 0x29, _) if !io => Times(ON_RESET),
         _ if !io => Times(PROBE),
         _ if c.reset_ua => Times(SD_MAX_RETRIES),
@@ -138,6 +144,23 @@ fn spin(r: &Outcome) -> Spin {
     }
 }
 
+/// How a MODE SENSE ended, for `cache::read`
+fn answer(r: &Outcome) -> Answer {
+    match r {
+        Ok(c) if c.is_good() => Answer::Good,
+        Ok(c)
+            if c.sam_status == sam_status::CHECK_CONDITION
+                && matches!(
+                    parse_sense_hdr(&c.sense, c.sense_len as usize),
+                    (sense_key::ILLEGAL_REQUEST, 0x20, _)
+                ) =>
+        {
+            Answer::NoSuchCommand
+        }
+        _ => Answer::Failed,
+    }
+}
+
 #[cfg(not(test))]
 pub(crate) mod ko {
     use alloc::boxed::Box;
@@ -145,7 +168,7 @@ pub(crate) mod ko {
     use alloc::sync::Arc;
     use core::ffi::c_void;
     use core::fmt::Write as _;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
     use hk_mod::abi::CAP_SYS_RAWIO;
     use hk_mod::dev::{
@@ -153,7 +176,7 @@ pub(crate) mod ko {
     };
     use hk_mod::dma::phys_to_virt;
     use hk_mod::drv_abi::{
-        BdevOpen, Extent, HkBio, HkDevice, HkDiskOps, HkDriverOps, HkQueueLimits,
+        BdevOpen, Extent, HkBio, HkDevice, HkDiskOps, HkDriverOps, HkQueueLimits, Medium,
     };
     use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEDIUM, ENOTTY, ENXIO, ModResult};
     use hk_mod::gendisk::{
@@ -161,15 +184,16 @@ pub(crate) mod ko {
         unregister_blkdev,
     };
     use hk_mod::sync::{Ida, SleepMutex, capable, monotonic_ns, msleep, with_memalloc_noio};
-    use hk_mod::{try_arc, try_box};
-    use hk_scsi_abi::{Capacity, Cdb, capacity_10, capacity_16, device_type};
+    use hk_mod::{try_arc, try_box, try_vec};
+    use hk_scsi_abi::{Capacity, Cdb, ModeSense, capacity_10, capacity_16, device_type};
 
     use super::{
-        Kind, Outcome, QUEUE_DELAY_MS, Retry, SD_MAX_RETRIES, Spin, media_changed, no_medium,
-        retry, spin, validate_geometry,
+        Kind, Outcome, QUEUE_DELAY_MS, Retry, SD_MAX_RETRIES, Spin, answer, media_changed,
+        no_medium, retry, spin, validate_geometry,
     };
     use crate::Index;
     use crate::bus::sdev_from_hk_device;
+    use crate::cache::{self, Cache};
     use crate::cmd::ScsiCmd;
     use crate::device::ScsiDevice;
     use crate::ioctl::{Filter, scsi_ioctl};
@@ -257,12 +281,26 @@ pub(crate) mod ko {
         Ok(capacity_16(&d16))
     }
 
+    /// Linux SD_TIMEOUT
+    const SD_TIMEOUT_MS: u32 = 30000;
+
+    /// Some USB disks report generic values until the medium has been read
+    /// (Linux sd_read_block_zero); what it ends in does not matter
+    fn read_block_zero(sdev: &ScsiDevice, sector_size: u32) -> ModResult<()> {
+        let mut buf = try_vec(sector_size as usize, 0u8)?;
+        let cmd = ScsiCmd::read(Cdb::read_10(0, 1), &mut buf, SD_TIMEOUT_MS);
+        let _ = run(sdev, &cmd, Kind::Query);
+        Ok(())
+    }
+
     struct ScsiDisk {
         sdev: Arc<ScsiDevice>,
         /// Changes with the medium, while nothing has the disk open and
         /// so no I/O reads it
         capacity_sectors: AtomicU64,
         sector_size: u32,
+        /// `Cache::bits`; changes with the medium, as the size does
+        cache: AtomicU8,
         /// A removable disk's medium may be another one, so I/O is refused
         /// until `check_media` has read it (Linux sdev->changed). Held
         /// across each command, so none goes out between the command that
@@ -287,10 +325,41 @@ pub(crate) mod ko {
             Ok(cap)
         }
 
+        /// What caches the disk has (Linux sd_read_cache_type)
+        #[inline(never)]
+        fn read_cache(sdev: &ScsiDevice, dev_name: &str, sector_size: u32) -> ModResult<Cache> {
+            let style = sdev.host().mode_sense;
+            if style == ModeSense::Usb && sdev.dev_type == device_type::DISK {
+                read_block_zero(sdev, sector_size)?;
+            }
+            let mut buf = try_box([0u8; cache::BUF_LEN])?;
+            let got = cache::read(style, sdev.dev_type, &mut buf, |cdb, data| {
+                let cmd = ScsiCmd::read(cdb, data, SD_TIMEOUT_MS);
+                answer(&run(sdev, &cmd, Kind::Query))
+            });
+            let Some(c) = got else {
+                hk_mod::printkln!("sd {}: Assuming drive cache: write through", dev_name);
+                return Ok(Cache::default());
+            };
+            hk_mod::printkln!(
+                "sd {}: Write cache: {}, read cache: {}, {}",
+                dev_name,
+                if c.wce { "enabled" } else { "disabled" },
+                if c.rcd { "disabled" } else { "enabled" },
+                if c.dpofua {
+                    "supports DPO and FUA"
+                } else {
+                    "doesn't support DPO or FUA"
+                }
+            );
+            Ok(c)
+        }
+
         #[inline(never)]
         fn probe(sdev: Arc<ScsiDevice>, dev_name: &str) -> ModResult<Self> {
             hk_mod::printkln!("sd {}: probing", dev_name);
             let cap = Self::read_capacity(&sdev, dev_name)?;
+            let cache = Self::read_cache(&sdev, dev_name, cap.block_size)?;
             let changed = if sdev.removable {
                 Some(SleepMutex::try_new(false, CHANGED_LOCK_CLASS)?)
             } else {
@@ -300,8 +369,13 @@ pub(crate) mod ko {
                 sdev,
                 capacity_sectors: AtomicU64::new(cap.blocks),
                 sector_size: cap.block_size,
+                cache: AtomicU8::new(cache.bits()),
                 changed,
             })
+        }
+
+        fn cache(&self) -> Cache {
+            Cache::from_bits(self.cache.load(Ordering::Relaxed))
         }
 
         fn capacity(&self) -> u64 {
@@ -335,9 +409,9 @@ pub(crate) mod ko {
         }
 
         /// The first open: TEST UNIT READY says whether the medium may have
-        /// changed; if so its size is read (Linux sd_check_events and
-        /// sd_revalidate_disk). The new size in 512-byte sectors, if any
-        fn check_media(&self, name: &str) -> ModResult<Option<u64>> {
+        /// changed; if so its size and cache are read (Linux
+        /// sd_check_events and sd_revalidate_disk), and returned
+        fn check_media(&self, name: &str) -> ModResult<Option<Medium>> {
             let Some(changed) = &self.changed else {
                 return Ok(None);
             };
@@ -371,9 +445,14 @@ pub(crate) mod ko {
                     hk_mod::printkln!("sd {}: the new medium's sector size differs", name);
                     return Err(EIO);
                 }
+                let cache = Self::read_cache(&self.sdev, name, cap.block_size)?;
                 self.capacity_sectors.store(cap.blocks, Ordering::Relaxed);
+                self.cache.store(cache.bits(), Ordering::Relaxed);
                 *changed = false;
-                Ok(Some(self.capacity_bytes() >> SECTOR_SHIFT))
+                Ok(Some(Medium {
+                    sectors: self.capacity_bytes() >> SECTOR_SHIFT,
+                    cache: cache.queue(),
+                }))
             })
         }
 
@@ -397,7 +476,7 @@ pub(crate) mod ko {
             self.rw(&cmd, expected_len)
         }
 
-        fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> ModResult<usize> {
+        fn write_sectors(&self, lba: u64, count: u32, buf: &[u8], fua: bool) -> ModResult<usize> {
             if !self.sdev.accepts_io() {
                 return Err(ENODEV);
             }
@@ -405,7 +484,9 @@ pub(crate) mod ko {
                 .checked_mul(self.sector_size as usize)
                 .ok_or(EINVAL)?;
             let buf = buf.get(..expected_len).ok_or(EINVAL)?;
-            let cmd = ScsiCmd::write(Cdb::rw(true, lba, count, self.use_16()), buf, 30000);
+            let cdb = Cdb::rw(true, lba, count, self.use_16());
+            let cdb = if fua { cdb.with_fua() } else { cdb };
+            let cmd = ScsiCmd::write(cdb, buf, SD_TIMEOUT_MS);
             self.rw(&cmd, expected_len)
         }
 
@@ -438,7 +519,7 @@ pub(crate) mod ko {
                 let r = if bio.op() == BioOp::Write {
                     // SAFETY: `p[..seg.len]` is readable kernel bio memory.
                     let buf = unsafe { core::slice::from_raw_parts(p.cast_const(), seg.len) };
-                    self.write_sectors(lba, n, buf)
+                    self.write_sectors(lba, n, buf, bio.fua())
                 } else {
                     // SAFETY: `p[..seg.len]` is writable kernel bio memory.
                     let buf = unsafe { core::slice::from_raw_parts_mut(p, seg.len) };
@@ -499,18 +580,18 @@ pub(crate) mod ko {
     }
 
     /// The type of `HkDiskOps::check_media`
-    type CheckMedia = unsafe extern "C" fn(ctx: *mut c_void, sectors: *mut u64) -> i32;
+    type CheckMedia = unsafe extern "C" fn(ctx: *mut c_void, medium: *mut Medium) -> i32;
 
     /// # Safety
-    /// Invoked by the block layer with live `ctx` and writable `sectors`.
-    unsafe extern "C" fn sd_check_media(ctx: *mut c_void, sectors: *mut u64) -> i32 {
+    /// Invoked by the block layer with live `ctx` and writable `medium`.
+    unsafe extern "C" fn sd_check_media(ctx: *mut c_void, medium: *mut Medium) -> i32 {
         // SAFETY: `ctx` is a live `DiskCtx`.
         let dctx = unsafe { &*ctx.cast::<DiskCtx>() };
         match dctx.disk.check_media(&dctx.name) {
             Ok(None) => 0,
-            Ok(Some(n)) => {
-                // SAFETY: `sectors` is writable.
-                unsafe { *sectors = n };
+            Ok(Some(m)) => {
+                // SAFETY: `medium` is writable.
+                unsafe { *medium = m };
                 1
             }
             Err(e) => e,
@@ -527,16 +608,25 @@ pub(crate) mod ko {
     }
 
     /// # Safety
-    /// Invoked by `hk_device_create` for `/sys/class/scsi_disk/H:C:I:L`.
-    unsafe extern "C" fn scsi_disk_attrs_cb(_ctx: *mut c_void, dev: *const HkDevice) -> i32 {
+    /// Invoked by `hk_device_create` for `/sys/class/scsi_disk/H:C:I:L`,
+    /// `ctx` a live `Arc<ScsiDisk>`.
+    unsafe extern "C" fn scsi_disk_attrs_cb(ctx: *mut c_void, dev: *const HkDevice) -> i32 {
+        // SAFETY: the caller's contract.
+        let disk = unsafe { &*ctx.cast::<Arc<ScsiDisk>>() };
         let create = || -> ModResult<()> {
+            let cache_type = Arc::downgrade(disk);
+            let fua = Arc::downgrade(disk);
             // SAFETY: `dev` is live during `attrs` callback.
             unsafe {
-                dev_create_file_show(dev, "cache_type", 0o444, |o| {
-                    let _ = writeln!(o, "write through");
+                dev_create_file_show(dev, "cache_type", 0o444, move |o| {
+                    if let Some(d) = cache_type.upgrade() {
+                        let _ = writeln!(o, "{}", d.cache().as_str());
+                    }
                 })?;
-                dev_create_file_show(dev, "FUA", 0o444, |o| {
-                    let _ = writeln!(o, "0");
+                dev_create_file_show(dev, "FUA", 0o444, move |o| {
+                    if let Some(d) = fua.upgrade() {
+                        let _ = writeln!(o, "{}", u8::from(d.cache().dpofua));
+                    }
                 })?;
                 dev_create_file_show(dev, "allow_restart", 0o444, |o| {
                     let _ = writeln!(o, "0");
@@ -612,11 +702,13 @@ pub(crate) mod ko {
         class: &Class,
         parent: &DeviceRef,
         dev_name: &str,
+        disk: &Arc<ScsiDisk>,
     ) -> ModResult<DeviceRef> {
         let mut cargs = device_args_named(dev_name);
         cargs.parent = parent.as_ptr();
         cargs.class = class.as_ptr();
         cargs.attrs = Some(scsi_disk_attrs_cb);
+        cargs.attrs_ctx = core::ptr::from_ref(disk).cast_mut().cast::<c_void>();
         // SAFETY: all pointers in `cargs` are valid.
         unsafe { device_create_raw(cargs) }
     }
@@ -653,7 +745,7 @@ pub(crate) mod ko {
             ..HkQueueLimits::default()
         };
         let dname = disk_name("sd", i);
-        let disk_cls = create_sd_class_dev(&drv_ctx.class, &parent_ref, &dev_name)?;
+        let disk_cls = create_sd_class_dev(&drv_ctx.class, &parent_ref, &dev_name, &scsi_disk)?;
 
         let dctx = match try_box(DiskCtx {
             disk: scsi_disk.clone(),
@@ -687,7 +779,7 @@ pub(crate) mod ko {
                 &dname,
                 scsi_disk.capacity_bytes() >> SECTOR_SHIFT,
                 limits,
-                true,
+                scsi_disk.cache().queue(),
                 false,
                 Some(&parent_ref),
                 Some(&scsi_disk.sdev.host.owner),
@@ -885,6 +977,26 @@ mod tests {
         assert_eq!(retry(&other, Kind::RemovableIo), Times(5));
         assert!(!media_changed(&other));
         assert!(!media_changed(&Err(EIO)));
+    }
+
+    /// A disk is asked once for what it does not know, and the command it
+    /// does not know is told from the rest
+    #[test]
+    fn queries() {
+        use Retry::Times;
+        use sense_key::*;
+        let no_command = sense(ILLEGAL_REQUEST, 0x20, 0);
+        let no_page = sense(ILLEGAL_REQUEST, 0x24, 0);
+        assert_eq!(retry(&no_command, Kind::Query), Times(0));
+        assert_eq!(retry(&no_page, Kind::Query), Times(0));
+        let ua = sense(UNIT_ATTENTION, 0x29, 0);
+        assert_eq!(retry(&ua, Kind::Query), Times(5));
+        assert_eq!(retry(&Err(ETIMEDOUT), Kind::Query), Times(0));
+        assert_eq!(answer(&no_command), Answer::NoSuchCommand);
+        assert_eq!(answer(&no_page), Answer::Failed);
+        assert_eq!(answer(&Err(EIO)), Answer::Failed);
+        assert_eq!(answer(&host(host_status::DID_OK)), Answer::Good);
+        assert_eq!(answer(&host(host_status::DID_ERROR)), Answer::Failed);
     }
 
     /// A busy disk is waited for, not asked again at once

@@ -1121,6 +1121,14 @@ its no-writeback skip, before it relies on sync.
   medium too; a medium with another sector size is refused (the queue
   limits are fixed); the drive is not locked while open
   (scsi_set_medium_removal).
+- SCSI disks: `cache_type` and the queue's `write_cache` are read-only
+  (Linux cache_type_store sends a MODE SELECT or overrides the type,
+  queue_wc_store turns flushes off). The mode data's write-protect bit
+  keeps flushes from a disk but does not make it read-only (Linux
+  sd_read_write_protect_flag).
+- NVMe namespaces take FUA writes, but the driver registers its cache
+  without FUA, so such a write is followed by a flush (Linux
+  BLK_FEAT_FUA with a volatile write cache).
 - Exclusive claims have no holder operations (Linux blk_holder_ops:
   mark_dead, sync, freeze, thaw of a mounted filesystem when its device
   goes away or is frozen), no BLK_OPEN_RESTRICT_WRITES and no

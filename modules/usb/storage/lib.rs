@@ -340,8 +340,8 @@ mod ko {
     use hk_mod::work::{DelayedWork, HK_WQ_UNBOUND, Workqueue};
     use hk_mod::{modparam_u32, try_arc, try_box};
     use hk_scsi_abi::{
-        HkScsiCmd, HkScsiCompletion, HkScsiHost, HkScsiHostOps, SCSI_DIR_FROM_DEV, SCSI_DIR_NONE,
-        SCSI_DIR_TO_DEV, hk_scsi_host_add, hk_scsi_host_alloc, hk_scsi_host_put,
+        HkScsiCmd, HkScsiCompletion, HkScsiHost, HkScsiHostOps, ModeSense, SCSI_DIR_FROM_DEV,
+        SCSI_DIR_NONE, SCSI_DIR_TO_DEV, hk_scsi_host_add, hk_scsi_host_alloc, hk_scsi_host_put,
         hk_scsi_host_remove, hk_scsi_host_scan,
     };
     use hk_usb_abi::{
@@ -653,7 +653,8 @@ mod ko {
             execute: msc_execute,
             drop_ctx: Some(msc_drop_ctx),
             num_targets: 1,
-            _pad0: [0; 3],
+            mode_sense: ModeSense::Usb,
+            _pad0: [0; 2],
             max_channel: 0,
             max_lun,
             can_queue: 1,
