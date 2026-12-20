@@ -648,10 +648,13 @@ pub const TIME_ERROR: i32 = 5;
 /// Largest time constant (Linux MAXTC)
 const MAXTC: i64 = 10;
 
+/// Scale factor from `timex.freq` (ppm << 16) to `time_freq` (ns/s << 32)
+/// (Linux `PPM_SCALE`).
+const PPM_SCALE: i64 = 1000 << (32 - 16);
+
 /// timex.freq (ppm << 16) to time_freq (ns/s << 32), clamped to
 /// MAXFREQ (Linux ADJ_FREQUENCY: freq * PPM_SCALE)
 fn freq_set(freq: i64) -> i64 {
-    const PPM_SCALE: i64 = 1000 << (32 - 16);
     const MAXFREQ_SCALED: i64 = 500_000 << 32;
     freq.saturating_mul(PPM_SCALE)
         .clamp(-MAXFREQ_SCALED, MAXFREQ_SCALED)
@@ -660,7 +663,6 @@ fn freq_set(freq: i64) -> i64 {
 /// time_freq back to timex.freq (Linux __do_adjtimex's fixed-point
 /// inverse, rounding as it does)
 fn freq_get(time_freq: i64) -> i64 {
-    const PPM_SCALE: i64 = 1000 << (32 - 16);
     const INV_SHIFT: u32 = 19;
     const PPM_SCALE_INV: i64 = (1 << (INV_SHIFT + 32)) / PPM_SCALE + 1;
     let x = (time_freq >> INV_SHIFT) * PPM_SCALE_INV;
@@ -746,19 +748,18 @@ fn validate_timex(txc: &Timex) -> KernelResult<()> {
         if txc.modes & ADJ_OFFSET_READONLY == 0 && !cap() {
             return Err(KernelError::NotPermitted);
         }
-    } else if txc.modes != 0 && !cap() {
-        return Err(KernelError::NotPermitted);
-    }
-    if txc.modes & ADJ_SETOFFSET != 0 && !cap() {
-        return Err(KernelError::NotPermitted);
-    }
-    if txc.modes == 0 {
-        return Ok(());
-    }
-    if txc.modes & ADJ_TICK != 0 && !(9000..=11000).contains(&txc.tick) {
-        return Err(KernelError::InvalidArgument);
+    } else {
+        if txc.modes != 0 && !cap() {
+            return Err(KernelError::NotPermitted);
+        }
+        if txc.modes & ADJ_TICK != 0 && !(9000..=11000).contains(&txc.tick) {
+            return Err(KernelError::InvalidArgument);
+        }
     }
     if txc.modes & ADJ_SETOFFSET != 0 {
+        if !cap() {
+            return Err(KernelError::NotPermitted);
+        }
         let max_sub = if txc.modes & ADJ_NANO != 0 {
             1_000_000_000
         } else {
@@ -767,6 +768,11 @@ fn validate_timex(txc: &Timex) -> KernelResult<()> {
         if txc.time.tv_usec < 0 || txc.time.tv_usec >= max_sub {
             return Err(KernelError::InvalidArgument);
         }
+    }
+    if txc.modes & ADJ_FREQUENCY != 0
+        && !(i64::MIN / PPM_SCALE..=i64::MAX / PPM_SCALE).contains(&txc.freq)
+    {
+        return Err(KernelError::InvalidArgument);
     }
     Ok(())
 }

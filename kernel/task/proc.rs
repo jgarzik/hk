@@ -399,13 +399,18 @@ pub fn sys_waitid(
     rusage: UserPtr<Rusage>,
 ) -> KernelResult<i64> {
     use super::percpu::{SleepState, schedule};
-    use super::wait_options::{WCONTINUED, WEXITED, WNOHANG, WUNTRACED as WSTOPPED};
+    use super::wait_options::{
+        __WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED as WSTOPPED,
+    };
     use crate::sync::waitqueue::{WaitEntry, signal_pending};
+
+    const VALID_OPTIONS: i32 =
+        WNOHANG | WNOWAIT | WEXITED | WSTOPPED | WCONTINUED | __WNOTHREAD | __WCLONE | __WALL;
 
     if !infop.is_null() && !crate::uaccess::access_ok(infop.addr(), WAITID_INFO) {
         return Err(KernelError::BadAddress);
     }
-    if options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
+    if options & !VALID_OPTIONS != 0 || options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
         return Err(KernelError::InvalidArgument);
     }
 
@@ -456,21 +461,30 @@ pub fn sys_waitid(
 }
 
 /// Resolve `waitid(idtype, id)` to a root-namespace wait target and effective
-/// non-blocking flag (O_NONBLOCK on a pidfd implies non-blocking wait).
+/// non-blocking flag (Linux `kernel_waitid_prepare`: O_NONBLOCK on a pidfd
+/// implies non-blocking wait).
 fn waitid_resolve_target(idtype: i32, id: u64, mut nohang: bool) -> KernelResult<(i64, bool)> {
     use super::wait_options::{P_ALL, P_PGID, P_PID, P_PIDFD};
+    let upid = id as i32;
     let raw = match idtype {
         P_ALL => -1,
-        P_PID => id as i64,
-        P_PGID => {
-            if id == 0 {
-                0
-            } else {
-                -(id as i64)
+        P_PID => {
+            if upid <= 0 {
+                return Err(KernelError::InvalidArgument);
             }
+            i64::from(upid)
+        }
+        P_PGID => {
+            if upid < 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            if upid == 0 { 0 } else { -i64::from(upid) }
         }
         P_PIDFD => {
-            let file = crate::fs::io::fget(super::Fd::from_raw(id as i32))?;
+            if upid < 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            let file = crate::fs::io::fget(super::Fd::from_raw(upid))?;
             let pid = crate::task::pidfd::get_pidfd_pid(&file).ok_or(KernelError::BadFd)?;
             nohang |= file.get_flags() & crate::fs::file::flags::O_NONBLOCK != 0;
             return Ok((pid as i64, nohang));

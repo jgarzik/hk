@@ -52,6 +52,7 @@ pub const SETVAL: i32 = 16;
 pub const SETALL: i32 = 17;
 pub const SEM_STAT: i32 = 18;
 pub const SEM_INFO: i32 = 19;
+pub const SEM_STAT_ANY: i32 = 20;
 
 /// Maximum semaphore value
 pub const SEMVMX: i32 = 32767;
@@ -1072,7 +1073,7 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: u64) -> KernelResult<i
     let cmd_only = cmd & !IPC_64;
 
     match cmd_only {
-        IPC_STAT | SEM_STAT => semctl_stat(&ns, semid, arg),
+        IPC_STAT | SEM_STAT | SEM_STAT_ANY => semctl_stat(&ns, semid, cmd_only, arg),
         IPC_SET => semctl_set(&ns, semid, arg),
         IPC_RMID => semctl_rmid(&ns, semid),
         GETVAL | GETPID | GETNCNT | GETZCNT => semctl_get_single(&ns, semid, semnum, cmd_only),
@@ -1099,8 +1100,18 @@ fn semctl_index(sem: &SemArray, semnum: i32) -> KernelResult<usize> {
     Ok(semnum as usize)
 }
 
-fn semctl_stat(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i32> {
-    let sem = semctl_lookup(ns, semid, IPC_PERM_READ)?;
+fn semctl_stat(ns: &super::IpcNamespace, semid: i32, cmd: i32, arg: u64) -> KernelResult<i32> {
+    // Linux semctl_stat: IPC_STAT by id (returns 0), SEM_STAT / SEM_STAT_ANY
+    // by table index (returns the full id); SEM_STAT_ANY skips the read check.
+    let einval = KernelError::InvalidArgument;
+    let (sem, ret) = if cmd == IPC_STAT {
+        (ns.sem_ids().find_by_id(semid).ok_or(einval)?, 0)
+    } else {
+        ns.sem_ids().find_by_idx(semid).ok_or(einval)?
+    };
+    if cmd != SEM_STAT_ANY {
+        ipc_checkperm(sem.perm(), IPC_PERM_READ)?;
+    }
     let mut ds = Semid64Ds::default();
     let mut l = sem.lock_all();
     sem.fill_semid64_ds(&mut l, &mut ds);
@@ -1109,7 +1120,7 @@ fn semctl_stat(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i
     if !buf.is_null() {
         buf.write(&ds)?;
     }
-    Ok(0)
+    Ok(ret)
 }
 
 fn semctl_set(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i32> {
@@ -1172,11 +1183,17 @@ fn semctl_get_single(
 }
 
 fn semctl_setval(ns: &super::IpcNamespace, semid: i32, semnum: i32, val: i32) -> KernelResult<i32> {
-    let sem = semctl_lookup(ns, semid, IPC_PERM_WRITE)?;
-    let idx = semctl_index(&sem, semnum)?;
+    // Linux semctl_setval order: value range (ERANGE), id (EINVAL), semnum
+    // (EINVAL), then write permission (EACCES).
     if !(0..=SEMVMX).contains(&val) {
         return Err(KernelError::Range);
     }
+    let sem = ns
+        .sem_ids()
+        .find_by_id(semid)
+        .ok_or(KernelError::InvalidArgument)?;
+    let idx = semctl_index(&sem, semnum)?;
+    ipc_checkperm(sem.perm(), IPC_PERM_WRITE)?;
     let mut l = sem.lock_valid()?;
     l.clear_adj(Some(idx));
     let s = l.sem(idx);

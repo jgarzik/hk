@@ -437,12 +437,17 @@ pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Ker
         }
         PR_SET_DUMPABLE | PR_GET_DUMPABLE => prctl_dumpable(option, arg2),
         PR_SET_NO_NEW_PRIVS => {
-            if arg2 != 1 {
+            if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                 return Err(KernelError::InvalidArgument);
             }
             prctl_task_write(tid, |t| t.prctl.no_new_privs = true)
         }
-        PR_GET_NO_NEW_PRIVS => prctl_task_read(tid, |t| i64::from(t.prctl.no_new_privs)),
+        PR_GET_NO_NEW_PRIVS => {
+            if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            prctl_task_read(tid, |t| i64::from(t.prctl.no_new_privs))
+        }
         PR_SET_TIMERSLACK => {
             let slack = if arg2 == 0 { 50_000 } else { arg2 };
             prctl_task_write(tid, |t| t.prctl.timer_slack_ns = slack)
@@ -458,8 +463,18 @@ pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Ker
         PR_GET_TSC | PR_SET_TSC if crate::arch::uapi::TSC_CTL => {
             prctl_tsc(tid, option, arg2, int_ptr)
         }
-        PR_SET_THP_DISABLE => prctl_task_write(tid, |t| t.prctl.thp_disable = arg2 != 0),
-        PR_GET_THP_DISABLE => prctl_task_read(tid, |t| i64::from(t.prctl.thp_disable)),
+        PR_SET_THP_DISABLE => {
+            if arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            prctl_task_write(tid, |t| t.prctl.thp_disable = arg2 != 0)
+        }
+        PR_GET_THP_DISABLE => {
+            if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            prctl_task_read(tid, |t| i64::from(t.prctl.thp_disable))
+        }
         PR_SET_IO_FLUSHER | PR_GET_IO_FLUSHER => io_flusher(option, arg2, arg3 | arg4 | arg5),
         _ => {
             crate::trace::compat::cmd("prctl", option);
@@ -525,6 +540,8 @@ fn prctl_tsc(tid: super::Tid, option: i32, arg2: u64, int_ptr: UserPtr<i32>) -> 
     if mode != PR_TSC_ENABLE && mode != PR_TSC_SIGSEGV {
         return Err(KernelError::InvalidArgument);
     }
+    // Stored only; CR4.TSD switching on context switch is not yet implemented
+    // (see BUGS.md).
     prctl_task_write(tid, |t| t.prctl.tsc_mode = mode as u8)
 }
 
