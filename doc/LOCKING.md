@@ -3380,7 +3380,7 @@ statfs does through its mount's active reference. `VfatSbData.fat_inode`
 to put_super, borrowed with no lock taken: the FAT's blocks are put on
 its metadata list.
 
-**vfat directory blocks** (`modules/fs/vfat/lib.rs`, Linux fs/fat/dir.c): a
+**vfat directory blocks** (`modules/fs/vfat/dir.rs`, Linux fs/fat/dir.c): a
 directory is walked block by block in the device's buffers
 (`dir_walk`, Linux fat_get_entry: bread, each cluster read ahead) and
 its slots changed in them, under its `i_rwsem` (a rename's: both
