@@ -522,7 +522,7 @@ impl PageGuard {
 
     /// Try to lock the page at `phys` without sleeping (Linux `folio_trylock`).
     pub fn try_lock(phys: PhysAddr) -> Option<Self> {
-        trylock_page(phys).then_some(Self {
+        trylock_page(phys).then(|| Self {
             phys,
             armed: true,
             _not_send: core::marker::PhantomData,
