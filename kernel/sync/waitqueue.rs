@@ -286,9 +286,24 @@ impl WaitQueue {
 
     /// End a wait: back to Running and unregister (Linux `finish_wait`)
     pub fn finish_wait(&self, w: Pin<&WaitEntry>) {
+        let _ = self.finish_wait_checked(w);
+    }
+
+    /// End a wait, returning whether `w` was still queued when removed
+    /// (false if a waker already picked and autoremoved it).
+    fn finish_wait_checked(&self, w: Pin<&WaitEntry>) -> bool {
         set_current_state(SleepState::Running);
-        if w.is_queued() {
-            self.remove_wait_queue(w);
+        if !w.is_queued() {
+            return false;
+        }
+        let mut list = self.head.lock();
+        if core::ptr::eq(w.wq.load(Ordering::Relaxed), self) {
+            // SAFETY: on this list (its queue pointer says so)
+            unsafe { list.remove(&raw const *w) };
+            w.wq.store(core::ptr::null_mut(), Ordering::Release);
+            true
+        } else {
+            false
         }
     }
 
@@ -439,7 +454,6 @@ impl WaitQueue {
             }
             if crate::time::hrtimer::schedule_hrtimeout(deadline, clock) {
                 // Timed out: one last look
-                self.prepare_to_wait(w.as_ref(), state);
                 break Ok(cond());
             }
         };
@@ -501,8 +515,18 @@ impl WaitQueue {
         state: SleepState,
         exclusive: bool,
     ) -> Result<u64, KernelError> {
+        let signal_err = || match state {
+            SleepState::Killable => KernelError::Interrupted,
+            _ => KernelError::RestartSys,
+        };
         if cond(ctx) {
             return Ok(timeout.max(1));
+        }
+        if signal_pending_state(state) {
+            return Err(signal_err());
+        }
+        if timeout == 0 {
+            return Ok(0);
         }
         let w = core::pin::pin!(WaitEntry::new());
         let prepare = |w: Pin<&WaitEntry>| {
@@ -519,29 +543,33 @@ impl WaitQueue {
                 break Ok(left.max(1));
             }
             if signal_pending_state(state) {
-                break Err(match state {
-                    SleepState::Killable => KernelError::Interrupted,
-                    _ => KernelError::RestartSys,
-                });
-            }
-            if left == 0 {
-                break Ok(0);
+                break Err(signal_err());
             }
             left = sleep(ctx, left);
             if left == 0 {
-                // Timed out: one last look (Linux __wait_event_timeout)
-                prepare(w.as_ref());
+                // Timed out: one last look without re-linking `w`
+                // (Linux __wait_event_timeout)
                 break Ok(if cond(ctx) { 1 } else { 0 });
+            }
+            if signal_pending_state(state) {
+                // Check condition before aborting, without re-linking
+                // an already-picked exclusive entry
+                break if cond(ctx) {
+                    Ok(left.max(1))
+                } else {
+                    Err(signal_err())
+                };
             }
         };
         // A waker that picked this exclusive entry (it is no longer
         // queued) while it gives up (signal, timeout) passes its wakeup
         // on, or the next exclusive waiter would sleep with the
-        // condition true (Linux abort_exclusive_wait)
+        // condition true (Linux abort_exclusive_wait). Checked under
+        // `self.head` inside `finish_wait_checked` so no race can drop
+        // the wakeup.
         let gave_up = !matches!(result, Ok(n) if n > 0);
-        let picked = !w.is_queued();
-        self.finish_wait(w.as_ref());
-        if exclusive && gave_up && picked {
+        let was_queued = self.finish_wait_checked(w.as_ref());
+        if exclusive && gave_up && !was_queued {
             self.wake_one();
         }
         result
