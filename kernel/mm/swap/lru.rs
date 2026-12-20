@@ -453,7 +453,13 @@ pub fn selftest() -> Option<&'static str> {
 pub fn putback(phys: u64, l: Lru, tail: bool) {
     {
         let mut ls = LRUVEC.lock.lock();
-        LRUVEC.add(&mut ls, phys >> 12, l, tail);
+        let pfn = phys >> 12;
+        if let Some(pg) = phys_to_page(phys) {
+            debug_assert!(!pg.is_on_lru(), "lru::putback on page already on LRU");
+            if !pg.is_on_lru() {
+                LRUVEC.add(&mut ls, pfn, l, tail);
+            }
+        }
     }
     FRAME_ALLOCATOR.decref(phys);
 }
