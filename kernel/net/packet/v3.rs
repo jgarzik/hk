@@ -61,9 +61,8 @@ fn pkt_len_aligned(len: usize) -> usize {
 
 /// Linux prb_calc_retire_blk_tmo: 8 ms unless the link is 1 Gb/s or
 /// faster, then the time to fill a block at line rate plus 1 ms.
-/// `speed` in Mb/s, None when unknown (hk keeps no ethtool link
-/// settings: every device is SPEED_UNKNOWN, as lo and virtio-net)
-pub fn retire_tmo(speed: Option<u32>, blk_size: u32) -> u32 {
+/// `speed` in Mb/s, None when unknown
+fn retire_tmo(speed: Option<u32>, blk_size: u32) -> u32 {
     let Some(speed) = speed.filter(|&s| s >= 1000) else {
         return DEFAULT_PRB_RETIRE_TOV;
     };
@@ -137,6 +136,14 @@ fn now_ts() -> (u32, u32) {
     )
 }
 
+/// The link speed of the device `s` is bound to, if it tells (Linux
+/// __ethtool_get_link_ksettings under RTNL)
+fn link_speed(s: &PacketSock) -> Option<u32> {
+    let _rtnl = crate::net::rtnl::lock();
+    let i = s.dev(s.bound().1)?.ethtool_info();
+    (i.has_link_settings && i.speed != crate::net::ethtool::SPEED_UNKNOWN).then_some(i.speed)
+}
+
 impl Kbdq {
     /// Retire timeout, private bytes and features, as packet_diag shows
     /// them
@@ -144,12 +151,13 @@ impl Kbdq {
         (self.tov_ms, self.blk_sizeof_priv, self.feature_req_word)
     }
 
-    /// Linux init_prb_bdqc (the first block opened by the caller)
-    pub fn new(req: &Req) -> Self {
+    /// Linux init_prb_bdqc (the first block opened by the caller);
+    /// sleeps for RTNL
+    pub fn new(s: &PacketSock, req: &Req) -> Self {
         let tov_ms = if req.retire_blk_tov != 0 {
             req.retire_blk_tov
         } else {
-            retire_tmo(None, req.block_size)
+            retire_tmo(link_speed(s), req.block_size)
         };
         Self {
             feature_req_word: req.feature_req_word,

@@ -381,10 +381,7 @@ Only virtio_net filters by unicast addresses besides the device's own
 (PACKET_MR_UNICAST): e1000, e1000e and r8169 go promiscuous for one, as
 Linux r8169 does; Linux e1000 and e1000e use their other receive address
 registers.
-The TPACKET_V3 retire timeout without tp_retire_blk_tov is always
-8 ms: packet does not consult ethtool link speed (Linux
-prb_calc_retire_blk_tmo derives it from the block size on links of
-1 Gb/s and up, e.g. e1000, r8169). tp_rxhash (TP_FT_REQ_FILL_RXHASH) is a jhash of the flow, not
+tp_rxhash (TP_FT_REQ_FILL_RXHASH) is a jhash of the flow, not
 Linux's siphash flow-dissector hash.
 Fanout: PACKET_FANOUT_FLAG_DEFRAG is kept but IPv4 fragments are not
 reassembled before hashing (Linux ip_check_defrag); the flow hash is a

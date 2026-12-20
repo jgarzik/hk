@@ -17,7 +17,7 @@ use hk_syscall::{
 
 use crate::harness::T;
 use crate::helpers::println;
-use crate::net::nl::msleep;
+use crate::net::nl::{Nl, msleep, set_link_up};
 use crate::net::packet::{
     AF_PACKET, ETH_P_ALL, ETH_P_TEST, PACKET_HOST, Sll, ifindex, pbind, psock, sendto_ll,
     test_frame,
@@ -56,6 +56,7 @@ pub fn run_tests() {
     test_tx_rules(lo);
     test_rx_tx_map(lo);
     test_v3_rx(lo);
+    crate::net::rtnl_ack::in_netns(b"PACKET_RING_V3_TMO", v3_tmo);
     test_v3_full(lo);
     test_v3_tx(lo);
 }
@@ -680,6 +681,55 @@ fn wait_block(b: u64, ms: u64) -> bool {
         msleep(10);
     }
     false
+}
+
+/// Without a timeout of its own a ring's comes from the block size and
+/// the link's speed (Linux prb_calc_retire_blk_tmo): 26 ms for 32 MB at
+/// a veth's 10 Gb/s, not the 8 ms of a slow link. A packet put in a
+/// block just opened waits all of it.
+fn v3_tmo(name: &'static [u8]) -> bool {
+    const BLK: u32 = 32 << 20;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+    let r = crate::net::vdev::create_veth_req(&mut nl, b"tm0\0", b"tm1\0", None);
+    t.eq(b"veth", r, 0);
+    let (a, b) = (ifindex(b"tm0"), ifindex(b"tm1"));
+    for i in [a, b] {
+        t.eq(b"up", i64::from(set_link_up(&mut nl, i as u32, true)), 0);
+    }
+    let rx = psock(SOCK_RAW, ETH_P_TEST);
+    pbind(rx, ETH_P_TEST, b);
+    setint(rx, PACKET_VERSION, TPACKET_V3);
+    let r = ring_req(rx, PACKET_RX_RING, &[BLK, 1, 2048, BLK / 2048, 0, 0, 0], 28);
+    t.eq(b"ring", r, 0);
+    let m = map(rx, u64::from(BLK), 0);
+    t.ok(b"map", m > 0, m);
+    if t.failed() {
+        close(rx);
+        return false;
+    }
+    let base = m as u64;
+    let tx = psock(SOCK_RAW, 0);
+    let mut f = [0u8; 64];
+    let mut least = u64::MAX;
+    for i in 0..4u8 {
+        let start = now_ms();
+        sendto_ll(tx, test_frame(&mut f, i, 60), &Sll::new(ETH_P_TEST, a), 20);
+        t.eq(b"retired", i64::from(poll1(rx, POLLIN, 3000).0), 1);
+        // The first block was opened before its packet came
+        if i > 0 {
+            least = least.min(now_ms() - start);
+        }
+        wr32(base + 8, 0);
+    }
+    t.ok(b"waited", least >= 20, least as i64);
+    sys_munmap(base, u64::from(BLK));
+    close(tx);
+    close(rx);
+    !t.failed()
 }
 
 /// TPACKET_V3 receive: packets packed in a block that the retire timer

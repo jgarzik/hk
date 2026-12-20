@@ -548,7 +548,7 @@ pub fn set_ring(s: &PacketSock, req: &Req, closing: bool, tx: bool) -> Result<()
         }
         let pg = PgVec::new(req.block_nr as usize, req.block_size as usize)?;
         if version == TPACKET_V3 && !tx {
-            new.kbdq = Some(super::v3::Kbdq::new(req));
+            new.kbdq = Some(super::v3::Kbdq::new(s, req));
         } else if !tx {
             new.owner_map = crate::util::kmem::try_vec((req.frame_nr as usize).div_ceil(64), 0u64)?;
         }
