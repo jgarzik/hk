@@ -26,6 +26,7 @@ const CBPF: u16 = 6;
 const EBPF: u16 = 7;
 const FLAG_ROLLOVER: u16 = 0x1000;
 const FLAG_UNIQUEID: u16 = 0x2000;
+const FLAG_DEFRAG: u16 = 0x8000;
 
 const EBUSY_NOSPC: i64 = -28;
 
@@ -38,6 +39,7 @@ pub fn run_tests() {
     test_mode(lo, QM, 0x4b12, b"PACKET_FANOUT_QM");
     test_cbpf(lo);
     test_rollover(lo);
+    test_defrag(lo);
 }
 
 /// A member: SOCK_RAW for ETH_P_TEST on lo
@@ -241,5 +243,94 @@ fn test_rollover(lo: i32) {
     t.ok(b"tp_all", st[0] > 0, st[0] as i64);
     close(a);
     close(b);
+    t.done();
+}
+
+/// A fragment of a datagram of an unknown protocol to ourselves, in an
+/// Ethernet frame: `n` bytes at `off`
+fn fragment(off: u16, n: usize, more: bool, out: &mut [u8; 64]) -> usize {
+    out.fill(0);
+    out[12..14].copy_from_slice(&[8, 0]);
+    let h = &mut out[14..];
+    let fo = off / 8 | if more { 0x2000 } else { 0 };
+    h[0] = 0x45;
+    h[3] = 20 + n as u8;
+    h[4..6].copy_from_slice(&[0x4b, 0x17]);
+    h[6..8].copy_from_slice(&fo.to_be_bytes());
+    h[8..10].copy_from_slice(&[64, 253]);
+    h[12..20].copy_from_slice(&[127, 0, 0, 1, 127, 0, 0, 1]);
+    let sum = crate::net::raw::csum(&h[..20]);
+    h[10..12].copy_from_slice(&sum.to_be_bytes());
+    for (i, b) in h[20..20 + n].iter_mut().enumerate() {
+        *b = off as u8 + i as u8;
+    }
+    34 + n
+}
+
+/// The length `rx` gets one UDP_SEGMENT send of 3000 bytes over lo as,
+/// which is no fragment
+fn gso_frame(rx: i32) -> i64 {
+    const MSG_TRUNC: i32 = 0x20;
+    let (u, port) = udp_lo();
+    let tx = udp();
+    setint(tx, hk_syscall::UDP_SEGMENT, 1000);
+    send_to(tx, &[7; 3000], LO, port, 0);
+    let (mut b, mut len) = ([0u8; 64], 0);
+    while poll1(rx, 1, 100).0 == 1 {
+        let n = recv(rx, &mut b, MSG_DONTWAIT | MSG_TRUNC);
+        if b[23] == 17 && b[36..38] == port.to_be_bytes() {
+            len = n;
+            break;
+        }
+    }
+    close(tx);
+    close(u);
+    len
+}
+
+/// PACKET_FANOUT_FLAG_DEFRAG: the group gets IPv4 datagrams whole, with
+/// the first fragment's link-layer header (Linux ip_check_defrag), and
+/// takes nothing from the host's own reassembly
+fn test_defrag(lo: i32) {
+    const ETH_P_IP: u16 = 0x0800;
+    let mut t = T::new(b"PACKET_FANOUT_DEFRAG");
+    for (id, flag, frames) in [(0x4b15, 0, 2), (0x4b16, FLAG_DEFRAG, 1)] {
+        let rx = psock(SOCK_RAW, ETH_P_IP);
+        pbind(rx, ETH_P_IP, lo);
+        t.eq(b"join", join(rx, id, LB | flag), 0);
+        let tx = psock(SOCK_RAW, 0);
+        let mut f = [0u8; 64];
+        for (off, n, more) in [(16, 8, false), (0, 16, true)] {
+            let len = fragment(off, n, more, &mut f);
+            sendto_ll(tx, &f[..len], &Sll::new(ETH_P_IP, lo), 20);
+        }
+        msleep(100);
+        let (mut b, mut got) = ([0u8; 256], 0);
+        loop {
+            let n = recv(rx, &mut b, MSG_DONTWAIT);
+            if n <= 0 {
+                break;
+            }
+            if b[23] != 253 {
+                continue;
+            }
+            got += 1;
+            if flag != 0 {
+                t.eq(b"length", n, 14 + 20 + 24);
+                t.eq(b"tot_len", i64::from(b[17]), 44);
+                t.eq(b"no fragment", i64::from(b[20] | b[21]), 0);
+                let data = b[34..58].iter().enumerate();
+                t.ok(
+                    b"data",
+                    data.fold(true, |ok, (i, v)| ok && *v == i as u8),
+                    0,
+                );
+            }
+        }
+        t.eq(b"frames", got, frames);
+        t.eq(b"GSO frame", gso_frame(rx), 14 + 28 + 3000);
+        close(tx);
+        close(rx);
+    }
     t.done();
 }

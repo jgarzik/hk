@@ -56,13 +56,22 @@ const IP_MAX: usize = 65535;
 /// needs 1366)
 pub const MAX_FRAGS: usize = 2048;
 
-/// Queue identity (Linux ipq: saddr, daddr, id, protocol)
+/// Who reassembles: each has queues of its own (Linux enum
+/// ip_defrag_users)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum User {
+    LocalDeliver,
+    Packet,
+}
+
+/// Queue identity (Linux ipq: saddr, daddr, id, protocol, user)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FragKey {
     pub saddr: Ipv4Addr,
     pub daddr: Ipv4Addr,
     pub id: u16,
     pub proto: u8,
+    pub user: User,
 }
 
 /// Where a queued fragment's payload lies (Linux FRAG_CB's
@@ -242,8 +251,14 @@ fn assemble(f: &Frags, last: &Meta) -> Option<Box<SkBuff>> {
         return None;
     }
     let ecn = reasm_ecn(f.ecn)?;
-    let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, ihl + f.len, Gfp::ATOMIC)?;
     let first = f.tree.first()?;
+    // The first fragment's link-layer header stays with the datagram
+    let mac = first.mac_header().unwrap_or_default();
+    let len = mac.len() + ihl + f.len;
+    let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, len, Gfp::ATOMIC)?;
+    s.mark_mac_header();
+    s.put_slice(mac)?;
+    s.pull(mac.len())?;
     s.put_slice(&first.head()[..ihl])?;
     for frag in f.tree.iter() {
         let c = cb(frag);
@@ -321,7 +336,7 @@ fn bucket_index(net: &NetNamespace, k: &FragKey) -> usize {
         &[
             u64::from(net.hash_mix),
             (u64::from(k.saddr.0) << 32) | u64::from(k.daddr.0),
-            (u64::from(k.id) << 8) | u64::from(k.proto),
+            (k.user as u64) << 24 | (u64::from(k.id) << 8) | u64::from(k.proto),
         ],
     );
     h as usize & (table().len() - 1)
@@ -355,12 +370,12 @@ impl FragTable {
         )
     }
 
-    /// Add `skb`, a fragment for us (header validated) in `net`
+    /// Add `skb`, a fragment `user` got (header validated) in `net`
     /// (Linux ip_defrag). Counted as Linux does: ReasmReqds for each,
     /// ReasmFails (and ReasmOverlaps) when the queue dies or the
     /// datagram cannot be built; the caller counts ReasmOKs for a
     /// `Whole`.
-    pub fn add(&self, net: &Arc<NetNamespace>, skb: Box<SkBuff>) -> Defrag {
+    pub fn add(&self, net: &Arc<NetNamespace>, skb: Box<SkBuff>, user: User) -> Defrag {
         let ip = &net.mib.ip;
         ip.inc(IPSTATS_MIB_REASMREQDS);
         let pkt = skb.head();
@@ -371,6 +386,7 @@ impl FragTable {
             daddr: Ipv4Addr::from_be_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]),
             id: u16::from_be_bytes([pkt[4], pkt[5]]),
             proto: pkt[9],
+            user,
         };
         let off = ((fo & 0x1fff) as usize) * 8;
         let more = fo & 0x2000 != 0;
@@ -637,7 +653,14 @@ fn ip_expire(q: Arc<FragQueue>) {
         },
         ip: true,
     };
-    if matches!(input(&net, &key), Input::Local(_) | Input::Broadcast(_)) {
+    // Not for a packet socket's copy of what others reassemble (Linux
+    // frag_expire_skip_icmp)
+    let ours = match input(&net, &key) {
+        Input::Local(_) => true,
+        Input::Broadcast(_) => q.key.user == User::LocalDeliver,
+        _ => false,
+    };
+    if ours {
         crate::net::icmp::frag_expired(&net, first.view().first(ihl + 8));
     }
 }

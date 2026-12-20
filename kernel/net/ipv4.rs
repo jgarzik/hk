@@ -15,7 +15,7 @@ use crate::net::NetNamespace;
 use crate::net::arp;
 use crate::net::ethernet::{self, ETH_ALEN, EtherType};
 use crate::net::inet::fib::RouteType;
-use crate::net::inet::frag::Defrag;
+use crate::net::inet::frag::{self, Defrag};
 use crate::net::inet::route::{self, OutKey};
 use crate::net::inet::rt_input::{self, InKey, Input};
 use crate::net::inet::{devconf, forward, options};
@@ -389,7 +389,7 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     // A fragment stands for itself: a datagram put together from some
     // that claim a segment size would lie about it
     skb.gso = crate::net::gso::Gso::default();
-    if let Defrag::Whole(whole) = net.frags.add(&net, skb) {
+    if let Defrag::Whole(whole) = net.frags.add(&net, skb, frag::User::LocalDeliver) {
         net.mib.ip.inc(IPSTATS_MIB_REASMOKS);
         ip_local_deliver(whole);
     }

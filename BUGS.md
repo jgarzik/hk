@@ -383,9 +383,8 @@ Linux r8169 does; Linux e1000 and e1000e use their other receive address
 registers.
 tp_rxhash (TP_FT_REQ_FILL_RXHASH) is a jhash of the flow, not
 Linux's siphash flow-dissector hash.
-Fanout: PACKET_FANOUT_FLAG_DEFRAG is kept but IPv4 fragments are not
-reassembled before hashing (Linux ip_check_defrag); the flow hash is a
-jhash of the IPv4 5-tuple, not Linux's siphash flow dissector.
+The fanout flow hash is a jhash of the IPv4 5-tuple, not Linux's siphash
+flow dissector.
 PACKET_VNET_HDR: a send longer than its gso_size is EINVAL for UFO
 (VIRTIO_NET_HDR_GSO_UDP) and TCPV6, which Linux segments
 (`packet::vnet::to_skb`).

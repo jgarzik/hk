@@ -514,6 +514,13 @@ impl SkBuff {
         self.d.mac_view()
     }
 
+    /// The received packet's link-layer header, if one was recorded: what
+    /// is before the data
+    pub fn mac_header(&self) -> Option<&[u8]> {
+        let v = self.mac_view()?;
+        v.head().get(..v.len().checked_sub(self.len())?)
+    }
+
     /// The data starts at the IP header
     pub fn mark_network_header(&mut self) {
         self.d.mark_network();
