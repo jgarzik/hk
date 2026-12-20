@@ -1,6 +1,8 @@
 //! This CPU's interrupt state (Linux include/linux/irqflags.h) over the
 //! arch primitives (`arch::IrqFlagsOps`)
 
+use core::marker::PhantomData;
+
 use crate::arch::IrqFlagsOps;
 
 #[cfg(not(test))]
@@ -80,9 +82,10 @@ pub fn irqs_disabled() -> bool {
     Arch::irqs_disabled_flags(Arch::local_save_flags())
 }
 
-/// Saved interrupt state of this CPU (Linux local_irq_save flags)
+/// Saved interrupt state of this CPU (Linux local_irq_save flags).
+/// `!Send` so saved flags are always restored on the CPU that saved them.
 #[must_use]
-pub struct IrqFlags(Raw);
+pub struct IrqFlags(Raw, PhantomData<*const ()>);
 
 /// Disable interrupts on this CPU, returning the previous state (Linux
 /// local_irq_save)
@@ -93,11 +96,12 @@ pub fn local_irq_save() -> IrqFlags {
     if enabled(f) {
         crate::sync::lockdep::irqs_off(core::panic::Location::caller());
     }
-    IrqFlags(f)
+    IrqFlags(f, PhantomData)
 }
 
 /// Restore the state saved by [`local_irq_save`]
 #[inline]
+#[cfg_attr(feature = "lockdep", track_caller)]
 pub fn local_irq_restore(f: IrqFlags) {
     if enabled(f.0) {
         crate::sync::lockdep::irqs_on();

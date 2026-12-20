@@ -316,7 +316,7 @@ mod imp {
         if c.busy.get() {
             return;
         }
-        if c.irq.get() > 0 {
+        if c.irq.get() > 0 || crate::sync::in_interrupt() {
             irq_report(c, class, at);
         }
         if check {
@@ -490,9 +490,25 @@ mod imp {
     }
 
     /// A `local_irq_restore` turned interrupts back on
+    #[track_caller]
     pub fn irqs_on() {
         if let Some(c) = this_cpu() {
             c.irqoff_at.set(None);
+            let held = c.irqsafe.get();
+            if held > 0 && !c.busy.get() {
+                let at = Location::caller();
+                if GRAPH.lock().first(key(at) ^ 0x4) {
+                    report(c, || {
+                        crate::printkln!(
+                            "LOCKDEP:FAIL local_irq_restore enabled interrupts at {} \
+                             with {} IRQ-safe spin lock(s) held (tid {})",
+                            at,
+                            held,
+                            crate::task::percpu::current_tid()
+                        );
+                    });
+                }
+            }
         }
     }
 
@@ -563,7 +579,7 @@ mod imp {
         // irqs_disabled check)
         let irqs_off = crate::sync::irqs_disabled();
         let depth = c.depth.get().min(DEPTH);
-        let irq = c.irq.get();
+        let irq = c.irq.get() + u32::from(crate::sync::in_interrupt());
         if c.busy.get() || (depth == 0 && pc == 0 && irq == 0 && !irqs_off) {
             return;
         }
